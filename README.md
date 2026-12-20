@@ -2,13 +2,13 @@
   <img src="assets/bondsmith-icon.svg" alt="BondSmith" width="88" height="88" />
   <h1>BondSmith</h1>
   <p><strong>Open software for modern chemistry.</strong><br/>
-  Unified, 100% MIT-licensed, clean-room, local-first chemical structure drawing and 1D NMR spectroscopy studio.</p>
+  A free, local-first, MIT-licensed alternative to ChemDraw and MestReNova (Mnova) — uniting publication chemical drawing and 120fps NMR spectroscopy in one 21 MB native studio.</p>
 
   <p>
     <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-macos.svg" alt="Download for macOS" height="46" /></a>&nbsp;
     <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-windows.svg" alt="Download for Windows" height="46" /></a>&nbsp;
     <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-linux.svg" alt="Download for Linux" height="46" /></a>&nbsp;
-    <a href="#building--testing"><img src="assets/btn-source.svg" alt="Build from Source" height="46" /></a>
+    <a href="#build-from-source"><img src="assets/btn-source.svg" alt="Build from Source" height="46" /></a>
   </p>
 
   <picture>
@@ -33,37 +33,30 @@
 
 ---
 
-## Highlights
+## Why BondSmith
 
-- **Local-First & 100% Offline:** Native Rust workspace powering the Tauri v2 desktop application across macOS (Apple Silicon & Intel), Windows (MSVC `/MD`), and Linux (Ubuntu 22.04 `glibc 2.35` baseline).
-- **100% Clean-Room & Permissively Licensed:** Strictly MIT core gated in CI via `cargo-deny` (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `BSL-1.0`, `Unicode-3.0`, `OFL-1.1`). Zero copyleft, ODbL, or proprietary contamination.
-- **Single Authoritative Layout & Vector Pipeline (`chem-layout` + `chem-render`):** Exact tight-ink chemical typography (`parley` + `fontique` + `swash` + `rstar`) with bundled metric-exact permissive fonts (`Arimo`, `Liberation Sans`, `STIX Two`, `Inter`, `JetBrains Mono`), lowering identically to HiDPI Canvas2D, strict **PDF 1.4** (`krilla`), standalone SVG with embedded `SceneIR`, and 600-DPI PNG (`resvg` + `tiny-skia`, `pHYs = 23,622 px/m` + zstd `iTXt`).
-- **Native Multi-Representation Clipboard (`chem-clipboard`):** macOS lazy `NSPasteboardItemDataProvider` with both Universal Mac (PDF 1.4-first) and MS Office Cross-Platform (SVG-first) profiles, Windows delayed-rendering `EmfPlusDual` + `GDICOMMENT`, and Linux Wayland/X11 MIME offers.
-- **Pure-Rust 1D NMR Engine (`spectra-io` + `nmr-dsp`):** Zero-DLL Bruker 1D ingestion (`DTYPA 0/1/2`, `BYTORDA 0/1`, `DSPFVS 10–13`, `DIGMOD=3` `baseopt` impulse guard), `f64` `rustfft` + BLAKE3 stage cache, sub-millisecond fused 120fps drag-phasing + min-max viewport binning, high-pass pre-flattened ACME & DEPT-135 wing-symmetry auto-phasing, `O(N)` pentadiagonal `arPLS` baseline, and Fulmer (2010) / IUPAC $\Xi$ referencing.
-- **Self-Contained Chemistry Bridge (`native/rdkit-bridge` + `crates/chem-rdkit-bridge`):** Lazy-loaded C ABI wrapper over pinned static RDKit, Schrödinger CoordGen (BSD-3), and IUPAC InChI 1.07+ (MIT) compiled into a single dynamic library (`libchem_rdkit`) with zero leaked runtime dependencies.
-- **Canonical Publication Styles & Collision-Free Keymaps:** Five publisher-guideline style sheets (`styles/*.toml`) and collision-tested clean-room keymaps (`keymaps/*.toml`).
+- **Two Paid Suites → One 21 MB Native App:** Replaces multi-thousand-dollar chemical drawing and NMR subscriptions with a single offline macOS / Windows / Linux studio (`224 ms` launch, `0 Hz` idle redraw, zero license servers, zero telemetry).
+- **Zero-Blur Mac ↔ Windows Office Copy:** Native OS lazy clipboards offer both **Universal Mac (`⌘C`, PDF 1.4)** and **MS Office Safe (`⇧⌥⌘C`, SVG-first)** profiles so `.docx`/`.pptx` figures never rasterize across OSes—plus embedded `SceneIR` in PDF 1.4, SVG, and 600-DPI PNG for editable paste-back.
+- **Single Publication Geometry Engine (`0` Ink Overlaps):** One Rust layout & render stack (`parley` + `swash` + `krilla`, bundled `OFL-1.1` fonts) drives screen, PDF 1.4, SVG, and 600-DPI PNG across 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`)—**`6,589 / 6,589` PubChem molecules** with `0` overlaps (`0.12 ms` median).
+- **120fps Pure-Rust `f64` Bruker 1D NMR:** Zero vendor DLLs; reads `DTYPA 0/1/2`, mixed endianness, `DSPFVS 10–13`, and modern `baseopt` (`DIGMOD=3`) safely; `0.55 ms` 256K drag-phasing, high-pass ACME & DEPT-135 polarity auto-phasing, `O(N)` `arPLS` baseline (`10.7 ms`), and Fulmer / IUPAC $\Xi$ referencing—**`45 / 45` real CC0 BMRB Bruker datasets** (`r = 1.0000000` TopSpin `1r` parity, `L₂ < 10⁻¹²` vs `nmrglue`).
+- **Open Git-Friendly `.chem/` Format & Strict MIT Core:** Atomic double-clickable `.chem/` packages & `.chemz` archives (`structure.scene.json` + `< 30 KB` preview + SHA-256 FID provenance), self-contained `3.82 MiB` RDKit + CoordGen + InChI 1.07 bridge, and CI-enforced zero copyleft / zero ODbL (`cargo-deny`).
 
-## Repository Layout
+## Verified Benchmarks (v0.1)
 
-- `apps/desktop/` — Tauri v2 desktop host + React 19 / TypeScript HiDPI Canvas2D UI
-- `crates/chem-model/` — Canonical data model (`AtomId`, `ChemTargetId`, `SceneGraph`, `Study`), style/keymap loaders, and atomic `.chem/` + `.chemz` package I/O
-- `crates/chem-rdkit-bridge/` — Dynamic `libloading` bridge to `libchem_rdkit` + CIAAW/CODATA mass calculations
-- `crates/chem-layout/` — Single authoritative chemical typography and CAD geometry layout compiler (`BSDS` wire output)
-- `crates/chem-render/` — Unified PDF 1.4 (`krilla`), SVG, `< 30 KB` preview SVG, and 600-DPI PNG (`resvg`/`tiny-skia`) renderer
-- `crates/chem-clipboard/` — Native macOS, Windows, and Linux multi-representation clipboard engines
-- `crates/spectra-io/` — Pure-Rust zero-DLL Bruker 1D and JCAMP-DX spectroscopy parsers
-- `crates/nmr-dsp/` — `f64` NMR signal processing pipeline, BLAKE3 DAG cache, and 120fps `NMR1` viewport binning
-- `crates/verify-oracle/` — Multi-oracle verification harness (V1 chemistry, V4 `nmrglue`, V5 CC0 BMRB Bruker 1D `1r`, V6 synthetic ground truth, V7 layout/render/clipboard, V8 latency gates)
-- `native/rdkit-bridge/` — CMake superbuild producing self-contained `libchem_rdkit.{dylib,so}` / `chem_rdkit.dll`
-- `styles/` — Canonical ACS, RSC, Wiley/*Angewandte*, Nature Research, and 16:9 HD slide style TOMLs
-- `keymaps/` — Canonical collision-free clean-room keymap TOMLs (`organic_hover.toml`, `spectroscopy.toml`)
-- `assets/fonts/` — Vendored permissive metric-exact font families (`OFL-1.1`) with licenses and `PROVENANCE.md`
-- `tests/oracle/` — Pinned SHA-256 CC0/permissive golden datasets and raw CC0 BMRB Bruker 1D fixtures
+| Verification Suite | Scope | Verified Result |
+|---|---|---|
+| **Chemistry Oracle & PubChem Stress** | `6,589` diverse PubChem molecules (`67,265` assertions) | **`6,589 / 6,589` PASS** · InChIKey `100%` · exact mass `≤ 8.04e-10 Da` |
+| **Publication Layout & Vector/Raster Render** | `6,589` ACS layouts + `550` 5-style PDF/SVG/PNG/`.chemz` | **`0` ink overlaps** · bond error `4.6e-14 pt` · `550 / 550` metadata round-trip |
+| **Real Bruker 1D NMR Parity** | `45` CC0 BMRB datasets (`1H`/`13C`/`DEPT`, `i32`/`f64`, `baseopt`) | **`45 / 45` bit-exact FID** · `L₂ ≤ 2.66e-13` vs `nmrglue` · `r = 1.0000000` vs `1r` |
+| **Synthetic Stress & Solvent Referencing** | `500` extreme FIDs (`12` Fulmer solvents, `baseopt`, presat, low-SNR) | **`499 / 500` PASS** · `|ΔPH0|` p50 `0.076°` · `1H` solvent `≤ 0.00006 ppm` |
+| **Real-Time DSP & App Startup (macOS arm64)** | `64K` FFT / `256K` drag-phase / `64K` `arPLS` / Tauri v2 GUI | **`0.32 ms` FFT · `0.55 ms` drag-phase · `10.7 ms` arPLS · `224 ms` launch** |
 
-## Building & Testing
+<a id="build-from-source"></a>
+<details>
+<summary><strong>Build from Source &amp; Architecture</strong></summary>
 
 ```bash
-# Typecheck and run Rust workspace tests
+# Typecheck and test the Rust workspace
 cargo check --workspace
 cargo test --workspace
 
@@ -73,11 +66,21 @@ BONDSMITH_REQUIRE_RDKIT=1 cargo test --workspace --release
 # Verify strict permissive license & advisory gate
 cargo deny check licenses advisories bans
 
-# Typecheck and build the desktop frontend
+# Typecheck and build the Tauri v2 desktop frontend
 pnpm --filter @bondsmith/desktop typecheck
 pnpm --filter @bondsmith/desktop build
 ```
 
-## License
+- `apps/desktop/` — Tauri v2 host + React 19 / TypeScript HiDPI Canvas2D UI (`0 Hz` idle scheduler)
+- `crates/chem-{model,rdkit-bridge,layout,render,clipboard}/` — Canonical `SceneGraph`, `.chem`/`.chemz` I/O, CoordGen/InChI bridge, `parley`+`swash` CAD compiler, `krilla` PDF 1.4 / SVG / 600-DPI PNG, native lazy OS clipboards
+- `crates/{spectra-io,nmr-dsp,verify-oracle}/` — Zero-DLL Bruker 1D / JCAMP-DX readers, `f64` BLAKE3-cached DSP + `NMR1` 120fps binning, unified V1–V8 multi-oracle verifier
+- `native/rdkit-bridge/` — CMake superbuild producing self-contained `libchem_rdkit.{dylib,so}` / `chem_rdkit.dll`
+- `styles/`, `keymaps/`, `assets/fonts/`, `tests/oracle/` — 5 publisher styles, collision-free keymaps, `OFL-1.1` fonts, and SHA-256 pinned CC0 oracle fixtures
+
+</details>
+
+## License & Trademark Notice
 
 Licensed under the [MIT License](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for the Clean-Room DCO policy.
+
+<sub>ChemDraw® is a registered trademark of Revvity Signals Software, Inc.; MestReNova® and Mnova® are registered trademarks of Mestrelab Research, S.L.; TopSpin® is a trademark of Bruker BioSpin. BondSmith is an independent, 100% clean-room MIT open-source project and is not affiliated with, endorsed by, or sponsored by any of these companies.</sub>
