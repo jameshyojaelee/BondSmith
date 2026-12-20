@@ -3,6 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::phase::haar_mad_sigma;
+
+/// Minimum solvent-residual peak height, in units of the robust noise sigma, required before
+/// [`auto_reference_solvent`] will re-reference the axis. A pure-Gaussian-noise window of a few
+/// thousand bins essentially never exceeds `~4.5 sigma`, so `6 sigma` rejects noise-only
+/// windows while every real residual (typically SNR >> 20) still locks.
+const MIN_SOLVENT_PEAK_SNR: f64 = 6.0;
+
 /// Canonical deuterated NMR solvent identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Solvent {
@@ -387,7 +395,11 @@ pub fn auto_reference_solvent(
     temp_k: Option<f64>,
 ) -> Option<SolventReferenceResult> {
     let n = spec.len();
-    if n < 16 || sw_hz <= 0.0 || sf_mhz <= 0.0 {
+    if n < 16
+        || !(sw_hz.is_finite() && sw_hz > 0.0)
+        || !(sf_mhz.is_finite() && sf_mhz > 0.0)
+        || !offset_ppm.is_finite()
+    {
         return None;
     }
     let solvent = parse_solvent(solvent_name)?;
@@ -471,6 +483,16 @@ pub fn auto_reference_solvent(
     }
 
     let (_, best_k, pattern_score, multiplet_verified) = best?;
+
+    // Significance gate: with no solvent residual in the window the "best" candidate is just the
+    // tallest noise spike, which would silently shift the whole ppm axis by up to
+    // `search_half_ppm`. Require the locked peak to clear a robust (Haar level-1 MAD) noise floor.
+    // Noise-free spectra (`sigma == 0`) are unaffected.
+    let sigma = haar_mad_sigma(spec);
+    if sigma.is_finite() && spec[best_k] < MIN_SOLVENT_PEAK_SNR * sigma {
+        return None;
+    }
+
     let sub_k = parabolic_peak_index(spec, best_k);
     let observed_ppm = ppm_of(sub_k);
     let delta_ppm = target_ppm - observed_ppm;

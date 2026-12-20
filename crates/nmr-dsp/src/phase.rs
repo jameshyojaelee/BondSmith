@@ -1079,7 +1079,11 @@ pub fn auto_phase(spec: &[Complex64], cfg: &AutoPhaseConfig) -> AutoPhaseResult 
     // When `hz_per_bin > 0.35 Hz` (e.g. 600 MHz 1H or wide-SW 13C/DEPT-135), oversample via
     // bandlimited zero-fill so narrow 0.9-1.5 Hz lines span >= 3 bins for sub-degree accuracy.
     let hz_per_bin_raw = (cfg.sw_hz / n as f64).max(1e-6);
-    let hp_radius_raw = ((35.0 / hz_per_bin_raw).round() as usize).clamp(16, n / 12);
+    // `clamp(min, max)` panics when `min > max`; for short spectra (`n < 192`) `n / 12 < 16`,
+    // so shrink the lower bound instead of panicking. Unchanged for every `n >= 192`.
+    let hp_radius_hi = (n / 12).max(2);
+    let hp_radius_raw =
+        ((35.0 / hz_per_bin_raw).round() as usize).clamp(16.min(hp_radius_hi), hp_radius_hi);
     let spec_hp_raw = complex_high_pass(spec, hp_radius_raw);
     let raw_sigma = complex_noise_sigma(&spec_hp_raw);
 

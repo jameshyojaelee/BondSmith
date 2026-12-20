@@ -110,3 +110,82 @@ export const PrintLockIcon: React.FC<IconProps> = ({ size = 15 }) => (
     <rect x="5.5" y="11.5" width="9" height="5.5" rx="0.8" />
   </svg>
 );
+
+export const SolidWedgeIcon: React.FC<IconProps> = ({ size = 17 }) => (
+  <svg {...baseProps(size)}>
+    <path d="M4 15.5L15.2 3.6L16.6 5.1Z" fill="currentColor" />
+  </svg>
+);
+
+export const HashedWedgeIcon: React.FC<IconProps> = ({ size = 17 }) => (
+  <svg {...baseProps(size)}>
+    <path d="M5.6 13.4L6.4 14.2M7.6 11.1L9.1 12.5M9.6 8.9L11.7 10.8M11.6 6.6L14.3 9.1M13.6 4.4L16.9 7.4" />
+  </svg>
+);
+
+export const CyclohexaneIcon: React.FC<IconProps> = ({ size = 17 }) => (
+  <svg {...baseProps(size)}>
+    <polygon points="10,2.8 16,6.3 16,13.7 10,17.2 4,13.7 4,6.3" />
+  </svg>
+);
+
+export const SunIcon: React.FC<IconProps> = ({ size = 15 }) => (
+  <svg {...baseProps(size)}>
+    <circle cx="10" cy="10" r="3.4" />
+    <path d="M10 2.6V4.4M10 15.6V17.4M2.6 10H4.4M15.6 10H17.4M4.8 4.8L6 6M14 14L15.2 15.2M4.8 15.2L6 14M14 6L15.2 4.8" />
+  </svg>
+);
+
+export const MoonIcon: React.FC<IconProps> = ({ size = 15 }) => (
+  <svg {...baseProps(size)}>
+    <path d="M15.6 12.4A6.4 6.4 0 0 1 7.6 4.4A6.4 6.4 0 1 0 15.6 12.4Z" />
+  </svg>
+);
+
+export const PlusIcon: React.FC<IconProps> = ({ size = 14 }) => (
+  <svg {...baseProps(size)}>
+    <path d="M10 4V16M4 10H16" />
+  </svg>
+);
+
+export const SaveIcon: React.FC<IconProps> = ({ size = 14 }) => (
+  <svg {...baseProps(size)}>
+    <path d="M4 3.5H13.5L16.5 6.5V16.5H4Z" />
+    <path d="M7 3.5V7.5H12.5V3.5" />
+    <rect x="6.5" y="10.5" width="7" height="6" />
+  </svg>
+);
+
+export const OpenIcon: React.FC<IconProps> = ({ size = 14 }) => (
+  <svg {...baseProps(size)}>
+    <path d="M3 6V15.5H15.5L17.5 8.5H5.5L3 15.5" />
+    <path d="M3 6V4.5H8L9.5 6H14.5V8.5" />
+  </svg>
+);
+
+export const TrashIcon: React.FC<IconProps> = ({ size = 13 }) => (
+  <svg {...baseProps(size)}>
+    <path d="M4.5 6H15.5M8 6V4H12V6M6 6L6.8 16H13.2L14 6" />
+  </svg>
+);
+
+export const DuplicateIcon: React.FC<IconProps> = ({ size = 13 }) => (
+  <svg {...baseProps(size)}>
+    <rect x="7" y="7" width="9" height="9" rx="1.5" />
+    <path d="M13 7V4.5H4V13.5H7" />
+  </svg>
+);
+
+export const ClearIcon: React.FC<IconProps> = ({ size = 14 }) => (
+  <svg {...baseProps(size)}>
+    <rect x="3.5" y="3.5" width="13" height="13" rx="2" strokeDasharray="2.2 1.8" />
+    <path d="M7.5 7.5L12.5 12.5M12.5 7.5L7.5 12.5" />
+  </svg>
+);
+
+export const ExportIcon: React.FC<IconProps> = ({ size = 13 }) => (
+  <svg {...baseProps(size)}>
+    <path d="M10 12.5V3.5M6.5 7L10 3.5L13.5 7" />
+    <path d="M4 11.5V16.5H16V11.5" />
+  </svg>
+);

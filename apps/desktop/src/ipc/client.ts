@@ -125,7 +125,97 @@ export interface AutoPhaseResult {
 export type CopyProfileId =
   | "universal_mac_pdf14"
   | "ms_office_svg_first"
-  | "canonical_smiles";
+  | "canonical_smiles"
+  | "inchikey_text";
+
+export type RingKind =
+  | "benzene"
+  | "cyclohexane"
+  | "cyclopentane"
+  | "cyclobutane"
+  | "cyclopropane"
+  | "cyclopentadiene"
+  | "cycloheptane"
+  | "cyclooctane";
+
+export type BondPreset = "single" | "double" | "triple" | "solid_wedge" | "hashed_wedge";
+
+/**
+ * Structured Draw edit (mirror of `src-tauri/src/draw_ops.rs::DrawOp`).
+ * All coordinates / angles are display-space `pt` (Y-down), exactly as hit entries report them.
+ */
+export type DrawOp =
+  | { readonly op: "stamp_ring"; readonly ring: RingKind; readonly x: number; readonly y: number }
+  | { readonly op: "ring_on_atom"; readonly ring: RingKind; readonly atom_id: string }
+  | { readonly op: "fuse_ring"; readonly ring: RingKind; readonly bond_id: string }
+  | {
+      readonly op: "bond_from_atom";
+      readonly atom_id: string;
+      readonly preset: BondPreset;
+      readonly angle_deg?: number | null;
+      readonly to_atom_id?: string | null;
+    }
+  | {
+      readonly op: "bond_at_point";
+      readonly x: number;
+      readonly y: number;
+      readonly preset: BondPreset;
+      readonly angle_deg?: number | null;
+    }
+  | { readonly op: "bond_click"; readonly bond_id: string; readonly preset: BondPreset }
+  | {
+      readonly op: "chain";
+      readonly from_atom_id?: string | null;
+      readonly x: number;
+      readonly y: number;
+      readonly angle_deg: number;
+      readonly bonds: number;
+    }
+  | { readonly op: "erase_atom"; readonly atom_id: string }
+  | { readonly op: "erase_bond"; readonly bond_id: string }
+  | {
+      readonly op: "delete_selection";
+      readonly atom_ids: readonly string[];
+      readonly bond_ids: readonly string[];
+    }
+  | { readonly op: "move_atoms"; readonly atom_ids: readonly string[]; readonly dx: number; readonly dy: number }
+  | {
+      readonly op: "set_label";
+      readonly atom_id: string | null;
+      readonly x: number;
+      readonly y: number;
+      readonly text: string;
+    }
+  | { readonly op: "flip"; readonly horizontal: boolean }
+  | { readonly op: "clear_canvas" };
+
+export interface EditReceipt extends ActionReceipt {
+  readonly atoms: number;
+  readonly bonds: number;
+  readonly properties: CompoundPropertiesDto;
+}
+
+export interface PreviewBond {
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+  /** 1 single, 2 double, 3 triple, 4 quadruple, 5 aromatic. */
+  readonly order: number;
+  /** 0 none, 1 solid wedge, 2 hashed wedge. */
+  readonly stereo: number;
+}
+
+export interface EditPreview {
+  readonly added: readonly PreviewBond[];
+  readonly removed: readonly PreviewBond[];
+  readonly new_atoms: ReadonlyArray<readonly [number, number]>;
+  readonly removed_atoms: ReadonlyArray<readonly [number, number]>;
+  readonly message: string;
+}
+
+const WEB_PREVIEW_READ_ONLY =
+  "Structure editing runs in the BondSmith desktop app (this web preview is read-only)";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -210,29 +300,44 @@ export async function loadSmiles(smiles: string): Promise<CompoundPropertiesDto>
 export async function applyDrawAction(
   action: string,
   targetId?: string,
-): Promise<ActionReceipt> {
+): Promise<EditReceipt> {
   if (isTauriRuntime()) {
-    return invoke<ActionReceipt>("draw_apply_action", {
+    return invoke<EditReceipt>("draw_apply_action", {
       action,
       targetId: targetId ?? null,
     });
   }
-  return {
-    ok: true,
-    message: `Applied ${action} on ${targetId ?? "canvas"}`,
-    elapsed_ms: 0.04,
-  };
+  throw new Error(WEB_PREVIEW_READ_ONLY);
+}
+
+export async function applyDrawEdit(op: DrawOp): Promise<EditReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<EditReceipt>("draw_apply_edit", { op });
+  }
+  throw new Error(WEB_PREVIEW_READ_ONLY);
+}
+
+/** Exact Rust dry-run of `op` for Layer-1 ghost previews (`null` outside the desktop runtime). */
+export async function previewDrawEdit(op: DrawOp): Promise<EditPreview | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<EditPreview>("draw_preview_edit", { op });
+  } catch {
+    return null;
+  }
+}
+
+/** Re-derives live properties (waits for RDKit SMILES / InChIKey when still warming up). */
+export async function refreshProperties(): Promise<CompoundPropertiesDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<CompoundPropertiesDto>("draw_refresh_properties");
 }
 
 export async function copyToClipboard(profile: CopyProfileId): Promise<ActionReceipt> {
   if (isTauriRuntime()) {
     return invoke<ActionReceipt>("clipboard_copy", { profile });
   }
-  return {
-    ok: true,
-    message: `Clipboard profile ${profile} ready (native Rust clipboard in Tauri runtime)`,
-    elapsed_ms: 0.05,
-  };
+  throw new Error("Native clipboard copy runs in the BondSmith desktop app (web preview)");
 }
 
 export async function listDevBmrbFixtures(): Promise<readonly DevBmrbFixture[]> {
@@ -320,14 +425,14 @@ export async function saveStudyDocument(path: string): Promise<ActionReceipt> {
   if (isTauriRuntime()) {
     return invoke<ActionReceipt>("document_save", { path });
   }
-  return { ok: true, message: `Saved ${path}`, elapsed_ms: 0.08 };
+  throw new Error("Saving .chem / .chemz runs in the BondSmith desktop app (web preview)");
 }
 
 export async function openStudyDocument(path: string): Promise<CompoundPropertiesDto | null> {
   if (isTauriRuntime()) {
     return invoke<CompoundPropertiesDto>("document_open", { path });
   }
-  return null;
+  throw new Error("Opening .chem / .chemz runs in the BondSmith desktop app (web preview)");
 }
 
 /**
@@ -346,68 +451,73 @@ function buildPreviewBsdsBuffer(styleId: StyleSheetId): ArrayBuffer {
   const fpt = 10.0 * scale;
   const dx = r * Math.cos(Math.PI / 6);
   const dy = r * 0.5;
-  const ink = 0x0f172aff;
-  const oxy = 0xb91c1cff;
+  const ink = 0x000000ff;
+  const oxy = 0xc62828ff;
 
-  const ring: [number, number][] = [
-    [0, -r],
-    [dx, -dy],
-    [dx, dy],
-    [0, r],
-    [-dx, dy],
-    [-dx, -dy],
+  // Display-space (Y-down) mirror of `build_default_aspirin_scene` (ortho 2-acetoxybenzoic acid).
+  const atoms: Array<{ id: string; p: [number, number]; label: string | null }> = [
+    { id: "a_1", p: [0, r], label: null },
+    { id: "a_2", p: [dx, dy], label: null },
+    { id: "a_3", p: [dx, -dy], label: null },
+    { id: "a_4", p: [0, -r], label: null },
+    { id: "a_5", p: [-dx, -dy], label: null },
+    { id: "a_6", p: [-dx, dy], label: null },
+    { id: "a_7", p: [2 * dx, -r], label: null },
+    { id: "a_8", p: [2 * dx, -2 * r], label: "O" },
+    { id: "a_9", p: [3 * dx, -dy], label: "OH" },
+    { id: "a_10", p: [2 * dx, r], label: "O" },
+    { id: "a_11", p: [2 * dx, 2 * r], label: null },
+    { id: "a_12", p: [dx, 2 * r + dy], label: "O" },
+    { id: "a_13", p: [3 * dx, 2 * r + dy], label: null },
   ];
-  const cAcid: [number, number] = [-2 * dx, -2 * dy];
-  const oAcid: [number, number] = [-2 * dx, -2 * dy - r];
-  const oOh: [number, number] = [-3 * dx, -dy];
-  const oEst: [number, number] = [2 * dx, -2 * dy];
-  const cAcyl: [number, number] = [3 * dx, -dy];
-  const oAcyl: [number, number] = [3 * dx, dy];
-  const cMe: [number, number] = [4 * dx, -2 * dy];
-
-  const lines: Array<[number, number, number, number, number, number, number]> = [
-    [ring[0]![0], ring[0]![1], ring[1]![0], ring[1]![1], lw, ink, 0],
-    [ring[0]![0] * 0.82, ring[0]![1] * 0.82, ring[1]![0] * 0.82, ring[1]![1] * 0.82, lw, ink, 1],
-    [ring[1]![0], ring[1]![1], ring[2]![0], ring[2]![1], lw, ink, 0],
-    [ring[2]![0], ring[2]![1], ring[3]![0], ring[3]![1], lw, ink, 0],
-    [ring[2]![0] * 0.82, ring[2]![1] * 0.82, ring[3]![0] * 0.82, ring[3]![1] * 0.82, lw, ink, 1],
-    [ring[3]![0], ring[3]![1], ring[4]![0], ring[4]![1], lw, ink, 0],
-    [ring[4]![0], ring[4]![1], ring[5]![0], ring[5]![1], lw, ink, 0],
-    [ring[4]![0] * 0.82, ring[4]![1] * 0.82, ring[5]![0] * 0.82, ring[5]![1] * 0.82, lw, ink, 1],
-    [ring[5]![0], ring[5]![1], ring[0]![0], ring[0]![1], lw, ink, 0],
-    [ring[5]![0], ring[5]![1], cAcid[0], cAcid[1], lw, ink, 0],
-    [cAcid[0] - r * 0.09, cAcid[1], oAcid[0] - r * 0.09, oAcid[1] + fpt * 0.55, lw, ink, 0],
-    [cAcid[0] + r * 0.09, cAcid[1], oAcid[0] + r * 0.09, oAcid[1] + fpt * 0.55, lw, ink, 0],
-    [cAcid[0], cAcid[1], oOh[0] + fpt * 0.45, oOh[1] - fpt * 0.25, lw, ink, 0],
-    [ring[1]![0], ring[1]![1], oEst[0] - fpt * 0.45, oEst[1] + fpt * 0.25, lw, ink, 0],
-    [oEst[0] + fpt * 0.45, oEst[1] + fpt * 0.25, cAcyl[0], cAcyl[1], lw, ink, 0],
-    [cAcyl[0] - r * 0.09, cAcyl[1], oAcyl[0] - r * 0.09, oAcyl[1] - fpt * 0.55, lw, ink, 0],
-    [cAcyl[0] + r * 0.09, cAcyl[1], oAcyl[0] + r * 0.09, oAcyl[1] - fpt * 0.55, lw, ink, 0],
-    [cAcyl[0], cAcyl[1], cMe[0], cMe[1], lw, ink, 0],
+  const byId = new Map(atoms.map((a) => [a.id, a]));
+  const bonds: Array<[string, string, string, 1 | 2, "ring" | "sym"]> = [
+    ["b_1", "a_1", "a_2", 2, "ring"],
+    ["b_2", "a_2", "a_3", 1, "ring"],
+    ["b_3", "a_3", "a_4", 2, "ring"],
+    ["b_4", "a_4", "a_5", 1, "ring"],
+    ["b_5", "a_5", "a_6", 2, "ring"],
+    ["b_6", "a_6", "a_1", 1, "ring"],
+    ["b_7", "a_3", "a_7", 1, "sym"],
+    ["b_8", "a_7", "a_8", 2, "sym"],
+    ["b_9", "a_7", "a_9", 1, "sym"],
+    ["b_10", "a_2", "a_10", 1, "sym"],
+    ["b_11", "a_10", "a_11", 1, "sym"],
+    ["b_12", "a_11", "a_12", 2, "sym"],
+    ["b_13", "a_11", "a_13", 1, "sym"],
   ];
 
-  const glyphs = [
-    { x: oAcid[0] - fpt * 0.38, y: oAcid[1] + fpt * 0.35, text: "O" },
-    { x: oOh[0] - fpt * 1.12, y: oOh[1] + fpt * 0.35, text: "HO" },
-    { x: oEst[0] - fpt * 0.38, y: oEst[1] + fpt * 0.35, text: "O" },
-    { x: oAcyl[0] - fpt * 0.38, y: oAcyl[1] + fpt * 0.35, text: "O" },
-  ];
+  const lines: Array<[number, number, number, number, number, number, number]> = [];
+  const trim = fpt * 0.48;
+  for (const [, aId, bId, order, kind] of bonds) {
+    const a = byId.get(aId)!;
+    const b = byId.get(bId)!;
+    const vx = b.p[0] - a.p[0];
+    const vy = b.p[1] - a.p[1];
+    const len = Math.hypot(vx, vy);
+    const ux = vx / len;
+    const uy = vy / len;
+    const ta = a.label ? trim : 0;
+    const tb = b.label ? trim : 0;
+    const x1 = a.p[0] + ux * ta;
+    const y1 = a.p[1] + uy * ta;
+    const x2 = b.p[0] - ux * tb;
+    const y2 = b.p[1] - uy * tb;
+    if (order === 1) {
+      lines.push([x1, y1, x2, y2, lw, ink, 0]);
+    } else if (kind === "ring") {
+      lines.push([x1, y1, x2, y2, lw, ink, 0]);
+      lines.push([x1 * 0.8, y1 * 0.8, x2 * 0.8, y2 * 0.8, lw, ink, 0]);
+    } else {
+      const off = r * 0.09;
+      lines.push([x1 - uy * off, y1 + ux * off, x2 - uy * off, y2 + ux * off, lw, ink, 0]);
+      lines.push([x1 + uy * off, y1 - ux * off, x2 + uy * off, y2 - ux * off, lw, ink, 0]);
+    }
+  }
 
-  const atomPts: Array<[string, [number, number]]> = [
-    ["a_1", ring[0]!],
-    ["a_2", ring[1]!],
-    ["a_3", ring[2]!],
-    ["a_4", ring[3]!],
-    ["a_5", ring[4]!],
-    ["a_6", ring[5]!],
-    ["a_7", cAcid],
-    ["a_8", oAcid],
-    ["a_9", oOh],
-    ["a_10", oEst],
-    ["a_11", cAcyl],
-    ["a_12", oAcyl],
-    ["a_13", cMe],
-  ];
+  const glyphs = atoms
+    .filter((a) => a.label)
+    .map((a) => ({ x: a.p[0] - fpt * 0.38, y: a.p[1] + fpt * 0.35, text: a.label! }));
 
   const encoder = new TextEncoder();
   const strChunks: Uint8Array[] = [];
@@ -434,39 +544,26 @@ function buildPreviewBsdsBuffer(styleId: StyleSheetId): ArrayBuffer {
     auxY: number;
   }> = [];
 
-  for (const [id, pt] of atomPts) {
+  for (const a of atoms) {
     const pad = Math.max(3.6, r * 0.28);
     hitRecords.push({
       kind: 0,
-      span: intern(id),
-      minX: pt[0] - pad,
-      minY: pt[1] - pad,
-      maxX: pt[0] + pad,
-      maxY: pt[1] + pad,
-      ax: pt[0],
-      ay: pt[1],
+      span: intern(a.id),
+      minX: a.p[0] - pad,
+      minY: a.p[1] - pad,
+      maxX: a.p[0] + pad,
+      maxY: a.p[1] + pad,
+      ax: a.p[0],
+      ay: a.p[1],
       auxX: 0,
       auxY: 0,
     });
   }
 
-  const bondPairs: Array<[string, [number, number], [number, number]]> = [
-    ["b_1", ring[0]!, ring[1]!],
-    ["b_2", ring[1]!, ring[2]!],
-    ["b_3", ring[2]!, ring[3]!],
-    ["b_4", ring[3]!, ring[4]!],
-    ["b_5", ring[4]!, ring[5]!],
-    ["b_6", ring[5]!, ring[0]!],
-    ["b_7", ring[5]!, cAcid],
-    ["b_8", cAcid, oAcid],
-    ["b_9", cAcid, oOh],
-    ["b_10", ring[1]!, oEst],
-    ["b_11", oEst, cAcyl],
-    ["b_12", cAcyl, oAcyl],
-    ["b_13", cAcyl, cMe],
-  ];
-
-  for (const [id, p1, p2] of bondPairs) {
+  for (const [id, aId, bId] of bonds) {
+    const p1 = byId.get(aId)!.p;
+    const p2 = byId.get(bId)!.p;
+    // Same convention as Rust `compile_scene`: anchor = midpoint, aux = absolute END point.
     hitRecords.push({
       kind: 1,
       span: intern(id),
@@ -476,10 +573,13 @@ function buildPreviewBsdsBuffer(styleId: StyleSheetId): ArrayBuffer {
       maxY: Math.max(p1[1], p2[1]) + 2.6,
       ax: 0.5 * (p1[0] + p2[0]),
       ay: 0.5 * (p1[1] + p2[1]),
-      auxX: p2[0] - p1[0],
-      auxY: p2[1] - p1[1],
+      auxX: p2[0],
+      auxY: p2[1],
     });
   }
+
+  const boundsMin: [number, number] = [-dx - fpt, -2 * r - fpt * 1.2];
+  const boundsMax: [number, number] = [3 * dx + fpt * 1.8, 2 * r + dy + fpt * 1.2];
 
   const totalBytes =
     BSDS_HEADER_BYTES +
@@ -499,10 +599,10 @@ function buildPreviewBsdsBuffer(styleId: StyleSheetId): ArrayBuffer {
   view.setUint32(20, hitRecords.length, true);
   view.setUint32(24, strLen, true);
   view.setUint32(28, 0, true);
-  view.setFloat32(32, oOh[0] - fpt * 1.8, true);
-  view.setFloat32(36, oAcid[1] - fpt * 1.2, true);
-  view.setFloat32(40, cMe[0] + fpt, true);
-  view.setFloat32(44, ring[3]![1] + fpt * 1.2, true);
+  view.setFloat32(32, boundsMin[0], true);
+  view.setFloat32(36, boundsMin[1], true);
+  view.setFloat32(40, boundsMax[0], true);
+  view.setFloat32(44, boundsMax[1], true);
   off = BSDS_HEADER_BYTES;
 
   for (const l of lines) {
@@ -637,4 +737,104 @@ function buildPreviewNmr1Buffer(req: SpectraFrameRequest): ArrayBuffer {
   view.setFloat32(28, Math.max(0.2, yMax), true);
 
   return buf;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-compound study + native dialogs
+// ---------------------------------------------------------------------------
+
+export interface CompoundSummary {
+  readonly id: string;
+  readonly label: string;
+  readonly formula: string;
+  readonly atoms: number;
+  readonly active: boolean;
+}
+
+export interface StudyState {
+  readonly document_name: string;
+  readonly document_path: string | null;
+  readonly active_id: string;
+  readonly compounds: readonly CompoundSummary[];
+  readonly properties: CompoundPropertiesDto;
+  readonly message: string;
+}
+
+export interface DialogOutcome<T> {
+  readonly cancelled: boolean;
+  readonly result: T | null;
+  readonly message: string;
+}
+
+const DESKTOP_ONLY = "runs in the BondSmith desktop app (web preview is read-only)";
+
+export async function getStudyState(): Promise<StudyState | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<StudyState>("study_state");
+}
+
+export async function newCompound(): Promise<StudyState> {
+  if (!isTauriRuntime()) throw new Error(`New Compound ${DESKTOP_ONLY}`);
+  return invoke<StudyState>("compound_new");
+}
+
+export async function selectCompound(id: string): Promise<StudyState> {
+  if (!isTauriRuntime()) throw new Error(`Compound switching ${DESKTOP_ONLY}`);
+  return invoke<StudyState>("compound_select", { id });
+}
+
+export async function renameCompound(id: string, label: string): Promise<StudyState> {
+  if (!isTauriRuntime()) throw new Error(`Renaming ${DESKTOP_ONLY}`);
+  return invoke<StudyState>("compound_rename", { id, label });
+}
+
+export async function duplicateCompound(id: string): Promise<StudyState> {
+  if (!isTauriRuntime()) throw new Error(`Duplicating ${DESKTOP_ONLY}`);
+  return invoke<StudyState>("compound_duplicate", { id });
+}
+
+export async function deleteCompound(id: string): Promise<StudyState> {
+  if (!isTauriRuntime()) throw new Error(`Deleting ${DESKTOP_ONLY}`);
+  return invoke<StudyState>("compound_delete", { id });
+}
+
+export async function saveStudyDialog(saveAs: boolean): Promise<DialogOutcome<StudyState>> {
+  if (!isTauriRuntime()) throw new Error(`Saving ${DESKTOP_ONLY}`);
+  return invoke<DialogOutcome<StudyState>>("study_save_dialog", { saveAs });
+}
+
+export async function openStudyDialog(): Promise<DialogOutcome<StudyState>> {
+  if (!isTauriRuntime()) throw new Error(`Opening studies ${DESKTOP_ONLY}`);
+  return invoke<DialogOutcome<StudyState>>("study_open_dialog");
+}
+
+export type ExportFormat = "pdf" | "svg" | "png";
+
+export async function exportStructureDialog(format: ExportFormat): Promise<DialogOutcome<ActionReceipt>> {
+  if (!isTauriRuntime()) throw new Error(`Export ${DESKTOP_ONLY}`);
+  return invoke<DialogOutcome<ActionReceipt>>("export_structure_dialog", { format });
+}
+
+export interface BrukerExperiment {
+  readonly id: string;
+  readonly label: string;
+  readonly path: string;
+  readonly nucleus: string;
+}
+
+/** Smart Bruker import: the opened experiment (flattened) + every experiment discovered. */
+export type BrukerImport = SpectraLoadedDto & {
+  readonly experiments?: readonly BrukerExperiment[];
+};
+
+/** Native picker: `folder` = folder dialog, otherwise a .zip / fid / acqus / 1r file dialog. */
+export async function pickBrukerDialog(folder: boolean): Promise<DialogOutcome<BrukerImport>> {
+  if (!isTauriRuntime()) throw new Error(`Opening Bruker data ${DESKTOP_ONLY}`);
+  return invoke<DialogOutcome<BrukerImport>>("spectra_pick_bruker_folder", { folder });
+}
+
+/** Smart import of a dropped Finder path (expno, fid, pdata/1/1r, parent folder, .zip). */
+export async function importBrukerPath(path: string): Promise<BrukerImport> {
+  if (!isTauriRuntime()) throw new Error(`Importing Bruker data ${DESKTOP_ONLY}`);
+  return invoke<BrukerImport>("spectra_import_path", { path });
 }

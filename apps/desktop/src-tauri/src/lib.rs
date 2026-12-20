@@ -1,5 +1,10 @@
 pub mod backend;
+pub mod bruker_import;
 pub mod commands;
+pub mod dialogs;
+pub mod draw_ops;
+#[cfg(test)]
+mod draw_tests;
 pub mod ipc_wire;
 pub mod linux_guard;
 pub mod macos_promotion;
@@ -34,10 +39,19 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 .build()?;
 
             let file_menu = SubmenuBuilder::new(app, "File")
-                .text("file.open", "Open .chem / .chemz...")
-                .text("file.save", "Save Study")
+                .text("file.new_compound", "New Compound  (⌘N)")
+                .text("file.new", "New Blank Canvas")
                 .separator()
-                .text("file.import_bruker", "Import Bruker 1D Folder...")
+                .text("file.open", "Open Study…  (⌘O)")
+                .text("file.save", "Save Study  (⌘S)")
+                .text("file.save_as", "Save Study As…  (⇧⌘S)")
+                .separator()
+                .text("file.export_pdf", "Export Structure as PDF 1.4…")
+                .text("file.export_svg", "Export Structure as SVG…")
+                .text("file.export_png", "Export Structure as 600-DPI PNG…")
+                .separator()
+                .text("file.import_bruker", "Import Bruker 1D Folder…")
+                .text("file.import_bruker_file", "Import Zipped Bruker Data / File…")
                 .build()?;
 
             let edit_menu = SubmenuBuilder::new(app, "Edit")
@@ -58,6 +72,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 .text("view.mode_assign", "Assign Preview")
                 .separator()
                 .text("view.print_preview", "Toggle Print Preview Lock")
+                .text("view.toggle_theme", "Toggle Dark / Light Appearance")
                 .build()?;
 
             let menu = MenuBuilder::new(app)
@@ -79,8 +94,9 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 }
             }
 
-            // Lazy-load libchem_rdkit on demand via `chem_rdkit_bridge::bridge()` OnceLock
-            // (zero startup latency & zero idle RSS overhead until the user invokes RDKit/SMILES).
+            // Warm libchem_rdkit on a background worker AFTER window setup (never blocks first paint),
+            // so live SMILES / InChIKey are ready by the user's first structure edit.
+            let _rdkit_warmup = chem_rdkit_bridge::init_in_background();
 
             if smoke_exit {
                 let setup_ms = launched_at.elapsed().as_secs_f64() * 1000.0;
@@ -106,6 +122,9 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::draw_set_style,
             commands::draw_load_smiles,
             commands::draw_apply_action,
+            commands::draw_apply_edit,
+            commands::draw_preview_edit,
+            commands::draw_refresh_properties,
             commands::clipboard_copy,
             commands::document_save,
             commands::document_open,
@@ -114,6 +133,17 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::spectra_update_recipe,
             commands::spectra_auto_phase,
             commands::drag_phase_frame,
+            commands::study_state,
+            commands::compound_new,
+            commands::compound_select,
+            commands::compound_rename,
+            commands::compound_duplicate,
+            commands::compound_delete,
+            dialogs::study_save_dialog,
+            dialogs::study_open_dialog,
+            dialogs::export_structure_dialog,
+            dialogs::spectra_pick_bruker_folder,
+            commands::spectra_import_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BondSmith Tauri application");

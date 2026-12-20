@@ -162,10 +162,12 @@ impl MinMaxPyramid {
         out_min_max: &mut [f32],
     ) -> (f32, f32) {
         let num_bins = out_min_max.len() / 2;
+        // Clamp `k_end` BEFORE the emptiness check: with `k_start > base_len` the unclamped
+        // check passed and `k_end - k_start` underflowed (debug panic / release garbage bins).
+        let k_end = k_end.min(self.base_len);
         if self.base_len == 0 || num_bins == 0 || k_start >= k_end {
             return (0.0, 0.0);
         }
-        let k_end = k_end.min(self.base_len);
         let span = k_end - k_start;
         let pts_per_bin = span / num_bins;
         if pts_per_bin < 4 || self.levels.is_empty() {
@@ -321,6 +323,20 @@ fn hash_stage(parent: &[u8; 32], tag: &[u8], payload: &[u8]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Upper bound on the 1D zero-fill size (`SI`): `2^26` complex points (1 GiB of `Complex64`),
+/// far above any real 1D acquisition (TopSpin 1D `SI` tops out at a few million points).
+const MAX_SI_POINTS: usize = 1 << 26;
+
+/// `true` for 13C polarization-transfer experiments (DEPT-45/90/135, INEPT): the deuterated
+/// solvent carbon carries no protons and is absent from these spectra, so solvent
+/// auto-referencing can only lock onto an analyte peak. On the BMRB corpus that silently
+/// shifted DEPT ppm axes by up to 2.5 ppm.
+fn solvent_carbon_invisible(nucleus: &str, pulprog: &str) -> bool {
+    let nuc = nucleus.trim().trim_matches(['<', '>']).to_ascii_uppercase();
+    let p = pulprog.trim().to_ascii_lowercase();
+    matches!(nuc.as_str(), "13C" | "C13") && (p.contains("dept") || p.contains("inept"))
+}
+
 fn next_pow2_min(n: usize) -> usize {
     n.max(1).next_power_of_two()
 }
@@ -353,10 +369,16 @@ impl Pipeline1D {
             return Err(NmrDspError::EmptyInput { what: "fid" });
         }
         let acq = &exp.acqus;
-        if acq.sw_hz <= 0.0 || acq.bf1 <= 0.0 {
+        // `f64::from_str` accepts `nan`/`inf`, so a corrupted acqus can carry non-finite values
+        // that a plain `<= 0.0` check lets through (NaN compares false) -> NaN ppm axis.
+        let positive_finite = |v: f64| v.is_finite() && v > 0.0;
+        if !positive_finite(acq.sw_hz) || !positive_finite(acq.bf1) {
             return Err(NmrDspError::InvalidParameter {
                 param: "SW_h/BF1",
-                reason: format!("must be > 0 (got sw_hz={}, bf1={})", acq.sw_hz, acq.bf1),
+                reason: format!(
+                    "must be finite and > 0 (got sw_hz={}, bf1={})",
+                    acq.sw_hz, acq.bf1
+                ),
             });
         }
 
@@ -366,6 +388,14 @@ impl Pipeline1D {
             let (left, _) = acq.raw_ppm_limits();
             (left, acq.sw_hz, acq.bf1)
         };
+        if !positive_finite(sw_hz) || !positive_finite(sf_mhz) || !init_offset_ppm.is_finite() {
+            return Err(NmrDspError::InvalidParameter {
+                param: "SW_p/SF/OFFSET",
+                reason: format!(
+                    "must be finite (SW_p, SF > 0) (got sw_hz={sw_hz}, sf_mhz={sf_mhz}, offset_ppm={init_offset_ppm})"
+                ),
+            });
+        }
         let sw_ppm = sw_hz / sf_mhz;
 
         let raw_blake3 = hash_fid(fid_slice);
@@ -418,6 +448,14 @@ impl Pipeline1D {
             .zero_fill_size
             .or_else(|| exp.procs().map(|p| p.si))
             .unwrap_or_else(|| next_pow2_min(td_cleaned.len().saturating_mul(2)));
+        // `SI` comes from an untrusted `procs` file (or the recipe): `0` yields an empty spectrum
+        // and a hostile `SI = 2^40` aborts the process on allocation failure.
+        if si == 0 || si > MAX_SI_POINTS {
+            return Err(NmrDspError::InvalidParameter {
+                param: "SI",
+                reason: format!("zero-fill size must be in 1..={MAX_SI_POINTS} (got {si})"),
+            });
+        }
         let mut freq_params = Vec::with_capacity(32);
         freq_params.extend_from_slice(&(si as u64).to_le_bytes());
         freq_params.extend_from_slice(&acq.sw_hz.to_le_bytes());
@@ -493,7 +531,9 @@ impl Pipeline1D {
 
         // Stage 5: Solvent auto-referencing (Fulmer 2010 / Gottlieb 1997)
         let mut offset_ppm = init_offset_ppm;
-        let solvent_ref = if recipe.auto_reference {
+        let do_reference =
+            recipe.auto_reference && !solvent_carbon_invisible(&acq.nuc1, &acq.pulprog);
+        let solvent_ref = if do_reference {
             let sr = auto_reference_solvent(
                 &real,
                 offset_ppm,

@@ -12,6 +12,7 @@
 #include <GraphMol/CIPLabeler/CIPLabeler.h>
 #include <GraphMol/Chirality.h>
 #include <GraphMol/CoordGen.h>
+#include <GraphMol/Depictor/RDDepictor.h>
 #include <GraphMol/Descriptors/MolDescriptors.h>
 #include <GraphMol/FileParsers/FileParsers.h>
 #include <GraphMol/FileParsers/FileWriters.h>
@@ -26,6 +27,7 @@
 #include <RDGeneral/versions.h>
 #include <boost/version.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -256,13 +258,43 @@ std::unique_ptr<RDKit::RWMol> parse_molblock(const char *molblock) {
   });
 }
 
-void coordgen_layout(RDKit::RWMol &mol) {
-  RDKit::CoordGen::CoordGenParams params;  // Schrodinger CoordGen (BSD-3)
+// CoordGen's macrocycle builder runs effectively forever on large saturated rings:
+// measured on Release_2026_03_6, plain C31..C36 rings take 0.3-1.6 s and every plain
+// C37..C120 ring (and C40 with one or two substituents) never returns. Because the call
+// holds g_coordgen_mutex, one such input would also block every later layout request in
+// the process. Molecules whose largest SSSR ring has more than this many atoms are laid
+// out with RDKit's own depictor instead, which handles them in milliseconds.
+constexpr size_t kMaxCoordGenRingSize = 32;
+
+size_t largest_sssr_ring(RDKit::RWMol &mol) {
+  if (!mol.getRingInfo()->isInitialized()) RDKit::MolOps::findSSSR(mol);
+  size_t largest = 0;
+  for (const auto &ring : mol.getRingInfo()->atomRings()) {
+    largest = std::max(largest, ring.size());
+  }
+  return largest;
+}
+
+enum class LayoutEngine { CoordGen, RdkitDepictor };
+
+LayoutEngine coordgen_layout(RDKit::RWMol &mol) {
+  const LayoutEngine engine = largest_sssr_ring(mol) > kMaxCoordGenRingSize
+                                  ? LayoutEngine::RdkitDepictor
+                                  : LayoutEngine::CoordGen;
   std::lock_guard<std::mutex> lock(g_coordgen_mutex);
   mol.clearConformers();
-  RDKit::CoordGen::addCoords(mol, &params);
+  if (engine == LayoutEngine::CoordGen) {
+    RDKit::CoordGen::CoordGenParams params;  // Schrodinger CoordGen (BSD-3)
+    RDKit::CoordGen::addCoords(mol, &params);
+  } else {
+    RDDepict::Compute2DCoordParameters dp;
+    dp.canonOrient = true;
+    dp.clearConfs = true;
+    dp.forceRDKit = true;  // never re-enter CoordGen via RDDepict::preferCoordGen
+    RDDepict::compute2DCoords(mol, dp);
+  }
   if (mol.getNumConformers() == 0) {
-    throw BridgeError(CHEM_BRIDGE_ERR_INTERNAL, "CoordGen produced no conformer");
+    throw BridgeError(CHEM_BRIDGE_ERR_INTERNAL, "2D layout produced no conformer");
   }
   // CoordGen can yield NaN/Inf coordinates on 0-heavy-atom hydrogen-only species
   // (e.g. `[HH]` PubChem CID 783, `[H+]` CID 1038). Replace any non-finite
@@ -281,6 +313,7 @@ void coordgen_layout(RDKit::RWMol &mol) {
       conf.setAtomPos(i, RDGeom::Point3D(1.5 * static_cast<double>(i), 0.0, 0.0));
     }
   }
+  return engine;
 }
 
 void rewedge(RDKit::RWMol &mol) {
@@ -297,7 +330,11 @@ void rewedge(RDKit::RWMol &mol) {
   RDKit::Chirality::wedgeMolBonds(mol, &mol.getConformer());
 }
 
-enum class Layout { CoordGen, Input };
+enum class Layout { CoordGen, RdkitDepictor, Input };
+
+Layout layout_of(LayoutEngine e) {
+  return e == LayoutEngine::CoordGen ? Layout::CoordGen : Layout::RdkitDepictor;
+}
 
 struct InchiResult {
   std::string inchi;
@@ -347,7 +384,9 @@ std::string molecule_json(RDKit::RWMol &mol, Layout layout,
   out.reserve(4096 + 256 * kek.getNumAtoms());
   JsonObj top(out);
   top.num("abi", CHEM_BRIDGE_ABI_VERSION);
-  top.str("layout", layout == Layout::CoordGen ? "coordgen" : "input");
+  top.str("layout", layout == Layout::CoordGen        ? "coordgen"
+                    : layout == Layout::RdkitDepictor ? "rdkit_depictor"
+                                                      : "input");
   top.str("canonical_smiles", can_smiles);
   top.opt_str("inchi", inchi_res.inchi);
   top.opt_str("inchikey", inchi_res.inchikey);
@@ -525,9 +564,9 @@ CHEM_BRIDGE_API int32_t chem_bridge_from_smiles_json(const char *smiles, char **
   const int32_t st = guarded(out_err, [&] {
     auto mol = parse_smiles(smiles);
     const InchiResult pre_inchi = compute_inchi(*mol);
-    coordgen_layout(*mol);
+    const LayoutEngine engine = coordgen_layout(*mol);
     rewedge(*mol);
-    json = molecule_json(*mol, Layout::CoordGen, &pre_inchi);
+    json = molecule_json(*mol, layout_of(engine), &pre_inchi);
   });
   if (st != CHEM_BRIDGE_OK) return st;
   return emit_json(out_json, out_err, json);
@@ -542,9 +581,9 @@ CHEM_BRIDGE_API int32_t chem_bridge_clean_2d_molblock(const char *molblock, char
     // Stereo has already been perceived from the input wedges/coordinates by the
     // parser and lives in the chiral tags / bond stereo; only geometry is replaced.
     const InchiResult pre_inchi = compute_inchi(*mol);
-    coordgen_layout(*mol);
+    const LayoutEngine engine = coordgen_layout(*mol);
     rewedge(*mol);
-    json = molecule_json(*mol, Layout::CoordGen, &pre_inchi);
+    json = molecule_json(*mol, layout_of(engine), &pre_inchi);
   });
   if (st != CHEM_BRIDGE_OK) return st;
   return emit_json(out_json, out_err, json);
@@ -577,7 +616,7 @@ CHEM_BRIDGE_API int32_t chem_bridge_smiles_coords_f32(const char *smiles, uint8_
   *out_len = 0;
   return guarded(out_err, [&] {
     auto mol = parse_smiles(smiles);
-    coordgen_layout(*mol);
+    (void)coordgen_layout(*mol);
     const auto &conf = mol->getConformer();
     const size_t n = mol->getNumAtoms();
     const size_t bytes = n * 2 * sizeof(float);

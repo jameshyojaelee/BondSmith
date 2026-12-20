@@ -1,11 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   fetchSpectraFrameBinary,
-  isTauriRuntime,
   type SpectraFrameRequest,
 } from "../ipc/client";
 import type { DecodedNmrEnvelope } from "../ipc/wire";
+import { canvasPalette, type ResolvedTheme } from "../theme";
 import { DemandScheduler, type SchedulerTelemetry } from "./scheduler";
 import { attachSpectraTrackpadNormalizer } from "./trackpad";
 
@@ -41,12 +40,19 @@ export interface SpectraState {
 export interface SpectraCanvasProps {
   readonly state: SpectraState;
   readonly printPreviewLock: boolean;
+  readonly theme: ResolvedTheme;
   readonly onUpdateState: (patch: Partial<SpectraState>) => void;
   readonly onCommitPhase: (ph0Deg: number, ph1Deg: number) => void;
+  /** Same handler as the Inspector arPLS toggle (always reaches `spectra_update_recipe`). */
+  readonly onToggleBaseline: (enabled: boolean) => void;
+  readonly onCommitLambda: (log10Lambda: number) => void;
   readonly onAutoPhase: () => void;
   readonly onSolventLockRef: () => void;
   readonly onFullSpectrum: () => void;
-  readonly onDropBrukerFolder: (folderPath: string) => void;
+  /** Native folder picker (expno, sample folder with several expnos). */
+  readonly onPickBrukerFolder: () => void;
+  /** Native file picker (.zip of a Bruker folder, or fid / acqus / 1r inside one). */
+  readonly onPickBrukerFile: () => void;
   readonly onTelemetry: (telemetry: SchedulerTelemetry) => void;
   readonly onRustFrameTiming: (ipcMs: number, byteLength: number) => void;
   readonly onCursorPpm: (ppm: number | null) => void;
@@ -55,17 +61,22 @@ export interface SpectraCanvasProps {
 const PAD_LEFT = 18;
 const PAD_RIGHT = 18;
 const PAD_TOP = 26;
-const PAD_BOTTOM = 38;
+// Room below the ppm axis for the floating quick-action pill bar (never covers tick labels).
+const PAD_BOTTOM = 72;
 
 export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   state,
   printPreviewLock,
+  theme,
   onUpdateState,
   onCommitPhase,
+  onToggleBaseline,
+  onCommitLambda,
   onAutoPhase,
   onSolventLockRef,
   onFullSpectrum,
-  onDropBrukerFolder,
+  onPickBrukerFolder,
+  onPickBrukerFile,
   onTelemetry,
   onRustFrameTiming,
   onCursorPpm,
@@ -78,6 +89,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   stateRef.current = state;
   const printLockRef = useRef<boolean>(printPreviewLock);
   printLockRef.current = printPreviewLock;
+  const themeRef = useRef<ResolvedTheme>(theme);
+  themeRef.current = theme;
 
   const envelopeRef = useRef<DecodedNmrEnvelope | null>(null);
   const cursorPxRef = useRef<{ x: number; y: number } | null>(null);
@@ -95,7 +108,6 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
   const [lastIpcMs, setLastIpcMs] = useState<number>(0);
   const [lastPayloadBytes, setLastPayloadBytes] = useState<number>(0);
-  const [isDragOver, setIsDragOver] = useState<boolean>(false);
 
   const callbacksRef = useRef({
     onUpdateState,
@@ -103,7 +115,6 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onTelemetry,
     onRustFrameTiming,
     onCursorPpm,
-    onDropBrukerFolder,
   });
   callbacksRef.current = {
     onUpdateState,
@@ -111,7 +122,6 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onTelemetry,
     onRustFrameTiming,
     onCursorPpm,
-    onDropBrukerFolder,
   };
 
   const requestBinaryFrame = useRef<() => void>(() => {});
@@ -184,33 +194,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   // Redraw locally without IPC on Y-scale / overlay toggles
   useEffect(() => {
     schedulerRef.current?.markDirty();
-  }, [state.yScale, state.crosshairEnabled, state.boxZoomActive, printPreviewLock]);
-
-  // Native Tauri folder drag-and-drop for Bruker 1D FID folders
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | null = null;
-    void getCurrentWindow()
-      .onDragDropEvent((event) => {
-        if (event.payload.type === "over") {
-          setIsDragOver(true);
-        } else if (event.payload.type === "leave") {
-          setIsDragOver(false);
-        } else if (event.payload.type === "drop") {
-          setIsDragOver(false);
-          const first = event.payload.paths[0];
-          if (first) {
-            callbacksRef.current.onDropBrukerFolder(first);
-          }
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      });
-    return () => {
-      unlisten?.();
-    };
-  }, []);
+  }, [state.yScale, state.crosshairEnabled, state.boxZoomActive, state.activeHud, printPreviewLock, theme]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -248,6 +232,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       const s = stateRef.current;
       const isPrint = printLockRef.current;
+      const pal = canvasPalette(themeRef.current);
       const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
       const plotH = Math.max(1, cssH - PAD_TOP - PAD_BOTTOM);
 
@@ -258,7 +243,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      ctx.fillStyle = isPrint ? "#FFFFFF" : "#FCFDFE";
+      ctx.fillStyle = isPrint ? "#FFFFFF" : pal.paper;
       ctx.fillRect(0, 0, cssW, cssH);
 
       const ppmL = env?.ppmLeft ?? s.ppmLeft;
@@ -280,7 +265,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         if (x < PAD_LEFT - 1 || x > cssW - PAD_RIGHT + 1) continue;
 
         if (!isPrint) {
-          ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+          ctx.strokeStyle = pal.grid;
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(x, PAD_TOP);
@@ -288,34 +273,34 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.stroke();
         }
 
-        ctx.strokeStyle = isPrint ? "#000000" : "#64748B";
+        ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(x, cssH - PAD_BOTTOM);
         ctx.lineTo(x, cssH - PAD_BOTTOM + 5);
         ctx.stroke();
 
-        ctx.fillStyle = isPrint ? "#000000" : "#475569";
+        ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
         const decimals = niceStep < 0.1 ? 2 : niceStep < 1 ? 1 : 0;
         ctx.fillText(tick.toFixed(decimals), x, cssH - PAD_BOTTOM + 8);
       }
 
-      ctx.strokeStyle = isPrint ? "#000000" : "#94A3B8";
+      ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(PAD_LEFT, cssH - PAD_BOTTOM);
       ctx.lineTo(cssW - PAD_RIGHT, cssH - PAD_BOTTOM);
       ctx.stroke();
 
-      ctx.fillStyle = isPrint ? "#000000" : "#64748B";
+      ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
       ctx.textAlign = "right";
-      ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, cssH - 14);
+      ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, cssH - PAD_BOTTOM + 26);
 
       if (s.activeHud === "phase" && !isPrint) {
         const pivotX = ppmToX(s.pivotPpm, cssW, ppmL, ppmR);
         if (pivotX >= PAD_LEFT && pivotX <= cssW - PAD_RIGHT) {
           ctx.save();
-          ctx.strokeStyle = "rgba(217, 119, 6, 0.72)";
+          ctx.strokeStyle = pal.accent;
           ctx.setLineDash([4, 4]);
           ctx.lineWidth = 1.25;
           ctx.beginPath();
@@ -337,7 +322,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         ctx.rect(PAD_LEFT, PAD_TOP, plotW, plotH);
         ctx.clip();
 
-        ctx.strokeStyle = isPrint ? "#000000" : "#0F4C5C";
+        ctx.strokeStyle = isPrint ? "#000000" : pal.trace;
         ctx.lineWidth = isPrint ? 0.9 : 1.15;
         ctx.lineJoin = "bevel";
         ctx.beginPath();
@@ -363,9 +348,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (boxZoomDragRef.current) {
         const xA = Math.min(boxZoomDragRef.current.startX, boxZoomDragRef.current.currentX);
         const xB = Math.max(boxZoomDragRef.current.startX, boxZoomDragRef.current.currentX);
-        ctx.fillStyle = "rgba(15, 118, 110, 0.14)";
+        ctx.fillStyle = pal.accentFaint;
         ctx.fillRect(xA, PAD_TOP, xB - xA, plotH);
-        ctx.strokeStyle = "#0F766E";
+        ctx.strokeStyle = pal.accent;
         ctx.lineWidth = 1.25;
         ctx.strokeRect(xA, PAD_TOP, xB - xA, plotH);
       }
@@ -374,7 +359,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const { x, y } = cursorPxRef.current;
         if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= PAD_TOP && y <= cssH - PAD_BOTTOM) {
           ctx.save();
-          ctx.strokeStyle = "rgba(15, 23, 42, 0.32)";
+          ctx.strokeStyle = pal.axis;
           ctx.setLineDash([3, 3]);
           ctx.lineWidth = 1;
           ctx.beginPath();
@@ -383,6 +368,18 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.moveTo(PAD_LEFT, y);
           ctx.lineTo(cssW - PAD_RIGHT, y);
           ctx.stroke();
+          ctx.setLineDash([]);
+          // Crosshair ppm readout pill
+          const ppmHere = ppmL - ((x - PAD_LEFT) / plotW) * (ppmL - ppmR);
+          const label = `δ ${ppmHere.toFixed(3)} ppm`;
+          const lx = Math.min(x + 8, cssW - PAD_RIGHT - 96);
+          ctx.fillStyle = pal.pillBg;
+          ctx.fillRect(lx, PAD_TOP + 4, 92, 17);
+          ctx.fillStyle = pal.pillText;
+          ctx.font = '600 10.5px "JetBrains Mono", monospace';
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, lx + 6, PAD_TOP + 12.5);
           ctx.restore();
         }
       }
@@ -556,26 +553,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     };
   }, []);
 
-  const handleSimulatedDrop = (e: React.DragEvent<HTMLDivElement>): void => {
-    e.preventDefault();
-    setIsDragOver(false);
-    const file = e.dataTransfer.files[0];
-    if (file) {
-      onDropBrukerFolder(file.name);
-    }
-  };
-
   return (
     <div
       ref={containerRef}
-      className={`viewport-stage ${printPreviewLock ? "is-print-lock" : ""} ${isDragOver ? "is-drag-over" : ""}`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setIsDragOver(true);
-      }}
-      onDragLeave={() => setIsDragOver(false)}
-      onDrop={handleSimulatedDrop}
-      aria-label="BondSmith 120Hz 1D NMR Spectra Canvas"
+      className={`viewport-stage ${printPreviewLock ? "is-print-lock" : ""}`}
+      aria-label="BondSmith 1D NMR Spectra Canvas"
     >
       <canvas
         ref={canvasRef}
@@ -595,6 +577,16 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           {state.nucleus} {state.spectrometerMhz.toFixed(1)} MHz · {state.solventName} (
           {state.solventRefPpm.toFixed(2)} ppm · Fulmer 2010)
         </span>
+        {!state.loadedFolder && (
+          <span className="spectra-pill-badge subtle">Synthetic preview</span>
+        )}
+        <span className="spectra-badge-spacer" />
+        <button type="button" className="spectra-import-btn is-primary" onClick={onPickBrukerFolder}>
+          Open Bruker Folder…
+        </button>
+        <button type="button" className="spectra-import-btn" onClick={onPickBrukerFile}>
+          Open ZIP / File…
+        </button>
         {state.digmod === 3 && (
           <span className="spectra-pill-badge subtle">
             baseopt DIGMOD=3 {state.baseoptAlreadyShifted ? "(guard: shifted)" : "(guard: active)"}
@@ -674,7 +666,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           <div className="spectra-floating-hud">
             <div className="hud-header">
               <strong>Baseline · arPLS</strong>
-              <span className="hud-hint">O(N) pentadiagonal LDLᵀ</span>
+              <span className="hud-hint">smoothness λ: release slider to apply</span>
               <span className="hud-metric">λ = 10^{state.arplsLog10Lambda.toFixed(1)}</span>
             </div>
             <div className="hud-controls">
@@ -682,7 +674,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 <input
                   type="checkbox"
                   checked={state.arplsEnabled}
-                  onChange={(e) => onUpdateState({ arplsEnabled: e.target.checked })}
+                  onChange={(e) => onToggleBaseline(e.target.checked)}
                 />
                 <span>Enable arPLS</span>
               </label>
@@ -696,6 +688,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   value={state.arplsLog10Lambda}
                   disabled={!state.arplsEnabled}
                   onChange={(e) => onUpdateState({ arplsLog10Lambda: Number(e.target.value) })}
+                  onPointerUp={(e) => onCommitLambda(Number((e.target as HTMLInputElement).value))}
+                  onKeyUp={(e) => onCommitLambda(Number((e.target as HTMLInputElement).value))}
                 />
               </label>
             </div>
@@ -740,11 +734,20 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         </div>
       </div>
 
-      {isDragOver && (
-        <div className="drop-overlay">
-          <div className="drop-overlay-card">
-            <strong>Drop Bruker 1D FID Folder</strong>
-            <span>Sniffs fid + acqus + procs / 1r (with baseopt DIGMOD=3 guard)</span>
+      {!state.loadedFolder && (
+        <div className="spectra-empty-card" role="region" aria-label="Import NMR data">
+          <strong>Import a 1D NMR spectrum</strong>
+          <span>
+            Drop a Bruker experiment folder, a sample folder with several experiments, a zipped folder, or the
+            fid / acqus / pdata/1/1r file anywhere in the window.
+          </span>
+          <div className="spectra-empty-actions">
+            <button type="button" className="primary-btn" onClick={onPickBrukerFolder}>
+              Open Bruker Folder…
+            </button>
+            <button type="button" className="secondary-btn" onClick={onPickBrukerFile}>
+              Open ZIP / File…
+            </button>
           </div>
         </div>
       )}

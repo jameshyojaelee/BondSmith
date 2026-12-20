@@ -17,8 +17,9 @@ use chem_layout::{
     scene_from_molecule_2d,
 };
 use chem_model::{
-    AtomId, BondId, BondOrder, BondStereo, Compound, JournalStyle, SceneAtom, SceneBond,
-    SceneGraph, Study, load_chem_dir, load_chemz, load_styles_dir, save_chem_dir, save_chemz,
+    AtomId, BondId, BondOrder, BondStereo, Compound, DoubleBondOffset, JournalStyle, Point2D,
+    SceneAtom, SceneBond, SceneGraph, Study, load_chem_dir, load_chemz, load_styles_dir,
+    save_chem_dir, save_chemz,
 };
 use chem_render::{render_bundle, render_preview_svg};
 use nmr_dsp::{
@@ -27,6 +28,8 @@ use nmr_dsp::{
 };
 use serde::{Deserialize, Serialize};
 use spectra_io::Bruker1D;
+
+use crate::draw_ops::{self, DrawOp, RingKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompoundPropertiesDto {
@@ -80,6 +83,15 @@ pub struct SpectraLoadedDto {
     pub elapsed_ms: f64,
 }
 
+/// Result of a smart Bruker import: the opened experiment + every experiment discovered.
+#[derive(Debug, Clone, Serialize)]
+pub struct BrukerImportDto {
+    /// Flattened: the JSON is a superset of `SpectraLoadedDto` (older callers keep working).
+    #[serde(flatten)]
+    pub loaded: SpectraLoadedDto,
+    pub experiments: Vec<crate::bruker_import::BrukerExperimentDto>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpectraFrameRequest {
     pub num_bins: u32,
@@ -122,6 +134,112 @@ pub struct ActionReceipt {
     pub elapsed_ms: f64,
 }
 
+/// Receipt for every structure edit: always carries the live, re-derived compound properties.
+#[derive(Debug, Clone, Serialize)]
+pub struct EditReceipt {
+    pub ok: bool,
+    pub message: String,
+    pub elapsed_ms: f64,
+    pub atoms: usize,
+    pub bonds: usize,
+    pub properties: CompoundPropertiesDto,
+}
+
+/// One ghost bond segment in display space (`pt`, Y-down). `stereo`: 0 none, 1 solid, 2 hashed.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct PreviewBond {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub order: u8,
+    pub stereo: u8,
+}
+
+/// Exact dry-run result of a [`DrawOp`] (Rust single source of truth for Layer-1 ghosts).
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct EditPreviewDto {
+    pub added: Vec<PreviewBond>,
+    pub removed: Vec<PreviewBond>,
+    pub new_atoms: Vec<[f64; 2]>,
+    pub removed_atoms: Vec<[f64; 2]>,
+    pub message: String,
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
+}
+
+fn preview_bond(g: &SceneGraph, b: &SceneBond) -> Option<PreviewBond> {
+    let p = g.atom(b.begin)?.position;
+    let q = g.atom(b.end)?.position;
+    Some(PreviewBond {
+        x1: p.x,
+        y1: -p.y,
+        x2: q.x,
+        y2: -q.y,
+        order: match b.order {
+            BondOrder::Single => 1,
+            BondOrder::Double => 2,
+            BondOrder::Triple => 3,
+            BondOrder::Quadruple => 4,
+            BondOrder::Aromatic => 5,
+        },
+        stereo: match b.stereo {
+            BondStereo::SolidWedge => 1,
+            BondStereo::HashedWedge => 2,
+            _ => 0,
+        },
+    })
+}
+
+/// Bonds/atoms added, changed (order, stereo, geometry), or removed between two scenes.
+fn diff_scenes(old: &SceneGraph, new: &SceneGraph, message: String) -> EditPreviewDto {
+    let mut out = EditPreviewDto {
+        message,
+        ..EditPreviewDto::default()
+    };
+    for b in &new.bonds {
+        let changed = match old.bond(b.id) {
+            None => true,
+            Some(ob) => {
+                ob.order != b.order
+                    || ob.stereo != b.stereo
+                    || ob.begin != b.begin
+                    || ob.end != b.end
+                    || old.atom(b.begin).map(|a| a.position) != new.atom(b.begin).map(|a| a.position)
+                    || old.atom(b.end).map(|a| a.position) != new.atom(b.end).map(|a| a.position)
+            }
+        };
+        if changed {
+            if let Some(pb) = preview_bond(new, b) {
+                out.added.push(pb);
+            }
+        }
+    }
+    for b in &old.bonds {
+        if new.bond(b.id).is_none() {
+            if let Some(pb) = preview_bond(old, b) {
+                out.removed.push(pb);
+            }
+        }
+    }
+    for a in &new.atoms {
+        if old.atom(a.id).is_none() {
+            out.new_atoms.push([a.position.x, -a.position.y]);
+        }
+    }
+    for a in &old.atoms {
+        if new.atom(a.id).is_none() {
+            out.removed_atoms.push([a.position.x, -a.position.y]);
+        }
+    }
+    out
+}
+
 pub struct LoadedBrukerSession {
     pub path: PathBuf,
     pub name: String,
@@ -150,6 +268,42 @@ pub struct EngineCore {
     pub active_copy_profile: String,
     pub pipeline: Pipeline1D,
     pub bruker: Option<LoadedBrukerSession>,
+    /// Every compound of the open study. The ACTIVE slot's scene / history / properties live in
+    /// `scene`, `undo_stack`, `redo_stack`, `properties` (its slot only keeps id + label).
+    pub slots: Vec<CompoundSlot>,
+    pub active_slot: usize,
+    /// Where `Save` (`⌘S`) writes without asking; `None` until the first Save As / Open.
+    pub document_path: Option<PathBuf>,
+}
+
+/// One compound of a multi-compound study.
+#[derive(Debug, Clone)]
+pub struct CompoundSlot {
+    pub id: String,
+    pub label: String,
+    pub scene: SceneGraph,
+    pub undo: Vec<SceneGraph>,
+    pub redo: Vec<SceneGraph>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompoundSummaryDto {
+    pub id: String,
+    pub label: String,
+    pub formula: String,
+    pub atoms: usize,
+    pub active: bool,
+}
+
+/// Full study snapshot for the Study drawer / title bar after any study-level change.
+#[derive(Debug, Clone, Serialize)]
+pub struct StudyStateDto {
+    pub document_name: String,
+    pub document_path: Option<String>,
+    pub active_id: String,
+    pub compounds: Vec<CompoundSummaryDto>,
+    pub properties: CompoundPropertiesDto,
+    pub message: String,
 }
 
 impl std::fmt::Debug for EngineCore {
@@ -247,6 +401,10 @@ fn load_canonical_styles() -> BTreeMap<String, JournalStyle> {
 }
 
 /// Pure-Rust default acetylsalicylic acid `SceneGraph` (zero RDKit latency at startup).
+///
+/// Scene coordinates are molfile Y-up. The carboxylic acid (C3) and the acetate ester oxygen (C2)
+/// sit on ADJACENT ring carbons (ortho, 2-acetoxybenzoic acid); verified against RDKit's InChIKey
+/// `BSYNRYMUTXBXSQ-UHFFFAOYSA-N` in `default_scene_is_true_ortho_aspirin`.
 pub fn build_default_aspirin_scene(style: &JournalStyle) -> SceneGraph {
     let r = style.geometry.fixed_bond_length_pt;
     let dx = r * (30.0_f64.to_radians().cos());
@@ -254,41 +412,24 @@ pub fn build_default_aspirin_scene(style: &JournalStyle) -> SceneGraph {
 
     let mut g = SceneGraph::new(&style.id);
 
-    let ring = [
+    let atoms = [
         (1, "C", 0.0, -r, 1),
         (2, "C", dx, -dy, 0),
-        (3, "C", dx, dy, 1),
+        (3, "C", dx, dy, 0),
         (4, "C", 0.0, r, 1),
         (5, "C", -dx, dy, 1),
-        (6, "C", -dx, -dy, 0),
+        (6, "C", -dx, -dy, 1),
+        // -COOH on C3
+        (7, "C", 2.0 * dx, r, 0),
+        (8, "O", 2.0 * dx, 2.0 * r, 0),
+        (9, "O", 3.0 * dx, dy, 1),
+        // -O-C(=O)-CH3 on C2 (ortho)
+        (10, "O", 2.0 * dx, -r, 0),
+        (11, "C", 2.0 * dx, -2.0 * r, 0),
+        (12, "O", dx, -2.0 * r - dy, 0),
+        (13, "C", 3.0 * dx, -2.0 * r - dy, 3),
     ];
-    for (id, el, x, y, ih) in ring {
-        let mut a = SceneAtom::new(AtomId(id), el, x, y);
-        a.implicit_h = ih;
-        g.atoms.push(a);
-    }
-
-    // Carboxylic acid substituent (-COOH) on C6
-    let c_acid = (-2.0 * dx, -2.0 * dy);
-    let o_acid_dbl = (-2.0 * dx, -2.0 * dy - r);
-    let o_acid_oh = (-3.0 * dx, -dy);
-
-    // Ester substituent (-O-C(=O)-CH3) on C2
-    let o_ester = (2.0 * dx, -2.0 * dy);
-    let c_acyl = (3.0 * dx, -dy);
-    let o_acyl = (3.0 * dx, dy);
-    let c_me = (4.0 * dx, -2.0 * dy);
-
-    let extras = [
-        (7, "C", c_acid.0, c_acid.1, 0),
-        (8, "O", o_acid_dbl.0, o_acid_dbl.1, 0),
-        (9, "O", o_acid_oh.0, o_acid_oh.1, 1),
-        (10, "O", o_ester.0, o_ester.1, 0),
-        (11, "C", c_acyl.0, c_acyl.1, 0),
-        (12, "O", o_acyl.0, o_acyl.1, 0),
-        (13, "C", c_me.0, c_me.1, 3),
-    ];
-    for (id, el, x, y, ih) in extras {
+    for (id, el, x, y, ih) in atoms {
         let mut a = SceneAtom::new(AtomId(id), el, x, y);
         a.implicit_h = ih;
         g.atoms.push(a);
@@ -301,7 +442,7 @@ pub fn build_default_aspirin_scene(style: &JournalStyle) -> SceneGraph {
         (4, 4, 5, BondOrder::Single),
         (5, 5, 6, BondOrder::Double),
         (6, 6, 1, BondOrder::Single),
-        (7, 6, 7, BondOrder::Single),
+        (7, 3, 7, BondOrder::Single),
         (8, 7, 8, BondOrder::Double),
         (9, 7, 9, BondOrder::Single),
         (10, 2, 10, BondOrder::Single),
@@ -354,6 +495,15 @@ impl EngineCore {
             active_copy_profile: "universal_mac_pdf14".into(),
             pipeline: Pipeline1D::new(),
             bruker: None,
+            slots: vec![CompoundSlot {
+                id: "cmpd_001".into(),
+                label: "Acetylsalicylic Acid (1a)".into(),
+                scene: SceneGraph::new("acs_journal_14_4pt"),
+                undo: Vec::new(),
+                redo: Vec::new(),
+            }],
+            active_slot: 0,
+            document_path: None,
         }
     }
 
@@ -452,7 +602,7 @@ impl EngineCore {
 
         let dto = CompoundPropertiesDto {
             compound_id: self.properties.compound_id.clone(),
-            label: format!("{} (RDKit 2D)", props.hill_formula),
+            label: self.properties.label.clone(),
             smiles: props.canonical_smiles,
             formula: props.hill_formula,
             ciaaw_mw: props.average_mw,
@@ -477,298 +627,537 @@ impl EngineCore {
         self.redo_stack.clear();
     }
 
-    /// Applies real Draw mutations (hover element, bond order/stereo flip, sprout, undo/redo, CoordGen cleanup).
+    fn bond_len(&self) -> f64 {
+        self.active_style().geometry.fixed_bond_length_pt
+    }
+
+    fn receipt(&self, ok: bool, message: String, started: Instant) -> EditReceipt {
+        EditReceipt {
+            ok,
+            message,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            atoms: self.scene.atoms.len(),
+            bonds: self.scene.bonds.len(),
+            properties: self.properties.clone(),
+        }
+    }
+
+    /// Validates `next`, pushes exactly ONE undo snapshot, swaps it in, and re-syncs properties.
+    fn commit_scene(
+        &mut self,
+        mut next: SceneGraph,
+        message: String,
+        started: Instant,
+    ) -> Result<EditReceipt, String> {
+        draw_ops::prune_dangling(&mut next);
+        draw_ops::recompute_implicit_h(&mut next);
+        next.validate()
+            .map_err(|e| format!("edit rejected (scene validation): {e}"))?;
+        self.push_undo();
+        self.scene = next;
+        self.refresh_properties(false);
+        Ok(self.receipt(true, message, started))
+    }
+
+    /// Applies one structured interactive edit to a scene copy (no history / property side effects).
+    fn apply_op_to(&self, g: &mut SceneGraph, op: &DrawOp) -> Result<String, String> {
+        let len = self.bond_len();
+        match op {
+            DrawOp::StampRing { ring, x, y } => {
+                let ids = draw_ops::stamp_ring(g, *ring, draw_ops::display_to_scene(*x, *y), len);
+                Ok(format!("Stamped {} ({} atoms)", ring.label(), ids.len()))
+            }
+            DrawOp::RingOnAtom { ring, atom_id } => {
+                let a = draw_ops::resolve_atom(g, atom_id)?;
+                let (_, how) = draw_ops::ring_on_atom(g, *ring, a, len)?;
+                Ok(format!("{} {how} on {a}", capitalize(ring.label())))
+            }
+            DrawOp::FuseRing { ring, bond_id } => {
+                let b = draw_ops::resolve_bond(g, bond_id)?;
+                draw_ops::fuse_ring(g, *ring, b)?;
+                Ok(format!("Fused {} onto {b}", ring.label()))
+            }
+            DrawOp::BondFromAtom {
+                atom_id,
+                preset,
+                angle_deg,
+                to_atom_id,
+            } => {
+                let a = draw_ops::resolve_atom(g, atom_id)?;
+                let to = match to_atom_id {
+                    Some(t) => Some(draw_ops::resolve_atom(g, t)?),
+                    None => None,
+                };
+                draw_ops::bond_from_atom(
+                    g,
+                    a,
+                    *preset,
+                    angle_deg.map(draw_ops::display_angle_to_scene),
+                    to,
+                    len,
+                )
+            }
+            DrawOp::BondAtPoint {
+                x,
+                y,
+                preset,
+                angle_deg,
+            } => {
+                let start = draw_ops::display_to_scene(*x, *y);
+                let a = match g
+                    .atoms
+                    .iter()
+                    .find(|a| (a.position.x - start.x).hypot(a.position.y - start.y) <= len * draw_ops::MERGE_FRACTION)
+                {
+                    Some(existing) => existing.id,
+                    None => {
+                        let id = AtomId(g.atoms.iter().map(|a| a.id.0).max().unwrap_or(0) + 1);
+                        g.atoms.push(SceneAtom::new(id, "C", start.x, start.y));
+                        id
+                    }
+                };
+                let angle = angle_deg.map_or(30.0, draw_ops::display_angle_to_scene);
+                draw_ops::bond_from_atom(g, a, *preset, Some(angle), None, len)
+            }
+            DrawOp::BondClick { bond_id, preset } => {
+                let b = draw_ops::resolve_bond(g, bond_id)?;
+                draw_ops::bond_click(g, b, *preset)
+            }
+            DrawOp::Chain {
+                from_atom_id,
+                x,
+                y,
+                angle_deg,
+                bonds,
+            } => {
+                let from = match from_atom_id {
+                    Some(t) => Some(draw_ops::resolve_atom(g, t)?),
+                    None => None,
+                };
+                let ids = draw_ops::chain(g, from, (*x, *y), *angle_deg, *bonds, len)?;
+                Ok(format!("Drew C{} zig-zag chain", ids.len() - usize::from(from.is_some())))
+            }
+            DrawOp::EraseAtom { atom_id } => {
+                let a = draw_ops::resolve_atom(g, atom_id)?;
+                draw_ops::erase_atom(g, a);
+                Ok(format!("Erased atom {a}"))
+            }
+            DrawOp::EraseBond { bond_id } => {
+                let b = draw_ops::resolve_bond(g, bond_id)?;
+                draw_ops::erase_bond(g, b);
+                Ok(format!("Erased bond {b}"))
+            }
+            DrawOp::DeleteSelection { atom_ids, bond_ids } => {
+                let atoms = atom_ids
+                    .iter()
+                    .map(|s| draw_ops::resolve_atom(g, s))
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+                let bonds = bond_ids
+                    .iter()
+                    .map(|s| draw_ops::resolve_bond(g, s))
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+                if atoms.is_empty() && bonds.is_empty() {
+                    return Err("nothing selected".into());
+                }
+                draw_ops::delete_selection(g, &atoms, &bonds);
+                Ok(format!("Deleted {} atoms, {} bonds", atoms.len(), bonds.len()))
+            }
+            DrawOp::MoveAtoms { atom_ids, dx, dy } => {
+                let atoms = atom_ids
+                    .iter()
+                    .map(|s| draw_ops::resolve_atom(g, s))
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+                if atoms.is_empty() {
+                    return Err("nothing to move".into());
+                }
+                draw_ops::move_atoms(g, &atoms, *dx, *dy);
+                Ok(format!("Moved {} atoms", atoms.len()))
+            }
+            DrawOp::SetLabel {
+                atom_id,
+                x,
+                y,
+                text,
+            } => {
+                let a = match atom_id {
+                    Some(t) => Some(draw_ops::resolve_atom(g, t)?),
+                    None => None,
+                };
+                draw_ops::set_label(g, a, (*x, *y), text, len)
+            }
+            DrawOp::Flip { horizontal } => {
+                draw_ops::flip(g, *horizontal);
+                Ok(if *horizontal {
+                    "Flipped horizontally".into()
+                } else {
+                    "Flipped vertically".into()
+                })
+            }
+            DrawOp::ClearCanvas => {
+                *g = SceneGraph::new(&self.active_style_id);
+                Ok("New blank canvas".into())
+            }
+        }
+    }
+
+    /// Applies one structured edit atomically (1 undo step) and returns live properties.
+    pub fn apply_edit(&mut self, op: &DrawOp) -> Result<EditReceipt, String> {
+        let started = Instant::now();
+        let mut next = self.scene.clone();
+        let message = self.apply_op_to(&mut next, op)?;
+        self.commit_scene(next, message, started)
+    }
+
+    /// Dry-runs `op` on a scene copy and returns the exact bonds it would add / remove (display pt).
+    pub fn preview_edit(&self, op: &DrawOp) -> Result<EditPreviewDto, String> {
+        let mut next = self.scene.clone();
+        let message = self.apply_op_to(&mut next, op)?;
+        draw_ops::prune_dangling(&mut next);
+        Ok(diff_scenes(&self.scene, &next, message))
+    }
+
+    /// Re-derives formula / CIAAW MW / CODATA exact mass / ESI adducts (pure Rust, instant) and,
+    /// when RDKit is loaded (or `force_rdkit`), canonical SMILES + InChIKey + CIP from a V3000 molblock.
+    pub fn refresh_properties(&mut self, force_rdkit: bool) {
+        let flat = draw_ops::flatten_superatoms(&self.scene);
+        let rdkit_loaded = chem_rdkit_bridge::is_loaded();
+        if flat.atoms.is_empty() {
+            self.properties = CompoundPropertiesDto {
+                compound_id: self.properties.compound_id.clone(),
+                label: self.properties.label.clone(),
+                smiles: String::new(),
+                formula: "—".into(),
+                ciaaw_mw: 0.0,
+                codata_exact_mass: 0.0,
+                esi_m_plus_h: 0.0,
+                esi_m_plus_na: 0.0,
+                esi_m_minus_h: 0.0,
+                inchi_key: "—".into(),
+                cip_labels: Vec::new(),
+                active_style_id: self.active_style_id.clone(),
+                rdkit_ready: rdkit_loaded,
+            };
+            return;
+        }
+
+        let (comp, dummies) = draw_ops::composition_of(&flat);
+        let mut formula = comp.hill_formula();
+        let mut avg = comp.average_mass().unwrap_or(0.0);
+        let mut mono = comp.monoisotopic_mass().unwrap_or(0.0);
+        let mut net_charge = comp.net_charge();
+        let mut smiles = String::new();
+        let mut inchi_key = "pending (RDKit warming up)".to_owned();
+        let mut cip_labels = Vec::new();
+        let mut rdkit_ready = false;
+
+        if force_rdkit || rdkit_loaded {
+            match chem_rdkit_bridge::bridge() {
+                Ok(rd) => {
+                    rdkit_ready = true;
+                    match rd.properties_from_molblock(&draw_ops::write_molblock_v3000(&flat)) {
+                        Ok(mol) => {
+                            smiles = mol.canonical_smiles.clone();
+                            inchi_key = mol
+                                .inchikey
+                                .clone()
+                                .unwrap_or_else(|| "N/A (InChI not defined)".into());
+                            cip_labels = mol
+                                .cip_assignments()
+                                .into_iter()
+                                .map(|c| {
+                                    let lbl: String = c.label.into();
+                                    format!("{:?}#{}={lbl}", c.kind, c.index)
+                                })
+                                .collect();
+                            if dummies == 0 {
+                                if let Ok(p) = mol.properties() {
+                                    formula = p.hill_formula;
+                                    avg = p.average_mw;
+                                    mono = p.monoisotopic_mass;
+                                    net_charge = p.net_charge;
+                                }
+                            }
+                        }
+                        Err(e) => inchi_key = format!("RDKit rejected structure: {e}"),
+                    }
+                }
+                Err(e) => inchi_key = format!("RDKit unavailable: {e}"),
+            }
+        }
+
+        if dummies > 0 {
+            formula = format!("{formula} + {dummies} R");
+        }
+        let (m_plus_h, m_plus_na, m_minus_h) = if net_charge == 0 {
+            let add = chem_rdkit_bridge::AdductMasses::for_neutral_mass(mono);
+            (add.m_plus_h, add.m_plus_na, add.m_minus_h)
+        } else {
+            (
+                mono + 1.007_276_466_621,
+                mono + 22.989_218,
+                mono - 1.007_276_466_621,
+            )
+        };
+
+        self.properties = CompoundPropertiesDto {
+            compound_id: self.properties.compound_id.clone(),
+            label: self.properties.label.clone(),
+            smiles,
+            formula,
+            ciaaw_mw: avg,
+            codata_exact_mass: mono,
+            esi_m_plus_h: m_plus_h,
+            esi_m_plus_na: m_plus_na,
+            esi_m_minus_h: m_minus_h,
+            inchi_key,
+            cip_labels,
+            active_style_id: self.active_style_id.clone(),
+            rdkit_ready,
+        };
+    }
+
+    /// Live CoordGen 2D cleanup of the CURRENT drawing (not a stale SMILES): scene -> V3000 molblock
+    /// -> `clean_2d_molblock` (atom order preserved) -> rescale to `fixed_bond_length_pt`, keeping
+    /// the previous centroid, every atom id, label, and superatom.
+    fn cleanup_2d_into(&self, g: &mut SceneGraph) -> Result<String, String> {
+        if g.atoms.is_empty() {
+            return Err("Canvas is empty: nothing to clean up".into());
+        }
+        let rd = chem_rdkit_bridge::bridge()
+            .map_err(|e| format!("RDKit unavailable for CoordGen 2D cleanup: {e}"))?;
+        let mol = rd
+            .clean_2d_molblock(&draw_ops::write_molblock_v3000(g))
+            .map_err(|e| format!("CoordGen 2D cleanup failed: {e}"))?;
+        if mol.atoms.len() != g.atoms.len() {
+            return Err(format!(
+                "CoordGen returned {} atoms for {} drawn atoms",
+                mol.atoms.len(),
+                g.atoms.len()
+            ));
+        }
+        let mut lengths: Vec<f64> = mol
+            .bonds
+            .iter()
+            .filter_map(|b| {
+                let (p, q) = (mol.atoms.get(b.begin as usize)?, mol.atoms.get(b.end as usize)?);
+                let d = (q.x - p.x).hypot(q.y - p.y);
+                (d > 1e-6).then_some(d)
+            })
+            .collect();
+        lengths.sort_by(f64::total_cmp);
+        let len = self.bond_len();
+        let s = if lengths.is_empty() {
+            len
+        } else {
+            len / lengths[lengths.len() / 2]
+        };
+        let n = g.atoms.len() as f64;
+        let old_cx = g.atoms.iter().map(|a| a.position.x).sum::<f64>() / n;
+        let old_cy = g.atoms.iter().map(|a| a.position.y).sum::<f64>() / n;
+        let new_cx = mol.atoms.iter().map(|a| a.x * s).sum::<f64>() / n;
+        let new_cy = mol.atoms.iter().map(|a| a.y * s).sum::<f64>() / n;
+        let ids: Vec<AtomId> = g.atoms.iter().map(|a| a.id).collect();
+        for (atom, m) in g.atoms.iter_mut().zip(&mol.atoms) {
+            atom.position = Point2D::new(m.x * s - new_cx + old_cx, m.y * s - new_cy + old_cy);
+        }
+        // Adopt RDKit's re-perceived wedges (narrow end at the stereocentre) for the new geometry.
+        if g
+            .bonds
+            .iter()
+            .any(|b| matches!(b.stereo, BondStereo::SolidWedge | BondStereo::HashedWedge))
+        {
+            for mb in &mol.bonds {
+                let (Some(&u), Some(&v)) = (ids.get(mb.begin as usize), ids.get(mb.end as usize)) else {
+                    continue;
+                };
+                if let Some(sb) = g
+                    .bonds
+                    .iter_mut()
+                    .find(|b| (b.begin == u && b.end == v) || (b.begin == v && b.end == u))
+                {
+                    let stereo = match mb.wedge {
+                        chem_rdkit_bridge::WedgeKind::Wedge => BondStereo::SolidWedge,
+                        chem_rdkit_bridge::WedgeKind::Hash => BondStereo::HashedWedge,
+                        chem_rdkit_bridge::WedgeKind::Wavy => BondStereo::Wavy,
+                        chem_rdkit_bridge::WedgeKind::None => {
+                            if matches!(sb.stereo, BondStereo::SolidWedge | BondStereo::HashedWedge) {
+                                BondStereo::None
+                            } else {
+                                sb.stereo
+                            }
+                        }
+                    };
+                    if matches!(stereo, BondStereo::SolidWedge | BondStereo::HashedWedge) {
+                        sb.begin = u;
+                        sb.end = v;
+                    }
+                    sb.stereo = stereo;
+                }
+            }
+        }
+        Ok(format!(
+            "CoordGen 2D cleanup: {} atoms rescaled to {len:.1} pt bonds",
+            g.atoms.len()
+        ))
+    }
+
+    /// Applies hover-hotkey / palette Draw actions (`organic_hover` keymap) atomically.
+    /// Unknown actions are an explicit error (never a silent "recorded" no-op).
     pub fn apply_draw_action(
         &mut self,
         action: &str,
         target_id: Option<&str>,
-    ) -> Result<ActionReceipt, String> {
+    ) -> Result<EditReceipt, String> {
         let started = Instant::now();
 
-        if action == "history.undo" {
-            if let Some(prev) = self.undo_stack.pop() {
-                self.redo_stack.push(self.scene.clone());
-                self.scene = prev;
-                return Ok(ActionReceipt {
-                    ok: true,
-                    message: "Undid last structure edit".into(),
-                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                });
-            }
-            return Ok(ActionReceipt {
-                ok: false,
-                message: "Undo stack empty".into(),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-
-        if action == "history.redo" {
-            if let Some(next) = self.redo_stack.pop() {
-                self.undo_stack.push(self.scene.clone());
-                self.scene = next;
-                return Ok(ActionReceipt {
-                    ok: true,
-                    message: "Redid structure edit".into(),
-                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                });
-            }
-            return Ok(ActionReceipt {
-                ok: false,
-                message: "Redo stack empty".into(),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-
-        if action == "structure.cleanup_2d" {
-            let smiles = self.properties.smiles.clone();
-            let _ = self.load_smiles(&smiles)?;
-            return Ok(ActionReceipt {
-                ok: true,
-                message: "Cleaned 2D coordinates via RDKit CoordGen".into(),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-
-        if let Some(el) = action.strip_prefix("atom.set_element.") {
-            let tid = target_id.ok_or_else(|| "no hovered atom target".to_owned())?;
-            let atom_id: AtomId = tid.parse().map_err(|e| format!("invalid atom id: {e}"))?;
-            self.push_undo();
-            let bond_order_sum: u8 = self
-                .scene
-                .bonds
-                .iter()
-                .filter(|b| b.begin == atom_id || b.end == atom_id)
-                .map(|b| match b.order {
-                    BondOrder::Single => 1,
-                    BondOrder::Double | BondOrder::Aromatic => 2,
-                    BondOrder::Triple => 3,
-                    BondOrder::Quadruple => 4,
-                })
-                .sum();
-            let atom = self
-                .scene
-                .atoms
-                .iter_mut()
-                .find(|a| a.id == atom_id)
-                .ok_or_else(|| format!("atom {tid} not found"))?;
-            atom.element = el.to_owned();
-            atom.label_override = None;
-            let default_valence: u8 = match el {
-                "C" => 4,
-                "N" | "P" => 3,
-                "O" | "S" => 2,
-                "F" | "Cl" | "Br" | "I" | "H" | "D" | "K" => 1,
-                _ => 0,
-            };
-            atom.implicit_h = default_valence.saturating_sub(bond_order_sum);
-            return Ok(ActionReceipt {
-                ok: true,
-                message: format!("Set {tid} -> {el}"),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-
-        if action == "atom.charge_increment" || action == "atom.charge_decrement" {
-            let tid = target_id.ok_or_else(|| "no hovered atom target".to_owned())?;
-            let atom_id: AtomId = tid.parse().map_err(|e| format!("invalid atom id: {e}"))?;
-            self.push_undo();
-            let atom = self
-                .scene
-                .atoms
-                .iter_mut()
-                .find(|a| a.id == atom_id)
-                .ok_or_else(|| format!("atom {tid} not found"))?;
-            let delta = if action == "atom.charge_increment" { 1 } else { -1 };
-            atom.formal_charge = (atom.formal_charge + delta).clamp(-4, 4);
-            return Ok(ActionReceipt {
-                ok: true,
-                message: format!("Set {tid} formal charge to {:+}", atom.formal_charge),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-
-        if action == "atom.delete" {
-            let tid = target_id.ok_or_else(|| "no hovered atom target".to_owned())?;
-            let atom_id: AtomId = tid.parse().map_err(|e| format!("invalid atom id: {e}"))?;
-            if self.scene.atoms.len() <= 1 {
-                return Err("cannot delete last remaining atom".into());
-            }
-            self.push_undo();
-            self.scene.atoms.retain(|a| a.id != atom_id);
-            self.scene
-                .bonds
-                .retain(|b| b.begin != atom_id && b.end != atom_id);
-            return Ok(ActionReceipt {
-                ok: true,
-                message: format!("Deleted atom {tid}"),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-
-        if let Some(order_str) = action.strip_prefix("bond.set_order.") {
-            let tid = target_id.ok_or_else(|| "no hovered bond target".to_owned())?;
-            let bond_id: BondId = tid.parse().map_err(|e| format!("invalid bond id: {e}"))?;
-            let new_order = match order_str {
-                "single" => BondOrder::Single,
-                "double" => BondOrder::Double,
-                "triple" => BondOrder::Triple,
-                "quadruple" => BondOrder::Quadruple,
-                other => return Err(format!("unsupported bond order `{other}`")),
-            };
-            self.push_undo();
-            let bond = self
-                .scene
-                .bonds
-                .iter_mut()
-                .find(|b| b.id == bond_id)
-                .ok_or_else(|| format!("bond {tid} not found"))?;
-            bond.order = new_order;
-            if new_order != BondOrder::Single {
-                bond.stereo = BondStereo::None;
-            }
-            return Ok(ActionReceipt {
-                ok: true,
-                message: format!("Set {tid} order -> {order_str}"),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-
-        if let Some(stereo_str) = action.strip_prefix("bond.set_style.") {
-            let tid = target_id.ok_or_else(|| "no hovered bond target".to_owned())?;
-            let bond_id: BondId = tid.parse().map_err(|e| format!("invalid bond id: {e}"))?;
-            let target_stereo = match stereo_str {
-                "solid_wedge" => BondStereo::SolidWedge,
-                "hashed_wedge" => BondStereo::HashedWedge,
-                "bold" => BondStereo::Bold,
-                "dashed" => BondStereo::Dashed,
-                "wavy" => BondStereo::Wavy,
-                "front_undercut" => BondStereo::FrontUndercut,
-                other => return Err(format!("unsupported bond style `{other}`")),
-            };
-            self.push_undo();
-            let bond = self
-                .scene
-                .bonds
-                .iter_mut()
-                .find(|b| b.id == bond_id)
-                .ok_or_else(|| format!("bond {tid} not found"))?;
-            if bond.stereo == target_stereo
-                && matches!(target_stereo, BondStereo::SolidWedge | BondStereo::HashedWedge)
-            {
-                // Repeat w/h flips wedge direction cleanly
-                std::mem::swap(&mut bond.begin, &mut bond.end);
+        if action == "history.undo" || action == "history.redo" {
+            let undo = action == "history.undo";
+            let popped = if undo {
+                self.undo_stack.pop()
             } else {
-                bond.order = BondOrder::Single;
-                bond.stereo = target_stereo;
+                self.redo_stack.pop()
+            };
+            let Some(snapshot) = popped else {
+                let msg = if undo { "Nothing to undo" } else { "Nothing to redo" };
+                return Ok(self.receipt(false, msg.into(), started));
+            };
+            let current = std::mem::replace(&mut self.scene, snapshot);
+            if undo {
+                self.redo_stack.push(current);
+            } else {
+                self.undo_stack.push(current);
             }
-            return Ok(ActionReceipt {
-                ok: true,
-                message: format!("Applied {stereo_str} on {tid}"),
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+            self.refresh_properties(false);
+            let msg = if undo { "Undo" } else { "Redo" };
+            return Ok(self.receipt(true, msg.into(), started));
         }
 
-        if let Some(rest) = action.strip_prefix("bond.sprout(") {
-            let inner = rest.trim_end_matches(')');
-            if let Some((from_str, deg_str)) = inner.split_once('@') {
-                let from_id: AtomId = from_str
-                    .parse()
-                    .map_err(|e| format!("invalid source atom id: {e}"))?;
-                let deg: f64 = deg_str
-                    .trim_end_matches("deg")
-                    .parse()
-                    .map_err(|e| format!("invalid sprout angle: {e}"))?;
-                let style = self.active_style();
-                let origin = self
-                    .scene
-                    .atoms
-                    .iter()
-                    .find(|a| a.id == from_id)
-                    .ok_or_else(|| format!("atom {from_str} not found"))?
-                    .position;
-                let next_atom_num = self
-                    .scene
-                    .atoms
-                    .iter()
-                    .map(|a| a.id.0)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                let next_bond_num = self
-                    .scene
-                    .bonds
-                    .iter()
-                    .map(|b| b.id.0)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                let rad = deg.to_radians();
-                let len = style.geometry.fixed_bond_length_pt;
-                let new_atom_id = AtomId(next_atom_num);
-                let mut new_atom = SceneAtom::new(
-                    new_atom_id,
-                    "C",
-                    origin.x + len * rad.cos(),
-                    origin.y + len * rad.sin(),
-                );
-                new_atom.implicit_h = 3;
-                self.push_undo();
-                self.scene.atoms.push(new_atom);
-                self.scene.bonds.push(SceneBond::new(
-                    BondId(next_bond_num),
-                    from_id,
-                    new_atom_id,
-                    BondOrder::Single,
-                ));
-                return Ok(ActionReceipt {
-                    ok: true,
-                    message: format!("Sprouted bond {from_str} -> a_{next_atom_num} ({deg:.0}°)"),
-                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                });
-            }
-        }
+        let len = self.bond_len();
+        let mut next = self.scene.clone();
+        let target = || target_id.ok_or_else(|| "hover an atom or bond first".to_owned());
 
-        if let Some(rest) = action.strip_prefix("bond.merge(") {
-            let inner = rest.trim_end_matches(')');
-            if let Some((from_str, to_str)) = inner.split_once("->") {
-                let from_id: AtomId = from_str.parse().map_err(|e| format!("{e}"))?;
-                let to_id: AtomId = to_str.parse().map_err(|e| format!("{e}"))?;
-                if from_id != to_id {
-                    let exists = self.scene.bonds.iter().any(|b| {
-                        (b.begin == from_id && b.end == to_id)
-                            || (b.begin == to_id && b.end == from_id)
-                    });
-                    if !exists {
-                        let next_bond_num = self
-                            .scene
-                            .bonds
-                            .iter()
-                            .map(|b| b.id.0)
-                            .max()
-                            .unwrap_or(0)
-                            + 1;
-                        self.push_undo();
-                        self.scene.bonds.push(SceneBond::new(
-                            BondId(next_bond_num),
-                            from_id,
-                            to_id,
-                            BondOrder::Single,
-                        ));
-                        return Ok(ActionReceipt {
-                            ok: true,
-                            message: format!("Connected {from_str} — {to_str}"),
-                            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                        });
+        let message: String = match action {
+            "structure.cleanup_2d" => self.cleanup_2d_into(&mut next)?,
+            "structure.flip_horizontal" => self.apply_op_to(&mut next, &DrawOp::Flip { horizontal: true })?,
+            "structure.flip_vertical" => self.apply_op_to(&mut next, &DrawOp::Flip { horizontal: false })?,
+            "structure.clear" => self.apply_op_to(&mut next, &DrawOp::ClearCanvas)?,
+            "atom.delete" => self.apply_op_to(
+                &mut next,
+                &DrawOp::EraseAtom {
+                    atom_id: target()?.to_owned(),
+                },
+            )?,
+            "bond.delete" => self.apply_op_to(
+                &mut next,
+                &DrawOp::EraseBond {
+                    bond_id: target()?.to_owned(),
+                },
+            )?,
+            "atom.charge_increment" | "atom.charge_decrement" => {
+                let a = draw_ops::resolve_atom(&next, target()?)?;
+                let delta = if action == "atom.charge_increment" { 1 } else { -1 };
+                let atom = next
+                    .atoms
+                    .iter_mut()
+                    .find(|x| x.id == a)
+                    .ok_or("atom vanished")?;
+                if atom.element == "*" {
+                    return Err("formal charge does not apply to abbreviations".into());
+                }
+                atom.formal_charge = (atom.formal_charge + delta).clamp(-4, 4);
+                format!("{a} formal charge {:+}", atom.formal_charge)
+            }
+            _ => {
+                if let Some(el) = action
+                    .strip_prefix("atom.set_element.")
+                    .or_else(|| action.strip_prefix("atom.set_superatom."))
+                {
+                    let a = draw_ops::resolve_atom(&next, target()?)?;
+                    draw_ops::set_label(&mut next, Some(a), (0.0, 0.0), el, len)?
+                } else if let Some(g) = action.strip_prefix("atom.set_generic.") {
+                    let a = draw_ops::resolve_atom(&next, target()?)?;
+                    draw_ops::set_generic(&mut next, a, g)?;
+                    format!("{a} -> generic {g}")
+                } else if let Some(n) = action.strip_prefix("atom.sprout_ring.") {
+                    let size: usize = n.parse().map_err(|_| format!("bad ring size `{n}`"))?;
+                    let ring = RingKind::saturated_of_size(size)
+                        .ok_or_else(|| format!("unsupported ring size {size}"))?;
+                    self.apply_op_to(
+                        &mut next,
+                        &DrawOp::RingOnAtom {
+                            ring,
+                            atom_id: target()?.to_owned(),
+                        },
+                    )?
+                } else if let Some(kind) = action.strip_prefix("bond.fuse_ring.") {
+                    let ring = match kind {
+                        "benzene" => RingKind::Benzene,
+                        "cyclopentadiene" => RingKind::Cyclopentadiene,
+                        n => n
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(RingKind::saturated_of_size)
+                            .ok_or_else(|| format!("unsupported fused ring `{n}`"))?,
+                    };
+                    self.apply_op_to(
+                        &mut next,
+                        &DrawOp::FuseRing {
+                            ring,
+                            bond_id: target()?.to_owned(),
+                        },
+                    )?
+                } else if let Some(order_str) = action.strip_prefix("bond.set_order.") {
+                    let b = draw_ops::resolve_bond(&next, target()?)?;
+                    let order = match order_str {
+                        "single" => BondOrder::Single,
+                        "double" => BondOrder::Double,
+                        "triple" => BondOrder::Triple,
+                        "quadruple" => BondOrder::Quadruple,
+                        other => return Err(format!("unsupported bond order `{other}`")),
+                    };
+                    let bond = next.bonds.iter_mut().find(|x| x.id == b).ok_or("bond vanished")?;
+                    bond.order = order;
+                    bond.stereo = BondStereo::None;
+                    format!("{b} order -> {order_str}")
+                } else if let Some(stereo_str) = action.strip_prefix("bond.set_style.") {
+                    let b = draw_ops::resolve_bond(&next, target()?)?;
+                    let target_stereo = match stereo_str {
+                        "solid_wedge" => BondStereo::SolidWedge,
+                        "hashed_wedge" => BondStereo::HashedWedge,
+                        "bold" => BondStereo::Bold,
+                        "dashed" => BondStereo::Dashed,
+                        "wavy" => BondStereo::Wavy,
+                        "front_undercut" => BondStereo::FrontUndercut,
+                        other => return Err(format!("unsupported bond style `{other}`")),
+                    };
+                    let bond = next.bonds.iter_mut().find(|x| x.id == b).ok_or("bond vanished")?;
+                    if bond.stereo == target_stereo
+                        && matches!(target_stereo, BondStereo::SolidWedge | BondStereo::HashedWedge)
+                    {
+                        std::mem::swap(&mut bond.begin, &mut bond.end);
+                        format!("Flipped {stereo_str} on {b}")
+                    } else {
+                        bond.order = BondOrder::Single;
+                        bond.stereo = target_stereo;
+                        format!("Applied {stereo_str} on {b}")
                     }
+                } else if let Some(off) = action.strip_prefix("bond.double_offset.") {
+                    let b = draw_ops::resolve_bond(&next, target()?)?;
+                    let offset = match off {
+                        "left" => DoubleBondOffset::Left,
+                        "centered" | "center" => DoubleBondOffset::Center,
+                        "right" => DoubleBondOffset::Right,
+                        other => return Err(format!("unsupported double-bond offset `{other}`")),
+                    };
+                    draw_ops::set_double_offset(&mut next, b, offset)?;
+                    format!("{b} double-bond offset -> {off}")
+                } else {
+                    return Err(format!("Unsupported draw action `{action}`"));
                 }
             }
-        }
+        };
 
-        Ok(ActionReceipt {
-            ok: true,
-            message: format!("Action `{action}` recorded on {}", target_id.unwrap_or("canvas")),
-            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        })
+        self.commit_scene(next, message, started)
     }
 
     /// Compiles full multi-representation bundle (`SceneIR` JSON, strict PDF 1.4, SVG, 600-DPI PNG)
@@ -799,48 +1188,238 @@ impl EngineCore {
         }
     }
 
-    /// Atomic save to `.chem/` directory package or `.chemz` ZIP with `< 30 KB` `preview.svg`.
+    // =========================================================================
+    // Multi-compound study (New / Select / Rename / Duplicate / Delete)
+    // =========================================================================
+
+    fn park_active(&mut self) {
+        let slot = &mut self.slots[self.active_slot];
+        slot.scene = std::mem::take(&mut self.scene);
+        slot.undo = std::mem::take(&mut self.undo_stack);
+        slot.redo = std::mem::take(&mut self.redo_stack);
+        slot.label = self.properties.label.clone();
+    }
+
+    fn activate(&mut self, idx: usize) {
+        self.active_slot = idx;
+        let slot = &mut self.slots[idx];
+        self.scene = std::mem::take(&mut slot.scene);
+        self.undo_stack = std::mem::take(&mut slot.undo);
+        self.redo_stack = std::mem::take(&mut slot.redo);
+        self.properties.compound_id = slot.id.clone();
+        self.properties.label = slot.label.clone();
+        self.refresh_properties(false);
+    }
+
+    fn slot_index(&self, id: &str) -> Result<usize, String> {
+        self.slots
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or_else(|| format!("compound `{id}` not found"))
+    }
+
+    fn fresh_compound_id(&self) -> String {
+        let mut n = self.slots.len() + 1;
+        loop {
+            let id = format!("cmpd_{n:03}");
+            if !self.slots.iter().any(|s| s.id == id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn document_name(&self) -> String {
+        self.document_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled Study.chemz".into())
+    }
+
+    pub fn study_state(&self, message: impl Into<String>) -> StudyStateDto {
+        let compounds = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if i == self.active_slot {
+                    CompoundSummaryDto {
+                        id: s.id.clone(),
+                        label: self.properties.label.clone(),
+                        formula: self.properties.formula.clone(),
+                        atoms: self.scene.atoms.len(),
+                        active: true,
+                    }
+                } else {
+                    let flat = draw_ops::flatten_superatoms(&s.scene);
+                    let formula = if flat.atoms.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        draw_ops::composition_of(&flat).0.hill_formula()
+                    };
+                    CompoundSummaryDto {
+                        id: s.id.clone(),
+                        label: s.label.clone(),
+                        formula,
+                        atoms: s.scene.atoms.len(),
+                        active: false,
+                    }
+                }
+            })
+            .collect();
+        StudyStateDto {
+            document_name: self.document_name(),
+            document_path: self
+                .document_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            active_id: self.slots[self.active_slot].id.clone(),
+            compounds,
+            properties: self.properties.clone(),
+            message: message.into(),
+        }
+    }
+
+    /// `+ New Compound` (`⌘N`): appends a blank compound to the study and switches to it.
+    pub fn new_compound(&mut self) -> StudyStateDto {
+        self.park_active();
+        let id = self.fresh_compound_id();
+        let label = format!("Compound {}", self.slots.len() + 1);
+        self.slots.push(CompoundSlot {
+            id,
+            label: label.clone(),
+            scene: SceneGraph::new(&self.active_style_id),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        });
+        self.activate(self.slots.len() - 1);
+        self.study_state(format!("Added {label}"))
+    }
+
+    pub fn select_compound(&mut self, id: &str) -> Result<StudyStateDto, String> {
+        let idx = self.slot_index(id)?;
+        if idx != self.active_slot {
+            self.park_active();
+            self.activate(idx);
+        }
+        Ok(self.study_state(format!("Switched to {}", self.properties.label)))
+    }
+
+    pub fn rename_compound(&mut self, id: &str, label: &str) -> Result<StudyStateDto, String> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err("compound label cannot be empty".into());
+        }
+        let idx = self.slot_index(id)?;
+        self.slots[idx].label = label.to_owned();
+        if idx == self.active_slot {
+            self.properties.label = label.to_owned();
+        }
+        Ok(self.study_state(format!("Renamed to {label}")))
+    }
+
+    pub fn duplicate_compound(&mut self, id: &str) -> Result<StudyStateDto, String> {
+        let idx = self.slot_index(id)?;
+        self.park_active();
+        let src = self.slots[idx].clone();
+        let new_id = self.fresh_compound_id();
+        let label = format!("{} (copy)", src.label);
+        self.slots.insert(
+            idx + 1,
+            CompoundSlot {
+                id: new_id,
+                label: label.clone(),
+                scene: src.scene,
+                undo: Vec::new(),
+                redo: Vec::new(),
+            },
+        );
+        self.activate(idx + 1);
+        Ok(self.study_state(format!("Duplicated as {label}")))
+    }
+
+    pub fn delete_compound(&mut self, id: &str) -> Result<StudyStateDto, String> {
+        if self.slots.len() <= 1 {
+            return Err("A study keeps at least one compound (use New Blank Canvas to clear it)".into());
+        }
+        let idx = self.slot_index(id)?;
+        self.park_active();
+        let removed = self.slots.remove(idx);
+        let next = if idx < self.slots.len() { idx } else { self.slots.len() - 1 };
+        self.activate(next);
+        Ok(self.study_state(format!("Deleted {}", removed.label)))
+    }
+
+    /// Atomic save of EVERY compound to a `.chem/` directory package or `.chemz` ZIP
+    /// (`< 30 KB` `preview.svg` of the active compound). Remembers the path for `⌘S`.
     pub fn save_document(&mut self, path: &Path) -> Result<ActionReceipt, String> {
         let started = Instant::now();
         let style = self.active_style();
-        let scene = self.scene.clone();
-        let preview_svg = render_preview_svg(&scene, &style, self.fonts_mut())
-            .map_err(|e| format!("preview.svg render failed: {e}"))?;
+        self.refresh_properties(chem_rdkit_bridge::is_loaded());
+        let preview_svg = if self.scene.atoms.is_empty() {
+            None
+        } else {
+            let scene = self.scene.clone();
+            render_preview_svg(&scene, &style, self.fonts_mut()).ok()
+        };
 
-        let mut compound = Compound::new(
-            &self.properties.compound_id,
-            &self.properties.label,
-            scene,
-        );
-        compound.meta.smiles = Some(self.properties.smiles.clone());
-        compound.meta.formula = Some(self.properties.formula.clone());
-        compound.meta.inchi_key = Some(self.properties.inchi_key.clone());
-
-        let mut study = Study::new("BondSmith Study");
-        study.style.active_style_id = style.id;
-        study.preview_svg = Some(preview_svg);
-        study.insert_compound(compound);
+        let title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "BondSmith Study".into());
+        let mut study = Study::new(title);
+        study.style.active_style_id = style.id.clone();
+        study.preview_svg = preview_svg;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let (scene, label) = if i == self.active_slot {
+                (self.scene.clone(), self.properties.label.clone())
+            } else {
+                (slot.scene.clone(), slot.label.clone())
+            };
+            let mut compound = Compound::new(&slot.id, &label, scene);
+            if i == self.active_slot && !self.properties.smiles.is_empty() {
+                compound.meta.smiles = Some(self.properties.smiles.clone());
+                compound.meta.inchi_key = Some(self.properties.inchi_key.clone());
+                compound.meta.molecular_weight = Some(self.properties.ciaaw_mw);
+                compound.meta.exact_mass = Some(self.properties.codata_exact_mass);
+            }
+            let flat = draw_ops::flatten_superatoms(&compound.structure);
+            if !flat.atoms.is_empty() {
+                compound.meta.formula = Some(draw_ops::composition_of(&flat).0.hill_formula());
+            }
+            study.insert_compound(compound);
+        }
 
         let is_zip = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("chemz"))
             .unwrap_or(false);
-
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         if is_zip {
             save_chemz(&study, path).map_err(|e| format!("save_chemz failed: {e}"))?;
         } else {
             save_chem_dir(&study, path).map_err(|e| format!("save_chem_dir failed: {e}"))?;
         }
+        self.document_path = Some(path.to_path_buf());
 
         Ok(ActionReceipt {
             ok: true,
-            message: format!("Saved study atomically to {}", path.display()),
+            message: format!(
+                "Saved {} ({} compound{}) to {}",
+                self.document_name(),
+                self.slots.len(),
+                if self.slots.len() == 1 { "" } else { "s" },
+                path.display()
+            ),
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
     }
 
-    /// Loads `.chem/` directory package or `.chemz` archive into active Draw canvas.
+    /// Loads every compound of a `.chem/` package or `.chemz` archive (study order preserved).
     pub fn open_document(&mut self, path: &Path) -> Result<CompoundPropertiesDto, String> {
         let is_zip = path
             .extension()
@@ -848,37 +1427,86 @@ impl EngineCore {
             .map(|e| e.eq_ignore_ascii_case("chemz"))
             .unwrap_or(false);
 
-        let study = if is_zip {
+        let mut study = if is_zip {
             load_chemz(path).map_err(|e| format!("load_chemz failed: {e}"))?
         } else {
             load_chem_dir(path).map_err(|e| format!("load_chem_dir failed: {e}"))?
         };
+        if study.compounds.is_empty() {
+            return Err("study contains no compounds".into());
+        }
 
-        let (_, cmpd) = study
-            .compounds
-            .into_iter()
-            .next()
-            .ok_or_else(|| "study contains no compounds".to_owned())?;
+        let mut order: Vec<String> = study
+            .manifest
+            .compound_order
+            .iter()
+            .filter(|id| study.compounds.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in study.compounds.keys() {
+            if !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        let mut slots = Vec::with_capacity(order.len());
+        for id in order {
+            if let Some(c) = study.compounds.remove(&id) {
+                let label = study
+                    .manifest
+                    .compound_labels
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or(c.meta.display_label.clone());
+                slots.push(CompoundSlot {
+                    id: c.meta.id,
+                    label,
+                    scene: c.structure,
+                    undo: Vec::new(),
+                    redo: Vec::new(),
+                });
+            }
+        }
 
-        self.push_undo();
-        self.scene = cmpd.structure;
-        if self.styles.contains_key(&self.scene.style_id) {
-            self.active_style_id = self.scene.style_id.clone();
+        if let Some(first) = slots.first() {
+            if self.styles.contains_key(&first.scene.style_id) {
+                self.active_style_id = first.scene.style_id.clone();
+            }
         }
-        self.properties.compound_id = cmpd.meta.id;
-        self.properties.label = cmpd.meta.display_label;
-        if let Some(s) = cmpd.meta.smiles {
-            self.properties.smiles = s;
-        }
-        if let Some(f) = cmpd.meta.formula {
-            self.properties.formula = f;
-        }
-        if let Some(ik) = cmpd.meta.inchi_key {
-            self.properties.inchi_key = ik;
-        }
+        self.slots = slots;
+        self.scene = SceneGraph::new(&self.active_style_id);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.activate(0);
+        self.refresh_properties(chem_rdkit_bridge::is_loaded());
         self.properties.active_style_id = self.active_style_id.clone();
-
+        self.document_path = Some(path.to_path_buf());
         Ok(self.properties.clone())
+    }
+
+    /// Writes the active structure as a standalone `pdf` (1.4), `svg`, or 600-DPI `png` file.
+    pub fn export_structure(&mut self, format: &str, path: &Path) -> Result<ActionReceipt, String> {
+        let started = Instant::now();
+        if self.scene.atoms.is_empty() {
+            return Err("Canvas is empty: nothing to export".into());
+        }
+        let style = self.active_style();
+        let scene = self.scene.clone();
+        let bundle = render_bundle(&scene, &style, self.fonts_mut())
+            .map_err(|e| format!("chem-render failed: {e}"))?;
+        let (bytes, label) = match format {
+            "pdf" => (bundle.pdf_1_4, "PDF 1.4"),
+            "svg" => (bundle.svg, "SVG"),
+            "png" => (bundle.png_600dpi, "600-DPI PNG"),
+            other => return Err(format!("unsupported export format `{other}`")),
+        };
+        let tmp = path.with_extension(format!("{format}.bondsmith-tmp"));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("finalize {}: {e}", path.display()))?;
+        Ok(ActionReceipt {
+            ok: true,
+            message: format!("Exported {label} ({:.1} KB) to {}", bytes.len() as f64 / 1024.0, path.display()),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
     // =========================================================================
@@ -946,6 +1574,16 @@ impl EngineCore {
         let dto = build_spectra_dto(&session, started.elapsed().as_secs_f64() * 1000.0);
         self.bruker = Some(session);
         Ok(dto)
+    }
+
+    /// Smart import of anything dropped / picked (expno, fid, pdata/1/1r, parent folder, .zip).
+    pub fn import_bruker_path(&mut self, raw: &str) -> Result<BrukerImportDto, String> {
+        let path = resolve_bruker_path(raw);
+        let exps = crate::bruker_import::resolve_bruker_1d_experiments(&path)?;
+        let experiments = crate::bruker_import::describe_experiments(&path, &exps);
+        let first = exps.first().ok_or("no experiment")?;
+        let loaded = self.open_bruker_1d(&first.to_string_lossy())?;
+        Ok(BrukerImportDto { loaded, experiments })
     }
 
     pub fn reprocess_bruker_recipe(&mut self, req: UpdateRecipeRequest) -> Result<SpectraLoadedDto, String> {

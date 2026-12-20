@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for the BondSmith main window","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-start-dragging","core:window:allow-set-title","core:event:default"]}}
+{"default":{"identifier":"default","description":"Default capability for the BondSmith main window","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-start-dragging","core:window:allow-set-title","core:webview:default","core:event:default"]}}

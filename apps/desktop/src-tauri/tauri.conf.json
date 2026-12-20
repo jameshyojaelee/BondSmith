@@ -23,6 +23,7 @@
         "fullscreen": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
+        "dragDropEnabled": true,
         "trafficLightPosition": {
           "x": 14.0,
           "y": 19.0

@@ -73,23 +73,37 @@
 }
 
 :root {
-  --bg-chrome: #f4f6f9;
-  --bg-panel: #f9fafc;
-  --bg-canvas: #fcfdfe;
+  /* Light appearance: warm paper chrome, carbon ink, crimson accent. */
+  --bg-chrome: #f7f6f2;
+  --bg-panel: #fbfaf7;
+  --bg-canvas: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-hover: #eaeef4;
-  --bg-active: #e0f0ee;
+  --bg-hover: #eceae4;
+  --bg-active: rgba(200, 30, 50, 0.08);
+  --bg-segmented: #ebe9e3;
+  --bg-glass: rgba(255, 255, 255, 0.94);
 
-  --border-subtle: #e2e7ee;
-  --border-strong: #cbd5e1;
+  --border-subtle: #e4e2db;
+  --border-strong: #cfccc3;
 
-  --ink-primary: #0f172a;
-  --ink-secondary: #475569;
-  --ink-muted: #64748b;
+  --ink-primary: #111214;
+  --ink-secondary: #45474d;
+  --ink-muted: #6b6e76;
+  --ink-on-accent: #ffffff;
 
-  --accent: #0f766e;
-  --accent-strong: #0d5c56;
-  --accent-tint: rgba(15, 118, 110, 0.11);
+  --accent: #c81e32;
+  --accent-strong: #a3172a;
+  --accent-rgb: 200, 30, 50;
+  --accent-tint: rgba(200, 30, 50, 0.1);
+
+  --danger: #c81e32;
+  --ok: #1f8a4c;
+  --info-bg: rgba(37, 99, 235, 0.12);
+  --info-ink: #1d4ed8;
+  --invert-bg: #111214;
+  --invert-ink: #f7f6f2;
+  --backdrop: rgba(17, 18, 20, 0.28);
+  --shadow-rgb: 17, 18, 20;
 
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
@@ -100,6 +114,40 @@
   --rail-w: 44px;
   --tree-w: 220px;
   --inspector-w: 276px;
+}
+
+:root[data-theme="dark"] {
+  /* Dark appearance: graphite chrome, platinum ink, crimson accent. */
+  --bg-chrome: #0c0d10;
+  --bg-panel: #13161c;
+  --bg-canvas: #0c0d10;
+  --bg-elevated: #1a1e26;
+  --bg-hover: #1f232c;
+  --bg-active: rgba(217, 45, 58, 0.16);
+  --bg-segmented: #0c0d10;
+  --bg-glass: rgba(19, 22, 28, 0.94);
+
+  --border-subtle: #222630;
+  --border-strong: #343a47;
+
+  --ink-primary: #eceef2;
+  --ink-secondary: #b6bbc6;
+  --ink-muted: #878d9a;
+  --ink-on-accent: #ffffff;
+
+  --accent: #d92d3a;
+  --accent-strong: #f25562;
+  --accent-rgb: 217, 45, 58;
+  --accent-tint: rgba(217, 45, 58, 0.16);
+
+  --danger: #f43f5e;
+  --ok: #4ade80;
+  --info-bg: rgba(96, 165, 250, 0.16);
+  --info-ink: #93c5fd;
+  --invert-bg: #eceef2;
+  --invert-ink: #0c0d10;
+  --backdrop: rgba(0, 0, 0, 0.55);
+  --shadow-rgb: 0, 0, 0;
 }
 
 * {

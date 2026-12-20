@@ -10,9 +10,11 @@ use tauri::ipc::{InvokeResponseBody, Response};
 use tauri::{AppHandle, State};
 
 use crate::backend::{
-    ActionReceipt, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture, EngineCore,
-    SpectraFrameRequest, SpectraLoadedDto, UpdateRecipeRequest,
+    ActionReceipt, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture, EditPreviewDto,
+    EditReceipt, EngineCore, SpectraFrameRequest, SpectraLoadedDto, StudyStateDto,
+    UpdateRecipeRequest,
 };
+use crate::draw_ops::DrawOp;
 use crate::ipc_wire::{
     NMR1_FLAG_AUTO_PHASED, NMR1_FLAG_BASELINE_APPLIED, NMR1_FLAG_SOLVENT_REFERENCED, Nmr1Envelope,
 };
@@ -88,7 +90,8 @@ pub fn draw_set_style(
     engine.set_style(&style_id)
 }
 
-#[tauri::command]
+/// Runs off the main thread: the first call may wait for the lazy `libchem_rdkit` load.
+#[tauri::command(async)]
 pub fn draw_load_smiles(
     smiles: String,
     state: State<'_, DesktopState>,
@@ -105,7 +108,7 @@ pub fn draw_apply_action(
     action: String,
     target_id: Option<String>,
     state: State<'_, DesktopState>,
-) -> Result<ActionReceipt, String> {
+) -> Result<EditReceipt, String> {
     let mut engine = state
         .engine
         .lock()
@@ -113,9 +116,46 @@ pub fn draw_apply_action(
     engine.apply_draw_action(&action, target_id.as_deref())
 }
 
+/// Structured interactive Draw edit (rings, bonds, chains, eraser, labels, move, delete).
+#[tauri::command]
+pub fn draw_apply_edit(op: DrawOp, state: State<'_, DesktopState>) -> Result<EditReceipt, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.apply_edit(&op)
+}
+
+/// Exact Rust dry-run of a Draw edit for the Layer-1 ghost preview (never mutates the scene).
+#[tauri::command]
+pub fn draw_preview_edit(
+    op: DrawOp,
+    state: State<'_, DesktopState>,
+) -> Result<EditPreviewDto, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.preview_edit(&op)
+}
+
+/// Re-derives live properties, waiting for RDKit if needed (off the main thread).
+#[tauri::command(async)]
+pub fn draw_refresh_properties(
+    state: State<'_, DesktopState>,
+) -> Result<CompoundPropertiesDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.refresh_properties(true);
+    Ok(engine.properties.clone())
+}
+
 /// Renders multi-representation vector payload (`chem-render`) and writes to native OS clipboard
 /// (`chem-clipboard`) strictly on the main thread via `app.run_on_main_thread(...)` for AppKit safety.
-#[tauri::command]
+/// The command itself runs on a worker thread so 600-DPI rendering never stalls the UI.
+#[tauri::command(async)]
 pub fn clipboard_copy(
     profile: String,
     app: AppHandle,
@@ -123,15 +163,27 @@ pub fn clipboard_copy(
 ) -> Result<ActionReceipt, String> {
     let started = Instant::now();
 
-    if profile == "canonical_smiles" {
-        let smiles = {
+    if profile == "canonical_smiles" || profile == "inchikey_text" {
+        let (text, what) = {
             let mut engine = state
                 .engine
                 .lock()
                 .map_err(|_| "engine lock poisoned".to_owned())?;
-            engine.active_copy_profile = profile.clone();
-            engine.properties.smiles.clone()
+            if engine.scene.atoms.is_empty() {
+                return Err("Canvas is empty: nothing to copy".into());
+            }
+            // Always derive from the CURRENT drawing (never a stale load-time SMILES).
+            engine.refresh_properties(true);
+            if profile == "canonical_smiles" {
+                (engine.properties.smiles.clone(), "canonical SMILES")
+            } else {
+                (engine.properties.inchi_key.clone(), "InChIKey")
+            }
         };
+        if text.is_empty() || text.starts_with("RDKit") || text.starts_with("pending") {
+            return Err(format!("Could not derive {what}: {text}"));
+        }
+        let smiles = text;
         let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let smiles_clone = smiles.clone();
         app.run_on_main_thread(move || {
@@ -146,7 +198,7 @@ pub fn clipboard_copy(
 
         return Ok(ActionReceipt {
             ok: true,
-            message: format!("Copied canonical SMILES ({smiles}) to native clipboard"),
+            message: format!("Copied {what} {smiles}"),
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         });
     }
@@ -159,6 +211,9 @@ pub fn clipboard_copy(
             .engine
             .lock()
             .map_err(|_| "engine lock poisoned".to_owned())?;
+        if engine.scene.atoms.is_empty() {
+            return Err("Canvas is empty: nothing to copy".into());
+        }
         engine.active_copy_profile = profile.clone();
         engine.build_clipboard_payload()?
     };
@@ -230,6 +285,19 @@ pub fn open_bruker_1d(
     engine.open_bruker_1d(&folder_path)
 }
 
+/// Smart Bruker import for Finder drag-and-drop paths (off the main thread).
+#[tauri::command(async)]
+pub fn spectra_import_path(
+    path: String,
+    state: State<'_, DesktopState>,
+) -> Result<crate::backend::BrukerImportDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.import_bruker_path(&path)
+}
+
 #[tauri::command]
 pub fn spectra_update_recipe(
     req: UpdateRecipeRequest,
@@ -267,13 +335,19 @@ pub fn drag_phase_frame(
     Ok(synthesize_fallback_nmr1_frame(&req, bins).into_tauri_response())
 }
 
-fn resolve_doc_path(raw: &str) -> PathBuf {
+/// Relative study names resolve into a discoverable `~/Documents/BondSmith/` folder
+/// (falls back to the OS temp dir only when no home directory is known).
+pub fn resolve_doc_path(raw: &str) -> PathBuf {
     let p = PathBuf::from(raw.trim());
     if p.is_absolute() {
-        p
-    } else {
-        std::env::temp_dir().join("bondsmith-studies").join(p)
+        return p;
     }
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join("Documents").join("BondSmith"))
+        .unwrap_or_else(|| std::env::temp_dir().join("bondsmith-studies"));
+    let _ = std::fs::create_dir_all(&base);
+    base.join(p)
 }
 
 /// Lightweight fallback 1H preview envelope when no Bruker 1D folder has been dropped yet.
@@ -370,4 +444,49 @@ fn synthesize_fallback_nmr1_frame(req: &SpectraFrameRequest, num_bins: usize) ->
         y_max: global_max.max(0.2),
         min_max_bins,
     }
+}
+
+fn with_engine<T>(
+    state: &State<'_, DesktopState>,
+    f: impl FnOnce(&mut EngineCore) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    f(&mut engine)
+}
+
+#[tauri::command]
+pub fn study_state(state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| Ok(e.study_state("")))
+}
+
+#[tauri::command]
+pub fn compound_new(state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| Ok(e.new_compound()))
+}
+
+#[tauri::command]
+pub fn compound_select(id: String, state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| e.select_compound(&id))
+}
+
+#[tauri::command]
+pub fn compound_rename(
+    id: String,
+    label: String,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| e.rename_compound(&id, &label))
+}
+
+#[tauri::command]
+pub fn compound_duplicate(id: String, state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| e.duplicate_compound(&id))
+}
+
+#[tauri::command]
+pub fn compound_delete(id: String, state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| e.delete_compound(&id))
 }

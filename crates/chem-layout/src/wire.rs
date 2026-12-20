@@ -179,7 +179,7 @@ pub fn decode_bsds_binary(bytes: &[u8]) -> Result<DecodedBsds, WireError> {
 
     let mut off = BSDS_HEADER_BYTES;
 
-    let mut lines = Vec::with_capacity(num_lines);
+    let mut lines = Vec::with_capacity(bounded_capacity(num_lines, 28, bytes.len(), off));
     for _ in 0..num_lines {
         let x1 = read_f32(bytes, off)?;
         let y1 = read_f32(bytes, off + 4)?;
@@ -208,12 +208,12 @@ pub fn decode_bsds_binary(bytes: &[u8]) -> Result<DecodedBsds, WireError> {
         off += 28;
     }
 
-    let mut polygons = Vec::with_capacity(num_polygons);
+    let mut polygons = Vec::with_capacity(bounded_capacity(num_polygons, 8, bytes.len(), off));
     for _ in 0..num_polygons {
         let vcount = read_u32(bytes, off)? as usize;
         let color_rgba = read_u32(bytes, off + 4)?;
         off += 8;
-        let mut points = Vec::with_capacity(vcount);
+        let mut points = Vec::with_capacity(bounded_capacity(vcount, 8, bytes.len(), off));
         for _ in 0..vcount {
             let x = read_f32(bytes, off)?;
             let y = read_f32(bytes, off + 4)?;
@@ -223,7 +223,7 @@ pub fn decode_bsds_binary(bytes: &[u8]) -> Result<DecodedBsds, WireError> {
         polygons.push(DisplayPolygon { color_rgba, points });
     }
 
-    let mut raw_glyphs = Vec::with_capacity(num_glyph_runs);
+    let mut raw_glyphs = Vec::with_capacity(bounded_capacity(num_glyph_runs, 32, bytes.len(), off));
     for _ in 0..num_glyph_runs {
         let x = read_f32(bytes, off)?;
         let y = read_f32(bytes, off + 4)?;
@@ -258,7 +258,7 @@ pub fn decode_bsds_binary(bytes: &[u8]) -> Result<DecodedBsds, WireError> {
         off += 32;
     }
 
-    let mut raw_hits = Vec::with_capacity(num_hit_entries);
+    let mut raw_hits = Vec::with_capacity(bounded_capacity(num_hit_entries, 44, bytes.len(), off));
     for _ in 0..num_hit_entries {
         let kind = match read_u32(bytes, off)? {
             0 => HitKind::Atom,
@@ -353,6 +353,14 @@ pub fn decode_bsds_binary(bytes: &[u8]) -> Result<DecodedBsds, WireError> {
         glyph_runs,
         hit_entries,
     })
+}
+
+/// Caps a `Vec` pre-allocation derived from an untrusted header count by the number of
+/// `entry_bytes`-sized records that can still fit in the remaining buffer. Without this, a
+/// 48-byte hostile header claiming `u32::MAX` lines requests a ~120 GiB allocation and aborts
+/// the process instead of returning [`WireError::Truncated`].
+fn bounded_capacity(count: usize, entry_bytes: usize, total_len: usize, offset: usize) -> usize {
+    count.min(total_len.saturating_sub(offset) / entry_bytes.max(1))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, WireError> {

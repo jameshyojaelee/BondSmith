@@ -30,6 +30,12 @@ use crate::study::{
 /// Hard size ceiling for cached `.chem/preview.svg` (`< 30 KB`).
 pub const MAX_PREVIEW_SVG_BYTES: usize = 30 * 1024;
 
+/// Maximum inflated size of a single `.chemz` entry (scene/meta JSON are KB-sized; 64 MiB is
+/// orders of magnitude of headroom while stopping ZIP decompression bombs).
+const MAX_CHEMZ_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total inflated size of all `.chemz` entries.
+const MAX_CHEMZ_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Errors returned by `.chem/` and `.chemz` persistence routines.
 #[derive(Debug, Error)]
 pub enum PackageError {
@@ -241,17 +247,26 @@ fn insert_json<T: Serialize>(
 }
 
 fn resolve_preview_svg(study: &Study) -> Result<String, PackageError> {
+    const BLANK_PREVIEW_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 80 40\" width=\"80pt\" height=\"40pt\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/></svg>\n";
     let svg = match &study.preview_svg {
         Some(custom) => custom.clone(),
         None => {
-            if let Some(first_id) = study.manifest.compound_order.first()
+            let generated = if let Some(first_id) = study.manifest.compound_order.first()
                 && let Some(compound) = study.compounds.get(first_id)
             {
                 compound.structure.render_fallback_preview_svg()
             } else if let Some((_, compound)) = study.compounds.iter().next() {
                 compound.structure.render_fallback_preview_svg()
             } else {
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 80 40\" width=\"80pt\" height=\"40pt\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/></svg>\n".to_owned()
+                BLANK_PREVIEW_SVG.to_owned()
+            };
+            // The auto-generated fallback is a convenience thumbnail: long `label_override`
+            // strings or far-flung coordinates can push it past 30 KB, which must not make an
+            // otherwise valid study unsaveable. Only a caller-supplied preview is rejected.
+            if generated.len() > MAX_PREVIEW_SVG_BYTES {
+                BLANK_PREVIEW_SVG.to_owned()
+            } else {
+                generated
             }
         }
     };
@@ -627,6 +642,7 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
         })?;
 
     let mut files = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx).map_err(|source| PackageError::Zip {
             path: src_zip.to_path_buf(),
@@ -648,13 +664,27 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
         if name.starts_with("exports/") {
             continue;
         }
+        // Decompression-bomb guard: never trust the declared size, cap the bytes actually
+        // inflated per entry and across the whole archive.
         let mut buf = Vec::new();
-        entry
+        (&mut entry)
+            .take(MAX_CHEMZ_ENTRY_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|source| PackageError::Io {
                 path: src_zip.to_path_buf(),
                 source,
             })?;
+        if buf.len() as u64 > MAX_CHEMZ_ENTRY_BYTES {
+            return Err(PackageError::Validation(format!(
+                "archive entry `{name}` inflates beyond the {MAX_CHEMZ_ENTRY_BYTES}-byte limit"
+            )));
+        }
+        total_bytes += buf.len() as u64;
+        if total_bytes > MAX_CHEMZ_TOTAL_BYTES {
+            return Err(PackageError::Validation(format!(
+                "archive inflates beyond the {MAX_CHEMZ_TOTAL_BYTES}-byte total limit"
+            )));
+        }
         files.insert(name, buf);
     }
 

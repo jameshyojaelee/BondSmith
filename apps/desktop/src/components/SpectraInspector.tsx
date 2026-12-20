@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import type { SpectraState } from "../canvas/SpectraCanvas";
-import type { DevBmrbFixture } from "../ipc/client";
+import type { BrukerExperiment, DevBmrbFixture } from "../ipc/client";
 
 export interface SpectraInspectorProps {
   readonly state: SpectraState;
@@ -12,27 +12,26 @@ export interface SpectraInspectorProps {
   readonly onAutoPhase: () => void;
   readonly onSolventLockRef: () => void;
   readonly onLoadBrukerFolder: (folderPath: string) => void;
+  readonly onPickBrukerFolder: () => void;
+  readonly onPickBrukerFile: () => void;
+  /** Every experiment discovered by the last import (sample folder / zip with several expnos). */
+  readonly experiments: readonly BrukerExperiment[];
+  readonly onSelectExperiment: (exp: BrukerExperiment) => void;
 }
-
-const FULMER_SOLVENTS: ReadonlyArray<{ readonly name: string; readonly ppm: number }> = [
-  { name: "CDCl₃", ppm: 7.26 },
-  { name: "DMSO-d₆", ppm: 2.5 },
-  { name: "CD₃OD", ppm: 3.31 },
-  { name: "D₂O", ppm: 4.79 },
-  { name: "Acetone-d₆", ppm: 2.05 },
-  { name: "C₆D₆", ppm: 7.16 },
-];
 
 export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
   state,
   devFixtures,
   lastIpcMs,
   lastPayloadBytes,
-  onUpdateState,
   onToggleBaseline,
   onAutoPhase,
   onSolventLockRef,
   onLoadBrukerFolder,
+  onPickBrukerFolder,
+  onPickBrukerFile,
+  experiments,
+  onSelectExperiment,
 }) => {
   const [folderDraft, setFolderDraft] = useState<string>(
     state.loadedFolder ?? devFixtures[0]?.path ?? "tests/oracle/fixtures/bmrb/bmse000427_1H",
@@ -48,21 +47,49 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
     <aside className="inspector" aria-label="1D NMR recipe stack inspector">
       <section className="inspector-section">
         <div className="panel-section-title">Bruker 1D FID Input</div>
+        <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
+          Open Bruker Folder…
+        </button>
+        <button type="button" className="secondary-btn wide" onClick={onPickBrukerFile}>
+          Open ZIP / File…
+        </button>
+        <p className="panel-hint">Or drop a folder, .zip, fid or 1r anywhere in the window.</p>
+        {experiments.length > 1 && (
+          <div className="fixture-list" role="list" aria-label="Experiments found in this import">
+            <div className="panel-subtitle">Experiments found ({experiments.length})</div>
+            {experiments.map((exp) => {
+              const active = state.loadedFolder === exp.path;
+              return (
+                <button
+                  key={exp.path}
+                  type="button"
+                  role="listitem"
+                  className={`fixture-btn ${active ? "is-active" : ""}`}
+                  title={exp.path}
+                  onClick={() => onSelectExperiment(exp)}
+                >
+                  {exp.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
         {devFixtures.length > 0 && (
-          <div className="solvent-row" style={{ marginBottom: 6 }}>
+          <label className="fixture-select-row">
+            <span className="panel-subtitle">Built-in CC0 BMRB samples</span>
             <select
-              className="solvent-select"
-              aria-label="Quick-load CC0 BMRB Bruker 1D fixture"
-              defaultValue=""
+              className="solvent-select fixture-select"
+              aria-label="Quick-load built-in BMRB sample"
+              value=""
               onChange={(e) => {
-                if (e.target.value) {
-                  setFolderDraft(e.target.value);
-                  onLoadBrukerFolder(e.target.value);
-                }
+                const path = e.target.value;
+                if (!path) return;
+                setFolderDraft(path);
+                onLoadBrukerFolder(path);
               }}
             >
-              <option value="" disabled>
-                Quick-load CC0 BMRB fixture...
+              <option value="">
+                {devFixtures.find((fx) => fx.path === state.loadedFolder)?.label ?? "Choose a sample…"}
               </option>
               {devFixtures.map((fx) => (
                 <option key={fx.id} value={fx.path}>
@@ -70,7 +97,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
                 </option>
               ))}
             </select>
-          </div>
+          </label>
         )}
         <form
           className="smiles-form"
@@ -93,9 +120,6 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
             Load 1D FID
           </button>
         </form>
-        <p className="inspector-caption">
-          Or drag any Bruker 1D folder (<code>fid</code> + <code>acqus</code> + <code>1r</code>) directly onto the viewport.
-        </p>
       </section>
 
       <section className="inspector-section">
@@ -161,23 +185,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
                 L Lock
               </button>
             </div>
-            <div className="solvent-row">
-              <select
-                className="solvent-select"
-                value={state.solventName}
-                onChange={(e) => {
-                  const found = FULMER_SOLVENTS.find((sv) => sv.name === e.target.value);
-                  if (found) {
-                    onUpdateState({ solventName: found.name, solventRefPpm: found.ppm });
-                  }
-                }}
-              >
-                {FULMER_SOLVENTS.map((sv) => (
-                  <option key={sv.name} value={sv.name}>
-                    {sv.name} ({sv.ppm.toFixed(2)} ppm)
-                  </option>
-                ))}
-              </select>
+            <div className="recipe-step-detail mono">
+              {state.solventName} → {state.solventRefPpm.toFixed(2)} ppm (from acqus · Fulmer 2010)
             </div>
           </li>
         </ol>

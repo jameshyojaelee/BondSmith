@@ -11,6 +11,10 @@ use crate::mass::{AdductMasses, Composition};
 pub enum Layout {
     /// Fresh Schrodinger CoordGen 2D layout.
     Coordgen,
+    /// Fresh RDKit native depictor (`RDDepict::compute2DCoords`) 2D layout, used instead of
+    /// CoordGen for large macrocycles (largest SSSR ring > 32 atoms) on which CoordGen's
+    /// macrocycle builder does not terminate.
+    RdkitDepictor,
     /// Coordinates taken unchanged from the input molblock.
     Input,
 }

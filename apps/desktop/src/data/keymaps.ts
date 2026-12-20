@@ -33,9 +33,14 @@ const GLOBAL_BINDINGS: Record<string, KeyBinding> = {
   "Mod+C": { scope: "Global", chord: "Mod+C", action: "clipboard.copy_vector", description: "Vector Copy (Universal Mac PDF 1.4)" },
   "Shift+Alt+Mod+C": { scope: "Global", chord: "Shift+Alt+Mod+C", action: "clipboard.copy_ms_office_svg_first", description: "MS Office Cross-Platform SVG-First Copy" },
   "Alt+Mod+C": { scope: "Global", chord: "Alt+Mod+C", action: "clipboard.copy_smiles", description: "Copy Canonical SMILES" },
-  "Shift+Mod+C": { scope: "Global", chord: "Shift+Mod+C", action: "clipboard.copy_context_text", description: "Copy Context Text (InChIKey)" },
-  "Mod+V": { scope: "Global", chord: "Mod+V", action: "clipboard.smart_paste", description: "Smart Paste" },
+  "Shift+Mod+C": { scope: "Global", chord: "Shift+Mod+C", action: "clipboard.copy_context_text", description: "Copy InChIKey (text)" },
+  "Shift+Mod+D": { scope: "Global", chord: "Shift+Mod+D", action: "view.toggle_theme", description: "Toggle Dark / Light Appearance" },
   "Mod+Z": { scope: "Global", chord: "Mod+Z", action: "history.undo", description: "Atomic Undo" },
+  "Mod+N": { scope: "Global", chord: "Mod+N", action: "study.new_compound", description: "New Compound" },
+  "Mod+S": { scope: "Global", chord: "Mod+S", action: "study.save", description: "Save Study" },
+  "Shift+Mod+S": { scope: "Global", chord: "Shift+Mod+S", action: "study.save_as", description: "Save Study As…" },
+  "Mod+O": { scope: "Global", chord: "Mod+O", action: "study.open", description: "Open Study…" },
+  "Shift+Mod+E": { scope: "Global", chord: "Shift+Mod+E", action: "study.export_pdf", description: "Export Structure as PDF 1.4…" },
   "Shift+Mod+Z": { scope: "Global", chord: "Shift+Mod+Z", action: "history.redo", description: "Atomic Redo" },
 };
 
@@ -66,16 +71,14 @@ const DRAW_HOVER_ATOM_BINDINGS: Record<string, KeyBinding> = {
   "4": { scope: "DrawHoverAtom", chord: "4", action: "atom.sprout_ring.4", description: "Sprout 4-ring" },
   "5": { scope: "DrawHoverAtom", chord: "5", action: "atom.sprout_ring.5", description: "Sprout 5-ring" },
   "6": { scope: "DrawHoverAtom", chord: "6", action: "atom.sprout_ring.6", description: "Sprout 6-ring" },
-  "0": { scope: "DrawHoverAtom", chord: "0", action: "atom.sprout_chair", description: "Sprout chair ring" },
   r: { scope: "DrawHoverAtom", chord: "r", action: "atom.set_generic.R", description: "Set generic R" },
   x: { scope: "DrawHoverAtom", chord: "x", action: "atom.set_generic.X", description: "Set generic X" },
   q: { scope: "DrawHoverAtom", chord: "q", action: "atom.set_generic.Q", description: "Set generic Q" },
   "+": { scope: "DrawHoverAtom", chord: "+", action: "atom.charge_increment", description: "Formal charge +1" },
   "-": { scope: "DrawHoverAtom", chord: "-", action: "atom.charge_decrement", description: "Formal charge -1" },
-  "'": { scope: "DrawHoverAtom", chord: "'", action: "atom.toggle_number", description: "Toggle atom number" },
-  "/": { scope: "DrawHoverAtom", chord: "/", action: "atom.properties_popover", description: "Atom properties" },
   Enter: { scope: "DrawHoverAtom", chord: "Enter", action: "atom.inline_label_edit", description: "Inline label editor" },
   Backspace: { scope: "DrawHoverAtom", chord: "Backspace", action: "atom.delete", description: "Delete atom" },
+  Delete: { scope: "DrawHoverAtom", chord: "Delete", action: "atom.delete", description: "Delete atom" },
 };
 
 const DRAW_HOVER_BOND_BINDINGS: Record<string, KeyBinding> = {
@@ -100,6 +103,8 @@ const DRAW_HOVER_BOND_BINDINGS: Record<string, KeyBinding> = {
   "6": { scope: "DrawHoverBond", chord: "6", action: "bond.fuse_ring.6", description: "Fuse 6-ring" },
   "7": { scope: "DrawHoverBond", chord: "7", action: "bond.fuse_ring.7", description: "Fuse 7-ring" },
   "8": { scope: "DrawHoverBond", chord: "8", action: "bond.fuse_ring.8", description: "Fuse 8-ring" },
+  Backspace: { scope: "DrawHoverBond", chord: "Backspace", action: "bond.delete", description: "Delete bond" },
+  Delete: { scope: "DrawHoverBond", chord: "Delete", action: "bond.delete", description: "Delete bond" },
 };
 
 const DRAW_OPEN_SPACE_BINDINGS: Record<string, KeyBinding> = {
@@ -108,16 +113,15 @@ const DRAW_OPEN_SPACE_BINDINGS: Record<string, KeyBinding> = {
   x: { scope: "DrawOpenSpace", chord: "x", action: "tool.bond", description: "Bond Tool" },
   "Shift+X": { scope: "DrawOpenSpace", chord: "Shift+X", action: "tool.chain", description: "Acyclic Chain Tool" },
   t: { scope: "DrawOpenSpace", chord: "t", action: "tool.text", description: "Text Tool" },
-  "Shift+T": { scope: "DrawOpenSpace", chord: "Shift+T", action: "tool.brackets", description: "Brackets Tool" },
-  e: { scope: "DrawOpenSpace", chord: "e", action: "tool.reaction_arrows", description: "Reaction Arrows Tool" },
-  "Shift+E": { scope: "DrawOpenSpace", chord: "Shift+E", action: "tool.symbols", description: "Symbols Tool" },
+  w: { scope: "DrawOpenSpace", chord: "w", action: "tool.solid_wedge", description: "Solid Wedge Bond Tool" },
+  "Shift+W": { scope: "DrawOpenSpace", chord: "Shift+W", action: "tool.hashed_wedge", description: "Hashed Wedge Bond Tool" },
   j: { scope: "DrawOpenSpace", chord: "j", action: "tool.benzene", description: "Benzene Ring Tool" },
   "Shift+J": { scope: "DrawOpenSpace", chord: "Shift+J", action: "tool.cyclohexane", description: "Cyclohexane Ring Tool" },
   g: { scope: "DrawOpenSpace", chord: "g", action: "tool.eraser", description: "Eraser Tool" },
   "Shift+Mod+K": { scope: "DrawOpenSpace", chord: "Shift+Mod+K", action: "structure.cleanup_2d", description: "Clean Up 2D (CoordGen)" },
-  "Mod+E": { scope: "DrawOpenSpace", chord: "Mod+E", action: "superatom.expand", description: "Expand Superatom" },
-  "Shift+Mod+E": { scope: "DrawOpenSpace", chord: "Shift+Mod+E", action: "superatom.contract", description: "Contract Superatom" },
-  "Alt+Mod+N": { scope: "DrawOpenSpace", chord: "Alt+Mod+N", action: "structure.name_to_structure", description: "Name to Structure" },
+  "Mod+A": { scope: "DrawOpenSpace", chord: "Mod+A", action: "draw.select_all", description: "Select All" },
+  Escape: { scope: "DrawOpenSpace", chord: "Escape", action: "draw.escape", description: "Clear Selection / Select Tool" },
+  "Alt+Mod+Backspace": { scope: "DrawOpenSpace", chord: "Alt+Mod+Backspace", action: "structure.clear", description: "New Blank Canvas" },
   "Shift+Mod+H": { scope: "DrawOpenSpace", chord: "Shift+Mod+H", action: "structure.flip_horizontal", description: "Flip Horizontal" },
   "Shift+Mod+V": { scope: "DrawOpenSpace", chord: "Shift+Mod+V", action: "structure.flip_vertical", description: "Flip Vertical" },
 };
@@ -128,12 +132,10 @@ const SPECTRA_BINDINGS: Record<string, KeyBinding> = {
   f: { scope: "Spectra", chord: "f", action: "spectra.full_spectrum", description: "Full Spectrum" },
   h: { scope: "Spectra", chord: "h", action: "spectra.fit_height", description: "Fit Vertical Height" },
   c: { scope: "Spectra", chord: "c", action: "spectra.toggle_crosshair", description: "Toggle Crosshair" },
-  Space: { scope: "Spectra", chord: "Space", action: "spectra.toggle_overlay_stacked", description: "Toggle Overlay / Stacked" },
   Escape: { scope: "Spectra", chord: "Escape", action: "spectra.pointer", description: "Pointer Tool" },
   p: { scope: "Spectra", chord: "p", action: "spectra.phase_hud", description: "Phase HUD (drag PH0, right/Alt-drag PH1)" },
   "Shift+P": { scope: "Spectra", chord: "Shift+P", action: "spectra.auto_phase", description: "Auto-Phase" },
   b: { scope: "Spectra", chord: "b", action: "spectra.baseline_hud", description: "Baseline HUD (arPLS)" },
-  w: { scope: "Spectra", chord: "w", action: "spectra.apodization_hud", description: "Apodization HUD" },
   l: { scope: "Spectra", chord: "l", action: "spectra.solvent_lock_ref", description: "Solvent Lock-Ref (Fulmer 2010)" },
 };
 
@@ -158,6 +160,9 @@ export function normalizeChord(e: KeyboardEvent): string {
     key = "Space";
   } else if (e.code.startsWith("Digit") && (e.shiftKey || mod || e.altKey)) {
     key = e.code.slice(5);
+  } else if ((mod || e.altKey) && /^Key[A-Z]$/.test(e.code)) {
+    // macOS Option rewrites e.key ("c" -> "ç", "C" -> "Ç"): match ⌥ / ⌘ chords by physical e.code.
+    key = e.code.slice(3);
   } else if (key.length === 1 && /^[a-zA-Z]$/.test(key)) {
     key = mod || e.altKey || e.shiftKey ? key.toUpperCase() : key.toLowerCase();
   }

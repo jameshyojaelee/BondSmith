@@ -34,8 +34,10 @@ chem-model = { path = "../../../crates/chem-model" }
 chem-rdkit-bridge = { path = "../../../crates/chem-rdkit-bridge" }
 chem-render = { path = "../../../crates/chem-render" }
 nmr-dsp = { path = "../../../crates/nmr-dsp" }
+rfd = { version = "0.15.4", default-features = false, features = ["gtk3"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 spectra-io = { path = "../../../crates/spectra-io" }
 tauri = { version = "2", features = [] }
 thiserror = "2.0"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
