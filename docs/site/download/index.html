@@ -924,9 +924,24 @@
         return guessMacArchSync();
       }
 
+      function hasExplicitHash(rawHash) {
+        const hash = String(rawHash || '').replace('#', '').toLowerCase();
+        return (
+          hash === 'macos-x64' ||
+          hash === 'mac-x64' ||
+          hash === 'mac-intel' ||
+          hash === 'macos-arm64' ||
+          hash === 'mac-arm64' ||
+          hash === 'win' ||
+          hash === 'windows' ||
+          hash === 'linux' ||
+          hash === 'linux-x64'
+        );
+      }
+
       let detectedOS = detectOSFromSync();
       let activeOS = detectedOS;
-      let userSelectedTab = Boolean(window.location.hash);
+      let userSelectedTab = hasExplicitHash(window.location.hash);
       let releaseData = null;
 
       function fmtMb(bytes) {
@@ -1093,7 +1108,7 @@
       });
 
       window.addEventListener('hashchange', () => {
-        userSelectedTab = true;
+        userSelectedTab = hasExplicitHash(window.location.hash);
         activeOS = detectOSFromSync();
         render();
       });
@@ -1104,22 +1119,25 @@
         navigator.userAgentData &&
         typeof navigator.userAgentData.getHighEntropyValues === 'function'
       ) {
-        navigator.userAgentData
-          .getHighEntropyValues(['architecture'])
-          .then((hints) => {
-            if (hints && typeof hints.architecture === 'string') {
-              const arch = hints.architecture.toLowerCase();
-              const refined = arch.includes('arm') ? 'macos-arm64' : arch.includes('x86') ? 'macos-x64' : detectedOS;
-              if (refined !== detectedOS) {
-                detectedOS = refined;
-                if (!userSelectedTab) {
-                  activeOS = refined;
+        const uaPlatform = String(navigator.userAgentData.platform || '').toLowerCase();
+        if (!uaPlatform || uaPlatform.includes('mac')) {
+          navigator.userAgentData
+            .getHighEntropyValues(['architecture'])
+            .then((hints) => {
+              if (hints && typeof hints.architecture === 'string') {
+                const arch = hints.architecture.toLowerCase();
+                const refined = arch.includes('arm') ? 'macos-arm64' : arch.includes('x86') ? 'macos-x64' : detectedOS;
+                if (refined !== detectedOS) {
+                  detectedOS = refined;
+                  if (!userSelectedTab) {
+                    activeOS = refined;
+                  }
+                  render();
                 }
-                render();
               }
-            }
-          })
-          .catch(() => {});
+            })
+            .catch(() => {});
+        }
       }
 
       render();
