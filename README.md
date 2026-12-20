@@ -22,12 +22,12 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/license-MIT-c81e32.svg" alt="License: MIT" />
-    <img src="https://img.shields.io/badge/copyleft-0%25%20GPL%2FLGPL%2FODbL-0f766e.svg" alt="Copyleft: 0% GPL/LGPL/ODbL" />
-    <img src="https://img.shields.io/badge/PubChem-6%2C589%2F6%2C589%20Exact-166534.svg" alt="PubChem: 6,589/6,589 Exact" />
-    <img src="https://img.shields.io/badge/Bruker%201D-45%2F45%20Verified-0f766e.svg" alt="Bruker 1D: 45/45 Verified" />
-    <img src="https://img.shields.io/badge/256K%20Drag--Phase-0.55%20ms-1d4ed8.svg" alt="256K Drag-Phase: 0.55 ms" />
-    <img src="https://img.shields.io/badge/macOS%20Binary-21%20MB-c81e32.svg" alt="macOS Binary: 21 MB" />
+    <img src="https://img.shields.io/badge/license-MIT-c81e32?style=flat-square&labelColor=111318" alt="License: MIT" />
+    <img src="https://img.shields.io/badge/copyleft-0%25%20GPL%2FLGPL%2FODbL-272c36?style=flat-square&labelColor=111318" alt="Copyleft: 0% GPL/LGPL/ODbL" />
+    <img src="https://img.shields.io/badge/PubChem-6%2C589%2F6%2C589%20Exact-c81e32?style=flat-square&labelColor=111318" alt="PubChem: 6,589/6,589 Exact" />
+    <img src="https://img.shields.io/badge/Bruker%201D-45%2F45%20Verified-272c36?style=flat-square&labelColor=111318" alt="Bruker 1D: 45/45 Verified" />
+    <img src="https://img.shields.io/badge/256K%20Drag--Phase-0.55%20ms-272c36?style=flat-square&labelColor=111318" alt="256K Drag-Phase: 0.55 ms" />
+    <img src="https://img.shields.io/badge/macOS%20Binary-21%20MB-c81e32?style=flat-square&labelColor=111318" alt="macOS Binary: 21 MB" />
   </p>
 </div>
 
