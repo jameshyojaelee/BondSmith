@@ -43,6 +43,10 @@
 
 ## Verified Benchmarks (v0.1)
 
+<p align="center">
+  <img src="assets/verification-benchmarks.png" alt="BondSmith empirical verification: 6,589/6,589 PubChem exact chemistry and zero-overlap layouts, 45/45 real CC0 BMRB Bruker 1D NMR datasets below 1e-12 L2 parity, and sub-millisecond real-time DSP and layout latencies." width="100%" />
+</p>
+
 | Verification Suite | Scope | Verified Result |
 |---|---|---|
 | **Chemistry Oracle & PubChem Stress** | `6,589` diverse PubChem molecules (`67,265` assertions) | **`6,589 / 6,589` PASS** · InChIKey `100%` · exact mass `≤ 8.04e-10 Da` |
