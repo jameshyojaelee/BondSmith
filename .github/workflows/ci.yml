@@ -1,0 +1,92 @@
+name: Core CI & Clean-Room Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-workspace:
+    name: Rust Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Workspace typecheck
+        run: cargo check --workspace
+
+      - name: Style sheets & keymap collision tests
+        run: cargo test -p chem-model -- --nocapture
+
+      - name: Workspace test suite
+        run: cargo test --workspace
+
+  license-gate:
+    name: License, Advisory & Ban Gate (cargo-deny)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny check (licenses, advisories, bans)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses advisories bans
+
+  clean-room-ip-gate:
+    name: Clean-Room IP & Font Provenance Gate
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enforce zero competitor trademarks in code, presets & manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGETS=()
+          for path in crates styles keymaps Cargo.toml package.json pnpm-workspace.yaml apps; do
+            if [ -e "$path" ]; then
+              TARGETS+=("$path")
+            fi
+          done
+          # Guard against forbidden competitor trademarks
+          PATTERN='(\bChemDraw\b|\bMnova\b|\bMestReNova\b|\bGSD\b|\bqGSD\b|ACS Document 1996|TeX Gyre Heros)'
+          if grep -rnE -i "$PATTERN" "${TARGETS[@]}"; then
+            echo "::error::Clean-room IP gate failed: forbidden trademark or banned font reference found."
+            exit 1
+          fi
+          echo "Clean-room IP grep check passed with 0 matches."
+
+      - name: Verify permissive font families, licenses, and zero LPPL fonts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f assets/fonts/PROVENANCE.md
+          for family in arimo liberation-sans stix-two inter jetbrains-mono; do
+            test -d "assets/fonts/$family"
+            test -f "assets/fonts/$family/LICENSE.txt"
+          done
+          if [ -n "$(find assets/fonts -iname '*gyre*' -o -iname '*heros*')" ]; then
+            echo "::error::Forbidden LPPL font found under assets/fonts/"
+            exit 1
+          fi
+          echo "All 5 permissive font families and licenses verified."

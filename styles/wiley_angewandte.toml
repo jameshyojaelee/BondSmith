@@ -1,0 +1,42 @@
+# Canonical Wiley / Angewandte Style
+# Primary values follow Compact guidelines; standard_variant captures Standard guidelines.
+# Derived strictly from published Wiley-VCH / Angewandte Chemie author guidelines.
+
+schema_version = 1
+id = "wiley_angewandte"
+name = "Wiley / Angewandte Style"
+publisher = "Wiley-VCH"
+guideline_url = "https://onlinelibrary.wiley.com/page/journal/15213773/homepage/notice-to-authors"
+
+[geometry]
+fixed_bond_length_pt = 14.4
+plain_line_width_pt = 0.60
+bold_wedge_width_pt = 2.00
+hash_spacing_pt = 2.50
+margin_width_pt = 1.60
+double_bond_spacing_pct = 18.0
+chain_angle_deg = 120.0
+
+[typography]
+atom_font_family = "Arimo"
+atom_font_size_pt = 8.0
+atom_font_weight = "regular"
+caption_font_family = "Arimo"
+caption_font_size_pt = 8.0
+caption_font_weight = "regular"
+math_font_family = "STIX Two Math"
+
+[page]
+single_column_width_cm = 8.4
+double_column_width_cm = 17.8
+
+[standard_variant]
+fixed_bond_length_pt = 17.0
+plain_line_width_pt = 0.75
+bold_wedge_width_pt = 2.60
+hash_spacing_pt = 2.60
+margin_width_pt = 2.00
+double_bond_spacing_pct = 18.0
+chain_angle_deg = 120.0
+atom_font_size_pt = 12.0
+caption_font_size_pt = 12.0

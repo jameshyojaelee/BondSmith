@@ -1,0 +1,189 @@
+# Builds the single self-contained libchem_rdkit (RDKit 2026.03.6 + CoordGen + InChI 1.07.3)
+# on all Phase-0 targets, proves it leaks no Boost/zlib/third-party shared libraries,
+# runs the C smoke test and `cargo test -p chem-rdkit-bridge` against it, then publishes
+# SHA-256-checksummed, provenance-attested tarballs across macOS, Windows, and Linux.
+name: build-rdkit-bridge
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["rdkit-bridge-v*"]
+    paths:
+      - "native/rdkit-bridge/**"
+      - "crates/chem-rdkit-bridge/**"
+      - ".github/workflows/build-rdkit-bridge.yml"
+  pull_request:
+    paths:
+      - "native/rdkit-bridge/**"
+      - "crates/chem-rdkit-bridge/**"
+      - ".github/workflows/build-rdkit-bridge.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-rdkit-bridge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write       # build-provenance attestation (Sigstore, no secrets)
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, os: macos-15,       osx_arch: arm64 }
+          - { target: darwin-x64,   os: macos-15-intel, osx_arch: x86_64 }
+          - { target: windows-x64,  os: windows-2022,   build_dir: 'C:/rb' }
+          - { target: linux-x64,    os: ubuntu-22.04 }   # glibc 2.35 baseline
+    env:
+      # Short build root on Windows (matrix.build_dir): RDKit object paths otherwise exceed MAX_PATH.
+      BUILD_DIR: ${{ matrix.build_dir || format('{0}/native/rdkit-bridge/build', github.workspace) }}
+      DEPS_CACHE: ${{ github.workspace }}/native/rdkit-bridge/.deps-cache
+      BONDSMITH_REQUIRE_RDKIT: "1"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Library file name
+        id: lib
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            macOS)   echo "name=libchem_rdkit.dylib" >> "$GITHUB_OUTPUT" ;;
+            Linux)   echo "name=libchem_rdkit.so"    >> "$GITHUB_OUTPUT" ;;
+            Windows) echo "name=chem_rdkit.dll"      >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      # Reuse a previously built library when nothing that affects it has changed.
+      - name: Restore cached libchem_rdkit
+        id: dist-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/dist
+          key: libchem_rdkit-${{ matrix.target }}-${{ hashFiles('native/rdkit-bridge/CMakeLists.txt', 'native/rdkit-bridge/cmake/**', 'native/rdkit-bridge/src/**', 'native/rdkit-bridge/include/**', 'native/rdkit-bridge/symbols/**', 'native/rdkit-bridge/tests/**', 'native/rdkit-bridge/licenses/**') }}
+
+      - name: Restore SHA-256-pinned source tarballs
+        if: steps.dist-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DEPS_CACHE }}
+          key: rdkit-bridge-deps-${{ hashFiles('native/rdkit-bridge/cmake/versions.cmake') }}
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS' && steps.dist-cache.outputs.cache-hit != 'true'
+        run: |
+          command -v ninja || brew install ninja
+          cmake --version
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux' && steps.dist-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+          cmake --version
+          ldd --version | head -1
+
+      - name: MSVC developer environment (x64, /MD)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows' && steps.dist-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          cmake --version
+
+      - name: Configure + build (macOS / Linux)
+        if: runner.os != 'Windows' && steps.dist-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          extra=()
+          if [[ -n "${{ matrix.osx_arch }}" ]]; then
+            extra+=("-DCMAKE_OSX_ARCHITECTURES=${{ matrix.osx_arch }}" "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0")
+          fi
+          cmake -S native/rdkit-bridge -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DBONDSMITH_DEPS_CACHE="$DEPS_CACHE" "${extra[@]}"
+          cmake --build "$BUILD_DIR"
+
+      - name: Configure + build (Windows MSVC /MD)
+        if: runner.os == 'Windows' && steps.dist-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          cmake -S native/rdkit-bridge -B $env:BUILD_DIR -G Ninja -DCMAKE_BUILD_TYPE=Release `
+                -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+                -DBONDSMITH_DEPS_CACHE="$env:DEPS_CACHE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $env:BUILD_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: C smoke test (pure C caller)
+        if: steps.dist-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: ctest --test-dir "$BUILD_DIR/bridge" --output-on-failure
+
+      - name: Leak check (otool -L / readelf+ldd / dumpbin) + exported symbols
+        shell: bash
+        run: native/rdkit-bridge/scripts/check-leaks.sh "$BUILD_DIR/dist/lib/${{ steps.lib.outputs.name }}"
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo test -p chem-rdkit-bridge (against the freshly built library)
+        env:
+          BONDSMITH_RDKIT_LIB: ${{ env.BUILD_DIR }}/dist/lib/${{ steps.lib.outputs.name }}
+        run: cargo test -p chem-rdkit-bridge --locked -- --nocapture
+
+      - name: Package (tar.gz + SHA-256)
+        id: pkg
+        shell: bash
+        run: |
+          out="${{ github.workspace }}/rdkit-bridge-packages"
+          native/rdkit-bridge/scripts/package.sh "${{ matrix.target }}" "$BUILD_DIR/dist" "$out"
+          echo "dir=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request' && github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.pkg.outputs.dir }}/*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libchem_rdkit-${{ matrix.target }}
+          path: ${{ steps.pkg.outputs.dir }}/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release assets
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/rdkit-bridge-v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Verify checksums and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd packages
+          sha256sum -c ./*.sha256
+          cat ./*.sha256 > SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+             --title "libchem_rdkit ${GITHUB_REF_NAME}" \
+             --notes "Self-contained libchem_rdkit (RDKit + CoordGen + InChI). Verify with SHA256SUMS and 'gh attestation verify'." \
+             ./*.tar.gz ./*.sha256 SHA256SUMS

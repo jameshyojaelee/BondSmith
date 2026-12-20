@@ -1,0 +1,510 @@
+//! Fulmer (2010) / Gottlieb (1997) / Babij (2016) solvent residual auto-referencing,
+//! temperature-corrected `D2O` HOD shift, and IUPAC `Xi`-scale heteronuclear propagation.
+
+use serde::{Deserialize, Serialize};
+
+/// Canonical deuterated NMR solvent identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Solvent {
+    /// Chloroform-d (`CDCl3`).
+    CdCl3,
+    /// Dimethyl sulfoxide-d6 (`DMSO-d6`).
+    DmsoD6,
+    /// Methanol-d4 (`CD3OD`).
+    Cd3Od,
+    /// Deuterium oxide (`D2O`).
+    D2O,
+    /// Acetone-d6.
+    AcetoneD6,
+    /// Benzene-d6 (`C6D6`).
+    C6D6,
+    /// Dichloromethane-d2 (`CD2Cl2`).
+    Cd2Cl2,
+    /// Acetonitrile-d3 (`CD3CN`).
+    Cd3Cn,
+    /// Tetrahydrofuran-d8 (`THF-d8`).
+    ThfD8,
+    /// N,N-Dimethylformamide-d7 (`DMF-d7`).
+    DmfD7,
+    /// Toluene-d8.
+    TolueneD8,
+    /// Pyridine-d5.
+    PyridineD5,
+}
+
+/// Deuterium spin-1 residual solvent multiplet pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolventMultiplet {
+    /// Singlet (1 line).
+    Singlet,
+    /// 1:1:1 triplet (1 deuterium, `I = 1`).
+    DeuteriumTriplet,
+    /// 1:2:3:2:1 quintet (2 deuteriums).
+    DeuteriumQuintet,
+    /// 1:3:6:7:6:3:1 septet (3 deuteriums).
+    DeuteriumSeptet,
+    /// Complex/overlapping multiplet.
+    Multiplet,
+}
+
+/// Fulmer (2010) / Gottlieb (1997) reference entry for a solvent + nucleus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolventReferenceEntry {
+    /// Solvent.
+    pub solvent: Solvent,
+    /// Expected `1H` residual shift (ppm) at 298 K.
+    pub h1_ppm: f64,
+    /// Expected `1H` residual multiplet.
+    pub h1_mult: SolventMultiplet,
+    /// `^2J_HD` coupling (Hz) for `1H` residual (`0.0` for singlet).
+    pub h1_j_hz: f64,
+    /// Expected `H2O` peak in this solvent (ppm).
+    pub h1_water_ppm: f64,
+    /// Expected `13C` solvent shift (ppm), if applicable (`None` for `D2O`).
+    pub c13_ppm: Option<f64>,
+    /// Expected `13C` multiplet.
+    pub c13_mult: Option<SolventMultiplet>,
+    /// `^1J_CD` coupling (Hz) for `13C`.
+    pub c13_j_hz: Option<f64>,
+}
+
+/// Embedded Fulmer (2010) / Gottlieb (1997) / Babij (2016) solvent reference table.
+pub const FULMER_SOLVENT_TABLE: &[SolventReferenceEntry] = &[
+    SolventReferenceEntry {
+        solvent: Solvent::CdCl3,
+        h1_ppm: 7.26,
+        h1_mult: SolventMultiplet::Singlet,
+        h1_j_hz: 0.0,
+        h1_water_ppm: 1.56,
+        c13_ppm: Some(77.16),
+        c13_mult: Some(SolventMultiplet::DeuteriumTriplet),
+        c13_j_hz: Some(32.0),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::DmsoD6,
+        h1_ppm: 2.50,
+        h1_mult: SolventMultiplet::DeuteriumQuintet,
+        h1_j_hz: 1.9,
+        h1_water_ppm: 3.33,
+        c13_ppm: Some(39.52),
+        c13_mult: Some(SolventMultiplet::DeuteriumSeptet),
+        c13_j_hz: Some(21.0),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::Cd3Od,
+        h1_ppm: 3.31,
+        h1_mult: SolventMultiplet::DeuteriumQuintet,
+        h1_j_hz: 1.6,
+        h1_water_ppm: 4.87,
+        c13_ppm: Some(49.00),
+        c13_mult: Some(SolventMultiplet::DeuteriumSeptet),
+        c13_j_hz: Some(21.4),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::D2O,
+        h1_ppm: 4.79,
+        h1_mult: SolventMultiplet::Singlet,
+        h1_j_hz: 0.0,
+        h1_water_ppm: 4.79,
+        c13_ppm: None,
+        c13_mult: None,
+        c13_j_hz: None,
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::AcetoneD6,
+        h1_ppm: 2.05,
+        h1_mult: SolventMultiplet::DeuteriumQuintet,
+        h1_j_hz: 2.2,
+        h1_water_ppm: 2.84,
+        c13_ppm: Some(29.84),
+        c13_mult: Some(SolventMultiplet::DeuteriumSeptet),
+        c13_j_hz: Some(19.5),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::C6D6,
+        h1_ppm: 7.16,
+        h1_mult: SolventMultiplet::Singlet,
+        h1_j_hz: 0.0,
+        h1_water_ppm: 0.40,
+        c13_ppm: Some(128.06),
+        c13_mult: Some(SolventMultiplet::DeuteriumTriplet),
+        c13_j_hz: Some(24.3),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::Cd2Cl2,
+        h1_ppm: 5.32,
+        h1_mult: SolventMultiplet::DeuteriumTriplet,
+        h1_j_hz: 1.1,
+        h1_water_ppm: 1.52,
+        c13_ppm: Some(53.84),
+        c13_mult: Some(SolventMultiplet::DeuteriumQuintet),
+        c13_j_hz: Some(27.2),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::Cd3Cn,
+        h1_ppm: 1.94,
+        h1_mult: SolventMultiplet::DeuteriumQuintet,
+        h1_j_hz: 2.5,
+        h1_water_ppm: 2.13,
+        c13_ppm: Some(1.32),
+        c13_mult: Some(SolventMultiplet::DeuteriumSeptet),
+        c13_j_hz: Some(21.0),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::ThfD8,
+        h1_ppm: 3.58,
+        h1_mult: SolventMultiplet::Multiplet,
+        h1_j_hz: 0.0,
+        h1_water_ppm: 2.46,
+        c13_ppm: Some(67.21),
+        c13_mult: Some(SolventMultiplet::DeuteriumQuintet),
+        c13_j_hz: Some(22.2),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::DmfD7,
+        h1_ppm: 8.03,
+        h1_mult: SolventMultiplet::Singlet,
+        h1_j_hz: 0.0,
+        h1_water_ppm: 3.50,
+        c13_ppm: Some(163.15),
+        c13_mult: Some(SolventMultiplet::DeuteriumTriplet),
+        c13_j_hz: Some(29.8),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::TolueneD8,
+        h1_ppm: 2.08,
+        h1_mult: SolventMultiplet::DeuteriumQuintet,
+        h1_j_hz: 2.2,
+        h1_water_ppm: 0.43,
+        c13_ppm: Some(20.43),
+        c13_mult: Some(SolventMultiplet::DeuteriumSeptet),
+        c13_j_hz: Some(19.5),
+    },
+    SolventReferenceEntry {
+        solvent: Solvent::PyridineD5,
+        h1_ppm: 8.74,
+        h1_mult: SolventMultiplet::Multiplet,
+        h1_j_hz: 0.0,
+        h1_water_ppm: 4.90,
+        c13_ppm: Some(150.35),
+        c13_mult: Some(SolventMultiplet::DeuteriumTriplet),
+        c13_j_hz: Some(27.5),
+    },
+];
+
+/// Exact IUPAC `Xi` ratios (%) from Harris et al., *Pure Appl. Chem.* 2001/2008.
+pub const IUPAC_XI_1H: f64 = 100.000_000;
+/// `13C` TMS `Xi` ratio (%).
+pub const IUPAC_XI_13C: f64 = 25.145_020;
+/// `19F` `CFCl3` `Xi` ratio (%).
+pub const IUPAC_XI_19F: f64 = 94.094_011;
+/// `31P` 85% `H3PO4` `Xi` ratio (%).
+pub const IUPAC_XI_31P: f64 = 40.480_742;
+/// `15N` liquid `NH3` `Xi` ratio (%).
+pub const IUPAC_XI_15N: f64 = 10.132_912;
+
+/// Look up the IUPAC `Xi` ratio (%) for a nucleus string (`"1H"`, `"13C"`, `"19F"`, `"31P"`, `"15N"`).
+#[must_use]
+pub fn iupac_xi_ratio(nucleus: &str) -> Option<f64> {
+    match nucleus.trim().trim_matches(['<', '>']).to_ascii_uppercase().as_str() {
+        "1H" | "H1" => Some(IUPAC_XI_1H),
+        "13C" | "C13" => Some(IUPAC_XI_13C),
+        "19F" | "F19" => Some(IUPAC_XI_19F),
+        "31P" | "P31" => Some(IUPAC_XI_31P),
+        "15N" | "N15" => Some(IUPAC_XI_15N),
+        _ => None,
+    }
+}
+
+/// Propagate a locked `1H` 0-ppm reference frequency `sf_1h_mhz` (MHz) to any heteronucleus
+/// via the unified IUPAC `Xi` scale: `sf_x = sf_1h * (Xi_x / 100.0)`.
+#[must_use]
+pub fn propagate_iupac_xi_sf(sf_1h_mhz: f64, target_nucleus: &str) -> Option<f64> {
+    let xi = iupac_xi_ratio(target_nucleus)?;
+    Some(sf_1h_mhz * (xi / 100.0))
+}
+
+/// Temperature-corrected `D2O` HOD chemical shift (Gottlieb/Wishart):
+/// `delta_HOD(T) = 5.060 - 0.0122 * T_C + 2.11e-5 * T_C^2` (where `T_C = temp_k - 273.15`).
+#[must_use]
+pub fn d2o_hod_ppm(temp_k: f64) -> f64 {
+    let t_c = temp_k - 273.15;
+    5.060 - 0.0122 * t_c + 2.11e-5 * t_c * t_c
+}
+
+/// Parse common Bruker / Varian / IUPAC solvent names into [`Solvent`].
+#[must_use]
+pub fn parse_solvent(raw: &str) -> Option<Solvent> {
+    let s = raw.trim().trim_matches(['<', '>']).to_ascii_lowercase();
+    match s.as_str() {
+        "cdcl3" | "chloroform-d" | "chloroform" => Some(Solvent::CdCl3),
+        "dmso" | "dmso-d6" | "dmsod6" | "h2o+dmso" => Some(Solvent::DmsoD6),
+        "meod" | "cd3od" | "methanol-d4" | "methanol" => Some(Solvent::Cd3Od),
+        "d2o" | "h2o+d2o" | "water" => Some(Solvent::D2O),
+        "acetone" | "aceton" | "acetone-d6" | "acetoned6" => Some(Solvent::AcetoneD6),
+        "c6d6" | "benzene" | "benzene-d6" => Some(Solvent::C6D6),
+        "cd2cl2" | "dcm" | "dcm-d2" => Some(Solvent::Cd2Cl2),
+        "cd3cn" | "mecn" | "acetonitrile" | "acetonitrile-d3" => Some(Solvent::Cd3Cn),
+        "thf" | "thf-d8" => Some(Solvent::ThfD8),
+        "dmf" | "dmf-d7" => Some(Solvent::DmfD7),
+        "tol" | "toluene" | "toluene-d8" => Some(Solvent::TolueneD8),
+        "pyr" | "pyridine" | "pyridine-d5" => Some(Solvent::PyridineD5),
+        _ => None,
+    }
+}
+
+/// Look up the [`SolventReferenceEntry`] for a [`Solvent`].
+#[must_use]
+pub fn solvent_entry(solvent: Solvent) -> &'static SolventReferenceEntry {
+    FULMER_SOLVENT_TABLE
+        .iter()
+        .find(|e| e.solvent == solvent)
+        .expect("all Solvent variants present in FULMER_SOLVENT_TABLE")
+}
+
+/// Output of solvent auto-referencing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolventReferenceResult {
+    /// Matched solvent.
+    pub solvent: Solvent,
+    /// Target literature chemical shift (ppm).
+    pub target_ppm: f64,
+    /// Observed chemical shift before correction (ppm).
+    pub observed_ppm: f64,
+    /// Shift delta `target_ppm - observed_ppm` to add to `offset_ppm`.
+    pub delta_ppm: f64,
+    /// Multiplet pattern match confidence score in `[0.0, 1.0]`.
+    pub pattern_score: f64,
+    /// Whether multiplet pattern verification confirmed the expected deuterium splitting.
+    pub multiplet_verified: bool,
+}
+
+/// Find sub-bin parabolic peak center around discrete local maximum `idx`.
+fn parabolic_peak_index(spec: &[f64], idx: usize) -> f64 {
+    if idx == 0 || idx + 1 >= spec.len() {
+        return idx as f64;
+    }
+    let y0 = spec[idx - 1];
+    let y1 = spec[idx];
+    let y2 = spec[idx + 1];
+    let denom = y0 - 2.0 * y1 + y2;
+    if denom.abs() < 1e-30 {
+        return idx as f64;
+    }
+    let delta = 0.5 * (y0 - y2) / denom;
+    idx as f64 + delta.clamp(-0.5, 0.5)
+}
+
+/// Score how well a candidate center index `c` matches the expected deuterium multiplet
+/// spacing `j_hz` (in bins `j_bins = j_hz / hz_per_bin`).
+fn score_deuterium_multiplet(
+    spec: &[f64],
+    c: usize,
+    mult: SolventMultiplet,
+    j_bins: f64,
+) -> (f64, bool) {
+    let n = spec.len();
+    let center_h = spec[c];
+    if center_h <= 0.0 {
+        return (0.0, false);
+    }
+
+    let sample_peak = |offset_bins: f64| -> f64 {
+        let pos = c as f64 + offset_bins;
+        if pos < 1.0 || pos >= (n - 1) as f64 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let base = pos.round() as usize;
+        let lo = base.saturating_sub(2);
+        let hi = (base + 2).min(n - 1);
+        spec[lo..=hi].iter().copied().fold(0.0_f64, f64::max)
+    };
+
+    match mult {
+        SolventMultiplet::Singlet | SolventMultiplet::Multiplet => (1.0, true),
+        SolventMultiplet::DeuteriumTriplet => {
+            if j_bins < 1.5 {
+                return (0.8, false);
+            }
+            let left = sample_peak(-j_bins);
+            let right = sample_peak(j_bins);
+            // Expect 1:1:1 triplet (left ~ center ~ right)
+            let r_l = (left / center_h).clamp(0.0, 2.0);
+            let r_r = (right / center_h).clamp(0.0, 2.0);
+            let sym = 1.0 - 0.5 * ((r_l - 1.0).abs() + (r_r - 1.0).abs()).min(1.0);
+            let verified = r_l > 0.45 && r_r > 0.45 && (r_l - r_r).abs() < 0.4;
+            (sym.max(0.0), verified)
+        }
+        SolventMultiplet::DeuteriumQuintet => {
+            if j_bins < 1.5 {
+                // Unresolved quintet collapses into a sharp singlet — still valid!
+                return (0.85, false);
+            }
+            // Expect 1:2:3:2:1 -> +/-1J ~ 2/3, +/-2J ~ 1/3
+            let l1 = sample_peak(-j_bins) / center_h;
+            let r1 = sample_peak(j_bins) / center_h;
+            let l2 = sample_peak(-2.0 * j_bins) / center_h;
+            let r2 = sample_peak(2.0 * j_bins) / center_h;
+            let err1 = ((l1 - 2.0 / 3.0).abs() + (r1 - 2.0 / 3.0).abs()) * 0.5;
+            let err2 = ((l2 - 1.0 / 3.0).abs() + (r2 - 1.0 / 3.0).abs()) * 0.5;
+            let score = (1.0 - 0.65 * err1 - 0.35 * err2).clamp(0.0, 1.0);
+            let verified = l1 > 0.35 && r1 > 0.35 && l2 > 0.12 && r2 > 0.12;
+            (score, verified)
+        }
+        SolventMultiplet::DeuteriumSeptet => {
+            if j_bins < 1.5 {
+                return (0.85, false);
+            }
+            // Expect 1:3:6:7:6:3:1 -> +/-1J ~ 6/7, +/-2J ~ 3/7, +/-3J ~ 1/7
+            let l1 = sample_peak(-j_bins) / center_h;
+            let r1 = sample_peak(j_bins) / center_h;
+            let l2 = sample_peak(-2.0 * j_bins) / center_h;
+            let r2 = sample_peak(2.0 * j_bins) / center_h;
+            let err1 = ((l1 - 6.0 / 7.0).abs() + (r1 - 6.0 / 7.0).abs()) * 0.5;
+            let err2 = ((l2 - 3.0 / 7.0).abs() + (r2 - 3.0 / 7.0).abs()) * 0.5;
+            let score = (1.0 - 0.6 * err1 - 0.4 * err2).clamp(0.0, 1.0);
+            let verified = l1 > 0.45 && r1 > 0.45 && l2 > 0.20 && r2 > 0.20;
+            (score, verified)
+        }
+    }
+}
+
+/// Auto-reference a real 1D spectrum (`k = 0` at `offset_ppm`, decreasing by `sw_ppm / N` per bin)
+/// against the Fulmer (2010) / Gottlieb (1997) solvent residual peak.
+///
+/// Uses multiplet-pattern verification (e.g., 1:1:1 `CDCl3` `13C` triplet, 1:2:3:2:1 `DMSO-d6`
+/// quintet, 1:3:6:7:6:3:1 septet) so nearby compound singlets do not hijack the lock!
+#[must_use]
+pub fn auto_reference_solvent(
+    spec: &[f64],
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    nucleus: &str,
+    solvent_name: &str,
+    temp_k: Option<f64>,
+) -> Option<SolventReferenceResult> {
+    let n = spec.len();
+    if n < 16 || sw_hz <= 0.0 || sf_mhz <= 0.0 {
+        return None;
+    }
+    let solvent = parse_solvent(solvent_name)?;
+    let entry = solvent_entry(solvent);
+    let nuc = nucleus.trim().trim_matches(['<', '>']).to_ascii_uppercase();
+
+    let (target_ppm, mult, j_hz, search_half_ppm) = match nuc.as_str() {
+        "1H" | "H1" => {
+            let target = if solvent == Solvent::D2O {
+                d2o_hod_ppm(temp_k.unwrap_or(298.15))
+            } else {
+                entry.h1_ppm
+            };
+            (target, entry.h1_mult, entry.h1_j_hz, 0.50)
+        }
+        "13C" | "C13" => {
+            let target = entry.c13_ppm?;
+            (target, entry.c13_mult.unwrap_or(SolventMultiplet::Singlet), entry.c13_j_hz.unwrap_or(0.0), 3.0)
+        }
+        _ => return None,
+    };
+
+    let sw_ppm = sw_hz / sf_mhz;
+    let ppm_per_bin = sw_ppm / n as f64;
+    let hz_per_bin = sw_hz / n as f64;
+    let j_bins = j_hz / hz_per_bin;
+
+    let ppm_of = |idx: f64| -> f64 { offset_ppm - idx * ppm_per_bin };
+    let idx_of = |ppm: f64| -> f64 { (offset_ppm - ppm) / ppm_per_bin };
+
+    let hi_ppm = target_ppm + search_half_ppm;
+    let lo_ppm = target_ppm - search_half_ppm;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let k_start = idx_of(hi_ppm).floor().max(1.0) as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let k_end = (idx_of(lo_ppm).ceil().min((n - 2) as f64)) as usize;
+    if k_start >= k_end {
+        return None;
+    }
+
+    // Collect local positive maxima inside the search window
+    let mut win_max = 0.0_f64;
+    for &v in &spec[k_start..=k_end] {
+        if v > win_max {
+            win_max = v;
+        }
+    }
+    if win_max <= 0.0 {
+        return None;
+    }
+
+    let min_height = 0.08 * win_max;
+    let mut candidates: Vec<(usize, f64)> = Vec::new();
+    for k in k_start..=k_end {
+        let v = spec[k];
+        if v >= min_height && v >= spec[k - 1] && v > spec[k + 1] {
+            candidates.push((k, v));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Score each candidate by multiplet match, amplitude, and proximity to target_ppm.
+    let mut best: Option<(f64, usize, f64, bool)> = None;
+    for &(k, h) in &candidates {
+        let (pat_score, verified) = score_deuterium_multiplet(spec, k, mult, j_bins);
+        let dist_frac = ((ppm_of(k as f64) - target_ppm) / search_half_ppm).abs().min(1.0);
+        let amp_norm = h / win_max;
+        // Heavily reward verified multiplet matches so a taller nearby singlet never wins over
+        // the true CDCl3 13C triplet or DMSO/CD3OD/Acetone quintet/septet!
+        let verify_bonus = if verified && !matches!(mult, SolventMultiplet::Singlet | SolventMultiplet::Multiplet) {
+            2.5
+        } else {
+            0.0
+        };
+        let total = verify_bonus + 1.5 * pat_score + 0.8 * amp_norm - 0.35 * dist_frac;
+        if best.is_none_or(|b| total > b.0) {
+            best = Some((total, k, pat_score, verified));
+        }
+    }
+
+    let (_, best_k, pattern_score, multiplet_verified) = best?;
+    let sub_k = parabolic_peak_index(spec, best_k);
+    let observed_ppm = ppm_of(sub_k);
+    let delta_ppm = target_ppm - observed_ppm;
+
+    Some(SolventReferenceResult {
+        solvent,
+        target_ppm,
+        observed_ppm,
+        delta_ppm,
+        pattern_score,
+        multiplet_verified,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iupac_xi_ratios_propagate_accurately() {
+        let sf_1h = 500.13;
+        let sf_13c = propagate_iupac_xi_sf(sf_1h, "13C").unwrap();
+        let sf_19f = propagate_iupac_xi_sf(sf_1h, "19F").unwrap();
+        let sf_31p = propagate_iupac_xi_sf(sf_1h, "31P").unwrap();
+        let sf_15n = propagate_iupac_xi_sf(sf_1h, "15N").unwrap();
+        assert!((sf_13c - 125.757_788_526).abs() < 1e-9);
+        assert!((sf_19f - 470.592_377_214_3).abs() < 1e-9);
+        assert!((sf_31p - 202.456_334_964_6).abs() < 1e-9);
+        assert!((sf_15n - 50.677_732_785_6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn d2o_temperature_formula_matches_gottlieb() {
+        assert!((d2o_hod_ppm(298.15) - 4.768_187_5).abs() < 1e-6);
+        assert!(d2o_hod_ppm(310.15) < d2o_hod_ppm(293.15));
+    }
+}

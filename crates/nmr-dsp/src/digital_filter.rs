@@ -1,0 +1,218 @@
+//! Bruker digital-filter group-delay guard & removal (`Mode A` convdta & `Mode B` TopSpin efp).
+//!
+//! Implements the hardened `baseopt` (`DIGMOD == 3`) time-domain impulse double-shift guard
+//!: cross-checks `DIGMOD`, `GRPDLY`, AND the time-domain impulse
+//! peak position (`argmax_{n < 256} |x[n]| <= 2` and `|x[0]| > 0.5 * |x[peak]|`) before
+//! applying any group-delay shift, so already-shifted TopSpin 3.5-4.x `baseopt` FIDs are
+//! never double-shifted while unshifted `DIGMOD == 3` FIDs (such as BMRB `bmse012583`) are
+//! properly corrected.
+
+use std::f64::consts::PI;
+
+use num_complex::Complex64;
+use serde::{Deserialize, Serialize};
+use spectra_io::{AcquisitionParams, GroupDelaySource, resolve_group_delay};
+
+use crate::fft::{FftCache, fftshift, ifftshift};
+
+/// Digital filter removal strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DigitalFilterMode {
+    /// Mode A (`convdta` / `nmrglue.bruker.remove_digital_filter` with `truncate=true`):
+    /// integer-truncated circular shift + tail folding & truncation before apodization/FFT.
+    #[default]
+    ModeAConvdtaTruncate,
+    /// Mode A without truncating fractional group delay (`truncate=false`).
+    ModeAConvdtaExact,
+    /// Mode B (TopSpin `efp`/`PKNL` exact equivalence): leave FID unshifted in time domain
+    /// and absorb `-2*pi*g*k/SI` phase after the Bruker-ordered FFT.
+    ModeBTopSpinPostFft,
+    /// Disable digital-filter removal completely.
+    None,
+}
+
+/// Result of inspecting parameters + raw FID time-domain impulse for digital filter correction.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DigitalFilterDecision {
+    /// Nominal group delay resolved from parameters alone (`DIGMOD`, `GRPDLY`, `DSPFVS`/`DECIM`).
+    pub resolved_grpdly: f64,
+    /// Parameter source for `resolved_grpdly`.
+    pub source_is_analog: bool,
+    /// Index of `argmax_{n < 256} |fid[n]|`.
+    pub impulse_peak_idx: usize,
+    /// Magnitude `|fid[impulse_peak_idx]|`.
+    pub impulse_peak_mag: f64,
+    /// Magnitude `|fid[0]|`.
+    pub head_mag_0: f64,
+    /// `true` when the FID already starts at `t = 0` (`argmax <= 2` and `|x[0]| > 0.5 * |x[peak]|`).
+    pub baseopt_already_shifted: bool,
+    /// Effective group delay (complex points) to remove (`0.0` if analog or already shifted).
+    pub effective_grpdly: f64,
+}
+
+/// Inspect `acqus` parameters and the first 256 samples of the raw FID to decide the exact
+/// effective group delay, guarding against the Bruker `baseopt` (`DIGMOD == 3`) double-shift trap.
+#[must_use]
+pub fn analyze_digital_filter(acq: &AcquisitionParams, fid: &[Complex64]) -> DigitalFilterDecision {
+    let (resolved_grpdly, src) = resolve_group_delay(acq);
+    analyze_digital_filter_raw(acq.digmod, resolved_grpdly, src == GroupDelaySource::AnalogDigmod0, fid)
+}
+
+/// Raw-parameter variant of [`analyze_digital_filter`] (useful for synthetic FID specs).
+#[must_use]
+pub fn analyze_digital_filter_raw(
+    digmod: i64,
+    resolved_grpdly: f64,
+    source_is_analog: bool,
+    fid: &[Complex64],
+) -> DigitalFilterDecision {
+    if fid.is_empty() {
+        return DigitalFilterDecision {
+            resolved_grpdly,
+            source_is_analog,
+            impulse_peak_idx: 0,
+            impulse_peak_mag: 0.0,
+            head_mag_0: 0.0,
+            baseopt_already_shifted: false,
+            effective_grpdly: 0.0,
+        };
+    }
+
+    let probe_len = fid.len().min(256);
+    let mut impulse_peak_idx = 0usize;
+    let mut impulse_peak_mag = fid[0].norm();
+    for (i, z) in fid[..probe_len].iter().enumerate().skip(1) {
+        let m = z.norm();
+        if m > impulse_peak_mag {
+            impulse_peak_mag = m;
+            impulse_peak_idx = i;
+        }
+    }
+    let head_mag_0 = fid[0].norm();
+
+    // Deterministic impulse guard:
+    // When parameters claim a digital group delay (resolved_grpdly > 0, e.g. DIGMOD=3 baseopt),
+    // yet the time-domain impulse is already at n <= 2 (and |x[0]| carries >50% of peak
+    // amplitude), hardware `baseopt` has already shifted the FID to t=0; do NOT double-shift!
+    let baseopt_already_shifted = digmod != 0
+        && !source_is_analog
+        && resolved_grpdly > 0.0
+        && impulse_peak_idx <= 2
+        && impulse_peak_mag > 0.0
+        && head_mag_0 > 0.5 * impulse_peak_mag;
+
+    let effective_grpdly = if digmod == 0 || source_is_analog || resolved_grpdly <= 0.0 || baseopt_already_shifted {
+        0.0
+    } else {
+        resolved_grpdly
+    };
+
+    DigitalFilterDecision {
+        resolved_grpdly,
+        source_is_analog,
+        impulse_peak_idx,
+        impulse_peak_mag,
+        head_mag_0,
+        baseopt_already_shifted,
+        effective_grpdly,
+    }
+}
+
+/// Remove the Bruker digital filter in time domain (`Mode A` / `convdta`), matching
+/// `nmrglue.bruker.remove_digital_filter(dic, data, truncate=truncate)` to `< 1e-12` relative L2.
+///
+/// If `effective_grpdly <= 0.0` (e.g. `DIGMOD == 0` analog or already-shifted `baseopt`),
+/// returns an unmodified clone of `fid`.
+#[must_use]
+pub fn remove_digital_filter_convdta(
+    fid: &[Complex64],
+    effective_grpdly: f64,
+    truncate: bool,
+    fft: &mut FftCache,
+) -> Vec<Complex64> {
+    if fid.is_empty() || effective_grpdly <= 0.0 {
+        return fid.to_vec();
+    }
+
+    let phase = if truncate { effective_grpdly.floor() } else { effective_grpdly };
+    if phase <= 0.0 {
+        return fid.to_vec();
+    }
+
+    let n = fid.len();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let skip = (phase + 2.0).floor().max(0.0) as usize;
+    if skip >= n {
+        return fid.to_vec();
+    }
+    let add = skip.saturating_sub(6);
+
+    // Exact nmrglue `proc_base.fsh2(data, phase)`:
+    // fft_positive(exp(+2j * pi * phase * arange(n) / n) * ifft_positive(data))
+    let mut buf = fid.to_vec();
+    ifftshift(&mut buf);
+    fft.forward(&mut buf);
+    let inv_n = 1.0 / n as f64;
+    let factor = 2.0 * PI * phase * inv_n;
+    for (k, z) in buf.iter_mut().enumerate() {
+        let rot = Complex64::from_polar(inv_n, factor * k as f64);
+        *z *= rot;
+    }
+    fft.inverse_unnormalized(&mut buf);
+    fftshift(&mut buf);
+
+    // Fold reversed tail onto head and truncate `skip` points.
+    for i in 0..add {
+        let tail = buf[n - 1 - i];
+        buf[i] += tail;
+    }
+    buf.truncate(n - skip);
+    buf
+}
+
+/// Apply Mode B (TopSpin `efp`/`PKNL`) post-FFT group-delay phase `-2 * pi * g * k / SI`
+/// in-place on a Bruker-ordered spectrum (`k = 0` is highest ppm).
+pub fn apply_post_fft_group_delay_phase(spec: &mut [Complex64], effective_grpdly: f64) {
+    if spec.is_empty() || effective_grpdly == 0.0 {
+        return;
+    }
+    let n = spec.len() as f64;
+    let step = -2.0 * PI * effective_grpdly / n;
+    for (k, z) in spec.iter_mut().enumerate() {
+        *z *= Complex64::from_polar(1.0, step * k as f64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseopt_guard_blocks_double_shift_when_impulse_at_zero() {
+        let n = 512;
+        let fid: Vec<Complex64> = (0..n)
+            .map(|k| Complex64::new((-0.02 * k as f64).exp(), 0.0))
+            .collect();
+        let dec = analyze_digital_filter_raw(3, 76.0, false, &fid);
+        assert!(dec.baseopt_already_shifted);
+        assert_eq!(dec.impulse_peak_idx, 0);
+        assert_eq!(dec.effective_grpdly, 0.0);
+    }
+
+    #[test]
+    fn baseopt_guard_allows_shift_when_impulse_delayed() {
+        let n = 512;
+        let fid: Vec<Complex64> = (0..n)
+            .map(|k| {
+                let d = k as f64 - 76.0;
+                let amp = if d >= 0.0 { (-0.02 * d).exp() } else { (0.2 * d).exp() };
+                Complex64::new(amp, 0.0)
+            })
+            .collect();
+        let dec = analyze_digital_filter_raw(3, 76.0, false, &fid);
+        assert!(!dec.baseopt_already_shifted);
+        assert_eq!(dec.impulse_peak_idx, 76);
+        assert!((dec.effective_grpdly - 76.0).abs() < 1e-12);
+    }
+}

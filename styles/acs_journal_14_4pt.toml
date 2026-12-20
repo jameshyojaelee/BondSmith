@@ -1,0 +1,30 @@
+# Canonical ACS Journal Style (14.4 pt)
+# Derived strictly from published American Chemical Society author guidelines.
+
+schema_version = 1
+id = "acs_journal_14_4pt"
+name = "ACS Journal Style (14.4 pt)"
+publisher = "American Chemical Society"
+guideline_url = "https://publish.acs.org/publish/author_guidelines"
+
+[geometry]
+fixed_bond_length_pt = 14.4
+plain_line_width_pt = 0.60
+bold_wedge_width_pt = 2.00
+hash_spacing_pt = 2.50
+margin_width_pt = 1.60
+double_bond_spacing_pct = 18.0
+chain_angle_deg = 120.0
+
+[typography]
+atom_font_family = "Arimo"
+atom_font_size_pt = 10.0
+atom_font_weight = "regular"
+caption_font_family = "Arimo"
+caption_font_size_pt = 10.0
+caption_font_weight = "regular"
+math_font_family = "STIX Two Math"
+
+[page]
+single_column_width_cm = 8.25
+double_column_width_cm = 17.78

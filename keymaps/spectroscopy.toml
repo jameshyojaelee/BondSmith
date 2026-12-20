@@ -1,0 +1,111 @@
+# Canonical Clean-Room Spectroscopy Keymap
+# Zero intra-scope and global shortcut collisions enforced by CI unit tests.
+
+schema_version = 1
+id = "spectroscopy"
+name = "Spectroscopy Keymap"
+
+# ---------------------------------------------------------------------------
+# Spectra Scope
+# ---------------------------------------------------------------------------
+[[bindings]]
+scope = "Spectra"
+chord = "z"
+action = "spectra.box_zoom"
+description = "Box Zoom"
+
+[[bindings]]
+scope = "Spectra"
+chord = "Shift+Z"
+action = "spectra.zoom_out"
+description = "Zoom Out"
+
+[[bindings]]
+scope = "Spectra"
+chord = "f"
+action = "spectra.full_spectrum"
+description = "Fit Full Spectrum"
+
+[[bindings]]
+scope = "Spectra"
+chord = "h"
+action = "spectra.fit_height"
+description = "Fit Vertical Height"
+
+[[bindings]]
+scope = "Spectra"
+chord = "c"
+action = "spectra.toggle_crosshair"
+description = "Toggle Crosshair Cursor"
+
+[[bindings]]
+scope = "Spectra"
+chord = "Space"
+action = "spectra.toggle_overlay_stacked"
+description = "Toggle Overlay / Stacked Display"
+
+[[bindings]]
+scope = "Spectra"
+chord = "Escape"
+action = "spectra.pointer"
+description = "Return to Pointer Tool"
+
+[[bindings]]
+scope = "Spectra"
+chord = "p"
+action = "spectra.phase_hud"
+description = "Open Phase HUD (drag PH0, right/Alt-drag PH1)"
+
+[[bindings]]
+scope = "Spectra"
+chord = "Shift+P"
+action = "spectra.auto_phase"
+description = "Run Automatic Phase Correction"
+
+[[bindings]]
+scope = "Spectra"
+chord = "b"
+action = "spectra.baseline_hud"
+description = "Open Baseline HUD (arPLS default)"
+
+[[bindings]]
+scope = "Spectra"
+chord = "w"
+action = "spectra.apodization_hud"
+description = "Open Apodization HUD"
+
+[[bindings]]
+scope = "Spectra"
+chord = "i"
+action = "spectra.integrate"
+description = "Activate Integration Tool"
+
+[[bindings]]
+scope = "Spectra"
+chord = "k"
+action = "spectra.peak_pick"
+description = "Activate Peak Picking Tool"
+
+[[bindings]]
+scope = "Spectra"
+chord = "j"
+action = "spectra.deconvolve_multiplet"
+description = "Run Multi-Scale Spectral Deconvolution & Multiplet Analysis"
+
+[[bindings]]
+scope = "Spectra"
+chord = "l"
+action = "spectra.solvent_lock_ref"
+description = "Solvent Lock-Reference"
+
+[[bindings]]
+scope = "Spectra"
+chord = "r"
+action = "spectra.graphical_ref"
+description = "Graphical Chemical Shift Referencing"
+
+[[bindings]]
+scope = "Spectra"
+chord = "a"
+action = "spectra.assign"
+description = "Assign Spectral Signal to Structure Target"

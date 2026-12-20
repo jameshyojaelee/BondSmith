@@ -1,0 +1,10 @@
+# macOS ld -exported_symbols_list: the ONLY symbols libchem_rdkit.dylib exports.
+_chem_bridge_abi_version
+_chem_bridge_rdkit_version
+_chem_bridge_build_info_json
+_chem_bridge_free_string
+_chem_bridge_free_buffer
+_chem_bridge_from_smiles_json
+_chem_bridge_clean_2d_molblock
+_chem_bridge_mol_properties_from_molblock
+_chem_bridge_smiles_coords_f32

@@ -1,0 +1,21 @@
+[package]
+name = "chem-model"
+description = "Canonical BondSmith data model, journal style sheets, collision-tested keymaps, and .chem/.chemz package I/O"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror.workspace = true
+toml.workspace = true
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+/* GNU ld version script: the ONLY symbols libchem_rdkit.so exports. */
+CHEM_BRIDGE_1 {
+  global:
+    chem_bridge_abi_version;
+    chem_bridge_rdkit_version;
+    chem_bridge_build_info_json;
+    chem_bridge_free_string;
+    chem_bridge_free_buffer;
+    chem_bridge_from_smiles_json;
+    chem_bridge_clean_2d_molblock;
+    chem_bridge_mol_properties_from_molblock;
+    chem_bridge_smiles_coords_f32;
+  local:
+    *;
+};

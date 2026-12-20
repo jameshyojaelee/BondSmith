@@ -1,0 +1,334 @@
+[
+  {
+    "bmrb_id": "bmse000001",
+    "compound_name": "1,3-Diaminopropane",
+    "entry_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/",
+    "experiment": "1H",
+    "files": [
+      {
+        "bytes": 9210,
+        "path": "fixtures/bmrb/bmse000001_1H/acqus",
+        "sha256": "286752f5b2b2f9067339b7533480e4d3a50d8f2bcb45a179fb7ec8834b5a509e",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/1H/acqus"
+      },
+      {
+        "bytes": 78848,
+        "path": "fixtures/bmrb/bmse000001_1H/fid",
+        "sha256": "e9fc158f55032b26dcb0b1df00eff71ff36b6033e78bcb8fcb5b3d0850022681",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/1H/fid"
+      },
+      {
+        "bytes": 1769,
+        "path": "fixtures/bmrb/bmse000001_1H/pdata/1/procs",
+        "sha256": "33a896a9631df170eb53b5a6c8922f1cf595e630539f138b8dccccc015bbae78",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/1H/pdata/1/procs"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse000001_1H/pdata/1/1r",
+        "sha256": "c7760ba0d5c1ff2963691952a13fc78fcd3d6e92d511c5e6c76aefbfe4031bd2",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/1H/pdata/1/1r"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse000001_1H/pdata/1/1i",
+        "sha256": "a0c6961780a5f670613dce4b227c9755c967aae6fe54db4e55b7b22990a1fe0d",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/1H/pdata/1/1i"
+      },
+      {
+        "bytes": 59,
+        "path": "fixtures/bmrb/bmse000001_1H/pdata/1/title",
+        "sha256": "5f7c2603b99339cacf34ca32e02d0d0ca5abd7aacce831d6d122d144f01013a2",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/1H/pdata/1/title"
+      }
+    ],
+    "formula": "C3H10N2",
+    "id": "bmse000001_1H",
+    "license": "CC0-1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "notes": "1H in D2O, DTYPA=0 (i32), BYTORDA=0 (LE), DSPFVS=20, GRPDLY=67.9856, non-pow2 TD=19478, SI=32768, NC=-6, NC_proc=-7, zgcppr",
+    "source_repository": "BMRB (Biological Magnetic Resonance Data Bank / wwPDB)"
+  },
+  {
+    "bmrb_id": "bmse000001",
+    "compound_name": "1,3-Diaminopropane",
+    "entry_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/",
+    "experiment": "13C",
+    "files": [
+      {
+        "bytes": 9112,
+        "path": "fixtures/bmrb/bmse000001_13C/acqus",
+        "sha256": "bcd92d989f9a8883cbe45bd397b0e3b4c59966c6b8f40736d2b40385caa08333",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/13C/acqus"
+      },
+      {
+        "bytes": 262144,
+        "path": "fixtures/bmrb/bmse000001_13C/fid",
+        "sha256": "ac2a2f21fc0eac3c7979adc049213860143542fdb6f881a18fb418cd7d36ffb4",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/13C/fid"
+      },
+      {
+        "bytes": 1715,
+        "path": "fixtures/bmrb/bmse000001_13C/pdata/1/procs",
+        "sha256": "125ff9b65b2d19d3be068be942b278f16b3650910ba18d944fa704e8f9f65330",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/13C/pdata/1/procs"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse000001_13C/pdata/1/1r",
+        "sha256": "2bc7de66347ab95aef787c4fc29cbc47802fd3f4065bd873ef043510df3413b5",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/13C/pdata/1/1r"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse000001_13C/pdata/1/1i",
+        "sha256": "249778a9aa7f460e0c01d1ec86668b2022d82c60eb6482c3a8a303f0fd823225",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/13C/pdata/1/1i"
+      },
+      {
+        "bytes": 56,
+        "path": "fixtures/bmrb/bmse000001_13C/pdata/1/title",
+        "sha256": "666eda2f3b2e7091a2fd48c8bec20a3de2381127eb0f09285ea0df999626c95e",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000001/nmr/set01/13C/pdata/1/title"
+      }
+    ],
+    "formula": "C3H10N2",
+    "id": "bmse000001_13C",
+    "license": "CC0-1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "notes": "13C in D2O, DTYPA=0 (i32), BYTORDA=0 (LE), DSPFVS=20, GRPDLY=67.9838, TD=65536, SI=32768, BC_mod=0, WDW=0 (r=0.99999999999996 vs TopSpin 1r)",
+    "source_repository": "BMRB (Biological Magnetic Resonance Data Bank / wwPDB)"
+  },
+  {
+    "bmrb_id": "bmse000427",
+    "compound_name": "Phenylacetaldehyde",
+    "entry_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/",
+    "experiment": "1H",
+    "files": [
+      {
+        "bytes": 6673,
+        "path": "fixtures/bmrb/bmse000427_1H/acqus",
+        "sha256": "7217b5ccee8e47c3edcc2f80b64d23a7aac628ce6759fa241ff323441c0fe53c",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/1H/acqus"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse000427_1H/fid",
+        "sha256": "48688eaf152b83165418d2eaaf79579f374ae2f4e04edf706a1f59d0e16a0174",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/1H/fid"
+      },
+      {
+        "bytes": 1759,
+        "path": "fixtures/bmrb/bmse000427_1H/pdata/1/procs",
+        "sha256": "08df8703e710b4213a7f4144d325408d529a5d4385b7dee1d53d862dfd699e97",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/1H/pdata/1/procs"
+      },
+      {
+        "bytes": 262144,
+        "path": "fixtures/bmrb/bmse000427_1H/pdata/1/1r",
+        "sha256": "6c0b299b0a104819effa060c75b585920f175edeb1becc89613a51a8e4c17a60",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/1H/pdata/1/1r"
+      },
+      {
+        "bytes": 262144,
+        "path": "fixtures/bmrb/bmse000427_1H/pdata/1/1i",
+        "sha256": "a6a93008fe8933f45ed8f7e16c714f14e985a340a7411dd5b54f20aa9b96bd4b",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/1H/pdata/1/1i"
+      }
+    ],
+    "formula": "C8H8O",
+    "id": "bmse000427_1H",
+    "license": "CC0-1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "notes": "1H in D2O, DTYPA=0 (i32), BYTORDA=1 (Big-Endian) vs BYTORDP=0 (LE), DSPFVS=12, DECIM=24 (no GRPDLY -> legacy lookup table), TD=32768, SI=65536",
+    "source_repository": "BMRB (Biological Magnetic Resonance Data Bank / wwPDB)"
+  },
+  {
+    "bmrb_id": "bmse000427",
+    "compound_name": "Phenylacetaldehyde",
+    "entry_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/",
+    "experiment": "13C",
+    "files": [
+      {
+        "bytes": 6654,
+        "path": "fixtures/bmrb/bmse000427_13C/acqus",
+        "sha256": "8b30cca87e504c9e5663a8efb3c352a4e4018d6c6908e0175c581ef92022cd29",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/13C/acqus"
+      },
+      {
+        "bytes": 262144,
+        "path": "fixtures/bmrb/bmse000427_13C/fid",
+        "sha256": "c97b2c2158d4dbedeacc581882b28d13812eff28675576c9d2ea9ebd693fce76",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/13C/fid"
+      },
+      {
+        "bytes": 1878,
+        "path": "fixtures/bmrb/bmse000427_13C/pdata/1/procs",
+        "sha256": "75ef1276a99687e5a55f807202d9699633340f6e287acca05966808506302255",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/13C/pdata/1/procs"
+      },
+      {
+        "bytes": 524288,
+        "path": "fixtures/bmrb/bmse000427_13C/pdata/1/1r",
+        "sha256": "9c6a1f354b4a1011650297cdcbd32d7a285e22e2c62b47ee76541884c8dd28de",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/13C/pdata/1/1r"
+      },
+      {
+        "bytes": 524288,
+        "path": "fixtures/bmrb/bmse000427_13C/pdata/1/1i",
+        "sha256": "8bccb70619faa9609e332a53d05b3fc458705224c6ea143f98612cd617646e9a",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/13C/pdata/1/1i"
+      }
+    ],
+    "formula": "C8H8O",
+    "id": "bmse000427_13C",
+    "license": "CC0-1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "notes": "13C in Acetone, DTYPA=0 (i32), BYTORDA=1 (Big-Endian), DSPFVS=10, DECIM=6 (no GRPDLY -> DSPFVS=10 lookup table), TD=65536, SI=131072, positive NC_proc=+1",
+    "source_repository": "BMRB (Biological Magnetic Resonance Data Bank / wwPDB)"
+  },
+  {
+    "bmrb_id": "bmse001201",
+    "compound_name": "1-Hydroxyanthracene-9,10-dione",
+    "entry_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse001201/",
+    "experiment": "1H",
+    "files": [
+      {
+        "bytes": 8133,
+        "path": "fixtures/bmrb/bmse001201_1D_1H/acqus",
+        "sha256": "aa7a3def8fb5ae255ebc99be1eb2a5c82ede1a9f5fc327b22b3b67d4c5fccc0c",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse001201/nmr/set01/1D_1H/acqus"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse001201_1D_1H/fid",
+        "sha256": "68b269ba4d820f63a01cf8d2a0dac5e19a3004be265312af1555a7c4de51f83d",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse001201/nmr/set01/1D_1H/fid"
+      },
+      {
+        "bytes": 1920,
+        "path": "fixtures/bmrb/bmse001201_1D_1H/pdata/1/procs",
+        "sha256": "ec7190b7908b11adf5ef1f423d78070209537f818cb96aff30192b43b09ab6b2",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse001201/nmr/set01/1D_1H/pdata/1/procs"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse001201_1D_1H/pdata/1/1r",
+        "sha256": "88f545543b73e7f9ea39aaaecf975c2c45f26926e49b5f5f9581fabb8465b705",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse001201/nmr/set01/1D_1H/pdata/1/1r"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse001201_1D_1H/pdata/1/1i",
+        "sha256": "5af936095419aa7a769135fc0df865eda9dcb5665d40a949a3cbedc06fbdcd92",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse001201/nmr/set01/1D_1H/pdata/1/1i"
+      },
+      {
+        "bytes": 52,
+        "path": "fixtures/bmrb/bmse001201_1D_1H/pdata/1/title",
+        "sha256": "3cd4fb3f8a4ed536fe14fbaa99b6251830a04161c61d56b6413cd4dff389ba95",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse001201/nmr/set01/1D_1H/pdata/1/title"
+      }
+    ],
+    "formula": "C14H8O3",
+    "id": "bmse001201_1D_1H",
+    "license": "CC0-1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "notes": "1H in CDCl3, DTYPA=0 (i32), BYTORDA=0 (LE), DSPFVS=20, GRPDLY=67.9842, TD=32768, SI=32768",
+    "source_repository": "BMRB (Biological Magnetic Resonance Data Bank / wwPDB)"
+  },
+  {
+    "bmrb_id": "bmse000427",
+    "compound_name": "Phenylacetaldehyde",
+    "entry_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/",
+    "experiment": "DEPT-135",
+    "files": [
+      {
+        "bytes": 6661,
+        "path": "fixtures/bmrb/bmse000427_DEPT135/acqus",
+        "sha256": "2c996b2f6c28d98e2ba9fbe759291dafceb5fac58aa141b27ef9099da4d6e64b",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/DEPT_135/acqus"
+      },
+      {
+        "bytes": 262144,
+        "path": "fixtures/bmrb/bmse000427_DEPT135/fid",
+        "sha256": "c6bf48cb55c04eb200e82f58d6d0619347aa911588bd438c23f854593024a5fa",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/DEPT_135/fid"
+      },
+      {
+        "bytes": 1865,
+        "path": "fixtures/bmrb/bmse000427_DEPT135/pdata/1/procs",
+        "sha256": "88fc4d78c87dc1808b328a7dcce0234fb1176c1a308d6bb3486a38351d9dbcda",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/DEPT_135/pdata/1/procs"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse000427_DEPT135/pdata/1/1r",
+        "sha256": "70a06bc1b67e5a3a0a0da11d1f9c02cf230f34706b051c7a880a5bd9fd350b42",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/DEPT_135/pdata/1/1r"
+      },
+      {
+        "bytes": 131072,
+        "path": "fixtures/bmrb/bmse000427_DEPT135/pdata/1/1i",
+        "sha256": "8a5a775807a3ec556acc7f4fedeb8a9c594e9bc40c9bf75ce57a3f609afb0d5d",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse000427/nmr/set01/DEPT_135/pdata/1/1i"
+      }
+    ],
+    "formula": "C8H8O",
+    "id": "bmse000427_DEPT135",
+    "license": "CC0-1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "notes": "DEPT-135 (13C) in D2O, DTYPA=0 (i32), BYTORDA=1 (Big-Endian), DIGMOD=0 (analog, no digital filter), DSPFVS=0, DECIM=1, genuine positive CH and negative CH2 peaks",
+    "source_repository": "BMRB (Biological Magnetic Resonance Data Bank / wwPDB)"
+  },
+  {
+    "bmrb_id": "bmse012583",
+    "compound_name": "5-(aminomethyl)-N,N-dimethylpyridin-2-amine",
+    "entry_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse012583/",
+    "experiment": "1H",
+    "files": [
+      {
+        "bytes": 9084,
+        "path": "fixtures/bmrb/bmse012583_1H_baseopt/acqus",
+        "sha256": "2622d55b321c24cb16ec3881a3a6157adcee7aa70913d86a9276ee5a0ace786f",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse012583/nmr/set01/1/acqus"
+      },
+      {
+        "bytes": 262144,
+        "path": "fixtures/bmrb/bmse012583_1H_baseopt/fid",
+        "sha256": "1968215b1c526e34b51b78d0994cc75e9708b2358e047af4305e45ba759f6a87",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse012583/nmr/set01/1/fid"
+      },
+      {
+        "bytes": 2376,
+        "path": "fixtures/bmrb/bmse012583_1H_baseopt/pdata/1/procs",
+        "sha256": "22c4a5968e7e742b1bca12e7a1c602dab40d91bfaeeca2275ada27cf42fa46f1",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse012583/nmr/set01/1/pdata/1/procs"
+      },
+      {
+        "bytes": 262144,
+        "path": "fixtures/bmrb/bmse012583_1H_baseopt/pdata/1/1r",
+        "sha256": "9b9acae9201f29b1ce29d83171bf253f37c58f3fff2415e0add201855c8ec06d",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse012583/nmr/set01/1/pdata/1/1r"
+      },
+      {
+        "bytes": 262144,
+        "path": "fixtures/bmrb/bmse012583_1H_baseopt/pdata/1/1i",
+        "sha256": "2faab57c9c829318a6859e69e1a342c7ec27b9187b7a3b01c0d449e2e9904bbb",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse012583/nmr/set01/1/pdata/1/1i"
+      },
+      {
+        "bytes": 61,
+        "path": "fixtures/bmrb/bmse012583_1H_baseopt/pdata/1/title",
+        "sha256": "af0ad1d6d336846fafbf3c9a14bebd7edf6fbaea972f1f4dd5916c4eedb1f895",
+        "source_url": "https://bmrb.io/ftp/pub/bmrb/metabolomics/entry_directories/bmse012583/nmr/set01/1/pdata/1/title"
+      }
+    ],
+    "formula": "C8H13N3",
+    "id": "bmse012583_1H_baseopt",
+    "license": "CC0-1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "notes": "Modern TopSpin 4 / Avance NEO 1H in H2O+DMSO, DTYPA=2 (f64!), BYTORDA=0, DIGMOD=3 (baseopt) with GRPDLY=76 trap, TD=32768, SI=65536, NC=0, NC_proc=+9",
+    "source_repository": "BMRB (Biological Magnetic Resonance Data Bank / wwPDB)"
+  }
+]

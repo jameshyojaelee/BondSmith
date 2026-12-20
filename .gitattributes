@@ -1,0 +1,7 @@
+# Preserve exact byte digests on pinned scientific fixtures, golden vectors, and assets across Windows/macOS/Linux.
+tests/oracle/fixtures/** -text
+tests/oracle/golden/** -text
+assets/fonts/** binary
+styles/*.toml text eol=lf
+keymaps/*.toml text eol=lf
+native/rdkit-bridge/scripts/*.sh text eol=lf

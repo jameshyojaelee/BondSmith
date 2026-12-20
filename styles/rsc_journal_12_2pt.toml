@@ -1,0 +1,30 @@
+# Canonical RSC Journal Style (12.2 pt)
+# Derived strictly from published Royal Society of Chemistry author guidelines.
+
+schema_version = 1
+id = "rsc_journal_12_2pt"
+name = "RSC Journal Style (12.2 pt)"
+publisher = "Royal Society of Chemistry"
+guideline_url = "https://www.rsc.org/journals-books-databases/author-and-reviewer-hub/authors-information/prepare-and-format/figures-graphics-images/"
+
+[geometry]
+fixed_bond_length_pt = 12.2
+plain_line_width_pt = 0.45
+bold_wedge_width_pt = 1.60
+hash_spacing_pt = 1.80
+margin_width_pt = 1.20
+double_bond_spacing_pct = 20.0
+chain_angle_deg = 120.0
+
+[typography]
+atom_font_family = "Arimo"
+atom_font_size_pt = 7.5
+atom_font_weight = "regular"
+caption_font_family = "Arimo"
+caption_font_size_pt = 7.5
+caption_font_weight = "regular"
+math_font_family = "STIX Two Math"
+
+[page]
+single_column_width_cm = 8.3
+double_column_width_cm = 17.1

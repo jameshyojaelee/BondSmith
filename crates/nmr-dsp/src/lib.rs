@@ -1,0 +1,43 @@
+//! # nmr-dsp
+//!
+//! Pure-Rust `f64` 1D NMR DSP engine, BLAKE3 content-hashed stage DAG, hardened
+//! `baseopt` (`DIGMOD=3`) digital filter guard, high-pass pre-flattened ACME &
+//! sign-invariant wing-symmetry auto-phasing, `O(N)` pentadiagonal `LDL^T` `arPLS`
+//! baseline correction, Fulmer (2010) / IUPAC `Xi` referencing, and 120fps fused
+//! drag-phase + min-max `NMR1` Tier-2 binary viewport streaming.
+
+pub mod apodize;
+pub mod baseline;
+pub mod digital_filter;
+pub mod error;
+pub mod fft;
+pub mod phase;
+pub mod pipeline;
+pub mod reference;
+
+pub use apodize::{Apodization, DcOffsetReport, apply_apodization, apply_first_point_scale, remove_dc_offset};
+pub use baseline::{
+    BaselineMethod, BaselineResult, PentadiagonalWorkspace, auto_arpls_lambda, estimate_baseline,
+    subtract_baseline_in_place,
+};
+pub use digital_filter::{
+    DigitalFilterDecision, DigitalFilterMode, analyze_digital_filter, analyze_digital_filter_raw,
+    apply_post_fft_group_delay_phase, remove_digital_filter_convdta,
+};
+pub use error::NmrDspError;
+pub use fft::{FftCache, fftshift, ifftshift, zero_fill_to};
+pub use phase::{
+    AutoPhaseConfig, AutoPhaseMethod, AutoPhaseResult, NMR1_FLAG_AUTO_PHASED,
+    NMR1_FLAG_BASELINE_APPLIED, NMR1_FLAG_SOLVENT_REFERENCED, NMR1_HEADER_BYTES, NMR1_MAGIC,
+    NMR1_VERSION, PhaseParams, angle_diff_deg, angle_diff_mod180_deg, auto_phase,
+    bin_real_viewport, drag_phase_to_nmr1, encode_nmr1_envelope, haar_mad_sigma,
+    is_phase_edited_pulprog, is_presat_watergate_pulprog, phase_and_bin_viewport, phase_real,
+    phase_real_into, wrap_deg_180,
+};
+pub use pipeline::{DspRecipe1D, MinMaxPyramid, Pipeline1D, Processed1D};
+pub use reference::{
+    FULMER_SOLVENT_TABLE, IUPAC_XI_1H, IUPAC_XI_13C, IUPAC_XI_15N, IUPAC_XI_19F, IUPAC_XI_31P,
+    Solvent, SolventMultiplet, SolventReferenceEntry, SolventReferenceResult,
+    auto_reference_solvent, d2o_hod_ppm, iupac_xi_ratio, parse_solvent, propagate_iupac_xi_sf,
+    solvent_entry,
+};

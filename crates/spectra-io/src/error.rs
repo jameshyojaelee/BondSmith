@@ -1,0 +1,47 @@
+//! Error type for `spectra-io`.
+
+use std::path::PathBuf;
+
+/// Errors raised while reading spectroscopy files.
+#[derive(Debug, thiserror::Error)]
+pub enum SpectraIoError {
+    /// Underlying filesystem error.
+    #[error("I/O error reading {path}: {source}")]
+    Io {
+        /// File that failed.
+        path: PathBuf,
+        /// OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A required parameter is missing or unparsable.
+    #[error("missing or invalid parameter {key} in {file}")]
+    MissingParameter {
+        /// Parameter file (`acqus`, `procs`).
+        file: &'static str,
+        /// Parameter key.
+        key: String,
+    },
+    /// `DTYPA`/`DTYPP` code not supported.
+    #[error("unsupported Bruker data type code {0} (expected 0=i32, 1=f32, 2=f64)")]
+    UnsupportedDataType(i64),
+    /// Binary length is not a whole number of samples.
+    #[error("{what} is truncated: {bytes} bytes is not a multiple of sample width {width}")]
+    Truncated {
+        /// File label.
+        what: String,
+        /// File size.
+        bytes: usize,
+        /// Sample width.
+        width: usize,
+    },
+    /// FID has an odd number of real samples (cannot form complex pairs).
+    #[error("fid holds an odd number of real samples ({0})")]
+    OddSampleCount(usize),
+}
+
+impl SpectraIoError {
+    pub(crate) fn missing(file: &'static str, key: &str) -> Self {
+        Self::MissingParameter { file, key: key.to_string() }
+    }
+}

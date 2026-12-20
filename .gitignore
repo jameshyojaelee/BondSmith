@@ -1,0 +1,37 @@
+# Build & render output artifacts
+out/
+target/
+**/target/
+dist/
+**/dist/
+
+# Node / pnpm
+node_modules/
+**/node_modules/
+.pnpm-store/
+
+# Python oracle environment & massive validation cache
+.venv-oracle/
+tests/oracle/massive_cache/
+__pycache__/
+*.py[cod]
+
+# Native RDKit C++ superbuild artifacts
+native/rdkit-bridge/build/
+native/rdkit-bridge/deps/
+
+# Generated exports
+exports/
+**/exports/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*.local
+.env
+.env.local
+*.log

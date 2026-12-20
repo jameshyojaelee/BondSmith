@@ -1,0 +1,597 @@
+// chem_bridge.cpp - BondSmith libchem_rdkit pure extern "C" facade (MIT).
+//
+// Wraps pinned static RDKit + Schrodinger CoordGen + IUPAC InChI behind the C ABI
+// declared in include/chem_bridge.h. Design rules:
+//   * no C++ exception ever escapes an exported function (unwinding into Rust is UB);
+//   * every heap pointer handed out is malloc'd here and freed here;
+//   * JSON numbers are formatted with integer arithmetic, never printf/iostreams, so a
+//     host process that calls setlocale() (GTK does) cannot turn "1.5" into "1,5".
+
+#include "chem_bridge.h"
+
+#include <GraphMol/CIPLabeler/CIPLabeler.h>
+#include <GraphMol/Chirality.h>
+#include <GraphMol/CoordGen.h>
+#include <GraphMol/Descriptors/MolDescriptors.h>
+#include <GraphMol/FileParsers/FileParsers.h>
+#include <GraphMol/FileParsers/FileWriters.h>
+#include <GraphMol/GraphMol.h>
+#include <GraphMol/MolOps.h>
+#include <GraphMol/SanitException.h>
+#include <GraphMol/SmilesParse/SmilesParse.h>
+#include <GraphMol/SmilesParse/SmilesWrite.h>
+#include <GraphMol/inchi.h>
+#include <RDGeneral/FileParseException.h>
+#include <RDGeneral/RDLog.h>
+#include <RDGeneral/versions.h>
+#include <boost/version.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifndef CHEM_BRIDGE_RDKIT_VERSION
+#error "CHEM_BRIDGE_RDKIT_VERSION must be defined by the build"
+#endif
+#ifndef CHEM_BRIDGE_COMPONENTS_JSON
+#error "CHEM_BRIDGE_COMPONENTS_JSON must be defined by the build"
+#endif
+
+static_assert(CHEM_BRIDGE_ABI_VERSION == 1u, "update the JSON schema docs when bumping the ABI");
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Errors
+
+struct BridgeError : std::runtime_error {
+  int32_t status;
+  BridgeError(int32_t s, const std::string &msg) : std::runtime_error(msg), status(s) {}
+};
+
+std::mutex g_coordgen_mutex;  // CoordGen is not documented as reentrant
+std::mutex g_inchi_mutex;     // the IUPAC InChI library uses global state
+std::once_flag g_log_once;
+
+void quiet_rdkit_logs() {
+  // RDKit writes parse/sanitization chatter to stderr; errors are returned to the
+  // caller instead.
+  std::call_once(g_log_once, [] { boost::logging::disable_logs("rdApp.*"); });
+}
+
+char *dup_cstr(const std::string &s) {
+  char *p = static_cast<char *>(std::malloc(s.size() + 1));
+  if (p != nullptr) {
+    std::memcpy(p, s.data(), s.size());
+    p[s.size()] = '\0';
+  }
+  return p;
+}
+
+void set_err(char **out_err, const std::string &msg) {
+  if (out_err != nullptr) {
+    *out_err = dup_cstr(msg);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Locale-independent JSON writer
+
+void append_json_string(std::string &out, const std::string &s) {
+  static const char *hex = "0123456789abcdef";
+  out.push_back('"');
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      default:
+        if (c < 0x20) {
+          out += "\\u00";
+          out.push_back(hex[c >> 4]);
+          out.push_back(hex[c & 0xF]);
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+    }
+  }
+  out.push_back('"');
+}
+
+void append_int(std::string &out, long long v) { out += std::to_string(v); }
+
+// Fixed-point decimal without printf/locale. |v| must stay below ~9e18 / 10^decimals.
+void append_fixed(std::string &out, double v, int decimals) {
+  if (!std::isfinite(v)) {
+    out += "null";
+    return;
+  }
+  long long scale = 1;
+  for (int i = 0; i < decimals; ++i) scale *= 10;
+  const long long n = std::llround(std::fabs(v) * static_cast<double>(scale));
+  const long long ip = n / scale;
+  const long long fp = n % scale;
+  if (v < 0 && n != 0) out.push_back('-');
+  out += std::to_string(ip);
+  if (decimals > 0) {
+    out.push_back('.');
+    std::string frac = std::to_string(fp);
+    out.append(static_cast<size_t>(decimals) - frac.size(), '0');
+    out += frac;
+  }
+}
+
+struct JsonObj {
+  std::string &out;
+  bool first = true;
+  explicit JsonObj(std::string &o) : out(o) { out.push_back('{'); }
+  void key(const char *k) {
+    if (!first) out.push_back(',');
+    first = false;
+    append_json_string(out, k);
+    out.push_back(':');
+  }
+  void str(const char *k, const std::string &v) { key(k); append_json_string(out, v); }
+  void opt_str(const char *k, const std::string &v) {
+    key(k);
+    if (v.empty()) out += "null"; else append_json_string(out, v);
+  }
+  void num(const char *k, long long v) { key(k); append_int(out, v); }
+  void fixed(const char *k, double v, int d) { key(k); append_fixed(out, v, d); }
+  void boolean(const char *k, bool v) { key(k); out += v ? "true" : "false"; }
+  void raw(const char *k, const std::string &v) { key(k); out += v; }
+  void close() { out.push_back('}'); }
+};
+
+// ---------------------------------------------------------------------------
+// Chemistry helpers
+
+const char *chiral_tag_name(RDKit::Atom::ChiralType t) {
+  switch (t) {
+    case RDKit::Atom::CHI_UNSPECIFIED: return "none";
+    case RDKit::Atom::CHI_TETRAHEDRAL_CW: return "cw";
+    case RDKit::Atom::CHI_TETRAHEDRAL_CCW: return "ccw";
+    case RDKit::Atom::CHI_OTHER: return "other";
+    default: return "nontetrahedral";
+  }
+}
+
+const char *bond_type_name(RDKit::Bond::BondType t) {
+  switch (t) {
+    case RDKit::Bond::SINGLE: return "single";
+    case RDKit::Bond::DOUBLE: return "double";
+    case RDKit::Bond::TRIPLE: return "triple";
+    case RDKit::Bond::QUADRUPLE: return "quadruple";
+    case RDKit::Bond::AROMATIC: return "aromatic";
+    case RDKit::Bond::DATIVE: return "dative";
+    case RDKit::Bond::ZERO: return "zero";
+    case RDKit::Bond::HYDROGEN: return "hydrogen";
+    default: return "other";
+  }
+}
+
+const char *bond_stereo_name(RDKit::Bond::BondStereo s) {
+  switch (s) {
+    case RDKit::Bond::STEREONONE: return "none";
+    case RDKit::Bond::STEREOANY: return "any";
+    case RDKit::Bond::STEREOZ: return "z";
+    case RDKit::Bond::STEREOE: return "e";
+    case RDKit::Bond::STEREOCIS: return "cis";
+    case RDKit::Bond::STEREOTRANS: return "trans";
+    case RDKit::Bond::STEREOATROPCW: return "atrop_cw";
+    case RDKit::Bond::STEREOATROPCCW: return "atrop_ccw";
+    default: return "other";
+  }
+}
+
+const char *wedge_name(RDKit::Bond::BondDir d) {
+  switch (d) {
+    case RDKit::Bond::BEGINWEDGE: return "wedge";
+    case RDKit::Bond::BEGINDASH: return "hash";
+    case RDKit::Bond::UNKNOWN: return "wavy";
+    default: return "none";
+  }
+}
+
+std::string cip_of(const RDKit::RDProps &obj) {
+  std::string code;
+  if (obj.getPropIfPresent(RDKit::common_properties::_CIPCode, code)) return code;
+  return {};
+}
+
+template <typename Fn>
+auto rethrow_as_bridge(const char *what, Fn &&fn) -> decltype(fn()) {
+  try {
+    return fn();
+  } catch (const BridgeError &) {
+    throw;
+  } catch (const RDKit::MolSanitizeException &e) {
+    throw BridgeError(CHEM_BRIDGE_ERR_CHEMISTRY, std::string(what) + ": " + e.what());
+  } catch (const RDKit::SmilesParseException &e) {
+    throw BridgeError(CHEM_BRIDGE_ERR_PARSE, std::string(what) + ": " + e.what());
+  } catch (const RDKit::FileParseException &e) {
+    throw BridgeError(CHEM_BRIDGE_ERR_PARSE, std::string(what) + ": " + e.what());
+  }
+}
+
+std::unique_ptr<RDKit::RWMol> parse_smiles(const char *smiles) {
+  if (smiles == nullptr || *smiles == '\0') {
+    throw BridgeError(CHEM_BRIDGE_ERR_INVALID_ARGUMENT, "empty SMILES");
+  }
+  return rethrow_as_bridge("SMILES", [&] {
+    RDKit::v2::SmilesParse::SmilesParserParams ps;  // sanitize=true, removeHs=true
+    auto mol = RDKit::v2::SmilesParse::MolFromSmiles(smiles, ps);
+    if (!mol) {
+      std::string s(smiles);
+      if (s.size() > 200) s = s.substr(0, 200) + "...";
+      throw BridgeError(CHEM_BRIDGE_ERR_PARSE, "SMILES parse error: " + s);
+    }
+    return mol;
+  });
+}
+
+std::unique_ptr<RDKit::RWMol> parse_molblock(const char *molblock) {
+  if (molblock == nullptr || *molblock == '\0') {
+    throw BridgeError(CHEM_BRIDGE_ERR_INVALID_ARGUMENT, "empty molblock");
+  }
+  return rethrow_as_bridge("molblock", [&] {
+    RDKit::v2::FileParsers::MolFileParserParams ps;
+    ps.sanitize = true;
+    ps.removeHs = false;  // keep caller's atom indexing 1:1 with the input
+    ps.strictParsing = true;
+    auto mol = RDKit::v2::FileParsers::MolFromMolBlock(molblock, ps);
+    if (!mol) throw BridgeError(CHEM_BRIDGE_ERR_PARSE, "molblock parse error");
+    if (mol->getNumAtoms() == 0) throw BridgeError(CHEM_BRIDGE_ERR_PARSE, "molblock has no atoms");
+    return mol;
+  });
+}
+
+void coordgen_layout(RDKit::RWMol &mol) {
+  RDKit::CoordGen::CoordGenParams params;  // Schrodinger CoordGen (BSD-3)
+  std::lock_guard<std::mutex> lock(g_coordgen_mutex);
+  mol.clearConformers();
+  RDKit::CoordGen::addCoords(mol, &params);
+  if (mol.getNumConformers() == 0) {
+    throw BridgeError(CHEM_BRIDGE_ERR_INTERNAL, "CoordGen produced no conformer");
+  }
+  // CoordGen can yield NaN/Inf coordinates on 0-heavy-atom hydrogen-only species
+  // (e.g. `[HH]` PubChem CID 783, `[H+]` CID 1038). Replace any non-finite
+  // conformer cleanly with finite 2D coordinates (1.5 A spacing).
+  RDKit::Conformer &conf = mol.getConformer();
+  bool has_non_finite = false;
+  for (unsigned i = 0; i < mol.getNumAtoms(); ++i) {
+    const auto &p = conf.getAtomPos(i);
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+      has_non_finite = true;
+      break;
+    }
+  }
+  if (has_non_finite) {
+    for (unsigned i = 0; i < mol.getNumAtoms(); ++i) {
+      conf.setAtomPos(i, RDGeom::Point3D(1.5 * static_cast<double>(i), 0.0, 0.0));
+    }
+  }
+}
+
+void rewedge(RDKit::RWMol &mol) {
+  // Drop wedge/hash directions tied to the previous coordinates (keep wavy = unknown),
+  // then pick wedges for the current conformer from the perceived chiral tags.
+  for (auto bond : mol.bonds()) {
+    const auto d = bond->getBondDir();
+    if (d == RDKit::Bond::BEGINWEDGE || d == RDKit::Bond::BEGINDASH) {
+      bond->setBondDir(RDKit::Bond::NONE);
+    }
+    bond->clearProp(RDKit::common_properties::_MolFileBondStereo);
+    bond->clearProp(RDKit::common_properties::_MolFileBondCfg);
+  }
+  RDKit::Chirality::wedgeMolBonds(mol, &mol.getConformer());
+}
+
+enum class Layout { CoordGen, Input };
+
+struct InchiResult {
+  std::string inchi;
+  std::string inchikey;
+  int return_code = 0;
+  std::string message;
+};
+
+InchiResult compute_inchi(const RDKit::ROMol &mol) {
+  RDKit::ExtraInchiReturnValues rv;
+  InchiResult out;
+  {
+    std::lock_guard<std::mutex> lock(g_inchi_mutex);
+    out.inchi = RDKit::MolToInchi(mol, rv);
+    if (!out.inchi.empty()) out.inchikey = RDKit::InchiToInchiKey(out.inchi);
+  }
+  out.return_code = rv.returnCode;
+  out.message = rv.messagePtr;
+  return out;
+}
+
+std::string molecule_json(RDKit::RWMol &mol, Layout layout,
+                          const InchiResult *precomputed_inchi = nullptr) {
+  // 1. IUPAC 2013 CIP labels (new CIPLabeler; overwrites legacy _CIPCode).
+  RDKit::CIPLabeler::assignCIPLabels(mol);
+
+  // 2. Identifiers on the sanitized, aromatic form.
+  //    When CoordGen replaces 2D coordinates, callers pass `precomputed_inchi` computed
+  //    before CoordGen so unspecified double bonds never acquire fabricated /b E/Z stereo.
+  const std::string can_smiles = RDKit::MolToSmiles(mol);
+  const InchiResult inchi_res = precomputed_inchi ? *precomputed_inchi : compute_inchi(mol);
+  const std::string rd_formula = RDKit::Descriptors::calcMolFormula(mol, true, false);
+  const double rd_amw = RDKit::Descriptors::calcAMW(mol);
+  const double rd_exact = RDKit::Descriptors::calcExactMW(mol);
+  const int net_charge = RDKit::MolOps::getFormalCharge(mol);
+  std::vector<int> frag_map;
+  const unsigned n_frags = RDKit::MolOps::getMolFrags(mol, frag_map);
+  const auto stereo = RDKit::Chirality::findPotentialStereo(static_cast<const RDKit::ROMol &>(mol));
+
+  // 3. Kekule copy for drawing (bond orders 1/2/3) and the V3000 molblock.
+  RDKit::RWMol kek(mol);
+  RDKit::MolOps::Kekulize(kek, false);
+  const std::string molblock = RDKit::MolToV3KMolBlock(kek, true, -1, false);
+  const RDKit::Conformer &conf = kek.getConformer();
+
+  std::string out;
+  out.reserve(4096 + 256 * kek.getNumAtoms());
+  JsonObj top(out);
+  top.num("abi", CHEM_BRIDGE_ABI_VERSION);
+  top.str("layout", layout == Layout::CoordGen ? "coordgen" : "input");
+  top.str("canonical_smiles", can_smiles);
+  top.opt_str("inchi", inchi_res.inchi);
+  top.opt_str("inchikey", inchi_res.inchikey);
+  top.num("inchi_return_code", inchi_res.return_code);
+  top.opt_str("inchi_message", inchi_res.message);
+  top.str("rdkit_formula", rd_formula);
+  top.fixed("rdkit_avg_mw", std::isfinite(rd_amw) ? rd_amw : 0.0, 8);
+  top.fixed("rdkit_exact_mw", std::isfinite(rd_exact) ? rd_exact : 0.0, 10);
+  top.num("net_charge", net_charge);
+  top.num("num_fragments", n_frags);
+
+  top.key("stereo");
+  out.push_back('[');
+  bool first = true;
+  for (const auto &si : stereo) {
+    const bool is_atom = si.type == RDKit::Chirality::StereoType::Atom_Tetrahedral ||
+                         si.type == RDKit::Chirality::StereoType::Atom_SquarePlanar ||
+                         si.type == RDKit::Chirality::StereoType::Atom_TrigonalBipyramidal ||
+                         si.type == RDKit::Chirality::StereoType::Atom_Octahedral;
+    if (!first) out.push_back(',');
+    first = false;
+    JsonObj o(out);
+    o.str("kind", is_atom ? "atom" : "bond");
+    o.num("index", si.centeredOn);
+    o.str("specified", si.specified == RDKit::Chirality::StereoSpecified::Specified ? "specified"
+                       : si.specified == RDKit::Chirality::StereoSpecified::Unknown ? "unknown"
+                                                                                    : "unspecified");
+    o.opt_str("cip", is_atom ? cip_of(*mol.getAtomWithIdx(si.centeredOn))
+                             : cip_of(*mol.getBondWithIdx(si.centeredOn)));
+    o.close();
+  }
+  out.push_back(']');
+
+  top.key("atoms");
+  out.push_back('[');
+  for (const auto atom : kek.atoms()) {
+    const unsigned i = atom->getIdx();
+    if (i > 0) out.push_back(',');
+    const auto &p = conf.getAtomPos(i);
+    JsonObj a(out);
+    a.num("idx", i);
+    a.str("symbol", atom->getSymbol());
+    a.num("atomic_num", atom->getAtomicNum());
+    a.num("isotope", atom->getIsotope());
+    a.num("formal_charge", atom->getFormalCharge());
+    a.num("num_hs", atom->getTotalNumHs(false));  // implicit + explicit count, not H neighbours
+    a.num("num_radical_electrons", atom->getNumRadicalElectrons());
+    a.boolean("aromatic", mol.getAtomWithIdx(i)->getIsAromatic());
+    a.fixed("x", std::isfinite(p.x) ? p.x : 0.0, 6);
+    a.fixed("y", std::isfinite(p.y) ? p.y : 0.0, 6);
+    a.opt_str("cip", cip_of(*atom));
+    a.str("chiral_tag", chiral_tag_name(atom->getChiralTag()));
+    a.close();
+  }
+  out.push_back(']');
+
+  top.key("bonds");
+  out.push_back('[');
+  for (const auto bond : kek.bonds()) {
+    const unsigned i = bond->getIdx();
+    if (i > 0) out.push_back(',');
+    JsonObj b(out);
+    b.num("idx", i);
+    b.num("begin", bond->getBeginAtomIdx());
+    b.num("end", bond->getEndAtomIdx());
+    b.str("type", bond_type_name(bond->getBondType()));
+    b.boolean("aromatic", mol.getBondWithIdx(i)->getIsAromatic());
+    b.str("wedge", wedge_name(bond->getBondDir()));
+    b.opt_str("cip", cip_of(*bond));
+    b.str("stereo", bond_stereo_name(bond->getStereo()));
+    b.boolean("crossed", RDKit::Chirality::shouldBeACrossedBond(bond));
+    b.close();
+  }
+  out.push_back(']');
+
+  top.str("molblock_v3000", molblock);
+  top.close();
+  return out;
+}
+
+// Runs `body` and converts every failure into (status, *out_err).
+template <typename Fn>
+int32_t guarded(char **out_err, Fn &&body) {
+  try {
+    quiet_rdkit_logs();
+    body();
+    return CHEM_BRIDGE_OK;
+  } catch (const BridgeError &e) {
+    set_err(out_err, e.what());
+    return e.status;
+  } catch (const RDKit::MolSanitizeException &e) {
+    set_err(out_err, std::string("sanitization: ") + e.what());
+    return CHEM_BRIDGE_ERR_CHEMISTRY;
+  } catch (const RDKit::FileParseException &e) {
+    set_err(out_err, std::string("parse: ") + e.what());
+    return CHEM_BRIDGE_ERR_PARSE;
+  } catch (const std::bad_alloc &) {
+    set_err(out_err, "out of memory");
+    return CHEM_BRIDGE_ERR_INTERNAL;
+  } catch (const std::exception &e) {
+    set_err(out_err, std::string("internal: ") + e.what());
+    return CHEM_BRIDGE_ERR_INTERNAL;
+  } catch (...) {
+    set_err(out_err, "internal: unknown C++ exception");
+    return CHEM_BRIDGE_ERR_INTERNAL;
+  }
+}
+
+int32_t emit_json(char **out_json, char **out_err, const std::string &json) {
+  *out_json = dup_cstr(json);
+  if (*out_json == nullptr) {
+    set_err(out_err, "out of memory");
+    return CHEM_BRIDGE_ERR_INTERNAL;
+  }
+  return CHEM_BRIDGE_OK;
+}
+
+bool init_outs(char **out_json, char **out_err) {
+  if (out_err != nullptr) *out_err = nullptr;
+  if (out_json == nullptr) {
+    set_err(out_err, "out_json must not be NULL");
+    return false;
+  }
+  *out_json = nullptr;
+  return true;
+}
+
+}  // namespace
+
+// ===========================================================================
+// Exported C ABI
+
+extern "C" {
+
+CHEM_BRIDGE_API uint32_t chem_bridge_abi_version(void) { return CHEM_BRIDGE_ABI_VERSION; }
+
+CHEM_BRIDGE_API const char *chem_bridge_rdkit_version(void) { return CHEM_BRIDGE_RDKIT_VERSION; }
+
+CHEM_BRIDGE_API void chem_bridge_free_string(char *ptr) { std::free(ptr); }
+
+CHEM_BRIDGE_API void chem_bridge_free_buffer(uint8_t *ptr) { std::free(ptr); }
+
+CHEM_BRIDGE_API int32_t chem_bridge_build_info_json(char **out_json, char **out_err) {
+  if (!init_outs(out_json, out_err)) return CHEM_BRIDGE_ERR_INVALID_ARGUMENT;
+  std::string json;
+  const int32_t st = guarded(out_err, [&] {
+    JsonObj o(json);
+    o.num("abi", CHEM_BRIDGE_ABI_VERSION);
+    o.str("rdkit", RDKit::rdkitVersion);
+    o.str("rdkit_pinned", CHEM_BRIDGE_RDKIT_VERSION);
+    o.raw("components", CHEM_BRIDGE_COMPONENTS_JSON);
+    o.num("boost_version_macro", BOOST_VERSION);
+#if defined(_MSC_VER)
+    o.str("compiler", "msvc " + std::to_string(_MSC_FULL_VER));
+#elif defined(__clang__)
+    o.str("compiler", std::string("clang ") + __clang_version__);
+#elif defined(__GNUC__)
+    o.str("compiler", std::string("gcc ") + __VERSION__);
+#else
+    o.str("compiler", "unknown");
+#endif
+    o.boolean("coordgen", true);
+    o.boolean("inchi", true);
+    o.boolean("chemdraw_support", false);
+    o.close();
+  });
+  if (st != CHEM_BRIDGE_OK) return st;
+  return emit_json(out_json, out_err, json);
+}
+
+CHEM_BRIDGE_API int32_t chem_bridge_from_smiles_json(const char *smiles, char **out_json,
+                                                     char **out_err) {
+  if (!init_outs(out_json, out_err)) return CHEM_BRIDGE_ERR_INVALID_ARGUMENT;
+  std::string json;
+  const int32_t st = guarded(out_err, [&] {
+    auto mol = parse_smiles(smiles);
+    const InchiResult pre_inchi = compute_inchi(*mol);
+    coordgen_layout(*mol);
+    rewedge(*mol);
+    json = molecule_json(*mol, Layout::CoordGen, &pre_inchi);
+  });
+  if (st != CHEM_BRIDGE_OK) return st;
+  return emit_json(out_json, out_err, json);
+}
+
+CHEM_BRIDGE_API int32_t chem_bridge_clean_2d_molblock(const char *molblock, char **out_json,
+                                                      char **out_err) {
+  if (!init_outs(out_json, out_err)) return CHEM_BRIDGE_ERR_INVALID_ARGUMENT;
+  std::string json;
+  const int32_t st = guarded(out_err, [&] {
+    auto mol = parse_molblock(molblock);
+    // Stereo has already been perceived from the input wedges/coordinates by the
+    // parser and lives in the chiral tags / bond stereo; only geometry is replaced.
+    const InchiResult pre_inchi = compute_inchi(*mol);
+    coordgen_layout(*mol);
+    rewedge(*mol);
+    json = molecule_json(*mol, Layout::CoordGen, &pre_inchi);
+  });
+  if (st != CHEM_BRIDGE_OK) return st;
+  return emit_json(out_json, out_err, json);
+}
+
+CHEM_BRIDGE_API int32_t chem_bridge_mol_properties_from_molblock(const char *molblock,
+                                                                 char **out_json,
+                                                                 char **out_err) {
+  if (!init_outs(out_json, out_err)) return CHEM_BRIDGE_ERR_INVALID_ARGUMENT;
+  std::string json;
+  const int32_t st = guarded(out_err, [&] {
+    auto mol = parse_molblock(molblock);
+    if (mol->getNumConformers() == 0) {
+      throw BridgeError(CHEM_BRIDGE_ERR_PARSE, "molblock has no coordinates");
+    }
+    json = molecule_json(*mol, Layout::Input);
+  });
+  if (st != CHEM_BRIDGE_OK) return st;
+  return emit_json(out_json, out_err, json);
+}
+
+CHEM_BRIDGE_API int32_t chem_bridge_smiles_coords_f32(const char *smiles, uint8_t **out_buf,
+                                                      size_t *out_len, char **out_err) {
+  if (out_err != nullptr) *out_err = nullptr;
+  if (out_buf == nullptr || out_len == nullptr) {
+    set_err(out_err, "out_buf and out_len must not be NULL");
+    return CHEM_BRIDGE_ERR_INVALID_ARGUMENT;
+  }
+  *out_buf = nullptr;
+  *out_len = 0;
+  return guarded(out_err, [&] {
+    auto mol = parse_smiles(smiles);
+    coordgen_layout(*mol);
+    const auto &conf = mol->getConformer();
+    const size_t n = mol->getNumAtoms();
+    const size_t bytes = n * 2 * sizeof(float);
+    auto *buf = static_cast<uint8_t *>(std::malloc(bytes == 0 ? 1 : bytes));
+    if (buf == nullptr) throw std::bad_alloc();
+    for (size_t i = 0; i < n; ++i) {
+      const auto &p = conf.getAtomPos(static_cast<unsigned>(i));
+      const float xy[2] = {static_cast<float>(p.x), static_cast<float>(p.y)};
+      // Little-endian on every supported target (arm64, x86-64).
+      std::memcpy(buf + i * 2 * sizeof(float), xy, sizeof(xy));
+    }
+    *out_buf = buf;
+    *out_len = bytes;
+  });
+}
+
+}  // extern "C"

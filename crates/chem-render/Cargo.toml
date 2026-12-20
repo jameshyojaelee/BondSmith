@@ -1,0 +1,33 @@
+[package]
+name = "chem-render"
+description = "Unified BondSmith vector and raster rendering engine (krilla PDF 1.4, SVG, 600-DPI PNG)"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.96"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+chem-model = { path = "../chem-model", version = "0.1.0-alpha.0" }
+chem-layout = { path = "../chem-layout", version = "0.1.0-alpha.0" }
+# PDF 1.4 only. Default features (`simple-text`, `raster-images`) are disabled: glyphs are
+# emitted as outlined paths, so no shaper or image decoder enters the graph.
+krilla = { version = "0.8.2", default-features = false }
+# SVG -> 600-DPI raster. No system fonts / text: the rasterized SVG uses outlined glyphs.
+resvg = { version = "0.51", default-features = false }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
+ruzstd = "0.9.1"
+base64 = "0.22"
+crc32fast = "1.5"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+chem-clipboard = { path = "../chem-clipboard", version = "0.1.0-alpha.0" }
+chem-rdkit-bridge = { path = "../chem-rdkit-bridge", version = "0.1.0-alpha.0" }
+serde.workspace = true
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+
+[lints]
+workspace = true

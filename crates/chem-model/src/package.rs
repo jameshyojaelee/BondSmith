@@ -1,0 +1,682 @@
+//! Isomorphic `.chem/` directory package and `.chemz` ZIP atomic I/O.
+//!
+//! Guarantees:
+//! - `compounds/<id>/structure.scene.json` is the **sole source of truth** (never writes `.cdxml`).
+//! - All JSON files use deterministic, recursively key-sorted 2-space pretty formatting + trailing `\n`.
+//! - Every save writes a sandbox-safe `preview.svg` strictly `< 30 KB` (`MAX_PREVIEW_SVG_BYTES`).
+//! - Directory and ZIP writes are atomic (write to sibling temp -> `sync_all()` -> rename).
+//! - `.chem/` <-> `.chemz` conversion is lossless and deterministic (sorted entries, fixed ZIP mtime).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
+
+use crate::ids::AssignmentLink;
+use crate::scene::{SceneError, SceneGraph};
+use crate::study::{
+    Compound, CompoundMetadata, DspRecipe, SpectrumMeta, SpectrumRecord, Study, StudyManifest,
+    StyleDocument,
+};
+
+/// Hard size ceiling for cached `.chem/preview.svg` (`< 30 KB`).
+pub const MAX_PREVIEW_SVG_BYTES: usize = 30 * 1024;
+
+/// Errors returned by `.chem/` and `.chemz` persistence routines.
+#[derive(Debug, Error)]
+pub enum PackageError {
+    #[error("I/O error at `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("JSON error in `{entry}`: {source}")]
+    Json {
+        entry: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("ZIP error in `{path}`: {source}")]
+    Zip {
+        path: PathBuf,
+        #[source]
+        source: zip::result::ZipError,
+    },
+    #[error("scene validation failed for compound `{compound_id}`: {source}")]
+    InvalidScene {
+        compound_id: String,
+        #[source]
+        source: SceneError,
+    },
+    #[error("invalid package identifier `{id}` ({kind}): must match `[A-Za-z0-9_-]+`")]
+    InvalidIdentifier { kind: &'static str, id: String },
+    #[error("invalid SHA-256 hex digest `{digest}` for spectrum `{spectrum_id}`")]
+    InvalidSha256 { spectrum_id: String, digest: String },
+    #[error("preview.svg exceeds 30 KB limit ({actual_bytes} > {MAX_PREVIEW_SVG_BYTES} bytes)")]
+    PreviewTooLarge { actual_bytes: usize },
+    #[error("preview.svg must contain a valid `<svg` root element")]
+    InvalidPreviewSvg,
+    #[error("unsafe ZIP entry path rejected: `{0}`")]
+    UnsafeArchiveEntry(String),
+    #[error("missing required package file `{0}`")]
+    MissingRequiredFile(String),
+    #[error("package validation error: {0}")]
+    Validation(String),
+}
+
+/// Computes lowercase hex SHA-256 of arbitrary bytes (used for on-disk `raw_sha256` digests).
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Returns `true` iff `s` is a valid 64-character lowercase hexadecimal SHA-256 string.
+#[must_use]
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Serializes any `Serialize` value into deterministic, recursively key-sorted,
+/// 2-space indented pretty JSON with a trailing newline (`\n`).
+pub fn to_canonical_json_string<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let raw = serde_json::to_value(value)?;
+    let sorted = sort_json_value(raw);
+    let mut out = serde_json::to_string_pretty(&sorted)?;
+    out.push('\n');
+    Ok(out)
+}
+
+fn sort_json_value(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map
+                .into_iter()
+                .map(|(k, v)| (k, sort_json_value(v)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut sorted = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k, v);
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(sort_json_value).collect())
+        }
+        primitive => primitive,
+    }
+}
+
+fn validate_safe_id(kind: &'static str, id: &str) -> Result<(), PackageError> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(PackageError::InvalidIdentifier {
+            kind,
+            id: id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn build_package_files(study: &Study) -> Result<BTreeMap<String, Vec<u8>>, PackageError> {
+    if study.manifest.schema_version != 1 {
+        return Err(PackageError::Validation(format!(
+            "unsupported manifest schema_version {}",
+            study.manifest.schema_version
+        )));
+    }
+
+    // Build normalized manifest reflecting all compounds deterministically.
+    let mut manifest = study.manifest.clone();
+    for (id, compound) in &study.compounds {
+        validate_safe_id("compound", id)?;
+        if compound.meta.id != *id {
+            return Err(PackageError::Validation(format!(
+                "compound key `{id}` does not match compound.meta.id `{}`",
+                compound.meta.id
+            )));
+        }
+        if !manifest.compound_order.contains(id) {
+            manifest.compound_order.push(id.clone());
+        }
+        manifest
+            .compound_labels
+            .insert(id.clone(), compound.meta.display_label.clone());
+    }
+    manifest
+        .compound_order
+        .retain(|id| study.compounds.contains_key(id));
+    manifest
+        .compound_labels
+        .retain(|id, _| study.compounds.contains_key(id));
+
+    let preview_svg = resolve_preview_svg(study)?;
+
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    insert_json(&mut files, "manifest.json", &manifest)?;
+    insert_json(&mut files, "style.json", &study.style)?;
+    files.insert("preview.svg".to_owned(), preview_svg.into_bytes());
+
+    for (cid, compound) in &study.compounds {
+        compound
+            .structure
+            .validate()
+            .map_err(|source| PackageError::InvalidScene {
+                compound_id: cid.clone(),
+                source,
+            })?;
+
+        insert_json(&mut files, &format!("compounds/{cid}/compound.json"), &compound.meta)?;
+        insert_json(
+            &mut files,
+            &format!("compounds/{cid}/structure.scene.json"),
+            &compound.structure,
+        )?;
+        insert_json(
+            &mut files,
+            &format!("compounds/{cid}/assignments.json"),
+            &compound.assignments,
+        )?;
+
+        for (sid, spec) in &compound.spectra {
+            validate_safe_id("spectrum", sid)?;
+            if spec.meta.id != *sid {
+                return Err(PackageError::Validation(format!(
+                    "spectrum key `{sid}` does not match spectrum.meta.id `{}`",
+                    spec.meta.id
+                )));
+            }
+            if !spec.meta.raw_sha256.is_empty() && !is_valid_sha256_hex(&spec.meta.raw_sha256) {
+                return Err(PackageError::InvalidSha256 {
+                    spectrum_id: sid.clone(),
+                    digest: spec.meta.raw_sha256.clone(),
+                });
+            }
+            insert_json(
+                &mut files,
+                &format!("compounds/{cid}/spectra/{sid}/meta.json"),
+                &spec.meta,
+            )?;
+            insert_json(
+                &mut files,
+                &format!("compounds/{cid}/spectra/{sid}/recipe.json"),
+                &spec.recipe,
+            )?;
+        }
+    }
+
+    Ok(files)
+}
+
+fn insert_json<T: Serialize>(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    entry: &str,
+    value: &T,
+) -> Result<(), PackageError> {
+    let serialized = to_canonical_json_string(value).map_err(|source| PackageError::Json {
+        entry: entry.to_owned(),
+        source,
+    })?;
+    files.insert(entry.to_owned(), serialized.into_bytes());
+    Ok(())
+}
+
+fn resolve_preview_svg(study: &Study) -> Result<String, PackageError> {
+    let svg = match &study.preview_svg {
+        Some(custom) => custom.clone(),
+        None => {
+            if let Some(first_id) = study.manifest.compound_order.first()
+                && let Some(compound) = study.compounds.get(first_id)
+            {
+                compound.structure.render_fallback_preview_svg()
+            } else if let Some((_, compound)) = study.compounds.iter().next() {
+                compound.structure.render_fallback_preview_svg()
+            } else {
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 80 40\" width=\"80pt\" height=\"40pt\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/></svg>\n".to_owned()
+            }
+        }
+    };
+
+    if !svg.contains("<svg") {
+        return Err(PackageError::InvalidPreviewSvg);
+    }
+    if svg.len() > MAX_PREVIEW_SVG_BYTES {
+        return Err(PackageError::PreviewTooLarge {
+            actual_bytes: svg.len(),
+        });
+    }
+    Ok(svg)
+}
+
+fn parse_json_entry<T: DeserializeOwned>(
+    files: &BTreeMap<String, Vec<u8>>,
+    entry: &str,
+) -> Result<T, PackageError> {
+    let bytes = files
+        .get(entry)
+        .ok_or_else(|| PackageError::MissingRequiredFile(entry.to_owned()))?;
+    serde_json::from_slice(bytes).map_err(|source| PackageError::Json {
+        entry: entry.to_owned(),
+        source,
+    })
+}
+
+fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, PackageError> {
+    let manifest: StudyManifest = parse_json_entry(files, "manifest.json")?;
+    if manifest.schema_version != 1 {
+        return Err(PackageError::Validation(format!(
+            "unsupported manifest schema_version {}",
+            manifest.schema_version
+        )));
+    }
+    let style: StyleDocument = parse_json_entry(files, "style.json")?;
+    let preview_svg = match files.get("preview.svg") {
+        Some(bytes) => {
+            if bytes.len() > MAX_PREVIEW_SVG_BYTES {
+                return Err(PackageError::PreviewTooLarge {
+                    actual_bytes: bytes.len(),
+                });
+            }
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|_| PackageError::InvalidPreviewSvg)?;
+            Some(text)
+        }
+        None => None,
+    };
+
+    // Discover compound IDs from both manifest order and `compounds/<id>/compound.json` entries.
+    let mut compound_ids = std::collections::BTreeSet::new();
+    for id in &manifest.compound_order {
+        validate_safe_id("compound", id)?;
+        compound_ids.insert(id.clone());
+    }
+    for path in files.keys() {
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() >= 3 && parts[0] == "compounds" {
+            validate_safe_id("compound", parts[1])?;
+            compound_ids.insert(parts[1].to_owned());
+        }
+    }
+
+    let mut compounds = BTreeMap::new();
+    for cid in compound_ids {
+        let meta: CompoundMetadata =
+            parse_json_entry(files, &format!("compounds/{cid}/compound.json"))?;
+        let structure: SceneGraph =
+            parse_json_entry(files, &format!("compounds/{cid}/structure.scene.json"))?;
+        structure
+            .validate()
+            .map_err(|source| PackageError::InvalidScene {
+                compound_id: cid.clone(),
+                source,
+            })?;
+        let assignments: Vec<AssignmentLink> =
+            if files.contains_key(&format!("compounds/{cid}/assignments.json")) {
+                parse_json_entry(files, &format!("compounds/{cid}/assignments.json"))?
+            } else {
+                Vec::new()
+            };
+
+        let prefix = format!("compounds/{cid}/spectra/");
+        let mut spectrum_ids = std::collections::BTreeSet::new();
+        for path in files.keys() {
+            if let Some(rest) = path.strip_prefix(&prefix)
+                && let Some((sid, _)) = rest.split_once('/')
+            {
+                validate_safe_id("spectrum", sid)?;
+                spectrum_ids.insert(sid.to_owned());
+            }
+        }
+
+        let mut spectra = BTreeMap::new();
+        for sid in spectrum_ids {
+            let spec_meta: SpectrumMeta =
+                parse_json_entry(files, &format!("compounds/{cid}/spectra/{sid}/meta.json"))?;
+            if !spec_meta.raw_sha256.is_empty() && !is_valid_sha256_hex(&spec_meta.raw_sha256) {
+                return Err(PackageError::InvalidSha256 {
+                    spectrum_id: sid.clone(),
+                    digest: spec_meta.raw_sha256,
+                });
+            }
+            let recipe: DspRecipe =
+                if files.contains_key(&format!("compounds/{cid}/spectra/{sid}/recipe.json")) {
+                    parse_json_entry(files, &format!("compounds/{cid}/spectra/{sid}/recipe.json"))?
+                } else {
+                    DspRecipe::default()
+                };
+            spectra.insert(
+                sid,
+                SpectrumRecord {
+                    meta: spec_meta,
+                    recipe,
+                },
+            );
+        }
+
+        compounds.insert(
+            cid,
+            Compound {
+                meta,
+                structure,
+                assignments,
+                spectra,
+            },
+        );
+    }
+
+    Ok(Study {
+        manifest,
+        style,
+        preview_svg,
+        compounds,
+    })
+}
+
+/// Atomically saves a [`Study`] as an isomorphic `.chem/` directory package.
+///
+/// Writes all deterministic JSON files and `preview.svg` into a sibling temporary directory,
+/// `sync_all()`s every file, and atomically swaps into `dest_dir` with rollback on failure.
+pub fn save_chem_dir(study: &Study, dest_dir: &Path) -> Result<(), PackageError> {
+    let files = build_package_files(study)?;
+
+    let parent = dest_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| PackageError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+
+    let base_name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("study.chem");
+    let token = Uuid::new_v4();
+    let tmp_dir = parent.join(format!(".{base_name}.tmp-{token}"));
+    let backup_dir = parent.join(format!(".{base_name}.bak-{token}"));
+
+    let write_res: Result<(), PackageError> = (|| {
+        fs::create_dir_all(&tmp_dir).map_err(|source| PackageError::Io {
+            path: tmp_dir.clone(),
+            source,
+        })?;
+        for (rel_path, contents) in &files {
+            let full_path = tmp_dir.join(rel_path);
+            if let Some(p) = full_path.parent() {
+                fs::create_dir_all(p).map_err(|source| PackageError::Io {
+                    path: p.to_path_buf(),
+                    source,
+                })?;
+            }
+            let mut file = File::create(&full_path).map_err(|source| PackageError::Io {
+                path: full_path.clone(),
+                source,
+            })?;
+            file.write_all(contents).map_err(|source| PackageError::Io {
+                path: full_path.clone(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| PackageError::Io {
+                path: full_path.clone(),
+                source,
+            })?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+
+    let existed = dest_dir.exists();
+    if existed {
+        fs::rename(dest_dir, &backup_dir).map_err(|source| {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            PackageError::Io {
+                path: dest_dir.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+
+    if let Err(source) = fs::rename(&tmp_dir, dest_dir) {
+        if existed {
+            let _ = fs::rename(&backup_dir, dest_dir);
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(PackageError::Io {
+            path: dest_dir.to_path_buf(),
+            source,
+        });
+    }
+
+    if existed {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+
+    Ok(())
+}
+
+/// Loads a [`Study`] from a `.chem/` directory package.
+pub fn load_chem_dir(src_dir: &Path) -> Result<Study, PackageError> {
+    let mut files = BTreeMap::new();
+    collect_dir_files(src_dir, src_dir, &mut files)?;
+    reconstruct_study(&files)
+}
+
+fn collect_dir_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), PackageError> {
+    let entries = fs::read_dir(dir).map_err(|source| PackageError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| PackageError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| PackageError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            // Skip gitignored `exports/` if present inside a user package.
+            if path.strip_prefix(root).ok().and_then(|p| p.to_str()) == Some("exports") {
+                continue;
+            }
+            collect_dir_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| PackageError::UnsafeArchiveEntry(path.display().to_string()))?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let bytes = fs::read(&path).map_err(|source| PackageError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            out.insert(rel_str, bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Atomically saves a [`Study`] as a deterministic `.chemz` ZIP archive.
+///
+/// Entries are sorted lexicographically with fixed ZIP timestamp (`1980-01-01 00:00:00`) and
+/// `0o644` permissions so identical studies produce bit-for-bit identical `.chemz` archives.
+pub fn save_chemz(study: &Study, dest_zip: &Path) -> Result<(), PackageError> {
+    let files = build_package_files(study)?;
+
+    let parent = dest_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| PackageError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+
+    let base_name = dest_zip
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("study.chemz");
+    let tmp_path = parent.join(format!(".{base_name}.tmp-{}", Uuid::new_v4()));
+
+    let write_res: Result<(), PackageError> = (|| {
+        let file = File::create(&tmp_path).map_err(|source| PackageError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default())
+            .unix_permissions(0o644);
+
+        for (rel_path, contents) in &files {
+            writer
+                .start_file(rel_path, options)
+                .map_err(|source| PackageError::Zip {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+            writer
+                .write_all(contents)
+                .map_err(|source| PackageError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+        }
+
+        let file = writer.finish().map_err(|source| PackageError::Zip {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        file.sync_all().map_err(|source| PackageError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    fs::rename(&tmp_path, dest_zip).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        PackageError::Io {
+            path: dest_zip.to_path_buf(),
+            source,
+        }
+    })?;
+
+    Ok(())
+}
+
+/// Loads a [`Study`] directly from a `.chemz` ZIP archive without writing temp files to disk.
+pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
+    let file = File::open(src_zip).map_err(|source| PackageError::Io {
+        path: src_zip.to_path_buf(),
+        source,
+    })?;
+    let mut archive = ZipArchive::new(file).map_err(|source| PackageError::Zip {
+        path: src_zip.to_path_buf(),
+        source,
+    })?;
+
+    // Enforce local-header vs central-directory consistency (defense-in-depth).
+    archive
+        .validate_header_consistency()
+        .map_err(|source| PackageError::Zip {
+            path: src_zip.to_path_buf(),
+            source,
+        })?;
+
+    let mut files = BTreeMap::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).map_err(|source| PackageError::Zip {
+            path: src_zip.to_path_buf(),
+            source,
+        })?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|source| PackageError::Zip {
+                path: src_zip.to_path_buf(),
+                source,
+            })?
+            .into_owned();
+        if !is_safe_archive_path(&name) {
+            return Err(PackageError::UnsafeArchiveEntry(name));
+        }
+        if name.starts_with("exports/") {
+            continue;
+        }
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|source| PackageError::Io {
+                path: src_zip.to_path_buf(),
+                source,
+            })?;
+        files.insert(name, buf);
+    }
+
+    reconstruct_study(&files)
+}
+
+fn is_safe_archive_path(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') {
+        return false;
+    }
+    name.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Losslessly converts a `.chem/` directory package into a `.chemz` ZIP archive.
+pub fn convert_chem_dir_to_chemz(src_dir: &Path, dest_zip: &Path) -> Result<(), PackageError> {
+    let study = load_chem_dir(src_dir)?;
+    save_chemz(&study, dest_zip)
+}
+
+/// Losslessly converts a `.chemz` ZIP archive into a `.chem/` directory package.
+pub fn convert_chemz_to_chem_dir(src_zip: &Path, dest_dir: &Path) -> Result<(), PackageError> {
+    let study = load_chemz(src_zip)?;
+    save_chem_dir(&study, dest_dir)
+}

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/chem-model",
+    "crates/chem-rdkit-bridge",
+    "crates/chem-layout",
+    "crates/chem-render",
+    "crates/chem-clipboard",
+    "crates/spectra-io",
+    "crates/nmr-dsp",
+    "crates/verify-oracle",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Bio for Humanity / BondSmith Contributors"]
+repository = "https://github.com/bioforhumanity/bondsmith"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

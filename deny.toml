@@ -1,0 +1,57 @@
+# BondSmith Hard License, Advisory & Dependency Ban Gate
+# Run via: cargo deny check licenses advisories bans
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = []
+
+[licenses]
+# Strict permissive allowlist.
+# Any GPL-*, LGPL-*, AGPL-*, SSPL-*, ODbL-*, LPPL-*, or proprietary license fails CI.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "OFL-1.1",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+allow-workspace = false
+deny = [
+    { name = "thermorawfilereader", reason = "Restrictive vendor EULA" },
+    { name = "openbabel", reason = "GPLv2 license forbidden in MIT core" },
+    { name = "openbabel-sys", reason = "GPLv2 license forbidden in MIT core" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

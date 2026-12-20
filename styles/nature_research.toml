@@ -1,0 +1,30 @@
+# Canonical Nature Research Style (12.0 pt)
+# Derived strictly from published Nature Portfolio figure & chemistry guidelines.
+
+schema_version = 1
+id = "nature_research"
+name = "Nature Research Style (12.0 pt)"
+publisher = "Nature Portfolio"
+guideline_url = "https://www.nature.com/nature/for-authors/final-submission"
+
+[geometry]
+fixed_bond_length_pt = 12.0
+plain_line_width_pt = 0.50
+bold_wedge_width_pt = 1.60
+hash_spacing_pt = 1.80
+margin_width_pt = 1.20
+double_bond_spacing_pct = 18.0
+chain_angle_deg = 120.0
+
+[typography]
+atom_font_family = "Arimo"
+atom_font_size_pt = 7.0
+atom_font_weight = "regular"
+caption_font_family = "Arimo"
+caption_font_size_pt = 7.0
+caption_font_weight = "regular"
+math_font_family = "STIX Two Math"
+
+[page]
+single_column_width_cm = 8.9
+double_column_width_cm = 18.3

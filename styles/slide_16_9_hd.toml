@@ -1,0 +1,30 @@
+# Canonical Slide Deck 16:9 HD Style
+# Designed for crisp widescreen 1920x1080 presentation graphics.
+
+schema_version = 1
+id = "slide_16_9_hd"
+name = "Slide Deck 16:9 HD"
+publisher = "Bio for Humanity Presentation Standard"
+guideline_url = "https://github.com/bioforhumanity/bondsmith"
+
+[geometry]
+fixed_bond_length_pt = 24.0
+plain_line_width_pt = 1.40
+bold_wedge_width_pt = 4.00
+hash_spacing_pt = 3.50
+margin_width_pt = 2.40
+double_bond_spacing_pct = 20.0
+chain_angle_deg = 120.0
+
+[typography]
+atom_font_family = "Inter"
+atom_font_size_pt = 16.0
+atom_font_weight = "bold"
+caption_font_family = "Inter"
+caption_font_size_pt = 16.0
+caption_font_weight = "bold"
+math_font_family = "STIX Two Math"
+
+[page]
+canvas_width_px = 1920
+canvas_height_px = 1080

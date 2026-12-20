@@ -1,0 +1,21 @@
+[package]
+name = "spectra-io"
+description = "Pure-Rust zero-DLL NMR vendor and open-format spectroscopy parsers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+num-complex = { version = "0.4", features = ["serde"] }
+serde = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

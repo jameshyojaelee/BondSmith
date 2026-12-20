@@ -1,0 +1,26 @@
+[package]
+name = "verify-oracle"
+default-run = "verify-oracle"
+description = "Unified multi-oracle verification harness and performance gate runner for BondSmith"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+chem-clipboard = { path = "../chem-clipboard", version = "0.1.0-alpha.0" }
+chem-layout = { path = "../chem-layout", version = "0.1.0-alpha.0" }
+chem-model = { path = "../chem-model", version = "0.1.0-alpha.0" }
+chem-rdkit-bridge = { path = "../chem-rdkit-bridge", version = "0.1.0-alpha.0" }
+chem-render = { path = "../chem-render", version = "0.1.0-alpha.0" }
+nmr-dsp = { path = "../nmr-dsp", version = "0.1.0-alpha.0" }
+num-complex = { version = "0.4", features = ["serde"] }
+serde = { workspace = true }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+spectra-io = { path = "../spectra-io", version = "0.1.0-alpha.0" }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
