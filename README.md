@@ -4,13 +4,21 @@
   <p><strong>Open software for modern chemistry.</strong><br/>
   Unified, 100% MIT-licensed, clean-room, local-first chemical structure drawing and 1D NMR spectroscopy studio.</p>
 
+  <p>
+    <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-macos.svg" alt="Download for macOS" height="46" /></a>&nbsp;
+    <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-windows.svg" alt="Download for Windows" height="46" /></a>&nbsp;
+    <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-linux.svg" alt="Download for Linux" height="46" /></a>&nbsp;
+    <a href="#building--testing"><img src="assets/btn-source.svg" alt="Build from Source" height="46" /></a>
+  </p>
+
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/bondsmith-commercial-poster.png" />
     <img src="assets/bondsmith-commercial.webp" alt="BondSmith commercial: publication-grade chemical structure drawing (ACS, RSC, Nature styles) and 120fps pure-Rust Bruker 1D NMR spectroscopy in one local-first MIT studio." width="100%" />
   </picture>
 
   <p>
-    <sub><strong>36 s Film</strong> — Publication-grade chemical CAD (ACS 14.4 pt / RSC / Nature) → 120fps Bruker 1D NMR (FID → FFT → phase lock → arPLS → DEPT-135) → Open <code>.chem</code> / <code>.chemz</code> · Part of <strong>Open Science Infra</strong> (alongside <code>pStash</code>, <code>Pixelogy</code>, <code>FlowCyto</code>, and <code>SigCurve</code>)</sub>
+    <sub><strong>36 s Film</strong> — Publication-grade chemical CAD (ACS 14.4 pt / RSC / Nature) → 120fps Bruker 1D NMR (FID → FFT → phase lock → arPLS → DEPT-135) → Open <code>.chem</code> / <code>.chemz</code> · Part of <a href="https://openscienceinfra.com"><strong>Open Science Infra</strong></a> (alongside <code>pStash</code>, <code>Pixelogy</code>, <code>FlowCyto</code>, and <code>SigCurve</code>)</sub><br/>
+    <sub>Direct download: <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-arm64.dmg"><strong>macOS Apple Silicon (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-x64.dmg"><strong>macOS Intel (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Windows-x64-Setup.exe"><strong>Windows (.exe)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.deb"><strong>Linux (.deb)</strong></a> / <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.AppImage"><strong>.AppImage</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases">All releases</a></sub>
   </p>
 
   <p>
