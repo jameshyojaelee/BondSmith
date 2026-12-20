@@ -182,7 +182,31 @@ pub fn discover_repo_root() -> Option<PathBuf> {
     None
 }
 
+fn discover_bundled_subdir(rel_subpath: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    for prefix in [
+        "../Resources",
+        ".",
+        "../share/bondsmith",
+        "../lib/bondsmith",
+    ] {
+        let candidate = exe_dir.join(prefix).join(rel_subpath);
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn load_canonical_styles() -> BTreeMap<String, JournalStyle> {
+    if let Some(bundled) = discover_bundled_subdir("styles") {
+        if let Ok(styles) = load_styles_dir(&bundled) {
+            if !styles.is_empty() {
+                return styles;
+            }
+        }
+    }
     if let Some(root) = discover_repo_root() {
         if let Ok(styles) = load_styles_dir(&root.join("styles")) {
             if !styles.is_empty() {
@@ -861,14 +885,18 @@ impl EngineCore {
     // Real Bruker 1D NMR Backend (`spectra-io` + `nmr-dsp`)
     // =========================================================================
 
+    pub fn discover_bmrb_samples_dir() -> Option<PathBuf> {
+        if let Some(bundled) = discover_bundled_subdir("samples/bmrb") {
+            return Some(bundled);
+        }
+        let bmrb_dir = discover_repo_root()?.join("tests/oracle/fixtures/bmrb");
+        bmrb_dir.is_dir().then_some(bmrb_dir)
+    }
+
     pub fn list_dev_bmrb_fixtures() -> Vec<DevBmrbFixture> {
-        let Some(root) = discover_repo_root() else {
+        let Some(bmrb_dir) = Self::discover_bmrb_samples_dir() else {
             return Vec::new();
         };
-        let bmrb_dir = root.join("tests/oracle/fixtures/bmrb");
-        if !bmrb_dir.is_dir() {
-            return Vec::new();
-        }
         let preferred = [
             ("bmse000427_1H", "bmse000427 · ¹H (CC0 BMRB)"),
             ("bmse000001_13C", "bmse000001 · ¹³C (CC0 BMRB)"),
@@ -1058,12 +1086,19 @@ impl Default for EngineCore {
 }
 
 fn resolve_bruker_path(raw: &str) -> PathBuf {
-    let candidate = PathBuf::from(raw.trim());
+    let trimmed = raw.trim();
+    let candidate = PathBuf::from(trimmed);
     if candidate.exists() {
         return candidate;
     }
+    if let Some(samples) = EngineCore::discover_bmrb_samples_dir() {
+        let joined = samples.join(trimmed);
+        if joined.exists() {
+            return joined;
+        }
+    }
     if let Some(root) = discover_repo_root() {
-        let joined = root.join(raw.trim());
+        let joined = root.join(trimmed);
         if joined.exists() {
             return joined;
         }
