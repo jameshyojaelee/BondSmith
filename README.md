@@ -1,8 +1,29 @@
-# BondSmith
+<div align="center">
+  <img src="assets/bondsmith-icon.svg" alt="BondSmith" width="88" height="88" />
+  <h1>BondSmith</h1>
+  <p><strong>Open software for modern chemistry.</strong><br/>
+  Unified, 100% MIT-licensed, clean-room, local-first chemical structure drawing and 1D NMR spectroscopy studio.</p>
 
-**Unified, 100% MIT-licensed, clean-room, local-first chemical structure drawing and NMR spectroscopy suite.**
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/bondsmith-commercial-poster.png" />
+    <img src="assets/bondsmith-commercial.webp" alt="BondSmith commercial: publication-grade chemical structure drawing (ACS, RSC, Nature styles) and 120fps pure-Rust Bruker 1D NMR spectroscopy in one local-first MIT studio." width="100%" />
+  </picture>
 
-Part of the **Bio for Humanity** open-source scientific software ecosystem (alongside `pStash`, `FlowCyto`, and `SigCurve`).
+  <p>
+    <sub><strong>36 s Film</strong> — Publication-grade chemical CAD (ACS 14.4 pt / RSC / Nature) → 120fps Bruker 1D NMR (FID → FFT → phase lock → arPLS → DEPT-135) → Open <code>.chem</code> / <code>.chemz</code> · Part of <strong>Open Science Infra</strong> (alongside <code>pStash</code>, <code>Pixelogy</code>, <code>FlowCyto</code>, and <code>SigCurve</code>)</sub>
+  </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/license-MIT-c81e32.svg" alt="License: MIT" />
+    <img src="https://img.shields.io/badge/copyleft-0%25%20GPL%2FLGPL%2FODbL-0f766e.svg" alt="Copyleft: 0% GPL/LGPL/ODbL" />
+    <img src="https://img.shields.io/badge/PubChem-6%2C589%2F6%2C589%20Exact-166534.svg" alt="PubChem: 6,589/6,589 Exact" />
+    <img src="https://img.shields.io/badge/Bruker%201D-45%2F45%20Verified-0f766e.svg" alt="Bruker 1D: 45/45 Verified" />
+    <img src="https://img.shields.io/badge/256K%20Drag--Phase-0.55%20ms-1d4ed8.svg" alt="256K Drag-Phase: 0.55 ms" />
+    <img src="https://img.shields.io/badge/macOS%20Binary-21%20MB-c81e32.svg" alt="macOS Binary: 21 MB" />
+  </p>
+</div>
+
+---
 
 ## Highlights
 
@@ -24,7 +45,7 @@ Part of the **Bio for Humanity** open-source scientific software ecosystem (alon
 - `crates/chem-clipboard/` — Native macOS, Windows, and Linux multi-representation clipboard engines
 - `crates/spectra-io/` — Pure-Rust zero-DLL Bruker 1D and JCAMP-DX spectroscopy parsers
 - `crates/nmr-dsp/` — `f64` NMR signal processing pipeline, BLAKE3 DAG cache, and 120fps `NMR1` viewport binning
-- `crates/verify-oracle/` — Multi-oracle verification harness (V1 chemistry, V4 `nmrglue`, V5 CC0 BMRB TopSpin `1r`, V6 synthetic ground truth, V7 layout/render/clipboard, V8 latency gates)
+- `crates/verify-oracle/` — Multi-oracle verification harness (V1 chemistry, V4 `nmrglue`, V5 CC0 BMRB Bruker 1D `1r`, V6 synthetic ground truth, V7 layout/render/clipboard, V8 latency gates)
 - `native/rdkit-bridge/` — CMake superbuild producing self-contained `libchem_rdkit.{dylib,so}` / `chem_rdkit.dll`
 - `styles/` — Canonical ACS, RSC, Wiley/*Angewandte*, Nature Research, and 16:9 HD slide style TOMLs
 - `keymaps/` — Canonical collision-free clean-room keymap TOMLs (`organic_hover.toml`, `spectroscopy.toml`)
