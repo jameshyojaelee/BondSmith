@@ -179,6 +179,7 @@ jobs:
       - name: Install JS dependencies & build desktop frontend
         run: |
           pnpm install --no-frozen-lockfile
+          pnpm --filter @bondsmith/desktop add @tauri-apps/api@~2.11.0
           pnpm --filter @bondsmith/desktop build
 
       - name: Build macOS .app with bundled libchem_rdkit & deterministic DMG
