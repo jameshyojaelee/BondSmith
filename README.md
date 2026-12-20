@@ -5,9 +5,9 @@
   A free, local-first, MIT-licensed alternative to ChemDraw and MestReNova (Mnova) — uniting publication chemical drawing and 120fps NMR spectroscopy in one 21 MB native studio.</p>
 
   <p>
-    <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-macos.svg" alt="Download for macOS" height="46" /></a>&nbsp;
-    <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-windows.svg" alt="Download for Windows" height="46" /></a>&nbsp;
-    <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest"><img src="assets/btn-linux.svg" alt="Download for Linux" height="46" /></a>&nbsp;
+    <a href="https://jameshyojaelee.github.io/BondSmith/download/#macos"><img src="assets/btn-macos.svg" alt="Download for macOS" height="46" /></a>&nbsp;
+    <a href="https://jameshyojaelee.github.io/BondSmith/download/#windows"><img src="assets/btn-windows.svg" alt="Download for Windows" height="46" /></a>&nbsp;
+    <a href="https://jameshyojaelee.github.io/BondSmith/download/#linux"><img src="assets/btn-linux.svg" alt="Download for Linux" height="46" /></a>&nbsp;
     <a href="#build-from-source"><img src="assets/btn-source.svg" alt="Build from Source" height="46" /></a>
   </p>
 

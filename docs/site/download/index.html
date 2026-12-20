@@ -1,0 +1,1140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Download BondSmith — Publication Chemical Drawing &amp; 120fps NMR Studio</title>
+    <meta
+      name="description"
+      content="Download BondSmith Desktop for macOS (Apple Silicon &amp; Intel), Windows x64, and Linux (.deb &amp; .AppImage). Local-first, MIT-licensed, zero telemetry."
+    />
+    <link rel="icon" type="image/svg+xml" href="../bondsmith-icon.svg" />
+    <style>
+      :root {
+        color-scheme: light;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+        --font-mono: 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+        --bg: #f7f6f2;
+        --panel: #f0eee8;
+        --surface: #ffffff;
+        --line: rgba(15, 17, 22, 0.09);
+        --edge: rgba(15, 17, 22, 0.14);
+        --soft: rgba(15, 17, 22, 0.22);
+        --ink: #0f1116;
+        --text: #272c36;
+        --mute: #5c6370;
+        --inverse: #ffffff;
+        --accent: #c81e32;
+        --accent-hover: #a61728;
+        --accent-soft: rgba(200, 30, 50, 0.08);
+        --accent-line: rgba(200, 30, 50, 0.24);
+        --ok: #15803d;
+        --code-bg: #111318;
+        --code-ink: #f4f6f8;
+        --shadow: 0 1px 2px rgba(15, 17, 22, 0.05), 0 14px 36px -18px rgba(15, 17, 22, 0.14);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme='light']) {
+          color-scheme: dark;
+          --bg: #0c0d10;
+          --panel: #13151b;
+          --surface: #171a21;
+          --line: rgba(255, 255, 255, 0.08);
+          --edge: rgba(255, 255, 255, 0.13);
+          --soft: rgba(255, 255, 255, 0.22);
+          --ink: #f4f6f8;
+          --text: #d1d5db;
+          --mute: #94a3b8;
+          --inverse: #ffffff;
+          --accent: #d92d3a;
+          --accent-hover: #ef4444;
+          --accent-soft: rgba(217, 45, 58, 0.14);
+          --accent-line: rgba(217, 45, 58, 0.34);
+          --ok: #4ade80;
+          --code-bg: #090a0d;
+          --code-ink: #f4f6f8;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
+        }
+      }
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+        --bg: #0c0d10;
+        --panel: #13151b;
+        --surface: #171a21;
+        --line: rgba(255, 255, 255, 0.08);
+        --edge: rgba(255, 255, 255, 0.13);
+        --soft: rgba(255, 255, 255, 0.22);
+        --ink: #f4f6f8;
+        --text: #d1d5db;
+        --mute: #94a3b8;
+        --inverse: #ffffff;
+        --accent: #d92d3a;
+        --accent-hover: #ef4444;
+        --accent-soft: rgba(217, 45, 58, 0.14);
+        --accent-line: rgba(217, 45, 58, 0.34);
+        --ok: #4ade80;
+        --code-bg: #090a0d;
+        --code-ink: #f4f6f8;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
+      }
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        font-variant-numeric: lining-nums tabular-nums;
+      }
+      body {
+        font-family: var(--font-sans);
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+      }
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+      button {
+        font: inherit;
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .topbar {
+        max-width: 900px;
+        width: 100%;
+        margin: 0 auto;
+        padding: 20px 24px 8px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 700;
+        font-size: 16px;
+        letter-spacing: -0.02em;
+        color: var(--ink);
+      }
+      .brand img {
+        width: 28px;
+        height: 28px;
+        display: block;
+      }
+      .top-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .nav-btn {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text);
+        padding: 7px 12px;
+        border-radius: 5px;
+        border: 1px solid var(--edge);
+        background: var(--surface);
+        cursor: pointer;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .nav-btn:hover {
+        color: var(--ink);
+        border-color: var(--soft);
+      }
+      main {
+        max-width: 860px;
+        width: 100%;
+        margin: 16px auto 44px;
+        padding: 0 20px;
+        flex: 1;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        box-shadow: var(--shadow);
+        padding: 34px 36px 32px;
+      }
+      .hero-head {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+      }
+      .detected-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--accent);
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-line);
+        padding: 4px 11px;
+        border-radius: 4px;
+        margin-bottom: 14px;
+      }
+      .detected-badge i {
+        width: 6px;
+        height: 6px;
+        border-radius: 1px;
+        background: var(--accent);
+        display: inline-block;
+      }
+      h1 {
+        font-size: clamp(26px, 4vw, 34px);
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        line-height: 1.12;
+        margin-bottom: 10px;
+      }
+      h1 .dot {
+        color: var(--accent);
+      }
+      .lead {
+        font-size: 15px;
+        color: var(--mute);
+        max-width: 580px;
+        margin-bottom: 24px;
+      }
+      .os-tabs {
+        display: inline-flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        padding: 4px;
+        border-radius: 6px;
+        background: var(--panel);
+        border: 1px solid var(--edge);
+        gap: 4px;
+        margin-bottom: 24px;
+      }
+      .os-tab {
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--mute);
+        font-size: 13px;
+        font-weight: 600;
+        padding: 7px 14px;
+        border-radius: 4px;
+        cursor: pointer;
+        transition: background 0.14s, color 0.14s, border-color 0.14s;
+      }
+      .os-tab:hover {
+        color: var(--ink);
+      }
+      .os-tab.active {
+        background: var(--surface);
+        color: var(--ink);
+        border-color: var(--edge);
+        box-shadow: inset 3px 0 0 var(--accent);
+        padding-left: 16px;
+      }
+      .cta-box {
+        width: 100%;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 26px 24px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        margin-bottom: 24px;
+      }
+      .primary-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        background: var(--accent);
+        color: var(--inverse);
+        font-weight: 700;
+        font-size: 15.5px;
+        letter-spacing: -0.01em;
+        padding: 13px 28px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        transition: background 0.14s, transform 0.12s;
+      }
+      .primary-btn:hover {
+        background: var(--accent-hover);
+        transform: translateY(-1px);
+      }
+      .primary-meta {
+        margin-top: 12px;
+        font-size: 13px;
+        color: var(--mute);
+      }
+      .primary-meta strong {
+        color: var(--ink);
+        font-weight: 600;
+        font-family: var(--font-mono);
+        font-size: 12.5px;
+      }
+      .alt-links {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      .alt-chip {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text);
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        padding: 6px 12px;
+        border-radius: 5px;
+        cursor: pointer;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .alt-chip:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .secondary-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 10px;
+        margin-top: 18px;
+        padding-top: 16px;
+        border-top: 1px solid var(--line);
+        width: 100%;
+      }
+      .sec-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--ink);
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        padding: 7px 14px;
+        border-radius: 5px;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .sec-btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .steps-title {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        color: var(--mute);
+        margin-bottom: 12px;
+      }
+      .steps {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px;
+        margin-bottom: 18px;
+      }
+      .step {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 15px 15px 14px;
+        display: flex;
+        flex-direction: column;
+      }
+      .step-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        border-radius: 4px;
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-line);
+        color: var(--accent);
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        font-weight: 700;
+        margin-bottom: 8px;
+      }
+      .step h3 {
+        font-size: 13.5px;
+        font-weight: 650;
+        color: var(--ink);
+        margin-bottom: 5px;
+      }
+      .step p {
+        font-size: 12.5px;
+        color: var(--mute);
+        line-height: 1.48;
+      }
+      .step code,
+      .privacy code {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        padding: 1px 5px;
+        border-radius: 3px;
+        color: var(--ink);
+      }
+      .cmd-box {
+        background: var(--panel);
+        border: 1px solid var(--edge);
+        border-left: 3px solid var(--accent);
+        border-radius: 6px;
+        padding: 14px 16px;
+        margin-bottom: 18px;
+      }
+      .cmd-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 8px;
+      }
+      .cmd-label {
+        font-size: 12.5px;
+        font-weight: 650;
+        color: var(--ink);
+      }
+      .cmd-note {
+        font-size: 12px;
+        color: var(--mute);
+        margin-top: 8px;
+      }
+      .cmd-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--code-bg);
+        color: var(--code-ink);
+        border-radius: 5px;
+        padding: 9px 10px 9px 12px;
+      }
+      .cmd-row code {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        overflow-x: auto;
+        white-space: nowrap;
+        flex: 1;
+        color: var(--code-ink);
+      }
+      .copy-btn {
+        flex-shrink: 0;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 600;
+        color: #f4f6f8;
+        background: #232732;
+        border: 1px solid #353b4b;
+        border-radius: 4px;
+        padding: 4px 10px;
+        cursor: pointer;
+        transition: border-color 0.14s, background 0.14s;
+      }
+      .copy-btn:hover {
+        border-color: var(--accent);
+      }
+      .copy-btn.copied {
+        border-color: var(--ok);
+        color: var(--ok);
+      }
+      .all-files {
+        margin-bottom: 18px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--panel);
+        padding: 12px 15px;
+      }
+      .all-files summary {
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ink);
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .all-files summary::-webkit-details-marker {
+        display: none;
+      }
+      .file-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 12px;
+        font-size: 12.5px;
+      }
+      .file-table th,
+      .file-table td {
+        text-align: left;
+        padding: 7px 8px;
+        border-top: 1px solid var(--line);
+      }
+      .file-table th {
+        color: var(--mute);
+        font-family: var(--font-mono);
+        font-weight: 600;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
+      .file-table a {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--accent);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      .verify-block {
+        margin-top: 12px;
+        padding-top: 12px;
+        border-top: 1px solid var(--line);
+      }
+      .verify-block p {
+        font-size: 12px;
+        color: var(--mute);
+        margin-bottom: 6px;
+      }
+      .privacy {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        font-size: 12.5px;
+        color: var(--mute);
+        padding: 12px 15px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+      }
+      .privacy svg {
+        flex-shrink: 0;
+        margin-top: 2px;
+        color: var(--accent);
+      }
+      footer {
+        max-width: 860px;
+        width: 100%;
+        margin: 0 auto 28px;
+        padding: 0 20px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 12.5px;
+        color: var(--mute);
+      }
+      footer a {
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      footer a:hover {
+        color: var(--ink);
+      }
+      @media (max-width: 700px) {
+        .card {
+          padding: 24px 18px;
+        }
+        .steps {
+          grid-template-columns: 1fr;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">
+        <img src="../bondsmith-icon.svg" alt="BondSmith" />
+        <span>BondSmith</span>
+      </a>
+      <div class="top-actions">
+        <button type="button" class="nav-btn" id="theme-toggle" aria-label="Toggle Light Paper and Dark Obsidian theme">
+          Theme
+        </button>
+        <a class="nav-btn" href="https://github.com/jameshyojaelee/BondSmith">GitHub →</a>
+      </div>
+    </header>
+
+    <main>
+      <section class="card">
+        <div class="hero-head">
+          <div class="detected-badge" id="detected-badge">
+            <i aria-hidden="true"></i>
+            <span id="detected-text">Detecting your platform…</span>
+          </div>
+          <h1>Download BondSmith<span class="dot">.</span></h1>
+          <p class="lead">
+            Local-first, MIT-licensed native studio uniting publication chemical structure drawing
+            and 120fps pure-Rust Bruker 1D NMR spectroscopy. Self-contained RDKit bridge bundled,
+            zero accounts, zero telemetry.
+          </p>
+
+          <div class="os-tabs" role="tablist" aria-label="Operating system and architecture">
+            <button type="button" class="os-tab" role="tab" data-os="macos-arm64" id="tab-macos-arm64">macOS Apple Silicon</button>
+            <button type="button" class="os-tab" role="tab" data-os="macos-x64" id="tab-macos-x64">macOS Intel</button>
+            <button type="button" class="os-tab" role="tab" data-os="windows" id="tab-windows">Windows x64</button>
+            <button type="button" class="os-tab" role="tab" data-os="linux" id="tab-linux">Linux x64</button>
+          </div>
+        </div>
+
+        <div class="cta-box">
+          <a
+            class="primary-btn"
+            id="primary-btn"
+            href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-arm64.dmg"
+          >
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3v12m-5-5 5 5 5-5" />
+              <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+            </svg>
+            <span id="primary-label">Download BondSmith for macOS (Apple Silicon)</span>
+          </a>
+          <p class="primary-meta" id="primary-meta">
+            <strong>BondSmith-macOS-arm64.dmg</strong> · Native Apple Silicon (M1–M4, macOS 13+)
+          </p>
+          <div class="alt-links" id="alt-links"></div>
+          <div class="secondary-row">
+            <a class="sec-btn" href="https://github.com/jameshyojaelee/BondSmith/releases/latest">Release Notes</a>
+            <a class="sec-btn" href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            <a class="sec-btn" href="https://github.com/jameshyojaelee/BondSmith#build-from-source">Build from Source</a>
+          </div>
+        </div>
+
+        <div class="steps-title" id="steps-heading">How to install on macOS (3 quick steps)</div>
+        <div class="steps" id="steps-grid"></div>
+
+        <div class="cmd-box" id="cmd-box">
+          <div class="cmd-head">
+            <span class="cmd-label" id="cmd-label">macOS First-Launch Gatekeeper Command (Unsigned MIT Build)</span>
+          </div>
+          <div class="cmd-row">
+            <code id="cmd-code">xattr -cr /Applications/BondSmith.app</code>
+            <button type="button" class="copy-btn" id="cmd-copy">Copy</button>
+          </div>
+          <p class="cmd-note" id="cmd-note">
+            Prefer GUI? Open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> after dragging BondSmith to Applications.
+          </p>
+        </div>
+
+        <details class="all-files">
+          <summary>
+            <span>All Direct Installers &amp; SHA-256 Verification (macOS, Windows, Linux)</span>
+            <span aria-hidden="true">▾</span>
+          </summary>
+          <table class="file-table">
+            <thead>
+              <tr>
+                <th>Platform</th>
+                <th>Format</th>
+                <th>Direct Download</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>macOS Apple Silicon (M1–M4)</td>
+                <td>DMG Disk Image</td>
+                <td>
+                  <a data-asset="BondSmith-macOS-arm64.dmg" href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-arm64.dmg">
+                    BondSmith-macOS-arm64.dmg
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>macOS Intel (x86_64)</td>
+                <td>DMG Disk Image</td>
+                <td>
+                  <a data-asset="BondSmith-macOS-x64.dmg" href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-x64.dmg">
+                    BondSmith-macOS-x64.dmg
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Windows 10 / 11 (x64)</td>
+                <td>NSIS Setup Installer</td>
+                <td>
+                  <a data-asset="BondSmith-Windows-x64-Setup.exe" href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Windows-x64-Setup.exe">
+                    BondSmith-Windows-x64-Setup.exe
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Linux x64 (Ubuntu / Debian)</td>
+                <td>DEB Package</td>
+                <td>
+                  <a data-asset="BondSmith-Linux-x64.deb" href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.deb">
+                    BondSmith-Linux-x64.deb
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Linux x64 (Portable)</td>
+                <td>AppImage</td>
+                <td>
+                  <a data-asset="BondSmith-Linux-x64.AppImage" href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.AppImage">
+                    BondSmith-Linux-x64.AppImage
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Verification</td>
+                <td>SHA-256 Checksums</td>
+                <td>
+                  <a data-asset="SHA256SUMS.txt" href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/SHA256SUMS.txt">
+                    SHA256SUMS.txt
+                  </a>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="verify-block">
+            <p id="verify-caption">Verify your downloaded installer against <strong>SHA256SUMS.txt</strong>:</p>
+            <div class="cmd-row">
+              <code id="verify-code">shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code>
+              <button type="button" class="copy-btn" id="verify-copy">Copy</button>
+            </div>
+          </div>
+        </details>
+
+        <div class="privacy">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="4" y="11" width="16" height="10" rx="2" />
+            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+          </svg>
+          <span>
+            <strong>100% Local-First &amp; Self-Contained:</strong> Every installer bundles <code>libchem_rdkit</code>
+            (RDKit + CoordGen + InChI), 5 permissive <code>OFL-1.1</code> font families, 5 publisher styles, and 4 CC0
+            Bruker 1D NMR samples. Open <code>.chem</code>, <code>.chemz</code>, and Bruker FID folders completely
+            offline — your structures and spectra never leave your workstation.
+          </span>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span id="release-status">Latest release on GitHub · MIT Open Source</span>
+      <span>
+        <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> ·
+        <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest">Release Notes</a> ·
+        <a href="https://github.com/jameshyojaelee/BondSmith/blob/main/LICENSE">MIT License</a> ·
+        <a href="https://openscienceinfra.com">Open Science Infra</a>
+      </span>
+    </footer>
+
+    <script type="module">
+      const REPO = 'jameshyojaelee/BondSmith';
+      const LATEST_DL = `https://github.com/${REPO}/releases/latest/download/`;
+
+      const CONFIGS = {
+        'macos-arm64': {
+          detectedLabel: 'macOS Apple Silicon detected',
+          buttonLabel: 'Download BondSmith for macOS (Apple Silicon)',
+          file: 'BondSmith-macOS-arm64.dmg',
+          matcher: (n) => n === 'BondSmith-macOS-arm64.dmg',
+          meta: 'Native Apple Silicon (M1–M4) · macOS 13+ · Bundled libchem_rdkit',
+          alts: [
+            { label: 'Intel Mac (.dmg x64)', switchOs: 'macos-x64' },
+          ],
+          stepsTitle: 'How to install on macOS Apple Silicon (3 quick steps)',
+          steps: [
+            {
+              title: 'Open the DMG',
+              body: 'Double-click <code>BondSmith-macOS-arm64.dmg</code> in your Downloads folder.',
+            },
+            {
+              title: 'Drag to Applications',
+              body: 'Drag <strong>BondSmith.app</strong> onto the <strong>Applications</strong> folder shortcut.',
+            },
+            {
+              title: 'Allow first launch',
+              body: 'Unsigned MIT build: run the quarantine clear command below, or click <strong>Open Anyway</strong> in <strong>System Settings → Privacy &amp; Security</strong>.',
+            },
+          ],
+          cmdLabel: 'macOS Gatekeeper First-Launch Command (Terminal)',
+          cmdCode: 'xattr -cr /Applications/BondSmith.app',
+          cmdNote: 'Clears the macOS download quarantine flag on unsigned open-source builds. Safe to run once after copying to /Applications.',
+          verifyCode: 'shasum -a 256 -c SHA256SUMS.txt --ignore-missing',
+        },
+        'macos-x64': {
+          detectedLabel: 'macOS Intel (x64) detected',
+          buttonLabel: 'Download BondSmith for macOS (Intel)',
+          file: 'BondSmith-macOS-x64.dmg',
+          matcher: (n) => n === 'BondSmith-macOS-x64.dmg',
+          meta: 'Intel x86_64 Mac · macOS 13+ · Bundled libchem_rdkit',
+          alts: [
+            { label: 'Apple Silicon Mac (M1–M4 .dmg)', switchOs: 'macos-arm64' },
+          ],
+          stepsTitle: 'How to install on macOS Intel (3 quick steps)',
+          steps: [
+            {
+              title: 'Open the DMG',
+              body: 'Double-click <code>BondSmith-macOS-x64.dmg</code> in your Downloads folder.',
+            },
+            {
+              title: 'Drag to Applications',
+              body: 'Drag <strong>BondSmith.app</strong> onto the <strong>Applications</strong> folder shortcut.',
+            },
+            {
+              title: 'Allow first launch',
+              body: 'Unsigned MIT build: run the quarantine clear command below, or click <strong>Open Anyway</strong> in <strong>System Settings → Privacy &amp; Security</strong>.',
+            },
+          ],
+          cmdLabel: 'macOS Gatekeeper First-Launch Command (Terminal)',
+          cmdCode: 'xattr -cr /Applications/BondSmith.app',
+          cmdNote: 'Clears the macOS download quarantine flag on unsigned open-source builds. Safe to run once after copying to /Applications.',
+          verifyCode: 'shasum -a 256 -c SHA256SUMS.txt --ignore-missing',
+        },
+        windows: {
+          detectedLabel: 'Windows x64 detected',
+          buttonLabel: 'Download BondSmith for Windows',
+          file: 'BondSmith-Windows-x64-Setup.exe',
+          matcher: (n) => n === 'BondSmith-Windows-x64-Setup.exe',
+          meta: 'Windows 10 / 11 64-bit NSIS Setup · Bundled chem_rdkit.dll',
+          alts: [],
+          stepsTitle: 'How to install on Windows (3 quick steps)',
+          steps: [
+            {
+              title: 'Run the installer',
+              body: 'Double-click <code>BondSmith-Windows-x64-Setup.exe</code> in your Downloads folder.',
+            },
+            {
+              title: 'Windows SmartScreen',
+              body: 'On unsigned MIT releases, click <strong>More info</strong> and then <strong>Run anyway</strong> to proceed.',
+            },
+            {
+              title: 'Launch BondSmith',
+              body: 'Open from the Start Menu. Includes bundled <code>chem_rdkit.dll</code>, 5 journal styles, and 4 sample Bruker 1D spectra.',
+            },
+          ],
+          cmdLabel: 'Verify SHA-256 Checksum in PowerShell (Optional)',
+          cmdCode: 'Get-FileHash .\\BondSmith-Windows-x64-Setup.exe -Algorithm SHA256',
+          cmdNote: 'Compare the output hash against the matching line in SHA256SUMS.txt from the GitHub release.',
+          verifyCode: 'Get-FileHash .\\BondSmith-Windows-x64-Setup.exe -Algorithm SHA256',
+        },
+        linux: {
+          detectedLabel: 'Linux x64 detected',
+          buttonLabel: 'Download for Ubuntu / Debian (.deb)',
+          file: 'BondSmith-Linux-x64.deb',
+          matcher: (n) => n === 'BondSmith-Linux-x64.deb',
+          meta: 'Ubuntu 22.04+ / Debian x86_64 · Bundled libchem_rdkit.so (AppImage below)',
+          alts: [
+            {
+              label: 'Portable AppImage (x64)',
+              file: 'BondSmith-Linux-x64.AppImage',
+              matcher: (n) => n === 'BondSmith-Linux-x64.AppImage',
+            },
+          ],
+          stepsTitle: 'How to install on Linux x64 (3 quick steps)',
+          steps: [
+            {
+              title: 'Ubuntu / Debian (.deb)',
+              body: 'Install with <code>sudo apt install ./BondSmith-Linux-x64.deb</code> (resolves WebKitGTK dependencies automatically).',
+            },
+            {
+              title: 'Portable AppImage',
+              body: 'Run <code>chmod +x BondSmith-Linux-x64.AppImage &amp;&amp; ./BondSmith-Linux-x64.AppImage</code>. Pass <code>--appimage-extract-and-run</code> if FUSE2 is unavailable.',
+            },
+            {
+              title: 'Wayland &amp; NVIDIA ready',
+              body: 'Built-in WebKitGTK DMA-BUF graphics guard handles NVIDIA Wayland and headless DRI environments cleanly.',
+            },
+          ],
+          cmdLabel: 'Install Ubuntu / Debian Package (Terminal)',
+          cmdCode: 'sudo apt install ./BondSmith-Linux-x64.deb',
+          cmdNote: 'For portable use without root, download the .AppImage above and make it executable with chmod +x.',
+          verifyCode: 'sha256sum -c SHA256SUMS.txt --ignore-missing',
+        },
+      };
+
+      function guessMacArchSync() {
+        try {
+          const canvas = document.createElement('canvas');
+          const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+          if (gl) {
+            const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+            if (dbg) {
+              const renderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '').toLowerCase();
+              if (renderer.includes('intel') && !renderer.includes('apple')) {
+                return 'macos-x64';
+              }
+            }
+          }
+        } catch {
+          // ignore WebGL restrictions
+        }
+        return 'macos-arm64';
+      }
+
+      function detectOSFromSync() {
+        const hash = window.location.hash.replace('#', '').toLowerCase();
+        if (hash === 'macos-x64' || hash === 'mac-x64' || hash === 'mac-intel') return 'macos-x64';
+        if (hash === 'macos-arm64' || hash === 'mac-arm64') return 'macos-arm64';
+        if (hash === 'mac' || hash === 'macos') return guessMacArchSync();
+        if (hash === 'win' || hash === 'windows') return 'windows';
+        if (hash === 'linux' || hash === 'linux-x64') return 'linux';
+
+        const platform = (
+          (navigator.userAgentData && navigator.userAgentData.platform) ||
+          navigator.platform ||
+          ''
+        ).toLowerCase();
+        const ua = (navigator.userAgent || '').toLowerCase();
+
+        if (platform.includes('win') || ua.includes('windows')) return 'windows';
+        if ((platform.includes('linux') || ua.includes('linux')) && !ua.includes('android')) {
+          return 'linux';
+        }
+        return guessMacArchSync();
+      }
+
+      let detectedOS = detectOSFromSync();
+      let activeOS = detectedOS;
+      let userSelectedTab = Boolean(window.location.hash);
+      let releaseData = null;
+
+      function fmtMb(bytes) {
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+      }
+
+      function resolveAsset(matcher, fallbackFile) {
+        if (releaseData && Array.isArray(releaseData.assets)) {
+          const match = releaseData.assets.find((a) => matcher(a.name));
+          if (match) {
+            return { url: match.browser_download_url, name: match.name, size: match.size };
+          }
+        }
+        return { url: `${LATEST_DL}${fallbackFile}`, name: fallbackFile, size: null };
+      }
+
+      function wireCopyButton(btnId, codeId) {
+        const btn = document.getElementById(btnId);
+        btn.addEventListener('click', async () => {
+          const text = document.getElementById(codeId).textContent || '';
+          try {
+            await navigator.clipboard.writeText(text);
+          } catch {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+          }
+          btn.textContent = 'Copied ✓';
+          btn.classList.add('copied');
+          setTimeout(() => {
+            btn.textContent = 'Copy';
+            btn.classList.remove('copied');
+          }, 1800);
+        });
+      }
+
+      function render() {
+        const cfg = CONFIGS[activeOS] || CONFIGS['macos-arm64'];
+        const detectedCfg = CONFIGS[detectedOS] || CONFIGS['macos-arm64'];
+
+        document.getElementById('detected-text').textContent =
+          detectedCfg.detectedLabel + (releaseData ? ` · ${releaseData.tag_name}` : '');
+
+        document.querySelectorAll('.os-tab').forEach((btn) => {
+          const isActive = btn.dataset.os === activeOS;
+          btn.classList.toggle('active', isActive);
+          btn.setAttribute('aria-selected', String(isActive));
+        });
+
+        const primary = resolveAsset(cfg.matcher, cfg.file);
+        document.getElementById('primary-btn').href = primary.url;
+        document.getElementById('primary-label').textContent = cfg.buttonLabel;
+        document.getElementById('primary-meta').innerHTML =
+          `<strong>${primary.name}</strong>` +
+          (primary.size ? ` (${fmtMb(primary.size)})` : '') +
+          ` · ${cfg.meta}`;
+
+        const altContainer = document.getElementById('alt-links');
+        altContainer.innerHTML = '';
+        cfg.alts.forEach((alt) => {
+          if (alt.switchOs) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'alt-chip';
+            btn.textContent = alt.label;
+            btn.addEventListener('click', () => {
+              userSelectedTab = true;
+              activeOS = alt.switchOs;
+              history.replaceState(null, '', `#${activeOS}`);
+              render();
+            });
+            altContainer.appendChild(btn);
+            return;
+          }
+          const item = resolveAsset(alt.matcher, alt.file);
+          const a = document.createElement('a');
+          a.className = 'alt-chip';
+          a.href = item.url;
+          a.textContent = alt.label + (item.size ? ` · ${fmtMb(item.size)}` : '');
+          altContainer.appendChild(a);
+        });
+
+        document.getElementById('steps-heading').textContent = cfg.stepsTitle;
+        const stepsGrid = document.getElementById('steps-grid');
+        stepsGrid.innerHTML = '';
+        cfg.steps.forEach((st, i) => {
+          const card = document.createElement('div');
+          card.className = 'step';
+          card.innerHTML =
+            `<span class="step-num">0${i + 1}</span>` +
+            `<h3>${st.title}</h3>` +
+            `<p>${st.body}</p>`;
+          stepsGrid.appendChild(card);
+        });
+
+        document.getElementById('cmd-label').textContent = cfg.cmdLabel;
+        document.getElementById('cmd-code').textContent = cfg.cmdCode;
+        document.getElementById('cmd-note').textContent = cfg.cmdNote;
+        document.getElementById('verify-code').textContent = cfg.verifyCode;
+
+        if (releaseData && Array.isArray(releaseData.assets)) {
+          document.querySelectorAll('a[data-asset]').forEach((a) => {
+            const name = a.dataset.asset;
+            const found = releaseData.assets.find((item) => item.name === name);
+            if (found) {
+              a.href = found.browser_download_url;
+              if (found.size && name !== 'SHA256SUMS.txt') {
+                a.textContent = `${found.name} (${fmtMb(found.size)})`;
+              }
+            }
+          });
+        }
+      }
+
+      // Theme persistence: BondSmith Light Paper / Dark Obsidian
+      const themeBtn = document.getElementById('theme-toggle');
+      const rootEl = document.documentElement;
+      function getEffectiveTheme() {
+        const explicit = rootEl.getAttribute('data-theme');
+        if (explicit === 'light' || explicit === 'dark') return explicit;
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light';
+      }
+      function updateThemeButton() {
+        const current = getEffectiveTheme();
+        themeBtn.textContent = current === 'dark' ? 'Light Paper' : 'Dark Obsidian';
+      }
+      try {
+        const saved = localStorage.getItem('bondsmith:theme');
+        if (saved === 'light' || saved === 'dark') {
+          rootEl.setAttribute('data-theme', saved);
+        }
+      } catch {
+        // ignore storage errors
+      }
+      updateThemeButton();
+      themeBtn.addEventListener('click', () => {
+        const next = getEffectiveTheme() === 'dark' ? 'light' : 'dark';
+        rootEl.setAttribute('data-theme', next);
+        try {
+          localStorage.setItem('bondsmith:theme', next);
+        } catch {
+          // ignore
+        }
+        updateThemeButton();
+      });
+
+      wireCopyButton('cmd-copy', 'cmd-code');
+      wireCopyButton('verify-copy', 'verify-code');
+
+      document.querySelectorAll('.os-tab').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          userSelectedTab = true;
+          activeOS = btn.dataset.os;
+          history.replaceState(null, '', `#${activeOS}`);
+          render();
+        });
+      });
+
+      window.addEventListener('hashchange', () => {
+        userSelectedTab = true;
+        activeOS = detectOSFromSync();
+        render();
+      });
+
+      // Refine macOS Apple Silicon vs Intel via User-Agent Client Hints when available
+      if (
+        (detectedOS === 'macos-arm64' || detectedOS === 'macos-x64') &&
+        navigator.userAgentData &&
+        typeof navigator.userAgentData.getHighEntropyValues === 'function'
+      ) {
+        navigator.userAgentData
+          .getHighEntropyValues(['architecture'])
+          .then((hints) => {
+            if (hints && typeof hints.architecture === 'string') {
+              const arch = hints.architecture.toLowerCase();
+              const refined = arch.includes('arm') ? 'macos-arm64' : arch.includes('x86') ? 'macos-x64' : detectedOS;
+              if (refined !== detectedOS) {
+                detectedOS = refined;
+                if (!userSelectedTab) {
+                  activeOS = refined;
+                }
+                render();
+              }
+            }
+          })
+          .catch(() => {});
+      }
+
+      render();
+
+      fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json) => {
+          if (json && json.tag_name) {
+            releaseData = json;
+            document.getElementById('release-status').textContent =
+              `Latest version: ${json.tag_name} · MIT Open Source`;
+            render();
+          }
+        })
+        .catch(() => {});
+    </script>
+  </body>
+</html>

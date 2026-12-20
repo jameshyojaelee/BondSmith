@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BondSmith — Open Software for Modern Chemistry</title>
+    <meta
+      name="description"
+      content="Local-first, MIT-licensed native studio uniting publication chemical structure drawing and 120fps pure-Rust Bruker 1D NMR spectroscopy."
+    />
+    <link rel="icon" type="image/svg+xml" href="./bondsmith-icon.svg" />
+    <style>
+      :root {
+        color-scheme: light;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+        --font-mono: 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+        --bg: #f7f6f2;
+        --panel: #f0eee8;
+        --surface: #ffffff;
+        --line: rgba(15, 17, 22, 0.09);
+        --edge: rgba(15, 17, 22, 0.14);
+        --ink: #0f1116;
+        --text: #272c36;
+        --mute: #5c6370;
+        --accent: #c81e32;
+        --accent-hover: #a61728;
+        --inverse: #ffffff;
+        --shadow: 0 1px 2px rgba(15, 17, 22, 0.05), 0 14px 36px -18px rgba(15, 17, 22, 0.14);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          color-scheme: dark;
+          --bg: #0c0d10;
+          --panel: #13151b;
+          --surface: #171a21;
+          --line: rgba(255, 255, 255, 0.08);
+          --edge: rgba(255, 255, 255, 0.13);
+          --ink: #f4f6f8;
+          --text: #d1d5db;
+          --mute: #94a3b8;
+          --accent: #d92d3a;
+          --accent-hover: #ef4444;
+          --inverse: #ffffff;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.7);
+        }
+      }
+      *, *::before, *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        font-family: var(--font-sans);
+        background: var(--bg);
+        color: var(--text);
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 28px 20px;
+        -webkit-font-smoothing: antialiased;
+      }
+      .card {
+        max-width: 680px;
+        width: 100%;
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        box-shadow: var(--shadow);
+        padding: 40px 36px;
+        text-align: center;
+      }
+      .mark {
+        width: 60px;
+        height: 60px;
+        margin-bottom: 16px;
+      }
+      .eyebrow {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: var(--accent);
+        margin-bottom: 10px;
+      }
+      h1 {
+        font-size: clamp(28px, 4.5vw, 38px);
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        line-height: 1.1;
+        margin-bottom: 12px;
+      }
+      .lead {
+        font-size: 15.5px;
+        color: var(--mute);
+        line-height: 1.55;
+        max-width: 540px;
+        margin: 0 auto 26px;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 10px;
+        margin-bottom: 26px;
+      }
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--accent);
+        color: var(--inverse);
+        font-size: 14.5px;
+        font-weight: 650;
+        padding: 12px 24px;
+        border-radius: 6px;
+        text-decoration: none;
+        transition: background 0.14s;
+      }
+      .btn-primary:hover {
+        background: var(--accent-hover);
+      }
+      .btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--panel);
+        color: var(--ink);
+        border: 1px solid var(--edge);
+        font-size: 14px;
+        font-weight: 600;
+        padding: 12px 20px;
+        border-radius: 6px;
+        text-decoration: none;
+        transition: border-color 0.14s;
+      }
+      .btn-secondary:hover {
+        border-color: var(--accent);
+      }
+      .os-strip {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        padding-top: 20px;
+        border-top: 1px solid var(--line);
+        font-size: 13px;
+      }
+      .os-strip a {
+        color: var(--text);
+        background: var(--panel);
+        border: 1px solid var(--line);
+        padding: 6px 12px;
+        border-radius: 5px;
+        text-decoration: none;
+        font-weight: 600;
+      }
+      .os-strip a:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      footer {
+        margin-top: 20px;
+        font-size: 12.5px;
+        color: var(--mute);
+      }
+      footer a {
+        color: inherit;
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <img class="mark" src="./bondsmith-icon.svg" alt="BondSmith" />
+      <div class="eyebrow">Open Science Infra · MIT Open Source</div>
+      <h1>BondSmith<span style="color: var(--accent)">.</span></h1>
+      <p class="lead">
+        Open software for modern chemistry. Publication-grade chemical structure drawing
+        and 120fps pure-Rust Bruker 1D NMR spectroscopy in one local-first native studio.
+      </p>
+      <div class="actions">
+        <a class="btn-primary" href="./download/">Guided Download Portal →</a>
+        <a class="btn-secondary" href="https://github.com/jameshyojaelee/BondSmith">GitHub Repository</a>
+      </div>
+      <nav class="os-strip" aria-label="Platform downloads">
+        <a href="./download/#macos">macOS (Apple Silicon &amp; Intel)</a>
+        <a href="./download/#windows">Windows x64</a>
+        <a href="./download/#linux">Linux (.deb / .AppImage)</a>
+      </nav>
+    </main>
+    <footer>
+      MIT License · Zero telemetry · <a href="https://openscienceinfra.com">Open Science Infra</a>
+    </footer>
+  </body>
+</html>
