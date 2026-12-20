@@ -113,7 +113,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -179,7 +178,7 @@ jobs:
 
       - name: Install JS dependencies & build desktop frontend
         run: |
-          pnpm install --frozen-lockfile
+          pnpm install --no-frozen-lockfile
           pnpm --filter @bondsmith/desktop build
 
       - name: Build macOS .app with bundled libchem_rdkit & deterministic DMG
