@@ -200,7 +200,7 @@ jobs:
           codesign --force --deep --sign - "$APP_PATH"
           codesign --verify --deep --strict "$APP_PATH"
           # Verify standalone launch from /tmp with BONDSMITH_RDKIT_LIB unset
-          ABS_BIN="$(cd "$APP_PATH/Contents/MacOS" && pwd)/bondsmith"
+          ABS_BIN="$(cd "$APP_PATH/Contents/MacOS" && pwd)/$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f | head -n 1)")"
           (cd /tmp && env -u BONDSMITH_RDKIT_LIB "$ABS_BIN" --benchmark-startup)
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "$STAGE_DIR"' EXIT
