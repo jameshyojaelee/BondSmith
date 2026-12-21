@@ -14,10 +14,16 @@ use crate::display::{
     DisplayGlyphRun, DisplayLine, DisplayPolygon, DisplayScene, HitEntry, HitKind, LabelBox,
     LineCap,
 };
+use crate::color::parse_hex_rgba;
 use crate::fonts::{FontFace, FontRegistry};
 use crate::geom::{Rect, Vec2, polygon_intersects_rect, segment_intersection};
 use crate::rings::{RingCycle, find_small_rings};
-use crate::text::{GlyphOutline, build_atom_label_spans, shape_label};
+use crate::scheme::{
+    SchemeCtx, SchemeLayer, clip_lines_outside_circle, layout_arrow, layout_atom_decorations,
+    layout_ring_crossing_bond, layout_ring_fill, layout_shape, layout_stamp, layout_text_box,
+    neighbor_dirs,
+};
+use crate::text::{GlyphOutline, PathVerb, build_atom_label_spans, shape_label};
 
 /// Default publication black RGBA (`#000000FF`).
 pub const COLOR_INK_BLACK: u32 = 0x0000_00FF;
@@ -113,13 +119,23 @@ pub fn compile_scene(
         let deg = neighbors.get(&atom.id).map_or(0, Vec::len);
         let collapsed_sup = collapsed_sup_by_atom.get(&atom.id).copied();
         let show_label = should_show_atom_label(atom, deg, collapsed_sup.is_some());
-        if !show_label {
+        // A labelled badge (`PG`, `R`) replaces the atom label with centered badge text.
+        let badge_has_label = atom
+            .badge
+            .as_ref()
+            .is_some_and(|b| b.label.as_deref().is_some_and(|l| !l.is_empty()));
+        if !show_label || badge_has_label {
             continue;
         }
 
         let pos = atom_pos[&atom.id];
         let rtl = decide_rtl(atom.id, pos, &neighbors, &atom_pos, collapsed_sup);
-        let color = atom_color_rgba(&atom.element, options.monochrome);
+        // Explicit per-atom color always wins; `monochrome` only gates automatic element colors.
+        let color = atom
+            .color
+            .as_deref()
+            .and_then(parse_hex_rgba)
+            .unwrap_or_else(|| atom_color_rgba(&atom.element, options.monochrome));
 
         let override_label = collapsed_sup
             .map(|s| s.display_formula.as_str())
@@ -188,6 +204,19 @@ pub fn compile_scene(
         if len < 1e-6 {
             continue;
         }
+        let lines_start = lines.len();
+        let polys_start = polygons.len();
+        // Bold highlight bonds use the style's bold width (narrowed for multi-line orders so
+        // parallel strokes never merge).
+        let plain_w = if bond.bold {
+            if matches!(bond.order, BondOrder::Single) {
+                bold_w.max(plain_w)
+            } else {
+                (dbl_sep * 0.5).clamp(plain_w, bold_w.max(plain_w))
+            }
+        } else {
+            plain_w
+        };
         let u = dir_raw.scale(1.0 / len);
         let left_n = u.left_normal();
 
@@ -206,6 +235,16 @@ pub fn compile_scene(
 
         match bond.stereo {
             BondStereo::SolidWedge => {
+                let begin_badge_r = atom_map
+                    .get(&bond.begin)
+                    .and_then(|a| a.badge.as_ref())
+                    .map(|b| b.radius_pt)
+                    .filter(|r| r.is_finite() && *r > 0.0);
+                let end_badge_r = atom_map
+                    .get(&bond.end)
+                    .and_then(|a| a.badge.as_ref())
+                    .map(|b| b.radius_pt)
+                    .filter(|r| r.is_finite() && *r > 0.0);
                 emit_solid_wedge(
                     p0,
                     p1,
@@ -216,6 +255,8 @@ pub fn compile_scene(
                     margin,
                     label_boxes_map.get(&bond.begin).map(|(t, _)| *t),
                     label_boxes_map.get(&bond.end).map(|(t, _)| *t),
+                    begin_badge_r,
+                    end_badge_r,
                     &all_label_rects,
                     &mut polygons,
                 );
@@ -385,14 +426,112 @@ pub fn compile_scene(
                 }
             },
         }
+
+        // Per-bond color / dashed highlight / badge-perimeter clipping post-process.
+        if let Some(color) = bond.color.as_deref().and_then(parse_hex_rgba) {
+            for line in &mut lines[lines_start..] {
+                line.color_rgba = color;
+            }
+            for poly in &mut polygons[polys_start..] {
+                poly.color_rgba = color;
+            }
+        }
+        if bond.dashed_highlight {
+            for line in &mut lines[lines_start..] {
+                line.dashed = true;
+                line.cap = LineCap::Butt;
+            }
+        }
+        for end_atom in [bond.begin, bond.end] {
+            if let Some(badge) = atom_map.get(&end_atom).and_then(|a| a.badge.as_ref())
+                && badge.radius_pt.is_finite()
+                && badge.radius_pt > 0.0
+            {
+                let mut tail = lines.split_off(lines_start);
+                clip_lines_outside_circle(&mut tail, atom_pos[&end_atom], badge.radius_pt);
+                lines.extend(tail);
+            }
+        }
     }
+
+    // Step 4b: Publication scheme primitives (v0.2).
+    let mut layer = SchemeLayer::default();
+    {
+        let label_margin: BTreeMap<AtomId, Rect> =
+            label_boxes_map.iter().map(|(&id, &(_, m))| (id, m)).collect();
+        let mut ctx = SchemeCtx {
+            fonts,
+            layout_cx: &mut layout_cx,
+            scale_cx: &mut scale_cx,
+            plain_w,
+            bond_len,
+        };
+        for shape in &scene.shapes {
+            layout_shape(&mut ctx, &mut layer, shape);
+        }
+        for tb in &scene.text_boxes {
+            layout_text_box(&mut ctx, &mut layer, tb);
+        }
+        for rf in &scene.ring_fills {
+            layout_ring_fill(&mut layer, rf, &atom_pos);
+        }
+        for rcb in &scene.ring_crossing_bonds {
+            let ext_badge_r = atom_map
+                .get(&rcb.external_atom)
+                .and_then(|a| a.badge.as_ref())
+                .map(|b| b.radius_pt)
+                .filter(|r| r.is_finite() && *r > 0.0);
+            layout_ring_crossing_bond(
+                &mut layer,
+                rcb,
+                &atom_pos,
+                &label_margin,
+                ext_badge_r,
+                plain_w,
+                dbl_sep,
+            );
+        }
+        for arrow in &scene.arrows {
+            layout_arrow(&mut ctx, &mut layer, arrow);
+        }
+        for stamp in &scene.stamps {
+            layout_stamp(&mut ctx, &mut layer, stamp);
+        }
+        for atom in &scene.atoms {
+            if atom.badge.is_none() && atom.radical_lobe.is_none() && atom.radical_electrons == 0 {
+                continue;
+            }
+            let dirs = neighbor_dirs(atom.id, &neighbors, &atom_pos);
+            layout_atom_decorations(
+                &mut ctx,
+                &mut layer,
+                atom,
+                atom_pos[&atom.id],
+                &dirs,
+                label_boxes_map.get(&atom.id).map(|(t, _)| *t),
+            );
+        }
+    }
+    let SchemeLayer {
+        backdrop_polygons,
+        backdrop_lines,
+        lines: scheme_lines,
+        polygons: scheme_polygons,
+        glyph_runs: scheme_runs,
+        glyph_outlines: scheme_outlines,
+        hit_entries: scheme_hits,
+    } = layer;
+    lines.extend(scheme_lines);
+    polygons.extend(scheme_polygons);
+    glyph_runs.extend(scheme_runs);
+    glyph_outlines.extend(scheme_outlines);
 
     // Step 5: Compute overall tight bounds and normalize to positive coordinates with padding.
     let mut raw_bounds = Rect::empty();
     for a in &scene.atoms {
         raw_bounds = raw_bounds.include(atom_pos[&a.id]);
     }
-    for line in &lines {
+    for line in lines.iter().chain(&backdrop_lines) {
         let half = f64::from(line.width_pt) * 0.5;
         raw_bounds = raw_bounds.union(
             Rect::from_point(Vec2::new(f64::from(line.x1), f64::from(line.y1)))
@@ -400,9 +539,21 @@ pub fn compile_scene(
                 .inflate(half),
         );
     }
-    for poly in &polygons {
+    for poly in polygons.iter().chain(&backdrop_polygons) {
         for pt in &poly.points {
             raw_bounds = raw_bounds.include(Vec2::new(f64::from(pt[0]), f64::from(pt[1])));
+        }
+    }
+    for outline in &glyph_outlines {
+        for verb in &outline.verbs {
+            let pts: &[[f32; 2]] = match verb {
+                PathVerb::MoveTo(p) | PathVerb::LineTo(p) => std::slice::from_ref(p),
+                PathVerb::QuadTo(_, p) | PathVerb::CurveTo(_, _, p) => std::slice::from_ref(p),
+                PathVerb::Close => &[],
+            };
+            for p in pts {
+                raw_bounds = raw_bounds.include(Vec2::new(f64::from(p[0]), f64::from(p[1])));
+            }
         }
     }
     for lb in &label_boxes {
@@ -501,9 +652,13 @@ pub fn compile_scene(
         }
     }
 
+    hit_entries.extend(scheme_hits);
+
     Ok(DisplayScene {
         flags: 0,
         bounds: padded_bounds.to_f32(),
+        backdrop_polygons,
+        backdrop_lines,
         lines,
         polygons,
         glyph_runs,
@@ -880,27 +1035,48 @@ fn emit_solid_wedge(
     margin: f64,
     begin_ink: Option<Rect>,
     end_ink: Option<Rect>,
+    begin_badge_r: Option<f64>,
+    end_badge_r: Option<f64>,
     all_labels: &[(AtomId, Rect, Rect)],
     out: &mut Vec<DisplayPolygon>,
 ) {
     let half_w0 = plain_w * 0.5;
     let half_wb = bold_w * 0.5;
+    let axis = p1.sub(p0);
+    let len = axis.length();
+    if len < 1e-6 {
+        return;
+    }
+    let u = axis.scale(1.0 / len);
 
-    // Extra clearance at the wide end so wedge corners stay completely outside any label ink box.
-    let (mut w0, mut w1) = (s0, s1);
+    // Track parametric trim along p0 -> p1 so both label clearance and incident AtomBadge
+    // circle clearance are honored monotonically.
+    let mut t0 = s0.sub(p0).dot(u) / len;
+    let mut t1 = s1.sub(p0).dot(u) / len;
     if let Some(b_ink) = begin_ink
         && let Some((_, exit_t)) = b_ink.inflate(margin + half_w0).segment_overlap(p0, p1)
     {
-        w0 = p0.lerp(p1, exit_t);
+        t0 = t0.max(exit_t);
     }
     if let Some(e_ink) = end_ink
         && let Some((enter_t, _)) = e_ink.inflate(margin + half_wb).segment_overlap(p0, p1)
     {
-        w1 = p0.lerp(p1, enter_t);
+        t1 = t1.min(enter_t);
     }
+    if let Some(r) = begin_badge_r {
+        t0 = t0.max((r + half_w0) / len);
+    }
+    if let Some(r) = end_badge_r {
+        t1 = t1.min(1.0 - (r + half_wb) / len);
+    }
+    if t1 <= t0 {
+        return;
+    }
+    let w0 = p0.lerp(p1, t0);
+    let w1 = p0.lerp(p1, t1);
 
     let dir = w1.sub(w0);
-    if dir.dot(p1.sub(p0)) <= 0.25 {
+    if dir.dot(axis) <= 0.25 {
         return;
     }
     let n = dir.normalized().left_normal();

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   fetchSpectraFrameBinary,
   type SpectraFrameRequest,
@@ -22,7 +22,8 @@ export interface SpectraState {
   readonly arplsEnabled: boolean;
   readonly arplsLog10Lambda: number;
   readonly solventName: string;
-  readonly solventRefPpm: number;
+  readonly solventRefPpm: number | null;
+  readonly solventRefMatched: boolean;
   readonly nucleus: string;
   readonly spectrometerMhz: number;
   readonly pulprog: string;
@@ -61,8 +62,22 @@ export interface SpectraCanvasProps {
 const PAD_LEFT = 18;
 const PAD_RIGHT = 18;
 const PAD_TOP = 26;
-// Room below the ppm axis for the floating quick-action pill bar (never covers tick labels).
-const PAD_BOTTOM = 72;
+// Room below the ppm axis for the floating quick-action pill bar (and expanded Phase/Baseline HUD).
+const PAD_BOTTOM_MIN = 88;
+const PAD_BOTTOM_CLEARANCE = 48;
+const FALLBACK_DOCK_COMPACT = 48;
+const FALLBACK_DOCK_HUD = 136;
+const MIN_BOX_ZOOM_SPAN_PPM = 0.005;
+
+function padBottomFor(hud: ActiveSpectraHud, measuredDockHeight: number): number {
+  const dockHeight =
+    measuredDockHeight > 0
+      ? measuredDockHeight
+      : hud !== "none"
+        ? FALLBACK_DOCK_HUD
+        : FALLBACK_DOCK_COMPACT;
+  return Math.max(PAD_BOTTOM_MIN, Math.ceil(dockHeight) + PAD_BOTTOM_CLEARANCE);
+}
 
 export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   state,
@@ -83,6 +98,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hudDockRef = useRef<HTMLDivElement | null>(null);
+  const dockHeightRef = useRef<number>(0);
   const schedulerRef = useRef<DemandScheduler | null>(null);
 
   const stateRef = useRef<SpectraState>(state);
@@ -95,6 +112,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const envelopeRef = useRef<DecodedNmrEnvelope | null>(null);
   const cursorPxRef = useRef<{ x: number; y: number } | null>(null);
   const boxZoomDragRef = useRef<{ startX: number; currentX: number } | null>(null);
+  const panDragRef = useRef<{
+    startX: number;
+    origLeft: number;
+    origRight: number;
+  } | null>(null);
   const phaseDragRef = useRef<{
     startX: number;
     startY: number;
@@ -103,6 +125,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     isPh1: boolean;
   } | null>(null);
   const draggingPhaseRef = useRef<boolean>(false);
+  const draggingLambdaRef = useRef<boolean>(false);
   const inFlightRef = useRef<boolean>(false);
   const queuedRequestRef = useRef<boolean>(false);
 
@@ -112,6 +135,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const callbacksRef = useRef({
     onUpdateState,
     onCommitPhase,
+    onCommitLambda,
     onTelemetry,
     onRustFrameTiming,
     onCursorPpm,
@@ -119,6 +143,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   callbacksRef.current = {
     onUpdateState,
     onCommitPhase,
+    onCommitLambda,
     onTelemetry,
     onRustFrameTiming,
     onCursorPpm,
@@ -191,10 +216,41 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     state.recipeVersion,
   ]);
 
+  // Measure floating HUD dock height synchronously after HUD changes so axis clearance updates immediately
+  useLayoutEffect(() => {
+    const dock = hudDockRef.current;
+    if (dock) {
+      dockHeightRef.current = dock.getBoundingClientRect().height;
+    }
+    schedulerRef.current?.markDirty();
+  }, [state.activeHud]);
+
   // Redraw locally without IPC on Y-scale / overlay toggles
   useEffect(() => {
     schedulerRef.current?.markDirty();
   }, [state.yScale, state.crosshairEnabled, state.boxZoomActive, state.activeHud, printPreviewLock, theme]);
+
+  // Window-level pointerup/pointercancel safety net for PH0/PH1 and arPLS sliders
+  // (releasing off the <input> element would otherwise drop onPointerUp and leave draggingPhaseRef stuck).
+  useEffect(() => {
+    const finishSliders = (): void => {
+      if (draggingPhaseRef.current && !phaseDragRef.current) {
+        draggingPhaseRef.current = false;
+        const s = stateRef.current;
+        callbacksRef.current.onCommitPhase(s.ph0Deg, s.ph1Deg);
+      }
+      if (draggingLambdaRef.current) {
+        draggingLambdaRef.current = false;
+        callbacksRef.current.onCommitLambda(stateRef.current.arplsLog10Lambda);
+      }
+    };
+    window.addEventListener("pointerup", finishSliders);
+    window.addEventListener("pointercancel", finishSliders);
+    return () => {
+      window.removeEventListener("pointerup", finishSliders);
+      window.removeEventListener("pointercancel", finishSliders);
+    };
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -205,7 +261,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
       const frac = Math.max(0, Math.min(1, (xCss - PAD_LEFT) / plotW));
       const s = stateRef.current;
-      return s.ppmLeft - frac * (s.ppmLeft - s.ppmRight);
+      const left = envelopeRef.current?.ppmLeft ?? s.ppmLeft;
+      const right = envelopeRef.current?.ppmRight ?? s.ppmRight;
+      return left - frac * (left - right);
     };
 
     const ppmToX = (ppm: number, cssW: number, left: number, right: number): number => {
@@ -233,8 +291,16 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const s = stateRef.current;
       const isPrint = printLockRef.current;
       const pal = canvasPalette(themeRef.current);
+      const measuredDockH = hudDockRef.current?.getBoundingClientRect().height ?? dockHeightRef.current;
+      if (measuredDockH > 0) {
+        dockHeightRef.current = measuredDockH;
+      }
+      const padBottom = padBottomFor(s.activeHud, dockHeightRef.current);
+      const axisY = cssH - padBottom;
+      canvas.dataset.axisY = String(axisY);
+      canvas.dataset.labelBottomY = String(axisY + 33);
       const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
-      const plotH = Math.max(1, cssH - PAD_TOP - PAD_BOTTOM);
+      const plotH = Math.max(1, cssH - PAD_TOP - padBottom);
 
       const env = envelopeRef.current;
       const hasNegativePeaks = env ? env.yMin < -0.25 * Math.max(1e-6, env.yMax) : false;
@@ -248,7 +314,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       const ppmL = env?.ppmLeft ?? s.ppmLeft;
       const ppmR = env?.ppmRight ?? s.ppmRight;
-      const span = Math.max(0.05, ppmL - ppmR);
+      const span = Math.max(MIN_BOX_ZOOM_SPAN_PPM, ppmL - ppmR);
       const rawStep = span / Math.max(4, Math.floor(plotW / 95));
       const mag = 10 ** Math.floor(Math.log10(rawStep));
       const norm = rawStep / mag;
@@ -269,32 +335,32 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(x, PAD_TOP);
-          ctx.lineTo(x, cssH - PAD_BOTTOM);
+          ctx.lineTo(x, cssH - padBottom);
           ctx.stroke();
         }
 
         ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(x, cssH - PAD_BOTTOM);
-        ctx.lineTo(x, cssH - PAD_BOTTOM + 5);
+        ctx.moveTo(x, cssH - padBottom);
+        ctx.lineTo(x, cssH - padBottom + 5);
         ctx.stroke();
 
         ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
-        const decimals = niceStep < 0.1 ? 2 : niceStep < 1 ? 1 : 0;
-        ctx.fillText(tick.toFixed(decimals), x, cssH - PAD_BOTTOM + 8);
+        const decimals = niceStep < 0.001 ? 4 : niceStep < 0.01 ? 3 : niceStep < 0.1 ? 2 : niceStep < 1 ? 1 : 0;
+        ctx.fillText(tick.toFixed(decimals), x, cssH - padBottom + 8);
       }
 
       ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(PAD_LEFT, cssH - PAD_BOTTOM);
-      ctx.lineTo(cssW - PAD_RIGHT, cssH - PAD_BOTTOM);
+      ctx.moveTo(PAD_LEFT, cssH - padBottom);
+      ctx.lineTo(cssW - PAD_RIGHT, cssH - padBottom);
       ctx.stroke();
 
       ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
       ctx.textAlign = "right";
-      ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, cssH - PAD_BOTTOM + 26);
+      ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, cssH - padBottom + 22);
 
       if (s.activeHud === "phase" && !isPrint) {
         const pivotX = ppmToX(s.pivotPpm, cssW, ppmL, ppmR);
@@ -305,7 +371,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.lineWidth = 1.25;
           ctx.beginPath();
           ctx.moveTo(pivotX, PAD_TOP);
-          ctx.lineTo(pivotX, cssH - PAD_BOTTOM);
+          ctx.lineTo(pivotX, cssH - padBottom);
           ctx.stroke();
           ctx.restore();
         }
@@ -357,24 +423,25 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       if (s.crosshairEnabled && cursorPxRef.current && !isPrint) {
         const { x, y } = cursorPxRef.current;
-        if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= PAD_TOP && y <= cssH - PAD_BOTTOM) {
+        if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= PAD_TOP && y <= cssH - padBottom) {
           ctx.save();
           ctx.strokeStyle = pal.axis;
           ctx.setLineDash([3, 3]);
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(x, PAD_TOP);
-          ctx.lineTo(x, cssH - PAD_BOTTOM);
+          ctx.lineTo(x, cssH - padBottom);
           ctx.moveTo(PAD_LEFT, y);
           ctx.lineTo(cssW - PAD_RIGHT, y);
           ctx.stroke();
           ctx.setLineDash([]);
-          // Crosshair ppm readout pill
+          // Crosshair ppm readout pill (monospace width sizing without canvas text measurement)
           const ppmHere = ppmL - ((x - PAD_LEFT) / plotW) * (ppmL - ppmR);
           const label = `δ ${ppmHere.toFixed(3)} ppm`;
-          const lx = Math.min(x + 8, cssW - PAD_RIGHT - 96);
+          const pillW = Math.max(92, Math.ceil(label.length * 6.8 + 16));
+          const lx = Math.max(PAD_LEFT + 4, Math.min(x + 8, cssW - PAD_RIGHT - pillW - 4));
           ctx.fillStyle = pal.pillBg;
-          ctx.fillRect(lx, PAD_TOP + 4, 92, 17);
+          ctx.fillRect(lx, PAD_TOP + 4, pillW, 17);
           ctx.fillStyle = pal.pillText;
           ctx.font = '600 10.5px "JetBrains Mono", monospace';
           ctx.textAlign = "left";
@@ -395,33 +462,61 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     scheduler.markDirty();
 
     const resizeObserver = new ResizeObserver(() => {
+      const dock = hudDockRef.current;
+      if (dock) {
+        dockHeightRef.current = dock.getBoundingClientRect().height;
+      }
       scheduler.markDirty();
       requestBinaryFrame.current();
     });
     resizeObserver.observe(container);
 
+    const dockResizeObserver = new ResizeObserver(() => {
+      const dock = hudDockRef.current;
+      if (dock) {
+        dockHeightRef.current = dock.getBoundingClientRect().height;
+      }
+      scheduler.markDirty();
+    });
+    if (hudDockRef.current) {
+      dockResizeObserver.observe(hudDockRef.current);
+    }
+
+    const clampPpmWindow = (
+      left: number,
+      right: number,
+      fullLeft: number,
+      fullRight: number,
+    ): { ppmLeft: number; ppmRight: number } => {
+      const fullSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, fullLeft - fullRight);
+      const span = Math.max(MIN_BOX_ZOOM_SPAN_PPM, Math.min(fullSpan, left - right));
+      const clampedLeft = Math.min(fullLeft, Math.max(fullRight + span, left));
+      return { ppmLeft: clampedLeft, ppmRight: clampedLeft - span };
+    };
+
     const detachTrackpad = attachSpectraTrackpadNormalizer(canvas, {
       onPanPpmFraction: (deltaFrac) => {
         const s = stateRef.current;
         const span = s.ppmLeft - s.ppmRight;
-        const fullSpan = Math.max(span, s.fullPpmLeft - s.fullPpmRight);
         const shift = -deltaFrac * span * 0.75;
-        const nextLeft = Math.min(
-          s.fullPpmLeft + fullSpan * 0.05,
-          Math.max(s.fullPpmRight + span - fullSpan * 0.05, s.ppmLeft + shift),
+        callbacksRef.current.onUpdateState(
+          clampPpmWindow(s.ppmLeft + shift, s.ppmLeft + shift - span, s.fullPpmLeft, s.fullPpmRight),
         );
-        callbacksRef.current.onUpdateState({ ppmLeft: nextLeft, ppmRight: nextLeft - span });
       },
       onZoomX: (factor, clientX) => {
         const rect = canvas.getBoundingClientRect();
         const anchorPpm = xToPpm(clientX - rect.left, rect.width);
         const s = stateRef.current;
-        const span = s.ppmLeft - s.ppmRight;
-        const maxSpan = Math.max(20, (s.fullPpmLeft - s.fullPpmRight) * 1.15);
-        const nextSpan = Math.max(0.05, Math.min(maxSpan, span / factor));
-        const frac = (s.ppmLeft - anchorPpm) / Math.max(1e-5, span);
+        const curLeft = envelopeRef.current?.ppmLeft ?? s.ppmLeft;
+        const curRight = envelopeRef.current?.ppmRight ?? s.ppmRight;
+        const span = Math.max(MIN_BOX_ZOOM_SPAN_PPM, curLeft - curRight);
+        const fullSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, s.fullPpmLeft - s.fullPpmRight);
+        const nextSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, Math.min(fullSpan, span / factor));
+        const frac = (curLeft - anchorPpm) / span;
         const nextLeft = anchorPpm + frac * nextSpan;
-        callbacksRef.current.onUpdateState({ ppmLeft: nextLeft, ppmRight: nextLeft - nextSpan });
+        callbacksRef.current.onUpdateState(
+          clampPpmWindow(nextLeft, nextLeft - nextSpan, s.fullPpmLeft, s.fullPpmRight),
+        );
       },
       onScaleY: (factor) => {
         const s = stateRef.current;
@@ -458,6 +553,16 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (s.boxZoomActive && e.button === 0) {
         boxZoomDragRef.current = { startX: xCss, currentX: xCss };
         scheduler.markDirty();
+        return;
+      }
+
+      // Idle mouse-drag horizontal pan (left or middle button).
+      if (e.button === 0 || e.button === 1) {
+        panDragRef.current = {
+          startX: e.clientX,
+          origLeft: envelopeRef.current?.ppmLeft ?? s.ppmLeft,
+          origRight: envelopeRef.current?.ppmRight ?? s.ppmRight,
+        };
       }
     };
 
@@ -493,15 +598,33 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         return;
       }
 
+      if (panDragRef.current) {
+        const s = stateRef.current;
+        const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
+        const span = panDragRef.current.origLeft - panDragRef.current.origRight;
+        const dxPx = e.clientX - panDragRef.current.startX;
+        const shiftPpm = (dxPx / plotW) * span;
+        callbacksRef.current.onUpdateState(
+          clampPpmWindow(
+            panDragRef.current.origLeft + shiftPpm,
+            panDragRef.current.origRight + shiftPpm,
+            s.fullPpmLeft,
+            s.fullPpmRight,
+          ),
+        );
+        return;
+      }
+
       if (stateRef.current.crosshairEnabled) {
         scheduler.markDirty();
       }
     };
 
-    const onPointerUp = (e: PointerEvent): void => {
+    const finishPointer = (e: PointerEvent, cancelled: boolean): void => {
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
       }
+      panDragRef.current = null;
       if (phaseDragRef.current) {
         phaseDragRef.current = null;
         draggingPhaseRef.current = false;
@@ -513,12 +636,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const x1 = Math.min(boxZoomDragRef.current.startX, boxZoomDragRef.current.currentX);
         const x2 = Math.max(boxZoomDragRef.current.startX, boxZoomDragRef.current.currentX);
         boxZoomDragRef.current = null;
-        if (x2 - x1 > 10) {
-          const leftPpm = xToPpm(x1, rect.width);
-          const rightPpm = xToPpm(x2, rect.width);
+        if (!cancelled && x2 - x1 > 10) {
+          const s = stateRef.current;
+          let leftPpm = xToPpm(x1, rect.width);
+          let rightPpm = xToPpm(x2, rect.width);
+          if (leftPpm - rightPpm < MIN_BOX_ZOOM_SPAN_PPM) {
+            const mid = 0.5 * (leftPpm + rightPpm);
+            leftPpm = mid + MIN_BOX_ZOOM_SPAN_PPM * 0.5;
+            rightPpm = mid - MIN_BOX_ZOOM_SPAN_PPM * 0.5;
+          }
           callbacksRef.current.onUpdateState({
-            ppmLeft: leftPpm,
-            ppmRight: rightPpm,
+            ...clampPpmWindow(leftPpm, rightPpm, s.fullPpmLeft, s.fullPpmRight),
             boxZoomActive: false,
           });
         } else {
@@ -526,6 +654,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
     };
+
+    const onPointerUp = (e: PointerEvent): void => finishPointer(e, false);
+    const onPointerCancel = (e: PointerEvent): void => finishPointer(e, true);
 
     const onPointerLeave = (): void => {
       cursorPxRef.current = null;
@@ -539,15 +670,18 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     canvas.addEventListener("pointerdown", onPointerDown);
     canvas.addEventListener("pointermove", onPointerMove);
     canvas.addEventListener("pointerup", onPointerUp);
+    canvas.addEventListener("pointercancel", onPointerCancel);
     canvas.addEventListener("pointerleave", onPointerLeave);
 
     return () => {
       resizeObserver.disconnect();
+      dockResizeObserver.disconnect();
       detachTrackpad();
       canvas.removeEventListener("contextmenu", onContextMenu);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerup", onPointerUp);
+      canvas.removeEventListener("pointercancel", onPointerCancel);
       canvas.removeEventListener("pointerleave", onPointerLeave);
       scheduler.dispose();
     };
@@ -575,18 +709,25 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       <div className="spectra-badge-bar">
         <span className="spectra-pill-badge">
           {state.nucleus} {state.spectrometerMhz.toFixed(1)} MHz · {state.solventName} (
-          {state.solventRefPpm.toFixed(2)} ppm · Fulmer 2010)
+          {state.solventRefMatched && state.solventRefPpm != null
+            ? `${state.solventRefPpm.toFixed(2)} ppm · Fulmer 2010`
+            : "unreferenced"}
+          )
         </span>
         {!state.loadedFolder && (
           <span className="spectra-pill-badge subtle">Synthetic preview</span>
         )}
         <span className="spectra-badge-spacer" />
-        <button type="button" className="spectra-import-btn is-primary" onClick={onPickBrukerFolder}>
-          Open Bruker Folder…
-        </button>
-        <button type="button" className="spectra-import-btn" onClick={onPickBrukerFile}>
-          Open ZIP / File…
-        </button>
+        {state.loadedFolder && (
+          <>
+            <button type="button" className="spectra-import-btn is-primary" onClick={onPickBrukerFolder}>
+              Open Bruker Folder…
+            </button>
+            <button type="button" className="spectra-import-btn" onClick={onPickBrukerFile}>
+              Open ZIP / File…
+            </button>
+          </>
+        )}
         {state.digmod === 3 && (
           <span className="spectra-pill-badge subtle">
             baseopt DIGMOD=3 {state.baseoptAlreadyShifted ? "(guard: shifted)" : "(guard: active)"}
@@ -600,7 +741,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         </span>
       </div>
 
-      <div className="spectra-hud-dock">
+      <div ref={hudDockRef} className="spectra-hud-dock">
         {state.activeHud === "phase" && (
           <div className="spectra-floating-hud">
             <div className="hud-header">
@@ -620,9 +761,16 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   onPointerDown={() => {
                     draggingPhaseRef.current = true;
                   }}
-                  onPointerUp={() => {
+                  onPointerUp={(e) => {
                     draggingPhaseRef.current = false;
-                    onCommitPhase(state.ph0Deg, state.ph1Deg);
+                    onCommitPhase(Number((e.target as HTMLInputElement).value), state.ph1Deg);
+                  }}
+                  onPointerCancel={() => {
+                    draggingPhaseRef.current = false;
+                    onCommitPhase(stateRef.current.ph0Deg, stateRef.current.ph1Deg);
+                  }}
+                  onKeyUp={(e) => {
+                    onCommitPhase(Number((e.target as HTMLInputElement).value), state.ph1Deg);
                   }}
                   onChange={(e) => onUpdateState({ ph0Deg: Number(e.target.value) })}
                 />
@@ -638,9 +786,16 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   onPointerDown={() => {
                     draggingPhaseRef.current = true;
                   }}
-                  onPointerUp={() => {
+                  onPointerUp={(e) => {
                     draggingPhaseRef.current = false;
-                    onCommitPhase(state.ph0Deg, state.ph1Deg);
+                    onCommitPhase(state.ph0Deg, Number((e.target as HTMLInputElement).value));
+                  }}
+                  onPointerCancel={() => {
+                    draggingPhaseRef.current = false;
+                    onCommitPhase(stateRef.current.ph0Deg, stateRef.current.ph1Deg);
+                  }}
+                  onKeyUp={(e) => {
+                    onCommitPhase(state.ph0Deg, Number((e.target as HTMLInputElement).value));
                   }}
                   onChange={(e) => onUpdateState({ ph1Deg: Number(e.target.value) })}
                 />
@@ -682,13 +837,23 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 <span>log₁₀(λ)</span>
                 <input
                   type="range"
-                  min={4}
-                  max={8}
+                  min={3}
+                  max={9}
                   step={0.1}
                   value={state.arplsLog10Lambda}
                   disabled={!state.arplsEnabled}
+                  onPointerDown={() => {
+                    draggingLambdaRef.current = true;
+                  }}
                   onChange={(e) => onUpdateState({ arplsLog10Lambda: Number(e.target.value) })}
-                  onPointerUp={(e) => onCommitLambda(Number((e.target as HTMLInputElement).value))}
+                  onPointerUp={(e) => {
+                    draggingLambdaRef.current = false;
+                    onCommitLambda(Number((e.target as HTMLInputElement).value));
+                  }}
+                  onPointerCancel={() => {
+                    draggingLambdaRef.current = false;
+                    onCommitLambda(stateRef.current.arplsLog10Lambda);
+                  }}
                   onKeyUp={(e) => onCommitLambda(Number((e.target as HTMLInputElement).value))}
                 />
               </label>
@@ -701,7 +866,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             type="button"
             className={`pill-action ${state.activeHud === "phase" ? "is-active" : ""}`}
             onClick={() =>
-              onUpdateState({ activeHud: state.activeHud === "phase" ? "none" : "phase" })
+              onUpdateState({
+                activeHud: state.activeHud === "phase" ? "none" : "phase",
+                boxZoomActive: false,
+              })
             }
           >
             <kbd>P</kbd> Phase
@@ -713,7 +881,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             type="button"
             className={`pill-action ${state.activeHud === "baseline" ? "is-active" : ""}`}
             onClick={() =>
-              onUpdateState({ activeHud: state.activeHud === "baseline" ? "none" : "baseline" })
+              onUpdateState({
+                activeHud: state.activeHud === "baseline" ? "none" : "baseline",
+                boxZoomActive: false,
+              })
             }
           >
             <kbd>B</kbd> Baseline
@@ -727,7 +898,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           <button
             type="button"
             className={`pill-action ${state.boxZoomActive ? "is-active" : ""}`}
-            onClick={() => onUpdateState({ boxZoomActive: !state.boxZoomActive })}
+            onClick={() =>
+              onUpdateState({
+                boxZoomActive: !state.boxZoomActive,
+                ...(state.boxZoomActive ? {} : { activeHud: "none" }),
+              })
+            }
           >
             <kbd>Z</kbd> Box Zoom
           </button>

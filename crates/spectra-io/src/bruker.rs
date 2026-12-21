@@ -80,7 +80,7 @@ pub fn decode_samples(
     what: &str,
 ) -> Result<Vec<f64>, SpectraIoError> {
     let w = ty.width();
-    if bytes.len() % w != 0 {
+    if !bytes.len().is_multiple_of(w) {
         return Err(SpectraIoError::Truncated {
             what: what.to_string(),
             bytes: bytes.len(),
@@ -168,7 +168,7 @@ impl AcquisitionParams {
         let sfo1 = req_f("SFO1")?;
         let bf1 = req_f("BF1")?;
         let o1 = p.get_f64("O1").unwrap_or((sfo1 - bf1) * 1e6);
-        let nc = i32::try_from(p.get_i64("NC").unwrap_or(0)).unwrap_or(0);
+        let nc = clamp_nc(p.get_i64("NC").unwrap_or(0));
         Ok(Self {
             td,
             dtypa: SampleType::from_code(p.get_i64("DTYPA").unwrap_or(0))?,
@@ -250,11 +250,10 @@ pub fn resolve_group_delay(acq: &AcquisitionParams) -> (f64, GroupDelaySource) {
     if acq.digmod == 0 {
         return (0.0, GroupDelaySource::AnalogDigmod0);
     }
-    if let Some(g) = acq.grpdly {
-        if g > 0.0 {
+    if let Some(g) = acq.grpdly
+        && g.is_finite() && g > 0.0 {
             return (g, GroupDelaySource::AcqusGrpdly);
         }
-    }
     if let Some(g) = dspfvs_group_delay(acq.dspfvs, acq.decim) {
         return (g, GroupDelaySource::DspfvsTable { dspfvs: acq.dspfvs, decim: acq.decim });
     }
@@ -316,7 +315,7 @@ impl ProcessingParams {
             si,
             dtypp: SampleType::from_code(p.get_i64("DTYPP").unwrap_or(0))?,
             bytordp: ByteOrder::from_code(p.get_i64("BYTORDP").unwrap_or(0)),
-            nc_proc: i32::try_from(p.get_i64("NC_proc").unwrap_or(0)).unwrap_or(0),
+            nc_proc: clamp_nc(p.get_i64("NC_proc").unwrap_or(0)),
             sw_p_hz: req_f("SW_p")?,
             sf: req_f("SF")?,
             offset_ppm: req_f("OFFSET")?,
@@ -476,8 +475,121 @@ fn read_text(path: &Path) -> Result<(String, Vec<u8>), SpectraIoError> {
     Ok((text, bytes))
 }
 
+/// Maximum absolute `NC` / `NC_proc` power-of-two exponent supported without overflowing
+/// downstream `f32` viewport envelopes or `arPLS` linear algebra (`2^31 * 2^64 ≈ 4e28 < f32::MAX`,
+/// and `(4e28)^2 ≈ 1.6e57 << f64::MAX`).
+const MAX_NC_EXPONENT: i32 = 64;
+
+fn clamp_nc(raw: i64) -> i32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let c = raw.clamp(-i64::from(MAX_NC_EXPONENT), i64::from(MAX_NC_EXPONENT)) as i32;
+    c
+}
+
+/// Safe `2^e` scaling factor: clamps extreme exponents to `[-MAX_NC_EXPONENT, MAX_NC_EXPONENT]`
+/// so the returned scale is always strictly finite and strictly positive (`> 0.0`).
 fn pow2(e: i32) -> f64 {
-    2.0_f64.powi(e)
+    let clamped = e.clamp(-MAX_NC_EXPONENT, MAX_NC_EXPONENT);
+    let scale = 2.0_f64.powi(clamped);
+    debug_assert!(scale.is_finite() && scale > 0.0);
+    scale
+}
+
+/// Resolve a file inside `dir` by name, trying exact match first and falling back to an
+/// ASCII case-insensitive directory scan (handles `FID`, `ACQUS`, `PROCS`, `1R`, `1I` on
+/// case-sensitive filesystems).
+#[must_use]
+pub fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn find_dir_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn has_procs_and_1r(pdir: &Path) -> bool {
+    find_file_case_insensitive(pdir, "procs").is_some()
+        && find_file_case_insensitive(pdir, "1r").is_some()
+}
+
+/// Locate a valid `pdata/<n>` directory containing both `procs` and `1r` (case-insensitively),
+/// preferring `preferred_procno` and falling back to the lowest numeric `pdata/<n>`.
+fn resolve_pdata_dir(exp_dir: &Path, preferred_procno: u32) -> Option<PathBuf> {
+    let pdata_root = find_dir_case_insensitive(exp_dir, "pdata")?;
+    let preferred = pdata_root.join(preferred_procno.to_string());
+    if preferred.is_dir() && has_procs_and_1r(&preferred) {
+        return Some(preferred);
+    }
+    let entries = fs::read_dir(&pdata_root).ok()?;
+    let mut numeric_dirs: Vec<(u32, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let num = e.file_name().to_str()?.parse::<u32>().ok()?;
+            let p = e.path();
+            if p.is_dir() && has_procs_and_1r(&p) {
+                Some((num, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    numeric_dirs.sort_by_key(|(num, _)| *num);
+    numeric_dirs.into_iter().next().map(|(_, p)| p)
+}
+
+/// Scale decoded samples by `scale`, validating that finite inputs do not overflow past
+/// `f32::MAX` (which would overflow `NMR1` viewport bins to `±inf` or `arPLS` variance to `NaN`).
+fn scale_samples_checked(
+    unscaled: &[f64],
+    scale: f64,
+    file: &'static str,
+    key: &str,
+) -> Result<Vec<f64>, SpectraIoError> {
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(SpectraIoError::missing(file, key));
+    }
+    let max_mag = f64::from(f32::MAX);
+    let mut out = Vec::with_capacity(unscaled.len());
+    for &v in unscaled {
+        let s = v * scale;
+        if v.is_finite() && (!s.is_finite() || s.abs() > max_mag) {
+            return Err(SpectraIoError::missing(file, key));
+        }
+        out.push(s);
+    }
+    Ok(out)
 }
 
 impl Bruker1D {
@@ -491,46 +603,95 @@ impl Bruker1D {
 
     /// Read a Bruker 1D experiment folder with an explicit processing number.
     ///
+    /// Resolves `acqus`, `fid`, `pdata/<n>/{procs,1r,1i}` case-insensitively and falls back
+    /// to the lowest numeric `pdata/<n>` when `pdata/<procno>` is absent. If raw `fid` is
+    /// missing but a valid processed `pdata/<n>/{procs,1r}` spectrum exists alongside `acqus`,
+    /// succeeds with an empty `fid` (`has_fid() == false`, `pdata_1r_available() == true`).
+    ///
     /// # Errors
-    /// I/O errors, missing required parameters, unsupported data types, truncated files.
+    /// I/O errors (including when neither `fid` nor `pdata/<n>/{procs,1r}` exists),
+    /// missing required parameters, unsupported data types, truncated files.
     pub fn read_with_procno(dir: impl AsRef<Path>, procno: u32) -> Result<Self, SpectraIoError> {
         let dir = dir.as_ref().to_path_buf();
-        let (acqus_text, acqus_bytes) = read_text(&dir.join("acqus"))?;
+        let acqus_path = find_file_case_insensitive(&dir, "acqus")
+            .unwrap_or_else(|| dir.join("acqus"));
+        let (acqus_text, acqus_bytes) = read_text(&acqus_path)?;
         let acqus_raw = ParamSet::parse(&acqus_text);
         let acqus = AcquisitionParams::from_params(&acqus_raw)?;
-        let fid_bytes = read_file(&dir.join("fid"))?;
-        let samples = decode_samples(&fid_bytes, acqus.dtypa, acqus.bytorda, "fid")?;
-        if samples.len() % 2 != 0 {
-            return Err(SpectraIoError::OddSampleCount(samples.len()));
-        }
-        let fid: Vec<Complex64> =
-            samples.chunks_exact(2).map(|c| Complex64::new(c[0], c[1])).collect();
-        let digests = RawDigests::compute(&fid_bytes, &acqus_bytes);
 
-        let pdir = dir.join("pdata").join(procno.to_string());
-        let processed = if pdir.join("procs").is_file() && pdir.join("1r").is_file() {
-            Some(Self::read_pdata(&pdir)?)
-        } else {
-            None
-        };
+        let pdata_res = resolve_pdata_dir(&dir, procno).map(|pdir| Self::read_pdata(&pdir));
+
+        let (fid, fid_bytes, processed) =
+            if let Some(fid_path) = find_file_case_insensitive(&dir, "fid") {
+                let fid_bytes = read_file(&fid_path)?;
+                let samples = decode_samples(&fid_bytes, acqus.dtypa, acqus.bytorda, "fid")?;
+                if samples.len() % 2 != 0 {
+                    return Err(SpectraIoError::OddSampleCount(samples.len()));
+                }
+                let fid: Vec<Complex64> =
+                    samples.as_chunks::<2>().0.iter().map(|c| Complex64::new(c[0], c[1])).collect();
+                // When a valid raw FID exists, treat corrupt/unsupported pdata (e.g. a broken
+                // secondary procno with unsupported DTYPP) as non-fatal so the FID stays readable.
+                let processed = match pdata_res {
+                    Some(Ok(p)) => Some(p),
+                    Some(Err(_)) | None => None,
+                };
+                (fid, fid_bytes, processed)
+            } else {
+                let processed = match pdata_res {
+                    Some(Ok(p)) => Some(p),
+                    Some(Err(e)) => return Err(e),
+                    None => None,
+                };
+                if processed.as_ref().is_some_and(|p| !p.real.is_empty()) {
+                    // Processed-1r-only Bruker folder: no raw `fid`, but valid `pdata/<n>/{procs,1r}`.
+                    (Vec::new(), Vec::new(), processed)
+                } else {
+                    return Err(SpectraIoError::Io {
+                        path: dir.join("fid"),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "neither raw fid nor processed pdata/<n>/{procs,1r} found",
+                        ),
+                    });
+                }
+            };
+
+        let digests = RawDigests::compute(&fid_bytes, &acqus_bytes);
         Ok(Self { dir, acqus, acqus_raw, fid, processed, digests })
     }
 
     fn read_pdata(pdir: &Path) -> Result<ProcessedSpectrum, SpectraIoError> {
-        let (text, _) = read_text(&pdir.join("procs"))?;
+        let procs_path = find_file_case_insensitive(pdir, "procs")
+            .unwrap_or_else(|| pdir.join("procs"));
+        let (text, _) = read_text(&procs_path)?;
         let procs_raw = ParamSet::parse(&text);
         let procs = ProcessingParams::from_params(&procs_raw)?;
         let scale = pow2(procs.nc_proc);
+        let r_path = find_file_case_insensitive(pdir, "1r")
+            .unwrap_or_else(|| pdir.join("1r"));
         let real_unscaled =
-            decode_samples(&read_file(&pdir.join("1r"))?, procs.dtypp, procs.bytordp, "1r")?;
-        let real = real_unscaled.iter().map(|v| v * scale).collect();
-        let imag = if pdir.join("1i").is_file() {
-            let raw = decode_samples(&read_file(&pdir.join("1i"))?, procs.dtypp, procs.bytordp, "1i")?;
-            Some(raw.into_iter().map(|v| v * scale).collect())
+            decode_samples(&read_file(&r_path)?, procs.dtypp, procs.bytordp, "1r")?;
+        let real = scale_samples_checked(&real_unscaled, scale, "procs", "NC_proc")?;
+        let imag = if let Some(i_path) = find_file_case_insensitive(pdir, "1i") {
+            let raw = decode_samples(&read_file(&i_path)?, procs.dtypp, procs.bytordp, "1i")?;
+            Some(scale_samples_checked(&raw, scale, "procs", "NC_proc")?)
         } else {
             None
         };
         Ok(ProcessedSpectrum { procs, procs_raw, real, imag, real_unscaled })
+    }
+
+    /// `true` when raw time-domain FID samples are present.
+    #[must_use]
+    pub fn has_fid(&self) -> bool {
+        !self.fid.is_empty()
+    }
+
+    /// `true` when a non-empty processed `1r` spectrum (`pdata/<n>/{procs,1r}`) is available.
+    #[must_use]
+    pub fn pdata_1r_available(&self) -> bool {
+        self.processed.as_ref().is_some_and(|p| !p.real.is_empty())
     }
 
     /// The acquired portion of the FID (`min(len, TD/2)` complex points; drops block padding).

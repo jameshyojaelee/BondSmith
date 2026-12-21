@@ -13,12 +13,19 @@
 //!
 //! 2. **`BSDS` (BondSmith DisplayScene + HitIndexBuffer):**
 //!    - 48-byte little-endian header:
-//!      `[magic=0x42534453, ver=1, num_lines, num_polygons, num_glyph_runs, num_hit_entries, string_table_bytes, flags, bounds_min_x:f32, bounds_min_y:f32, bounds_max_x:f32, bounds_max_y:f32]`
+//!      `[magic=0x42534453, ver=2, num_lines, num_polygons, num_glyph_runs, num_hit_entries, string_table_bytes, flags, bounds_min_x:f32, bounds_min_y:f32, bounds_max_x:f32, bounds_max_y:f32]`
 //!    - Section 1: `num_lines` line primitives (28 B each)
 //!    - Section 2: `num_polygons` filled polygons (`vertex_count:u32, color_rgba:u32, [x:f32, y:f32] * vertex_count`)
 //!    - Section 3: `num_glyph_runs` Rust-positioned glyph runs (32 B each; text slice in string table)
 //!    - Section 4: `num_hit_entries` flat `HitIndexBuffer` AABBs (44 B each; ID slice in string table, e.g. `"a_104"`, `"b_1"`, `"s_1"`)
 //!    - Section 5: UTF-8 string table (`string_table_bytes` bytes)
+//!    - **v2 trailer** (header `ver = 2`, immediately after the string table, no padding):
+//!      `num_backdrop_polys: u32` + backdrop polygons (Section 2 layout), then
+//!      `num_backdrop_lines: u32` + backdrop lines (Section 1 28-byte layout).
+//!      Backdrop primitives (callout fills, header bars, ring fills, badges, box borders,
+//!      arc brackets) paint strictly behind bonds. `ver = 1` buffers decode with empty backdrops.
+//!    - `HitKind` tags: `0 Atom, 1 Bond, 2 Superatom, 3 Label, 4 Arrow ("arr_*"), 5 TextBox ("txt_*"),
+//!      6 Shape ("shp_*"), 7 Stamp ("stm_*")`.
 
 use tauri::ipc::{InvokeResponseBody, Response};
 use thiserror::Error;
@@ -28,7 +35,10 @@ pub const NMR1_VERSION: u32 = 1;
 pub const NMR1_HEADER_BYTES: usize = 32;
 
 pub const BSDS_MAGIC: u32 = 0x4253_4453; // 'B','S','D','S'
-pub const BSDS_VERSION: u32 = 1;
+pub const BSDS_VERSION: u32 = 2;
+pub const BSDS_VERSION_V1: u32 = 1;
+/// Fixed size of one line primitive (`x1, y1, x2, y2, width, rgba, cap|flags`).
+pub const BSDS_LINE_BYTES: usize = 28;
 pub const BSDS_HEADER_BYTES: usize = 48;
 
 pub const NMR1_FLAG_BASELINE_APPLIED: u32 = 1 << 0;
@@ -123,7 +133,13 @@ impl Nmr1Envelope {
         let y_min = read_f32(bytes, 24)?;
         let y_max = read_f32(bytes, 28)?;
 
-        let expected = NMR1_HEADER_BYTES + num_bins * 8;
+        let expected = num_bins
+            .checked_mul(8)
+            .and_then(|b| b.checked_add(NMR1_HEADER_BYTES))
+            .ok_or(WireError::Truncated {
+                expected: usize::MAX,
+                actual: bytes.len(),
+            })?;
         if bytes.len() < expected {
             return Err(WireError::Truncated {
                 expected,
@@ -178,7 +194,28 @@ pub enum HitKind {
     Bond = 1,
     Superatom = 2,
     Label = 3,
-    Anchor = 4,
+    Arrow = 4,
+    TextBox = 5,
+    Shape = 6,
+    Stamp = 7,
+}
+
+impl HitKind {
+    /// Decodes a `u32` wire tag.
+    #[must_use]
+    pub const fn from_wire(tag: u32) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Atom),
+            1 => Some(Self::Bond),
+            2 => Some(Self::Superatom),
+            3 => Some(Self::Label),
+            4 => Some(Self::Arrow),
+            5 => Some(Self::TextBox),
+            6 => Some(Self::Shape),
+            7 => Some(Self::Stamp),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,10 +273,99 @@ pub struct DisplayScenePacket {
     pub bounds_min_y: f32,
     pub bounds_max_x: f32,
     pub bounds_max_y: f32,
+    /// v2 backdrop fills painted strictly behind bonds (empty for v1 buffers).
+    pub backdrop_polygons: Vec<DisplayPolygon>,
+    /// v2 backdrop strokes painted behind bonds (empty for v1 buffers).
+    pub backdrop_lines: Vec<DisplayLine>,
     pub lines: Vec<DisplayLine>,
     pub polygons: Vec<DisplayPolygon>,
     pub glyph_runs: Vec<DisplayGlyphRun>,
     pub hit_entries: Vec<HitEntry>,
+}
+
+fn poly_bytes(polys: &[DisplayPolygon]) -> usize {
+    polys.iter().map(|p| 8 + p.points.len() * 8).sum()
+}
+
+fn write_lines(buf: &mut Vec<u8>, lines: &[DisplayLine]) {
+    for line in lines {
+        let cap_and_flags = (line.cap as u32) | if line.dashed { 1 << 8 } else { 0 };
+        buf.extend_from_slice(&line.x1.to_le_bytes());
+        buf.extend_from_slice(&line.y1.to_le_bytes());
+        buf.extend_from_slice(&line.x2.to_le_bytes());
+        buf.extend_from_slice(&line.y2.to_le_bytes());
+        buf.extend_from_slice(&line.width_pt.to_le_bytes());
+        buf.extend_from_slice(&line.color_rgba.to_le_bytes());
+        buf.extend_from_slice(&cap_and_flags.to_le_bytes());
+    }
+}
+
+fn write_polygons(buf: &mut Vec<u8>, polys: &[DisplayPolygon]) {
+    for poly in polys {
+        buf.extend_from_slice(&(poly.points.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&poly.color_rgba.to_le_bytes());
+        for pt in &poly.points {
+            buf.extend_from_slice(&pt[0].to_le_bytes());
+            buf.extend_from_slice(&pt[1].to_le_bytes());
+        }
+    }
+}
+
+fn bounded_capacity(count: usize, record_bytes: usize, total_bytes: usize, off: usize) -> usize {
+    let remaining = total_bytes.saturating_sub(off);
+    count.min(remaining / record_bytes.max(1))
+}
+
+fn read_lines(bytes: &[u8], off: &mut usize, n: usize) -> Result<Vec<DisplayLine>, WireError> {
+    let mut lines = Vec::with_capacity(bounded_capacity(n, BSDS_LINE_BYTES, bytes.len(), *off));
+    for _ in 0..n {
+        let o = *off;
+        let cap_and_flags = read_u32(bytes, o + 24)?;
+        let cap = match cap_and_flags & 0xFF {
+            0 => LineCap::Round,
+            1 => LineCap::Butt,
+            2 => LineCap::Square,
+            d => return Err(WireError::InvalidDiscriminant(d)),
+        };
+        lines.push(DisplayLine {
+            x1: read_f32(bytes, o)?,
+            y1: read_f32(bytes, o + 4)?,
+            x2: read_f32(bytes, o + 8)?,
+            y2: read_f32(bytes, o + 12)?,
+            width_pt: read_f32(bytes, o + 16)?,
+            color_rgba: read_u32(bytes, o + 20)?,
+            cap,
+            dashed: (cap_and_flags & (1 << 8)) != 0,
+        });
+        *off += BSDS_LINE_BYTES;
+    }
+    Ok(lines)
+}
+
+fn read_polygons(bytes: &[u8], off: &mut usize, n: usize) -> Result<Vec<DisplayPolygon>, WireError> {
+    let mut polygons = Vec::with_capacity(bounded_capacity(n, 8, bytes.len(), *off));
+    for _ in 0..n {
+        let vcount = read_u32(bytes, *off)? as usize;
+        let color_rgba = read_u32(bytes, *off + 4)?;
+        *off += 8;
+        let need = vcount.checked_mul(8).and_then(|b| b.checked_add(*off)).ok_or(WireError::Truncated {
+            expected: usize::MAX,
+            actual: bytes.len(),
+        })?;
+        if bytes.len() < need {
+            return Err(WireError::Truncated {
+                expected: need,
+                actual: bytes.len(),
+            });
+        }
+        let mut points = Vec::with_capacity(vcount);
+        for _ in 0..vcount {
+            points.push([read_f32(bytes, *off)?, read_f32(bytes, *off + 4)?]);
+            *off += 8;
+        }
+        polygons.push(DisplayPolygon { color_rgba, points });
+    }
+    Ok(polygons)
 }
 
 impl DisplayScenePacket {
@@ -263,17 +389,16 @@ impl DisplayScenePacket {
             .map(|h| intern(&h.id))
             .collect();
 
-        let poly_bytes: usize = self
-            .polygons
-            .iter()
-            .map(|p| 8 + p.points.len() * 8)
-            .sum();
         let total = BSDS_HEADER_BYTES
-            + self.lines.len() * 28
-            + poly_bytes
+            + self.lines.len() * BSDS_LINE_BYTES
+            + poly_bytes(&self.polygons)
             + self.glyph_runs.len() * 32
             + self.hit_entries.len() * 44
-            + string_table.len();
+            + string_table.len()
+            + 4
+            + poly_bytes(&self.backdrop_polygons)
+            + 4
+            + self.backdrop_lines.len() * BSDS_LINE_BYTES;
 
         let mut buf = Vec::with_capacity(total);
 
@@ -292,26 +417,10 @@ impl DisplayScenePacket {
         buf.extend_from_slice(&self.bounds_max_y.to_le_bytes());
 
         // Section 1: Lines (28 bytes each)
-        for line in &self.lines {
-            let cap_and_flags = (line.cap as u32) | if line.dashed { 1 << 8 } else { 0 };
-            buf.extend_from_slice(&line.x1.to_le_bytes());
-            buf.extend_from_slice(&line.y1.to_le_bytes());
-            buf.extend_from_slice(&line.x2.to_le_bytes());
-            buf.extend_from_slice(&line.y2.to_le_bytes());
-            buf.extend_from_slice(&line.width_pt.to_le_bytes());
-            buf.extend_from_slice(&line.color_rgba.to_le_bytes());
-            buf.extend_from_slice(&cap_and_flags.to_le_bytes());
-        }
+        write_lines(&mut buf, &self.lines);
 
         // Section 2: Filled Polygons
-        for poly in &self.polygons {
-            buf.extend_from_slice(&(poly.points.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&poly.color_rgba.to_le_bytes());
-            for pt in &poly.points {
-                buf.extend_from_slice(&pt[0].to_le_bytes());
-                buf.extend_from_slice(&pt[1].to_le_bytes());
-            }
-        }
+        write_polygons(&mut buf, &self.polygons);
 
         // Section 3: Positioned Glyph Runs (32 bytes each)
         for (glyph, &(text_offset, text_len)) in self.glyph_runs.iter().zip(&glyph_spans) {
@@ -345,6 +454,14 @@ impl DisplayScenePacket {
 
         // Section 5: UTF-8 String Table
         buf.extend_from_slice(&string_table);
+
+        // Section 6 (v2): Backdrop Polygons (Section 2 layout)
+        buf.extend_from_slice(&(self.backdrop_polygons.len() as u32).to_le_bytes());
+        write_polygons(&mut buf, &self.backdrop_polygons);
+
+        // Section 7 (v2): Backdrop Lines (Section 1 28-byte layout)
+        buf.extend_from_slice(&(self.backdrop_lines.len() as u32).to_le_bytes());
+        write_lines(&mut buf, &self.backdrop_lines);
         buf
     }
 
@@ -367,7 +484,7 @@ impl DisplayScenePacket {
             });
         }
         let ver = read_u32(bytes, 4)?;
-        if ver != BSDS_VERSION {
+        if ver != BSDS_VERSION && ver != BSDS_VERSION_V1 {
             return Err(WireError::UnsupportedVersion(ver));
         }
 
@@ -385,53 +502,13 @@ impl DisplayScenePacket {
         let mut off = BSDS_HEADER_BYTES;
 
         // Section 1: Lines
-        let mut lines = Vec::with_capacity(num_lines);
-        for _ in 0..num_lines {
-            let x1 = read_f32(bytes, off)?;
-            let y1 = read_f32(bytes, off + 4)?;
-            let x2 = read_f32(bytes, off + 8)?;
-            let y2 = read_f32(bytes, off + 12)?;
-            let width_pt = read_f32(bytes, off + 16)?;
-            let color_rgba = read_u32(bytes, off + 20)?;
-            let cap_and_flags = read_u32(bytes, off + 24)?;
-            let cap = match cap_and_flags & 0xFF {
-                0 => LineCap::Round,
-                1 => LineCap::Butt,
-                2 => LineCap::Square,
-                d => return Err(WireError::InvalidDiscriminant(d)),
-            };
-            let dashed = (cap_and_flags & (1 << 8)) != 0;
-            lines.push(DisplayLine {
-                x1,
-                y1,
-                x2,
-                y2,
-                width_pt,
-                color_rgba,
-                cap,
-                dashed,
-            });
-            off += 28;
-        }
+        let lines = read_lines(bytes, &mut off, num_lines)?;
 
         // Section 2: Polygons
-        let mut polygons = Vec::with_capacity(num_polygons);
-        for _ in 0..num_polygons {
-            let vcount = read_u32(bytes, off)? as usize;
-            let color_rgba = read_u32(bytes, off + 4)?;
-            off += 8;
-            let mut points = Vec::with_capacity(vcount);
-            for _ in 0..vcount {
-                let x = read_f32(bytes, off)?;
-                let y = read_f32(bytes, off + 4)?;
-                points.push([x, y]);
-                off += 8;
-            }
-            polygons.push(DisplayPolygon { color_rgba, points });
-        }
+        let polygons = read_polygons(bytes, &mut off, num_polygons)?;
 
         // Section 3: Glyph runs (deferred string lookup)
-        let mut raw_glyphs = Vec::with_capacity(num_glyph_runs);
+        let mut raw_glyphs = Vec::with_capacity(bounded_capacity(num_glyph_runs, 32, bytes.len(), off));
         for _ in 0..num_glyph_runs {
             let x = read_f32(bytes, off)?;
             let y = read_f32(bytes, off + 4)?;
@@ -467,17 +544,10 @@ impl DisplayScenePacket {
         }
 
         // Section 4: Hit entries (deferred string lookup)
-        let mut raw_hits = Vec::with_capacity(num_hit_entries);
+        let mut raw_hits = Vec::with_capacity(bounded_capacity(num_hit_entries, 44, bytes.len(), off));
         for _ in 0..num_hit_entries {
             let kind_raw = read_u32(bytes, off)?;
-            let kind = match kind_raw {
-                0 => HitKind::Atom,
-                1 => HitKind::Bond,
-                2 => HitKind::Superatom,
-                3 => HitKind::Label,
-                4 => HitKind::Anchor,
-                d => return Err(WireError::InvalidDiscriminant(d)),
-            };
+            let kind = HitKind::from_wire(kind_raw).ok_or(WireError::InvalidDiscriminant(kind_raw))?;
             let id_offset = read_u32(bytes, off + 4)? as usize;
             let id_len = read_u32(bytes, off + 8)? as usize;
             let min_x = read_f32(bytes, off + 12)?;
@@ -496,7 +566,12 @@ impl DisplayScenePacket {
         }
 
         // Section 5: String Table
-        let table_end = off + string_table_bytes;
+        let table_end = off
+            .checked_add(string_table_bytes)
+            .ok_or(WireError::Truncated {
+                expected: usize::MAX,
+                actual: bytes.len(),
+            })?;
         if bytes.len() < table_end {
             return Err(WireError::Truncated {
                 expected: table_end,
@@ -558,12 +633,28 @@ impl DisplayScenePacket {
             });
         }
 
+        // Sections 6–7 (v2 only): backdrop polygons + lines right after the string table.
+        let (backdrop_polygons, backdrop_lines) = if ver == BSDS_VERSION_V1 {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut off = table_end;
+            let num_backdrop_polys = read_u32(bytes, off)? as usize;
+            off += 4;
+            let backdrop_polygons = read_polygons(bytes, &mut off, num_backdrop_polys)?;
+            let num_backdrop_lines = read_u32(bytes, off)? as usize;
+            off += 4;
+            let backdrop_lines = read_lines(bytes, &mut off, num_backdrop_lines)?;
+            (backdrop_polygons, backdrop_lines)
+        };
+
         Ok(Self {
             flags,
             bounds_min_x,
             bounds_min_y,
             bounds_max_x,
             bounds_max_y,
+            backdrop_polygons,
+            backdrop_lines,
             lines,
             polygons,
             glyph_runs,
@@ -631,6 +722,20 @@ mod tests {
             bounds_min_y: -25.0,
             bounds_max_x: 45.0,
             bounds_max_y: 30.0,
+            backdrop_polygons: vec![DisplayPolygon {
+                color_rgba: 0xDBEA_FEFF,
+                points: vec![[-20.0, -20.0], [40.0, -20.0], [40.0, 25.0], [-20.0, 25.0]],
+            }],
+            backdrop_lines: vec![DisplayLine {
+                x1: -20.0,
+                y1: -20.0,
+                x2: 40.0,
+                y2: -20.0,
+                width_pt: 0.75,
+                color_rgba: 0x2563_EBFF,
+                cap: LineCap::Butt,
+                dashed: true,
+            }],
             lines: vec![DisplayLine {
                 x1: 0.0,
                 y1: 0.0,
@@ -682,6 +787,18 @@ mod tests {
                     aux_y: 0.0,
                 },
                 HitEntry {
+                    kind: HitKind::Arrow,
+                    id: "arr_9".into(),
+                    min_x: 30.0,
+                    min_y: -2.0,
+                    max_x: 44.0,
+                    max_y: 2.0,
+                    anchor_x: 37.0,
+                    anchor_y: 0.0,
+                    aux_x: 44.0,
+                    aux_y: 0.0,
+                },
+                HitEntry {
                     kind: HitKind::Superatom,
                     id: "s_1".into(),
                     min_x: 14.0,
@@ -698,7 +815,89 @@ mod tests {
 
         let bytes = scene.encode();
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), BSDS_MAGIC);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
         let decoded = DisplayScenePacket::decode(&bytes).expect("decode bsds");
         assert_eq!(decoded, scene);
+
+        // Trailer sits immediately after the (odd-length, unpadded) string table.
+        let strings = "OHa_104b_1s_1arr_9".len();
+        let expected = BSDS_HEADER_BYTES + 28 + (8 + 3 * 8) + 32 + 4 * 44 + strings + 4 + (8 + 4 * 8) + 4 + 28;
+        assert_eq!(bytes.len(), expected);
+    }
+
+    #[test]
+    fn bsds_v1_buffers_still_decode_with_empty_backdrops() {
+        let mut scene = DisplayScenePacket {
+            flags: 0,
+            bounds_min_x: 0.0,
+            bounds_min_y: 0.0,
+            bounds_max_x: 1.0,
+            bounds_max_y: 1.0,
+            backdrop_polygons: Vec::new(),
+            backdrop_lines: Vec::new(),
+            lines: vec![DisplayLine {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 1.0,
+                width_pt: 0.6,
+                color_rgba: 0x0000_00FF,
+                cap: LineCap::Round,
+                dashed: false,
+            }],
+            polygons: Vec::new(),
+            glyph_runs: Vec::new(),
+            hit_entries: vec![HitEntry {
+                kind: HitKind::Stamp,
+                id: "stm_1".into(),
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 1.0,
+                max_y: 1.0,
+                anchor_x: 0.5,
+                anchor_y: 0.5,
+                aux_x: 0.0,
+                aux_y: 0.0,
+            }],
+        };
+        let mut v1 = scene.encode();
+        // Strip the 8-byte empty v2 trailer and stamp version 1.
+        v1.truncate(v1.len() - 8);
+        v1[4..8].copy_from_slice(&BSDS_VERSION_V1.to_le_bytes());
+        let decoded = DisplayScenePacket::decode(&v1).expect("v1 decodes");
+        assert_eq!(decoded, scene);
+        assert!(decoded.backdrop_polygons.is_empty() && decoded.backdrop_lines.is_empty());
+
+        // Unknown versions / hit tags are rejected.
+        let mut v9 = v1.clone();
+        v9[4..8].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(DisplayScenePacket::decode(&v9), Err(WireError::UnsupportedVersion(9)));
+        scene.hit_entries[0].kind = HitKind::Arrow;
+        let mut bad = scene.encode();
+        let hit_off = BSDS_HEADER_BYTES + 28;
+        bad[hit_off..hit_off + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(DisplayScenePacket::decode(&bad), Err(WireError::InvalidDiscriminant(8)));
+    }
+
+    #[test]
+    fn bsds_v2_wire_is_byte_identical_to_chem_layout_encoder() {
+        // Byte-for-byte parity with the `chem_layout` encoder on a real scheme scene.
+        let mut engine = crate::backend::EngineCore::new();
+        engine.insert_scheme_template("photoredox_ch").expect("template");
+        let bytes = engine.encode_active_scene_bsds(None).expect("encode");
+        let ours = DisplayScenePacket::decode(&bytes).expect("ipc_wire decodes chem_layout bytes");
+        assert_eq!(ours.encode(), bytes, "re-encode is byte-identical");
+        let theirs = chem_layout::decode_bsds_binary(&bytes).expect("chem_layout decodes");
+        assert_eq!(theirs.backdrop_polygons.len(), ours.backdrop_polygons.len());
+        assert_eq!(theirs.backdrop_lines.len(), ours.backdrop_lines.len());
+        assert_eq!(theirs.hit_entries.len(), ours.hit_entries.len());
+        for (a, b) in theirs.hit_entries.iter().zip(&ours.hit_entries) {
+            assert_eq!(a.kind as u32, b.kind as u32);
+            assert_eq!(a.id, b.id);
+        }
+        assert!(ours.hit_entries.iter().any(|h| h.kind == HitKind::Arrow && h.id.starts_with("arr_")));
+        assert!(ours.hit_entries.iter().any(|h| h.kind == HitKind::TextBox && h.id.starts_with("txt_")));
+        assert!(ours.hit_entries.iter().any(|h| h.kind == HitKind::Shape && h.id.starts_with("shp_")));
+        assert!(ours.hit_entries.iter().any(|h| h.kind == HitKind::Stamp && h.id.starts_with("stm_")));
     }
 }

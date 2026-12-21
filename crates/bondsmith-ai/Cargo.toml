@@ -1,0 +1,31 @@
+[package]
+name = "bondsmith-ai"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "BondSmith BYO AI subscription/API client, shared chemistry/NMR tool engine, and MCP stdio server"
+authors = ["Bio for Humanity / BondSmith Contributors"]
+
+[[bin]]
+name = "bondsmith-mcp"
+path = "src/bin/bondsmith-mcp.rs"
+
+[dependencies]
+chem-layout = { path = "../chem-layout" }
+chem-model = { path = "../chem-model" }
+chem-rdkit-bridge = { path = "../chem-rdkit-bridge" }
+chem-render = { path = "../chem-render" }
+nmr-dsp = { path = "../nmr-dsp" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+spectra-io = { path = "../spectra-io" }
+thiserror = "2.0"
+
+[dev-dependencies]
+uuid = { version = "1.16", features = ["v4"] }
+
+[lints]
+workspace = true

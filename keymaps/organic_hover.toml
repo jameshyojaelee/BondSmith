@@ -79,7 +79,7 @@ description = "Copy Context Text (JOC / InChIKey)"
 scope = "Global"
 chord = "Mod+V"
 action = "clipboard.smart_paste"
-description = "Smart Paste (Scene -> CDX/CDXML -> MOL -> PDF/PNG SceneIR -> SMILES/InChI/Name)"
+description = "Smart Paste (Scene -> MOL -> PDF/PNG/SVG SceneIR -> SMILES/InChI/Name)"
 
 [[bindings]]
 scope = "Global"

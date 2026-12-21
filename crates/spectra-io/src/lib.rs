@@ -22,7 +22,7 @@ pub mod jcamp;
 pub use bruker::{
     AcquisitionParams, Bruker1D, ByteOrder, GroupDelaySource, NmrglueUnitConversion,
     ProcessedSpectrum, ProcessingParams, RawDigests, SampleType, decode_samples,
-    resolve_group_delay, sha256_hex,
+    find_file_case_insensitive, resolve_group_delay, sha256_hex,
 };
 pub use dsp_table::{BRUKER_DSPFVS_TABLE, dspfvs_group_delay};
 pub use error::SpectraIoError;

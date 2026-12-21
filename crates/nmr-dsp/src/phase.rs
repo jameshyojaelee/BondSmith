@@ -159,6 +159,20 @@ pub fn phase_and_bin_viewport(
     params: PhaseParams,
     out_min_max: &mut [f32],
 ) -> (f32, f32) {
+    phase_and_bin_viewport_with_baseline(spec, None, k_start, k_end, params, out_min_max)
+}
+
+/// Baseline-aware variant of [`phase_and_bin_viewport`]: subtracts `baseline[k]` inside the
+/// same single-pass drag-phase + min-max viewport loop when `baseline` is `Some` and covers
+/// `k_end`, eliminating vertical jumps on `pointerdown` while `arPLS` is active.
+pub fn phase_and_bin_viewport_with_baseline(
+    spec: &[Complex64],
+    baseline: Option<&[f64]>,
+    k_start: usize,
+    k_end: usize,
+    params: PhaseParams,
+    out_min_max: &mut [f32],
+) -> (f32, f32) {
     let n = spec.len();
     let num_bins = out_min_max.len() / 2;
     if n == 0 || num_bins == 0 || k_start >= k_end || k_start >= n {
@@ -166,6 +180,7 @@ pub fn phase_and_bin_viewport(
     }
     let k_end = k_end.min(n);
     let span = k_end - k_start;
+    let bl_slice = baseline.filter(|b| b.len() >= k_end);
 
     let ph0 = params.ph0_deg.to_radians();
     let ph1 = params.ph1_deg.to_radians();
@@ -183,7 +198,7 @@ pub fn phase_and_bin_viewport(
             let theta = -(ph0 + ph1 * (idx as f64 * inv_n - params.pivot_frac));
             let (s, c) = theta.sin_cos();
             let z = spec[idx];
-            let v = z.re * c - z.im * s;
+            let v = (z.re * c - z.im * s) - bl_slice.map_or(0.0, |bl| bl[idx]);
             if v < global_min {
                 global_min = v;
             }
@@ -216,7 +231,7 @@ pub fn phase_and_bin_viewport(
                 let th = -(ph0 + ph1 * (k as f64 * inv_n - params.pivot_frac));
                 (s, c) = th.sin_cos();
             }
-            let v = z.re * c - z.im * s;
+            let v = (z.re * c - z.im * s) - bl_slice.map_or(0.0, |bl| bl[k]);
             let nc = c * dc - s * ds;
             let ns = s * dc + c * ds;
             c = nc;
@@ -351,10 +366,46 @@ pub fn drag_phase_to_nmr1(
     params: PhaseParams,
     flags: u32,
 ) -> Vec<u8> {
+    drag_phase_with_baseline_to_nmr1(
+        spec,
+        None,
+        offset_ppm,
+        sw_ppm,
+        k_start,
+        k_end,
+        num_bins,
+        params,
+        flags,
+    )
+}
+
+/// Baseline-aware variant of [`drag_phase_to_nmr1`]: subtracts the cached `baseline` slice
+/// during live drag-phasing so the trace never jumps vertically on `pointerdown` when `arPLS`
+/// baseline correction is enabled.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn drag_phase_with_baseline_to_nmr1(
+    spec: &[Complex64],
+    baseline: Option<&[f64]>,
+    offset_ppm: f64,
+    sw_ppm: f64,
+    k_start: usize,
+    k_end: usize,
+    num_bins: usize,
+    params: PhaseParams,
+    flags: u32,
+) -> Vec<u8> {
     let n = spec.len().max(1);
     let k_end_clamped = k_end.min(n).max(k_start.min(n));
     let mut bins = vec![0.0_f32; num_bins * 2];
-    let (y_min, y_max) = phase_and_bin_viewport(spec, k_start, k_end_clamped, params, &mut bins);
+    let (y_min, y_max) = phase_and_bin_viewport_with_baseline(
+        spec,
+        baseline,
+        k_start,
+        k_end_clamped,
+        params,
+        &mut bins,
+    );
     #[allow(clippy::cast_possible_truncation)]
     let ppm_left = (offset_ppm - (k_start as f64 / n as f64) * sw_ppm) as f32;
     #[allow(clippy::cast_possible_truncation)]
@@ -366,15 +417,19 @@ pub fn drag_phase_to_nmr1(
 // Auto-Phasing: Hardened High-Pass Pre-Flattened ACME + Wing-Symmetry Dispatch
 // ============================================================================
 
-/// Detect phase-edited experiments (DEPT-135, APT, edited HSQC) that legitimately contain
-/// negative peaks and must dispatch to sign-invariant wing-symmetry phasing.
+/// Detect phase-edited experiments (DEPT-135, DEPTQ, APT, CRAPT, PENDANT, edited HSQC)
+/// that legitimately contain negative peaks and must dispatch to sign-invariant wing-symmetry
+/// phasing and symmetric baseline correction.
 #[must_use]
 pub fn is_phase_edited_pulprog(pulprog: &str) -> bool {
     let p = pulprog.trim().to_ascii_lowercase();
     p.contains("dept135")
         || p.contains("deptsp135")
         || p.contains("dept_135")
+        || p.contains("deptq")
         || p.contains("apt")
+        || p.contains("crapt")
+        || p.contains("pend")
         || p.contains("jmod")
         || p.contains("hsqced")
 }
@@ -441,7 +496,7 @@ pub fn haar_mad_sigma(data: &[f64]) -> f64 {
     }
     let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
     let mut details: Vec<f64> = data
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| ((c[1] - c[0]) * inv_sqrt2).abs())
         .collect();
     let mid = details.len() / 2;
@@ -523,11 +578,10 @@ fn detect_isolated_peaks(
     // Compute max_mag strictly OUTSIDE any water mask (so a 500x water peak never inflates threshold!)
     let mut max_mag = 0.0_f64;
     for (i, &m) in smooth_mags.iter().enumerate() {
-        if let Some((mlo, mhi)) = mask {
-            if i >= mlo.saturating_sub(8) && i <= mhi + 8 {
+        if let Some((mlo, mhi)) = mask
+            && i >= mlo.saturating_sub(8) && i <= mhi + 8 {
                 continue;
             }
-        }
         if m > max_mag {
             max_mag = m;
         }
@@ -788,12 +842,11 @@ fn auto_phase_highpass_acme(
     raw_wins.sort_by_key(|w| w.0);
     let mut windows: Vec<(usize, usize)> = Vec::new();
     for (lo, hi) in raw_wins {
-        if let Some(last) = windows.last_mut() {
-            if lo <= last.1 {
+        if let Some(last) = windows.last_mut()
+            && lo <= last.1 {
                 last.1 = last.1.max(hi);
                 continue;
             }
-        }
         windows.push((lo, hi));
     }
 
@@ -901,10 +954,14 @@ fn auto_phase_highpass_acme(
                 (f0, f1, fval)
             }
         } else if !peaks.is_empty() && max_snr <= 35.0 {
-            // Low-SNR regime (SNR ~ 5..65): maximize matched 5-bin peak real amplitude with
-            // zero-order circular vector sum (immune to white-noise derivative roughness!).
+            // Low-SNR regime (SNR ~ 5..35): compare zero-order circular vector sum `(avg_ph0, 0)`
+            // against ACME's `(f0, f1)` (with optional smoothed-apex linear polish) so genuine
+            // non-zero PH1 is preserved whenever it improves dispersion/entropy and smoothed peak
+            // absorption coherence, while PH1=0 very-low-SNR spectra stay immune to noise.
+            let mut smoothed_peaks: Vec<(f64, Complex64, f64)> = Vec::with_capacity(peaks.len());
             let mut cs = 0.0;
             let mut ss = 0.0;
+            let mut abs_sum = 0.0;
             for &(idx, mag) in &peaks {
                 if idx >= 2 && idx + 2 < n {
                     let z_sm = spec_hp[idx - 2]
@@ -913,12 +970,107 @@ fn auto_phase_highpass_acme(
                         + 4.0 * spec_hp[idx + 1]
                         + spec_hp[idx + 2];
                     let w = mag * mag;
+                    let x = idx as f64 / n as f64 - cfg.pivot_frac;
                     cs += w * z_sm.re;
                     ss += w * z_sm.im;
+                    abs_sum += w * z_sm.norm();
+                    smoothed_peaks.push((x, z_sm, w));
                 }
             }
             let avg_ph0 = ss.atan2(cs).to_degrees();
-            (avg_ph0, 0.0, fval)
+            let zero_val = acme_objective(
+                spec_hp,
+                &windows,
+                avg_ph0,
+                0.0,
+                cfg.pivot_frac,
+                sigma,
+                scale_sq,
+            );
+            let coherence = |p0_deg: f64, p1_deg: f64| -> f64 {
+                if abs_sum <= 1e-30 {
+                    return 0.0;
+                }
+                let p0 = p0_deg.to_radians();
+                let p1 = p1_deg.to_radians();
+                let mut re_sum = 0.0;
+                for &(x, z_sm, w) in &smoothed_peaks {
+                    let th = -(p0 + p1 * x);
+                    let (s, c) = th.sin_cos();
+                    re_sum += w * (z_sm.re * c - z_sm.im * s);
+                }
+                re_sum / abs_sum
+            };
+            let coh_zero = coherence(avg_ph0, 0.0);
+            let coh_acme = coherence(f0, f1);
+
+            if fval < zero_val - 0.15 && coh_acme > coh_zero + 0.03 {
+                let z_sm_at = |k: usize| -> Complex64 {
+                    spec_hp[k - 2]
+                        + 4.0 * spec_hp[k - 1]
+                        + 6.0 * spec_hp[k]
+                        + 4.0 * spec_hp[k + 1]
+                        + spec_hp[k + 2]
+                };
+                let mut sm_pts: Vec<(f64, f64, f64)> = Vec::with_capacity(peaks.len());
+                for &(idx, mag) in &peaks {
+                    if idx >= 3 && idx + 3 < n {
+                        let local = [z_sm_at(idx - 1), z_sm_at(idx), z_sm_at(idx + 1)];
+                        let (u_rel, phi_rad, _) = lorentzian_subbin_center_and_phase(&local, 1);
+                        let u = (idx as f64) + (u_rel - 1.0);
+                        let x = u / n as f64 - cfg.pivot_frac;
+                        let pred = f0 + f1 * x;
+                        let meas = phi_rad.to_degrees();
+                        let err = angle_diff_deg(meas, pred);
+                        if err.abs() < 35.0 {
+                            sm_pts.push((x, pred + err, mag * mag));
+                        }
+                    }
+                }
+                let (sm_lo, sm_hi) = sm_pts
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(x, _, _)| {
+                        (lo.min(x), hi.max(x))
+                    });
+                if sm_pts.len() >= 2 && (sm_hi - sm_lo) >= 0.03 {
+                    let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                    for &(x, y, w) in &sm_pts {
+                        sw += w;
+                        sx += w * x;
+                        sy += w * y;
+                        sxx += w * x * x;
+                        sxy += w * x * y;
+                    }
+                    let det = sw * sxx - sx * sx;
+                    if det > 1e-12 {
+                        let w_ph1 = (sw * sxy - sx * sy) / det;
+                        let w_ph0 = (sy - w_ph1 * sx) / sw;
+                        let w_val = acme_objective(
+                            spec_hp,
+                            &windows,
+                            w_ph0,
+                            w_ph1,
+                            cfg.pivot_frac,
+                            sigma,
+                            scale_sq,
+                        );
+                        if w_ph1.abs() < 220.0
+                            && w_val <= fval + 0.35
+                            && coherence(w_ph0, w_ph1) >= coh_acme - 0.01
+                        {
+                            (w_ph0, w_ph1, w_val)
+                        } else {
+                            (f0, f1, fval)
+                        }
+                    } else {
+                        (f0, f1, fval)
+                    }
+                } else {
+                    (f0, f1, fval)
+                }
+            } else {
+                (avg_ph0, 0.0, zero_val)
+            }
         } else {
             (f0, f1, fval)
         }

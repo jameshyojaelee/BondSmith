@@ -1,14 +1,18 @@
 //! Chemical typography, formula/superatom parsing, automatic RTL inversion, and exact
 //! tight-ink glyph shaping & outlining via `parley` + `fontique` + `swash` ONLY.
 
+use std::borrow::Cow;
+
 use parley::{
-    FontFamily, FontStyle, FontWeight as ParleyWeight, Layout, LayoutContext, PositionedLayoutItem,
-    StyleProperty,
+    FontFamily, FontFamilyName, FontStyle, FontWeight as ParleyWeight, Layout, LayoutContext,
+    PositionedLayoutItem, StyleProperty,
 };
 use serde::{Deserialize, Serialize};
 use swash::scale::ScaleContext;
 use swash::zeno::{Command, PathData as _};
 use swash::FontRef;
+
+use chem_model::{RichRun, RichText, TextAlign, TextScript};
 
 use crate::display::{DisplayGlyphRun, FontFamilyId};
 use crate::fonts::{FontFace, FontRegistry};
@@ -268,6 +272,17 @@ pub fn parse_formula_to_spans(formula: &str, bold: bool) -> Vec<TextSpan> {
     spans
 }
 
+/// Multi-family fallback stack ensuring chemistry symbols (`⇌`, `⇒`, `Δ`, `ν`, etc.)
+/// resolve via bundled `STIX Two Math` / `STIX Two Text` instead of `.notdef` tofu.
+fn font_family_stack(primary_family: &'static str) -> [FontFamilyName<'static>; 4] {
+    [
+        FontFamilyName::named(primary_family),
+        FontFamilyName::named(FontFace::StixTwoMath.family_name()),
+        FontFamilyName::named(FontFace::StixTwoText.family_name()),
+        FontFamilyName::named(FontFace::Arimo.family_name()),
+    ]
+}
+
 /// Shapes a multi-span chemical label using `parley` + `fontique` + `swash`, computing exact
 /// tight-ink glyph bounds and vector outlines anchored on `anchor_atom_pos` (`pt`, y-down).
 ///
@@ -290,8 +305,11 @@ pub fn shape_label(
     let resolved_face = fonts.resolve_face(face);
     let wire_family = font_face_to_wire_id(resolved_face);
     let family_name = resolved_face.family_name();
+    let family_stack = font_family_stack(family_name);
 
     let mut pen_x = 0.0_f64;
+    let mut line_idx = 0usize;
+    let line_step = size_pt * 1.25;
     let mut raw_runs: Vec<DisplayGlyphRun> = Vec::new();
     let mut raw_outlines: Vec<GlyphOutline> = Vec::new();
     let mut total_ink = Rect::empty();
@@ -307,142 +325,159 @@ pub fn shape_label(
             ScriptKind::Subscript => (size_pt * 0.72, size_pt * 0.24),
             ScriptKind::Superscript => (size_pt * 0.72, -size_pt * 0.36),
         };
-
-        let mut builder = layout_cx.ranged_builder(&mut fonts.font_cx, &span.text, 1.0, false);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::named(family_name)));
-        builder.push_default(StyleProperty::FontSize(span_size as f32));
-        builder.push_default(StyleProperty::FontWeight(if span.bold {
-            ParleyWeight::BOLD
+        let cleaned: Cow<'_, str> = if span.text.contains('\r') {
+            Cow::Owned(span.text.replace('\r', ""))
         } else {
-            ParleyWeight::NORMAL
-        }));
-        builder.push_default(StyleProperty::FontStyle(if span.italic {
-            FontStyle::Italic
-        } else {
-            FontStyle::Normal
-        }));
-
-        let mut layout: Layout<()> = builder.build(&span.text);
-        layout.break_all_lines(None);
-
-        let span_start_x = pen_x;
-        let mut span_ink = Rect::empty();
-        let mut span_advance = 0.0_f64;
-
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-                let run = glyph_run.run();
-                let font_data = run.font().data.as_ref();
-                let font_index = run.font().index as usize;
-                let font_size = run.font_size();
-
-                let mut scaler = FontRef::from_index(font_data, font_index).map(|fref| {
-                    scale_cx.builder(fref).size(font_size).hint(false).build()
-                });
-
-                let mut gx = span_start_x + f64::from(glyph_run.offset());
-                for glyph in glyph_run.glyphs() {
-                    let origin_x = gx + f64::from(glyph.x);
-                    let origin_y = baseline_dy + f64::from(glyph.y);
-
-                    if let Some(ref mut sc) = scaler
-                        && let Some(outline) = sc.scale_outline(glyph.id as u16)
-                    {
-                        let mut glyph_rect = Rect::empty();
-                        let mut verbs = Vec::new();
-                        for cmd in outline.path().commands() {
-                            match cmd {
-                                Command::MoveTo(p) => {
-                                    let x = origin_x + f64::from(p.x);
-                                    let y = origin_y - f64::from(p.y);
-                                    glyph_rect = glyph_rect.include(Vec2::new(x, y));
-                                    verbs.push(PathVerb::MoveTo([x as f32, y as f32]));
-                                }
-                                Command::LineTo(p) => {
-                                    let x = origin_x + f64::from(p.x);
-                                    let y = origin_y - f64::from(p.y);
-                                    glyph_rect = glyph_rect.include(Vec2::new(x, y));
-                                    verbs.push(PathVerb::LineTo([x as f32, y as f32]));
-                                }
-                                Command::QuadTo(c, p) => {
-                                    let cx = origin_x + f64::from(c.x);
-                                    let cy = origin_y - f64::from(c.y);
-                                    let px = origin_x + f64::from(p.x);
-                                    let py = origin_y - f64::from(p.y);
-                                    glyph_rect = glyph_rect
-                                        .include(Vec2::new(cx, cy))
-                                        .include(Vec2::new(px, py));
-                                    verbs.push(PathVerb::QuadTo(
-                                        [cx as f32, cy as f32],
-                                        [px as f32, py as f32],
-                                    ));
-                                }
-                                Command::CurveTo(c1, c2, p) => {
-                                    let c1x = origin_x + f64::from(c1.x);
-                                    let c1y = origin_y - f64::from(c1.y);
-                                    let c2x = origin_x + f64::from(c2.x);
-                                    let c2y = origin_y - f64::from(c2.y);
-                                    let px = origin_x + f64::from(p.x);
-                                    let py = origin_y - f64::from(p.y);
-                                    glyph_rect = glyph_rect
-                                        .include(Vec2::new(c1x, c1y))
-                                        .include(Vec2::new(c2x, c2y))
-                                        .include(Vec2::new(px, py));
-                                    verbs.push(PathVerb::CurveTo(
-                                        [c1x as f32, c1y as f32],
-                                        [c2x as f32, c2y as f32],
-                                        [px as f32, py as f32],
-                                    ));
-                                }
-                                Command::Close => {
-                                    verbs.push(PathVerb::Close);
-                                }
-                            }
-                        }
-
-                        if !verbs.is_empty() {
-                            raw_outlines.push(GlyphOutline { verbs, color_rgba });
-                        }
-                        if !glyph_rect.is_empty() {
-                            span_ink = span_ink.union(glyph_rect);
-                            total_ink = total_ink.union(glyph_rect);
-                            if span.script == ScriptKind::Normal {
-                                if first_normal_glyph_ink.is_none() {
-                                    first_normal_glyph_ink = Some(glyph_rect);
-                                }
-                                last_normal_glyph_ink = Some(glyph_rect);
-                            }
-                        }
-                    }
-
-                    gx += f64::from(glyph.advance);
-                }
-                span_advance = span_advance.max(gx - span_start_x);
-            }
-        }
-
-        let ink_width = if span_ink.is_empty() {
-            span_advance
-        } else {
-            (span_ink.max_x - span_ink.min_x).max(0.0)
+            Cow::Borrowed(span.text.as_str())
         };
 
-        raw_runs.push(DisplayGlyphRun {
-            x: span_start_x as f32,
-            y: baseline_dy as f32,
-            font_size_pt: span_size as f32,
-            color_rgba,
-            font_family: wire_family,
-            bold: span.bold,
-            italic: span.italic,
-            text: span.text.clone(),
-            ink_width_pt: ink_width as f32,
-        });
+        for (piece_idx, line_text) in cleaned.split('\n').enumerate() {
+            if piece_idx > 0 {
+                line_idx += 1;
+                pen_x = 0.0;
+            }
+            if line_text.is_empty() {
+                continue;
+            }
+            let span_start_x = pen_x;
+            let line_baseline_y = (line_idx as f64) * line_step + baseline_dy;
+            let mut builder = layout_cx.ranged_builder(&mut fonts.font_cx, line_text, 1.0, false);
+            builder.push_default(StyleProperty::FontFamily(FontFamily::List(Cow::Borrowed(
+                &family_stack,
+            ))));
+            builder.push_default(StyleProperty::FontSize(span_size as f32));
+            builder.push_default(StyleProperty::FontWeight(if span.bold {
+                ParleyWeight::BOLD
+            } else {
+                ParleyWeight::NORMAL
+            }));
+            builder.push_default(StyleProperty::FontStyle(if span.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            }));
 
-        pen_x += span_advance;
+            let mut layout: Layout<()> = builder.build(line_text);
+            layout.break_all_lines(None);
+
+            let mut span_ink = Rect::empty();
+            let mut span_advance = 0.0_f64;
+
+            for line in layout.lines() {
+                for item in line.items() {
+                    let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                        continue;
+                    };
+                    let run = glyph_run.run();
+                    let font_data = run.font().data.as_ref();
+                    let font_index = run.font().index as usize;
+                    let font_size = run.font_size();
+
+                    let mut scaler = FontRef::from_index(font_data, font_index).map(|fref| {
+                        scale_cx.builder(fref).size(font_size).hint(false).build()
+                    });
+
+                    let mut gx = span_start_x + f64::from(glyph_run.offset());
+                    for glyph in glyph_run.glyphs() {
+                        let origin_x = gx + f64::from(glyph.x);
+                        let origin_y = line_baseline_y + f64::from(glyph.y);
+
+                        if let Some(ref mut sc) = scaler
+                            && let Some(outline) = sc.scale_outline(glyph.id as u16)
+                        {
+                            let mut glyph_rect = Rect::empty();
+                            let mut verbs = Vec::new();
+                            for cmd in outline.path().commands() {
+                                match cmd {
+                                    Command::MoveTo(p) => {
+                                        let x = origin_x + f64::from(p.x);
+                                        let y = origin_y - f64::from(p.y);
+                                        glyph_rect = glyph_rect.include(Vec2::new(x, y));
+                                        verbs.push(PathVerb::MoveTo([x as f32, y as f32]));
+                                    }
+                                    Command::LineTo(p) => {
+                                        let x = origin_x + f64::from(p.x);
+                                        let y = origin_y - f64::from(p.y);
+                                        glyph_rect = glyph_rect.include(Vec2::new(x, y));
+                                        verbs.push(PathVerb::LineTo([x as f32, y as f32]));
+                                    }
+                                    Command::QuadTo(c, p) => {
+                                        let cx = origin_x + f64::from(c.x);
+                                        let cy = origin_y - f64::from(c.y);
+                                        let px = origin_x + f64::from(p.x);
+                                        let py = origin_y - f64::from(p.y);
+                                        glyph_rect = glyph_rect
+                                            .include(Vec2::new(cx, cy))
+                                            .include(Vec2::new(px, py));
+                                        verbs.push(PathVerb::QuadTo(
+                                            [cx as f32, cy as f32],
+                                            [px as f32, py as f32],
+                                        ));
+                                    }
+                                    Command::CurveTo(c1, c2, p) => {
+                                        let c1x = origin_x + f64::from(c1.x);
+                                        let c1y = origin_y - f64::from(c1.y);
+                                        let c2x = origin_x + f64::from(c2.x);
+                                        let c2y = origin_y - f64::from(c2.y);
+                                        let px = origin_x + f64::from(p.x);
+                                        let py = origin_y - f64::from(p.y);
+                                        glyph_rect = glyph_rect
+                                            .include(Vec2::new(c1x, c1y))
+                                            .include(Vec2::new(c2x, c2y))
+                                            .include(Vec2::new(px, py));
+                                        verbs.push(PathVerb::CurveTo(
+                                            [c1x as f32, c1y as f32],
+                                            [c2x as f32, c2y as f32],
+                                            [px as f32, py as f32],
+                                        ));
+                                    }
+                                    Command::Close => {
+                                        verbs.push(PathVerb::Close);
+                                    }
+                                }
+                            }
+
+                            if !verbs.is_empty() {
+                                raw_outlines.push(GlyphOutline { verbs, color_rgba });
+                            }
+                            if !glyph_rect.is_empty() {
+                                span_ink = span_ink.union(glyph_rect);
+                                total_ink = total_ink.union(glyph_rect);
+                                if span.script == ScriptKind::Normal {
+                                    if first_normal_glyph_ink.is_none() {
+                                        first_normal_glyph_ink = Some(glyph_rect);
+                                    }
+                                    last_normal_glyph_ink = Some(glyph_rect);
+                                }
+                            }
+                        }
+
+                        gx += f64::from(glyph.advance);
+                    }
+                    span_advance = span_advance.max(gx - span_start_x);
+                }
+            }
+
+            let ink_width = if span_ink.is_empty() {
+                span_advance
+            } else {
+                (span_ink.max_x - span_ink.min_x).max(0.0)
+            };
+
+            raw_runs.push(DisplayGlyphRun {
+                x: span_start_x as f32,
+                y: line_baseline_y as f32,
+                font_size_pt: span_size as f32,
+                color_rgba,
+                font_family: wire_family,
+                bold: span.bold,
+                italic: span.italic,
+                text: line_text.to_owned(),
+                ink_width_pt: ink_width as f32,
+            });
+
+            pen_x += span_advance;
+        }
     }
 
     if total_ink.is_empty() {
@@ -494,4 +529,351 @@ pub fn shape_label(
         outlines: raw_outlines,
         tight_ink_box: total_ink.translate(shift),
     }
+}
+
+/// Paragraph style for [`shape_rich_text`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RichTextStyle {
+    pub face: FontFace,
+    pub size_pt: f64,
+    /// Default ink for runs without an explicit `color`.
+    pub color_rgba: u32,
+    pub align: TextAlign,
+    /// Baseline-to-baseline distance as a multiple of `size_pt`.
+    pub line_height: f64,
+    /// Forces every run bold (badge labels, panel letters).
+    pub force_bold: bool,
+}
+
+impl RichTextStyle {
+    /// Arimo, black, left aligned, `1.25` line height.
+    #[must_use]
+    pub const fn arimo(size_pt: f64) -> Self {
+        Self {
+            face: FontFace::Arimo,
+            size_pt,
+            color_rgba: 0x0000_00FF,
+            align: TextAlign::Left,
+            line_height: 1.25,
+            force_bold: false,
+        }
+    }
+}
+
+/// Cap height of the bundled sans faces as a fraction of the font size (Arimo ~ 0.716 em).
+pub const CAP_HEIGHT_EM: f64 = 0.716;
+
+/// Shaped multi-run scientific paragraph in a local frame: `x = 0` is the alignment anchor
+/// (left edge, center, or right edge) and `y = 0` is the first line's baseline (`pt`, y-down).
+#[derive(Clone, Debug)]
+pub struct ShapedRichText {
+    pub glyph_runs: Vec<DisplayGlyphRun>,
+    pub outlines: Vec<GlyphOutline>,
+    /// Exact tight-ink bounds of every glyph outline (empty for whitespace-only text).
+    pub ink: Rect,
+    /// Typographic box spanning advance widths horizontally and from the first line's cap
+    /// height to the last line's baseline vertically (stable optical centering box).
+    pub cap_box: Rect,
+}
+
+impl ShapedRichText {
+    /// Translates all runs, outlines, and boxes by `d`.
+    pub fn translate(&mut self, d: Vec2) {
+        let (dx, dy) = (d.x as f32, d.y as f32);
+        for run in &mut self.glyph_runs {
+            run.x += dx;
+            run.y += dy;
+        }
+        for outline in &mut self.outlines {
+            translate_outline(outline, dx, dy);
+        }
+        if !self.ink.is_empty() {
+            self.ink = self.ink.translate(d);
+        }
+        if !self.cap_box.is_empty() {
+            self.cap_box = self.cap_box.translate(d);
+        }
+    }
+
+    /// Optical box used for placement: the cap box, falling back to ink.
+    #[must_use]
+    pub fn placement_box(&self) -> Rect {
+        if self.cap_box.is_empty() {
+            self.ink
+        } else {
+            self.cap_box
+        }
+    }
+
+    /// Union of ink and cap boxes (for hit targets and page bounds).
+    #[must_use]
+    pub fn extent(&self) -> Rect {
+        self.ink.union(self.cap_box)
+    }
+}
+
+fn translate_outline(outline: &mut GlyphOutline, dx: f32, dy: f32) {
+    for verb in &mut outline.verbs {
+        match verb {
+            PathVerb::MoveTo(p) | PathVerb::LineTo(p) => {
+                p[0] += dx;
+                p[1] += dy;
+            }
+            PathVerb::QuadTo(c, p) => {
+                c[0] += dx;
+                c[1] += dy;
+                p[0] += dx;
+                p[1] += dy;
+            }
+            PathVerb::CurveTo(c1, c2, p) => {
+                c1[0] += dx;
+                c1[1] += dy;
+                c2[0] += dx;
+                c2[1] += dy;
+                p[0] += dx;
+                p[1] += dy;
+            }
+            PathVerb::Close => {}
+        }
+    }
+}
+
+/// One shaped single-style span.
+struct ShapedSpan {
+    run: DisplayGlyphRun,
+    outlines: Vec<GlyphOutline>,
+    ink: Rect,
+    advance: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_single_span(
+    fonts: &mut FontRegistry,
+    layout_cx: &mut LayoutContext<()>,
+    scale_cx: &mut ScaleContext,
+    text: &str,
+    face: FontFace,
+    size_pt: f64,
+    bold: bool,
+    italic: bool,
+    pen_x: f64,
+    baseline_y: f64,
+    color_rgba: u32,
+) -> ShapedSpan {
+    let resolved_face = fonts.resolve_face(face);
+    let family_name = resolved_face.family_name();
+    let family_stack = font_family_stack(family_name);
+    let mut builder = layout_cx.ranged_builder(&mut fonts.font_cx, text, 1.0, false);
+    builder.push_default(StyleProperty::FontFamily(FontFamily::List(Cow::Borrowed(
+        &family_stack,
+    ))));
+    builder.push_default(StyleProperty::FontSize(size_pt as f32));
+    builder.push_default(StyleProperty::FontWeight(if bold {
+        ParleyWeight::BOLD
+    } else {
+        ParleyWeight::NORMAL
+    }));
+    builder.push_default(StyleProperty::FontStyle(if italic {
+        FontStyle::Italic
+    } else {
+        FontStyle::Normal
+    }));
+    let mut layout: Layout<()> = builder.build(text);
+    layout.break_all_lines(None);
+
+    let mut outlines = Vec::new();
+    let mut ink = Rect::empty();
+    let mut advance = 0.0_f64;
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let run = glyph_run.run();
+            let font_data = run.font().data.as_ref();
+            let font_index = run.font().index as usize;
+            let font_size = run.font_size();
+            let mut scaler = FontRef::from_index(font_data, font_index)
+                .map(|fref| scale_cx.builder(fref).size(font_size).hint(false).build());
+            let mut gx = pen_x + f64::from(glyph_run.offset());
+            for glyph in glyph_run.glyphs() {
+                let ox = gx + f64::from(glyph.x);
+                let oy = baseline_y + f64::from(glyph.y);
+                if let Some(ref mut sc) = scaler
+                    && let Some(outline) = sc.scale_outline(glyph.id as u16)
+                {
+                    let mut verbs = Vec::new();
+                    let mut glyph_rect = Rect::empty();
+                    let map = |x: f32, y: f32, r: &mut Rect| -> [f32; 2] {
+                        let px = ox + f64::from(x);
+                        let py = oy - f64::from(y);
+                        *r = r.include(Vec2::new(px, py));
+                        [px as f32, py as f32]
+                    };
+                    for cmd in outline.path().commands() {
+                        match cmd {
+                            Command::MoveTo(p) => {
+                                verbs.push(PathVerb::MoveTo(map(p.x, p.y, &mut glyph_rect)));
+                            }
+                            Command::LineTo(p) => {
+                                verbs.push(PathVerb::LineTo(map(p.x, p.y, &mut glyph_rect)));
+                            }
+                            Command::QuadTo(c, p) => {
+                                let c = map(c.x, c.y, &mut glyph_rect);
+                                let p = map(p.x, p.y, &mut glyph_rect);
+                                verbs.push(PathVerb::QuadTo(c, p));
+                            }
+                            Command::CurveTo(c1, c2, p) => {
+                                let c1 = map(c1.x, c1.y, &mut glyph_rect);
+                                let c2 = map(c2.x, c2.y, &mut glyph_rect);
+                                let p = map(p.x, p.y, &mut glyph_rect);
+                                verbs.push(PathVerb::CurveTo(c1, c2, p));
+                            }
+                            Command::Close => verbs.push(PathVerb::Close),
+                        }
+                    }
+                    if !verbs.is_empty() {
+                        outlines.push(GlyphOutline { verbs, color_rgba });
+                    }
+                    if !glyph_rect.is_empty() {
+                        ink = ink.union(glyph_rect);
+                    }
+                }
+                gx += f64::from(glyph.advance);
+            }
+            advance = advance.max(gx - pen_x);
+        }
+    }
+    let ink_width = if ink.is_empty() {
+        advance
+    } else {
+        (ink.max_x - ink.min_x).max(0.0)
+    };
+    ShapedSpan {
+        run: DisplayGlyphRun {
+            x: pen_x as f32,
+            y: baseline_y as f32,
+            font_size_pt: size_pt as f32,
+            color_rgba,
+            font_family: font_face_to_wire_id(resolved_face),
+            bold,
+            italic,
+            text: text.to_owned(),
+            ink_width_pt: ink_width as f32,
+        },
+        outlines,
+        ink,
+        advance,
+    }
+}
+
+/// Shapes multi-run [`RichText`] (per-run bold / italic / color / sub / super, `\n` line breaks,
+/// left / center / right alignment) with `parley` + `fontique` + `swash` into outlined glyphs.
+///
+/// Sub- and superscripts use `0.72x` size with the same baseline shifts as atom labels.
+pub fn shape_rich_text(
+    fonts: &mut FontRegistry,
+    layout_cx: &mut LayoutContext<()>,
+    scale_cx: &mut ScaleContext,
+    text: &RichText,
+    style: &RichTextStyle,
+) -> ShapedRichText {
+    let size = style.size_pt.max(0.5);
+    let line_step = size * style.line_height.max(0.5);
+
+    // Strip '\r' (CRLF / stray CR) and split runs into lines on '\n' while preserving per-run style.
+    let cleaned_runs: Vec<(&RichRun, Cow<'_, str>)> = text
+        .runs
+        .iter()
+        .map(|run| {
+            if run.text.contains('\r') {
+                (run, Cow::Owned(run.text.replace('\r', "")))
+            } else {
+                (run, Cow::Borrowed(run.text.as_str()))
+            }
+        })
+        .collect();
+    let mut lines: Vec<Vec<(&RichRun, &str)>> = vec![Vec::new()];
+    for (run, cleaned) in &cleaned_runs {
+        let mut first = true;
+        for piece in cleaned.as_ref().split('\n') {
+            if !first {
+                lines.push(Vec::new());
+            }
+            first = false;
+            if !piece.is_empty() {
+                lines.last_mut().expect("non-empty").push((*run, piece));
+            }
+        }
+    }
+
+    let mut out = ShapedRichText {
+        glyph_runs: Vec::new(),
+        outlines: Vec::new(),
+        ink: Rect::empty(),
+        cap_box: Rect::empty(),
+    };
+    let n_lines = lines.len();
+    for (li, line) in lines.iter().enumerate() {
+        let baseline = li as f64 * line_step;
+        let mut pen_x = 0.0_f64;
+        let mut line_runs = Vec::new();
+        let mut line_outlines = Vec::new();
+        let mut line_ink = Rect::empty();
+        for &(run, piece) in line {
+            let (run_size, dy) = match run.script {
+                TextScript::Normal => (size, 0.0),
+                TextScript::Sub => (size * 0.72, size * 0.24),
+                TextScript::Super => (size * 0.72, -size * 0.36),
+            };
+            let color = run
+                .color
+                .as_deref()
+                .and_then(crate::color::parse_hex_rgba)
+                .unwrap_or(style.color_rgba);
+            let shaped = shape_single_span(
+                fonts,
+                layout_cx,
+                scale_cx,
+                piece,
+                style.face,
+                run_size,
+                run.bold || style.force_bold,
+                run.italic,
+                pen_x,
+                baseline + dy,
+                color,
+            );
+            pen_x += shaped.advance;
+            line_ink = line_ink.union(shaped.ink);
+            line_runs.push(shaped.run);
+            line_outlines.extend(shaped.outlines);
+        }
+        let shift = match style.align {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => -pen_x * 0.5,
+            TextAlign::Right => -pen_x,
+        };
+        let (sx, sy) = (shift as f32, 0.0_f32);
+        for run in &mut line_runs {
+            run.x += sx;
+        }
+        for o in &mut line_outlines {
+            translate_outline(o, sx, sy);
+        }
+        if !line_ink.is_empty() {
+            out.ink = out.ink.union(line_ink.translate(Vec2::new(shift, 0.0)));
+        }
+        if pen_x > 0.0 || n_lines == 1 {
+            out.cap_box = out.cap_box.union(Rect::new(
+                shift,
+                baseline - size * CAP_HEIGHT_EM,
+                shift + pen_x,
+                baseline,
+            ));
+        }
+        out.glyph_runs.extend(line_runs);
+        out.outlines.extend(line_outlines);
+    }
+    out
 }

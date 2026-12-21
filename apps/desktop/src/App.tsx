@@ -1,9 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { DrawCanvas, type DrawCanvasHandle, type DrawSelection, type DrawToolId } from "./canvas/DrawCanvas";
+import {
+  DrawCanvas,
+  EMPTY_DRAW_SELECTION,
+  fromSchemeSelection,
+  selectionCount,
+  toSchemeSelection,
+  type DrawCanvasHandle,
+  type DrawSelection,
+  type DrawToolId,
+} from "./canvas/DrawCanvas";
 import { SpectraCanvas, type SpectraState } from "./canvas/SpectraCanvas";
 import type { SchedulerTelemetry } from "./canvas/scheduler";
+import { AiAssistantDrawer } from "./components/AiAssistantDrawer";
 import { AssignPreview } from "./components/AssignPreview";
 import { CommandPalette } from "./components/CommandPalette";
 import { DrawInspector } from "./components/DrawInspector";
@@ -13,9 +23,11 @@ import { StatusBar } from "./components/StatusBar";
 import { StudyTree, type SampleStructure } from "./components/StudyTree";
 import { TitleBar, type AppMode } from "./components/TitleBar";
 import { Toasts, type ToastItem, type ToastKind } from "./components/Toasts";
-import { dispatchKeyEvent } from "./data/keymaps";
+import { UpdateModal, readAutoCheckUpdates } from "./components/UpdateModal";
+import { dispatchKeyEvent, isEditableElement } from "./data/keymaps";
 import type { StyleSheetId } from "./data/styles";
 import {
+  appCheckUpdate,
   applyDrawAction,
   applyDrawEdit,
   copyToClipboard,
@@ -34,13 +46,20 @@ import {
   openStudyDialog,
   openStudyDocument,
   pickBrukerDialog,
+  fetchSceneJson,
   refreshProperties,
   renameCompound,
   runAutoPhase,
   saveStudyDialog,
+  schemeAlign,
+  schemeCopySelection,
+  schemeInsertTemplate,
   selectCompound,
   setActiveStyle,
   updateSpectraRecipe,
+  SCHEME_TEMPLATES,
+  type AlignMode,
+  type ArrowKind,
   type BondPreset,
   type BrukerExperiment,
   type BrukerImport,
@@ -53,8 +72,14 @@ import {
   type ExportFormat,
   type RingKind,
   type RuntimeStatus,
+  type SceneJson,
+  type SchemeTemplateInfo,
+  type ShapeTool,
   type SpectraLoadedDto,
+  type StampKind,
   type StudyState,
+  type StylePatch,
+  type UpdateInfo,
 } from "./ipc/client";
 import type { DecodedDisplayScene, DecodedHitEntry } from "./ipc/wire";
 import {
@@ -74,6 +99,9 @@ const SAMPLE_STRUCTURES: readonly SampleStructure[] = [
   { label: "Paracetamol", smiles: "CC(=O)Nc1ccc(O)cc1" },
   { label: "Naphthalene", smiles: "c1ccc2ccccc2c1" },
 ];
+
+/** Shown until `get_runtime_status` reports the real `CARGO_PKG_VERSION`. */
+const APP_VERSION_FALLBACK = "0.2.0";
 
 const INITIAL_PROPERTIES: CompoundPropertiesDto = {
   compound_id: "cmpd_001",
@@ -104,6 +132,7 @@ const INITIAL_SPECTRA_STATE: SpectraState = {
   arplsLog10Lambda: 6.0,
   solventName: "CDCl₃",
   solventRefPpm: 7.26,
+  solventRefMatched: true,
   nucleus: "1H",
   spectrometerMhz: 400.13,
   pulprog: "zg30",
@@ -125,7 +154,24 @@ const IDLE_TELEMETRY: SchedulerTelemetry = {
   totalFrames: 0,
 };
 
-const EMPTY_SELECTION: DrawSelection = { atoms: [], bonds: [] };
+const EMPTY_SELECTION: DrawSelection = EMPTY_DRAW_SELECTION;
+/** Edits after which the current selection stays live (move, restyle, align, ring shading). */
+const KEEP_SELECTION_OPS = new Set<DrawOp["op"]>([
+  "move_atoms",
+  "move_selection",
+  "set_style",
+  "align_selection",
+  "shade_ring",
+]);
+/** Edits whose freshly created objects become the new selection (duplicates, pastes, new scheme objects). */
+const SELECT_CREATED_OPS = new Set<DrawOp["op"]>([
+  "duplicate_selection",
+  "paste_fragment",
+  "add_arrow",
+  "add_text_box",
+  "add_shape",
+  "add_stamp",
+]);
 const STUDY_EXTENSIONS = /\.(chem|chemz)$/i;
 
 function errorText(err: unknown): string {
@@ -142,6 +188,7 @@ function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: SpectraState): S
     pulprog: loaded.pulprog,
     solventName: loaded.solvent || prev.solventName,
     solventRefPpm: loaded.solvent_ref_ppm,
+    solventRefMatched: loaded.solvent_ref_matched,
     digmod: loaded.digmod,
     baseoptAlreadyShifted: loaded.baseopt_already_shifted,
     autoPhaseMethod: loaded.auto_phase_method,
@@ -168,6 +215,9 @@ export const App: React.FC = () => {
   const [showStudyTree, setShowStudyTree] = useState<boolean>(true);
   const [showInspector, setShowInspector] = useState<boolean>(true);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  const [aiOpen, setAiOpen] = useState<boolean>(false);
+  const [updateOpen, setUpdateOpen] = useState<boolean>(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
 
   const [themePreference, setThemePreference] = useState<ThemePreference>(readThemePreference);
   const [theme, setTheme] = useState<ResolvedTheme>(() => resolveTheme(readThemePreference()));
@@ -176,6 +226,11 @@ export const App: React.FC = () => {
   const [activeTool, setActiveTool] = useState<DrawToolId>("bond");
   const [bondPreset, setBondPreset] = useState<BondPreset>("single");
   const [ringKind, setRingKind] = useState<RingKind>("benzene");
+  const [arrowKind, setArrowKind] = useState<ArrowKind>("straight");
+  const [shapeTool, setShapeTool] = useState<ShapeTool>("callout_box");
+  const [stampKind, setStampKind] = useState<StampKind>("photo_cat_cycle");
+  const [sceneJson, setSceneJson] = useState<SceneJson | null>(null);
+  const pasteCountRef = useRef<number>(0);
   const [activeCopyProfile, setActiveCopyProfile] = useState<CopyProfileId>("universal_mac_pdf14");
   const [spacePanHeld, setSpacePanHeld] = useState<boolean>(false);
   const [selection, setSelection] = useState<DrawSelection>(EMPTY_SELECTION);
@@ -207,6 +262,9 @@ export const App: React.FC = () => {
   const activeStyleRef = useRef<StyleSheetId>(activeStyleId);
   activeStyleRef.current = activeStyleId;
   const editSeqRef = useRef<number>(0);
+  const sceneSeqRef = useRef<number>(0);
+  const spacePanHeldRef = useRef<boolean>(false);
+  const spacePanDraggedRef = useRef<boolean>(false);
   const toastSeqRef = useRef<number>(0);
   const autoLoadedRef = useRef<boolean>(false);
 
@@ -246,14 +304,26 @@ export const App: React.FC = () => {
 
   // ------------------------------------------------------------------ scene + study
   const refreshScene = useCallback(async (styleId?: StyleSheetId) => {
-    const { scene: decoded, ipcMs } = await fetchDisplaySceneBinary(styleId ?? activeStyleRef.current);
+    sceneSeqRef.current += 1;
+    const seq = sceneSeqRef.current;
+    const [{ scene: decoded, ipcMs }, json] = await Promise.all([
+      fetchDisplaySceneBinary(styleId ?? activeStyleRef.current),
+      fetchSceneJson(),
+    ]);
+    if (seq !== sceneSeqRef.current) return;
     setScene(decoded);
+    setSceneJson(json);
     setRustIpcMs(ipcMs);
   }, []);
 
   const applyStudy = useCallback((next: StudyState) => {
     setStudy(next);
     setProperties(next.properties);
+    const sid = next.properties.active_style_id;
+    if (sid && sid !== activeStyleRef.current) {
+      setActiveStyleId(sid);
+      activeStyleRef.current = sid;
+    }
     const active = next.compounds.find((c) => c.active);
     if (active) setAtomCount(active.atoms);
   }, []);
@@ -289,9 +359,44 @@ export const App: React.FC = () => {
     if (isTauriRuntime()) scheduleRdkitRefresh();
   }, [applyStudy, refreshScene, scheduleRdkitRefresh]);
 
+  const appVersion = runtimeStatus?.version ?? APP_VERSION_FALLBACK;
+  const appVersionRef = useRef<string>(appVersion);
+  appVersionRef.current = appVersion;
+
+  // Silent launch-time update check: a no-op when disabled, offline, private, or failing.
+  useEffect(() => {
+    if (!isTauriRuntime() || !readAutoCheckUpdates()) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void appCheckUpdate(appVersionRef.current)
+        .then((info) => {
+          if (!cancelled && info.update_available === true) setUpdateInfo(info);
+        })
+        .catch(() => undefined);
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  const openUpdates = useCallback(() => {
+    setUpdateOpen(true);
+    void appCheckUpdate(appVersionRef.current).then(setUpdateInfo).catch(() => undefined);
+  }, []);
+
   const afterEdit = useCallback(
     async (receipt: EditReceipt) => {
+      if (!receipt.ok) {
+        setStatusMessage(receipt.message);
+        return;
+      }
       editSeqRef.current += 1;
+      const sid = receipt.properties.active_style_id;
+      if (sid && sid !== activeStyleRef.current) {
+        setActiveStyleId(sid);
+        activeStyleRef.current = sid;
+      }
       setProperties(receipt.properties);
       setAtomCount(receipt.atoms);
       setStatusMessage(receipt.message);
@@ -304,14 +409,98 @@ export const App: React.FC = () => {
     async (op: DrawOp) => {
       try {
         const receipt = await applyDrawEdit(op);
-        drawRef.current?.clearSelection();
+        if (!KEEP_SELECTION_OPS.has(op.op)) drawRef.current?.clearSelection();
         await afterEdit(receipt);
+        if (SELECT_CREATED_OPS.has(op.op) && receipt.created) {
+          drawRef.current?.setSelection(fromSchemeSelection(receipt.created));
+        }
       } catch (err) {
         toast("error", errorText(err));
       }
     },
     [afterEdit, toast],
   );
+
+  const currentSelection = useCallback(
+    (): DrawSelection => drawRef.current?.getSelection() ?? selectionRef.current,
+    [],
+  );
+
+  const styleSelection = useCallback(
+    async (patch: StylePatch) => {
+      const sel = currentSelection();
+      if (selectionCount(sel) === 0) {
+        toast("info", "Select an atom, bond, arrow, text box, frame or stamp first");
+        return;
+      }
+      await runEdit({ op: "set_style", selection: toSchemeSelection(sel), patch });
+    },
+    [currentSelection, runEdit, toast],
+  );
+
+  const shadeRing = useCallback(
+    async (fillHex: string) => {
+      const sel = currentSelection();
+      const bond = sel.bonds[0];
+      const atom = sel.atoms[0];
+      if (!bond && !atom) {
+        toast("info", "Select an atom or bond inside a ring");
+        return;
+      }
+      await runEdit(bond ? { op: "shade_ring", bond_id: bond, fill_hex: fillHex } : { op: "shade_ring", atom_id: atom, fill_hex: fillHex });
+    },
+    [currentSelection, runEdit, toast],
+  );
+
+  const alignSelection = useCallback(
+    async (mode: AlignMode) => {
+      try {
+        const receipt = await schemeAlign(toSchemeSelection(currentSelection()), mode);
+        await afterEdit(receipt);
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [afterEdit, currentSelection, toast],
+  );
+
+  const duplicateSelection = useCallback(async () => {
+    const sel = currentSelection();
+    if (selectionCount(sel) === 0) {
+      toast("info", "Nothing selected · double-click a molecule, then ⌘D");
+      return;
+    }
+    const off = 14.4;
+    await runEdit({ op: "duplicate_selection", selection: toSchemeSelection(sel), dx: off, dy: off });
+  }, [currentSelection, runEdit, toast]);
+
+  /** ⌘C also keeps the selection in the in-app canvas clipboard (⌘V pastes it with fresh ids). */
+  const copySelectionToCanvas = useCallback(async () => {
+    const sel = currentSelection();
+    if (selectionCount(sel) === 0) return;
+    try {
+      await schemeCopySelection(toSchemeSelection(sel));
+      pasteCountRef.current = 0;
+    } catch {
+      // Non-fatal: vector copy already ran.
+    }
+  }, [currentSelection]);
+
+  const pasteCanvasFragment = useCallback(async () => {
+    const nextCount = pasteCountRef.current + 1;
+    const off = 14.4 * nextCount;
+    try {
+      const receipt = await applyDrawEdit({ op: "paste_fragment", dx: off, dy: off });
+      pasteCountRef.current = nextCount;
+      drawRef.current?.clearSelection();
+      await afterEdit(receipt);
+      if (receipt.created) {
+        drawRef.current?.setSelection(fromSchemeSelection(receipt.created));
+      }
+    } catch (err) {
+      toast("error", errorText(err));
+    }
+  }, [afterEdit, toast]);
 
   const runAction = useCallback(
     async (action: string, targetId?: string, okToast?: string) => {
@@ -328,11 +517,19 @@ export const App: React.FC = () => {
 
   const deleteSelection = useCallback(async () => {
     const sel = drawRef.current?.getSelection() ?? selectionRef.current;
-    if (sel.atoms.length === 0 && sel.bonds.length === 0) {
+    if (selectionCount(sel) === 0) {
       toast("info", "Nothing selected · ⌘A selects everything");
       return;
     }
-    await runEdit({ op: "delete_selection", atom_ids: [...sel.atoms], bond_ids: [...sel.bonds] });
+    await runEdit({
+      op: "delete_selection",
+      atom_ids: [...sel.atoms],
+      bond_ids: [...sel.bonds],
+      arrow_ids: [...sel.arrows],
+      text_ids: [...sel.texts],
+      shape_ids: [...sel.shapes],
+      stamp_ids: [...sel.stamps],
+    });
     setSelection(EMPTY_SELECTION);
   }, [runEdit, toast]);
 
@@ -366,7 +563,10 @@ export const App: React.FC = () => {
       try {
         const nextProps = await loadSmiles(smiles);
         setProperties(nextProps);
+        drawRef.current?.clearSelection();
+        setSelection(EMPTY_SELECTION);
         await syncAfterChange();
+        drawRef.current?.fitCamera();
         toast("ok", `Loaded ${nextProps.formula} · 2D coordinates by CoordGen`);
       } catch (err) {
         toast("error", `SMILES not loaded: ${errorText(err)}`);
@@ -380,10 +580,12 @@ export const App: React.FC = () => {
     async (fn: () => Promise<StudyState>, okText: (s: StudyState) => string) => {
       try {
         const next = await fn();
+        pasteCountRef.current = 0;
         applyStudy(next);
         drawRef.current?.clearSelection();
         setSelection(EMPTY_SELECTION);
         await refreshScene();
+        drawRef.current?.fitCamera();
         scheduleRdkitRefresh();
         toast("ok", okText(next));
       } catch (err) {
@@ -437,16 +639,46 @@ export const App: React.FC = () => {
   const handleInsertSample = useCallback(
     async (sample: SampleStructure) => {
       setActiveMode("draw");
+      let createdId: string | null = null;
       try {
         const created = await newCompound();
-        const activeId = created.active_id;
+        createdId = created.active_id;
         await loadSmiles(sample.smiles);
-        const renamed = await renameCompound(activeId, sample.label);
+        const renamed = await renameCompound(createdId, sample.label);
         applyStudy(renamed);
         drawRef.current?.clearSelection();
         await refreshScene();
+        drawRef.current?.fitCamera();
         scheduleRdkitRefresh();
         toast("ok", `Added ${sample.label} as a new compound`);
+      } catch (err) {
+        if (createdId) {
+          void deleteCompound(createdId)
+            .then((st) => {
+              applyStudy(st);
+              return refreshScene();
+            })
+            .catch(() => undefined);
+        }
+        toast("error", errorText(err));
+      }
+    },
+    [applyStudy, refreshScene, scheduleRdkitRefresh, toast],
+  );
+
+  const handleInsertScheme = useCallback(
+    async (templateId: SchemeTemplateInfo["id"]) => {
+      setActiveMode("draw");
+      const info = SCHEME_TEMPLATES.find((t) => t.id === templateId);
+      try {
+        const st = await schemeInsertTemplate(templateId);
+        applyStudy(st);
+        drawRef.current?.clearSelection();
+        await refreshScene();
+        drawRef.current?.fitCamera();
+        scheduleRdkitRefresh();
+        setActiveTool("select");
+        toast("ok", `Inserted ${info?.label ?? templateId} scheme · after ${info?.citation ?? ""}`);
       } catch (err) {
         toast("error", errorText(err));
       }
@@ -487,6 +719,7 @@ export const App: React.FC = () => {
       setActiveMode("draw");
       drawRef.current?.clearSelection();
       await refreshScene();
+      drawRef.current?.fitCamera();
       scheduleRdkitRefresh();
       toast("ok", outcome.message);
     } catch (err) {
@@ -680,16 +913,24 @@ export const App: React.FC = () => {
         ...prev,
         solventName: updated.solvent || prev.solventName,
         solventRefPpm: updated.solvent_ref_ppm,
+        solventRefMatched: updated.solvent_ref_matched,
         ppmLeft: updated.ppm_left,
         ppmRight: updated.ppm_right,
         fullPpmLeft: updated.ppm_left,
         fullPpmRight: updated.ppm_right,
         recipeVersion: prev.recipeVersion + 1,
       }));
-      toast("ok", `Lock-Ref: ${updated.solvent || "solvent"} → ${updated.solvent_ref_ppm.toFixed(2)} ppm`);
+      if (updated.solvent_ref_matched && updated.solvent_ref_ppm != null) {
+        toast("ok", `Lock-Ref: ${updated.solvent || "solvent"} → ${updated.solvent_ref_ppm.toFixed(2)} ppm`);
+      } else {
+        toast(
+          "info",
+          `Lock-Ref: no reference peak locked for ${updated.solvent || "solvent"} (${updated.nucleus})`,
+        );
+      }
       return;
     }
-    setSpectra((prev) => ({ ...prev, solventName: "CDCl₃", solventRefPpm: 7.26, pivotPpm: 7.26 }));
+    setSpectra((prev) => ({ ...prev, solventName: "CDCl₃", solventRefPpm: 7.26, solventRefMatched: true, pivotPpm: 7.26 }));
     setStatusMessage("Lock-Ref: CDCl₃ → 7.26 ppm (preview)");
   }, [toast]);
 
@@ -709,6 +950,9 @@ export const App: React.FC = () => {
     setActiveTool(sel.tool);
     if (sel.bondPreset) setBondPreset(sel.bondPreset);
     if (sel.ringKind) setRingKind(sel.ringKind);
+    if (sel.arrowKind) setArrowKind(sel.arrowKind);
+    if (sel.shapeTool) setShapeTool(sel.shapeTool);
+    if (sel.stampKind) setStampKind(sel.stampKind);
   }, []);
 
   // ------------------------------------------------------------------ action router
@@ -727,6 +971,12 @@ export const App: React.FC = () => {
         case "ui.command_palette":
           setPaletteOpen((v) => !v);
           return;
+        case "ui.toggle_ai":
+          setAiOpen((v) => !v);
+          return;
+        case "ui.check_updates":
+          openUpdates();
+          return;
         case "view.print_preview_lock":
           setPrintPreviewLock((v) => !v);
           return;
@@ -741,6 +991,22 @@ export const App: React.FC = () => {
           return;
         case "clipboard.copy_vector":
           await handleCopyProfile("universal_mac_pdf14");
+          if (activeMode === "draw") await copySelectionToCanvas();
+          return;
+        case "clipboard.smart_paste":
+          if (activeMode === "draw") await pasteCanvasFragment();
+          return;
+        case "draw.duplicate":
+          await duplicateSelection();
+          return;
+        case "tool.reaction_arrows":
+          selectTool({ tool: "arrow" });
+          return;
+        case "tool.symbols":
+          selectTool({ tool: "stamp" });
+          return;
+        case "tool.brackets":
+          selectTool({ tool: "shape" });
           return;
         case "clipboard.copy_ms_office_svg_first":
           await handleCopyProfile("ms_office_svg_first");
@@ -815,13 +1081,21 @@ export const App: React.FC = () => {
           await runAction("structure.cleanup_2d", undefined, "Clean 2D applied · ⌘Z to undo");
           return;
         case "spectra.phase_hud":
-          setSpectra((p) => ({ ...p, activeHud: p.activeHud === "phase" ? "none" : "phase" }));
+          setSpectra((p) => ({
+            ...p,
+            activeHud: p.activeHud === "phase" ? "none" : "phase",
+            boxZoomActive: false,
+          }));
           return;
         case "spectra.auto_phase":
           await handleAutoPhase();
           return;
         case "spectra.baseline_hud":
-          setSpectra((p) => ({ ...p, activeHud: p.activeHud === "baseline" ? "none" : "baseline" }));
+          setSpectra((p) => ({
+            ...p,
+            activeHud: p.activeHud === "baseline" ? "none" : "baseline",
+            boxZoomActive: false,
+          }));
           return;
         case "spectra.solvent_lock_ref":
           await handleSolventLockRef();
@@ -833,14 +1107,20 @@ export const App: React.FC = () => {
           setSpectra((p) => ({ ...p, yScale: 1.0 }));
           return;
         case "spectra.box_zoom":
-          setSpectra((p) => ({ ...p, boxZoomActive: !p.boxZoomActive }));
+          setSpectra((p) => ({
+            ...p,
+            boxZoomActive: !p.boxZoomActive,
+            ...(p.boxZoomActive ? {} : { activeHud: "none" }),
+          }));
           return;
         case "spectra.zoom_out":
           setSpectra((p) => {
+            const fullSpan = Math.max(0.005, p.fullPpmLeft - p.fullPpmRight);
+            const curSpan = Math.max(0.005, p.ppmLeft - p.ppmRight);
+            const nextSpan = Math.min(fullSpan, curSpan * 1.5);
             const center = 0.5 * (p.ppmLeft + p.ppmRight);
-            const maxSpan = Math.max(18, p.fullPpmLeft - p.fullPpmRight);
-            const nextSpan = Math.min(maxSpan, (p.ppmLeft - p.ppmRight) * 1.5);
-            return { ...p, ppmLeft: center + nextSpan * 0.5, ppmRight: center - nextSpan * 0.5 };
+            const nextLeft = Math.min(p.fullPpmLeft, Math.max(p.fullPpmRight + nextSpan, center + nextSpan * 0.5));
+            return { ...p, ppmLeft: nextLeft, ppmRight: nextLeft - nextSpan };
           });
           return;
         case "spectra.toggle_crosshair":
@@ -855,7 +1135,11 @@ export const App: React.FC = () => {
       }
     },
     [
+      activeMode,
       clearCanvas,
+      copySelectionToCanvas,
+      duplicateSelection,
+      pasteCanvasFragment,
       handleAutoPhase,
       handleCopyProfile,
       handleExport,
@@ -865,6 +1149,7 @@ export const App: React.FC = () => {
       handleSave,
       handleSolventLockRef,
       handleToggleTheme,
+      openUpdates,
       runAction,
       selectTool,
     ],
@@ -877,8 +1162,22 @@ export const App: React.FC = () => {
       const inField =
         target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable === true;
 
-      if (e.code === "Space" && activeMode === "draw" && !e.repeat && !inField) {
-        setSpacePanHeld(true);
+      if (
+        e.code === "Space" &&
+        activeMode === "draw" &&
+        !inField &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        if (!e.repeat) {
+          spacePanDraggedRef.current = false;
+          spacePanHeldRef.current = true;
+          setSpacePanHeld(true);
+        }
+        return;
       }
 
       // A live selection wins over hover: ⌘A then ⌫ / Delete removes everything in one undo step.
@@ -891,7 +1190,7 @@ export const App: React.FC = () => {
         !e.altKey
       ) {
         const sel = drawRef.current?.getSelection() ?? selectionRef.current;
-        if (sel.atoms.length > 0 || sel.bonds.length > 0) {
+        if (selectionCount(sel) > 0) {
           e.preventDefault();
           void deleteSelection();
           return;
@@ -916,16 +1215,35 @@ export const App: React.FC = () => {
     };
 
     const onKeyUp = (e: KeyboardEvent): void => {
-      if (e.code === "Space") setSpacePanHeld(false);
+      if (e.code === "Space") {
+        const wasHeld = spacePanHeldRef.current;
+        const dragged = spacePanDraggedRef.current;
+        spacePanHeldRef.current = false;
+        spacePanDraggedRef.current = false;
+        setSpacePanHeld(false);
+        if (wasHeld && !dragged && activeMode === "draw") {
+          selectTool({ tool: "select" });
+        }
+      }
+    };
+
+    const onBlur = (): void => {
+      if (spacePanHeldRef.current) {
+        spacePanHeldRef.current = false;
+        spacePanDraggedRef.current = false;
+        setSpacePanHeld(false);
+      }
     };
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
     };
-  }, [activeMode, deleteSelection, executeAction]);
+  }, [activeMode, deleteSelection, executeAction, selectTool]);
 
   // ------------------------------------------------------------------ native menu
   const menuRef = useRef<(id: string) => void>(() => undefined);
@@ -946,14 +1264,45 @@ export const App: React.FC = () => {
       case "view.toggle_theme":
         handleToggleTheme(false);
         break;
+      case "edit.undo":
+        if (isEditableElement(document.activeElement)) {
+          document.execCommand("undo");
+        } else {
+          void executeAction("history.undo");
+        }
+        break;
+      case "edit.redo":
+        if (isEditableElement(document.activeElement)) {
+          document.execCommand("redo");
+        } else {
+          void executeAction("history.redo");
+        }
+        break;
+      case "edit.paste":
+        if (isEditableElement(document.activeElement)) {
+          document.execCommand("paste");
+        } else {
+          void executeAction("clipboard.smart_paste");
+        }
+        break;
+      case "edit.select_all":
+        if (isEditableElement(document.activeElement)) {
+          document.execCommand("selectAll");
+        } else {
+          void executeAction("draw.select_all");
+        }
+        break;
       case "edit.copy_universal":
-        void handleCopyProfile("universal_mac_pdf14");
+        void executeAction("clipboard.copy_vector");
         break;
       case "edit.copy_office":
         void handleCopyProfile("ms_office_svg_first");
         break;
       case "edit.copy_smiles":
         void handleCopyProfile("canonical_smiles");
+        break;
+      case "edit.copy_inchikey":
+        void handleCopyProfile("inchikey_text");
         break;
       case "file.new":
         // "New Blank Canvas": clears the active compound (one undo step).
@@ -1006,22 +1355,58 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Native menu (Check for Updates… / AI Assistant & MCP…) + Live MCP Bridge pushes.
+  const liveEventRef = useRef<(kind: "updates" | "ai" | "scene") => void>(() => undefined);
+  liveEventRef.current = (kind): void => {
+    if (kind === "updates") {
+      openUpdates();
+    } else if (kind === "ai") {
+      setAiOpen((v) => !v);
+    } else {
+      setActiveMode("draw");
+      drawRef.current?.clearSelection();
+      void syncAfterChange().then(() => toast("info", "Canvas updated by MCP client · Undo with ⌘Z"));
+    }
+  };
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const subscribe = (event: string, kind: "updates" | "ai" | "scene"): void => {
+      void listen(event, () => liveEventRef.current(kind))
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisteners.push(fn);
+        })
+        .catch(() => undefined);
+    };
+    subscribe("bondsmith://menu-check-updates", "updates");
+    subscribe("bondsmith://menu-toggle-ai", "ai");
+    subscribe("bondsmith://scene-updated", "scene");
+    return () => {
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, []);
+
   // ------------------------------------------------------------------ app-wide Finder drag-and-drop
   const dropRef = useRef<(paths: readonly string[]) => void>(() => undefined);
   dropRef.current = (paths: readonly string[]): void => {
-    const first = paths[0];
-    if (!first) return;
-    if (STUDY_EXTENSIONS.test(first)) {
+    if (paths.length === 0) return;
+    const studyPath = paths.find((p) => STUDY_EXTENSIONS.test(p));
+    if (studyPath) {
       void (async () => {
         try {
-          await openStudyDocument(first);
+          await openStudyDocument(studyPath);
           const st = await getStudyState();
           if (st) applyStudy(st);
           setActiveMode("draw");
           drawRef.current?.clearSelection();
           await refreshScene();
+          drawRef.current?.fitCamera();
           scheduleRdkitRefresh();
-          toast("ok", `Opened ${first.split("/").pop() ?? first}`);
+          toast("ok", `Opened ${studyPath.split("/").pop() ?? studyPath}`);
         } catch (err) {
           toast("error", `Open failed: ${errorText(err)}`);
         }
@@ -1029,7 +1414,29 @@ export const App: React.FC = () => {
       return;
     }
     toast("info", "Importing NMR data…");
-    void handleImportPath(first);
+    void (async () => {
+      const collected: BrukerExperiment[] = [];
+      let lastImported: BrukerImport | null = null;
+      for (const p of paths) {
+        try {
+          const imp = await importBrukerPath(p);
+          lastImported = imp;
+          for (const exp of imp.experiments ?? []) {
+            if (!collected.some((c) => c.path === exp.path)) collected.push(exp);
+          }
+        } catch (err) {
+          if (paths.length === 1) {
+            toast("error", errorText(err));
+            return;
+          }
+        }
+      }
+      if (lastImported) {
+        applyImport({ ...lastImported, experiments: collected.length > 0 ? collected : lastImported.experiments });
+      } else {
+        toast("error", "No supported NMR experiment found in dropped files");
+      }
+    })();
   };
 
   useEffect(() => {
@@ -1083,6 +1490,10 @@ export const App: React.FC = () => {
         onOpen={() => void handleOpen()}
         onSave={() => void handleSave(false)}
         onClearCanvas={() => void clearCanvas()}
+        aiOpen={aiOpen}
+        onToggleAi={() => setAiOpen((v) => !v)}
+        updateVersion={updateInfo?.update_available === true ? updateInfo.latest_version : null}
+        onOpenUpdate={openUpdates}
       />
 
       <main className="workspace-body">
@@ -1097,6 +1508,7 @@ export const App: React.FC = () => {
             onDuplicateCompound={handleDuplicateCompound}
             onDeleteCompound={handleDeleteCompound}
             onInsertSample={(s) => void handleInsertSample(s)}
+            onInsertScheme={(id) => void handleInsertScheme(id)}
           />
         )}
 
@@ -1117,6 +1529,9 @@ export const App: React.FC = () => {
                 activeTool={activeTool}
                 bondPreset={bondPreset}
                 ringKind={ringKind}
+                arrowKind={arrowKind}
+                shapeTool={shapeTool}
+                stampKind={stampKind}
                 onSelectTool={selectTool}
               />
               <DrawCanvas
@@ -1126,6 +1541,10 @@ export const App: React.FC = () => {
                 activeTool={activeTool}
                 bondPreset={bondPreset}
                 ringKind={ringKind}
+                arrowKind={arrowKind}
+                shapeTool={shapeTool}
+                stampKind={stampKind}
+                sceneJson={sceneJson}
                 printPreviewLock={printPreviewLock}
                 spacePanHeld={spacePanHeld}
                 theme={theme}
@@ -1136,6 +1555,10 @@ export const App: React.FC = () => {
                 onTelemetry={setTelemetry}
                 onEdit={(op) => void runEdit(op)}
                 onSelectionChange={setSelection}
+                onHint={setStatusMessage}
+                onSpacePanUsed={() => {
+                  spacePanDraggedRef.current = true;
+                }}
               />
             </>
           )}
@@ -1188,6 +1611,12 @@ export const App: React.FC = () => {
             onExport={(f) => void handleExport(f)}
             onClearCanvas={() => void clearCanvas()}
             onDeleteSelection={() => void deleteSelection()}
+            sceneJson={sceneJson}
+            onStyle={(patch) => void styleSelection(patch)}
+            onShadeRing={(hex) => void shadeRing(hex)}
+            onAlign={(mode) => void alignSelection(mode)}
+            onDuplicate={() => void duplicateSelection()}
+            onInsertScheme={(id) => void handleInsertScheme(id)}
           />
         )}
 
@@ -1231,12 +1660,46 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <Toasts toasts={toasts} />
+      <Toasts
+        toasts={toasts}
+        rightOffset={
+          aiOpen
+            ? 416
+            : showInspector && activeMode !== "assign"
+              ? "calc(var(--inspector-w) + 16px)"
+              : 16
+        }
+      />
 
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         onExecute={(action) => void executeAction(action, hoveredHit?.id)}
+      />
+
+      <AiAssistantDrawer
+        open={aiOpen}
+        onClose={() => setAiOpen(false)}
+        activeCompoundId={study?.active_id ?? null}
+        appVersion={appVersion}
+        updateAvailable={updateInfo?.update_available === true}
+        onSceneChanged={async () => {
+          setActiveMode("draw");
+          drawRef.current?.clearSelection();
+          await syncAfterChange();
+        }}
+        onUndoAiEdit={() => runAction("history.undo", undefined, "Undid AI edit")}
+        onOpenUpdates={openUpdates}
+        onToast={toast}
+      />
+
+      <UpdateModal
+        open={updateOpen}
+        onClose={() => setUpdateOpen(false)}
+        currentVersion={appVersion}
+        info={updateInfo}
+        onInfo={setUpdateInfo}
+        onToast={toast}
       />
     </div>
   );

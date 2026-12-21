@@ -24,6 +24,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Linux OpenSSL & pkg-config build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -46,10 +52,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run cargo-deny check (licenses, advisories, bans)
+      - name: Run cargo-deny check (root workspace)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses advisories bans
+
+      - name: Run cargo-deny check (desktop host)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses advisories bans
+          manifest-path: apps/desktop/src-tauri/Cargo.toml
+          arguments: --config apps/desktop/src-tauri/deny.toml
 
   clean-room-ip-gate:
     name: Clean-Room IP & Font Provenance Gate

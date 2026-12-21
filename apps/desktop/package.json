@@ -1,6 +1,6 @@
 {
   "name": "@bondsmith/desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "BondSmith Desktop — 120Hz Tauri v2 Chemical Drawing & 1D NMR Spectroscopy UI",

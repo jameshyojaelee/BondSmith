@@ -115,11 +115,11 @@ fn isolated_atoms_ions_and_radicals_have_finite_coordinates() {
 #[test]
 fn large_macrocycles_lay_out_promptly_with_honest_layout_tag() {
     let Some(rd) = rd() else { return };
-    for k in [30usize, 32, 33, 36, 37, 40, 60, 120] {
+    for k in [28usize, 30, 31, 32, 33, 36, 37, 40, 60, 120] {
         let s = format!("C1{}C1", "C".repeat(k - 2));
         let m = smiles(rd, &s).unwrap_or_else(|e| panic!("ring{k}: {e}"));
         assert_eq!(m.atoms.len(), k);
-        let want = if k > 32 {
+        let want = if k > 30 {
             Layout::RdkitDepictor
         } else {
             Layout::Coordgen
@@ -234,4 +234,32 @@ fn concurrent_sixteen_thread_stress_including_macrocycles() {
             h.join().expect("stress thread panicked");
         }
     });
+}
+
+#[test]
+fn huge_v3000_coordinates_format_without_integer_overflow() {
+    let Some(rd) = rd() else { return };
+    let mb = "\
+huge-coords
+     RDKit          2D
+
+  0  0  0  0  0  0  0  0  0  0999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 2 1 0 0 0
+M  V30 BEGIN ATOM
+M  V30 1 C 1000000000000000.0 -1000000000000000.0 0.0 0
+M  V30 2 O 1000000000000001.5 -1000000000000000.0 0.0 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 1 1 1 2
+M  V30 END BOND
+M  V30 END CTAB
+M  END
+";
+    let m = rd
+        .properties_from_molblock(mb)
+        .expect("1e15 V3000 coords must format cleanly without overflow");
+    assert_eq!(m.atoms.len(), 2);
+    assert!((m.atoms[0].x - 1.0e15).abs() < 1.0, "x={}", m.atoms[0].x);
+    assert!((m.atoms[0].y - (-1.0e15)).abs() < 1.0, "y={}", m.atoms[0].y);
 }

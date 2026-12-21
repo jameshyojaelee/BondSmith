@@ -186,7 +186,9 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
               </button>
             </div>
             <div className="recipe-step-detail mono">
-              {state.solventName} → {state.solventRefPpm.toFixed(2)} ppm (from acqus · Fulmer 2010)
+              {state.solventRefMatched && state.solventRefPpm != null
+                ? `${state.solventName} → ${state.solventRefPpm.toFixed(2)} ppm (from acqus · Fulmer 2010)`
+                : `${state.solventName} · unreferenced`}
             </div>
           </li>
         </ol>

@@ -97,8 +97,9 @@ impl FontFace {
     }
 }
 
-/// Locates `assets/fonts/` on disk: `$BONDSMITH_FONTS_DIR`, then next to the executable
-/// (`assets/fonts`, `../Resources/assets/fonts`, `../share/bondsmith/assets/fonts`), then the
+/// Locates `assets/fonts/` on disk: `$BONDSMITH_FONTS_DIR`, then next to the canonicalized
+/// executable (`assets/fonts`, `../Resources/assets/fonts`, `../lib/BondSmith/assets/fonts`,
+/// `../share/bondsmith/assets/fonts`), then `$APPDIR/usr/lib/BondSmith/assets/fonts`, then the
 /// in-repo directory this crate was compiled from.
 #[must_use]
 pub fn discover_asset_fonts_dir() -> Option<PathBuf> {
@@ -109,15 +110,28 @@ pub fn discover_asset_fonts_dir() -> Option<PathBuf> {
     {
         return Some(dir);
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().unwrap_or(exe);
+        if let Some(exe_dir) = exe.parent() {
+            for rel in [
+                "assets/fonts",
+                "../Resources/assets/fonts",
+                "../lib/BondSmith/assets/fonts",
+                "../share/bondsmith/assets/fonts",
+            ] {
+                let dir = exe_dir.join(rel);
+                if looks_valid(&dir) {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
         for rel in [
-            "assets/fonts",
-            "../Resources/assets/fonts",
-            "../share/bondsmith/assets/fonts",
+            "usr/lib/BondSmith/assets/fonts",
+            "usr/share/bondsmith/assets/fonts",
         ] {
-            let dir = exe_dir.join(rel);
+            let dir = PathBuf::from(&appdir).join(rel);
             if looks_valid(&dir) {
                 return Some(dir);
             }

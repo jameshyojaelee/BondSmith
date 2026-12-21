@@ -4,7 +4,8 @@
 use std::fmt::Write as _;
 
 use chem_layout::{
-    DisplayScene, FontFamilyId, FontRegistry, LayoutOptions, LineCap, PathVerb, compile_scene,
+    DisplayLine, DisplayPolygon, DisplayScene, FontFamilyId, FontRegistry, LayoutOptions, LineCap,
+    PathVerb, compile_scene,
 };
 use chem_model::{JournalStyle, MAX_PREVIEW_SVG_BYTES, SceneGraph, to_canonical_json_string};
 
@@ -43,10 +44,21 @@ pub fn render_svg(
     scene: &SceneGraph,
     options: &SvgOptions,
 ) -> Result<String, RenderError> {
-    let width = display.bounds.width().max(10.0);
-    let height = display.bounds.height().max(10.0);
-    let ox = display.bounds.min_x;
-    let oy = display.bounds.min_y;
+    let b = display.bounds;
+    if ![b.min_x, b.min_y, b.max_x, b.max_y]
+        .iter()
+        .all(|v| v.is_finite())
+        || !b.width().is_finite()
+        || !b.height().is_finite()
+    {
+        return Err(RenderError::Svg(format!(
+            "non-finite DisplayScene bounds: {b:?}"
+        )));
+    }
+    let width = b.width().max(10.0);
+    let height = b.height().max(10.0);
+    let ox = b.min_x;
+    let oy = b.min_y;
 
     let mut svg = String::with_capacity(4096);
     let _ = writeln!(
@@ -67,59 +79,16 @@ pub fn render_svg(
         svg.push_str("  <rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n");
     }
 
-    // 1. Bond lines
-    if !display.lines.is_empty() {
-        svg.push_str("  <g fill=\"none\">\n");
-        for line in &display.lines {
-            let cap = match line.cap {
-                LineCap::Round => "round",
-                LineCap::Butt => "butt",
-                LineCap::Square => "square",
-            };
-            let color = rgba_to_hex(line.color_rgba);
-            let dash_attr = if line.dashed {
-                " stroke-dasharray=\"2.4,1.8\""
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                svg,
-                "    <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{color}\" stroke-width=\"{:.2}\" stroke-linecap=\"{cap}\"{dash_attr}/>",
-                line.x1 - ox,
-                line.y1 - oy,
-                line.x2 - ox,
-                line.y2 - oy,
-                line.width_pt,
-            );
-        }
-        svg.push_str("  </g>\n");
-    }
-
-    // 2. Wedge polygons
-    if !display.polygons.is_empty() {
-        svg.push_str("  <g stroke=\"none\">\n");
-        for poly in &display.polygons {
-            if poly.points.len() < 3 {
-                continue;
-            }
-            let color = rgba_to_hex(poly.color_rgba);
-            let pts: Vec<String> = poly
-                .points
-                .iter()
-                .map(|p| format!("{:.2},{:.2}", p[0] - ox, p[1] - oy))
-                .collect();
-            let _ = writeln!(
-                svg,
-                "    <polygon points=\"{}\" fill=\"{color}\"/>",
-                pts.join(" ")
-            );
-        }
-        svg.push_str("  </g>\n");
-    }
+    // Paint order: backdrop fills -> backdrop strokes -> bond lines -> wedge/arrowhead
+    // polygons -> glyphs (identical to the PDF and Canvas2D lowering).
+    write_polygons_group(&mut svg, "backdrop-fills", &display.backdrop_polygons, ox, oy);
+    write_lines_group(&mut svg, "backdrop-strokes", &display.backdrop_lines, ox, oy);
+    write_lines_group(&mut svg, "bonds", &display.lines, ox, oy);
+    write_polygons_group(&mut svg, "fills", &display.polygons, ox, oy);
 
     // 3. Glyphs: outlined `<path>` or editable `<text>`
     if options.outline_glyphs && !display.glyph_outlines.is_empty() {
-        svg.push_str("  <g stroke=\"none\">\n");
+        svg.push_str("  <g id=\"glyphs\" stroke=\"none\">\n");
         for glyph in &display.glyph_outlines {
             let mut d = String::new();
             for &verb in &glyph.verbs {
@@ -157,27 +126,36 @@ pub fn render_svg(
             }
             if !d.is_empty() {
                 let color = rgba_to_hex(glyph.color_rgba);
-                let _ = writeln!(svg, "    <path d=\"{d}\" fill=\"{color}\"/>");
+                let opacity = alpha_attr("fill-opacity", glyph.color_rgba);
+                let _ = writeln!(svg, "    <path d=\"{d}\" fill=\"{color}\"{opacity}/>");
             }
         }
         svg.push_str("  </g>\n");
     } else if !display.glyph_runs.is_empty() {
-        svg.push_str("  <g stroke=\"none\">\n");
+        svg.push_str("  <g id=\"glyphs\" stroke=\"none\">\n");
         for run in &display.glyph_runs {
+            if !run.x.is_finite()
+                || !run.y.is_finite()
+                || !run.font_size_pt.is_finite()
+                || run.font_size_pt <= 0.0
+            {
+                continue;
+            }
             let family = match run.font_family {
-                FontFamilyId::Arimo => "Arimo, Liberation Sans, sans-serif",
-                FontFamilyId::StixTwoText => "STIX Two Text, serif",
+                FontFamilyId::Arimo => "Arimo, Liberation Sans, STIX Two Math, sans-serif",
+                FontFamilyId::StixTwoText => "STIX Two Text, STIX Two Math, serif",
                 FontFamilyId::StixTwoMath => "STIX Two Math, serif",
-                FontFamilyId::Inter => "Inter, sans-serif",
-                FontFamilyId::JetBrainsMono => "JetBrains Mono, monospace",
+                FontFamilyId::Inter => "Inter, STIX Two Math, sans-serif",
+                FontFamilyId::JetBrainsMono => "JetBrains Mono, STIX Two Math, monospace",
             };
             let weight = if run.bold { "bold" } else { "normal" };
             let style = if run.italic { "italic" } else { "normal" };
             let color = rgba_to_hex(run.color_rgba);
+            let opacity = alpha_attr("fill-opacity", run.color_rgba);
             let escaped = escape_xml(&run.text);
             let _ = writeln!(
                 svg,
-                "    <text x=\"{:.2}\" y=\"{:.2}\" font-family=\"{family}\" font-size=\"{:.2}\" font-weight=\"{weight}\" font-style=\"{style}\" fill=\"{color}\">{escaped}</text>",
+                "    <text x=\"{:.2}\" y=\"{:.2}\" font-family=\"{family}\" font-size=\"{:.2}\" font-weight=\"{weight}\" font-style=\"{style}\" fill=\"{color}\"{opacity}>{escaped}</text>",
                 run.x - ox,
                 run.y - oy,
                 run.font_size_pt,
@@ -256,11 +234,113 @@ pub fn render_preview_svg(
     }
 }
 
+fn write_lines_group(svg: &mut String, id: &str, lines: &[DisplayLine], ox: f32, oy: f32) {
+    let valid_any = lines.iter().any(|line| {
+        line.width_pt.is_finite()
+            && line.width_pt > 0.0
+            && line.x1.is_finite()
+            && line.y1.is_finite()
+            && line.x2.is_finite()
+            && line.y2.is_finite()
+    });
+    if !valid_any {
+        return;
+    }
+    let _ = writeln!(svg, "  <g id=\"{id}\" fill=\"none\" stroke-linejoin=\"round\">");
+    for line in lines {
+        if !line.width_pt.is_finite()
+            || line.width_pt <= 0.0
+            || !line.x1.is_finite()
+            || !line.y1.is_finite()
+            || !line.x2.is_finite()
+            || !line.y2.is_finite()
+        {
+            continue;
+        }
+        let cap = match line.cap {
+            LineCap::Round => "round",
+            LineCap::Butt => "butt",
+            LineCap::Square => "square",
+        };
+        let color = rgba_to_hex(line.color_rgba);
+        let opacity = alpha_attr("stroke-opacity", line.color_rgba);
+        let dash_attr = if line.dashed {
+            " stroke-dasharray=\"2.4,1.8\""
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            svg,
+            "    <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{color}\" stroke-width=\"{:.2}\" stroke-linecap=\"{cap}\"{opacity}{dash_attr}/>",
+            line.x1 - ox,
+            line.y1 - oy,
+            line.x2 - ox,
+            line.y2 - oy,
+            line.width_pt,
+        );
+    }
+    svg.push_str("  </g>\n");
+}
+
+fn write_polygons_group(
+    svg: &mut String,
+    id: &str,
+    polygons: &[DisplayPolygon],
+    ox: f32,
+    oy: f32,
+) {
+    if polygons.is_empty() {
+        return;
+    }
+    let _ = writeln!(svg, "  <g id=\"{id}\" stroke=\"none\">");
+    for poly in polygons {
+        if poly.points.len() < 3
+            || !poly.points.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+        {
+            continue;
+        }
+        let color = rgba_to_hex(poly.color_rgba);
+        let opacity = alpha_attr("fill-opacity", poly.color_rgba);
+        let mut pts = String::with_capacity(poly.points.len() * 12);
+        for (i, p) in poly.points.iter().enumerate() {
+            if i > 0 {
+                pts.push(' ');
+            }
+            let _ = write!(pts, "{:.2},{:.2}", p[0] - ox, p[1] - oy);
+        }
+        let _ = writeln!(
+            svg,
+            "    <polygon points=\"{pts}\" fill=\"{color}\"{opacity}/>"
+        );
+    }
+    svg.push_str("  </g>\n");
+}
+
+/// Emits ` <attr>="a"` when the RGBA alpha channel is not fully opaque (empty otherwise).
+fn alpha_attr(attr: &str, rgba: u32) -> String {
+    let a = rgba & 0xFF;
+    if a == 0xFF {
+        String::new()
+    } else {
+        format!(" {attr}=\"{:.3}\"", f64::from(a) / 255.0)
+    }
+}
+
 fn rgba_to_hex(rgba: u32) -> String {
     let r = (rgba >> 24) & 0xFF;
     let g = (rgba >> 16) & 0xFF;
     let b = (rgba >> 8) & 0xFF;
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Returns `true` for characters forbidden by the XML 1.0 `Char` production
+/// (C0 controls other than TAB/LF/CR, plus Unicode non-characters `U+FFFE` and `U+FFFF`).
+#[inline]
+fn is_xml10_illegal(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0xFFFE | 0xFFFF
+    )
 }
 
 fn escape_xml(input: &str) -> String {
@@ -272,6 +352,7 @@ fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if is_xml10_illegal(c) => {}
             other => out.push(other),
         }
     }
@@ -285,6 +366,7 @@ fn escape_xml_text(input: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            c if is_xml10_illegal(c) => {}
             other => out.push(other),
         }
     }

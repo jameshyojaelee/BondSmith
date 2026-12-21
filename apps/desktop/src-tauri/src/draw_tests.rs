@@ -579,7 +579,7 @@ fn all_bmrb_samples_open_autophase_baseline_reference_and_drag_phase() {
                 pivot_ppm: ap.pivot_ppm as f32,
                 arpls_enabled: true,
                 arpls_log10_lambda: 6.0,
-                solvent_ref_ppm: loaded.solvent_ref_ppm as f32,
+                solvent_ref_ppm: loaded.solvent_ref_ppm.map(|v| v as f32),
                 dragging_phase: dragging,
             };
             let bytes = e.render_spectra_frame_nmr1(&req).expect("NMR1 frame");
@@ -633,7 +633,7 @@ fn all_bmrb_samples_open_autophase_baseline_reference_and_drag_phase() {
                 manual_shift_delta_ppm: None,
             })
             .expect("solvent lock-ref");
-        assert!(refd.solvent_ref_ppm.is_finite());
+        assert!(refd.solvent_ref_ppm.is_none_or(f64::is_finite));
     }
 }
 
@@ -793,6 +793,10 @@ fn empty_canvas_select_all_delete_clear_and_redraw() {
     let op = DrawOp::DeleteSelection {
         atom_ids: all_atoms,
         bond_ids: all_bonds,
+        arrow_ids: Vec::new(),
+        text_ids: Vec::new(),
+        shape_ids: Vec::new(),
+        stamp_ids: Vec::new(),
     };
     let r = e.apply_edit(&op).expect("delete selection");
     assert_eq!(r.atoms, 0);
@@ -847,21 +851,21 @@ fn bruker_import_resolves_expno_fid_1r_parent_zip_and_rejects_junk() {
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).expect("canonicalize");
 
     // (a) direct expno dir
-    let r = resolve(&exp).expect("expno dir");
+    let r = resolve(&exp).expect("expno dir").experiments;
     assert_eq!(r.len(), 1);
     assert_eq!(canon(&r[0]), canon(&exp));
     // (b) a file inside it: fid and acqus
     for f in ["fid", "acqus"] {
-        let r = resolve(&exp.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+        let r = resolve(&exp.join(f)).unwrap_or_else(|e| panic!("{f}: {e}")).experiments;
         assert_eq!(canon(&r[0]), canon(&exp), "{f} climbs to the expno");
     }
     // (c) pdata/1/1r, pdata/1/procs and pdata/1 climb to the expno
     for rel in ["pdata/1/1r", "pdata/1/procs", "pdata/1", "pdata"] {
-        let r = resolve(&exp.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let r = resolve(&exp.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")).experiments;
         assert_eq!(canon(&r[0]), canon(&exp), "{rel} climbs to the expno");
     }
     // (d) the bmrb/ parent folder: every experiment discovered, 1H first
-    let all = resolve(&root).expect("parent folder");
+    let all = resolve(&root).expect("parent folder").experiments;
     assert_eq!(all.len(), 7, "{all:?}");
     let nuclei: Vec<String> = all.iter().map(|p| crate::bruker_import::read_nucleus(p)).collect();
     let first_non_1h = nuclei.iter().position(|n| n != "1H").expect("13C present");
@@ -903,10 +907,128 @@ fn bruker_import_resolves_expno_fid_1r_parent_zip_and_rejects_junk() {
         std::io::Write::write_all(&mut w, b"zip-slip").expect("write slip");
         w.finish().expect("finish");
     }
-    let r = resolve(&zip_path).expect("zip import");
+    let resolved_zip = resolve(&zip_path).expect("zip import");
+    let r = &resolved_zip.experiments;
     assert_eq!(r.len(), 1);
     assert!(r[0].ends_with("sample/10"), "{:?}", r[0]);
+    let described = crate::bruker_import::describe_experiments(&resolved_zip.effective_root, r);
+    assert_eq!(described[0].id, "sample/10", "multi-sample zip preserves relative sample path");
     let extracted_root = r[0].parent().and_then(|p| p.parent()).expect("extract root");
     assert!(!extracted_root.join("../escaped.txt").exists(), "zip-slip entry must not escape");
+    if let Some(td) = resolved_zip.temp_dir {
+        let _ = std::fs::remove_dir_all(td);
+    }
     let _ = std::fs::remove_dir_all(&empty);
+}
+
+#[test]
+fn cad_ring_crossing_preview_valence_undo_and_wire_safety() {
+    use chem_model::{AtomId, BondId, BondOrder, RingCrossingBond};
+
+    // Bond ID allocation respects ring_crossing_bonds, erase_bond handles them,
+    // and breaking a ring bond prunes both RingFill and RingCrossingBond.
+    let mut e = blank_engine();
+    edit(&mut e, r#"{"op":"stamp_ring","ring":"benzene","x":0,"y":0}"#);
+    let a0 = e.scene.atoms[0].id.to_string();
+    edit(&mut e, &format!(r##"{{"op":"shade_ring","atom_id":"{a0}","fill_hex":"#dbeafe"}}"##));
+    assert_eq!(e.scene.ring_fills.len(), 1);
+    let ext_id = AtomId(7);
+    e.scene.atoms.push(chem_model::SceneAtom::new(ext_id, "C", 25.0, 0.0));
+    e.scene.ring_crossing_bonds.push(RingCrossingBond {
+        id: BondId(7),
+        ring_atom_ids: (1..=6).map(AtomId).collect(),
+        external_atom: ext_id,
+        order: BondOrder::Single,
+        color: None,
+    });
+    assert!(e.scene.validate().is_ok());
+    // Drawing a new bond must NOT collide with BondId(7)!
+    edit(&mut e, r#"{"op":"bond_at_point","x":60,"y":0}"#);
+    assert!(e.scene.bonds.iter().any(|b| b.id == BondId(8)));
+    assert!(e.scene.validate().is_ok());
+    // Ring-crossing bond is included in atom_components.
+    let all: BTreeSet<AtomId> = e.scene.atoms.iter().map(|a| a.id).collect();
+    let comps = crate::scheme_ops::atom_components(&e.scene, &all);
+    assert!(comps.iter().any(|c| c.contains(&AtomId(1)) && c.contains(&ext_id)));
+    // Erasing a ring bond prunes both the RingFill and RingCrossingBond cleanly.
+    edit(&mut e, r#"{"op":"erase_bond","bond_id":"b_1"}"#);
+    assert!(e.scene.ring_fills.is_empty(), "broken ring fill pruned");
+    assert!(e.scene.ring_crossing_bonds.is_empty(), "broken ring crossing bond pruned");
+
+    // StampRing / BondAtPoint preview at (0,0) on default Aspirin returns full ghost.
+    let aspirin = EngineCore::new();
+    let pv = aspirin
+        .preview_edit(&DrawOp::StampRing {
+            ring: draw_ops::RingKind::Benzene,
+            x: 0.0,
+            y: 0.0,
+        })
+        .expect("benzene preview on aspirin");
+    assert_eq!(pv.added.len(), 6, "aspirin at origin must not swallow benzene ghost");
+    assert_eq!(pv.new_atoms.len(), 6);
+
+    // Transition metals (Pd) get 0 implicit H, radical subtracts 1 H & emits RAD=2, B- gets valence 4.
+    let mut e = blank_engine();
+    edit(&mut e, r#"{"op":"bond_at_point","x":0,"y":0}"#);
+    edit(&mut e, r#"{"op":"set_label","atom_id":"a_2","text":"Pd"}"#);
+    assert_eq!(e.scene.atom(AtomId(2)).unwrap().implicit_h, 0, "Pd must not leak carbon H");
+    edit(&mut e, r#"{"op":"set_label","atom_id":"a_2","text":"B-"}"#);
+    assert_eq!(e.scene.atom(AtomId(2)).unwrap().implicit_h, 3, "BH3- bonded to C has valence 4");
+    edit(&mut e, r#"{"op":"set_label","atom_id":"a_2","text":"C"}"#);
+    edit(
+        &mut e,
+        r#"{"op":"set_style","selection":{"atom_ids":["a_2"]},"patch":{"radical":true}}"#,
+    );
+    assert_eq!(e.scene.atom(AtomId(2)).unwrap().implicit_h, 2, "R-CH2• has 2 implicit H");
+    let v3000 = draw_ops::write_molblock_v3000(&e.scene);
+    assert!(v3000.contains("RAD=2"), "V3000 must emit RAD=2 for doublet radical");
+
+    // set_style pushes undo and undo restores style_id + coordinates; re-selecting active style is a no-op.
+    let mut e = EngineCore::new();
+    let scene_before_noop = e.scene.clone();
+    let undo_before_noop = e.undo_stack.len();
+    let noop_receipt = e.set_style("acs_journal_14_4pt").expect("re-select active style");
+    assert!(noop_receipt.ok);
+    assert_eq!(e.scene, scene_before_noop, "re-selecting active style must not rescale scene");
+    assert_eq!(e.undo_stack.len(), undo_before_noop, "re-selecting active style must not push undo");
+
+    let undo_before = e.undo_stack.len();
+    e.set_style("slide_16_9_hd").expect("switch style");
+    assert_eq!(e.active_style_id, "slide_16_9_hd");
+    assert_eq!(e.undo_stack.len(), undo_before + 1);
+    e.apply_draw_action("history.undo", None).expect("undo style");
+    assert_eq!(e.active_style_id, "acs_journal_14_4pt");
+
+    // delete_compound preserves active compound when deleting another slot.
+    let mut e = EngineCore::new();
+    e.new_compound();
+    e.new_compound();
+    e.select_compound("cmpd_001").unwrap();
+    let st = e.delete_compound("cmpd_003").unwrap();
+    assert_eq!(st.active_id, "cmpd_001");
+
+    // ipc_wire rejects hostile u32::MAX counts without OOM abort.
+    let mut hostile = vec![0u8; 48];
+    hostile[0..4].copy_from_slice(&crate::ipc_wire::BSDS_MAGIC.to_le_bytes());
+    hostile[4..8].copy_from_slice(&crate::ipc_wire::BSDS_VERSION.to_le_bytes());
+    hostile[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    hostile[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(crate::ipc_wire::DisplayScenePacket::decode(&hostile).is_err());
+
+    // export_structure renders only the requested format cleanly and rejects unknown formats.
+    let mut e = EngineCore::new();
+    let tmp = std::env::temp_dir().join(format!("bondsmith-export-single-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let pdf_path = tmp.join("aspirin.pdf");
+    let svg_path = tmp.join("aspirin.svg");
+    let png_path = tmp.join("aspirin.png");
+    e.export_structure("pdf", &pdf_path).expect("export pdf");
+    e.export_structure("svg", &svg_path).expect("export svg");
+    e.export_structure("png", &png_path).expect("export png");
+    assert!(std::fs::read(&pdf_path).unwrap().starts_with(b"%PDF-1.4"));
+    assert!(std::fs::read_to_string(&svg_path).unwrap().contains("<svg"));
+    assert!(std::fs::read(&png_path).unwrap().starts_with(b"\x89PNG"));
+    assert!(e.export_structure("bmp", &tmp.join("bad.bmp")).is_err());
+    let _ = std::fs::remove_dir_all(&tmp);
 }

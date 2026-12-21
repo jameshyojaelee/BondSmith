@@ -20,7 +20,7 @@ if(APPLE OR CMAKE_HOST_APPLE)
 endif()
 
 if(CHEM_BRIDGE_STAGE STREQUAL "bridge")
-  project(chem_rdkit VERSION 0.1.0 LANGUAGES C CXX)
+  project(chem_rdkit VERSION 0.2.0 LANGUAGES C CXX)
   include("${CMAKE_CURRENT_LIST_DIR}/cmake/bridge.cmake")
   return()
 endif()
@@ -97,7 +97,7 @@ set(_rdkit_args
   -DRDK_USE_BOOST_IOSTREAMS=OFF        # => maeparser compiled without MAEPARSER_HAVE_BOOST_IOSTREAMS (no zlib)
   -DRDK_BUILD_COORDGEN_SUPPORT=ON
   -DRDK_BUILD_INCHI_SUPPORT=ON
-  -DRDK_BUILD_CHEMDRAW_SUPPORT=OFF     # HARD BAN (Revvity ChemDraw library); real option name in 2026.03
+  -DRDK_BUILD_CHEMDRAW_SUPPORT=OFF     # HARD BAN (proprietary CDX/CDXML library); real option name in 2026.03
   -DRDK_USE_CHEMDRAW_PARSER=OFF        # legacy no-op alias; kept explicitly OFF alongside RDK_BUILD_CHEMDRAW_SUPPORT=OFF
   -DRDK_BUILD_CPP_TESTS=OFF
   -DRDK_BUILD_SLN_SUPPORT=OFF

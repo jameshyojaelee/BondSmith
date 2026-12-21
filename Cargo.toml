@@ -9,15 +9,16 @@ members = [
     "crates/spectra-io",
     "crates/nmr-dsp",
     "crates/verify-oracle",
+    "crates/bondsmith-ai",
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 authors = ["Bio for Humanity / BondSmith Contributors"]
-repository = "https://github.com/bioforhumanity/bondsmith"
+repository = "https://github.com/jameshyojaelee/BondSmith"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

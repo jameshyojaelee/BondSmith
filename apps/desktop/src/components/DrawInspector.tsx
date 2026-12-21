@@ -1,8 +1,17 @@
 import React, { useState } from "react";
 import { CANONICAL_STYLES, type StyleSheetId } from "../data/styles";
-import type { CompoundPropertiesDto, CopyProfileId, ExportFormat } from "../ipc/client";
-import type { DrawSelection } from "../canvas/DrawCanvas";
+import type {
+  AlignMode,
+  CompoundPropertiesDto,
+  CopyProfileId,
+  ExportFormat,
+  SceneJson,
+  SchemeTemplateInfo,
+  StylePatch,
+} from "../ipc/client";
+import { selectionCount, type DrawSelection } from "../canvas/DrawCanvas";
 import { ClearIcon, ExportIcon, OpenIcon, SaveIcon } from "./Icons";
+import { SchemeStylePanel, SchemeTemplateMenu } from "./SchemeStylePanel";
 
 export interface DrawInspectorProps {
   readonly properties: CompoundPropertiesDto;
@@ -18,6 +27,12 @@ export interface DrawInspectorProps {
   readonly onExport: (format: ExportFormat) => void;
   readonly onClearCanvas: () => void;
   readonly onDeleteSelection: () => void;
+  readonly sceneJson: SceneJson | null;
+  readonly onStyle: (patch: StylePatch) => void;
+  readonly onShadeRing: (fillHex: string) => void;
+  readonly onAlign: (mode: AlignMode) => void;
+  readonly onDuplicate: () => void;
+  readonly onInsertScheme: (templateId: SchemeTemplateInfo["id"]) => void;
 }
 
 export const DrawInspector: React.FC<DrawInspectorProps> = ({
@@ -34,6 +49,12 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
   onExport,
   onClearCanvas,
   onDeleteSelection,
+  sceneJson,
+  onStyle,
+  onShadeRing,
+  onAlign,
+  onDuplicate,
+  onInsertScheme,
 }) => {
   const [smilesDraft, setSmilesDraft] = useState<string>("");
 
@@ -44,17 +65,33 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
     }
   };
 
-  const empty = atomCount === 0;
-  const selCount = selection.atoms.length + selection.bonds.length;
-  const rdkitPending = !properties.rdkit_ready && !empty;
+  const noAtoms = atomCount === 0;
+  const hasSchemeObjects =
+    (sceneJson?.arrows?.length ?? 0) > 0 ||
+    (sceneJson?.text_boxes?.length ?? 0) > 0 ||
+    (sceneJson?.shapes?.length ?? 0) > 0 ||
+    (sceneJson?.stamps?.length ?? 0) > 0;
+  const canvasEmpty = noAtoms && !hasSchemeObjects;
+  const selCount = selectionCount(selection);
+  const rdkitPending = !properties.rdkit_ready && !noAtoms;
 
   return (
     <aside className="inspector" aria-label="Structure inspector">
+      <SchemeStylePanel
+        selection={selection}
+        scene={sceneJson}
+        onStyle={onStyle}
+        onShadeRing={onShadeRing}
+        onAlign={onAlign}
+        onDuplicate={onDuplicate}
+      />
       <section className="inspector-section">
         <div className="panel-section-title">Live Properties · {properties.label}</div>
-        {empty ? (
+        {noAtoms ? (
           <p className="inspector-caption">
-            Empty canvas. Pick <strong>Benzene</strong> (J) and click anywhere, or drag with <strong>Bond</strong> (X).
+            {hasSchemeObjects
+              ? "Scheme-only canvas (0 atoms). Add a molecule with Benzene (J) or Bond (X) for live mass/SMILES."
+              : <>Empty canvas. Pick <strong>Benzene</strong> (J) and click anywhere, or drag with <strong>Bond</strong> (X).</>}
           </p>
         ) : (
           <dl className="prop-grid">
@@ -88,11 +125,13 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
               Delete selection ({selCount})
             </button>
           )}
-          <button type="button" className="secondary-btn" onClick={onClearCanvas} disabled={empty} title="⌥⌘⌫ · undo with ⌘Z">
+          <button type="button" className="secondary-btn" onClick={onClearCanvas} disabled={canvasEmpty} title="⌥⌘⌫ · undo with ⌘Z">
             <ClearIcon size={12} /> Clear canvas
           </button>
         </div>
       </section>
+
+      <SchemeTemplateMenu onInsert={onInsertScheme} />
 
       <section className="inspector-section">
         <div className="panel-section-title">Study · Save / Open / Export</div>
@@ -109,7 +148,7 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
         </div>
         <div className="doc-btn-row" style={{ marginTop: 5 }}>
           {(["pdf", "svg", "png"] as const).map((f) => (
-            <button key={f} type="button" className="secondary-btn" onClick={() => onExport(f)} disabled={empty}>
+            <button key={f} type="button" className="secondary-btn" onClick={() => onExport(f)} disabled={canvasEmpty}>
               <ExportIcon /> {f === "pdf" ? "PDF 1.4" : f === "svg" ? "SVG" : "PNG 600"}
             </button>
           ))}
@@ -123,7 +162,7 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
             type="button"
             className={`copy-btn ${activeCopyProfile === "universal_mac_pdf14" ? "is-active" : ""}`}
             onClick={() => onCopyProfile("universal_mac_pdf14")}
-            disabled={empty}
+            disabled={canvasEmpty}
           >
             <span>Vector · Universal (PDF 1.4)</span>
             <kbd>⌘C</kbd>
@@ -132,7 +171,7 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
             type="button"
             className={`copy-btn ${activeCopyProfile === "ms_office_svg_first" ? "is-active" : ""}`}
             onClick={() => onCopyProfile("ms_office_svg_first")}
-            disabled={empty}
+            disabled={canvasEmpty}
           >
             <span>Vector · MS Office (SVG-first)</span>
             <kbd>⇧⌥⌘C</kbd>
@@ -141,7 +180,7 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
             type="button"
             className={`copy-btn ${activeCopyProfile === "canonical_smiles" ? "is-active" : ""}`}
             onClick={() => onCopyProfile("canonical_smiles")}
-            disabled={empty}
+            disabled={noAtoms}
           >
             <span>Canonical SMILES (live)</span>
             <kbd>⌥⌘C</kbd>
@@ -150,7 +189,7 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
             type="button"
             className={`copy-btn ${activeCopyProfile === "inchikey_text" ? "is-active" : ""}`}
             onClick={() => onCopyProfile("inchikey_text")}
-            disabled={empty}
+            disabled={noAtoms}
           >
             <span>InChIKey</span>
             <kbd>⇧⌘C</kbd>

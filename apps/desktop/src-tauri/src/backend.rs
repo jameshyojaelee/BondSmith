@@ -21,7 +21,9 @@ use chem_model::{
     SceneAtom, SceneBond, SceneGraph, Study, load_chem_dir, load_chemz, load_styles_dir,
     save_chem_dir, save_chemz,
 };
-use chem_render::{render_bundle, render_preview_svg};
+use chem_render::{
+    SvgOptions, render_bundle, render_pdf_1_4, render_png_600dpi, render_preview_svg, render_svg,
+};
 use nmr_dsp::{
     AutoPhaseMethod, BaselineMethod, DspRecipe1D, PhaseParams, Pipeline1D, Processed1D,
     parse_solvent, solvent_entry,
@@ -30,6 +32,8 @@ use serde::{Deserialize, Serialize};
 use spectra_io::Bruker1D;
 
 use crate::draw_ops::{self, DrawOp, RingKind};
+use crate::scheme_ops::{self, SchemeSelection};
+use crate::scheme_templates;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompoundPropertiesDto {
@@ -73,7 +77,7 @@ pub struct SpectraLoadedDto {
     pub pivot_ppm: f64,
     pub arpls_enabled: bool,
     pub arpls_log10_lambda: f64,
-    pub solvent_ref_ppm: f64,
+    pub solvent_ref_ppm: Option<f64>,
     pub solvent_ref_matched: bool,
     pub offset_ppm: f64,
     pub sw_ppm: f64,
@@ -102,7 +106,8 @@ pub struct SpectraFrameRequest {
     pub pivot_ppm: f32,
     pub arpls_enabled: bool,
     pub arpls_log10_lambda: f32,
-    pub solvent_ref_ppm: f32,
+    #[serde(default)]
+    pub solvent_ref_ppm: Option<f32>,
     #[serde(default)]
     pub dragging_phase: bool,
 }
@@ -143,6 +148,9 @@ pub struct EditReceipt {
     pub atoms: usize,
     pub bonds: usize,
     pub properties: CompoundPropertiesDto,
+    /// Ids of every object this edit created (used to select ⌥-drag / ⌘D / paste duplicates).
+    #[serde(skip_serializing_if = "SchemeSelection::is_empty")]
+    pub created: SchemeSelection,
 }
 
 /// One ghost bond segment in display space (`pt`, Y-down). `stereo`: 0 none, 1 solid, 2 hashed.
@@ -214,18 +222,16 @@ fn diff_scenes(old: &SceneGraph, new: &SceneGraph, message: String) -> EditPrevi
                     || old.atom(b.end).map(|a| a.position) != new.atom(b.end).map(|a| a.position)
             }
         };
-        if changed {
-            if let Some(pb) = preview_bond(new, b) {
+        if changed
+            && let Some(pb) = preview_bond(new, b) {
                 out.added.push(pb);
             }
-        }
     }
     for b in &old.bonds {
-        if new.bond(b.id).is_none() {
-            if let Some(pb) = preview_bond(old, b) {
+        if new.bond(b.id).is_none()
+            && let Some(pb) = preview_bond(old, b) {
                 out.removed.push(pb);
             }
-        }
     }
     for a in &new.atoms {
         if old.atom(a.id).is_none() {
@@ -246,6 +252,44 @@ pub struct LoadedBrukerSession {
     pub exp: Bruker1D,
     pub recipe: DspRecipe1D,
     pub processed: Processed1D,
+    pub last_arpls_log10_lambda: f64,
+}
+
+/// Prepared Bruker import parsed outside the engine mutex (ZIP extraction + `Bruker1D::read`).
+pub struct PreparedBrukerImport {
+    pub first_path: PathBuf,
+    pub exp: Bruker1D,
+    pub experiments: Vec<crate::bruker_import::BrukerExperimentDto>,
+    pub temp_dir: Option<PathBuf>,
+}
+
+/// Runs ZIP extraction and `Bruker1D::read` without holding `EngineCore`'s lock.
+pub fn prepare_bruker_import(raw: &str) -> Result<PreparedBrukerImport, String> {
+    let path = resolve_bruker_path(raw);
+    let resolved = crate::bruker_import::resolve_bruker_1d_experiments(&path)?;
+    let experiments =
+        crate::bruker_import::describe_experiments(&resolved.effective_root, &resolved.experiments);
+    let Some(first) = resolved.experiments.first().cloned() else {
+        if let Some(td) = resolved.temp_dir {
+            let _ = std::fs::remove_dir_all(td);
+        }
+        return Err("no experiment found".into());
+    };
+    let exp = match Bruker1D::read(&first) {
+        Ok(e) => e,
+        Err(e) => {
+            if let Some(td) = resolved.temp_dir {
+                let _ = std::fs::remove_dir_all(td);
+            }
+            return Err(format!("Bruker 1D read failed ({}): {e}", first.display()));
+        }
+    };
+    Ok(PreparedBrukerImport {
+        first_path: first,
+        exp,
+        experiments,
+        temp_dir: resolved.temp_dir,
+    })
 }
 
 impl std::fmt::Debug for LoadedBrukerSession {
@@ -274,6 +318,16 @@ pub struct EngineCore {
     pub active_slot: usize,
     /// Where `Save` (`⌘S`) writes without asking; `None` until the first Save As / Open.
     pub document_path: Option<PathBuf>,
+    /// In-app canvas clipboard fragment (fresh ids are assigned on every paste; survives compound switches).
+    pub canvas_clipboard: Option<SceneGraph>,
+    /// Extracted Bruker `.zip` temp directories owned by this engine (cleaned on next import & exit).
+    bruker_temp_dirs: Vec<PathBuf>,
+}
+
+impl Drop for EngineCore {
+    fn drop(&mut self) {
+        self.cleanup_bruker_temp_dirs();
+    }
 }
 
 /// One compound of a multi-compound study.
@@ -337,15 +391,29 @@ pub fn discover_repo_root() -> Option<PathBuf> {
 }
 
 fn discover_bundled_subdir(rel_subpath: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-    for prefix in [
-        "../Resources",
-        ".",
-        "../share/bondsmith",
-        "../lib/bondsmith",
-    ] {
-        let candidate = exe_dir.join(prefix).join(rel_subpath);
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().unwrap_or(exe);
+        if let Some(exe_dir) = exe.parent() {
+            for prefix in [
+                "../Resources",
+                ".",
+                "../lib/BondSmith",
+                "../share/bondsmith",
+                "../lib/bondsmith",
+            ] {
+                let candidate = exe_dir.join(prefix).join(rel_subpath);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        let candidate = PathBuf::from(appdir)
+            .join("usr")
+            .join("lib")
+            .join("BondSmith")
+            .join(rel_subpath);
         if candidate.is_dir() {
             return Some(candidate);
         }
@@ -354,20 +422,16 @@ fn discover_bundled_subdir(rel_subpath: &str) -> Option<PathBuf> {
 }
 
 fn load_canonical_styles() -> BTreeMap<String, JournalStyle> {
-    if let Some(bundled) = discover_bundled_subdir("styles") {
-        if let Ok(styles) = load_styles_dir(&bundled) {
-            if !styles.is_empty() {
+    if let Some(bundled) = discover_bundled_subdir("styles")
+        && let Ok(styles) = load_styles_dir(&bundled)
+            && !styles.is_empty() {
                 return styles;
             }
-        }
-    }
-    if let Some(root) = discover_repo_root() {
-        if let Ok(styles) = load_styles_dir(&root.join("styles")) {
-            if !styles.is_empty() {
+    if let Some(root) = discover_repo_root()
+        && let Ok(styles) = load_styles_dir(&root.join("styles"))
+            && !styles.is_empty() {
                 return styles;
             }
-        }
-    }
     // Embedded fallback matching styles/*.toml if launched from an arbitrary bundle directory
     let embedded: [(&str, &str); 5] = [
         (
@@ -504,7 +568,23 @@ impl EngineCore {
             }],
             active_slot: 0,
             document_path: None,
+            canvas_clipboard: None,
+            bruker_temp_dirs: Vec::new(),
         }
+    }
+
+    /// Removes all temporary directories created by `.zip` Bruker imports.
+    pub fn cleanup_bruker_temp_dirs(&mut self) {
+        for dir in self.bruker_temp_dirs.drain(..) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn sync_active_style_from_scene(&mut self) {
+        if self.styles.contains_key(&self.scene.style_id) {
+            self.active_style_id = self.scene.style_id.clone();
+        }
+        self.properties.active_style_id = self.active_style_id.clone();
     }
 
     fn fonts_mut(&mut self) -> &mut FontRegistry {
@@ -520,13 +600,11 @@ impl EngineCore {
     }
 
     /// Compiles current `SceneGraph` via `chem_layout::compile_scene` and encodes exact `BSDS` bytes.
+    /// Does not mutate `self.scene` or `self.active_style_id` when `style_override` is given.
     pub fn encode_active_scene_bsds(&mut self, style_override: Option<&str>) -> Result<Vec<u8>, String> {
-        if let Some(sid) = style_override {
-            if self.styles.contains_key(sid) && sid != self.active_style_id {
-                self.set_style(sid)?;
-            }
-        }
-        let style = self.active_style();
+        let style = style_override
+            .and_then(|sid| self.styles.get(sid).cloned())
+            .unwrap_or_else(|| self.active_style());
         let scene = self.scene.clone();
         let display = compile_scene(&scene, &style, self.fonts_mut(), LayoutOptions::default())
             .map_err(|e| format!("layout compile failed: {e}"))?;
@@ -534,6 +612,7 @@ impl EngineCore {
     }
 
     /// Switches active journal style sheet and rescales coordinates to exact target bond length.
+    /// Pushes one undo snapshot so `⌘Z` cleanly restores coordinates AND style id together.
     pub fn set_style(&mut self, style_id: &str) -> Result<ActionReceipt, String> {
         let started = Instant::now();
         let new_style = self
@@ -542,15 +621,24 @@ impl EngineCore {
             .cloned()
             .ok_or_else(|| format!("unknown style id `{style_id}`"))?;
 
-        if let Some(cur_med) = median_bond_length_pt(&self.scene) {
-            if cur_med > 1e-4 {
-                let scale = new_style.geometry.fixed_bond_length_pt / cur_med;
-                for atom in &mut self.scene.atoms {
-                    atom.position.x *= scale;
-                    atom.position.y *= scale;
-                }
-            }
+        if style_id == self.active_style_id && self.scene.style_id == new_style.id {
+            self.properties.active_style_id = new_style.id.clone();
+            return Ok(ActionReceipt {
+                ok: true,
+                message: format!(
+                    "Already using {} (L = {:.1} pt)",
+                    new_style.name, new_style.geometry.fixed_bond_length_pt
+                ),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
         }
+
+        self.push_undo();
+        if let Some(cur_med) = median_bond_length_pt(&self.scene)
+            && cur_med > 1e-4 {
+                let scale = new_style.geometry.fixed_bond_length_pt / cur_med;
+                scheme_ops::scale_scene(&mut self.scene, scale);
+            }
         self.scene.style_id = new_style.id.clone();
         self.active_style_id = new_style.id.clone();
         self.properties.active_style_id = new_style.id.clone();
@@ -639,10 +727,11 @@ impl EngineCore {
             atoms: self.scene.atoms.len(),
             bonds: self.scene.bonds.len(),
             properties: self.properties.clone(),
+            created: SchemeSelection::default(),
         }
     }
 
-    /// Validates `next`, pushes exactly ONE undo snapshot, swaps it in, and re-syncs properties.
+    /// Validates `next`, pushes exactly ONE undo snapshot (skipping no-ops), swaps it in, and re-syncs properties.
     fn commit_scene(
         &mut self,
         mut next: SceneGraph,
@@ -653,10 +742,69 @@ impl EngineCore {
         draw_ops::recompute_implicit_h(&mut next);
         next.validate()
             .map_err(|e| format!("edit rejected (scene validation): {e}"))?;
+        if next == self.scene {
+            return Ok(self.receipt(true, message, started));
+        }
         self.push_undo();
         self.scene = next;
+        self.sync_active_style_from_scene();
         self.refresh_properties(false);
         Ok(self.receipt(true, message, started))
+    }
+
+    /// Id of the active compound slot (stable across renames).
+    #[must_use]
+    pub fn active_compound_id(&self) -> &str {
+        &self.slots[self.active_slot].id
+    }
+
+    /// Commits a whole scene produced outside the Draw tools (AI tool engine, Live MCP Bridge)
+    /// onto the ACTIVE compound as exactly ONE undo step. Validates AND test-compiles `next`
+    /// BEFORE pushing undo / mutating `self.scene` so failed compiles never poison `redo_stack`.
+    pub fn commit_external_scene(
+        &mut self,
+        mut next: SceneGraph,
+        message: impl Into<String>,
+    ) -> Result<EditReceipt, String> {
+        let started = Instant::now();
+        draw_ops::prune_dangling(&mut next);
+        draw_ops::recompute_implicit_h(&mut next);
+        next.validate()
+            .map_err(|e| format!("edit rejected (scene validation): {e}"))?;
+        let style = self
+            .styles
+            .get(&next.style_id)
+            .cloned()
+            .unwrap_or_else(|| self.active_style());
+        compile_scene(&next, &style, self.fonts_mut(), LayoutOptions::default())
+            .map_err(|e| format!("display compile failed: {e}"))?;
+        if next == self.scene {
+            return Ok(self.receipt(true, message.into(), started));
+        }
+        self.push_undo();
+        self.scene = next;
+        self.sync_active_style_from_scene();
+        self.refresh_properties(false);
+        Ok(self.receipt(true, message.into(), started))
+    }
+
+    /// Compact JSON summary of the loaded Bruker 1D experiment (if any) for AI tool context.
+    #[must_use]
+    pub fn bruker_summary(&self) -> Option<serde_json::Value> {
+        let session = self.bruker.as_ref()?;
+        let dto = build_spectra_dto(session, 0.0);
+        Some(serde_json::json!({
+            "bruker_path": session.path.to_string_lossy(),
+            "name": dto.name,
+            "nucleus": dto.nucleus,
+            "spectrometer_mhz": dto.spectrometer_mhz,
+            "pulprog": dto.pulprog,
+            "solvent": dto.solvent,
+            "num_points": dto.num_points,
+            "ppm_left": dto.ppm_left,
+            "ppm_right": dto.ppm_right,
+            "solvent_ref_ppm": dto.solvent_ref_ppm,
+        }))
     }
 
     /// Applies one structured interactive edit to a scene copy (no history / property side effects).
@@ -704,12 +852,9 @@ impl EngineCore {
                 angle_deg,
             } => {
                 let start = draw_ops::display_to_scene(*x, *y);
-                let a = match g
-                    .atoms
-                    .iter()
-                    .find(|a| (a.position.x - start.x).hypot(a.position.y - start.y) <= len * draw_ops::MERGE_FRACTION)
+                let a = match draw_ops::nearest_atom(g, start, len * draw_ops::MERGE_FRACTION, &[])
                 {
-                    Some(existing) => existing.id,
+                    Some(existing) => existing,
                     None => {
                         let id = AtomId(g.atoms.iter().map(|a| a.id.0).max().unwrap_or(0) + 1);
                         g.atoms.push(SceneAtom::new(id, "C", start.x, start.y));
@@ -747,20 +892,38 @@ impl EngineCore {
                 draw_ops::erase_bond(g, b);
                 Ok(format!("Erased bond {b}"))
             }
-            DrawOp::DeleteSelection { atom_ids, bond_ids } => {
-                let atoms = atom_ids
-                    .iter()
-                    .map(|s| draw_ops::resolve_atom(g, s))
-                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-                let bonds = bond_ids
-                    .iter()
-                    .map(|s| draw_ops::resolve_bond(g, s))
-                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-                if atoms.is_empty() && bonds.is_empty() {
+            DrawOp::DeleteSelection {
+                atom_ids,
+                bond_ids,
+                arrow_ids,
+                text_ids,
+                shape_ids,
+                stamp_ids,
+            } => {
+                let sel = SchemeSelection {
+                    atom_ids: atom_ids.clone(),
+                    bond_ids: bond_ids.clone(),
+                    arrow_ids: arrow_ids.clone(),
+                    text_ids: text_ids.clone(),
+                    shape_ids: shape_ids.clone(),
+                    stamp_ids: stamp_ids.clone(),
+                };
+                let r = scheme_ops::resolve(g, &sel)?;
+                if r.is_empty() {
                     return Err("nothing selected".into());
                 }
-                draw_ops::delete_selection(g, &atoms, &bonds);
-                Ok(format!("Deleted {} atoms, {} bonds", atoms.len(), bonds.len()))
+                draw_ops::delete_selection(g, &r.atoms, &r.bonds);
+                scheme_ops::delete_scheme_objects(g, &r);
+                let objects = r.arrows.len() + r.texts.len() + r.shapes.len() + r.stamps.len();
+                Ok(if objects == 0 {
+                    format!("Deleted {} atoms, {} bonds", r.atoms.len(), r.bonds.len())
+                } else {
+                    format!(
+                        "Deleted {} atoms, {} bonds, {objects} scheme objects",
+                        r.atoms.len(),
+                        r.bonds.len()
+                    )
+                })
             }
             DrawOp::MoveAtoms { atom_ids, dx, dy } => {
                 let atoms = atom_ids
@@ -797,6 +960,105 @@ impl EngineCore {
                 *g = SceneGraph::new(&self.active_style_id);
                 Ok("New blank canvas".into())
             }
+            DrawOp::AddArrow {
+                kind,
+                x1,
+                y1,
+                x2,
+                y2,
+                above,
+                below,
+            } => {
+                let id = scheme_ops::add_arrow(g, *kind, (*x1, *y1), (*x2, *y2), above.as_deref(), below.as_deref())?;
+                Ok(format!("Added {kind:?} arrow {id}"))
+            }
+            DrawOp::AddTextBox {
+                x,
+                y,
+                markup,
+                font_size_pt,
+            } => {
+                let id = scheme_ops::add_text_box(g, *x, *y, markup, *font_size_pt)?;
+                Ok(format!("Added text box {id}"))
+            }
+            DrawOp::AddShape {
+                shape,
+                x1,
+                y1,
+                x2,
+                y2,
+                title,
+            } => {
+                let id = scheme_ops::add_shape(g, *shape, (*x1, *y1), (*x2, *y2), title.as_deref())?;
+                Ok(format!("Added {} {id}", shape.label()))
+            }
+            DrawOp::AddStamp {
+                kind,
+                x,
+                y,
+                on_arrow_id,
+            } => {
+                let id = scheme_ops::add_stamp(g, *kind, *x, *y, on_arrow_id.as_deref())?;
+                Ok(format!("Stamped {kind:?} {id}"))
+            }
+            DrawOp::MoveSelection { selection, dx, dy } => {
+                let r = scheme_ops::resolve(g, selection)?;
+                if r.is_empty() {
+                    return Err("nothing to move".into());
+                }
+                if !(dx.is_finite() && dy.is_finite()) {
+                    return Err("move delta must be finite".into());
+                }
+                scheme_ops::translate_resolved(g, &r, *dx, -*dy);
+                Ok(format!("Moved {} objects", selection.object_count()))
+            }
+            DrawOp::DuplicateSelection { selection, dx, dy } => {
+                let r = scheme_ops::resolve(g, selection)?;
+                let frag = scheme_ops::extract_fragment(g, &r);
+                if scheme_ops::fragment_is_empty(&frag) {
+                    return Err("nothing to duplicate".into());
+                }
+                let created = scheme_ops::merge_fragment(g, &frag, *dx, -*dy);
+                Ok(format!("Duplicated {} objects", created.object_count()))
+            }
+            DrawOp::PasteFragment { dx, dy } => {
+                let frag = self
+                    .canvas_clipboard
+                    .as_ref()
+                    .ok_or("canvas clipboard is empty · ⌘C a selection first")?;
+                let created = scheme_ops::merge_fragment(g, frag, *dx, -*dy);
+                Ok(format!("Pasted {} objects", created.object_count()))
+            }
+            DrawOp::AlignSelection { selection, mode } => {
+                let r = scheme_ops::resolve(g, selection)?;
+                let n = scheme_ops::align(g, &r, *mode)?;
+                Ok(match mode {
+                    scheme_ops::AlignMode::CenterY => format!("Aligned {n} items on a horizontal row"),
+                    scheme_ops::AlignMode::CenterX => format!("Aligned {n} items on a vertical column"),
+                    scheme_ops::AlignMode::DistributeHorizontally => {
+                        format!("Distributed {n} items horizontally")
+                    }
+                })
+            }
+            DrawOp::SetStyle { selection, patch } => {
+                let r = scheme_ops::resolve(g, selection)?;
+                scheme_ops::apply_style(g, &r, patch)
+            }
+            DrawOp::ShadeRing {
+                atom_id,
+                bond_id,
+                fill_hex,
+            } => {
+                let atom = match atom_id {
+                    Some(a) => Some(draw_ops::resolve_atom(g, a)?),
+                    None => None,
+                };
+                let bond = match bond_id {
+                    Some(b) => Some(draw_ops::resolve_bond(g, b)?),
+                    None => None,
+                };
+                scheme_ops::shade_ring(g, atom, bond, fill_hex)
+            }
         }
     }
 
@@ -805,11 +1067,58 @@ impl EngineCore {
         let started = Instant::now();
         let mut next = self.scene.clone();
         let message = self.apply_op_to(&mut next, op)?;
-        self.commit_scene(next, message, started)
+        let created = scheme_ops::created_between(&self.scene, &next);
+        let mut receipt = self.commit_scene(next, message, started)?;
+        receipt.created = created;
+        Ok(receipt)
+    }
+
+    /// Stores the selection as the in-app canvas clipboard fragment (pasted with fresh ids by `⌘V`).
+    pub fn copy_selection_to_canvas_clipboard(&mut self, sel: &SchemeSelection) -> Result<ActionReceipt, String> {
+        let started = Instant::now();
+        let r = scheme_ops::resolve(&self.scene, sel)?;
+        let frag = scheme_ops::extract_fragment(&self.scene, &r);
+        if scheme_ops::fragment_is_empty(&frag) {
+            return Err("nothing selected to copy".into());
+        }
+        let n = frag.atoms.len() + frag.arrows.len() + frag.text_boxes.len() + frag.shapes.len() + frag.stamps.len();
+        self.canvas_clipboard = Some(frag);
+        Ok(ActionReceipt {
+            ok: true,
+            message: format!("Copied {n} objects to the canvas clipboard"),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Canonical `SceneGraph` JSON of the active compound (Inspector reads scheme object styles).
+    #[must_use]
+    pub fn scene_json(&self) -> serde_json::Value {
+        serde_json::to_value(&self.scene).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// One-click publication scheme template: adds it as a new compound (one undo step there).
+    pub fn insert_scheme_template(&mut self, template_id: &str) -> Result<StudyStateDto, String> {
+        let info = scheme_templates::template_info(template_id)
+            .ok_or_else(|| format!("unknown scheme template `{template_id}`"))?;
+        let scene = scheme_templates::build_template(template_id, &self.active_style_id, self.bond_len())?;
+        self.new_compound();
+        let id = self.slots[self.active_slot].id.clone();
+        self.rename_compound(&id, &format!("Scheme · {}", info.label))?;
+        self.commit_scene(scene, format!("Inserted {} scheme", info.label), Instant::now())?;
+        Ok(self.study_state(format!("Inserted publication scheme · {}", info.label)))
     }
 
     /// Dry-runs `op` on a scene copy and returns the exact bonds it would add / remove (display pt).
+    /// Empty-canvas stamp/bond previews evaluate on a clean `SceneGraph` so existing atoms at `(0, 0)`
+    /// (such as startup Aspirin) never swallow or distort the floating hover ghost.
     pub fn preview_edit(&self, op: &DrawOp) -> Result<EditPreviewDto, String> {
+        if matches!(op, DrawOp::StampRing { .. } | DrawOp::BondAtPoint { .. }) {
+            let empty = SceneGraph::new(&self.active_style_id);
+            let mut next = empty.clone();
+            let message = self.apply_op_to(&mut next, op)?;
+            draw_ops::prune_dangling(&mut next);
+            return Ok(diff_scenes(&empty, &next, message));
+        }
         let mut next = self.scene.clone();
         let message = self.apply_op_to(&mut next, op)?;
         draw_ops::prune_dangling(&mut next);
@@ -869,14 +1178,13 @@ impl EngineCore {
                                     format!("{:?}#{}={lbl}", c.kind, c.index)
                                 })
                                 .collect();
-                            if dummies == 0 {
-                                if let Ok(p) = mol.properties() {
+                            if dummies == 0
+                                && let Ok(p) = mol.properties() {
                                     formula = p.hill_formula;
                                     avg = p.average_mw;
                                     mono = p.monoisotopic_mass;
                                     net_charge = p.net_charge;
                                 }
-                            }
                         }
                         Err(e) => inchi_key = format!("RDKit rejected structure: {e}"),
                     }
@@ -919,7 +1227,54 @@ impl EngineCore {
     /// Live CoordGen 2D cleanup of the CURRENT drawing (not a stale SMILES): scene -> V3000 molblock
     /// -> `clean_2d_molblock` (atom order preserved) -> rescale to `fixed_bond_length_pt`, keeping
     /// the previous centroid, every atom id, label, and superatom.
+    ///
+    /// Multi-molecule schemes are cleaned fragment by fragment, so every reactant / product keeps its
+    /// place on the artboard (arrows, captions and boxes stay where they were drawn).
     fn cleanup_2d_into(&self, g: &mut SceneGraph) -> Result<String, String> {
+        if g.atoms.is_empty() {
+            return Err("Canvas is empty: nothing to clean up".into());
+        }
+        let all: std::collections::BTreeSet<AtomId> = g.atoms.iter().map(|a| a.id).collect();
+        let comps = scheme_ops::atom_components(g, &all);
+        if comps.len() <= 1 {
+            return self.cleanup_2d_fragment(g);
+        }
+        let mut cleaned = 0usize;
+        for comp in &comps {
+            let mut sub = SceneGraph::new(g.style_id.clone());
+            sub.atoms = g.atoms.iter().filter(|a| comp.contains(&a.id)).cloned().collect();
+            sub.bonds = g
+                .bonds
+                .iter()
+                .filter(|b| comp.contains(&b.begin) && comp.contains(&b.end))
+                .cloned()
+                .collect();
+            if sub.bonds.is_empty() {
+                continue; // lone atoms / labels keep their position
+            }
+            self.cleanup_2d_fragment(&mut sub)?;
+            for sa in &sub.atoms {
+                if let Some(a) = g.atoms.iter_mut().find(|a| a.id == sa.id) {
+                    a.position = sa.position;
+                }
+            }
+            for sb in &sub.bonds {
+                if let Some(b) = g.bonds.iter_mut().find(|b| b.id == sb.id) {
+                    b.begin = sb.begin;
+                    b.end = sb.end;
+                    b.stereo = sb.stereo;
+                }
+            }
+            cleaned += 1;
+        }
+        Ok(format!(
+            "CoordGen 2D cleanup: {cleaned} molecules cleaned in place ({} atoms)",
+            g.atoms.len()
+        ))
+    }
+
+    /// CoordGen cleanup of one connected fragment (keeps its centroid).
+    fn cleanup_2d_fragment(&self, g: &mut SceneGraph) -> Result<String, String> {
         if g.atoms.is_empty() {
             return Err("Canvas is empty: nothing to clean up".into());
         }
@@ -1027,6 +1382,7 @@ impl EngineCore {
             } else {
                 self.undo_stack.push(current);
             }
+            self.sync_active_style_from_scene();
             self.refresh_properties(false);
             let msg = if undo { "Undo" } else { "Redo" };
             return Ok(self.receipt(true, msg.into(), started));
@@ -1208,6 +1564,7 @@ impl EngineCore {
         self.redo_stack = std::mem::take(&mut slot.redo);
         self.properties.compound_id = slot.id.clone();
         self.properties.label = slot.label.clone();
+        self.sync_active_style_from_scene();
         self.refresh_properties(false);
     }
 
@@ -1344,9 +1701,16 @@ impl EngineCore {
             return Err("A study keeps at least one compound (use New Blank Canvas to clear it)".into());
         }
         let idx = self.slot_index(id)?;
+        let prev_active = self.active_slot;
         self.park_active();
         let removed = self.slots.remove(idx);
-        let next = if idx < self.slots.len() { idx } else { self.slots.len() - 1 };
+        let next = if idx < prev_active {
+            prev_active - 1
+        } else if idx > prev_active {
+            prev_active
+        } else {
+            idx.min(self.slots.len() - 1)
+        };
         self.activate(next);
         Ok(self.study_state(format!("Deleted {}", removed.label)))
     }
@@ -1357,7 +1721,7 @@ impl EngineCore {
         let started = Instant::now();
         let style = self.active_style();
         self.refresh_properties(chem_rdkit_bridge::is_loaded());
-        let preview_svg = if self.scene.atoms.is_empty() {
+        let preview_svg = if scheme_ops::fragment_is_empty(&self.scene) {
             None
         } else {
             let scene = self.scene.clone();
@@ -1467,11 +1831,10 @@ impl EngineCore {
             }
         }
 
-        if let Some(first) = slots.first() {
-            if self.styles.contains_key(&first.scene.style_id) {
+        if let Some(first) = slots.first()
+            && self.styles.contains_key(&first.scene.style_id) {
                 self.active_style_id = first.scene.style_id.clone();
             }
-        }
         self.slots = slots;
         self.scene = SceneGraph::new(&self.active_style_id);
         self.undo_stack.clear();
@@ -1486,17 +1849,33 @@ impl EngineCore {
     /// Writes the active structure as a standalone `pdf` (1.4), `svg`, or 600-DPI `png` file.
     pub fn export_structure(&mut self, format: &str, path: &Path) -> Result<ActionReceipt, String> {
         let started = Instant::now();
-        if self.scene.atoms.is_empty() {
+        if !matches!(format, "pdf" | "svg" | "png") {
+            return Err(format!("unsupported export format `{format}`"));
+        }
+        if scheme_ops::fragment_is_empty(&self.scene) {
             return Err("Canvas is empty: nothing to export".into());
         }
         let style = self.active_style();
         let scene = self.scene.clone();
-        let bundle = render_bundle(&scene, &style, self.fonts_mut())
-            .map_err(|e| format!("chem-render failed: {e}"))?;
+        let display_scene = compile_scene(&scene, &style, self.fonts_mut(), LayoutOptions::default())
+            .map_err(|e| format!("layout compile failed: {e}"))?;
         let (bytes, label) = match format {
-            "pdf" => (bundle.pdf_1_4, "PDF 1.4"),
-            "svg" => (bundle.svg, "SVG"),
-            "png" => (bundle.png_600dpi, "600-DPI PNG"),
+            "pdf" => (
+                render_pdf_1_4(&display_scene, &scene)
+                    .map_err(|e| format!("chem-render failed: {e}"))?,
+                "PDF 1.4",
+            ),
+            "svg" => (
+                render_svg(&display_scene, &scene, &SvgOptions::default())
+                    .map_err(|e| format!("chem-render failed: {e}"))?
+                    .into_bytes(),
+                "SVG",
+            ),
+            "png" => (
+                render_png_600dpi(&display_scene, &scene)
+                    .map_err(|e| format!("chem-render failed: {e}"))?,
+                "600-DPI PNG",
+            ),
             other => return Err(format!("unsupported export format `{other}`")),
         };
         let tmp = path.with_extension(format!("{format}.bondsmith-tmp"));
@@ -1547,12 +1926,8 @@ impl EngineCore {
         out
     }
 
-    pub fn open_bruker_1d(&mut self, folder_path: &str) -> Result<SpectraLoadedDto, String> {
-        let started = Instant::now();
-        let resolved = resolve_bruker_path(folder_path);
-        let exp = Bruker1D::read(&resolved)
-            .map_err(|e| format!("Bruker 1D read failed ({}): {e}", resolved.display()))?;
-        let recipe = DspRecipe1D::default();
+    fn install_bruker_exp(&mut self, resolved: PathBuf, exp: Bruker1D, started: Instant) -> Result<SpectraLoadedDto, String> {
+        let recipe = DspRecipe1D::for_experiment(&exp);
         let processed = self
             .pipeline
             .process_bruker(&exp, &recipe)
@@ -1563,6 +1938,11 @@ impl EngineCore {
             .and_then(|n| n.to_str())
             .unwrap_or("Bruker 1D")
             .to_owned();
+        let last_arpls_log10_lambda = if processed.baseline.lambda > 0.0 {
+            processed.baseline.lambda.log10().clamp(3.0, 9.0)
+        } else {
+            6.0
+        };
 
         let session = LoadedBrukerSession {
             path: resolved,
@@ -1570,20 +1950,40 @@ impl EngineCore {
             exp,
             recipe,
             processed,
+            last_arpls_log10_lambda,
         };
         let dto = build_spectra_dto(&session, started.elapsed().as_secs_f64() * 1000.0);
         self.bruker = Some(session);
         Ok(dto)
     }
 
+    pub fn open_bruker_1d(&mut self, folder_path: &str) -> Result<SpectraLoadedDto, String> {
+        let started = Instant::now();
+        let resolved = resolve_bruker_path(folder_path);
+        let exp = Bruker1D::read(&resolved)
+            .map_err(|e| format!("Bruker 1D read failed ({}): {e}", resolved.display()))?;
+        self.install_bruker_exp(resolved, exp, started)
+    }
+
+    /// Completes a Bruker import prepared outside the engine mutex, cleaning up any previous
+    /// temporary extraction directories and tracking the new one until next import or exit.
+    pub fn finish_bruker_import(&mut self, prepared: PreparedBrukerImport) -> Result<BrukerImportDto, String> {
+        let started = Instant::now();
+        self.cleanup_bruker_temp_dirs();
+        if let Some(td) = prepared.temp_dir {
+            self.bruker_temp_dirs.push(td);
+        }
+        let loaded = self.install_bruker_exp(prepared.first_path, prepared.exp, started)?;
+        Ok(BrukerImportDto {
+            loaded,
+            experiments: prepared.experiments,
+        })
+    }
+
     /// Smart import of anything dropped / picked (expno, fid, pdata/1/1r, parent folder, .zip).
     pub fn import_bruker_path(&mut self, raw: &str) -> Result<BrukerImportDto, String> {
-        let path = resolve_bruker_path(raw);
-        let exps = crate::bruker_import::resolve_bruker_1d_experiments(&path)?;
-        let experiments = crate::bruker_import::describe_experiments(&path, &exps);
-        let first = exps.first().ok_or("no experiment")?;
-        let loaded = self.open_bruker_1d(&first.to_string_lossy())?;
-        Ok(BrukerImportDto { loaded, experiments })
+        let prepared = prepare_bruker_import(raw)?;
+        self.finish_bruker_import(prepared)
     }
 
     pub fn reprocess_bruker_recipe(&mut self, req: UpdateRecipeRequest) -> Result<SpectraLoadedDto, String> {
@@ -1611,6 +2011,9 @@ impl EngineCore {
             });
         }
 
+        if let Some(log_lam) = req.arpls_log10_lambda {
+            session.last_arpls_log10_lambda = log_lam.clamp(3.0, 9.0);
+        }
         if let Some(enabled) = req.arpls_enabled {
             if enabled {
                 let lambda = req
@@ -1624,15 +2027,14 @@ impl EngineCore {
             } else {
                 session.recipe.baseline = BaselineMethod::None;
             }
-        } else if let Some(log_lam) = req.arpls_log10_lambda {
-            if matches!(session.recipe.baseline, BaselineMethod::ArPls { .. }) {
+        } else if let Some(log_lam) = req.arpls_log10_lambda
+            && matches!(session.recipe.baseline, BaselineMethod::ArPls { .. }) {
                 session.recipe.baseline = BaselineMethod::ArPls {
                     lambda: Some(10.0_f64.powf(log_lam.clamp(3.0, 9.0))),
                     ratio: 1e-3,
                     max_iter: 12,
                 };
             }
-        }
 
         if let Some(auto_ref) = req.auto_reference {
             session.recipe.auto_reference = auto_ref;
@@ -1645,6 +2047,9 @@ impl EngineCore {
             .pipeline
             .process_bruker(&session.exp, &session.recipe)
             .map_err(|e| format!("nmr-dsp reprocess failed: {e}"))?;
+        if !matches!(session.recipe.baseline, BaselineMethod::None) && processed.baseline.lambda > 0.0 {
+            session.last_arpls_log10_lambda = processed.baseline.lambda.log10().clamp(3.0, 9.0);
+        }
         session.processed = processed;
 
         Ok(build_spectra_dto(
@@ -1703,7 +2108,10 @@ impl EngineCore {
         let k_start = (k_start_f.floor().max(0.0) as usize).min(n.saturating_sub(1));
         let k_end = (k_end_f.ceil().max((k_start + 1) as f64) as usize).min(n);
 
-        if req.dragging_phase {
+        let phase_differs = (f64::from(req.ph0_deg) - p.phase.ph0_deg).abs() > 1e-3
+            || (f64::from(req.ph1_deg) - p.phase.ph1_deg).abs() > 1e-3;
+
+        if req.dragging_phase || phase_differs {
             let pivot_frac = ((p.offset_ppm - f64::from(req.pivot_ppm)) / sw).clamp(0.0, 1.0);
             let params = PhaseParams {
                 ph0_deg: f64::from(req.ph0_deg),
@@ -1753,20 +2161,27 @@ fn build_spectra_dto(session: &LoadedBrukerSession, elapsed_ms: f64) -> SpectraL
         None => "manual",
     };
     let arpls_enabled = !matches!(session.recipe.baseline, BaselineMethod::None);
-    let arpls_log10_lambda = p.baseline.lambda.max(1.0).log10();
+    let arpls_log10_lambda = if arpls_enabled && p.baseline.lambda > 0.0 {
+        p.baseline.lambda.log10()
+    } else {
+        session.last_arpls_log10_lambda
+    };
     let pivot_ppm = p.offset_ppm - p.phase.pivot_frac * p.sw_ppm;
 
     let solvent_ref_ppm = if let Some(ref sr) = p.solvent_ref {
-        sr.target_ppm
+        Some(sr.target_ppm)
     } else if let Some(sv) = parse_solvent(&acq.solvent) {
         let entry = solvent_entry(sv);
-        if acq.nuc1.to_ascii_uppercase().contains("13C") {
-            entry.c13_ppm.unwrap_or(entry.h1_ppm)
+        let nuc = acq.nuc1.to_ascii_uppercase();
+        if nuc.contains("13C") {
+            entry.c13_ppm
+        } else if nuc.contains("1H") {
+            Some(entry.h1_ppm)
         } else {
-            entry.h1_ppm
+            None
         }
     } else {
-        7.26
+        None
     };
 
     SpectraLoadedDto {
@@ -1871,7 +2286,7 @@ mod tests {
 
         // Atomic .chem/ and .chemz round-trip with < 30 KB preview.svg
         let tmp = std::env::temp_dir().join(format!(
-            "bondsmith-desktop-p1b-{}",
+            "bondsmith-desktop-roundtrip-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&tmp);
@@ -1952,7 +2367,7 @@ mod tests {
             pivot_ppm: loaded.pivot_ppm as f32,
             arpls_enabled: true,
             arpls_log10_lambda: 6.0,
-            solvent_ref_ppm: loaded.solvent_ref_ppm as f32,
+            solvent_ref_ppm: loaded.solvent_ref_ppm.map(|v| v as f32),
             dragging_phase: true,
         };
 

@@ -103,15 +103,50 @@ export function canvasPalette(theme: ResolvedTheme): CanvasPalette {
 
 const inkCache = new Map<string, string>();
 
+/** Dark Mode replacement for near-black neutral ink. */
+export const DARK_MODE_INK = "#eceef2";
+
 /**
  * Remaps a Rust-emitted BSDS colour for on-screen display (never for export / print):
- * - Near-neutral dark ink (`#000000`, `#111111`, `#0f172a`, ...) -> platinum `#eceef2` in Dark Mode,
- *   carbon `#111214` in Light Mode (decided by luminance + chroma, not exact hex).
- * - Element accent colours (O, N, S, halogens) keep their hue and are lightened 40% in Dark Mode.
+ * - Dark Mode: ONLY near-black neutral ink (`r < 32 && g < 32 && b < 32`) becomes platinum
+ *   `#eceef2` (alpha preserved).
+ * - Every explicit coloured highlight (purple / teal / cobalt / crimson bonds and text, mint / sky /
+ *   navy badges, tinted callout fills, radical lobes, element colours) is preserved exactly, in
+ *   both Light and Dark Mode, so a scheme reads identically on screen and in the exported figure.
  */
 export function themeInk(css: string, theme: ResolvedTheme): string {
-  const key = `${theme}|${css}`;
+  if (theme !== "dark") return css;
+  const key = css;
   const cached = inkCache.get(key);
+  if (cached) return cached;
+  const m = /^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/.exec(css.trim());
+  let out = css;
+  if (m) {
+    const r = Number(m[1]);
+    const g = Number(m[2]);
+    const b = Number(m[3]);
+    if (r < 32 && g < 32 && b < 32) {
+      out = m[4] !== undefined ? `rgba(236,238,242,${m[4]})` : DARK_MODE_INK;
+    }
+  }
+  inkCache.set(key, out);
+  return out;
+}
+
+const backdropCache = new Map<string, string>();
+
+/**
+ * Dark Mode treatment for BSDS backdrop fills / strokes (callouts, header bars, ring tints, badges):
+ * - near-black neutral ink -> platinum (same rule as {@link themeInk});
+ * - pale pastel fills (luminance > 0.72, e.g. `#dbeafe`, `#e5e7eb`, `#ede9fe`) keep their hue but
+ *   drop to 30% of their alpha, so they read as a tint on the dark paper and the platinum bonds /
+ *   labels drawn on top stay legible (instead of ~1.1:1 platinum-on-pastel);
+ * - saturated colours (navy / mint / cobalt badges, coloured strokes) are preserved exactly.
+ * Light Mode, Print Preview and every export are unaffected.
+ */
+export function themeBackdrop(css: string, theme: ResolvedTheme): string {
+  if (theme !== "dark") return css;
+  const cached = backdropCache.get(css);
   if (cached) return cached;
   const m = /^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/.exec(css.trim());
   let out = css;
@@ -121,15 +156,9 @@ export function themeInk(css: string, theme: ResolvedTheme): string {
     const b = Number(m[3]);
     const a = m[4] !== undefined ? Number(m[4]) : 1;
     const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-    const neutralDark = lum < 0.32 && chroma < 48;
-    if (neutralDark) {
-      out = theme === "dark" ? `rgba(236,238,242,${a})` : `rgba(17,18,20,${a})`;
-    } else if (theme === "dark") {
-      const lift = (c: number): number => Math.round(c + (255 - c) * 0.4);
-      out = `rgba(${lift(r)},${lift(g)},${lift(b)},${a})`;
-    }
+    if (r < 32 && g < 32 && b < 32) out = themeInk(css, theme);
+    else if (lum > 0.72) out = `rgba(${r},${g},${b},${(a * 0.3).toFixed(3)})`;
   }
-  inkCache.set(key, out);
+  backdropCache.set(css, out);
   return out;
 }

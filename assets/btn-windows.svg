@@ -11,6 +11,6 @@
     <rect x="0" y="10.5" width="8.5" height="8.5" rx="0.8"/>
     <rect x="10.5" y="10.5" width="8.5" height="8.5" rx="0.8"/>
   </g>
-  <text x="46" y="23.5" fill="#f4f6f8" font-family="-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Helvetica,Arial,sans-serif" font-size="13.2" font-weight="700" letter-spacing="-0.25">Download for Windows</text>
+  <text x="46" y="23.5" fill="#f4f6f8" font-family="-apple-system,BlinkMacSystemFont,'Inter','Segoe UI','Arimo',system-ui,sans-serif" font-size="13.2" font-weight="700" letter-spacing="-0.25">Download for Windows</text>
   <text x="46" y="38.5" fill="#94a3b8" font-family="ui-monospace,'SFMono-Regular','JetBrains Mono',Menlo,monospace" font-size="9.6" font-weight="500" letter-spacing="-0.1">Windows 10/11 x64 · .exe</text>
 </svg>

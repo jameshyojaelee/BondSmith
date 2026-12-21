@@ -1,0 +1,76 @@
+# BondSmith Desktop Host (`apps/desktop/src-tauri`) License, Advisory & Dependency Ban Gate
+# Run via:
+#   cargo deny --config apps/desktop/src-tauri/deny.toml --manifest-path apps/desktop/src-tauri/Cargo.toml check licenses advisories bans
+#
+# All 9 core workspace crates (`crates/*`) remain governed by the strictly permissive root `deny.toml`.
+# This scoped desktop configuration documents the narrow upstream transitive exceptions introduced
+# solely by the Tauri v2 / GTK / dirs desktop shell.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = [
+    # `quick-xml 0.38.4` is constrained by `plist 1.8.0` inside `tauri 2` / `tauri-utils 2.9.x`,
+    # which only reads local bundle Info.plist metadata (never untrusted remote XML). Remove once
+    # upstream `plist` / `tauri` bumps `quick-xml >= 0.41`.
+    { id = "RUSTSEC-2026-0194", reason = "Transitive quick-xml 0.38.4 via tauri -> plist (local Info.plist only)" },
+    { id = "RUSTSEC-2026-0195", reason = "Transitive quick-xml 0.38.4 via tauri -> plist (local Info.plist only)" },
+]
+
+[licenses]
+# Strict permissive allowlist (+ Apache-2.0 WITH LLVM-exception for `target-lexicon` via Linux GTK build deps).
+# Any GPL-*, LGPL-*, AGPL-*, SSPL-*, ODbL-*, LPPL-*, or proprietary license fails CI.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "OFL-1.1",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+# Weak file-level copyleft (MPL-2.0) exceptions strictly scoped to Tauri v2 / wry / dirs transitive crates.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+]
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+allow-workspace = false
+deny = [
+    { name = "thermorawfilereader", reason = "Restrictive vendor EULA" },
+    { name = "openbabel", reason = "GPLv2 license forbidden in MIT core" },
+    { name = "openbabel-sys", reason = "GPLv2 license forbidden in MIT core" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

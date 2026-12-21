@@ -19,8 +19,11 @@ use chem_model::{
     AtomId, BondId, BondOrder, BondStereo, DoubleBondOffset, Point2D, SceneAtom, SceneBond,
     SceneGraph, SuperatomGroup, SuperatomId, SuperatomSubgraph,
 };
+use chem_model::{ArrowKind, ChemStampKind};
 use chem_rdkit_bridge::Composition;
 use serde::{Deserialize, Serialize};
+
+use crate::scheme_ops::{self, AlignMode, SchemeSelection, ShapeTool, StylePatch};
 
 /// Fraction of the bond length within which a new vertex snaps onto an existing atom.
 pub const MERGE_FRACTION: f64 = 0.3;
@@ -187,6 +190,14 @@ pub enum DrawOp {
         atom_ids: Vec<String>,
         #[serde(default)]
         bond_ids: Vec<String>,
+        #[serde(default)]
+        arrow_ids: Vec<String>,
+        #[serde(default)]
+        text_ids: Vec<String>,
+        #[serde(default)]
+        shape_ids: Vec<String>,
+        #[serde(default)]
+        stamp_ids: Vec<String>,
     },
     /// Translate atoms by a display-space delta.
     MoveAtoms { atom_ids: Vec<String>, dx: f64, dy: f64 },
@@ -203,6 +214,83 @@ pub enum DrawOp {
     /// Mirror the whole drawing (`horizontal` = left/right).
     Flip { horizontal: bool },
     ClearCanvas,
+    // ----------------------------------------------------------------- v0.2 scheme artboard
+    /// Reaction-arrow tool drag (`start` -> `end`), optional rich markup labels.
+    AddArrow {
+        #[serde(default)]
+        kind: ArrowKind,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[serde(default)]
+        above: Option<String>,
+        #[serde(default)]
+        below: Option<String>,
+    },
+    /// Text tool click on empty canvas: rich caption (`**bold**`, `*italic*`, `_2`, `^+`, `{#hex|..}`).
+    AddTextBox {
+        x: f64,
+        y: f64,
+        markup: String,
+        #[serde(default)]
+        font_size_pt: Option<f64>,
+    },
+    /// Framing-shape tool drag (callout box / header bar / arc bracket).
+    AddShape {
+        shape: ShapeTool,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// Chemistry stamp tool click (optionally snapped above a reaction arrow).
+    AddStamp {
+        kind: ChemStampKind,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        on_arrow_id: Option<String>,
+    },
+    /// Drag-move of a mixed selection (atoms / bonds / arrows / text / shapes / stamps).
+    MoveSelection {
+        selection: SchemeSelection,
+        dx: f64,
+        dy: f64,
+    },
+    /// ⌥-drag / ⌘D duplicate with fresh ids, offset by a display-space delta.
+    DuplicateSelection {
+        selection: SchemeSelection,
+        dx: f64,
+        dy: f64,
+    },
+    /// Pastes the engine's canvas clipboard fragment with fresh ids.
+    PasteFragment {
+        #[serde(default)]
+        dx: f64,
+        #[serde(default)]
+        dy: f64,
+    },
+    /// Align Center Y / Align Center X / Distribute Horizontally across fragments + objects.
+    AlignSelection {
+        selection: SchemeSelection,
+        mode: AlignMode,
+    },
+    /// Inspector style swatches / toggles / inline label editors.
+    SetStyle {
+        selection: SchemeSelection,
+        patch: Box<StylePatch>,
+    },
+    /// Translucent fill on the smallest ring through an atom or bond (toggle).
+    ShadeRing {
+        #[serde(default)]
+        atom_id: Option<String>,
+        #[serde(default)]
+        bond_id: Option<String>,
+        fill_hex: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +356,7 @@ pub fn resolve_bond(g: &SceneGraph, raw: &str) -> Result<BondId, String> {
         .trim()
         .parse()
         .map_err(|e| format!("invalid bond id: {e}"))?;
-    if g.bond(id).is_none() {
+    if g.bond(id).is_none() && !g.ring_crossing_bonds.iter().any(|b| b.id == id) {
         return Err(format!("bond {id} not found"));
     }
     Ok(id)
@@ -304,10 +392,6 @@ fn next_atom_id(g: &SceneGraph) -> AtomId {
     AtomId(g.atoms.iter().map(|a| a.id.0).max().unwrap_or(0) + 1)
 }
 
-fn next_bond_id(g: &SceneGraph) -> BondId {
-    BondId(g.bonds.iter().map(|b| b.id.0).max().unwrap_or(0) + 1)
-}
-
 fn add_atom(g: &mut SceneGraph, element: &str, p: Point2D) -> AtomId {
     let id = next_atom_id(g);
     g.atoms.push(SceneAtom::new(id, element, p.x, p.y));
@@ -322,12 +406,12 @@ fn ensure_bond(g: &mut SceneGraph, a: AtomId, b: AtomId, order: BondOrder) -> Op
     if let Some(i) = find_bond_index(g, a, b) {
         return Some(i);
     }
-    let id = next_bond_id(g);
+    let id = scheme_ops::next_bond_id(g);
     g.bonds.push(SceneBond::new(id, a, b, order));
     Some(g.bonds.len() - 1)
 }
 
-fn nearest_atom(g: &SceneGraph, p: Point2D, tol: f64, exclude: &[AtomId]) -> Option<AtomId> {
+pub fn nearest_atom(g: &SceneGraph, p: Point2D, tol: f64, exclude: &[AtomId]) -> Option<AtomId> {
     let mut best: Option<(AtomId, f64)> = None;
     for a in &g.atoms {
         if exclude.contains(&a.id) {
@@ -389,6 +473,7 @@ fn target_valence(element: &str, charge: i8, bond_sum: u32) -> Option<u32> {
     let q = i32::from(charge);
     let adj = match element {
         "C" | "Si" | "Ge" => -q.abs(),
+        "B" | "Al" => -q,
         "N" | "P" | "As" | "O" | "S" | "Se" | "Te" => q,
         _ => -q.abs(),
     };
@@ -437,8 +522,13 @@ pub fn recompute_implicit_h(g: &mut SceneGraph) {
         }
         let sum = sums.get(&atom.id).copied().unwrap_or(0);
         if let Some(v) = target_valence(&atom.element, atom.formal_charge, sum) {
-            let h = v.saturating_sub(sum).saturating_sub(u32::from(atom.explicit_h));
+            let h = v
+                .saturating_sub(sum)
+                .saturating_sub(u32::from(atom.explicit_h))
+                .saturating_sub(u32::from(atom.radical_electrons));
             atom.implicit_h = h.min(u32::from(u8::MAX)) as u8;
+        } else {
+            atom.implicit_h = 0;
         }
     }
 }
@@ -449,6 +539,7 @@ pub fn prune_dangling(g: &mut SceneGraph) {
     g.bonds
         .retain(|b| ids.contains(&b.begin) && ids.contains(&b.end) && b.begin != b.end);
     g.superatoms.retain(|s| ids.contains(&s.attachment_atom));
+    scheme_ops::prune_scheme_dangling(g);
 }
 
 fn remove_atoms(g: &mut SceneGraph, ids: &BTreeSet<AtomId>) {
@@ -456,6 +547,7 @@ fn remove_atoms(g: &mut SceneGraph, ids: &BTreeSet<AtomId>) {
     g.bonds
         .retain(|b| !ids.contains(&b.begin) && !ids.contains(&b.end));
     g.superatoms.retain(|s| !ids.contains(&s.attachment_atom));
+    scheme_ops::prune_scheme_dangling(g);
 }
 
 /// Removes plain, unlabelled carbons that became isolated (avoids stray `CH4` litter after erasing).
@@ -469,8 +561,16 @@ fn remove_orphan_carbons(g: &mut SceneGraph, candidates: &BTreeSet<AtomId>) {
                     && a.label_override.is_none()
                     && a.formal_charge == 0
                     && a.isotope.is_none()
+                    && a.badge.is_none()
+                    && a.radical_lobe.is_none()
+                    && a.radical_electrons == 0
+                    && a.color.is_none()
             }) && neighbors(g, id).is_empty()
                 && !g.superatoms.iter().any(|s| s.attachment_atom == id)
+                && !g
+                    .ring_crossing_bonds
+                    .iter()
+                    .any(|rc| rc.external_atom == id || rc.ring_atom_ids.contains(&id))
         })
         .collect();
     if !orphans.is_empty() {
@@ -665,7 +765,7 @@ fn kekulize_ring(g: &mut SceneGraph, ring_bond_idx: &[usize]) {
 pub fn stamp_ring(g: &mut SceneGraph, kind: RingKind, center: Point2D, bond_len: f64) -> Vec<AtomId> {
     let n = kind.size();
     let r = circumradius(n, bond_len);
-    let start = if n % 4 == 0 {
+    let start = if n.is_multiple_of(4) {
         PI / 2.0 + PI / n as f64
     } else {
         PI / 2.0
@@ -686,7 +786,10 @@ pub fn ring_on_atom(
     let n = kind.size();
     let p = pos(g, atom);
     let deg = neighbors(g, atom).len();
-    let element = g.atom(atom).map(|a| a.element.clone()).unwrap_or_default();
+    let (element, charge) = g
+        .atom(atom)
+        .map(|a| (a.element.clone(), a.formal_charge))
+        .unwrap_or_default();
     let collapsed = g
         .superatoms
         .iter()
@@ -706,7 +809,7 @@ pub fn ring_on_atom(
         0 => true,
         1 => !kind.unsaturated() || can_take_double(g, atom, 2),
         _ => false,
-    } && max_valence(&element, 0) >= (bond_order_sum(g, atom) + 2);
+    } && max_valence(&element, charge) >= (bond_order_sum(g, atom) + 2);
     let spiro = !share_vertex
         && !kind.unsaturated()
         && deg == 2
@@ -754,6 +857,16 @@ pub fn ring_on_atom(
 pub fn fuse_ring(g: &mut SceneGraph, kind: RingKind, bond: BondId) -> Result<Vec<AtomId>, String> {
     let b = g.bond(bond).ok_or_else(|| format!("bond {bond} not found"))?.clone();
     let (a_id, b_id) = (b.begin, b.end);
+    for end_id in [a_id, b_id] {
+        let is_generic = g.atom(end_id).is_some_and(|a| a.element == "*");
+        let is_collapsed = g
+            .superatoms
+            .iter()
+            .any(|s| s.collapsed && s.attachment_atom == end_id);
+        if is_collapsed || is_generic {
+            return Err("cannot fuse a ring onto an abbreviation / generic label".into());
+        }
+    }
     let pa = pos(g, a_id);
     let pb = pos(g, b_id);
     let side_len = dist(pa, pb);
@@ -810,7 +923,8 @@ fn apply_preset(bond: &mut SceneBond, preset: BondPreset, narrow_end: AtomId) {
     }
 }
 
-/// Cycles `Single -> Double -> Triple -> Single`, or applies / flips the active wedge.
+/// Cycles `Single -> Double -> Triple -> Single`, applies an explicit `Double`/`Triple` preset,
+/// or applies / flips the active wedge.
 pub fn bond_click(g: &mut SceneGraph, bond: BondId, preset: BondPreset) -> Result<String, String> {
     let b = g
         .bonds
@@ -828,6 +942,10 @@ pub fn bond_click(g: &mut SceneGraph, bond: BondId, preset: BondPreset) -> Resul
         return Ok(format!("Applied {preset:?} wedge on {bond}"));
     }
     b.stereo = BondStereo::None;
+    if matches!(preset, BondPreset::Double | BondPreset::Triple) && b.order != preset.order() {
+        b.order = preset.order();
+        return Ok(format!("{bond} order -> {:?}", b.order));
+    }
     b.order = match b.order {
         BondOrder::Single => BondOrder::Double,
         BondOrder::Double => BondOrder::Triple,
@@ -861,6 +979,19 @@ pub fn bond_from_atom(
         return Err("cannot bond an atom to itself".into());
     }
     if let Some(ix) = find_bond_index(g, from, target) {
+        if preset.is_wedge() {
+            let b = &mut g.bonds[ix];
+            let target_stereo = preset.stereo();
+            if b.stereo == target_stereo && b.order == BondOrder::Single && b.begin == from {
+                std::mem::swap(&mut b.begin, &mut b.end);
+                return Ok(format!("Flipped wedge direction on {}", b.id));
+            }
+            b.begin = from;
+            b.end = target;
+            b.order = BondOrder::Single;
+            b.stereo = target_stereo;
+            return Ok(format!("Applied {preset:?} wedge {from} -> {target}"));
+        }
         let id = g.bonds[ix].id;
         return bond_click(g, id, preset);
     }
@@ -936,12 +1067,18 @@ pub fn erase_atom(g: &mut SceneGraph, atom: AtomId) {
 }
 
 pub fn erase_bond(g: &mut SceneGraph, bond: BondId) {
-    let Some(b) = g.bond(bond).cloned() else {
+    if let Some(b) = g.bond(bond).cloned() {
+        g.bonds.retain(|x| x.id != bond);
+        scheme_ops::prune_scheme_dangling(g);
+        let ends: BTreeSet<AtomId> = [b.begin, b.end].into_iter().collect();
+        remove_orphan_carbons(g, &ends);
         return;
-    };
-    g.bonds.retain(|x| x.id != bond);
-    let ends: BTreeSet<AtomId> = [b.begin, b.end].into_iter().collect();
-    remove_orphan_carbons(g, &ends);
+    }
+    if let Some(pos) = g.ring_crossing_bonds.iter().position(|rc| rc.id == bond) {
+        let rc = g.ring_crossing_bonds.remove(pos);
+        let ends: BTreeSet<AtomId> = [rc.external_atom].into_iter().collect();
+        remove_orphan_carbons(g, &ends);
+    }
 }
 
 pub fn delete_selection(g: &mut SceneGraph, atoms: &BTreeSet<AtomId>, bonds: &BTreeSet<BondId>) {
@@ -952,7 +1089,13 @@ pub fn delete_selection(g: &mut SceneGraph, atoms: &BTreeSet<AtomId>, bonds: &BT
             touched.insert(b.end);
         }
     }
+    for rc in &g.ring_crossing_bonds {
+        if bonds.contains(&rc.id) || atoms.contains(&rc.external_atom) {
+            touched.insert(rc.external_atom);
+        }
+    }
     g.bonds.retain(|b| !bonds.contains(&b.id));
+    g.ring_crossing_bonds.retain(|rc| !bonds.contains(&rc.id));
     remove_atoms(g, atoms);
     let touched: BTreeSet<AtomId> = touched.difference(atoms).copied().collect();
     remove_orphan_carbons(g, &touched);
@@ -979,6 +1122,7 @@ pub fn flip(g: &mut SceneGraph, horizontal: bool) {
             a.position.y = 2.0 * cy - a.position.y;
         }
     }
+    scheme_ops::mirror_scheme(g, horizontal, cx, cy);
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,6 +1559,10 @@ pub fn write_molblock_v3000(g: &SceneGraph) -> String {
         );
         if a.formal_charge != 0 {
             let _ = write!(s, " CHG={}", a.formal_charge);
+        }
+        if a.radical_electrons > 0 {
+            let rad = if a.radical_electrons == 1 { 2 } else { 3 };
+            let _ = write!(s, " RAD={rad}");
         }
         if let Some(m) = iso {
             let _ = write!(s, " MASS={m}");

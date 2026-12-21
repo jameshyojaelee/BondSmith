@@ -5,7 +5,7 @@ schema_version = 1
 id = "slide_16_9_hd"
 name = "Slide Deck 16:9 HD"
 publisher = "Bio for Humanity Presentation Standard"
-guideline_url = "https://github.com/bioforhumanity/bondsmith"
+guideline_url = "https://github.com/jameshyojaelee/BondSmith"
 
 [geometry]
 fixed_bond_length_pt = 24.0

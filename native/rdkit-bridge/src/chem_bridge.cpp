@@ -28,14 +28,19 @@
 #include <boost/version.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
+#include <locale>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifndef CHEM_BRIDGE_RDKIT_VERSION
@@ -67,19 +72,83 @@ void quiet_rdkit_logs() {
   std::call_once(g_log_once, [] { boost::logging::disable_logs("rdApp.*"); });
 }
 
-char *dup_cstr(const std::string &s) {
-  char *p = static_cast<char *>(std::malloc(s.size() + 1));
+char *dup_cstr_n(const char *s, size_t len) noexcept {
+  if (s == nullptr) return nullptr;
+  char *p = static_cast<char *>(std::malloc(len + 1));
   if (p != nullptr) {
-    std::memcpy(p, s.data(), s.size());
-    p[s.size()] = '\0';
+    if (len > 0) std::memcpy(p, s, len);
+    p[len] = '\0';
   }
   return p;
 }
 
-void set_err(char **out_err, const std::string &msg) {
+char *dup_cstr(const char *s) noexcept {
+  return s != nullptr ? dup_cstr_n(s, std::strlen(s)) : nullptr;
+}
+
+char *dup_cstr(const std::string &s) noexcept { return dup_cstr_n(s.data(), s.size()); }
+
+void set_err(char **out_err, const char *msg) noexcept {
   if (out_err != nullptr) {
     *out_err = dup_cstr(msg);
   }
+}
+
+void set_err_prefixed(char **out_err, const char *prefix, const char *detail) noexcept {
+  if (out_err == nullptr) return;
+  const size_t plen = prefix != nullptr ? std::strlen(prefix) : 0;
+  const size_t dlen = detail != nullptr ? std::strlen(detail) : 0;
+  char *p = static_cast<char *>(std::malloc(plen + dlen + 1));
+  if (p == nullptr) {
+    *out_err = nullptr;
+    return;
+  }
+  if (plen > 0) std::memcpy(p, prefix, plen);
+  if (dlen > 0) std::memcpy(p + plen, detail, dlen);
+  p[plen + dlen] = '\0';
+  *out_err = p;
+}
+
+// Strict RFC 3629 UTF-8 validator for C ABI inputs.
+bool is_valid_utf8(const char *s) noexcept {
+  if (s == nullptr) return false;
+  const auto *p = reinterpret_cast<const unsigned char *>(s);
+  while (*p != 0) {
+    const unsigned char c = *p;
+    if (c <= 0x7F) {
+      ++p;
+    } else if (c >= 0xC2 && c <= 0xDF) {
+      if ((p[1] & 0xC0) != 0x80) return false;
+      p += 2;
+    } else if (c == 0xE0) {
+      if (p[1] < 0xA0 || p[1] > 0xBF || (p[2] & 0xC0) != 0x80) return false;
+      p += 3;
+    } else if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) {
+      if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return false;
+      p += 3;
+    } else if (c == 0xED) {
+      if (p[1] < 0x80 || p[1] > 0x9F || (p[2] & 0xC0) != 0x80) return false;
+      p += 3;
+    } else if (c == 0xF0) {
+      if (p[1] < 0x90 || p[1] > 0xBF || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) {
+        return false;
+      }
+      p += 4;
+    } else if (c >= 0xF1 && c <= 0xF3) {
+      if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) {
+        return false;
+      }
+      p += 4;
+    } else if (c == 0xF4) {
+      if (p[1] < 0x80 || p[1] > 0x8F || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) {
+        return false;
+      }
+      p += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -112,25 +181,52 @@ void append_json_string(std::string &out, const std::string &s) {
 
 void append_int(std::string &out, long long v) { out += std::to_string(v); }
 
-// Fixed-point decimal without printf/locale. |v| must stay below ~9e18 / 10^decimals.
+// Locale-independent fixed-point decimal formatting.
+// Uses C++17 std::to_chars where available (Linux, Windows, macOS >= 13.3) with a
+// locale::classic() fallback (e.g. macOS 11 deployment target) so arbitrarily large
+// finite doubles (1e15..1e308) never overflow signed 64-bit integers on ARM64 or x86-64.
 void append_fixed(std::string &out, double v, int decimals) {
   if (!std::isfinite(v)) {
     out += "null";
     return;
   }
-  long long scale = 1;
-  for (int i = 0; i < decimals; ++i) scale *= 10;
-  const long long n = std::llround(std::fabs(v) * static_cast<double>(scale));
-  const long long ip = n / scale;
-  const long long fp = n % scale;
-  if (v < 0 && n != 0) out.push_back('-');
-  out += std::to_string(ip);
-  if (decimals > 0) {
-    out.push_back('.');
-    std::string frac = std::to_string(fp);
-    out.append(static_cast<size_t>(decimals) - frac.size(), '0');
-    out += frac;
+  if (v == 0.0) v = 0.0;
+  auto append_normalized = [&](const char *begin, size_t len) {
+    if (len > 0 && begin[0] == '-') {
+      bool all_zero = true;
+      for (size_t i = 1; i < len; ++i) {
+        if (begin[i] != '0' && begin[i] != '.') {
+          all_zero = false;
+          break;
+        }
+      }
+      if (all_zero) {
+        ++begin;
+        --len;
+      }
+    }
+    out.append(begin, len);
+  };
+#if !defined(__APPLE__) ||                                                       \
+    (defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) &&                   \
+     __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 130300)
+  char buf[512];
+  const auto res = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed, decimals);
+  if (res.ec == std::errc()) {
+    append_normalized(buf, static_cast<size_t>(res.ptr - buf));
+    return;
   }
+  const auto sci = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general);
+  if (sci.ec == std::errc()) {
+    out.append(buf, static_cast<size_t>(sci.ptr - buf));
+    return;
+  }
+#endif
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << std::fixed << std::setprecision(decimals) << v;
+  const std::string formatted = oss.str();
+  append_normalized(formatted.data(), formatted.size());
 }
 
 struct JsonObj {
@@ -230,6 +326,9 @@ std::unique_ptr<RDKit::RWMol> parse_smiles(const char *smiles) {
   if (smiles == nullptr || *smiles == '\0') {
     throw BridgeError(CHEM_BRIDGE_ERR_INVALID_ARGUMENT, "empty SMILES");
   }
+  if (!is_valid_utf8(smiles)) {
+    throw BridgeError(CHEM_BRIDGE_ERR_INVALID_ARGUMENT, "invalid UTF-8 in SMILES");
+  }
   return rethrow_as_bridge("SMILES", [&] {
     RDKit::v2::SmilesParse::SmilesParserParams ps;  // sanitize=true, removeHs=true
     auto mol = RDKit::v2::SmilesParse::MolFromSmiles(smiles, ps);
@@ -246,6 +345,9 @@ std::unique_ptr<RDKit::RWMol> parse_molblock(const char *molblock) {
   if (molblock == nullptr || *molblock == '\0') {
     throw BridgeError(CHEM_BRIDGE_ERR_INVALID_ARGUMENT, "empty molblock");
   }
+  if (!is_valid_utf8(molblock)) {
+    throw BridgeError(CHEM_BRIDGE_ERR_INVALID_ARGUMENT, "invalid UTF-8 in molblock");
+  }
   return rethrow_as_bridge("molblock", [&] {
     RDKit::v2::FileParsers::MolFileParserParams ps;
     ps.sanitize = true;
@@ -259,12 +361,12 @@ std::unique_ptr<RDKit::RWMol> parse_molblock(const char *molblock) {
 }
 
 // CoordGen's macrocycle builder runs effectively forever on large saturated rings:
-// measured on Release_2026_03_6, plain C31..C36 rings take 0.3-1.6 s and every plain
-// C37..C120 ring (and C40 with one or two substituents) never returns. Because the call
-// holds g_coordgen_mutex, one such input would also block every later layout request in
-// the process. Molecules whose largest SSSR ring has more than this many atoms are laid
-// out with RDKit's own depictor instead, which handles them in milliseconds.
-constexpr size_t kMaxCoordGenRingSize = 32;
+// measured on Release_2026_03_6, plain C31..C36 rings take 0.3-1.6 s (and triple-fused
+// 32-membered rings take ~780 ms) while holding g_coordgen_mutex, and every plain
+// C37..C120 ring (and C40 with one or two substituents) never returns. Molecules whose
+// largest SSSR ring has more than 30 atoms are laid out with RDKit's own depictor instead,
+// which handles them in ~1 ms without stalling concurrent layout requests.
+constexpr size_t kMaxCoordGenRingSize = 30;
 
 size_t largest_sssr_ring(RDKit::RWMol &mol) {
   if (!mol.getRingInfo()->isInitialized()) RDKit::MolOps::findSSSR(mol);
@@ -467,9 +569,9 @@ std::string molecule_json(RDKit::RWMol &mol, Layout layout,
   return out;
 }
 
-// Runs `body` and converts every failure into (status, *out_err).
+// Runs `body` and converts every failure into (status, *out_err) without ever unwinding.
 template <typename Fn>
-int32_t guarded(char **out_err, Fn &&body) {
+int32_t guarded(char **out_err, Fn &&body) noexcept {
   try {
     quiet_rdkit_logs();
     body();
@@ -478,16 +580,16 @@ int32_t guarded(char **out_err, Fn &&body) {
     set_err(out_err, e.what());
     return e.status;
   } catch (const RDKit::MolSanitizeException &e) {
-    set_err(out_err, std::string("sanitization: ") + e.what());
+    set_err_prefixed(out_err, "sanitization: ", e.what());
     return CHEM_BRIDGE_ERR_CHEMISTRY;
   } catch (const RDKit::FileParseException &e) {
-    set_err(out_err, std::string("parse: ") + e.what());
+    set_err_prefixed(out_err, "parse: ", e.what());
     return CHEM_BRIDGE_ERR_PARSE;
   } catch (const std::bad_alloc &) {
     set_err(out_err, "out of memory");
     return CHEM_BRIDGE_ERR_INTERNAL;
   } catch (const std::exception &e) {
-    set_err(out_err, std::string("internal: ") + e.what());
+    set_err_prefixed(out_err, "internal: ", e.what());
     return CHEM_BRIDGE_ERR_INTERNAL;
   } catch (...) {
     set_err(out_err, "internal: unknown C++ exception");
@@ -495,7 +597,7 @@ int32_t guarded(char **out_err, Fn &&body) {
   }
 }
 
-int32_t emit_json(char **out_json, char **out_err, const std::string &json) {
+int32_t emit_json(char **out_json, char **out_err, const std::string &json) noexcept {
   *out_json = dup_cstr(json);
   if (*out_json == nullptr) {
     set_err(out_err, "out of memory");
@@ -504,7 +606,7 @@ int32_t emit_json(char **out_json, char **out_err, const std::string &json) {
   return CHEM_BRIDGE_OK;
 }
 
-bool init_outs(char **out_json, char **out_err) {
+bool init_outs(char **out_json, char **out_err) noexcept {
   if (out_err != nullptr) *out_err = nullptr;
   if (out_json == nullptr) {
     set_err(out_err, "out_json must not be NULL");

@@ -15,6 +15,8 @@ use crate::backend::{
     UpdateRecipeRequest,
 };
 use crate::draw_ops::DrawOp;
+use crate::scheme_ops::{AlignMode, SchemeSelection};
+use crate::scheme_templates::{SchemeTemplateInfo, TEMPLATES};
 use crate::ipc_wire::{
     NMR1_FLAG_AUTO_PHASED, NMR1_FLAG_BASELINE_APPLIED, NMR1_FLAG_SOLVENT_REFERENCED, Nmr1Envelope,
 };
@@ -36,6 +38,9 @@ pub struct DesktopState {
     pub promotion_status: Mutex<PromotionStatus>,
     pub linux_guard: LinuxGraphicsGuardReport,
     pub engine: Mutex<EngineCore>,
+    /// Loopback Live MCP Canvas Bridge (`None` while disabled). Its 8 sibling commands
+    /// (`ai_*`, `mcp_*`, `app_*update*`) live in `ai_bridge` / `updater` and share this state.
+    pub live_bridge: Mutex<Option<crate::ai_bridge::LiveBridgeServer>>,
 }
 
 impl DesktopState {
@@ -44,6 +49,7 @@ impl DesktopState {
             promotion_status: Mutex::new(PromotionStatus::NonMacOs),
             linux_guard,
             engine: Mutex::new(EngineCore::new()),
+            live_bridge: Mutex::new(None),
         }
     }
 }
@@ -124,6 +130,61 @@ pub fn draw_apply_edit(op: DrawOp, state: State<'_, DesktopState>) -> Result<Edi
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
     engine.apply_edit(&op)
+}
+
+/// Canonical `SceneGraph` JSON of the active compound (Inspector style panel reads scheme objects).
+#[tauri::command]
+pub fn draw_get_scene_json(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.scene_json())
+}
+
+/// `Align Center Y` / `Align Center X` / `Distribute Horizontally` (one atomic undo step).
+#[tauri::command]
+pub fn scheme_align(
+    selection: SchemeSelection,
+    mode: AlignMode,
+    state: State<'_, DesktopState>,
+) -> Result<EditReceipt, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.apply_edit(&DrawOp::AlignSelection { selection, mode })
+}
+
+/// Stores the selection in the in-app canvas clipboard (pasted with fresh ids via `paste_fragment`).
+#[tauri::command]
+pub fn scheme_copy_selection(
+    selection: SchemeSelection,
+    state: State<'_, DesktopState>,
+) -> Result<ActionReceipt, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.copy_selection_to_canvas_clipboard(&selection)
+}
+
+/// Inserts one of the built-in publication scheme templates as a new compound.
+#[tauri::command]
+pub fn scheme_insert_template(
+    template_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.insert_scheme_template(&template_id)
+}
+
+#[tauri::command]
+pub fn scheme_list_templates() -> Vec<SchemeTemplateInfo> {
+    TEMPLATES.to_vec()
 }
 
 /// Exact Rust dry-run of a Draw edit for the Layer-1 ghost preview (never mutates the scene).
@@ -211,7 +272,7 @@ pub fn clipboard_copy(
             .engine
             .lock()
             .map_err(|_| "engine lock poisoned".to_owned())?;
-        if engine.scene.atoms.is_empty() {
+        if crate::scheme_ops::fragment_is_empty(&engine.scene) {
             return Err("Canvas is empty: nothing to copy".into());
         }
         engine.active_copy_profile = profile.clone();
@@ -285,17 +346,19 @@ pub fn open_bruker_1d(
     engine.open_bruker_1d(&folder_path)
 }
 
-/// Smart Bruker import for Finder drag-and-drop paths (off the main thread).
+/// Smart Bruker import for Finder drag-and-drop paths (off the main thread; ZIP extraction
+/// and disk reads happen outside the engine mutex).
 #[tauri::command(async)]
 pub fn spectra_import_path(
     path: String,
     state: State<'_, DesktopState>,
 ) -> Result<crate::backend::BrukerImportDto, String> {
+    let prepared = crate::backend::prepare_bruker_import(&path)?;
     let mut engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    engine.import_bruker_path(&path)
+    engine.finish_bruker_import(prepared)
 }
 
 #[tauri::command]
@@ -352,7 +415,7 @@ pub fn resolve_doc_path(raw: &str) -> PathBuf {
 
 /// Lightweight fallback 1H preview envelope when no Bruker 1D folder has been dropped yet.
 fn synthesize_fallback_nmr1_frame(req: &SpectraFrameRequest, num_bins: usize) -> Nmr1Envelope {
-    let ref_shift = req.solvent_ref_ppm - 7.26;
+    let ref_shift = req.solvent_ref_ppm.unwrap_or(7.26) - 7.26;
     let peaks: [(f32, f32, f32); 14] = [
         (11.35, 0.22, 0.065),
         (8.11, 0.42, 0.008),

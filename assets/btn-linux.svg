@@ -10,6 +10,6 @@
     <path d="M5 6.2L8.8 9L5 11.8" stroke="#f4f6f8" stroke-width="1.8"/>
     <path d="M11 12H15.5" stroke="#d92d3a" stroke-width="1.8"/>
   </g>
-  <text x="46" y="23.5" fill="#f4f6f8" font-family="-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Helvetica,Arial,sans-serif" font-size="13.2" font-weight="700" letter-spacing="-0.25">Download for Linux</text>
+  <text x="46" y="23.5" fill="#f4f6f8" font-family="-apple-system,BlinkMacSystemFont,'Inter','Segoe UI','Arimo',system-ui,sans-serif" font-size="13.2" font-weight="700" letter-spacing="-0.25">Download for Linux</text>
   <text x="46" y="38.5" fill="#94a3b8" font-family="ui-monospace,'SFMono-Regular','JetBrains Mono',Menlo,monospace" font-size="9.6" font-weight="500" letter-spacing="-0.1">x64 · .deb / .AppImage</text>
 </svg>

@@ -5,11 +5,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::phase::haar_mad_sigma;
 
+/// Robust stride-`k` MAD noise estimate on a real 1D spectrum (`1.4826 * median(|(x[i+k]-x[i])/sqrt(2)|)`).
+/// Stride 4+ avoids adjacent-bin correlation introduced by 2×–4× zero-filling and EM apodization.
+fn strided_mad_sigma(data: &[f64], stride: usize) -> f64 {
+    if data.len() < stride * 4 {
+        return haar_mad_sigma(data);
+    }
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let mut details: Vec<f64> = (0..(data.len() - stride))
+        .step_by(stride)
+        .map(|i| ((data[i + stride] - data[i]) * inv_sqrt2).abs())
+        .filter(|v| v.is_finite())
+        .collect();
+    if details.is_empty() {
+        return f64::NAN;
+    }
+    let mid = details.len() / 2;
+    let (_, med, _) = details.select_nth_unstable_by(mid, f64::total_cmp);
+    1.4826 * *med
+}
+
+/// Robust stride-4 MAD noise estimate on a real 1D spectrum, immune to 2×/4× zero-filling
+/// adjacent-bin correlation.
+#[must_use]
+pub fn stride4_mad_sigma(data: &[f64]) -> f64 {
+    strided_mad_sigma(data, 4)
+}
+
 /// Minimum solvent-residual peak height, in units of the robust noise sigma, required before
 /// [`auto_reference_solvent`] will re-reference the axis. A pure-Gaussian-noise window of a few
 /// thousand bins essentially never exceeds `~4.5 sigma`, so `6 sigma` rejects noise-only
 /// windows while every real residual (typically SNR >> 20) still locks.
 const MIN_SOLVENT_PEAK_SNR: f64 = 6.0;
+
+/// Maximum singlet re-referencing shift (ppm) accepted when calibrated `procs` metadata
+/// narrows the search window, preventing nearby aromatic peaks from hijacking `CDCl3`/`C6D6`
+/// or `D2O` when the residual solvent signal is absent or below SNR.
+const MAX_TIGHT_SINGLET_SHIFT_PPM: f64 = 0.02;
 
 /// Canonical deuterated NMR solvent identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -241,23 +273,48 @@ pub fn d2o_hod_ppm(temp_k: f64) -> f64 {
     5.060 - 0.0122 * t_c + 2.11e-5 * t_c * t_c
 }
 
-/// Parse common Bruker / Varian / IUPAC solvent names into [`Solvent`].
+/// Parse common Bruker (`edlock`) / Varian / IUPAC solvent names into [`Solvent`].
+///
+/// Strips common suffixes (`+tms`, `_salt`, `+salt`, `_tms`, `+dss`, `+tsp`, `-d<n>`) and
+/// recognizes standard TopSpin deuterated formula aliases (`C5D5N`, `C7D8`, `C4D8O`, `C3D6O`,
+/// `CD3SOCD3`, `D2O+H2O`, `MeOD-d4`, `Tol-d8`, `Pyr-d5`, etc.).
 #[must_use]
 pub fn parse_solvent(raw: &str) -> Option<Solvent> {
-    let s = raw.trim().trim_matches(['<', '>']).to_ascii_lowercase();
+    let mut s = raw.trim().trim_matches(['<', '>']).trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    // Strip common Bruker `edlock` suffixes iteratively (e.g. `CDCl3+TMS`, `H2O+D2O_salt`, `MeOD-d4`).
+    loop {
+        let before = s.len();
+        for suffix in ["_salt", "+salt", "+tms", "_tms", "+dss", "+tsp"] {
+            if let Some(stripped) = s.strip_suffix(suffix) {
+                s = stripped.trim().to_string();
+            }
+        }
+        if let Some(pos) = s.rfind("-d") {
+            let digits = &s[pos + 2..];
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                s.truncate(pos);
+            }
+        }
+        if s.len() == before {
+            break;
+        }
+    }
     match s.as_str() {
         "cdcl3" | "chloroform-d" | "chloroform" => Some(Solvent::CdCl3),
-        "dmso" | "dmso-d6" | "dmsod6" | "h2o+dmso" => Some(Solvent::DmsoD6),
-        "meod" | "cd3od" | "methanol-d4" | "methanol" => Some(Solvent::Cd3Od),
-        "d2o" | "h2o+d2o" | "water" => Some(Solvent::D2O),
-        "acetone" | "aceton" | "acetone-d6" | "acetoned6" => Some(Solvent::AcetoneD6),
-        "c6d6" | "benzene" | "benzene-d6" => Some(Solvent::C6D6),
-        "cd2cl2" | "dcm" | "dcm-d2" => Some(Solvent::Cd2Cl2),
-        "cd3cn" | "mecn" | "acetonitrile" | "acetonitrile-d3" => Some(Solvent::Cd3Cn),
-        "thf" | "thf-d8" => Some(Solvent::ThfD8),
-        "dmf" | "dmf-d7" => Some(Solvent::DmfD7),
-        "tol" | "toluene" | "toluene-d8" => Some(Solvent::TolueneD8),
-        "pyr" | "pyridine" | "pyridine-d5" => Some(Solvent::PyridineD5),
+        "dmso" | "dmsod6" | "cd3socd3" | "h2o+dmso" | "dmso+h2o" => Some(Solvent::DmsoD6),
+        "meod" | "cd3od" | "methanol" | "methanol-d" => Some(Solvent::Cd3Od),
+        "d2o" | "h2o+d2o" | "d2o+h2o" | "water" => Some(Solvent::D2O),
+        "acetone" | "aceton" | "acetoned6" | "c3d6o" | "cd3cocd3" => Some(Solvent::AcetoneD6),
+        "c6d6" | "benzene" => Some(Solvent::C6D6),
+        "cd2cl2" | "dcm" | "dichloromethane" => Some(Solvent::Cd2Cl2),
+        "cd3cn" | "mecn" | "acetonitrile" => Some(Solvent::Cd3Cn),
+        "thf" | "c4d8o" => Some(Solvent::ThfD8),
+        "dmf" => Some(Solvent::DmfD7),
+        "tol" | "toluene" | "c7d8" => Some(Solvent::TolueneD8),
+        "pyr" | "pyridine" | "c5d5n" => Some(Solvent::PyridineD5),
         _ => None,
     }
 }
@@ -394,6 +451,32 @@ pub fn auto_reference_solvent(
     solvent_name: &str,
     temp_k: Option<f64>,
 ) -> Option<SolventReferenceResult> {
+    auto_reference_solvent_with_window(
+        spec,
+        offset_ppm,
+        sw_hz,
+        sf_mhz,
+        nucleus,
+        solvent_name,
+        temp_k,
+        None,
+    )
+}
+
+/// Variant of [`auto_reference_solvent`] accepting an optional `search_half_ppm_override`
+/// (e.g., `Some(0.20)` for `1H` singlet solvents when calibrated `procs` metadata is present).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn auto_reference_solvent_with_window(
+    spec: &[f64],
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    nucleus: &str,
+    solvent_name: &str,
+    temp_k: Option<f64>,
+    search_half_ppm_override: Option<f64>,
+) -> Option<SolventReferenceResult> {
     let n = spec.len();
     if n < 16
         || !(sw_hz.is_finite() && sw_hz > 0.0)
@@ -406,7 +489,7 @@ pub fn auto_reference_solvent(
     let entry = solvent_entry(solvent);
     let nuc = nucleus.trim().trim_matches(['<', '>']).to_ascii_uppercase();
 
-    let (target_ppm, mult, j_hz, search_half_ppm) = match nuc.as_str() {
+    let (target_ppm, mult, j_hz, default_search_half_ppm) = match nuc.as_str() {
         "1H" | "H1" => {
             let target = if solvent == Solvent::D2O {
                 d2o_hod_ppm(temp_k.unwrap_or(298.15))
@@ -420,6 +503,11 @@ pub fn auto_reference_solvent(
             (target, entry.c13_mult.unwrap_or(SolventMultiplet::Singlet), entry.c13_j_hz.unwrap_or(0.0), 3.0)
         }
         _ => return None,
+    };
+
+    let search_half_ppm = match search_half_ppm_override {
+        Some(w) if w.is_finite() && w > 0.0 => w,
+        _ => default_search_half_ppm,
     };
 
     let sw_ppm = sw_hz / sf_mhz;
@@ -440,10 +528,18 @@ pub fn auto_reference_solvent(
         return None;
     }
 
-    // Collect local positive maxima inside the search window
+    // Estimate noise floor using stride-4 / stride-8 MAD so 2x/4x zero-filling and EM
+    // apodization do not underestimate sigma and cause pure-noise false locks.
+    let sigma = strided_mad_sigma(spec, 4).max(strided_mad_sigma(spec, 8));
+    if !sigma.is_finite() {
+        return None;
+    }
+    let snr_floor = if sigma > 0.0 { MIN_SOLVENT_PEAK_SNR * sigma } else { 0.0 };
+
+    // Collect local positive maxima inside the search window.
     let mut win_max = 0.0_f64;
     for &v in &spec[k_start..=k_end] {
-        if v > win_max {
+        if v.is_finite() && v > win_max {
             win_max = v;
         }
     }
@@ -451,11 +547,65 @@ pub fn auto_reference_solvent(
         return None;
     }
 
-    let min_height = 0.08 * win_max;
+    // Gate all solvent candidates (both structured deuterium multiplets and singlets such as
+    // 1H CDCl3, D2O, or C6D6) purely on the absolute SNR floor rather than a fraction of
+    // `win_max`, so weak residual solvent peaks next to tall analyte signals are never discarded.
+    let is_structured_multiplet = matches!(
+        mult,
+        SolventMultiplet::DeuteriumTriplet
+            | SolventMultiplet::DeuteriumQuintet
+            | SolventMultiplet::DeuteriumSeptet
+    );
+    let min_height = if snr_floor > 0.0 { snr_floor } else { 1.0e-4 * win_max };
+
+    // Half-width (~15 Hz) for local wing-baseline prominence on singlet candidates: scan
+    // outward from each local maximum until reaching a higher point or `wing_r` bins, and
+    // take the median of the visited samples on each side. Stopping at `s > v` prevents
+    // jumping over an adjacent parent peak, while using the median (rather than min) avoids
+    // the `-2.5 sigma` extreme-value dip that lets noise ripples on Lorentzian skirts pass.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let wing_r = (15.0 / hz_per_bin).clamp(12.0, 128.0) as usize;
+    let median_of = |vals: &mut Vec<f64>| -> f64 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        let mid = vals.len() / 2;
+        let (_, med, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
+        *med
+    };
+
+    let mut scratch: Vec<f64> = Vec::with_capacity(wing_r);
     let mut candidates: Vec<(usize, f64)> = Vec::new();
     for k in k_start..=k_end {
         let v = spec[k];
         if v >= min_height && v >= spec[k - 1] && v > spec[k + 1] {
+            if !is_structured_multiplet && sigma > 0.0 {
+                scratch.clear();
+                let l_lim = k.saturating_sub(wing_r);
+                for j in (l_lim..k).rev() {
+                    let s = spec[j];
+                    if !s.is_finite() || s > v {
+                        break;
+                    }
+                    scratch.push(s);
+                }
+                let l_med = median_of(&mut scratch);
+
+                scratch.clear();
+                let r_lim = (k + wing_r).min(n - 1);
+                for &s in &spec[(k + 1)..=r_lim] {
+                    if !s.is_finite() || s > v {
+                        break;
+                    }
+                    scratch.push(s);
+                }
+                let r_med = median_of(&mut scratch);
+
+                let local_base = l_med.max(r_med).max(0.0);
+                if v - local_base < min_height {
+                    continue;
+                }
+            }
             candidates.push((k, v));
         }
     }
@@ -463,20 +613,25 @@ pub fn auto_reference_solvent(
         return None;
     }
 
-    // Score each candidate by multiplet match, amplitude, and proximity to target_ppm.
+    // Score each candidate by multiplet match, proximity to target_ppm, and log-amplitude.
+    // For singlets (e.g. 1H CDCl3, D2O, C6D6), a sharp proximity kernel within ~±0.025 ppm
+    // lets a weak on-target residual peak (down to ~1% of a nearby aromatic analyte) win, while
+    // log-amplitude ensures genuine shifted solvent peaks beat tiny (1e-4) sinc truncation
+    // ripples on unapodized spectra.
     let mut best: Option<(f64, usize, f64, bool)> = None;
     for &(k, h) in &candidates {
         let (pat_score, verified) = score_deuterium_multiplet(spec, k, mult, j_bins);
-        let dist_frac = ((ppm_of(k as f64) - target_ppm) / search_half_ppm).abs().min(1.0);
+        let dist_ppm = (ppm_of(k as f64) - target_ppm).abs();
+        let dist_frac = (dist_ppm / search_half_ppm).min(1.0);
         let amp_norm = h / win_max;
-        // Heavily reward verified multiplet matches so a taller nearby singlet never wins over
-        // the true CDCl3 13C triplet or DMSO/CD3OD/Acetone quintet/septet!
-        let verify_bonus = if verified && !matches!(mult, SolventMultiplet::Singlet | SolventMultiplet::Multiplet) {
-            2.5
+        let total = if is_structured_multiplet {
+            let verify_bonus = if verified { 2.5 } else { 0.0 };
+            verify_bonus + 1.5 * pat_score + 0.8 * amp_norm - 0.35 * dist_frac
         } else {
-            0.0
+            let near_bonus = 1.2 / (1.0 + (dist_ppm / 0.025).powi(2));
+            let log_amp = amp_norm.max(1.0e-6).log10();
+            1.5 * pat_score + near_bonus + 0.5 * log_amp - 0.5 * dist_frac
         };
-        let total = verify_bonus + 1.5 * pat_score + 0.8 * amp_norm - 0.35 * dist_frac;
         if best.is_none_or(|b| total > b.0) {
             best = Some((total, k, pat_score, verified));
         }
@@ -484,18 +639,22 @@ pub fn auto_reference_solvent(
 
     let (_, best_k, pattern_score, multiplet_verified) = best?;
 
-    // Significance gate: with no solvent residual in the window the "best" candidate is just the
-    // tallest noise spike, which would silently shift the whole ppm axis by up to
-    // `search_half_ppm`. Require the locked peak to clear a robust (Haar level-1 MAD) noise floor.
-    // Noise-free spectra (`sigma == 0`) are unaffected.
-    let sigma = haar_mad_sigma(spec);
-    if sigma.is_finite() && spec[best_k] < MIN_SOLVENT_PEAK_SNR * sigma {
+    if sigma > 0.0 && spec[best_k] < MIN_SOLVENT_PEAK_SNR * sigma {
         return None;
     }
 
     let sub_k = parabolic_peak_index(spec, best_k);
     let observed_ppm = ppm_of(sub_k);
     let delta_ppm = target_ppm - observed_ppm;
+
+    // When calibrated `procs` metadata supplied a tight search window, prefer leaving the
+    // axis unshifted over locking a singlet onto a nearby analyte peak > 0.02 ppm away.
+    if mult == SolventMultiplet::Singlet
+        && search_half_ppm_override.is_some()
+        && delta_ppm.abs() > MAX_TIGHT_SINGLET_SHIFT_PPM
+    {
+        return None;
+    }
 
     Some(SolventReferenceResult {
         solvent,

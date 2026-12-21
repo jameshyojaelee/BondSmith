@@ -4,7 +4,10 @@
 
 use std::path::PathBuf;
 
-use spectra_io::{Bruker1D, ByteOrder, SampleType, SpectraIoError, decode_samples};
+use spectra_io::{
+    Bruker1D, ByteOrder, GroupDelaySource, SampleType, SpectraIoError, decode_samples,
+    find_file_case_insensitive,
+};
 
 fn scratch(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
@@ -109,4 +112,171 @@ fn missing_and_hostile_acqus_parameters() {
     );
     // Missing directory / files.
     assert!(Bruker1D::read(scratch("nofiles")).is_err());
+}
+
+fn procs_text(si: usize, dtypp: i32, nc_proc: i32) -> String {
+    format!(
+        "##TITLE= procs\n##$SI= {si}\n##$DTYPP= {dtypp}\n##$BYTORDP= 0\n##$NC_proc= {nc_proc}\n\
+         ##$SW_p= 8000.0\n##$SF= 400.13\n##$OFFSET= 12.0\n##$PHC0= 0.0\n##$PHC1= 0.0\n\
+         ##$LB= 0.3\n##$WDW= 1\n##$BC_mod= 0\n##$PKNL= yes\n##$FCOR= 0.5\n##END=\n"
+    )
+}
+
+fn encode_i32_le(vals: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn pdata_1r_only_folder_reads_without_fid() {
+    let d = scratch("1r-only");
+    std::fs::write(d.join("acqus"), acqus("16", "0", "")).unwrap();
+    let p1 = d.join("pdata").join("1");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::write(p1.join("procs"), procs_text(4, 0, -2)).unwrap();
+    std::fs::write(p1.join("1r"), encode_i32_le(&[4, -8, 16, 32])).unwrap();
+
+    let e = Bruker1D::read(&d).expect("1r-only Bruker folder must succeed without raw fid");
+    assert!(!e.has_fid());
+    assert!(e.fid.is_empty());
+    assert!(e.pdata_1r_available());
+    let proc = e.processed.as_ref().expect("processed spectrum");
+    assert_eq!(proc.real, vec![1.0, -2.0, 4.0, 8.0]);
+    let _ = std::fs::remove_dir_all(&d);
+
+    // Neither fid nor pdata/<n>/1r present -> must still return a clear error.
+    let d_empty = scratch("neither-fid-nor-1r");
+    std::fs::write(d_empty.join("acqus"), acqus("16", "0", "")).unwrap();
+    assert!(matches!(Bruker1D::read(&d_empty), Err(SpectraIoError::Io { .. })));
+    let _ = std::fs::remove_dir_all(&d_empty);
+}
+
+#[test]
+fn case_insensitive_filenames_and_lowest_numeric_procno_fallback() {
+    let d = scratch("ci-procno");
+    std::fs::write(d.join("ACQUS"), acqus("4", "0", "")).unwrap();
+    // No pdata/1; create pdata/10 and pdata/2 (numeric order must prefer 2 over 10!).
+    let p10 = d.join("PDATA").join("10");
+    let p2 = d.join("PDATA").join("2");
+    std::fs::create_dir_all(&p10).unwrap();
+    std::fs::create_dir_all(&p2).unwrap();
+    std::fs::write(p10.join("PROCS"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p10.join("1R"), encode_i32_le(&[100, 100, 100, 100])).unwrap();
+    std::fs::write(p2.join("PROCS"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p2.join("1R"), encode_i32_le(&[2, 4, 6, 8])).unwrap();
+    std::fs::write(p2.join("1I"), encode_i32_le(&[-1, -2, -3, -4])).unwrap();
+
+    assert!(find_file_case_insensitive(&d, "acqus").is_some());
+    assert!(find_file_case_insensitive(&p2, "procs").is_some());
+    assert!(find_file_case_insensitive(&p2, "1r").is_some());
+    assert!(find_file_case_insensitive(&p2, "1i").is_some());
+
+    let e = Bruker1D::read(&d).expect("uppercase 1r-only with pdata/2 fallback must read");
+    assert!(!e.has_fid());
+    assert!(e.pdata_1r_available());
+    let proc = e.processed.as_ref().unwrap();
+    assert_eq!(proc.real, vec![2.0, 4.0, 6.0, 8.0]);
+    assert_eq!(proc.imag.as_deref(), Some(&[-1.0, -2.0, -3.0, -4.0][..]));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn nc_and_nc_proc_overflow_and_grpdly_inf_guards() {
+    // NC = 2000 and NC = -2000 on i32 FID must never yield Inf/NaN or zero out non-zero samples.
+    let fid_bytes = encode_i32_le(&[0, 100, -50, i32::MAX]);
+    for nc in [2000, -2000] {
+        let e = exp(&format!("nc-{nc}"), &acqus("4", "0", &format!("##$NC= {nc}\n")), &fid_bytes)
+            .expect("bounded NC reads");
+        let scale = e.fid_scale();
+        assert!(scale.is_finite() && scale > 0.0, "NC={nc}: bad scale {scale}");
+        let scaled = e.fid_nc_scaled();
+        assert!(
+            scaled.iter().all(|z| z.re.is_finite() && z.im.is_finite()),
+            "NC={nc}: non-finite scaled FID: {scaled:?}"
+        );
+        assert_eq!(scaled[0].re, 0.0, "NC={nc}: zero sample must remain 0.0, not NaN");
+        assert!(scaled[0].im != 0.0, "NC={nc}: non-zero sample must not silently zero");
+    }
+
+    // NC_proc = 2000 / -2000 on i32 1r must stay finite and non-zero.
+    for nc_proc in [2000, -2000] {
+        let d = scratch(&format!("ncproc-{nc_proc}"));
+        std::fs::write(d.join("acqus"), acqus("4", "0", "")).unwrap();
+        let p1 = d.join("pdata").join("1");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::write(p1.join("procs"), procs_text(4, 0, nc_proc)).unwrap();
+        std::fs::write(p1.join("1r"), encode_i32_le(&[0, 100, -50, i32::MAX])).unwrap();
+        let e = Bruker1D::read(&d).expect("bounded NC_proc reads");
+        let r = &e.processed.as_ref().unwrap().real;
+        assert!(r.iter().all(|v| v.is_finite()), "NC_proc={nc_proc}: non-finite 1r");
+        assert_eq!(r[0], 0.0);
+        assert!(r[1] > 0.0 && r[2] < 0.0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // f64 1r sample overflow under scaling must be rejected cleanly instead of emitting Inf.
+    let d_ov = scratch("ncproc-f64-ov");
+    std::fs::write(d_ov.join("acqus"), acqus("4", "0", "")).unwrap();
+    let p1 = d_ov.join("pdata").join("1");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::write(p1.join("procs"), procs_text(2, 2, 500)).unwrap();
+    let mut f64_raw = Vec::new();
+    for v in [1.0e200_f64, -1.0e200_f64] {
+        f64_raw.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(p1.join("1r"), f64_raw).unwrap();
+    assert!(Bruker1D::read(&d_ov).is_err(), "overflowing f64*2^NC_proc must fail cleanly");
+    let _ = std::fs::remove_dir_all(&d_ov);
+
+    // GRPDLY = inf / nan must never be returned as AcqusGrpdly.
+    for bad_g in ["inf", "-inf", "nan"] {
+        let e = exp(
+            &format!("grpdly-{bad_g}"),
+            &acqus("4", "0", &format!("##$DIGMOD= 1\n##$GRPDLY= {bad_g}\n")),
+            &[0u8; 16],
+        )
+        .expect("read");
+        let (gd, src) = e.group_delay();
+        assert!(gd.is_finite(), "GRPDLY={bad_g} leaked non-finite {gd}");
+        assert_ne!(src, GroupDelaySource::AcqusGrpdly);
+    }
+
+    // Huge NC_proc (99999) clamps to 64 so i32 1r values remain strictly within f32::MAX
+    // (preventing f32 NMR1 overflow and arPLS squared-residual overflow).
+    let d_huge = scratch("ncproc-99999");
+    std::fs::write(d_huge.join("acqus"), acqus("4", "0", "")).unwrap();
+    let p1 = d_huge.join("pdata").join("1");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::write(p1.join("procs"), procs_text(4, 0, 99_999)).unwrap();
+    std::fs::write(p1.join("1r"), encode_i32_le(&[0, 100, -50, i32::MAX])).unwrap();
+    let e_huge = Bruker1D::read(&d_huge).expect("clamped huge NC_proc reads");
+    let pr_huge = e_huge.processed.as_ref().expect("processed");
+    assert_eq!(pr_huge.procs.nc_proc, 64);
+    assert!(
+        pr_huge.real.iter().all(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX)),
+        "scaled 1r exceeded f32::MAX: {:?}",
+        pr_huge.real
+    );
+    let _ = std::fs::remove_dir_all(&d_huge);
+}
+
+#[test]
+fn valid_fid_remains_readable_when_secondary_pdata_is_corrupt() {
+    let d = scratch("bad-pdata-good-fid");
+    std::fs::write(d.join("acqus"), acqus("4", "0", "")).unwrap();
+    std::fs::write(d.join("fid"), encode_i32_le(&[100, -20, 50, 10])).unwrap();
+    // No pdata/1; corrupt pdata/2 with unsupported DTYPP=5.
+    let p2 = d.join("pdata").join("2");
+    std::fs::create_dir_all(&p2).unwrap();
+    std::fs::write(p2.join("procs"), procs_text(4, 5, 0)).unwrap();
+    std::fs::write(p2.join("1r"), encode_i32_le(&[1, 2, 3, 4])).unwrap();
+
+    let e = Bruker1D::read(&d).expect("valid raw fid must succeed despite corrupt pdata/2");
+    assert!(e.has_fid());
+    assert_eq!(e.fid.len(), 2);
+    assert!(e.processed.is_none(), "corrupt pdata should degrade to None");
+    let _ = std::fs::remove_dir_all(&d);
 }

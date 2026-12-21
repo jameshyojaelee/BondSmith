@@ -189,3 +189,11 @@ export const ExportIcon: React.FC<IconProps> = ({ size = 13 }) => (
     <path d="M4 11.5V16.5H16V11.5" />
   </svg>
 );
+
+export const StampIcon: React.FC<IconProps> = ({ size = 17 }) => (
+  <svg {...baseProps(size)}>
+    <circle cx="10" cy="10" r="5.6" />
+    <path d="M10 2.2V4M10 16V17.8M2.2 10H4M16 10H17.8" />
+    <circle cx="10" cy="10" r="1.4" fill="currentColor" stroke="none" />
+  </svg>
+);

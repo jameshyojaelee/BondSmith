@@ -5,10 +5,11 @@
 
 [package]
 name = "bondsmith-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
+publish = false
 description = "BondSmith Tauri v2 Desktop Host (120Hz ProMotion guarded, Linux DMA-BUF guard, Tier-2 raw binary IPC)"
 authors = ["Bio for Humanity / BondSmith Contributors"]
 
@@ -28,15 +29,19 @@ tauri-build = { version = "2", features = [] }
 cc = "1.2"
 
 [dependencies]
+bondsmith-ai = { path = "../../../crates/bondsmith-ai" }
 chem-clipboard = { path = "../../../crates/chem-clipboard" }
 chem-layout = { path = "../../../crates/chem-layout" }
 chem-model = { path = "../../../crates/chem-model" }
 chem-rdkit-bridge = { path = "../../../crates/chem-rdkit-bridge" }
 chem-render = { path = "../../../crates/chem-render" }
+getrandom = "0.3"
 nmr-dsp = { path = "../../../crates/nmr-dsp" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
 rfd = { version = "0.15.4", default-features = false, features = ["gtk3"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 spectra-io = { path = "../../../crates/spectra-io" }
 tauri = { version = "2", features = [] }
 thiserror = "2.0"

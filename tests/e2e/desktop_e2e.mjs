@@ -86,7 +86,7 @@ console.log(`chrome: ${chrome.version.product}`);
 const allErrors = [];
 const allUnmocked = new Set();
 // Commands that only read state; anything else logged during a canvas gesture counts as a mutation.
-const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_preview_edit|draw_refresh_properties|drag_phase_frame|plugin:event\|.*)$/;
+const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|scheme_list_templates|drag_phase_frame|ai_detect_providers|mcp_get_hub_info|app_check_update|plugin:event\|.*)$/;
 let page;
 
 async function freshPage({ clearStorage = true } = {}) {
@@ -387,6 +387,9 @@ try {
     ['Cyclohexane', /cyclohexane/i],
     ['Chain', /chain/i],
     ['Text', /text|label/i],
+    ['Reaction Arrow', /reaction arrow/i],
+    ['Frame', /^frame/i],
+    ['Chemistry Stamp', /chemistry stamp/i],
     ['Eraser', /eraser/i],
     ['Clean 2D', /clean/i],
   ];
@@ -598,7 +601,9 @@ try {
   const toolKeys = [
     ['x', 0, /^Bond/], ['X', Shift, /Chain/], ['t', 0, /Text/],
     ['w', 0, /Solid.*Wedge|Wedge/i], ['W', Shift, /Hash.*Wedge/i],
-    ['j', 0, /Benzene|Ring/], ['J', Shift, /Cyclohexane/], ['g', 0, /Eraser/], [' ', 0, /Select/],
+    ['j', 0, /Benzene|Ring/], ['J', Shift, /Cyclohexane/],
+    ['e', 0, /Reaction Arrow/i], ['T', Shift, /^Frame/i], ['E', Shift, /Chemistry Stamp/i],
+    ['g', 0, /Eraser/], [' ', 0, /Select/],
   ];
   for (const [k, mods, re] of toolKeys) {
     await page.key(k, { modifiers: mods });
@@ -609,7 +614,19 @@ try {
   }
   {
     const log = await pressAndCollect('K', Shift | Meta);
-    R.record('Draw keys', '⇧⌘K → structure.cleanup_2d IPC', log.some((e) => e.args?.action === 'structure.cleanup_2d'), fmtIpc(log));
+    const cleaned = log.some((e) => e.args?.action === 'structure.cleanup_2d' || (e.cmd === 'draw_apply_edit' && e.args.op?.op === 'cleanup_2d'));
+    R.record('Draw keys', '⇧⌘K → structure.cleanup_2d IPC', cleaned, fmtIpc(log));
+  }
+  {
+    const nAiI = await ipcLen();
+    await page.key('I', { modifiers: Shift | Meta });
+    await settle(250);
+    const aiOpened = await page.eval(`!!document.querySelector('.ai-drawer')`);
+    const aiLogI = await ipcSince(nAiI);
+    await page.key('Escape');
+    await settle(200);
+    const aiClosed = !(await page.eval(`!!document.querySelector('.ai-drawer')`));
+    R.record('Draw keys', '⇧⌘I → toggles AI & MCP Drawer (Esc closes)', aiOpened && aiClosed, `opened=${aiOpened} closed=${aiClosed} · ${fmtIpc(aiLogI)}`);
   }
   {
     const log = await pressAndCollect('H', Shift | Meta);
@@ -687,6 +704,163 @@ try {
     // Return to Draw mode in case file.import_bruker switched to Spectra
     await page.key('1', { modifiers: Meta });
     await settle(200);
+  }
+
+  // =============================================================================
+  // 4c. v0.2 Scheme tools, templates, styles, badges, ring fills, align & dark mode
+  // =============================================================================
+  {
+    page = await freshPage();
+    page.phase = 'v0.2-scheme';
+    const calS = await calibrateDraw();
+    const geomS = await page.eval('window.__mockState.lastGeom');
+    const stageRect = calS?.rect || (await page.eval(`window.__e2e.rect('.viewport-stage')`));
+
+    // 1. Reaction Arrow tool (`e`) drag -> add_arrow
+    await parkMouse();
+    await blur();
+    await page.key('e');
+    await settle(150);
+    const arrowActive = await page.eval(`document.querySelector('.tool-rail .rail-btn[aria-pressed="true"]')?.getAttribute('aria-label') || ''`);
+    const beforeArrow = await stats();
+    const nArrow = await ipcLen();
+    const aStart = [stageRect.x + stageRect.w * 0.22, stageRect.y + stageRect.h * 0.24];
+    await page.drag(aStart[0], aStart[1], aStart[0] + 120, aStart[1], 10);
+    await settle(280);
+    const arrowLog = await ipcSince(nArrow);
+    const arrowOp = arrowLog.find((e) => e.cmd === 'draw_apply_edit' && e.args.op?.op === 'add_arrow');
+    await parkMouse();
+    await settle(150);
+    const afterArrow = await stats();
+    R.record('v0.2 Scheme', 'Arrow tool (e) drag → add_arrow IPC + canvas render',
+      /Reaction Arrow/i.test(arrowActive) && !!arrowOp && afterArrow.hash !== beforeArrow.hash,
+      arrowOp ? JSON.stringify(arrowOp.args.op) : `active="${arrowActive}" · ${fmtIpc(arrowLog)}`);
+
+    // 2. Frame tool (`⇧T`) drag -> add_shape + colored backdrop
+    await page.key('T', { modifiers: Shift });
+    await settle(150);
+    const nFrame = await ipcLen();
+    const fStart = [stageRect.x + stageRect.w * 0.65, stageRect.y + stageRect.h * 0.2];
+    await page.drag(fStart[0], fStart[1], fStart[0] + 140, fStart[1] + 90, 10);
+    await settle(280);
+    const frameLog = await ipcSince(nFrame);
+    const frameOp = frameLog.find((e) => e.cmd === 'draw_apply_edit' && e.args.op?.op === 'add_shape');
+    await parkMouse();
+    await settle(150);
+    const afterFrame = await stats();
+    R.record('v0.2 Scheme', 'Frame tool (⇧T) drag → add_shape IPC + backdrop pixels',
+      !!frameOp && afterFrame.colored > 0,
+      frameOp ? `${JSON.stringify(frameOp.args.op)} · colored=${afterFrame.colored}` : fmtIpc(frameLog));
+
+    // 3. Chemistry Stamp tool (`⇧E`) click -> add_stamp
+    await page.key('E', { modifiers: Shift });
+    await settle(150);
+    const nStamp = await ipcLen();
+    await page.click(stageRect.x + stageRect.w * 0.3, stageRect.y + stageRect.h * 0.78);
+    await settle(280);
+    const stampLog = await ipcSince(nStamp);
+    const stampOp = stampLog.find((e) => e.cmd === 'draw_apply_edit' && e.args.op?.op === 'add_stamp');
+    R.record('v0.2 Scheme', 'Stamp tool (⇧E) click → add_stamp IPC',
+      !!stampOp, stampOp ? JSON.stringify(stampOp.args.op) : fmtIpc(stampLog));
+
+    // 4. Insert Publication Scheme template ("Photoredox C–H")
+    const tplCount = await page.eval(`document.querySelectorAll('.template-list .template-option').length`);
+    R.record('v0.2 Scheme', 'Insert Publication Scheme lists 3 templates', tplCount >= 3, `${tplCount} templates`);
+    const nTpl = await ipcLen();
+    const clickedTpl = await page.eval(`(() => {
+      const btn = Array.from(document.querySelectorAll('.template-list .template-option'))
+        .find((b) => /Photoredox/i.test(b.textContent || ''));
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    await settle(350);
+    const tplLog = await ipcSince(nTpl);
+    const tplHit = tplLog.find((e) => e.cmd === 'scheme_insert_template');
+    const tplStats = await stats();
+    R.record('v0.2 Scheme', 'Insert "Photoredox C–H" → scheme_insert_template + BSDS v2 colored scene',
+      clickedTpl && !!tplHit && tplLog.some((e) => e.cmd === 'draw_get_scene_binary') && tplStats.colored > 200,
+      `cmd=${tplHit?.args?.templateId} colored=${tplStats.colored} nonBg=${tplStats.nonBg}`);
+    writeFileSync(join(OUT, 'desktop_v02_scheme_light.png'), await page.screenshot());
+
+    // 5. Dark Mode color preservation on scheme backdrops + crisp Dark Mode figure with Style Panel
+    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    await settle(280);
+    const darkSchemeStats = await stats();
+    const darkBgLum = darkSchemeStats
+      ? (0.2126 * darkSchemeStats.bg[0] + 0.7152 * darkSchemeStats.bg[1] + 0.0722 * darkSchemeStats.bg[2]) / 255
+      : 1;
+    R.record('v0.2 Scheme', 'Dark mode preserves scheme backdrop/accent colors on dark paper',
+      darkBgLum < 0.25 && darkSchemeStats.colored > 200,
+      `bg=rgb(${darkSchemeStats?.bg}) lum=${darkBgLum.toFixed(2)} colored=${darkSchemeStats?.colored}`);
+    // Select All in Dark Mode so the captured figure shows the Photoredox C–H scheme + Scheme Style Panel
+    await parkMouse();
+    await blur();
+    await page.key('a', { modifiers: Meta });
+    await settle(260);
+    writeFileSync(join(OUT, 'desktop_v02_scheme_dark.png'), await page.screenshot());
+    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+    await settle(220);
+
+    // 6. Context Style Panel (already selected via ⌘A): Color swatch, Circle Badge, Ring Fill, Align Center Y
+    const panelVisible = await page.eval(`!!document.querySelector('.inspector .style-panel')`);
+    R.record('v0.2 Scheme', '⌘A Select All reveals Context Style Panel', panelVisible);
+    if (panelVisible) {
+      // Color swatch: Crimson (#c81e32)
+      const nCol = await ipcLen();
+      const clickedSwatch = await page.clickSelector('.style-panel .swatch[aria-label="Crimson"]');
+      await settle(260);
+      const colLog = await ipcSince(nCol);
+      const colHit = colLog.find((e) => e.cmd === 'draw_apply_edit' && e.args.op?.op === 'set_style' && e.args.op?.patch?.color === '#c81e32');
+      R.record('v0.2 Scheme', 'Style swatch Crimson → set_style(color:#c81e32)',
+        clickedSwatch && !!colHit, colHit ? JSON.stringify(colHit.args.op) : fmtIpc(colLog));
+
+      // Circle badge: Mint Sphere
+      const nBadge = await ipcLen();
+      const clickedBadge = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.style-panel button')).find((el) => /Mint Sphere/i.test(el.textContent || ''));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(260);
+      const badgeLog = await ipcSince(nBadge);
+      const badgeHit = badgeLog.find((e) => e.cmd === 'draw_apply_edit' && e.args.op?.op === 'set_style' && !!e.args.op?.patch?.badge);
+      R.record('v0.2 Scheme', 'Circle badge "Mint Sphere" → set_style(badge)',
+        clickedBadge && !!badgeHit, badgeHit ? JSON.stringify(badgeHit.args.op.patch.badge) : fmtIpc(badgeLog));
+
+      // Ring fill: Shade ring Lilac (#ede9fe)
+      const nRing = await ipcLen();
+      const clickedRing = await page.clickSelector('.style-panel button[aria-label="Shade ring Lilac"]');
+      await settle(260);
+      const ringLog = await ipcSince(nRing);
+      const ringHit = ringLog.find((e) => e.cmd === 'draw_apply_edit' && e.args.op?.op === 'shade_ring');
+      R.record('v0.2 Scheme', 'Ring fill "Shade ring Lilac" → shade_ring IPC',
+        clickedRing && !!ringHit, ringHit ? JSON.stringify(ringHit.args.op) : fmtIpc(ringLog));
+
+      // Align Center Y
+      const nAlign = await ipcLen();
+      const clickedAlign = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.style-panel button')).find((el) => /Align Center Y/i.test(el.textContent || ''));
+        if (!b || b.disabled) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(260);
+      const alignLog = await ipcSince(nAlign);
+      const alignHit = alignLog.find(
+        (e) =>
+          (e.cmd === 'scheme_align' && e.args?.mode === 'center_y') ||
+          (e.cmd === 'draw_apply_edit' && e.args.op?.op === 'align_selection' && e.args.op?.mode === 'center_y'),
+      );
+      R.record('v0.2 Scheme', 'Align Center Y → scheme_align(center_y)',
+        clickedAlign && !!alignHit, alignHit ? JSON.stringify(alignHit.args) : fmtIpc(alignLog));
+    }
+
+    // Restore a fresh clean page for the Styles / Copy / Spectra suites below
+    page = await freshPage();
+    page.phase = 'styles';
+    void geomS;
   }
 
   // =============================================================================
@@ -949,6 +1123,320 @@ try {
   await idleCheck('Assign');
   await page.key('1', { modifiers: Meta });
   await settle(200);
+
+  // =============================================================================
+  // 6b. AI & MCP Drawer + In-App Update Modal
+  // =============================================================================
+  {
+    page = await freshPage();
+    page.phase = 'ai-mcp-drawer';
+
+    // Load Photoredox C–H template so the artboard behind the AI Drawer screenshot is rich
+    await page.eval(`(() => {
+      const btn = Array.from(document.querySelectorAll('.template-list .template-option'))
+        .find((b) => /Photoredox/i.test(b.textContent || ''));
+      if (btn) btn.click();
+    })()`);
+    await settle(300);
+    await parkMouse();
+    await blur();
+
+    // 1. ⌘K still opens Command Palette (distinct from ⇧⌘I AI drawer & ⇧⌘K Clean Up 2D)
+    await page.key('k', { modifiers: Meta });
+    await settle(200);
+    const palOpen2 = await page.eval(`!!document.querySelector('.palette-input')`);
+    await page.key('Escape');
+    await settle(180);
+    R.record('v0.2 AI/MCP', '⌘K opens Command Palette (distinct from ⇧⌘I AI drawer & ⇧⌘K Clean Up 2D)', palOpen2);
+
+    // 2. ⇧⌘I opens AI & MCP Drawer & fires ai_detect_providers
+    const nOpen = await ipcLen();
+    await page.key('I', { modifiers: Shift | Meta });
+    await settle(300);
+    const openLog = await ipcSince(nOpen);
+    const drawerVisible = await page.eval(`!!document.querySelector('.ai-drawer')`);
+    R.record('v0.2 AI/MCP', '⇧⌘I opens AI & MCP Drawer + calls ai_detect_providers',
+      drawerVisible && openLog.some((e) => e.cmd === 'ai_detect_providers'),
+      fmtIpc(openLog));
+
+    // 3. Assistant tab: click Quick Action chip -> ai_chat IPC + tool pill + canvas refresh
+    const nChat = await ipcLen();
+    const clickedChip = await page.clickSelector('.ai-quick-actions .ai-chip');
+    await settle(380);
+    const chatLog = await ipcSince(nChat);
+    const chatHit = chatLog.find((e) => e.cmd === 'ai_chat');
+    const toolPill = await page.eval(`document.querySelector('.ai-tool-pill')?.textContent?.trim() || ''`);
+    const refreshed = chatLog.some((e) => e.cmd === 'draw_get_scene_binary');
+    R.record('v0.2 AI/MCP', 'Assistant quick action chip → ai_chat + tool pill + canvas refresh',
+      clickedChip && !!chatHit && /build_reaction_scheme/.test(toolPill) && refreshed,
+      `pill="${toolPill}" · ${fmtIpc(chatLog)}`);
+
+    // Capture crisp 1440×900 Dark Mode screenshot of the AI & MCP Drawer over the artboard
+    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    await settle(3400); // let transient toasts auto-dismiss so the AI drawer tabs stay unobstructed
+    writeFileSync(join(OUT, 'desktop_v02_ai_mcp_drawer.png'), await page.screenshot());
+    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+    await settle(200);
+
+    // 4. Providers tab: all 7 providers render & saving settings invokes ai_save_settings
+    await page.eval(`(() => {
+      const t = Array.from(document.querySelectorAll('.ai-tabs .ai-tab')).find((b) => /Providers/i.test(b.textContent || ''));
+      if (t) t.click();
+    })()`);
+    await settle(240);
+    const provCount = await page.eval(`document.querySelectorAll('.ai-provider-card').length`);
+    R.record('v0.2 AI/MCP', 'Providers tab renders all 7 BYO providers', provCount === 7, `${provCount} providers`);
+    const nSave = await ipcLen();
+    const selectedOllama = await page.eval(`(() => {
+      const h = Array.from(document.querySelectorAll('.ai-provider-card-head')).find((b) => /Ollama/i.test(b.textContent || ''));
+      if (!h) return false;
+      h.click();
+      return true;
+    })()`);
+    await settle(200);
+    const clickedSave = await page.eval(`(() => {
+      const b = Array.from(document.querySelectorAll('.ai-provider-form button')).find((el) => /Save & Use/i.test(el.textContent || ''));
+      if (!b) return false;
+      b.click();
+      return true;
+    })()`);
+    await settle(260);
+    const saveLog = await ipcSince(nSave);
+    const saveHit = saveLog.find((e) => e.cmd === 'ai_save_settings' && e.args?.req?.provider === 'ollama_local');
+    R.record('v0.2 AI/MCP', 'Save provider settings → ai_save_settings({ req: { provider: ollama_local } })',
+      selectedOllama && clickedSave && !!saveHit, saveHit ? JSON.stringify(saveHit.args) : fmtIpc(saveLog));
+
+    // 5. MCP Hub tab: all 6 client snippets, Live Bridge toggle + port indicator, One-Click Install
+    const nHub = await ipcLen();
+    await page.eval(`(() => {
+      const t = Array.from(document.querySelectorAll('.ai-tabs .ai-tab')).find((b) => /MCP Hub/i.test(b.textContent || ''));
+      if (t) t.click();
+    })()`);
+    await settle(280);
+    const hubLog = await ipcSince(nHub);
+    const clientCount = await page.eval(`document.querySelectorAll('.ai-client-tab').length`);
+    R.record('v0.2 AI/MCP', 'MCP Hub tab loads mcp_get_hub_info + renders all 7 client tabs',
+      hubLog.some((e) => e.cmd === 'mcp_get_hub_info') && clientCount === 7,
+      `${clientCount} clients · ${fmtIpc(hubLog)}`);
+
+    const nBridge = await ipcLen();
+    const clickedBridge = await page.clickSelector('.ai-switch[role="switch"]');
+    await settle(260);
+    const bridgeLog = await ipcSince(nBridge);
+    const bridgeHit = bridgeLog.find((e) => e.cmd === 'mcp_toggle_live_bridge' && e.args?.req?.enabled === true);
+    const bridgeStatus = await page.eval(`document.querySelector('.ai-bridge-status')?.textContent?.trim() || ''`);
+    R.record('v0.2 AI/MCP', 'Toggle Live Canvas Bridge → mcp_toggle_live_bridge + port indicator',
+      clickedBridge && !!bridgeHit && /127\.0\.0\.1:48291/.test(bridgeStatus),
+      `status="${bridgeStatus}" · ${fmtIpc(bridgeLog)}`);
+
+    const nInst = await ipcLen();
+    const clickedInstall = await page.eval(`(() => {
+      const b = Array.from(document.querySelectorAll('.ai-snippet button')).find((el) => /One-Click Install/i.test(el.textContent || ''));
+      if (!b) return false;
+      b.click();
+      return true;
+    })()`);
+    await settle(260);
+    const instLog = await ipcSince(nInst);
+    const instHit = instLog.find((e) => e.cmd === 'mcp_install_client_config' && e.args?.req?.client_id === 'claude_desktop');
+    R.record('v0.2 AI/MCP', 'One-Click Install → mcp_install_client_config(claude_desktop)',
+      clickedInstall && !!instHit, instHit ? JSON.stringify(instHit.args) : fmtIpc(instLog));
+
+    // Close AI drawer
+    await page.key('Escape');
+    await settle(180);
+
+    // 6. Native menu event bondsmith://menu-check-updates opens Update modal + calls app_check_update
+    const nUpd = await ipcLen();
+    const updListeners = await page.eval(`window.__mockEmit('bondsmith://menu-check-updates', null)`);
+    await settle(300);
+    const updLog = await ipcSince(nUpd);
+    const updModalOpen = await page.eval(`!!document.querySelector('.update-dialog')`);
+    R.record('v0.2 Updates', 'Menu bondsmith://menu-check-updates → Update modal + app_check_update',
+      updListeners > 0 && updModalOpen && updLog.some((e) => e.cmd === 'app_check_update'),
+      `listeners=${updListeners} open=${updModalOpen} · ${fmtIpc(updLog)}`);
+    await page.key('Escape');
+    await settle(180);
+  }
+
+  // =============================================================================
+  // 6c. Responsive layout & overlay regressions (960×640 & 1440×900)
+  // =============================================================================
+  {
+    page = await freshPage();
+    page.phase = 'layout-regressions';
+    const setViewport = async (width, height) => {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      await settle(220);
+    };
+    const rectsDisjoint = (a, b) =>
+      a.bottom <= b.top + 1 || a.top >= b.bottom - 1 || a.right <= b.left + 1 || a.left >= b.right - 1;
+
+    // 1. Spectra bottom .spectra-pill-bar & .spectra-hud-dock clearance at 1440×900 and 960×640
+    const checkSpectraDockClearance = async () =>
+      page.eval(`(() => {
+        const stage = document.querySelector('.viewport-stage')?.getBoundingClientRect();
+        const dock = document.querySelector('.spectra-hud-dock')?.getBoundingClientRect();
+        const bar = document.querySelector('.spectra-pill-bar')?.getBoundingClientRect();
+        const canvas = document.querySelector('.viewport-canvas');
+        if (!stage || !dock || !bar || !canvas) return null;
+        const axisY = Number(canvas.dataset.axisY);
+        const labelBottomY = Number(canvas.dataset.labelBottomY);
+        // Verify rendered canvas pixel row at axisY actually draws the horizontal ppm axis
+        const dpr = canvas.width / stage.width;
+        const rowPx = Math.max(0, Math.min(canvas.height - 1, Math.round(axisY * dpr)));
+        const ctx = canvas.getContext('2d');
+        const bg = ctx.getImageData(0, 0, 1, 1).data;
+        const x0 = Math.round(24 * dpr);
+        const x1 = Math.max(x0 + 1, Math.round((stage.width - 24) * dpr));
+        const row = ctx.getImageData(x0, rowPx, x1 - x0, 1).data;
+        let nonBg = 0;
+        for (let i = 0; i < row.length; i += 4) {
+          if (Math.abs(row[i] - bg[0]) + Math.abs(row[i + 1] - bg[1]) + Math.abs(row[i + 2] - bg[2]) > 8) nonBg++;
+        }
+        const axisCoverage = nonBg / Math.max(1, x1 - x0);
+        const dockTopLocal = dock.top - stage.top;
+        const barContained = bar.left >= stage.left - 1 && bar.right <= stage.right + 1 && bar.top >= stage.top - 1 && bar.bottom <= stage.bottom + 1;
+        const dockContained = dock.left >= stage.left - 1 && dock.right <= stage.right + 1 && dock.top >= stage.top - 1 && dock.bottom <= stage.bottom + 1;
+        return {
+          barContained,
+          dockContained,
+          barHeight: Math.round(bar.height),
+          dockHeight: Math.round(dock.height),
+          axisY: Math.round(axisY),
+          labelBottomY: Math.round(labelBottomY),
+          dockTopLocal: Math.round(dockTopLocal),
+          clearancePx: Math.round(dockTopLocal - labelBottomY),
+          axisCoverage: Number(axisCoverage.toFixed(2)),
+          bar: { l: Math.round(bar.left), r: Math.round(bar.right), t: Math.round(bar.top), b: Math.round(bar.bottom) },
+          stage: { l: Math.round(stage.left), r: Math.round(stage.right), t: Math.round(stage.top), b: Math.round(stage.bottom) },
+        };
+      })()`);
+
+    // 1440×900: single-row pill bar (<= 42px) and top sits cleanly below δ (ppm) label
+    await setViewport(1440, 900);
+    await parkMouse();
+    await blur();
+    await page.key('2', { modifiers: Meta });
+    await settle(340);
+    const sp1440 = await checkSpectraDockClearance();
+    R.record('Layout', '1440×900: Spectra .spectra-pill-bar single row (<=42px) & clear of δ (ppm) axis',
+      !!sp1440 && sp1440.barContained && sp1440.dockContained && sp1440.barHeight <= 42 && sp1440.axisCoverage >= 0.7 && sp1440.dockTopLocal >= sp1440.labelBottomY,
+      sp1440 ? `barH=${sp1440.barHeight}px axisY=${sp1440.axisY} labelBottom=${sp1440.labelBottomY} dockTop=${sp1440.dockTopLocal} clearance=${sp1440.clearancePx}px cov=${sp1440.axisCoverage}` : 'missing elements');
+
+    // 960×640 checks
+    await setViewport(960, 640);
+    await parkMouse();
+    await blur();
+    await settle(260);
+    const sp960 = await checkSpectraDockClearance();
+    R.record('Layout', '960×640: Spectra .spectra-hud-dock fits inside .viewport-stage & stays clear of δ (ppm) axis',
+      !!sp960 && sp960.barContained && sp960.dockContained && sp960.axisCoverage >= 0.7 && sp960.dockTopLocal >= sp960.labelBottomY,
+      sp960 ? `barH=${sp960.barHeight}px dockH=${sp960.dockHeight}px axisY=${sp960.axisY} labelBottom=${sp960.labelBottomY} dockTop=${sp960.dockTopLocal} clearance=${sp960.clearancePx}px cov=${sp960.axisCoverage}` : 'missing elements');
+
+    // 960×640 with Phase HUD open: axis dynamically shifts up so HUD still clears δ (ppm) label
+    await page.key('p');
+    await settle(260);
+    const sp960Hud = await checkSpectraDockClearance();
+    R.record('Layout', '960×640 (Phase HUD open): .spectra-hud-dock fits & stays clear of δ (ppm) axis',
+      !!sp960Hud && sp960Hud.dockContained && sp960Hud.axisCoverage >= 0.7 && sp960Hud.dockTopLocal >= sp960Hud.labelBottomY,
+      sp960Hud ? `dockH=${sp960Hud.dockHeight}px axisY=${sp960Hud.axisY} labelBottom=${sp960Hud.labelBottomY} dockTop=${sp960Hud.dockTopLocal} clearance=${sp960Hud.clearancePx}px cov=${sp960Hud.axisCoverage}` : 'missing elements');
+    await page.key('p');
+    await settle(180);
+
+    // 2. Draw Arrow .tool-options fits inside .viewport-column and "Byproduct" is reachable (overflow-x: auto, not hidden)
+    await page.key('1', { modifiers: Meta });
+    await settle(260);
+    await parkMouse();
+    await blur();
+    await page.key('e');
+    await settle(220);
+    const bypPrep = await page.eval(`(() => {
+      const barEl = document.querySelector('.tool-options');
+      const btnEl = Array.from(document.querySelectorAll('.tool-options button')).find((b) => /Byproduct/i.test(b.textContent || ''));
+      if (!barEl || !btnEl) return false;
+      btnEl.scrollIntoView({ inline: 'end', block: 'nearest' });
+      btnEl.click();
+      return true;
+    })()`);
+    await settle(150);
+    const bypFit = bypPrep && (await page.eval(`(() => {
+      const barEl = document.querySelector('.tool-options');
+      const colEl = document.querySelector('.viewport-column');
+      const btnEl = Array.from(document.querySelectorAll('.tool-options button')).find((b) => /Byproduct/i.test(b.textContent || ''));
+      if (!barEl || !colEl || !btnEl) return null;
+      const overflowX = getComputedStyle(barEl).overflowX;
+      const bar = barEl.getBoundingClientRect();
+      const col = colEl.getBoundingClientRect();
+      const btn = btnEl.getBoundingClientRect();
+      const pressed = btnEl.getAttribute('aria-pressed');
+      return {
+        ok:
+          bar.left >= col.left - 1 &&
+          bar.right <= col.right + 1 &&
+          overflowX !== 'hidden' &&
+          btn.width > 0 &&
+          btn.left >= bar.left - 1 &&
+          btn.right <= bar.right + 1 &&
+          pressed === 'true',
+        overflowX,
+        pressed,
+        btn: { l: Math.round(btn.left), r: Math.round(btn.right) },
+        bar: { l: Math.round(bar.left), r: Math.round(bar.right) },
+        colR: Math.round(col.right),
+      };
+    })()`));
+    R.record('Layout', '960×640: Draw Arrow .tool-options "Byproduct" reachable & clickable (not clipped)',
+      !!bypFit?.ok, bypFit ? JSON.stringify(bypFit) : 'missing .tool-options or Byproduct button');
+
+    // 3. .print-lock-badge does NOT overlap .tool-options (960×640 and 1440×900)
+    await page.key('P', { modifiers: Shift | Meta });
+    await settle(240);
+    const overlap960 = await page.eval(`(() => {
+      const badge = document.querySelector('.print-lock-badge')?.getBoundingClientRect();
+      const opts = document.querySelector('.tool-options')?.getBoundingClientRect();
+      if (!badge || !opts) return null;
+      return {
+        badge: { left: badge.left, right: badge.right, top: badge.top, bottom: badge.bottom },
+        opts: { left: opts.left, right: opts.right, top: opts.top, bottom: opts.bottom },
+      };
+    })()`);
+    R.record('Layout', '960×640: .print-lock-badge does not overlap .tool-options',
+      !!overlap960 && rectsDisjoint(overlap960.badge, overlap960.opts),
+      overlap960 ? `badge.top=${Math.round(overlap960.badge.top)} opts.bottom=${Math.round(overlap960.opts.bottom)}` : 'missing badge/opts');
+
+    await setViewport(1440, 900);
+    const overlap1440 = await page.eval(`(() => {
+      const badge = document.querySelector('.print-lock-badge')?.getBoundingClientRect();
+      const opts = document.querySelector('.tool-options')?.getBoundingClientRect();
+      if (!badge || !opts) return null;
+      return {
+        badge: { left: badge.left, right: badge.right, top: badge.top, bottom: badge.bottom },
+        opts: { left: opts.left, right: opts.right, top: opts.top, bottom: opts.bottom },
+      };
+    })()`);
+    R.record('Layout', '1440×900: .print-lock-badge does not overlap .tool-options',
+      !!overlap1440 && rectsDisjoint(overlap1440.badge, overlap1440.opts),
+      overlap1440 ? `badge.top=${Math.round(overlap1440.badge.top)} opts.bottom=${Math.round(overlap1440.opts.bottom)}` : 'missing badge/opts');
+    await page.key('P', { modifiers: Shift | Meta });
+    await settle(200);
+
+    // 4. .palette-input in Dark Mode has transparent rgba(0, 0, 0, 0) bg (not #3b3b3b gray)
+    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    await settle(220);
+    await page.key('k', { modifiers: Meta });
+    await settle(200);
+    const palBg = await page.eval(`(() => {
+      const el = document.querySelector('.palette-input');
+      return el ? getComputedStyle(el).backgroundColor : null;
+    })()`);
+    R.record('Layout', 'Dark mode: .palette-input background is transparent rgba(0, 0, 0, 0)',
+      palBg === 'rgba(0, 0, 0, 0)', `backgroundColor=${palBg}`);
+    await page.key('Escape');
+    await settle(150);
+    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+    await settle(180);
+  }
 
   // =============================================================================
   // 7. Dead-button sweep (each visible button on a fresh page)

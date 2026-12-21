@@ -88,11 +88,12 @@
 
   --ink-primary: #111214;
   --ink-secondary: #45474d;
-  --ink-muted: #6b6e76;
+  --ink-muted: #595c64;
   --ink-on-accent: #ffffff;
 
   --accent: #c81e32;
   --accent-strong: #a3172a;
+  --accent-ink: #a3172a;
   --accent-rgb: 200, 30, 50;
   --accent-tint: rgba(200, 30, 50, 0.1);
 
@@ -109,11 +110,11 @@
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
   --font-chem: "Arimo", sans-serif;
 
-  --titlebar-h: 38px;
+  --titlebar-h: 40px;
   --statusbar-h: 24px;
   --rail-w: 44px;
-  --tree-w: 220px;
-  --inspector-w: 276px;
+  --tree-w: 224px;
+  --inspector-w: 292px;
 }
 
 :root[data-theme="dark"] {
@@ -137,6 +138,7 @@
 
   --accent: #d92d3a;
   --accent-strong: #f25562;
+  --accent-ink: #ff7a85;
   --accent-rgb: 217, 45, 58;
   --accent-tint: rgba(217, 45, 58, 0.16);
 

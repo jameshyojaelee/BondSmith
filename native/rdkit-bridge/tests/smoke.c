@@ -78,6 +78,53 @@ int main(void) {
   printf("ok   hypervalent N -> %d (%s)\n", (int)st, err ? err : "");
   chem_bridge_free_string(err);
 
+  /* Invalid UTF-8 rejected at the C ABI with CHEM_BRIDGE_ERR_INVALID_ARGUMENT. */
+  err = NULL;
+  st = chem_bridge_from_smiles_json("\xff\xfe\xfd", &json, &err);
+  CHECK(st == CHEM_BRIDGE_ERR_INVALID_ARGUMENT, "bad UTF-8 SMILES status %d", (int)st);
+  CHECK(json == NULL, "payload must be NULL on bad UTF-8");
+  chem_bridge_free_string(err);
+
+  const char *bad_utf8_mb =
+      "bad\xff\xfeutf8\n"
+      "     RDKit          2D\n"
+      "\n"
+      "  0  0  0  0  0  0  0  0  0  0999 V3000\n"
+      "M  V30 BEGIN CTAB\n"
+      "M  V30 COUNTS 1 0 0 0 0\n"
+      "M  V30 BEGIN ATOM\n"
+      "M  V30 1 C 0.0 0.0 0.0 0\n"
+      "M  V30 END ATOM\n"
+      "M  V30 END CTAB\n"
+      "M  END\n";
+  err = NULL;
+  st = chem_bridge_mol_properties_from_molblock(bad_utf8_mb, &json, &err);
+  CHECK(st == CHEM_BRIDGE_ERR_INVALID_ARGUMENT, "bad UTF-8 molblock status %d", (int)st);
+  CHECK(json == NULL, "payload must be NULL on bad UTF-8 molblock");
+  chem_bridge_free_string(err);
+
+  /* Large V3000 coordinates (1e15 / -1e15) must not overflow signed 64-bit formatting. */
+  const char *huge_coord_mb =
+      "huge-coords\n"
+      "     RDKit          2D\n"
+      "\n"
+      "  0  0  0  0  0  0  0  0  0  0999 V3000\n"
+      "M  V30 BEGIN CTAB\n"
+      "M  V30 COUNTS 1 0 0 0 0\n"
+      "M  V30 BEGIN ATOM\n"
+      "M  V30 1 C 1000000000000000.0 -1000000000000000.0 0.0 0\n"
+      "M  V30 END ATOM\n"
+      "M  V30 END CTAB\n"
+      "M  END\n";
+  json = NULL;
+  err = NULL;
+  st = chem_bridge_mol_properties_from_molblock(huge_coord_mb, &json, &err);
+  CHECK(st == CHEM_BRIDGE_OK, "huge V3000 coord status %d (%s)", (int)st, err ? err : "");
+  expect_contains(json, "\"x\":1000000000000000.000000", "huge V3000 x");
+  expect_contains(json, "\"y\":-1000000000000000.000000", "huge V3000 y");
+  chem_bridge_free_string(json);
+  chem_bridge_free_string(err);
+
   /* Binary fast path. */
   uint8_t *buf = NULL;
   size_t len = 0;

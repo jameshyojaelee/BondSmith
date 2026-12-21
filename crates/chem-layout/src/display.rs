@@ -27,7 +27,11 @@ pub enum FontFamilyId {
     JetBrainsMono = 4,
 }
 
-/// Interactive hit-target kind matching `apps/desktop/src-tauri/src/ipc_wire.rs`.
+/// Interactive hit-target kind matching the `BSDS v2` contract shared with
+/// `apps/desktop/src-tauri/src/ipc_wire.rs` (`u32` wire tags).
+///
+/// Scheme primitives carry prefixed string IDs: `"arr_*"` (arrows), `"txt_*"` (text boxes),
+/// `"shp_*"` (framing shapes), `"stm_*"` (chemistry stamps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum HitKind {
@@ -35,7 +39,28 @@ pub enum HitKind {
     Bond = 1,
     Superatom = 2,
     Label = 3,
-    Anchor = 4,
+    Arrow = 4,
+    TextBox = 5,
+    Shape = 6,
+    Stamp = 7,
+}
+
+impl HitKind {
+    /// Decodes a `u32` wire tag.
+    #[must_use]
+    pub const fn from_wire(tag: u32) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Atom),
+            1 => Some(Self::Bond),
+            2 => Some(Self::Superatom),
+            3 => Some(Self::Label),
+            4 => Some(Self::Arrow),
+            5 => Some(Self::TextBox),
+            6 => Some(Self::Shape),
+            7 => Some(Self::Stamp),
+            _ => None,
+        }
+    }
 }
 
 /// One vector stroke line segment in display space (`pt`, y-down).
@@ -97,10 +122,20 @@ pub struct LabelBox {
 }
 
 /// Complete output of the single authoritative Rust layout compiler (`crates/chem-layout`).
+///
+/// Paint order (identical in Canvas2D, PDF, SVG and PNG):
+/// `backdrop_polygons` -> `backdrop_lines` -> `lines` -> `polygons` -> glyphs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DisplayScene {
     pub flags: u32,
     pub bounds: RectF,
+    /// Layered fills painted strictly behind bonds (callout fills, header bars, ring fills,
+    /// atom badges, radical-lobe fills, text-box backgrounds, block arrows).
+    #[serde(default)]
+    pub backdrop_polygons: Vec<DisplayPolygon>,
+    /// Layered strokes painted behind bonds (callout borders, arc brackets, badge rims).
+    #[serde(default)]
+    pub backdrop_lines: Vec<DisplayLine>,
     pub lines: Vec<DisplayLine>,
     pub polygons: Vec<DisplayPolygon>,
     pub glyph_runs: Vec<DisplayGlyphRun>,

@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   BSDS_HEADER_BYTES,
   BSDS_MAGIC,
-  BSDS_VERSION,
+  BSDS_VERSION_V1,
   NMR1_FLAG_AUTO_PHASED,
   NMR1_FLAG_BASELINE_APPLIED,
   NMR1_FLAG_SOLVENT_REFERENCED,
@@ -75,7 +75,7 @@ export interface SpectraLoadedDto {
   readonly pivot_ppm: number;
   readonly arpls_enabled: boolean;
   readonly arpls_log10_lambda: number;
-  readonly solvent_ref_ppm: number;
+  readonly solvent_ref_ppm: number | null;
   readonly solvent_ref_matched: boolean;
   readonly offset_ppm: number;
   readonly sw_ppm: number;
@@ -94,7 +94,7 @@ export interface SpectraFrameRequest {
   readonly pivot_ppm: number;
   readonly arpls_enabled: boolean;
   readonly arpls_log10_lambda: number;
-  readonly solvent_ref_ppm: number;
+  readonly solvent_ref_ppm: number | null;
   readonly dragging_phase: boolean;
 }
 
@@ -140,6 +140,69 @@ export type RingKind =
 
 export type BondPreset = "single" | "double" | "triple" | "solid_wedge" | "hashed_wedge";
 
+/** Mirror of `chem_model::ArrowKind` (serde snake_case). */
+export type ArrowKind =
+  | "straight"
+  | "equilibrium"
+  | "resonance"
+  | "retrosynthetic"
+  | "block_wide"
+  | "curved_mechanism"
+  | "curved_byproduct";
+
+/** Mirror of `chem_model::ChemStampKind`. */
+export type StampKind = "photo_cat_cycle" | "lightbulb_hv" | "radical_dot" | "plus_sign" | "minus_sign" | "delta_heat";
+
+/** Mirror of `scheme_ops::ShapeTool`. */
+export type ShapeTool = "callout_box" | "header_bar" | "arc_bracket";
+
+/** Mirror of `scheme_ops::AlignMode`. */
+export type AlignMode = "center_y" | "center_x" | "distribute_horizontally";
+
+/** Mixed selection of every first-class scene object (mirror of `scheme_ops::SchemeSelection`). */
+export interface SchemeSelection {
+  readonly atom_ids: readonly string[];
+  readonly bond_ids: readonly string[];
+  readonly arrow_ids: readonly string[];
+  readonly text_ids: readonly string[];
+  readonly shape_ids: readonly string[];
+  readonly stamp_ids: readonly string[];
+}
+
+export interface RadicalLobeDto {
+  readonly angle_deg: number;
+  readonly color_hex: string;
+  readonly show_electron: boolean;
+}
+
+export interface AtomBadgeDto {
+  readonly radius_pt: number;
+  readonly fill_hex: string;
+  readonly stroke_hex?: string | null;
+  readonly label?: string | null;
+  readonly label_color_hex?: string | null;
+}
+
+/** Partial style update (mirror of `scheme_ops::StylePatch`; `""` resets a string field). */
+export interface StylePatch {
+  readonly color?: string;
+  readonly bold?: boolean;
+  readonly dashed?: boolean;
+  readonly radical?: boolean;
+  readonly radical_lobe?: RadicalLobeDto;
+  readonly clear_radical_lobe?: boolean;
+  readonly badge?: AtomBadgeDto;
+  readonly clear_badge?: boolean;
+  readonly arrow_kind?: ArrowKind;
+  readonly above?: string;
+  readonly below?: string;
+  readonly title?: string;
+  readonly stroke_hex?: string;
+  readonly fill_hex?: string;
+  readonly markup?: string;
+  readonly font_size_pt?: number;
+}
+
 /**
  * Structured Draw edit (mirror of `src-tauri/src/draw_ops.rs::DrawOp`).
  * All coordinates / angles are display-space `pt` (Y-down), exactly as hit entries report them.
@@ -177,6 +240,10 @@ export type DrawOp =
       readonly op: "delete_selection";
       readonly atom_ids: readonly string[];
       readonly bond_ids: readonly string[];
+      readonly arrow_ids?: readonly string[];
+      readonly text_ids?: readonly string[];
+      readonly shape_ids?: readonly string[];
+      readonly stamp_ids?: readonly string[];
     }
   | { readonly op: "move_atoms"; readonly atom_ids: readonly string[]; readonly dx: number; readonly dy: number }
   | {
@@ -187,12 +254,236 @@ export type DrawOp =
       readonly text: string;
     }
   | { readonly op: "flip"; readonly horizontal: boolean }
-  | { readonly op: "clear_canvas" };
+  | { readonly op: "clear_canvas" }
+  | {
+      readonly op: "add_arrow";
+      readonly kind: ArrowKind;
+      readonly x1: number;
+      readonly y1: number;
+      readonly x2: number;
+      readonly y2: number;
+      readonly above?: string | null;
+      readonly below?: string | null;
+    }
+  | {
+      readonly op: "add_text_box";
+      readonly x: number;
+      readonly y: number;
+      readonly markup: string;
+      readonly font_size_pt?: number | null;
+    }
+  | {
+      readonly op: "add_shape";
+      readonly shape: ShapeTool;
+      readonly x1: number;
+      readonly y1: number;
+      readonly x2: number;
+      readonly y2: number;
+      readonly title?: string | null;
+    }
+  | {
+      readonly op: "add_stamp";
+      readonly kind: StampKind;
+      readonly x: number;
+      readonly y: number;
+      readonly on_arrow_id?: string | null;
+    }
+  | { readonly op: "move_selection"; readonly selection: SchemeSelection; readonly dx: number; readonly dy: number }
+  | { readonly op: "duplicate_selection"; readonly selection: SchemeSelection; readonly dx: number; readonly dy: number }
+  | { readonly op: "paste_fragment"; readonly dx: number; readonly dy: number }
+  | { readonly op: "align_selection"; readonly selection: SchemeSelection; readonly mode: AlignMode }
+  | { readonly op: "set_style"; readonly selection: SchemeSelection; readonly patch: StylePatch }
+  | {
+      readonly op: "shade_ring";
+      readonly atom_id?: string | null;
+      readonly bond_id?: string | null;
+      readonly fill_hex: string;
+    };
 
 export interface EditReceipt extends ActionReceipt {
   readonly atoms: number;
   readonly bonds: number;
   readonly properties: CompoundPropertiesDto;
+  /** Ids created by this edit (duplicates / pastes / templates select them). Absent when none. */
+  readonly created?: Partial<SchemeSelection>;
+}
+
+// ------------------------------------------------------------------ scene JSON (Inspector)
+
+export interface PointDto {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface RichRunDto {
+  readonly text: string;
+  readonly bold?: boolean;
+  readonly italic?: boolean;
+  readonly color?: string | null;
+  readonly script?: "normal" | "sub" | "super";
+}
+
+export interface RichTextDto {
+  readonly runs: readonly RichRunDto[];
+}
+
+export interface SceneAtomDto {
+  readonly id: string;
+  readonly position: PointDto;
+  readonly element: string;
+  readonly color?: string | null;
+  readonly radical_electrons?: number;
+  readonly radical_lobe?: RadicalLobeDto | null;
+  readonly badge?: AtomBadgeDto | null;
+  readonly label_override?: string | null;
+}
+
+export interface SceneBondDto {
+  readonly id: string;
+  readonly begin: string;
+  readonly end: string;
+  readonly order: string;
+  readonly stereo?: string;
+  readonly color?: string | null;
+  readonly bold?: boolean;
+  readonly dashed_highlight?: boolean;
+}
+
+export interface SchemeArrowDto {
+  readonly id: string;
+  readonly kind: ArrowKind;
+  readonly start: PointDto;
+  readonly end: PointDto;
+  readonly control?: PointDto | null;
+  readonly color?: string | null;
+  readonly fill_hex?: string | null;
+  readonly above_label?: RichTextDto | null;
+  readonly below_label?: RichTextDto | null;
+}
+
+export interface TextBoxDto {
+  readonly id: string;
+  readonly pos: PointDto;
+  readonly content: RichTextDto;
+  readonly font_size_pt: number;
+  readonly bg_fill_hex?: string | null;
+}
+
+export type SchemeShapeKindDto =
+  | {
+      readonly kind: "callout_box";
+      readonly min: PointDto;
+      readonly max: PointDto;
+      readonly stroke_hex: string;
+      readonly fill_hex?: string | null;
+      readonly top_badge?: RichTextDto | null;
+    }
+  | {
+      readonly kind: "header_bar";
+      readonly min: PointDto;
+      readonly max: PointDto;
+      readonly fill_hex: string;
+      readonly text: RichTextDto;
+    }
+  | {
+      readonly kind: "arc_bracket";
+      readonly center: PointDto;
+      readonly radius_pt: number;
+      readonly start_deg: number;
+      readonly end_deg: number;
+      readonly stroke_hex: string;
+    };
+
+export interface SchemeShapeDto {
+  readonly id: string;
+  readonly kind: SchemeShapeKindDto;
+}
+
+export interface ChemStampDto {
+  readonly id: string;
+  readonly kind: StampKind;
+  readonly pos: PointDto;
+  readonly scale?: number;
+  readonly color?: string | null;
+  readonly fill_hex?: string | null;
+  readonly label?: string | null;
+}
+
+export interface RingFillDto {
+  readonly id: string;
+  readonly atom_ids: readonly string[];
+  readonly fill_hex: string;
+  readonly opacity: number;
+}
+
+export interface RingCrossingBondDto {
+  readonly id: string;
+  readonly ring_atom_ids: readonly string[];
+  readonly external_atom: string;
+  readonly order?: string;
+  readonly color?: string | null;
+}
+
+/** Canonical `SceneGraph` JSON (scene space, Y-up) — read-only mirror for the Inspector. */
+export interface SceneJson {
+  readonly atoms: readonly SceneAtomDto[];
+  readonly bonds: readonly SceneBondDto[];
+  readonly ring_crossing_bonds?: readonly RingCrossingBondDto[];
+  readonly arrows?: readonly SchemeArrowDto[];
+  readonly text_boxes?: readonly TextBoxDto[];
+  readonly shapes?: readonly SchemeShapeDto[];
+  readonly stamps?: readonly ChemStampDto[];
+  readonly ring_fills?: readonly RingFillDto[];
+}
+
+export interface SchemeTemplateInfo {
+  readonly id: "photoredox_ch" | "skeletal_edit" | "radical_mech";
+  readonly label: string;
+  readonly citation: string;
+  readonly doi: string;
+  /** Licence of the cited article (when open) plus the provenance of BondSmith's drawing. */
+  readonly license_note: string;
+}
+
+/** Built-in original archetype schemes (mirror of `scheme_templates::TEMPLATES`). */
+export const SCHEME_TEMPLATES: readonly SchemeTemplateInfo[] = [
+  {
+    id: "photoredox_ch",
+    label: "Photoredox C–H",
+    citation: "Li et al. (Ritter), Nat. Chem. 12, 56–62 (2020)",
+    doi: "10.1038/s41557-019-0353-3",
+    license_note: "Original schematic",
+  },
+  {
+    id: "skeletal_edit",
+    label: "Skeletal Edit",
+    citation: "Cheng et al. (Studer), Nat. Chem. 16, 741–748 (2024)",
+    doi: "10.1038/s41557-023-01428-2",
+    license_note: "CC BY 4.0 · Original schematic",
+  },
+  {
+    id: "radical_mech",
+    label: "Radical Mech",
+    citation: "Flügge et al. (Wagenknecht), JACS Au 6, 965–972 (2026)",
+    doi: "10.1021/jacsau.5c01407",
+    license_note: "CC BY-NC-ND 4.0 · Original schematic",
+  },
+];
+
+/** Rich-text runs back to editable inline markup (`**bold**`, `*italic*`, `_{sub}`, `^{sup}`, `{#hex|..}`). */
+export function richTextToMarkup(rt: RichTextDto | null | undefined): string {
+  if (!rt) return "";
+  let out = "";
+  for (const run of rt.runs) {
+    let t = run.text;
+    if (run.script === "sub") t = `_{${t}}`;
+    else if (run.script === "super") t = `^{${t}}`;
+    if (run.italic) t = `*${t}*`;
+    if (run.bold) t = `**${t}**`;
+    if (run.color) t = `{${run.color}|${t}}`;
+    out += t;
+  }
+  return out;
 }
 
 export interface PreviewBond {
@@ -227,7 +518,7 @@ export async function getRuntimeStatus(): Promise<RuntimeStatus> {
   }
   return {
     app_name: "BondSmith",
-    version: "0.1.0",
+    version: "0.2.0",
     promotion_status: "non_mac_os",
     low_power_mode: false,
     rdkit_ready: false,
@@ -325,6 +616,47 @@ export async function previewDrawEdit(op: DrawOp): Promise<EditPreview | null> {
   } catch {
     return null;
   }
+}
+
+/** Canonical scene JSON of the active compound (`null` outside the desktop runtime). */
+export async function fetchSceneJson(): Promise<SceneJson | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const json = await invoke<unknown>("draw_get_scene_json");
+    const ok =
+      typeof json === "object" &&
+      json !== null &&
+      Array.isArray((json as { atoms?: unknown }).atoms) &&
+      Array.isArray((json as { bonds?: unknown }).bonds);
+    return ok ? (json as SceneJson) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function schemeAlign(selection: SchemeSelection, mode: AlignMode): Promise<EditReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<EditReceipt>("scheme_align", { selection, mode });
+  }
+  throw new Error(WEB_PREVIEW_READ_ONLY);
+}
+
+export async function schemeCopySelection(selection: SchemeSelection): Promise<ActionReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<ActionReceipt>("scheme_copy_selection", { selection });
+  }
+  throw new Error(WEB_PREVIEW_READ_ONLY);
+}
+
+export async function schemeInsertTemplate(templateId: SchemeTemplateInfo["id"]): Promise<StudyState> {
+  if (isTauriRuntime()) {
+    const st = await invoke<unknown>("scheme_insert_template", { templateId });
+    if (typeof st !== "object" || st === null || !Array.isArray((st as { compounds?: unknown }).compounds)) {
+      throw new Error(`Scheme template ${templateId}: unexpected backend response`);
+    }
+    return st as StudyState;
+  }
+  throw new Error(WEB_PREVIEW_READ_ONLY);
 }
 
 /** Re-derives live properties (waits for RDKit SMILES / InChIKey when still warming up). */
@@ -592,7 +924,7 @@ function buildPreviewBsdsBuffer(styleId: StyleSheetId): ArrayBuffer {
   let off = 0;
 
   view.setUint32(0, BSDS_MAGIC, true);
-  view.setUint32(4, BSDS_VERSION, true);
+  view.setUint32(4, BSDS_VERSION_V1, true);
   view.setUint32(8, lines.length, true);
   view.setUint32(12, 0, true);
   view.setUint32(16, glyphs.length, true);
@@ -660,7 +992,7 @@ function buildPreviewNmr1Buffer(req: SpectraFrameRequest): ArrayBuffer {
   const view = new DataView(buf);
   const out = new Float32Array(buf, NMR1_HEADER_BYTES, numBins * 2);
 
-  const refShift = req.solvent_ref_ppm - 7.26;
+  const refShift = (req.solvent_ref_ppm ?? 7.26) - 7.26;
   const peaks: ReadonlyArray<[number, number, number]> = [
     [11.35, 0.22, 0.065],
     [8.11, 0.42, 0.008],
@@ -837,4 +1169,215 @@ export async function pickBrukerDialog(folder: boolean): Promise<DialogOutcome<B
 export async function importBrukerPath(path: string): Promise<BrukerImport> {
   if (!isTauriRuntime()) throw new Error(`Importing Bruker data ${DESKTOP_ONLY}`);
   return invoke<BrukerImport>("spectra_import_path", { path });
+}
+
+// =============================================================================
+// v0.2 · BYO AI assistant, MCP Hub, Live Canvas Bridge, update checker
+// (mirrors `ai_bridge.rs` / `updater.rs`; enum names are serde snake_case, see
+// `ai_bridge::tests::serde_wire_names_match_typescript_unions`)
+// =============================================================================
+
+export type AiProviderKind =
+  | "claude_cli"
+  | "codex_cli"
+  | "gemini_cli"
+  | "anthropic_api"
+  | "open_ai_compatible_api"
+  | "gemini_api"
+  | "ollama_local";
+
+export interface AiSettingsSummary {
+  readonly active_provider: AiProviderKind;
+  readonly anthropic_key_redacted: string | null;
+  readonly anthropic_model: string;
+  readonly openai_key_redacted: string | null;
+  readonly openai_base_url: string;
+  readonly openai_model: string;
+  readonly gemini_key_redacted: string | null;
+  readonly gemini_model: string;
+  readonly ollama_base_url: string;
+  readonly ollama_model: string;
+  readonly max_tool_rounds: number;
+}
+
+export interface DetectedProvider {
+  readonly kind: AiProviderKind;
+  readonly name: string;
+  readonly available: boolean;
+  /** `"subscription_cli"` | `"local_server"` | `"api_key"` */
+  readonly mode: string;
+  readonly detail: string;
+  readonly models: readonly string[];
+}
+
+export interface AiProvidersInfo {
+  readonly settings: AiSettingsSummary;
+  readonly providers: readonly DetectedProvider[];
+  readonly settings_note: string | null;
+}
+
+export interface AiSaveSettingsRequest {
+  readonly provider: AiProviderKind;
+  readonly model?: string | null;
+  readonly base_url?: string | null;
+  readonly api_key?: string | null;
+  readonly clear_api_key?: boolean;
+}
+
+export interface AiChatMessage {
+  readonly role: "user" | "assistant";
+  readonly content: string;
+}
+
+export interface AiToolCall {
+  readonly name: string;
+  readonly summary: string;
+  readonly ok: boolean;
+}
+
+export interface AiChatResult {
+  readonly assistant_text: string;
+  readonly tool_calls: readonly AiToolCall[];
+  readonly scene_changed: boolean;
+  readonly provider_label: string;
+  readonly model: string;
+  readonly scene_note: string | null;
+}
+
+export type McpClientKind =
+  | "claude_desktop"
+  | "claude_code"
+  | "open_ai_codex"
+  | "cursor"
+  | "gemini_cli"
+  | "vs_code_windsurf"
+  | "windsurf";
+
+export interface McpClientSnippet {
+  readonly client: McpClientKind;
+  readonly display_name: string;
+  readonly format: string;
+  readonly config_path_hint: string;
+  readonly snippet: string;
+}
+
+export interface McpHubInfo {
+  readonly binary_path: string;
+  readonly binary_found: boolean;
+  readonly live_bridge_enabled: boolean;
+  readonly live_bridge_port: number | null;
+  readonly snippets: readonly McpClientSnippet[];
+}
+
+export interface McpInstallResult {
+  readonly path: string;
+  readonly backup_path: string | null;
+  readonly installed: boolean;
+}
+
+export interface LiveBridgeStatus {
+  readonly enabled: boolean;
+  readonly port: number | null;
+}
+
+export interface UpdateInfo {
+  readonly current_version: string;
+  readonly latest_version: string;
+  readonly update_available: boolean;
+  readonly release_url: string;
+  readonly download_url: string | null;
+  readonly sha256sums_url: string | null;
+  readonly asset_name: string | null;
+  readonly release_notes: string;
+  readonly status: "update_available" | "up_to_date" | "offline_or_private";
+}
+
+export interface DownloadUpdateRequest {
+  readonly download_url: string;
+  readonly asset_name: string;
+  readonly sha256sums_url: string;
+}
+
+export interface DownloadUpdateResult {
+  readonly path: string;
+  readonly sha256: string;
+  readonly verified: boolean;
+  readonly opened: boolean;
+}
+
+export const RELEASES_PAGE_URL = "https://github.com/jameshyojaelee/BondSmith/releases";
+
+export async function aiDetectProviders(): Promise<AiProvidersInfo> {
+  if (!isTauriRuntime()) throw new Error(`AI provider detection ${DESKTOP_ONLY}`);
+  return invoke<AiProvidersInfo>("ai_detect_providers");
+}
+
+export async function aiSaveSettings(req: AiSaveSettingsRequest): Promise<AiSettingsSummary> {
+  if (!isTauriRuntime()) throw new Error(`AI settings ${DESKTOP_ONLY}`);
+  return invoke<AiSettingsSummary>("ai_save_settings", { req });
+}
+
+export async function aiChat(
+  prompt: string,
+  history: readonly AiChatMessage[],
+  activeCompoundId: string | null,
+): Promise<AiChatResult> {
+  if (!isTauriRuntime()) throw new Error(`The AI assistant ${DESKTOP_ONLY}`);
+  return invoke<AiChatResult>("ai_chat", {
+    req: { prompt, history, active_compound_id: activeCompoundId },
+  });
+}
+
+export async function mcpGetHubInfo(): Promise<McpHubInfo> {
+  if (!isTauriRuntime()) throw new Error(`The MCP Hub ${DESKTOP_ONLY}`);
+  return invoke<McpHubInfo>("mcp_get_hub_info");
+}
+
+export async function mcpInstallClientConfig(clientId: McpClientKind): Promise<McpInstallResult> {
+  if (!isTauriRuntime()) throw new Error(`MCP client install ${DESKTOP_ONLY}`);
+  return invoke<McpInstallResult>("mcp_install_client_config", { req: { client_id: clientId } });
+}
+
+export async function mcpToggleLiveBridge(enabled: boolean): Promise<LiveBridgeStatus> {
+  if (!isTauriRuntime()) throw new Error(`The Live Canvas Bridge ${DESKTOP_ONLY}`);
+  return invoke<LiveBridgeStatus>("mcp_toggle_live_bridge", { req: { enabled } });
+}
+
+/** Never throws: offline / private repo / web preview all resolve to `offline_or_private`. */
+export async function appCheckUpdate(currentVersion: string): Promise<UpdateInfo> {
+  const offline: UpdateInfo = {
+    current_version: currentVersion,
+    latest_version: currentVersion,
+    update_available: false,
+    release_url: RELEASES_PAGE_URL,
+    download_url: null,
+    sha256sums_url: null,
+    asset_name: null,
+    release_notes: "",
+    status: "offline_or_private",
+  };
+  if (!isTauriRuntime()) return offline;
+  try {
+    const info = await invoke<Partial<UpdateInfo> | null>("app_check_update");
+    if (!info || typeof info.latest_version !== "string" || typeof info.current_version !== "string") {
+      return offline;
+    }
+    return { ...offline, ...info, update_available: info.update_available === true } as UpdateInfo;
+  } catch {
+    return offline;
+  }
+}
+
+/** Opens the fixed releases page via the OS (the webview ignores `target="_blank"`). */
+export async function appOpenReleasesPage(): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(RELEASES_PAGE_URL, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke<void>("app_open_releases_page");
+}
+
+export async function appDownloadAndOpenUpdate(req: DownloadUpdateRequest): Promise<DownloadUpdateResult> {
+  if (!isTauriRuntime()) throw new Error(`Updating ${DESKTOP_ONLY}`);
+  return invoke<DownloadUpdateResult>("app_download_and_open_update", { req });
 }

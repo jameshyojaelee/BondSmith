@@ -146,7 +146,7 @@ pub fn export_structure_dialog(
     };
     let base = {
         let engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
-        if engine.scene.atoms.is_empty() {
+        if crate::scheme_ops::fragment_is_empty(&engine.scene) {
             return Err("Canvas is empty: nothing to export".into());
         }
         let label: String = engine
@@ -200,16 +200,21 @@ pub fn spectra_pick_bruker_folder(
         if folder {
             d.set_title("Open Bruker 1D experiment or sample folder").pick_folder()
         } else {
+            // Do not set an extension filter: macOS NSOpenPanel filters strictly by extension
+            // and would grey out real extensionless Bruker files (`fid`, `acqus`, `1r`, `procs`).
             d.set_title("Open zipped Bruker folder or a Bruker file (fid / acqus / 1r)")
-                .add_filter("Bruker data (.zip, fid, acqus, 1r)", &["zip", "fid", "acqus", "1r", "procs"])
                 .pick_file()
         }
     })?;
     let Some(path) = picked else {
         return Ok(DialogOutcome::cancelled("Open Bruker data"));
     };
-    let mut engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
-    let imported = engine.import_bruker_path(&path.to_string_lossy())?;
+    // Perform ZIP extraction and Bruker disk I/O outside the engine mutex.
+    let prepared = crate::backend::prepare_bruker_import(&path.to_string_lossy())?;
+    let imported = {
+        let mut engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
+        engine.finish_bruker_import(prepared)?
+    };
     Ok(DialogOutcome {
         cancelled: false,
         message: format!(

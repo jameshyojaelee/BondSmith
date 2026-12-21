@@ -17,8 +17,8 @@ pub use metadata::{
 };
 pub use pdf::{extract_scene_from_pdf, render_pdf_1_4};
 pub use png::{
-    DPI_600_PIXELS_PER_METER, SCALE_600_DPI_PER_PT, extract_scene_from_png, read_png_phys_dpi,
-    render_png_600dpi,
+    DPI_600_PIXELS_PER_METER, MAX_PNG_DIMENSION, MAX_PNG_PIXELS, SCALE_600_DPI_PER_PT,
+    extract_scene_from_png, read_png_phys_dpi, render_png_600dpi,
 };
 pub use svg::{SvgOptions, extract_scene_from_svg, render_preview_svg, render_svg};
 
@@ -31,6 +31,8 @@ pub enum RenderError {
     Json(#[from] serde_json::Error),
     #[error("PDF 1.4 rendering error: {0}")]
     Pdf(String),
+    #[error("SVG rendering error: {0}")]
+    Svg(String),
     #[error("PNG rendering error: {0}")]
     Png(String),
     #[error("embedded SceneIR metadata decode error: {0}")]

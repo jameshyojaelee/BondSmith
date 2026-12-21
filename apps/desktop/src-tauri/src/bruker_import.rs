@@ -1,19 +1,20 @@
 //! Smart Bruker 1D import resolver: accepts whatever a chemist drops or picks in Finder.
 //!
 //! - an experiment folder (`acqus` + `fid`, or `acqus` + `pdata/1/1r`)
-//! - a file inside it (`fid`, `acqus`, `ser`, `pdata/1/1r`, `pdata/1/procs`, ...)
+//! - a file inside it (`fid`, `acqus`, `pdata/1/1r`, `pdata/1/procs`, ...)
 //! - `pdata/` or `pdata/<n>/`
-//! - a parent sample folder holding several expnos (depth <= 4), `1H` experiments listed first
-//! - a `.zip` of any of the above (zip-slip-safe, size-capped extraction to a temp folder)
+//! - a parent sample folder holding several expnos (depth <= 6), `1H` experiments listed first
+//! - a `.zip` of any of the above (zip-slip-safe, entry-capped, streaming size-capped extraction)
 
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
-const MAX_DEPTH: usize = 4;
+const MAX_DEPTH: usize = 6;
 const MAX_ZIP_BYTES: u64 = 1 << 30;
+const MAX_ZIP_ENTRIES: usize = 4_096;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BrukerExperimentDto {
@@ -23,20 +24,74 @@ pub struct BrukerExperimentDto {
     pub nucleus: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedBrukerImport {
+    pub effective_root: PathBuf,
+    pub experiments: Vec<PathBuf>,
+    pub temp_dir: Option<PathBuf>,
+}
+
+/// Finds a child file matching `target` (exact match fast-path, then case-insensitive fallback
+/// for uppercase `FID`/`ACQUS`/`PROCS`/`1R` on case-sensitive Linux/APFS/SMB volumes).
+fn find_child_ci(dir: &Path, target: &str) -> Option<PathBuf> {
+    let exact = dir.join(target);
+    if exact.exists() {
+        return Some(exact);
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    for entry in rd.filter_map(Result::ok) {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn has_file_ci(dir: &Path, target: &str) -> bool {
+    find_child_ci(dir, target).is_some_and(|p| p.is_file())
+}
+
+fn has_processed_1r(dir: &Path) -> bool {
+    let Some(pdata) = find_child_ci(dir, "pdata").filter(|p| p.is_dir()) else {
+        return false;
+    };
+    if let Some(p1) = find_child_ci(&pdata, "1").filter(|p| p.is_dir())
+        && has_file_ci(&p1, "1r")
+    {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(&pdata) else {
+        return false;
+    };
+    rd.filter_map(Result::ok).any(|e| {
+        let p = e.path();
+        p.is_dir() && has_file_ci(&p, "1r")
+    })
+}
+
 #[must_use]
 pub fn is_experiment_dir(p: &Path) -> bool {
-    p.join("acqus").is_file() && (p.join("fid").is_file() || p.join("pdata").join("1").join("1r").is_file())
+    has_file_ci(p, "acqus") && (has_file_ci(p, "fid") || has_processed_1r(p))
 }
 
 /// `NUC1` from `acqus` (`<1H>` -> `1H`), without reading the FID.
 #[must_use]
 pub fn read_nucleus(exp: &Path) -> String {
-    fs::read_to_string(exp.join("acqus"))
-        .ok()
+    find_child_ci(exp, "acqus")
+        .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|t| {
             t.lines()
                 .find(|l| l.starts_with("##$NUC1="))
-                .map(|l| l["##$NUC1=".len()..].trim().trim_matches(|c| c == '<' || c == '>').to_owned())
+                .map(|l| {
+                    l["##$NUC1=".len()..]
+                        .trim()
+                        .trim_matches(|c| c == '<' || c == '>')
+                        .to_owned()
+                })
         })
         .unwrap_or_else(|| "?".into())
 }
@@ -51,6 +106,53 @@ fn climb_to_experiment(start: &Path) -> Option<PathBuf> {
         cur = p.parent();
     }
     None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum NatPart {
+    Text(String),
+    Num(u64),
+}
+
+/// Splits a path into natural-sort segments so expnos `2, 10, 100` sort in numeric order.
+fn natural_path_key(path: &Path) -> Vec<Vec<NatPart>> {
+    path.components()
+        .map(|comp| {
+            let s = comp.as_os_str().to_string_lossy();
+            let mut parts = Vec::new();
+            let mut chars = s.chars().peekable();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_digit() {
+                    let mut num = String::new();
+                    while let Some(&d) = chars.peek() {
+                        if d.is_ascii_digit() {
+                            num.push(d);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Ok(v) = num.parse::<u64>() {
+                        parts.push(NatPart::Num(v));
+                    } else {
+                        parts.push(NatPart::Text(num));
+                    }
+                } else {
+                    let mut txt = String::new();
+                    while let Some(&ch) = chars.peek() {
+                        if !ch.is_ascii_digit() {
+                            txt.push(ch.to_ascii_lowercase());
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    parts.push(NatPart::Text(txt));
+                }
+            }
+            parts
+        })
+        .collect()
 }
 
 fn discover(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -74,57 +176,166 @@ fn discover(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
                     .is_some_and(|n| !n.starts_with('.') && n != "pdata" && n != "__MACOSX")
         })
         .collect();
-    children.sort();
+    children.sort_by_key(|p| natural_path_key(p));
     for c in children {
         discover(&c, depth + 1, out);
     }
 }
 
-/// Extracts a `.zip` with zip-slip protection (`enclosed_name`) and a 1 GiB size cap.
+/// Extracts a `.zip` with zip-slip protection (`enclosed_name`), symlink/macOS-metadata filtering,
+/// an entry-count limit (4,096), and streaming byte-counted decompression capped at 1 GiB.
+/// Cleans up the destination temp directory automatically on any error.
 pub fn extract_zip(zip_path: &Path) -> Result<PathBuf, String> {
-    let file = fs::File::open(zip_path).map_err(|e| format!("cannot open {}: {e}", zip_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("not a readable .zip archive: {e}"))?;
+    let file =
+        fs::File::open(zip_path).map_err(|e| format!("cannot open {}: {e}", zip_path.display()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("not a readable .zip archive: {e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "zip archive contains {} entries (limit is {MAX_ZIP_ENTRIES})",
+            archive.len()
+        ));
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dest = std::env::temp_dir().join(format!("bondsmith-bruker-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&dest).map_err(|e| format!("temp dir: {e}"))?;
-    let mut total: u64 = 0;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("zip entry {i}: {e}"))?;
-        let Some(rel) = entry.enclosed_name() else {
-            continue; // zip-slip / absolute path: skipped
-        };
-        let out = dest.join(rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&out).map_err(|e| format!("{e}"))?;
-            continue;
+
+    let result = (|| -> Result<(), String> {
+        let mut total: u64 = 0;
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| format!("zip entry {i}: {e}"))?;
+            if entry.is_symlink() {
+                continue;
+            }
+            let Some(rel) = entry.enclosed_name() else {
+                continue; // zip-slip / absolute path: skipped
+            };
+            if rel.components().any(|c| {
+                matches!(c, Component::Normal(name) if name == "__MACOSX" || name.to_string_lossy().starts_with("._"))
+            }) {
+                continue;
+            }
+            let out = dest.join(&rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out).map_err(|e| format!("{e}"))?;
+                continue;
+            }
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
+            }
+            let remaining = MAX_ZIP_BYTES.saturating_sub(total);
+            let mut out_file =
+                fs::File::create(&out).map_err(|e| format!("write {}: {e}", out.display()))?;
+            let copied = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out_file)
+                .map_err(|e| format!("extract {}: {e}", out.display()))?;
+            total = total.saturating_add(copied);
+            if total > MAX_ZIP_BYTES {
+                return Err("zip archive exceeds the 1 GiB import limit".into());
+            }
         }
-        total = total.saturating_add(entry.size());
-        if total > MAX_ZIP_BYTES {
-            return Err("zip archive exceeds the 1 GiB import limit".into());
-        }
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
-        }
-        let mut buf = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
-        entry.read_to_end(&mut buf).map_err(|e| format!("read zip entry: {e}"))?;
-        fs::write(&out, buf).map_err(|e| format!("write {}: {e}", out.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        let _ = fs::remove_dir_all(&dest);
+        return Err(err);
     }
     Ok(dest)
 }
 
-fn unsupported(path: &Path) -> String {
+fn dir_contains_hint(root: &Path, name: &str, depth: usize) -> bool {
+    if has_file_ci(root, name) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(root) else {
+        return false;
+    };
+    for entry in rd.filter_map(Result::ok).take(32) {
+        let p = entry.path();
+        if p.is_dir()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.') && n != "__MACOSX")
+            && dir_contains_hint(&p, name, depth - 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn unsupported(original: &Path, inspected: &Path) -> String {
+    let ext = original
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let fname = original
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase);
+
+    if matches!(ext.as_deref(), Some("jdf")) {
+        return format!(
+            "`{}` is a JEOL (.jdf) spectrum. JEOL import is not supported yet; BondSmith currently imports Bruker 1D folders (fid + acqus, or pdata/1/1r) or a .zip of them.",
+            original.display()
+        );
+    }
+    if matches!(ext.as_deref(), Some("jdx" | "dx")) {
+        return format!(
+            "`{}` is a JCAMP-DX (.jdx/.dx) file. JCAMP-DX import is not supported yet; BondSmith currently imports Bruker 1D folders (fid + acqus, or pdata/1/1r) or a .zip of them.",
+            original.display()
+        );
+    }
+    if ext
+        .as_deref()
+        .is_some_and(|e| e.len() == 5 && e.starts_with('m') && e.ends_with("nova"))
+    {
+        return format!(
+            "`{}` is a proprietary third-party NMR workspace file, which cannot be imported directly. Export or drop the raw Bruker 1D folder (fid + acqus) or a .zip of it instead.",
+            original.display()
+        );
+    }
+    let check_dir = if inspected.is_dir() {
+        Some(inspected)
+    } else {
+        inspected.parent()
+    };
+    if matches!(fname.as_deref(), Some("procpar"))
+        || matches!(ext.as_deref(), Some("fid"))
+        || check_dir.is_some_and(|d| dir_contains_hint(d, "procpar", 2))
+    {
+        return format!(
+            "`{}` looks like a Varian / Agilent NMR dataset (procpar). Varian import is not supported yet; BondSmith currently imports Bruker 1D folders (fid + acqus, or pdata/1/1r) or a .zip of them.",
+            original.display()
+        );
+    }
+    if matches!(fname.as_deref(), Some("ser" | "acqu2s" | "acqu2"))
+        || check_dir
+            .is_some_and(|d| dir_contains_hint(d, "ser", 2) || dir_contains_hint(d, "acqu2s", 2))
+    {
+        return format!(
+            "`{}` looks like a Bruker 2D NMR dataset (ser / acqu2s). 2D NMR import is not supported yet; BondSmith currently imports Bruker 1D folders (fid + acqus, or pdata/1/1r) or a .zip of them.",
+            original.display()
+        );
+    }
     format!(
-        "No Bruker 1D experiment found in `{}`. BondSmith v0.1 imports Bruker 1D folders \
+        "No Bruker 1D experiment found in `{}`. BondSmith imports Bruker 1D folders \
          (fid + acqus, or pdata/1/1r), their parent sample folders, or a .zip of them.",
-        path.display()
+        original.display()
     )
 }
 
-/// Resolves any dropped / picked path into Bruker 1D experiment folders (`1H` first).
-pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<Vec<PathBuf>, String> {
+/// Resolves any dropped / picked path into `(effective_root, experiments, temp_dir)` (`1H` first,
+/// natural numeric expno sort). On error, any extracted temp dir is removed automatically.
+pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<ResolvedBrukerImport, String> {
     if !path.exists() {
         return Err(format!("`{}` does not exist", path.display()));
     }
@@ -132,35 +343,58 @@ pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<Vec<PathBuf>, String
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    let root = if is_zip {
-        extract_zip(path)?
+
+    let (root, temp_dir) = if is_zip {
+        let dir = extract_zip(path)?;
+        (dir.clone(), Some(dir))
     } else if path.is_file() {
-        return climb_to_experiment(path.parent().unwrap_or(path))
-            .map(|p| vec![p])
-            .ok_or_else(|| unsupported(path));
+        let exp = climb_to_experiment(path.parent().unwrap_or(path))
+            .ok_or_else(|| unsupported(path, path))?;
+        let effective_root = exp.parent().unwrap_or(&exp).to_path_buf();
+        return Ok(ResolvedBrukerImport {
+            effective_root,
+            experiments: vec![exp],
+            temp_dir: None,
+        });
     } else {
-        path.to_path_buf()
+        (path.to_path_buf(), None)
     };
 
     if let Some(exp) = climb_to_experiment(&root) {
-        return Ok(vec![exp]);
+        return Ok(ResolvedBrukerImport {
+            effective_root: root,
+            experiments: vec![exp],
+            temp_dir,
+        });
     }
     let mut found = Vec::new();
     discover(&root, 0, &mut found);
     if found.is_empty() {
-        return Err(unsupported(path));
+        let msg = unsupported(path, &root);
+        if let Some(td) = temp_dir {
+            let _ = fs::remove_dir_all(td);
+        }
+        return Err(msg);
     }
     found.sort_by_key(|p| {
         let nuc = read_nucleus(p);
-        (u8::from(nuc != "1H"), p.clone())
+        (u8::from(nuc != "1H"), natural_path_key(p))
     });
-    Ok(found)
+    Ok(ResolvedBrukerImport {
+        effective_root: root,
+        experiments: found,
+        temp_dir,
+    })
 }
 
-/// Sidebar entries for discovered experiments (relative ids under the dropped root).
+/// Sidebar entries for discovered experiments (relative ids under the effective root).
 #[must_use]
-pub fn describe_experiments(root: &Path, exps: &[PathBuf]) -> Vec<BrukerExperimentDto> {
-    let base = if root.is_file() { root.parent().unwrap_or(root) } else { root };
+pub fn describe_experiments(effective_root: &Path, exps: &[PathBuf]) -> Vec<BrukerExperimentDto> {
+    let base = if effective_root.is_file() {
+        effective_root.parent().unwrap_or(effective_root)
+    } else {
+        effective_root
+    };
     exps.iter()
         .map(|p| {
             let rel = p

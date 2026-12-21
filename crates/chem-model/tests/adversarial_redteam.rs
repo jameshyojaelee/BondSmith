@@ -275,9 +275,9 @@ fn oversized_preview_rejected_on_load_and_explicit_save() {
     ));
 }
 
-/// RED-TEAM P2: a VALID scene whose auto-generated fallback preview exceeds 30 KB (long
-/// `label_override` strings, XML-escaped `&`) made `save_chemz`/`save_chem_dir` fail with
-/// `PreviewTooLarge`, i.e. the document could not be saved at all.
+/// A valid scene whose auto-generated fallback preview exceeds 30 KB (e.g. long
+/// `label_override` strings with XML-escaped `&`) must still save cleanly by falling back
+/// to a compact preview rather than failing with `PreviewTooLarge`.
 #[test]
 fn valid_scene_with_oversized_auto_preview_still_saves() {
     let dir = scratch("autoprev");
@@ -308,9 +308,8 @@ fn valid_scene_with_oversized_auto_preview_still_saves() {
     assert!(load_chem_dir(&dir.join("auto.chem")).is_ok());
 }
 
-/// RED-TEAM P1: `load_chemz` inflated every entry with an unbounded `read_to_end`, so a tiny
-/// `.chemz` (a 65 MiB run of zeros deflates to ~64 KB) could exhaust memory. Entries are now
-/// capped while inflating.
+/// `load_chemz` must cap decompressed entry size while inflating so a tiny `.chemz`
+/// decompression bomb (e.g. 65 MiB of zeros) is rejected instead of exhausting memory.
 #[test]
 fn zip_decompression_bomb_is_rejected() {
     let dir = scratch("bomb");
@@ -330,4 +329,323 @@ fn zip_decompression_bomb_is_rejected() {
         Err(PackageError::Validation(msg)) => assert!(msg.contains("limit"), "{msg}"),
         other => panic!("expected bomb rejection, got {other:?}"),
     }
+}
+
+#[test]
+fn style_overrides_validation_rejects_non_positive_nan_and_out_of_range() {
+    use chem_model::{SceneError, StyleOverrides};
+
+    let base = ethanol();
+    assert!(base.validate().is_ok());
+
+    type StyleMutator = fn(&mut StyleOverrides);
+    let bad_cases: &[(&str, StyleMutator)] = &[
+        ("fixed_bond_length_pt", |o| o.fixed_bond_length_pt = Some(0.0)),
+        ("fixed_bond_length_pt", |o| o.fixed_bond_length_pt = Some(-1.0)),
+        ("fixed_bond_length_pt", |o| o.fixed_bond_length_pt = Some(f64::NAN)),
+        ("plain_line_width_pt", |o| o.plain_line_width_pt = Some(-5.0)),
+        ("plain_line_width_pt", |o| o.plain_line_width_pt = Some(0.0)),
+        ("plain_line_width_pt", |o| o.plain_line_width_pt = Some(f64::INFINITY)),
+        ("bold_wedge_width_pt", |o| o.bold_wedge_width_pt = Some(-2.0)),
+        ("hash_spacing_pt", |o| o.hash_spacing_pt = Some(0.0)),
+        ("margin_width_pt", |o| o.margin_width_pt = Some(-0.1)),
+        ("margin_width_pt", |o| o.margin_width_pt = Some(f64::NAN)),
+        ("double_bond_spacing_pct", |o| o.double_bond_spacing_pct = Some(4.9)),
+        ("double_bond_spacing_pct", |o| o.double_bond_spacing_pct = Some(50.1)),
+        ("double_bond_spacing_pct", |o| o.double_bond_spacing_pct = Some(f64::NAN)),
+        ("atom_font_size_pt", |o| o.atom_font_size_pt = Some(0.0)),
+        ("atom_font_size_pt", |o| o.atom_font_size_pt = Some(f64::NAN)),
+    ];
+    for &(want_field, mutate) in bad_cases {
+        let mut g = base.clone();
+        mutate(&mut g.style_overrides);
+        assert_eq!(
+            g.validate(),
+            Err(SceneError::InvalidStyleOverride { field: want_field }),
+            "expected InvalidStyleOverride for {want_field}"
+        );
+    }
+
+    // Valid edge values pass (including margin_width_pt = 0.0 and double_bond_spacing_pct bounds).
+    let mut ok = base;
+    ok.style_overrides.margin_width_pt = Some(0.0);
+    ok.style_overrides.double_bond_spacing_pct = Some(5.0);
+    ok.style_overrides.plain_line_width_pt = Some(0.6);
+    ok.style_overrides.atom_font_size_pt = Some(10.0);
+    assert!(ok.validate().is_ok());
+    ok.style_overrides.double_bond_spacing_pct = Some(50.0);
+    assert!(ok.validate().is_ok());
+}
+
+#[test]
+fn coordinates_beyond_max_coord_pt_are_rejected_by_validate() {
+    use chem_model::{
+        ArrowId, ArrowKind, MAX_COORD_PT, Point2D, SceneError, SchemeArrow, SchemeShape,
+        SchemeShapeKind, ShapeId,
+    };
+
+    let mut g = SceneGraph::default();
+    g.atoms.push(SceneAtom::new(AtomId(1), "C", MAX_COORD_PT, -MAX_COORD_PT));
+    assert!(g.validate().is_ok());
+
+    for bad_x in [MAX_COORD_PT + 1.0, -MAX_COORD_PT - 1.0, 1.0e40, f64::INFINITY] {
+        let mut bad = SceneGraph::default();
+        bad.atoms.push(SceneAtom::new(AtomId(1), "C", bad_x, 0.0));
+        assert_eq!(bad.validate(), Err(SceneError::NonFiniteCoordinate(AtomId(1))));
+    }
+
+    let mut bad_arrow = SceneGraph::default();
+    bad_arrow.arrows.push(SchemeArrow {
+        id: ArrowId(1),
+        kind: ArrowKind::Straight,
+        start: Point2D::new(0.0, 0.0),
+        end: Point2D::new(1.0e40, 0.0),
+        control: None,
+        color: None,
+        width_pt: None,
+        fill_hex: None,
+        above_label: None,
+        below_label: None,
+        above_offset_pt: 0.0,
+        below_offset_pt: 0.0,
+    });
+    assert_eq!(
+        bad_arrow.validate(),
+        Err(SceneError::InvalidArrowGeometry(ArrowId(1)))
+    );
+
+    let mut bad_shape = SceneGraph::default();
+    bad_shape.shapes.push(SchemeShape {
+        id: ShapeId(1),
+        kind: SchemeShapeKind::HeaderBar {
+            min: Point2D::new(0.0, 0.0),
+            max: Point2D::new(1.0e40, 10.0),
+            fill_hex: "#ffffff".to_owned(),
+            text: chem_model::RichText::plain("x"),
+        },
+    });
+    assert_eq!(
+        bad_shape.validate(),
+        Err(SceneError::InvalidShapeGeometry(ShapeId(1)))
+    );
+}
+
+#[test]
+fn rich_text_from_markup_bounds_recursion_runs_linear_and_handles_bold_italic() {
+    use std::time::Instant;
+
+    use chem_model::{RichRun, RichText, TextScript};
+
+    // Deep nesting must not overflow the stack.
+    let deep = format!("{}{}", "_{".repeat(20_000), "}".repeat(20_000));
+    let rt_deep = RichText::from_markup(&deep);
+    assert!(!rt_deep.is_empty());
+
+    // Unmatched braces must run in O(N) time.
+    let t0 = Instant::now();
+    let unmatched_sub = "_{".repeat(5_000);
+    let rt_sub = RichText::from_markup(&unmatched_sub);
+    assert_eq!(rt_sub.plain_text(), unmatched_sub);
+
+    let unmatched_col = "{#fff|".repeat(5_000);
+    let rt_col = RichText::from_markup(&unmatched_col);
+    assert_eq!(rt_col.plain_text(), unmatched_col);
+    assert!(
+        t0.elapsed().as_millis() < 200,
+        "unmatched markup took {:?} (expected linear time)",
+        t0.elapsed()
+    );
+
+    // ***bold+italic*** round-trip.
+    let bi = RichText::from_markup("***bolditalic***");
+    assert_eq!(
+        bi.runs,
+        vec![RichRun {
+            text: "bolditalic".to_owned(),
+            bold: true,
+            italic: true,
+            color: None,
+            script: TextScript::Normal,
+        }]
+    );
+
+    // *a ***b*** c* preserves outer italic and inner bold+italic.
+    let nested = RichText::from_markup("*a ***b*** c*");
+    assert_eq!(
+        nested.runs,
+        vec![
+            RichRun {
+                text: "a ".to_owned(),
+                bold: false,
+                italic: true,
+                color: None,
+                script: TextScript::Normal,
+            },
+            RichRun {
+                text: "b".to_owned(),
+                bold: true,
+                italic: true,
+                color: None,
+                script: TextScript::Normal,
+            },
+            RichRun {
+                text: " c".to_owned(),
+                bold: false,
+                italic: true,
+                color: None,
+                script: TextScript::Normal,
+            },
+        ]
+    );
+
+    // En-dash (U+2013) in unbraced superscript shorthand (`F^–`).
+    let f_anion = RichText::from_markup("F^\u{2013}");
+    assert_eq!(
+        f_anion.runs,
+        vec![
+            RichRun::plain("F"),
+            RichRun {
+                text: "\u{2013}".to_owned(),
+                bold: false,
+                italic: false,
+                color: None,
+                script: TextScript::Super,
+            },
+        ]
+    );
+}
+
+#[test]
+fn rich_text_from_markup_asterisk_runs_scale_linearly() {
+    use std::time::Instant;
+
+    use chem_model::RichText;
+
+    let payload = "****x".repeat(40_000); // 200 KB of 4-asterisk runs
+    let t0 = Instant::now();
+    let rt = RichText::from_markup(&payload);
+    let elapsed = t0.elapsed();
+    assert_eq!(rt.plain_text(), payload);
+    assert!(
+        elapsed.as_millis() < 100,
+        "200 KB of '****x' took {:?} (expected linear time < 100 ms)",
+        elapsed
+    );
+
+    // Verify exact parity for 4-asterisk prefix followed by a 3-asterisk closer (`****x***`).
+    let mixed = RichText::from_markup("****x***");
+    assert_eq!(mixed.plain_text(), "*x");
+    assert_eq!(mixed.runs.len(), 2);
+    assert_eq!(mixed.runs[0].text, "*");
+    assert!(!mixed.runs[0].bold && !mixed.runs[0].italic);
+    assert_eq!(mixed.runs[1].text, "x");
+    assert!(mixed.runs[1].bold && mixed.runs[1].italic);
+}
+
+#[test]
+fn scene_validate_enforces_bounding_span_and_label_length_caps() {
+    use chem_model::{
+        AtomBadge, ChemStamp, ChemStampKind, MAX_LABEL_BYTES, MAX_SCENE_SPAN_PT, Point2D,
+        RichText, SceneError, StampId, TextAlign, TextBox, TextBoxId,
+    };
+
+    // Poster-sized scene within MAX_SCENE_SPAN_PT passes.
+    let mut poster = SceneGraph::default();
+    poster.atoms.push(SceneAtom::new(AtomId(1), "C", -12_000.0, 0.0));
+    poster.atoms.push(SceneAtom::new(AtomId(2), "O", 12_000.0, 0.0));
+    assert!(poster.validate().is_ok());
+
+    // Overall bounding span > MAX_SCENE_SPAN_PT is rejected even when each coord <= MAX_COORD_PT.
+    let mut too_wide = SceneGraph::default();
+    too_wide.atoms.push(SceneAtom::new(AtomId(1), "C", -15_000.0, 0.0));
+    too_wide.atoms.push(SceneAtom::new(AtomId(2), "O", 15_000.0, 0.0));
+    assert_eq!(
+        too_wide.validate(),
+        Err(SceneError::SceneSpanExceeded {
+            max_pt: MAX_SCENE_SPAN_PT as u32
+        })
+    );
+
+    // Individual text/label/badge/stamp strings > MAX_LABEL_BYTES are rejected.
+    let oversized = "x".repeat(MAX_LABEL_BYTES + 1);
+    let at_limit = "x".repeat(MAX_LABEL_BYTES);
+
+    let mut bad_atom = SceneGraph::default();
+    let mut a = SceneAtom::new(AtomId(1), "C", 0.0, 0.0);
+    a.label_override = Some(oversized.clone());
+    bad_atom.atoms.push(a);
+    assert!(matches!(
+        bad_atom.validate(),
+        Err(SceneError::LabelTooLong {
+            field: "atom.label_override",
+            ..
+        })
+    ));
+
+    let mut bad_badge = SceneGraph::default();
+    let mut ab = SceneAtom::new(AtomId(1), "C", 0.0, 0.0);
+    ab.badge = Some(AtomBadge {
+        radius_pt: 5.0,
+        fill_hex: "#0f766e".to_owned(),
+        stroke_hex: None,
+        label: Some(oversized.clone()),
+        label_color_hex: None,
+    });
+    bad_badge.atoms.push(ab);
+    assert!(matches!(
+        bad_badge.validate(),
+        Err(SceneError::LabelTooLong {
+            field: "atom.badge.label",
+            ..
+        })
+    ));
+
+    let mut bad_stamp = SceneGraph::default();
+    bad_stamp.stamps.push(ChemStamp {
+        id: StampId(1),
+        kind: ChemStampKind::LightbulbHv,
+        pos: Point2D::new(0.0, 0.0),
+        scale: 1.0,
+        color: None,
+        fill_hex: None,
+        label: Some(oversized.clone()),
+    });
+    assert!(matches!(
+        bad_stamp.validate(),
+        Err(SceneError::LabelTooLong {
+            field: "stamp.label",
+            ..
+        })
+    ));
+
+    let mut bad_tb = SceneGraph::default();
+    bad_tb.text_boxes.push(TextBox {
+        id: TextBoxId(1),
+        pos: Point2D::new(0.0, 0.0),
+        content: RichText::plain(oversized),
+        font_size_pt: 10.0,
+        align: TextAlign::Left,
+        bg_fill_hex: None,
+        padding_pt: 0.0,
+    });
+    assert!(matches!(
+        bad_tb.validate(),
+        Err(SceneError::LabelTooLong {
+            field: "text_box.content",
+            ..
+        })
+    ));
+
+    // Exact MAX_LABEL_BYTES boundary is accepted.
+    let mut ok_tb = SceneGraph::default();
+    ok_tb.text_boxes.push(TextBox {
+        id: TextBoxId(1),
+        pos: Point2D::new(0.0, 0.0),
+        content: RichText::plain(at_limit),
+        font_size_pt: 10.0,
+        align: TextAlign::Left,
+        bg_fill_hex: None,
+        padding_pt: 0.0,
+    });
+    assert!(ok_tb.validate().is_ok());
 }

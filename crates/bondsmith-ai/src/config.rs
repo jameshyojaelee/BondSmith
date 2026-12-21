@@ -1,0 +1,530 @@
+//! Local-only BYO AI provider configuration, secret redaction, and live-bridge discovery.
+//!
+//! API keys are stored ONLY in the user's local OS configuration directory with `0600`
+//! permissions on Unix, are redacted in `Debug`/`Display` and UI summaries, and are NEVER
+//! embedded in `.chem` or `.chemz` study files.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AiError;
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Supported local subscription CLIs, direct API providers, and local inference servers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Local `claude` CLI (Claude Pro / Max / Teams subscription, zero extra API billing).
+    #[default]
+    ClaudeCli,
+    /// Local `codex` CLI (ChatGPT Plus / Pro / Teams subscription).
+    CodexCli,
+    /// Local `gemini` CLI (Google AI Pro / Ultra subscription).
+    GeminiCli,
+    /// Direct Anthropic Messages API (`https://api.anthropic.com/v1/messages`).
+    AnthropicApi,
+    /// Direct OpenAI-compatible Chat Completions API (OpenAI, OpenRouter, DeepSeek, Groq,
+    /// Together, Azure, LM Studio, vLLM, or custom base URL).
+    OpenAiCompatibleApi,
+    /// Direct Google Gemini `generateContent` API.
+    GeminiApi,
+    /// 100% offline local Ollama server (`http://127.0.0.1:11434`).
+    OllamaLocal,
+}
+
+impl ProviderKind {
+    /// Stable display label for UI pickers and diagnostics.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCli => "Claude Code CLI (Subscription)",
+            Self::CodexCli => "OpenAI Codex CLI (Subscription)",
+            Self::GeminiCli => "Gemini CLI (Subscription)",
+            Self::AnthropicApi => "Anthropic API (Direct Key)",
+            Self::OpenAiCompatibleApi => "OpenAI-Compatible API (Direct Key / Local)",
+            Self::GeminiApi => "Google Gemini API (Direct Key)",
+            Self::OllamaLocal => "Ollama (100% Local Offline)",
+        }
+    }
+}
+
+/// Redacts a secret API key for logs and UI summaries (`sk-…abcd`, never revealing the secret).
+#[must_use]
+pub fn redact_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "***".to_owned();
+    }
+    let prefix: String = chars.iter().take(3).collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
+/// Wrapper around an API key that redacts itself in `Debug` and `Display`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the raw secret value strictly for outbound HTTPS Authorization headers.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+
+    #[must_use]
+    pub fn redacted(&self) -> String {
+        redact_secret(&self.0)
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SecretString(\"{}\")", self.redacted())
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.redacted())
+    }
+}
+
+const fn default_max_tool_rounds() -> usize {
+    8
+}
+
+fn default_anthropic_model() -> String {
+    "claude-sonnet-4-6".to_owned()
+}
+
+fn default_openai_base_url() -> String {
+    "https://api.openai.com/v1".to_owned()
+}
+
+fn default_openai_model() -> String {
+    "gpt-5-mini".to_owned()
+}
+
+fn default_gemini_model() -> String {
+    "gemini-2.5-flash".to_owned()
+}
+
+fn default_ollama_base_url() -> String {
+    "http://127.0.0.1:11434".to_owned()
+}
+
+fn default_ollama_model() -> String {
+    "qwen2.5:14b".to_owned()
+}
+
+/// User's local BYO AI configuration (persisted with `0600` permissions on Unix).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSettings {
+    #[serde(default)]
+    pub active_provider: ProviderKind,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_api_key: Option<SecretString>,
+    #[serde(default = "default_anthropic_model")]
+    pub anthropic_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_base_url: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_api_key: Option<SecretString>,
+    #[serde(default = "default_openai_base_url")]
+    pub openai_base_url: String,
+    #[serde(default = "default_openai_model")]
+    pub openai_model: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_api_key: Option<SecretString>,
+    #[serde(default = "default_gemini_model")]
+    pub gemini_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_base_url: Option<String>,
+
+    #[serde(default = "default_ollama_base_url")]
+    pub ollama_base_url: String,
+    #[serde(default = "default_ollama_model")]
+    pub ollama_model: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_cli_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_cli_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_cli_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_binary_path: Option<String>,
+
+    #[serde(default = "default_max_tool_rounds")]
+    pub max_tool_rounds: usize,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            active_provider: ProviderKind::ClaudeCli,
+            anthropic_api_key: None,
+            anthropic_model: default_anthropic_model(),
+            anthropic_base_url: None,
+            openai_api_key: None,
+            openai_base_url: default_openai_base_url(),
+            openai_model: default_openai_model(),
+            gemini_api_key: None,
+            gemini_model: default_gemini_model(),
+            gemini_base_url: None,
+            ollama_base_url: default_ollama_base_url(),
+            ollama_model: default_ollama_model(),
+            claude_cli_path: None,
+            codex_cli_path: None,
+            gemini_cli_path: None,
+            mcp_binary_path: None,
+            max_tool_rounds: default_max_tool_rounds(),
+        }
+    }
+}
+
+impl AiSettings {
+    /// Resolves Anthropic API key from saved settings or `ANTHROPIC_API_KEY`
+    /// (env fallback is scoped strictly to `api.anthropic.com` or default endpoint).
+    #[must_use]
+    pub fn resolve_anthropic_key(&self) -> Option<String> {
+        self.anthropic_api_key
+            .as_ref()
+            .filter(|k| !k.is_empty())
+            .map(|k| k.expose().trim().to_owned())
+            .or_else(|| {
+                let allow_env = match self.anthropic_base_url.as_deref().map(str::trim) {
+                    None | Some("") => true,
+                    Some(base) => url_host_is(base, "api.anthropic.com"),
+                };
+                if allow_env {
+                    non_empty_env("ANTHROPIC_API_KEY")
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Resolves OpenAI-compatible API key from saved settings, or host-scoped env vars
+    /// (`OPENAI_API_KEY` strictly for `api.openai.com`; `OPENROUTER_API_KEY` strictly for
+    /// `openrouter.ai`). Never attaches env keys to custom, third-party, or loopback hosts.
+    #[must_use]
+    pub fn resolve_openai_key(&self) -> Option<String> {
+        self.openai_api_key
+            .as_ref()
+            .filter(|k| !k.is_empty())
+            .map(|k| k.expose().trim().to_owned())
+            .or_else(|| {
+                if url_host_is(&self.openai_base_url, "api.openai.com") {
+                    non_empty_env("OPENAI_API_KEY")
+                } else if url_host_is(&self.openai_base_url, "openrouter.ai") {
+                    non_empty_env("OPENROUTER_API_KEY")
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Resolves Gemini API key from saved settings or `GEMINI_API_KEY`
+    /// (env fallback is scoped strictly to `generativelanguage.googleapis.com` or default endpoint).
+    #[must_use]
+    pub fn resolve_gemini_key(&self) -> Option<String> {
+        self.gemini_api_key
+            .as_ref()
+            .filter(|k| !k.is_empty())
+            .map(|k| k.expose().trim().to_owned())
+            .or_else(|| {
+                let allow_env = match self.gemini_base_url.as_deref().map(str::trim) {
+                    None | Some("") => true,
+                    Some(base) => url_host_is(base, "generativelanguage.googleapis.com"),
+                };
+                if allow_env {
+                    non_empty_env("GEMINI_API_KEY")
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Produces a UI-safe summary with all API keys strictly redacted.
+    #[must_use]
+    pub fn redacted_summary(&self) -> AiSettingsSummary {
+        AiSettingsSummary {
+            active_provider: self.active_provider,
+            anthropic_key_redacted: self.resolve_anthropic_key().map(|k| redact_secret(&k)),
+            anthropic_model: self.anthropic_model.clone(),
+            openai_key_redacted: self.resolve_openai_key().map(|k| redact_secret(&k)),
+            openai_base_url: self.openai_base_url.clone(),
+            openai_model: self.openai_model.clone(),
+            gemini_key_redacted: self.resolve_gemini_key().map(|k| redact_secret(&k)),
+            gemini_model: self.gemini_model.clone(),
+            ollama_base_url: self.ollama_base_url.clone(),
+            ollama_model: self.ollama_model.clone(),
+            max_tool_rounds: self.max_tool_rounds,
+        }
+    }
+}
+
+/// Redacted settings DTO safe to send over IPC to the desktop UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSettingsSummary {
+    pub active_provider: ProviderKind,
+    pub anthropic_key_redacted: Option<String>,
+    pub anthropic_model: String,
+    pub openai_key_redacted: Option<String>,
+    pub openai_base_url: String,
+    pub openai_model: String,
+    pub gemini_key_redacted: Option<String>,
+    pub gemini_model: String,
+    pub ollama_base_url: String,
+    pub ollama_model: String,
+    pub max_tool_rounds: usize,
+}
+
+/// Optional discovery file written by a running BondSmith desktop window so `bondsmith-mcp`
+/// can push live scene mutations into the open canvas over loopback HTTP with a bearer token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveBridgeInfo {
+    pub url: String,
+    pub token: SecretString,
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
+impl fmt::Debug for LiveBridgeInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveBridgeInfo")
+            .field("url", &self.url)
+            .field("token", &self.token)
+            .field("pid", &self.pid)
+            .finish()
+    }
+}
+
+/// Dynamic discovery configuration for re-reading `live-bridge.json` on demand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveBridgeDiscovery {
+    pub url_override: Option<String>,
+    pub token_override: Option<String>,
+    pub discovery_file: Option<PathBuf>,
+}
+
+pub(crate) fn url_host_is(raw_url: &str, expected_host: &str) -> bool {
+    reqwest::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(expected_host)))
+        .unwrap_or(false)
+}
+
+/// Checks whether a local OS process with `pid` is currently alive (without `unsafe` FFI).
+#[must_use]
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let proc_path = PathBuf::from(format!("/proc/{pid}"));
+        if proc_path.exists() {
+            return true;
+        }
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        match Command::new(kill_bin)
+            .args(["-0", &pid.to_string()])
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    true
+                } else {
+                    // EPERM means the process exists but belongs to another user.
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                    stderr.contains("permitted")
+                }
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Returns BondSmith's per-user configuration directory (OS-idiomatic).
+#[must_use]
+pub fn default_config_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("org.bioforhumanity.bondsmith");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("bondsmith");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("bondsmith");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".config").join("bondsmith");
+    }
+    std::env::temp_dir().join("bondsmith-config")
+}
+
+/// Default path for local AI provider settings (`ai-settings.json`).
+#[must_use]
+pub fn default_settings_path() -> PathBuf {
+    default_config_dir().join("ai-settings.json")
+}
+
+/// Default path for the desktop app's loopback live-bridge discovery file (`live-bridge.json`).
+#[must_use]
+pub fn default_live_bridge_path() -> PathBuf {
+    default_config_dir().join("live-bridge.json")
+}
+
+/// Loads [`AiSettings`] from `path`, returning [`AiSettings::default`] if the file does not exist.
+pub fn load_settings(path: &Path) -> Result<AiSettings, AiError> {
+    if !path.exists() {
+        return Ok(AiSettings::default());
+    }
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// Atomically writes [`AiSettings`] to `path` and sets `0600` permissions on Unix.
+pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), AiError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_string_pretty(settings)?;
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+    write_private_file(&tmp, payload.as_bytes())?;
+    fs::rename(&tmp, path)?;
+    enforce_private_permissions(path)?;
+    Ok(())
+}
+
+/// Discovers an active BondSmith desktop live bridge via explicit override, env vars
+/// (`BONDSMITH_BRIDGE_URL` + `BONDSMITH_BRIDGE_TOKEN`), or `live-bridge.json`.
+///
+/// When loaded from `live-bridge.json`, any recorded `pid` is verified to still be alive
+/// before returning the discovery entry, preventing bearer-token transmission to stale ports.
+#[must_use]
+pub fn discover_live_bridge(
+    url_override: Option<&str>,
+    token_override: Option<&str>,
+    discovery_file: Option<&Path>,
+) -> Option<LiveBridgeInfo> {
+    if let Some(url) = url_override
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| non_empty_env("BONDSMITH_BRIDGE_URL"))
+    {
+        let token = token_override
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| non_empty_env("BONDSMITH_BRIDGE_TOKEN"))
+            .unwrap_or_default();
+        return Some(LiveBridgeInfo {
+            url,
+            token: SecretString::new(token),
+            pid: None,
+        });
+    }
+    let path = discovery_file
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_live_bridge_path);
+    let raw = fs::read_to_string(path).ok()?;
+    let info = serde_json::from_str::<LiveBridgeInfo>(&raw).ok()?;
+    if let Some(pid) = info.pid
+        && !is_process_alive(pid)
+    {
+        return None;
+    }
+    Some(info)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AiError> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
+fn enforce_private_permissions(path: &Path) -> Result<(), AiError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}

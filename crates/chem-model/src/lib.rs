@@ -5,12 +5,13 @@ pub mod ids;
 pub mod keymap;
 pub mod package;
 pub mod scene;
+pub mod scheme;
 pub mod style;
 pub mod study;
 
 pub use ids::{
-    AssignmentLink, AssignmentProvenance, AtomId, BondId, ChemTargetId, HSlot, IdParseError,
-    SpectralTargetId, SuperatomId,
+    ArrowId, AssignmentLink, AssignmentProvenance, AtomId, BondId, ChemTargetId, HSlot,
+    IdParseError, RingFillId, ShapeId, SpectralTargetId, StampId, SuperatomId, TextBoxId,
 };
 pub use keymap::{
     CollisionKind, KeyBinding, KeyScope, Keymap, KeymapCollision, KeymapError, NormalizedChord,
@@ -22,8 +23,13 @@ pub use package::{
     to_canonical_json_string,
 };
 pub use scene::{
-    BondOrder, BondStereo, DEFAULT_STYLE_ID, DoubleBondOffset, Point2D, SceneAtom, SceneBond,
-    SceneError, SceneGraph, StyleOverrides, SuperatomGroup, SuperatomSubgraph,
+    AtomBadge, BondOrder, BondStereo, DEFAULT_STYLE_ID, DoubleBondOffset, MAX_COORD_PT,
+    MAX_LABEL_BYTES, MAX_SCENE_SPAN_PT, Point2D, RadicalLobe, SceneAtom, SceneBond, SceneError,
+    SceneGraph, StyleOverrides, SuperatomGroup, SuperatomSubgraph,
+};
+pub use scheme::{
+    ArrowKind, ChemStamp, ChemStampKind, RichRun, RichText, RingCrossingBond, RingFill,
+    SchemeArrow, SchemeShape, SchemeShapeKind, TextAlign, TextBox, TextScript,
 };
 pub use style::{
     FontWeight, JournalStyle, StyleError, StyleGeometry, StylePage, StyleTypography, StyleVariant,
@@ -543,5 +549,237 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v02_scheme_prefixed_ids_serialize_as_strings_and_reject_raw_numbers() {
+        let arr = ArrowId(1);
+        assert_eq!(serde_json::to_string(&arr).unwrap(), "\"arr_1\"");
+        assert_eq!(serde_json::from_str::<ArrowId>("\"arr_1\"").unwrap(), arr);
+        assert!(serde_json::from_str::<ArrowId>("1").is_err());
+        assert!(serde_json::from_str::<ArrowId>("\"a_1\"").is_err());
+
+        let txt = TextBoxId(u64::MAX);
+        let txt_json = serde_json::to_string(&txt).unwrap();
+        assert_eq!(txt_json, format!("\"txt_{}\"", u64::MAX));
+        assert_eq!(serde_json::from_str::<TextBoxId>(&txt_json).unwrap(), txt);
+        assert!(serde_json::from_str::<TextBoxId>("42").is_err());
+
+        let shp = ShapeId(7);
+        assert_eq!(serde_json::to_string(&shp).unwrap(), "\"shp_7\"");
+        assert_eq!(serde_json::from_str::<ShapeId>("\"shp_7\"").unwrap(), shp);
+        assert!(serde_json::from_str::<ShapeId>("7").is_err());
+
+        let stm = StampId(12);
+        assert_eq!(serde_json::to_string(&stm).unwrap(), "\"stm_12\"");
+        assert_eq!(serde_json::from_str::<StampId>("\"stm_12\"").unwrap(), stm);
+        assert!(serde_json::from_str::<StampId>("12").is_err());
+
+        let rf = RingFillId(3);
+        assert_eq!(serde_json::to_string(&rf).unwrap(), "\"rf_3\"");
+        assert_eq!(serde_json::from_str::<RingFillId>("\"rf_3\"").unwrap(), rf);
+        assert!(serde_json::from_str::<RingFillId>("3").is_err());
+    }
+
+    #[test]
+    fn rich_text_from_markup_parses_chemistry_formatting_and_colors() {
+        let rt = RichText::from_markup("[**R** = {#7c3aed|F} or {#0f766e|NH_2}]");
+        assert_eq!(rt.plain_text(), "[R = F or NH2]");
+        assert_eq!(rt.runs.len(), 8);
+        assert_eq!(rt.runs[0], RichRun::plain("["));
+        assert!(rt.runs[1].bold && rt.runs[1].text == "R");
+        assert_eq!(rt.runs[2], RichRun::plain(" = "));
+        assert_eq!(rt.runs[3].color.as_deref(), Some("#7c3aed"));
+        assert_eq!(rt.runs[3].text, "F");
+        assert_eq!(rt.runs[4], RichRun::plain(" or "));
+        assert_eq!(rt.runs[5].color.as_deref(), Some("#0f766e"));
+        assert_eq!(rt.runs[5].text, "NH");
+        assert_eq!(rt.runs[6].color.as_deref(), Some("#0f766e"));
+        assert_eq!(rt.runs[6].script, TextScript::Sub);
+        assert_eq!(rt.runs[6].text, "2");
+        assert_eq!(rt.runs[7], RichRun::plain("]"));
+
+        let co2 = RichText::from_markup("–CO_2");
+        assert_eq!(co2.plain_text(), "–CO2");
+        assert_eq!(co2.runs[1].script, TextScript::Sub);
+        assert_eq!(co2.runs[1].text, "2");
+
+        let nr2 = RichText::from_markup("NR'_2");
+        assert_eq!(nr2.plain_text(), "NR'2");
+        assert_eq!(nr2.runs[1].script, TextScript::Sub);
+        assert_eq!(nr2.runs[1].text, "2");
+
+        let complex = RichText::from_markup("*hv*, Ru(bpy)_{3}^{2+} & **450 nm**");
+        assert_eq!(complex.plain_text(), "hv, Ru(bpy)32+ & 450 nm");
+        assert!(complex.runs[0].italic && complex.runs[0].text == "hv");
+        assert!(complex.runs.iter().any(|r| r.script == TextScript::Sub && r.text == "3"));
+        assert!(complex.runs.iter().any(|r| r.script == TextScript::Super && r.text == "2+"));
+        assert!(complex.runs.iter().any(|r| r.bold && r.text == "450 nm"));
+
+        // Malformed markup must degrade to literal text without panicking.
+        let malformed = RichText::from_markup("**unclosed {#zzz|x} _{open");
+        assert_eq!(malformed.plain_text(), "**unclosed {#zzz|x} _{open");
+    }
+
+    #[test]
+    fn v02_scheme_primitives_are_backwards_compatible_and_round_trip() {
+        // Legacy v0.1 JSON without any v0.2 fields must deserialize cleanly.
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "style_id": "acs_journal_14_4pt",
+            "atoms": [
+                { "id": "a_1", "position": { "x": 0.0, "y": 0.0 }, "element": "C" },
+                { "id": "a_2", "position": { "x": 14.4, "y": 0.0 }, "element": "O" }
+            ],
+            "bonds": [
+                { "id": "b_1", "begin": "a_1", "end": "a_2", "order": "double" }
+            ],
+            "superatoms": []
+        }"#;
+        let legacy: SceneGraph = serde_json::from_str(legacy_json).expect("legacy v0.1 JSON must parse");
+        assert!(legacy.validate().is_ok());
+        assert!(legacy.arrows.is_empty());
+        assert!(legacy.text_boxes.is_empty());
+        assert!(legacy.shapes.is_empty());
+        assert!(legacy.stamps.is_empty());
+        assert!(legacy.ring_fills.is_empty());
+        assert!(legacy.ring_crossing_bonds.is_empty());
+        assert_eq!(legacy.atoms[0].color, None);
+        assert_eq!(legacy.atoms[0].radical_electrons, 0);
+        assert_eq!(legacy.bonds[0].color, None);
+        assert!(!legacy.bonds[0].bold);
+        assert!(!legacy.bonds[0].dashed_highlight);
+
+        // Build full multi-panel reaction scheme with all v0.2 primitives.
+        let mut g = SceneGraph::new("nature_research");
+        let mut c1 = SceneAtom::new(AtomId(1), "C", 0.0, 0.0);
+        c1.color = Some("#7c3aed".to_owned());
+        c1.radical_electrons = 1;
+        c1.radical_lobe = Some(RadicalLobe {
+            angle_deg: 90.0,
+            color_hex: "#c81e32".to_owned(),
+            show_electron: true,
+        });
+        let mut c2 = SceneAtom::new(AtomId(2), "C", 12.0, 0.0);
+        c2.badge = Some(AtomBadge {
+            radius_pt: 5.5,
+            fill_hex: "#0f766e".to_owned(),
+            stroke_hex: Some("#0f1116".to_owned()),
+            label: Some("PG".to_owned()),
+            label_color_hex: Some("#ffffff".to_owned()),
+        });
+        let c3 = SceneAtom::new(AtomId(3), "C", 6.0, 10.4);
+        let r_ext = SceneAtom::new(AtomId(4), "R", 24.0, 6.0);
+        g.atoms.extend([c1, c2, c3, r_ext]);
+
+        let mut b1 = SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Single);
+        b1.color = Some("#c81e32".to_owned());
+        b1.bold = true;
+        b1.dashed_highlight = true;
+        let b2 = SceneBond::new(BondId(2), AtomId(2), AtomId(3), BondOrder::Single);
+        let b3 = SceneBond::new(BondId(3), AtomId(3), AtomId(1), BondOrder::Single);
+        g.bonds.extend([b1, b2, b3]);
+
+        g.arrows.push(SchemeArrow {
+            id: ArrowId(1),
+            kind: ArrowKind::CurvedMechanism,
+            start: Point2D::new(30.0, 5.0),
+            end: Point2D::new(80.0, 5.0),
+            control: Some(Point2D::new(55.0, 22.0)),
+            color: Some("#0f1116".to_owned()),
+            width_pt: Some(0.8),
+            fill_hex: None,
+            above_label: Some(RichText::from_markup("**Ir(ppy)_3** (1 mol%)")),
+            below_label: Some(RichText::from_markup("MeCN, *hv*, 25 °C")),
+            above_offset_pt: 4.0,
+            below_offset_pt: 4.0,
+        });
+        g.text_boxes.push(TextBox {
+            id: TextBoxId(1),
+            pos: Point2D::new(95.0, 15.0),
+            content: RichText::from_markup("[**R** = {#7c3aed|F} or {#0f766e|NH_2}]"),
+            font_size_pt: 9.0,
+            align: TextAlign::Center,
+            bg_fill_hex: Some("#f7f6f2".to_owned()),
+            padding_pt: 3.0,
+        });
+        g.stamps.push(ChemStamp {
+            id: StampId(1),
+            kind: ChemStampKind::LightbulbHv,
+            pos: Point2D::new(55.0, 32.0),
+            scale: 1.0,
+            color: Some("#d97706".to_owned()),
+            fill_hex: Some("#fef3c7".to_owned()),
+            label: Some("450 nm".to_owned()),
+        });
+        g.ring_fills.push(RingFill {
+            id: RingFillId(1),
+            atom_ids: vec![AtomId(1), AtomId(2), AtomId(3)],
+            fill_hex: "#7c3aed".to_owned(),
+            opacity: 0.18,
+        });
+        g.ring_crossing_bonds.push(RingCrossingBond {
+            id: BondId(4),
+            ring_atom_ids: vec![AtomId(1), AtomId(2), AtomId(3)],
+            external_atom: AtomId(4),
+            order: BondOrder::Single,
+            color: Some("#0f766e".to_owned()),
+        });
+        g.shapes.push(SchemeShape {
+            id: ShapeId(1),
+            kind: SchemeShapeKind::CalloutBox {
+                min: Point2D::new(-10.0, -10.0),
+                max: Point2D::new(120.0, 45.0),
+                stroke_hex: "#c81e32".to_owned(),
+                fill_hex: Some("#f7f6f2".to_owned()),
+                stroke_width_pt: 0.9,
+                corner_radius_pt: 4.0,
+                top_badge: Some(RichText::from_markup("**a** · Photoredox Decarboxylation")),
+            },
+        });
+        g.shapes.push(SchemeShape {
+            id: ShapeId(2),
+            kind: SchemeShapeKind::HeaderBar {
+                min: Point2D::new(-10.0, 48.0),
+                max: Point2D::new(120.0, 60.0),
+                fill_hex: "#0f1116".to_owned(),
+                text: RichText::from_markup("**Scope & Mechanism**"),
+            },
+        });
+        g.shapes.push(SchemeShape {
+            id: ShapeId(3),
+            kind: SchemeShapeKind::ArcBracket {
+                center: Point2D::new(55.0, 5.0),
+                radius_pt: 18.0,
+                start_deg: -45.0,
+                end_deg: 45.0,
+                stroke_hex: "#272c36".to_owned(),
+                stroke_width_pt: 0.75,
+            },
+        });
+
+        g.validate().expect("full v0.2 reaction scheme must validate");
+        let (bb_min, bb_max) = g.bounding_box().expect("bounding box present");
+        assert!(bb_min.x <= -10.0 && bb_min.y <= -10.0);
+        assert!(bb_max.x >= 120.0 && bb_max.y >= 60.0);
+
+        // Canonical JSON round-trip preserves everything identically.
+        let json = to_canonical_json_string(&g).unwrap();
+        assert!(json.contains("\"arr_1\""));
+        assert!(json.contains("\"txt_1\""));
+        assert!(json.contains("\"shp_1\""));
+        assert!(json.contains("\"stm_1\""));
+        assert!(json.contains("\"rf_1\""));
+        let decoded: SceneGraph = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, g);
+
+        // Validation catches broken ring_fill / ring_crossing_bond references.
+        let mut bad = g.clone();
+        bad.ring_fills[0].atom_ids.push(AtomId(999));
+        assert!(matches!(bad.validate(), Err(SceneError::MissingRingFillAtom { .. })));
+
+        let mut bad2 = g.clone();
+        bad2.ring_crossing_bonds[0].id = BondId(1);
+        assert!(matches!(bad2.validate(), Err(SceneError::DuplicateBondId(BondId(1)))));
     }
 }

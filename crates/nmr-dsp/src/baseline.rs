@@ -35,6 +35,17 @@ pub enum BaselineMethod {
         /// Iterations (typical `10`).
         max_iter: usize,
     },
+    /// Symmetric iteratively reweighted penalized least squares using `|di - median|` MAD
+    /// outlier rejection. Preserves both positive (`CH`/`CH3`) and negative (`CH2`) peaks in
+    /// phase-edited experiments (`DEPT-135`, `DEPTQ`, `APT`, `CRAPT`, `PEND`).
+    SymmetricArPls {
+        /// Smoothness penalty `lambda` (`None` = auto-scaled by spectrum length).
+        lambda: Option<f64>,
+        /// Convergence threshold on weight change ratio (default `1e-3`).
+        ratio: f64,
+        /// Maximum iterations (default `12`).
+        max_iter: usize,
+    },
 }
 
 impl Default for BaselineMethod {
@@ -183,9 +194,34 @@ pub fn auto_arpls_lambda(n: usize) -> f64 {
     (1.0e6 * scale).clamp(1.0e3, 1.0e9)
 }
 
+fn build_exclusion_mask(n: usize, exclude_ranges: &[(usize, usize)]) -> Vec<bool> {
+    let mut masked = vec![false; n];
+    for &(lo, hi) in exclude_ranges {
+        let a = lo.min(n);
+        let b = hi.min(n);
+        if a < b {
+            masked[a..b].fill(true);
+        }
+    }
+    masked
+}
+
 /// Estimate the baseline of a real 1D spectrum using `method`.
 #[must_use]
 pub fn estimate_baseline(y: &[f64], method: BaselineMethod) -> BaselineResult {
+    estimate_baseline_with_mask(y, method, &[])
+}
+
+/// Estimate the baseline of a real 1D spectrum using `method`, zero-weighting (`w[i] = 0.0`)
+/// every sample inside half-open index intervals `[lo..hi)` in `exclude_ranges` (e.g.
+/// presaturated water windows so negative water lobes do not pull the baseline downward).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn estimate_baseline_with_mask(
+    y: &[f64],
+    method: BaselineMethod,
+    exclude_ranges: &[(usize, usize)],
+) -> BaselineResult {
     let n = y.len();
     if n == 0 {
         return BaselineResult { baseline: Vec::new(), iterations: 0, lambda: 0.0 };
@@ -194,8 +230,9 @@ pub fn estimate_baseline(y: &[f64], method: BaselineMethod) -> BaselineResult {
         BaselineMethod::None => BaselineResult { baseline: vec![0.0; n], iterations: 0, lambda: 0.0 },
         BaselineMethod::ArPls { lambda, ratio, max_iter } => {
             let lam = lambda.unwrap_or_else(|| auto_arpls_lambda(n));
+            let masked = build_exclusion_mask(n, exclude_ranges);
             let mut ws = PentadiagonalWorkspace::default();
-            let mut w = vec![1.0_f64; n];
+            let mut w: Vec<f64> = masked.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
             let mut z = vec![0.0_f64; n];
             let mut iters = 0usize;
 
@@ -203,23 +240,35 @@ pub fn estimate_baseline(y: &[f64], method: BaselineMethod) -> BaselineResult {
                 iters += 1;
                 ws.solve_whittaker(y, &w, lam, &mut z);
 
-                // Mean & std of negative residuals d^- = { y[i] - z[i] < 0 }
+                // Two-pass mean & variance of unmasked negative residuals d^- = { y[i] - z[i] < 0 }
                 let mut neg_count = 0usize;
                 let mut neg_sum = 0.0_f64;
-                let mut neg_sum_sq = 0.0_f64;
                 for i in 0..n {
+                    if masked[i] {
+                        continue;
+                    }
                     let di = y[i] - z[i];
                     if di < 0.0 {
                         neg_count += 1;
                         neg_sum += di;
-                        neg_sum_sq += di * di;
                     }
                 }
                 if neg_count < 2 {
                     break;
                 }
                 let m = neg_sum / neg_count as f64;
-                let var = (neg_sum_sq / neg_count as f64 - m * m).max(0.0);
+                let mut var_sum = 0.0_f64;
+                for i in 0..n {
+                    if masked[i] {
+                        continue;
+                    }
+                    let di = y[i] - z[i];
+                    if di < 0.0 {
+                        let dm = di - m;
+                        var_sum += dm * dm;
+                    }
+                }
+                let var = (var_sum / neg_count as f64).max(0.0);
                 let s = var.sqrt().max(1e-18);
                 let center = 2.0 * s - m;
                 let inv_s = 2.0 / s;
@@ -227,6 +276,10 @@ pub fn estimate_baseline(y: &[f64], method: BaselineMethod) -> BaselineResult {
                 let mut diff_sq = 0.0_f64;
                 let mut w_sq = 0.0_f64;
                 for i in 0..n {
+                    if masked[i] {
+                        w[i] = 0.0;
+                        continue;
+                    }
                     let di = y[i] - z[i];
                     let w_new = if di > 0.0 {
                         let arg = (inv_s * (di - center)).clamp(-60.0, 60.0);
@@ -246,16 +299,83 @@ pub fn estimate_baseline(y: &[f64], method: BaselineMethod) -> BaselineResult {
 
             BaselineResult { baseline: z, iterations: iters, lambda: lam }
         }
+        BaselineMethod::SymmetricArPls { lambda, ratio, max_iter } => {
+            let lam = lambda.unwrap_or_else(|| auto_arpls_lambda(n));
+            let masked = build_exclusion_mask(n, exclude_ranges);
+            let mut ws = PentadiagonalWorkspace::default();
+            let mut w: Vec<f64> = masked.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
+            let mut z = vec![0.0_f64; n];
+            let mut resid = Vec::with_capacity(n);
+            let mut abs_dev = Vec::with_capacity(n);
+            let mut iters = 0usize;
+
+            for _ in 0..max_iter.max(1) {
+                iters += 1;
+                ws.solve_whittaker(y, &w, lam, &mut z);
+
+                resid.clear();
+                for i in 0..n {
+                    if masked[i] {
+                        continue;
+                    }
+                    let di = y[i] - z[i];
+                    if di.is_finite() {
+                        resid.push(di);
+                    }
+                }
+                if resid.len() < 2 {
+                    break;
+                }
+                let mid = resid.len() / 2;
+                let (_, med_ref, _) = resid.select_nth_unstable_by(mid, f64::total_cmp);
+                let med = *med_ref;
+
+                abs_dev.clear();
+                for &di in &resid {
+                    abs_dev.push((di - med).abs());
+                }
+                let (_, mad_ref, _) = abs_dev.select_nth_unstable_by(mid, f64::total_cmp);
+                let s = (1.4826 * *mad_ref).max(1e-18);
+                let center = 2.5 * s;
+                let inv_s = 2.0 / s;
+
+                let mut diff_sq = 0.0_f64;
+                let mut w_sq = 0.0_f64;
+                for i in 0..n {
+                    if masked[i] {
+                        w[i] = 0.0;
+                        continue;
+                    }
+                    let ad = (y[i] - z[i] - med).abs();
+                    let arg = (inv_s * (ad - center)).clamp(-60.0, 60.0);
+                    let w_new = 1.0 / (1.0 + arg.exp());
+                    let dw = w_new - w[i];
+                    diff_sq += dw * dw;
+                    w_sq += w[i] * w[i];
+                    w[i] = w_new;
+                }
+                if w_sq > 0.0 && (diff_sq / w_sq).sqrt() < ratio {
+                    break;
+                }
+            }
+
+            BaselineResult { baseline: z, iterations: iters, lambda: lam }
+        }
         BaselineMethod::AsLs { lambda, p, max_iter } => {
             let p_clamped = p.clamp(1e-6, 0.5);
+            let masked = build_exclusion_mask(n, exclude_ranges);
             let mut ws = PentadiagonalWorkspace::default();
-            let mut w = vec![1.0_f64; n];
+            let mut w: Vec<f64> = masked.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
             let mut z = vec![0.0_f64; n];
             let iters = max_iter.max(1);
             for _ in 0..iters {
                 ws.solve_whittaker(y, &w, lambda, &mut z);
                 for i in 0..n {
-                    w[i] = if y[i] > z[i] { p_clamped } else { 1.0 - p_clamped };
+                    if masked[i] {
+                        w[i] = 0.0;
+                    } else {
+                        w[i] = if y[i] > z[i] { p_clamped } else { 1.0 - p_clamped };
+                    }
                 }
             }
             BaselineResult { baseline: z, iterations: iters, lambda }
@@ -265,7 +385,16 @@ pub fn estimate_baseline(y: &[f64], method: BaselineMethod) -> BaselineResult {
 
 /// Estimate and subtract baseline in-place, returning the estimated baseline report.
 pub fn subtract_baseline_in_place(y: &mut [f64], method: BaselineMethod) -> BaselineResult {
-    let res = estimate_baseline(y, method);
+    subtract_baseline_with_mask_in_place(y, method, &[])
+}
+
+/// Estimate and subtract baseline in-place with zero-weighted exclusion ranges `[lo..hi)`.
+pub fn subtract_baseline_with_mask_in_place(
+    y: &mut [f64],
+    method: BaselineMethod,
+    exclude_ranges: &[(usize, usize)],
+) -> BaselineResult {
+    let res = estimate_baseline_with_mask(y, method, exclude_ranges);
     if !matches!(method, BaselineMethod::None) {
         for (yi, zi) in y.iter_mut().zip(&res.baseline) {
             *yi -= *zi;

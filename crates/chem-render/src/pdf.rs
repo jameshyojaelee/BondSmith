@@ -3,7 +3,7 @@
 //! All text glyphs are emitted as vector paths from `chem-layout`'s `swash` outlines for 100%
 //! font-independent fidelity in Keynote, Pages, Word, PowerPoint, Illustrator, and Affinity.
 
-use chem_layout::{DisplayScene, LineCap, PathVerb};
+use chem_layout::{DisplayLine, DisplayPolygon, DisplayScene, LineCap, PathVerb};
 use chem_model::SceneGraph;
 use krilla::color::rgb;
 use krilla::configure::{ConfigurationBuilder, PdfVersion};
@@ -12,6 +12,7 @@ use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap as KrillaLineCap, LineJoin, Stroke, StrokeDash};
+use krilla::surface::Surface;
 use krilla::{Document, SerializeSettings};
 
 use crate::RenderError;
@@ -41,10 +42,21 @@ pub fn render_pdf_1_4(display: &DisplayScene, scene: &SceneGraph) -> Result<Vec<
         .description(format!("{PDF_SCENE_MARKER}{encoded_scene}"));
     document.set_metadata(metadata);
 
-    let width = display.bounds.width().max(10.0);
-    let height = display.bounds.height().max(10.0);
-    let ox = display.bounds.min_x;
-    let oy = display.bounds.min_y;
+    let b = display.bounds;
+    if ![b.min_x, b.min_y, b.max_x, b.max_y]
+        .iter()
+        .all(|v| v.is_finite())
+        || !b.width().is_finite()
+        || !b.height().is_finite()
+    {
+        return Err(RenderError::Pdf(format!(
+            "non-finite DisplayScene bounds: {b:?}"
+        )));
+    }
+    let width = b.width().max(10.0);
+    let height = b.height().max(10.0);
+    let ox = b.min_x;
+    let oy = b.min_y;
 
     let page_size = Size::from_wh(width, height)
         .ok_or_else(|| RenderError::Pdf(format!("invalid page dimensions {width}x{height}")))?;
@@ -52,60 +64,12 @@ pub fn render_pdf_1_4(display: &DisplayScene, scene: &SceneGraph) -> Result<Vec<
     let mut page = document.start_page_with(page_settings);
     let mut surface = page.surface();
 
-    // 1. Stroke all bond lines.
-    for line in &display.lines {
-        let mut pb = PathBuilder::new();
-        pb.move_to(line.x1 - ox, line.y1 - oy);
-        pb.line_to(line.x2 - ox, line.y2 - oy);
-        let Some(path) = pb.finish() else {
-            continue;
-        };
-        let (color, opacity) = rgba_to_krilla(line.color_rgba);
-        let cap = match line.cap {
-            LineCap::Round => KrillaLineCap::Round,
-            LineCap::Butt => KrillaLineCap::Butt,
-            LineCap::Square => KrillaLineCap::Square,
-        };
-        let dash = line.dashed.then(|| StrokeDash {
-            array: vec![2.4, 1.8],
-            offset: 0.0,
-        });
-        surface.set_fill(None);
-        surface.set_stroke(Some(Stroke {
-            paint: color.into(),
-            width: line.width_pt,
-            miter_limit: 4.0,
-            line_cap: cap,
-            line_join: LineJoin::Miter,
-            opacity,
-            dash,
-        }));
-        surface.draw_path(&path);
-    }
-
-    // 2. Fill all wedge polygons.
-    for poly in &display.polygons {
-        if poly.points.len() < 3 {
-            continue;
-        }
-        let mut pb = PathBuilder::new();
-        pb.move_to(poly.points[0][0] - ox, poly.points[0][1] - oy);
-        for pt in &poly.points[1..] {
-            pb.line_to(pt[0] - ox, pt[1] - oy);
-        }
-        pb.close();
-        let Some(path) = pb.finish() else {
-            continue;
-        };
-        let (color, opacity) = rgba_to_krilla(poly.color_rgba);
-        surface.set_stroke(None);
-        surface.set_fill(Some(Fill {
-            paint: color.into(),
-            opacity,
-            rule: FillRule::NonZero,
-        }));
-        surface.draw_path(&path);
-    }
+    // Paint order: backdrop fills -> backdrop strokes -> bond lines -> wedge/arrowhead
+    // polygons -> glyphs (identical to SVG / PNG / Canvas2D).
+    fill_polygons(&mut surface, &display.backdrop_polygons, ox, oy);
+    stroke_lines(&mut surface, &display.backdrop_lines, ox, oy);
+    stroke_lines(&mut surface, &display.lines, ox, oy);
+    fill_polygons(&mut surface, &display.polygons, ox, oy);
 
     // 3. Fill all outlined vector glyphs (from `swash`).
     for glyph in &display.glyph_outlines {
@@ -184,6 +148,72 @@ pub fn extract_scene_from_pdf(pdf_bytes: &[u8]) -> Result<Option<SceneGraph>, Re
     let b64 = std::str::from_utf8(&pdf_bytes[payload_start..end])
         .map_err(|e| RenderError::MetadataDecode(format!("invalid UTF-8 in PDF metadata: {e}")))?;
     Ok(Some(decode_scene_zstd_b64(b64)?))
+}
+
+fn stroke_lines(surface: &mut Surface<'_>, lines: &[DisplayLine], ox: f32, oy: f32) {
+    for line in lines {
+        if !line.width_pt.is_finite()
+            || line.width_pt <= 0.0
+            || !line.x1.is_finite()
+            || !line.y1.is_finite()
+            || !line.x2.is_finite()
+            || !line.y2.is_finite()
+        {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(line.x1 - ox, line.y1 - oy);
+        pb.line_to(line.x2 - ox, line.y2 - oy);
+        let Some(path) = pb.finish() else {
+            continue;
+        };
+        let (color, opacity) = rgba_to_krilla(line.color_rgba);
+        let cap = match line.cap {
+            LineCap::Round => KrillaLineCap::Round,
+            LineCap::Butt => KrillaLineCap::Butt,
+            LineCap::Square => KrillaLineCap::Square,
+        };
+        let dash = line.dashed.then(|| StrokeDash {
+            array: vec![2.4, 1.8],
+            offset: 0.0,
+        });
+        surface.set_fill(None);
+        surface.set_stroke(Some(Stroke {
+            paint: color.into(),
+            width: line.width_pt,
+            miter_limit: 4.0,
+            line_cap: cap,
+            line_join: LineJoin::Round,
+            opacity,
+            dash,
+        }));
+        surface.draw_path(&path);
+    }
+}
+
+fn fill_polygons(surface: &mut Surface<'_>, polygons: &[DisplayPolygon], ox: f32, oy: f32) {
+    for poly in polygons {
+        if poly.points.len() < 3 {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(poly.points[0][0] - ox, poly.points[0][1] - oy);
+        for pt in &poly.points[1..] {
+            pb.line_to(pt[0] - ox, pt[1] - oy);
+        }
+        pb.close();
+        let Some(path) = pb.finish() else {
+            continue;
+        };
+        let (color, opacity) = rgba_to_krilla(poly.color_rgba);
+        surface.set_stroke(None);
+        surface.set_fill(Some(Fill {
+            paint: color.into(),
+            opacity,
+            rule: FillRule::NonZero,
+        }));
+        surface.draw_path(&path);
+    }
 }
 
 fn rgba_to_krilla(rgba: u32) -> (rgb::Color, NormalizedF32) {

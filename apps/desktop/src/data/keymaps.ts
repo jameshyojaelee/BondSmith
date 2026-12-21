@@ -27,6 +27,7 @@ const GLOBAL_BINDINGS: Record<string, KeyBinding> = {
   "Mod+2": { scope: "Global", chord: "Mod+2", action: "mode.spectra", description: "Switch Mode: Spectra" },
   "Mod+3": { scope: "Global", chord: "Mod+3", action: "mode.assign_si", description: "Switch Mode: Assign Preview" },
   "Mod+K": { scope: "Global", chord: "Mod+K", action: "ui.command_palette", description: "Open Command Palette" },
+  "Shift+Mod+I": { scope: "Global", chord: "Shift+Mod+I", action: "ui.toggle_ai", description: "AI Assistant & MCP Hub" },
   "Shift+Mod+P": { scope: "Global", chord: "Shift+Mod+P", action: "view.print_preview_lock", description: "Toggle Publication Print Preview Lock" },
   "Mod+\\": { scope: "Global", chord: "Mod+\\", action: "ui.toggle_inspector", description: "Toggle Inspector Panel" },
   "Shift+Mod+B": { scope: "Global", chord: "Shift+Mod+B", action: "ui.toggle_study_tree", description: "Toggle Study Tree Panel" },
@@ -42,6 +43,7 @@ const GLOBAL_BINDINGS: Record<string, KeyBinding> = {
   "Mod+O": { scope: "Global", chord: "Mod+O", action: "study.open", description: "Open Study…" },
   "Shift+Mod+E": { scope: "Global", chord: "Shift+Mod+E", action: "study.export_pdf", description: "Export Structure as PDF 1.4…" },
   "Shift+Mod+Z": { scope: "Global", chord: "Shift+Mod+Z", action: "history.redo", description: "Atomic Redo" },
+  "Mod+V": { scope: "Global", chord: "Mod+V", action: "clipboard.smart_paste", description: "Paste (canvas clipboard, fresh ids)" },
 };
 
 const DRAW_HOVER_ATOM_BINDINGS: Record<string, KeyBinding> = {
@@ -118,6 +120,10 @@ const DRAW_OPEN_SPACE_BINDINGS: Record<string, KeyBinding> = {
   j: { scope: "DrawOpenSpace", chord: "j", action: "tool.benzene", description: "Benzene Ring Tool" },
   "Shift+J": { scope: "DrawOpenSpace", chord: "Shift+J", action: "tool.cyclohexane", description: "Cyclohexane Ring Tool" },
   g: { scope: "DrawOpenSpace", chord: "g", action: "tool.eraser", description: "Eraser Tool" },
+  e: { scope: "DrawOpenSpace", chord: "e", action: "tool.reaction_arrows", description: "Reaction Arrow Tool" },
+  "Shift+E": { scope: "DrawOpenSpace", chord: "Shift+E", action: "tool.symbols", description: "Chemistry Stamp Tool ([PC], hν, •, +, Δ)" },
+  "Shift+T": { scope: "DrawOpenSpace", chord: "Shift+T", action: "tool.brackets", description: "Frame Tool (callout box, header bar, arc bracket)" },
+  "Mod+D": { scope: "DrawOpenSpace", chord: "Mod+D", action: "draw.duplicate", description: "Duplicate Selection (fresh ids)" },
   "Shift+Mod+K": { scope: "DrawOpenSpace", chord: "Shift+Mod+K", action: "structure.cleanup_2d", description: "Clean Up 2D (CoordGen)" },
   "Mod+A": { scope: "DrawOpenSpace", chord: "Mod+A", action: "draw.select_all", description: "Select All" },
   Escape: { scope: "DrawOpenSpace", chord: "Escape", action: "draw.escape", description: "Clear Selection / Select Tool" },
@@ -221,6 +227,7 @@ export function dispatchKeyEvent(
 
 export const ALL_PALETTE_BINDINGS: readonly KeyBinding[] = [
   ...Object.values(GLOBAL_BINDINGS),
+  { scope: "Global", chord: "Menu", action: "ui.check_updates", description: "Check for Updates…" },
   ...Object.values(DRAW_OPEN_SPACE_BINDINGS),
   ...Object.values(SPECTRA_BINDINGS),
 ];

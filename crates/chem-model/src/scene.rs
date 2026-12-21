@@ -6,16 +6,33 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ids::{AtomId, BondId, SuperatomId};
+use crate::ids::{ArrowId, AtomId, BondId, RingFillId, ShapeId, StampId, SuperatomId, TextBoxId};
+use crate::scheme::{ChemStamp, RingCrossingBond, RingFill, SchemeArrow, SchemeShape, SchemeShapeKind, TextBox};
 
 /// Default canonical style identifier (`styles/acs_journal_14_4pt.toml`).
 pub const DEFAULT_STYLE_ID: &str = "acs_journal_14_4pt";
+
+/// Maximum finite coordinate magnitude in typographic points (`pt`) accepted by
+/// [`SceneGraph::validate`] so `f64 -> f32` display lowering and downstream PDF/PNG bounds
+/// stay well within safe limits.
+pub const MAX_COORD_PT: f64 = 25_000.0;
+
+/// Maximum overall bounding-box span (width or height in `pt`) accepted by
+/// [`SceneGraph::validate`], keeping figures comfortably within PDF 1.4 (`32,767 pt`) limits
+/// while supporting large poster layouts (~347 inches).
+pub const MAX_SCENE_SPAN_PT: f64 = 25_000.0;
+
+/// Maximum UTF-8 byte length allowed for any single text, label, badge, stamp, or formula
+/// string in [`SceneGraph::validate`].
+pub const MAX_LABEL_BYTES: usize = 16_384;
 
 /// Errors returned while validating a [`SceneGraph`].
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum SceneError {
     #[error("unsupported scene schema_version `{0}` (expected 1)")]
     UnsupportedSchemaVersion(u32),
+    #[error("invalid style override `{field}`")]
+    InvalidStyleOverride { field: &'static str },
     #[error("duplicate atom id `{0}`")]
     DuplicateAtomId(AtomId),
     #[error("duplicate bond id `{0}`")]
@@ -30,7 +47,7 @@ pub enum SceneError {
     },
     #[error("bond `{bond}` connects atom `{atom}` to itself")]
     SelfLoopBond { bond: BondId, atom: AtomId },
-    #[error("atom `{0}` has non-finite 2D coordinates")]
+    #[error("atom `{0}` has non-finite or out-of-range 2D coordinates")]
     NonFiniteCoordinate(AtomId),
     #[error("atom `{0}` has an empty element symbol")]
     EmptyElement(AtomId),
@@ -40,6 +57,45 @@ pub enum SceneError {
     MissingSuperatomInternalAttachment { sup: SuperatomId, atom: AtomId },
     #[error("superatom `{0}` has an empty display_formula")]
     EmptySuperatomFormula(SuperatomId),
+    #[error("atom `{0}` has invalid radical_lobe or badge geometry")]
+    InvalidAtomDecoration(AtomId),
+    #[error("duplicate arrow id `{0}`")]
+    DuplicateArrowId(ArrowId),
+    #[error("arrow `{0}` has non-finite coordinates or invalid width")]
+    InvalidArrowGeometry(ArrowId),
+    #[error("duplicate text box id `{0}`")]
+    DuplicateTextBoxId(TextBoxId),
+    #[error("text box `{0}` has non-finite coordinates or non-positive font size")]
+    InvalidTextBoxGeometry(TextBoxId),
+    #[error("duplicate shape id `{0}`")]
+    DuplicateShapeId(ShapeId),
+    #[error("shape `{0}` has non-finite coordinates or invalid dimensions")]
+    InvalidShapeGeometry(ShapeId),
+    #[error("duplicate stamp id `{0}`")]
+    DuplicateStampId(StampId),
+    #[error("stamp `{0}` has non-finite coordinates or non-positive scale")]
+    InvalidStampGeometry(StampId),
+    #[error("duplicate ring fill id `{0}`")]
+    DuplicateRingFillId(RingFillId),
+    #[error("ring fill `{ring_fill}` references unknown atom `{atom}`")]
+    MissingRingFillAtom {
+        ring_fill: RingFillId,
+        atom: AtomId,
+    },
+    #[error("ring fill `{0}` must have at least 3 atoms and opacity in [0.0, 1.0]")]
+    InvalidRingFill(RingFillId),
+    #[error("ring-crossing bond `{bond}` references unknown atom `{atom}`")]
+    MissingRingCrossingAtom { bond: BondId, atom: AtomId },
+    #[error("ring-crossing bond `{0}` must reference at least 3 ring atoms")]
+    InvalidRingCrossingBond(BondId),
+    #[error("scene bounding span exceeds maximum allowed {max_pt} pt")]
+    SceneSpanExceeded { max_pt: u32 },
+    #[error("text field `{field}` exceeds maximum allowed length of {max_bytes} bytes (got {len})")]
+    LabelTooLong {
+        field: &'static str,
+        len: usize,
+        max_bytes: usize,
+    },
 }
 
 /// 2D point in typographic points (`pt`).
@@ -58,6 +114,11 @@ impl Point2D {
     #[must_use]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
+    }
+
+    #[must_use]
+    pub fn is_valid_coord(self) -> bool {
+        self.is_finite() && self.x.abs() <= MAX_COORD_PT && self.y.abs() <= MAX_COORD_PT
     }
 }
 
@@ -99,6 +160,36 @@ pub enum DoubleBondOffset {
     Right,
 }
 
+const fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Oriented p-orbital / radical lobe decoration attached to a [`SceneAtom`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RadicalLobe {
+    pub angle_deg: f64,
+    pub color_hex: String,
+    #[serde(default = "default_true")]
+    pub show_electron: bool,
+}
+
+/// Colored circular scaffold / protecting-group / R-group badge rendered on a [`SceneAtom`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AtomBadge {
+    pub radius_pt: f64,
+    pub fill_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_color_hex: Option<String>,
+}
+
 /// A single atom node in a [`SceneGraph`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneAtom {
@@ -121,6 +212,14 @@ pub struct SceneAtom {
     pub cip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atom_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub radical_electrons: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radical_lobe: Option<RadicalLobe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<AtomBadge>,
 }
 
 impl SceneAtom {
@@ -138,6 +237,10 @@ impl SceneAtom {
             label_override: None,
             cip: None,
             atom_number: None,
+            color: None,
+            radical_electrons: 0,
+            radical_lobe: None,
+            badge: None,
         }
     }
 }
@@ -157,6 +260,12 @@ pub struct SceneBond {
     pub double_bond_offset: DoubleBondOffset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dashed_highlight: bool,
 }
 
 impl SceneBond {
@@ -171,6 +280,9 @@ impl SceneBond {
             stereo: BondStereo::None,
             double_bond_offset: DoubleBondOffset::Auto,
             cip: None,
+            color: None,
+            bold: false,
+            dashed_highlight: false,
         }
     }
 }
@@ -250,6 +362,18 @@ pub struct SceneGraph {
     pub bonds: Vec<SceneBond>,
     #[serde(default)]
     pub superatoms: Vec<SuperatomGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arrows: Vec<SchemeArrow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_boxes: Vec<TextBox>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<SchemeShape>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stamps: Vec<ChemStamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ring_fills: Vec<RingFill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ring_crossing_bonds: Vec<RingCrossingBond>,
 }
 
 impl Default for SceneGraph {
@@ -269,6 +393,12 @@ impl SceneGraph {
             atoms: Vec::new(),
             bonds: Vec::new(),
             superatoms: Vec::new(),
+            arrows: Vec::new(),
+            text_boxes: Vec::new(),
+            shapes: Vec::new(),
+            stamps: Vec::new(),
+            ring_fills: Vec::new(),
+            ring_crossing_bonds: Vec::new(),
         }
     }
 
@@ -284,36 +414,96 @@ impl SceneGraph {
         self.bonds.iter().find(|b| b.id == id)
     }
 
-    /// Computes `(min, max)` bounding box in `pt` across all top-level atoms.
+    /// Computes `(min, max)` bounding box in `pt` across all top-level atoms and scheme primitives.
     #[must_use]
     pub fn bounding_box(&self) -> Option<(Point2D, Point2D)> {
-        let first = self.atoms.first()?;
-        let mut min_x = first.position.x;
-        let mut min_y = first.position.y;
-        let mut max_x = first.position.x;
-        let mut max_y = first.position.y;
-        for a in &self.atoms[1..] {
-            min_x = min_x.min(a.position.x);
-            min_y = min_y.min(a.position.y);
-            max_x = max_x.max(a.position.x);
-            max_y = max_y.max(a.position.y);
+        let mut bounds: Option<(f64, f64, f64, f64)> = None;
+        let mut include = |p: Point2D| {
+            if !p.is_finite() {
+                return;
+            }
+            bounds = Some(match bounds {
+                Some((min_x, min_y, max_x, max_y)) => (
+                    min_x.min(p.x),
+                    min_y.min(p.y),
+                    max_x.max(p.x),
+                    max_y.max(p.y),
+                ),
+                None => (p.x, p.y, p.x, p.y),
+            });
+        };
+
+        for a in &self.atoms {
+            include(a.position);
+            if let Some(ref badge) = a.badge
+                && badge.radius_pt.is_finite()
+                && badge.radius_pt > 0.0
+            {
+                include(Point2D::new(
+                    a.position.x - badge.radius_pt,
+                    a.position.y - badge.radius_pt,
+                ));
+                include(Point2D::new(
+                    a.position.x + badge.radius_pt,
+                    a.position.y + badge.radius_pt,
+                ));
+            }
         }
-        Some((Point2D::new(min_x, min_y), Point2D::new(max_x, max_y)))
+        for arr in &self.arrows {
+            include(arr.start);
+            include(arr.end);
+            if let Some(ctrl) = arr.control {
+                include(ctrl);
+            }
+        }
+        for tb in &self.text_boxes {
+            include(tb.pos);
+        }
+        for stm in &self.stamps {
+            include(stm.pos);
+        }
+        for shp in &self.shapes {
+            match &shp.kind {
+                SchemeShapeKind::CalloutBox { min, max, .. }
+                | SchemeShapeKind::HeaderBar { min, max, .. } => {
+                    include(*min);
+                    include(*max);
+                }
+                SchemeShapeKind::ArcBracket {
+                    center, radius_pt, ..
+                } => {
+                    if radius_pt.is_finite() && *radius_pt >= 0.0 {
+                        include(Point2D::new(center.x - radius_pt, center.y - radius_pt));
+                        include(Point2D::new(center.x + radius_pt, center.y + radius_pt));
+                    } else {
+                        include(*center);
+                    }
+                }
+            }
+        }
+
+        bounds.map(|(min_x, min_y, max_x, max_y)| {
+            (Point2D::new(min_x, min_y), Point2D::new(max_x, max_y))
+        })
     }
 
-    /// Validates referential integrity of all atoms, bonds, and non-destructive superatoms.
+    /// Validates referential integrity of all atoms, bonds, superatoms, style overrides,
+    /// and reaction-scheme primitives.
     pub fn validate(&self) -> Result<(), SceneError> {
         if self.schema_version != 1 {
             return Err(SceneError::UnsupportedSchemaVersion(self.schema_version));
         }
 
-        let atom_ids = validate_atoms_and_bonds(&self.atoms, &self.bonds)?;
+        validate_style_overrides(&self.style_overrides)?;
+
+        let (atom_ids, mut bond_ids) = validate_atoms_and_bonds(&self.atoms, &self.bonds)?;
 
         let mut sup_ids = BTreeSet::new();
         for sup in &self.superatoms {
             if !sup_ids.insert(sup.id) {
                 return Err(SceneError::DuplicateSuperatomId(sup.id));
             }
+            check_str_len(&sup.display_formula, "superatom.display_formula")?;
             if sup.display_formula.trim().is_empty() {
                 return Err(SceneError::EmptySuperatomFormula(sup.id));
             }
@@ -323,7 +513,7 @@ impl SceneGraph {
                     atom: sup.attachment_atom,
                 });
             }
-            let internal_ids = validate_atoms_and_bonds(
+            let (internal_ids, _) = validate_atoms_and_bonds(
                 &sup.internal_subgraph.atoms,
                 &sup.internal_subgraph.bonds,
             )?;
@@ -331,6 +521,212 @@ impl SceneGraph {
                 return Err(SceneError::MissingSuperatomInternalAttachment {
                     sup: sup.id,
                     atom: sup.internal_subgraph.internal_attachment_atom,
+                });
+            }
+        }
+
+        let mut arrow_ids = BTreeSet::new();
+        for arr in &self.arrows {
+            if !arrow_ids.insert(arr.id) {
+                return Err(SceneError::DuplicateArrowId(arr.id));
+            }
+            let ctrl_ok = arr.control.is_none_or(Point2D::is_valid_coord);
+            let width_ok = arr
+                .width_pt
+                .is_none_or(|w| w.is_finite() && w > 0.0 && w <= MAX_COORD_PT);
+            if !arr.start.is_valid_coord()
+                || !arr.end.is_valid_coord()
+                || !ctrl_ok
+                || !width_ok
+                || !arr.above_offset_pt.is_finite()
+                || arr.above_offset_pt.abs() > MAX_COORD_PT
+                || !arr.below_offset_pt.is_finite()
+                || arr.below_offset_pt.abs() > MAX_COORD_PT
+            {
+                return Err(SceneError::InvalidArrowGeometry(arr.id));
+            }
+            if let Some(ref c) = arr.color {
+                check_str_len(c, "arrow.color")?;
+            }
+            if let Some(ref f) = arr.fill_hex {
+                check_str_len(f, "arrow.fill_hex")?;
+            }
+            if let Some(ref lbl) = arr.above_label {
+                check_rich_text_len(lbl, "arrow.above_label")?;
+            }
+            if let Some(ref lbl) = arr.below_label {
+                check_rich_text_len(lbl, "arrow.below_label")?;
+            }
+        }
+
+        let mut text_box_ids = BTreeSet::new();
+        for tb in &self.text_boxes {
+            if !text_box_ids.insert(tb.id) {
+                return Err(SceneError::DuplicateTextBoxId(tb.id));
+            }
+            if !tb.pos.is_valid_coord()
+                || !tb.font_size_pt.is_finite()
+                || tb.font_size_pt <= 0.0
+                || tb.font_size_pt > MAX_COORD_PT
+                || !tb.padding_pt.is_finite()
+                || tb.padding_pt < 0.0
+                || tb.padding_pt > MAX_COORD_PT
+            {
+                return Err(SceneError::InvalidTextBoxGeometry(tb.id));
+            }
+            check_rich_text_len(&tb.content, "text_box.content")?;
+            if let Some(ref bg) = tb.bg_fill_hex {
+                check_str_len(bg, "text_box.bg_fill_hex")?;
+            }
+        }
+
+        let mut shape_ids = BTreeSet::new();
+        for shp in &self.shapes {
+            if !shape_ids.insert(shp.id) {
+                return Err(SceneError::DuplicateShapeId(shp.id));
+            }
+            let valid = match &shp.kind {
+                SchemeShapeKind::CalloutBox {
+                    min,
+                    max,
+                    stroke_hex,
+                    fill_hex,
+                    stroke_width_pt,
+                    corner_radius_pt,
+                    top_badge,
+                } => {
+                    check_str_len(stroke_hex, "shape.stroke_hex")?;
+                    if let Some(f) = fill_hex {
+                        check_str_len(f, "shape.fill_hex")?;
+                    }
+                    if let Some(badge) = top_badge {
+                        check_rich_text_len(badge, "shape.top_badge")?;
+                    }
+                    min.is_valid_coord()
+                        && max.is_valid_coord()
+                        && stroke_width_pt.is_finite()
+                        && *stroke_width_pt >= 0.0
+                        && *stroke_width_pt <= MAX_COORD_PT
+                        && corner_radius_pt.is_finite()
+                        && *corner_radius_pt >= 0.0
+                        && *corner_radius_pt <= MAX_COORD_PT
+                }
+                SchemeShapeKind::HeaderBar {
+                    min,
+                    max,
+                    fill_hex,
+                    text,
+                } => {
+                    check_str_len(fill_hex, "shape.fill_hex")?;
+                    check_rich_text_len(text, "shape.text")?;
+                    min.is_valid_coord() && max.is_valid_coord()
+                }
+                SchemeShapeKind::ArcBracket {
+                    center,
+                    radius_pt,
+                    start_deg,
+                    end_deg,
+                    stroke_hex,
+                    stroke_width_pt,
+                } => {
+                    check_str_len(stroke_hex, "shape.stroke_hex")?;
+                    center.is_valid_coord()
+                        && radius_pt.is_finite()
+                        && *radius_pt > 0.0
+                        && *radius_pt <= MAX_COORD_PT
+                        && start_deg.is_finite()
+                        && end_deg.is_finite()
+                        && stroke_width_pt.is_finite()
+                        && *stroke_width_pt > 0.0
+                        && *stroke_width_pt <= MAX_COORD_PT
+                }
+            };
+            if !valid {
+                return Err(SceneError::InvalidShapeGeometry(shp.id));
+            }
+        }
+
+        let mut stamp_ids = BTreeSet::new();
+        for stm in &self.stamps {
+            if !stamp_ids.insert(stm.id) {
+                return Err(SceneError::DuplicateStampId(stm.id));
+            }
+            if !stm.pos.is_valid_coord()
+                || !stm.scale.is_finite()
+                || stm.scale <= 0.0
+                || stm.scale > MAX_COORD_PT
+            {
+                return Err(SceneError::InvalidStampGeometry(stm.id));
+            }
+            if let Some(ref lbl) = stm.label {
+                check_str_len(lbl, "stamp.label")?;
+            }
+            if let Some(ref c) = stm.color {
+                check_str_len(c, "stamp.color")?;
+            }
+            if let Some(ref f) = stm.fill_hex {
+                check_str_len(f, "stamp.fill_hex")?;
+            }
+        }
+
+        let mut ring_fill_ids = BTreeSet::new();
+        for rf in &self.ring_fills {
+            if !ring_fill_ids.insert(rf.id) {
+                return Err(SceneError::DuplicateRingFillId(rf.id));
+            }
+            check_str_len(&rf.fill_hex, "ring_fill.fill_hex")?;
+            if rf.atom_ids.len() < 3
+                || !rf.opacity.is_finite()
+                || !(0.0..=1.0).contains(&rf.opacity)
+            {
+                return Err(SceneError::InvalidRingFill(rf.id));
+            }
+            for &aid in &rf.atom_ids {
+                if !atom_ids.contains(&aid) {
+                    return Err(SceneError::MissingRingFillAtom {
+                        ring_fill: rf.id,
+                        atom: aid,
+                    });
+                }
+            }
+        }
+
+        for rcb in &self.ring_crossing_bonds {
+            if !bond_ids.insert(rcb.id) {
+                return Err(SceneError::DuplicateBondId(rcb.id));
+            }
+            if let Some(ref c) = rcb.color {
+                check_str_len(c, "ring_crossing_bond.color")?;
+            }
+            if rcb.ring_atom_ids.len() < 3 {
+                return Err(SceneError::InvalidRingCrossingBond(rcb.id));
+            }
+            for &aid in &rcb.ring_atom_ids {
+                if !atom_ids.contains(&aid) {
+                    return Err(SceneError::MissingRingCrossingAtom {
+                        bond: rcb.id,
+                        atom: aid,
+                    });
+                }
+            }
+            if !atom_ids.contains(&rcb.external_atom) {
+                return Err(SceneError::MissingRingCrossingAtom {
+                    bond: rcb.id,
+                    atom: rcb.external_atom,
+                });
+            }
+        }
+
+        if let Some((min, max)) = self.bounding_box() {
+            let span_x = max.x - min.x;
+            let span_y = max.y - min.y;
+            if !span_x.is_finite()
+                || !span_y.is_finite()
+                || span_x > MAX_SCENE_SPAN_PT
+                || span_y > MAX_SCENE_SPAN_PT
+            {
+                return Err(SceneError::SceneSpanExceeded {
+                    max_pt: MAX_SCENE_SPAN_PT as u32,
                 });
             }
         }
@@ -398,20 +794,123 @@ impl SceneGraph {
     }
 }
 
+fn validate_style_overrides(ov: &StyleOverrides) -> Result<(), SceneError> {
+    let check_pos = |opt: Option<f64>, field: &'static str| -> Result<(), SceneError> {
+        if let Some(v) = opt
+            && (!v.is_finite() || v <= 0.0 || v > MAX_COORD_PT)
+        {
+            return Err(SceneError::InvalidStyleOverride { field });
+        }
+        Ok(())
+    };
+    check_pos(ov.fixed_bond_length_pt, "fixed_bond_length_pt")?;
+    check_pos(ov.plain_line_width_pt, "plain_line_width_pt")?;
+    check_pos(ov.bold_wedge_width_pt, "bold_wedge_width_pt")?;
+    check_pos(ov.hash_spacing_pt, "hash_spacing_pt")?;
+    check_pos(ov.atom_font_size_pt, "atom_font_size_pt")?;
+    if let Some(v) = ov.margin_width_pt
+        && (!v.is_finite() || v < 0.0 || v > MAX_COORD_PT)
+    {
+        return Err(SceneError::InvalidStyleOverride {
+            field: "margin_width_pt",
+        });
+    }
+    if let Some(v) = ov.double_bond_spacing_pct
+        && (!v.is_finite() || !(5.0..=50.0).contains(&v))
+    {
+        return Err(SceneError::InvalidStyleOverride {
+            field: "double_bond_spacing_pct",
+        });
+    }
+    Ok(())
+}
+
+fn check_str_len(s: &str, field: &'static str) -> Result<(), SceneError> {
+    if s.len() > MAX_LABEL_BYTES {
+        return Err(SceneError::LabelTooLong {
+            field,
+            len: s.len(),
+            max_bytes: MAX_LABEL_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn check_rich_text_len(rt: &crate::scheme::RichText, field: &'static str) -> Result<(), SceneError> {
+    let total: usize = rt.runs.iter().map(|r| r.text.len()).sum();
+    if total > MAX_LABEL_BYTES {
+        return Err(SceneError::LabelTooLong {
+            field,
+            len: total,
+            max_bytes: MAX_LABEL_BYTES,
+        });
+    }
+    if rt.runs.len() > MAX_LABEL_BYTES {
+        return Err(SceneError::LabelTooLong {
+            field,
+            len: rt.runs.len(),
+            max_bytes: MAX_LABEL_BYTES,
+        });
+    }
+    for run in &rt.runs {
+        if let Some(ref c) = run.color {
+            check_str_len(c, field)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_atoms_and_bonds(
     atoms: &[SceneAtom],
     bonds: &[SceneBond],
-) -> Result<BTreeSet<AtomId>, SceneError> {
+) -> Result<(BTreeSet<AtomId>, BTreeSet<BondId>), SceneError> {
     let mut atom_ids = BTreeSet::new();
     for atom in atoms {
         if !atom_ids.insert(atom.id) {
             return Err(SceneError::DuplicateAtomId(atom.id));
         }
-        if !atom.position.is_finite() {
+        if !atom.position.is_valid_coord() {
             return Err(SceneError::NonFiniteCoordinate(atom.id));
         }
+        check_str_len(&atom.element, "atom.element")?;
         if atom.element.trim().is_empty() {
             return Err(SceneError::EmptyElement(atom.id));
+        }
+        if let Some(ref lbl) = atom.label_override {
+            check_str_len(lbl, "atom.label_override")?;
+        }
+        if let Some(ref cip) = atom.cip {
+            check_str_len(cip, "atom.cip")?;
+        }
+        if let Some(ref num) = atom.atom_number {
+            check_str_len(num, "atom.atom_number")?;
+        }
+        if let Some(ref c) = atom.color {
+            check_str_len(c, "atom.color")?;
+        }
+        if let Some(ref lobe) = atom.radical_lobe {
+            check_str_len(&lobe.color_hex, "atom.radical_lobe.color_hex")?;
+            if !lobe.angle_deg.is_finite() {
+                return Err(SceneError::InvalidAtomDecoration(atom.id));
+            }
+        }
+        if let Some(ref badge) = atom.badge {
+            check_str_len(&badge.fill_hex, "atom.badge.fill_hex")?;
+            if let Some(ref s) = badge.stroke_hex {
+                check_str_len(s, "atom.badge.stroke_hex")?;
+            }
+            if let Some(ref l) = badge.label {
+                check_str_len(l, "atom.badge.label")?;
+            }
+            if let Some(ref lc) = badge.label_color_hex {
+                check_str_len(lc, "atom.badge.label_color_hex")?;
+            }
+            if !badge.radius_pt.is_finite()
+                || badge.radius_pt <= 0.0
+                || badge.radius_pt > MAX_COORD_PT
+            {
+                return Err(SceneError::InvalidAtomDecoration(atom.id));
+            }
         }
     }
 
@@ -419,6 +918,12 @@ fn validate_atoms_and_bonds(
     for bond in bonds {
         if !bond_ids.insert(bond.id) {
             return Err(SceneError::DuplicateBondId(bond.id));
+        }
+        if let Some(ref cip) = bond.cip {
+            check_str_len(cip, "bond.cip")?;
+        }
+        if let Some(ref c) = bond.color {
+            check_str_len(c, "bond.color")?;
         }
         if !atom_ids.contains(&bond.begin) {
             return Err(SceneError::MissingBondAtom {
@@ -442,7 +947,7 @@ fn validate_atoms_and_bonds(
         }
     }
 
-    Ok(atom_ids)
+    Ok((atom_ids, bond_ids))
 }
 
 fn escape_xml(input: &str) -> String {
@@ -454,6 +959,10 @@ fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if matches!(
+                c as u32,
+                0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0xFFFE | 0xFFFF
+            ) => {}
             other => out.push(other),
         }
     }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use spectra_io::Bruker1D;
 
 use crate::apodize::{Apodization, DcOffsetReport, apply_apodization, apply_first_point_scale, remove_dc_offset};
-use crate::baseline::{BaselineMethod, BaselineResult, subtract_baseline_in_place};
+use crate::baseline::{BaselineMethod, BaselineResult, subtract_baseline_with_mask_in_place};
 use crate::digital_filter::{
     DigitalFilterDecision, DigitalFilterMode, analyze_digital_filter,
     apply_post_fft_group_delay_phase, remove_digital_filter_convdta,
@@ -21,10 +21,14 @@ use crate::error::NmrDspError;
 use crate::fft::FftCache;
 use crate::phase::{
     AutoPhaseConfig, AutoPhaseResult, NMR1_FLAG_AUTO_PHASED, NMR1_FLAG_BASELINE_APPLIED,
-    NMR1_FLAG_SOLVENT_REFERENCED, PhaseParams, auto_phase, bin_real_viewport, drag_phase_to_nmr1,
-    encode_nmr1_envelope, phase_real,
+    NMR1_FLAG_SOLVENT_REFERENCED, PhaseParams, auto_phase, bin_real_viewport,
+    drag_phase_with_baseline_to_nmr1, encode_nmr1_envelope, is_phase_edited_pulprog,
+    is_presat_watergate_pulprog, phase_real,
 };
-use crate::reference::{SolventReferenceResult, auto_reference_solvent};
+use crate::reference::{
+    Solvent, SolventMultiplet, SolventReferenceResult, auto_reference_solvent_with_window,
+    d2o_hod_ppm, parse_solvent, solvent_entry,
+};
 
 /// Deterministic non-destructive 1D processing recipe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +76,29 @@ impl Default for DspRecipe1D {
 }
 
 impl DspRecipe1D {
+    /// Build a nucleus- and pulse-program-aware default 1D processing recipe for `exp`.
+    ///
+    /// Starts from [`Self::default()`] and, for `13C` or phase-edited pulse programs
+    /// (`DEPT`, `DEPTQ`, `APT`, `CRAPT`, `PEND`), sets exponential line broadening to at
+    /// least `1.0 Hz` (honoring `procs.lb` when finite and `> 1.0 Hz`) so auto-phasing
+    /// operates at adequate SNR without first-order phase drift.
+    #[must_use]
+    pub fn for_experiment(exp: &Bruker1D) -> Self {
+        let mut recipe = Self::default();
+        let nuc = exp.acqus.nuc1.trim().trim_matches(['<', '>']).to_ascii_uppercase();
+        let is_c13 = nuc == "C" || nuc.contains("13C") || nuc.contains("C13");
+        if is_phase_edited_pulprog(&exp.acqus.pulprog) || is_c13 {
+            let lb_hz = exp
+                .procs()
+                .map(|p| p.lb)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0)
+                .max(1.0);
+            recipe.apodization = Apodization::Em { lb_hz };
+        }
+        recipe
+    }
+
     /// Build a TopSpin `efp`/`PKNL`-compatible recipe matching `exp.procs()`.
     #[must_use]
     pub fn topspin_mode_b(exp: &Bruker1D) -> Self {
@@ -274,7 +301,8 @@ impl Processed1D {
     }
 
     /// Interactive 120fps drag-phasing directly from cached `freq_complex` -> Tier-2 `NMR1` bytes
-    /// (zero re-FFT, `< 1.0 ms` on 256K points!).
+    /// (zero re-FFT, `< 1.0 ms` on 256K points!). When baseline correction is active, subtracts
+    /// the cached baseline during drag so the trace never jumps vertically on `pointerdown`.
     #[must_use]
     pub fn drag_phase_to_nmr1(
         &self,
@@ -283,15 +311,38 @@ impl Processed1D {
         num_bins: usize,
         params: PhaseParams,
     ) -> Vec<u8> {
-        drag_phase_to_nmr1(
+        let has_bl = (self.nmr1_flags & NMR1_FLAG_BASELINE_APPLIED) != 0
+            && self.baseline.baseline.len() == self.freq_complex.len();
+        let bl = has_bl.then_some(self.baseline.baseline.as_slice());
+        self.drag_phase_with_baseline_to_nmr1(k_start, k_end, num_bins, params, bl)
+    }
+
+    /// Baseline-aware variant of [`Self::drag_phase_to_nmr1`], accepting an explicit optional
+    /// baseline slice to subtract during live drag-phasing.
+    #[must_use]
+    pub fn drag_phase_with_baseline_to_nmr1(
+        &self,
+        k_start: usize,
+        k_end: usize,
+        num_bins: usize,
+        params: PhaseParams,
+        baseline: Option<&[f64]>,
+    ) -> Vec<u8> {
+        let flags = if baseline.is_some() {
+            self.nmr1_flags | NMR1_FLAG_BASELINE_APPLIED
+        } else {
+            self.nmr1_flags & !NMR1_FLAG_BASELINE_APPLIED
+        };
+        drag_phase_with_baseline_to_nmr1(
             &self.freq_complex,
+            baseline,
             self.offset_ppm,
             self.sw_ppm,
             k_start,
             k_end,
             num_bins,
             params,
-            self.nmr1_flags & !NMR1_FLAG_BASELINE_APPLIED,
+            flags,
         )
     }
 }
@@ -311,6 +362,21 @@ fn hash_fid(fid: &[Complex64]) -> [u8; 32] {
     for z in fid {
         h.update(&z.re.to_le_bytes());
         h.update(&z.im.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+fn hash_real_slice(real: &[f64], imag: Option<&[f64]>) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"pdata_1r_v1");
+    for &v in real {
+        h.update(&v.to_le_bytes());
+    }
+    if let Some(im) = imag {
+        h.update(b"1i");
+        for &v in im {
+            h.update(&v.to_le_bytes());
+        }
     }
     *h.finalize().as_bytes()
 }
@@ -337,6 +403,93 @@ fn solvent_carbon_invisible(nucleus: &str, pulprog: &str) -> bool {
     matches!(nuc.as_str(), "13C" | "C13") && (p.contains("dept") || p.contains("inept"))
 }
 
+/// `true` for `1H` spectra in `D2O` acquired with water suppression (presat / WATERGATE /
+/// excitation sculpting): the HOD peak at ~4.77 ppm is suppressed or inverted, so attempting
+/// `D2O` auto-referencing locks onto residual edges/artifacts (e.g. `-0.446 ppm` on `bmse000001_1H`).
+fn d2o_water_suppressed(nucleus: &str, solvent: &str, pulprog: &str) -> bool {
+    let nuc = nucleus.trim().trim_matches(['<', '>']).to_ascii_uppercase();
+    matches!(nuc.as_str(), "1H" | "H1")
+        && parse_solvent(solvent) == Some(Solvent::D2O)
+        && is_presat_watergate_pulprog(pulprog)
+}
+
+/// Tighten `1H` singlet solvent search window to `±0.20 ppm` when calibrated `procs` metadata
+/// is already present so nearby aromatic peaks (e.g. phenyl at 7.45 ppm in `CDCl3`) cannot
+/// hijack the lock.
+fn singlet_procs_window(has_procs: bool, nucleus: &str, solvent: &str) -> Option<f64> {
+    if !has_procs {
+        return None;
+    }
+    let nuc = nucleus.trim().trim_matches(['<', '>']).to_ascii_uppercase();
+    if !matches!(nuc.as_str(), "1H" | "H1") {
+        return None;
+    }
+    let sv = parse_solvent(solvent)?;
+    let entry = solvent_entry(sv);
+    if entry.h1_mult == SolventMultiplet::Singlet { Some(0.20) } else { None }
+}
+
+/// Half-open `[lo..hi)` bin range covering the presat/WATERGATE water region (`HOD ± 0.8 ppm`)
+/// so `arPLS` zero-weights the suppressed water trench instead of dragging the baseline down.
+fn presat_water_exclusion_range(
+    acq: &spectra_io::AcquisitionParams,
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    n: usize,
+) -> Option<(usize, usize)> {
+    if !is_presat_watergate_pulprog(&acq.pulprog)
+        || n < 16
+        || !(sw_hz.is_finite() && sw_hz > 0.0)
+        || !(sf_mhz.is_finite() && sf_mhz > 0.0)
+        || !offset_ppm.is_finite()
+    {
+        return None;
+    }
+    let center = d2o_hod_ppm(acq.te_kelvin.unwrap_or(298.15));
+    let lo_ppm = center - 0.8;
+    let hi_ppm = center + 0.8;
+    let sw_ppm = sw_hz / sf_mhz;
+    let ppm_per_bin = sw_ppm / n as f64;
+    let idx_hi_ppm = ((offset_ppm - hi_ppm) / ppm_per_bin).floor().max(0.0);
+    let idx_lo_ppm = ((offset_ppm - lo_ppm) / ppm_per_bin).ceil().min((n - 1) as f64);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let a = idx_hi_ppm as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let b = (idx_lo_ppm as usize + 1).min(n);
+    if a < b { Some((a, b)) } else { None }
+}
+
+/// Apply pipeline baseline correction, automatically using symmetric `|di|` outlier rejection
+/// for phase-edited pulse programs (`DEPT-135`, `DEPTQ`, `APT`, `CRAPT`, `PEND`) unless the
+/// caller explicitly chose `AsLs`, and zero-weighting presat/WATERGATE water trenches.
+fn apply_pipeline_baseline(
+    real: &mut [f64],
+    acq: &spectra_io::AcquisitionParams,
+    method: BaselineMethod,
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+) -> (BaselineResult, bool) {
+    if matches!(method, BaselineMethod::None) {
+        return (BaselineResult { baseline: vec![0.0; real.len()], iterations: 0, lambda: 0.0 }, false);
+    }
+    let effective_method = if is_phase_edited_pulprog(&acq.pulprog) {
+        match method {
+            BaselineMethod::ArPls { lambda, ratio, max_iter } => {
+                BaselineMethod::SymmetricArPls { lambda, ratio, max_iter }
+            }
+            other => other,
+        }
+    } else {
+        method
+    };
+    let mask = presat_water_exclusion_range(acq, offset_ppm, sw_hz, sf_mhz, real.len());
+    let exclude = mask.as_slice();
+    let res = subtract_baseline_with_mask_in_place(real, effective_method, exclude);
+    (res, true)
+}
+
 fn next_pow2_min(n: usize) -> usize {
     n.max(1).next_power_of_two()
 }
@@ -356,22 +509,166 @@ impl Pipeline1D {
 
     /// Process a [`Bruker1D`] experiment according to `recipe` using BLAKE3 stage memoization.
     ///
+    /// When the experiment has no raw `fid` (`fid` empty) but provides a processed `pdata/<n>/1r`
+    /// spectrum alongside `procs`, loads `1r` directly via the processed-`1r` fast path (bypassing
+    /// digital-filter/EM/FFT/auto-phase when `1i` is absent while still supporting optional
+    /// baseline correction, solvent referencing, and `MinMaxPyramid`).
+    ///
     /// # Errors
-    /// Returns [`NmrDspError::EmptyInput`] if the FID is empty or [`NmrDspError::InvalidParameter`]
-    /// if spectral width or observe frequency is non-positive.
+    /// Returns [`NmrDspError::EmptyInput`] if both the FID and processed `1r` are empty, or
+    /// [`NmrDspError::InvalidParameter`] if spectral width or observe frequency is non-positive.
+    #[allow(clippy::too_many_lines)]
     pub fn process_bruker(
         &mut self,
         exp: &Bruker1D,
         recipe: &DspRecipe1D,
     ) -> Result<Processed1D, NmrDspError> {
         let fid_slice = if recipe.truncate_to_td { exp.fid_td() } else { &exp.fid };
-        if fid_slice.is_empty() {
-            return Err(NmrDspError::EmptyInput { what: "fid" });
-        }
+        let positive_finite = |v: f64| v.is_finite() && v > 0.0;
         let acq = &exp.acqus;
+
+        if fid_slice.is_empty() {
+            let Some(proc_spec) = exp.processed.as_ref().filter(|p| !p.real.is_empty()) else {
+                return Err(NmrDspError::EmptyInput { what: "fid" });
+            };
+            let pr = &proc_spec.procs;
+            let sw_hz = pr.sw_p_hz;
+            let sf_mhz = pr.sf;
+            let init_offset_ppm = pr.offset_ppm;
+            if !positive_finite(sw_hz) || !positive_finite(sf_mhz) || !init_offset_ppm.is_finite() {
+                return Err(NmrDspError::InvalidParameter {
+                    param: "SW_p/SF/OFFSET",
+                    reason: format!(
+                        "must be finite (SW_p, SF > 0) (got sw_hz={sw_hz}, sf_mhz={sf_mhz}, offset_ppm={init_offset_ppm})"
+                    ),
+                });
+            }
+            let n = proc_spec.real.len();
+            if n > MAX_SI_POINTS {
+                return Err(NmrDspError::InvalidParameter {
+                    param: "SI",
+                    reason: format!("processed 1r size must be <= {MAX_SI_POINTS} (got {n})"),
+                });
+            }
+            let sw_ppm = sw_hz / sf_mhz;
+            let has_1i = proc_spec.imag.as_ref().is_some_and(|im| im.len() == n);
+            let raw_blake3 = hash_real_slice(&proc_spec.real, proc_spec.imag.as_deref());
+
+            let freq_complex: Arc<[Complex64]> = if let Some(im) = proc_spec.imag.as_ref().filter(|v| v.len() == n) {
+                Arc::from(
+                    proc_spec
+                        .real
+                        .iter()
+                        .zip(im.iter())
+                        .map(|(&re, &im_v)| Complex64::new(re, im_v))
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                Arc::from(
+                    proc_spec
+                        .real
+                        .iter()
+                        .map(|&re| Complex64::new(re, 0.0))
+                        .collect::<Vec<_>>(),
+                )
+            };
+
+            // Bypass digital-filter / EM / FFT / auto-phase for processed 1r.
+            // If `1i` is present and caller provided manual phase, apply it; otherwise keep
+            // TopSpin's pre-phased `1r` directly with `ph0 = 0, ph1 = 0`.
+            let (phase, mut real) = if has_1i {
+                if let Some(p) = recipe.manual_phase {
+                    (p, phase_real(&freq_complex, p))
+                } else {
+                    (PhaseParams::default(), proc_spec.real.clone())
+                }
+            } else {
+                (PhaseParams::default(), proc_spec.real.clone())
+            };
+
+            let mut flags = 0u32;
+            let (baseline, bl_applied) = apply_pipeline_baseline(
+                &mut real,
+                acq,
+                recipe.baseline,
+                init_offset_ppm,
+                sw_hz,
+                sf_mhz,
+            );
+            if bl_applied {
+                flags |= NMR1_FLAG_BASELINE_APPLIED;
+            }
+
+            let mut offset_ppm = init_offset_ppm;
+            let do_reference = recipe.auto_reference
+                && !solvent_carbon_invisible(&acq.nuc1, &acq.pulprog)
+                && !d2o_water_suppressed(&acq.nuc1, &acq.solvent, &acq.pulprog);
+            let solvent_ref = if do_reference {
+                let win_override = singlet_procs_window(true, &acq.nuc1, &acq.solvent);
+                let sr = auto_reference_solvent_with_window(
+                    &real,
+                    offset_ppm,
+                    sw_hz,
+                    sf_mhz,
+                    &acq.nuc1,
+                    &acq.solvent,
+                    acq.te_kelvin,
+                    win_override,
+                );
+                if let Some(ref r) = sr {
+                    offset_ppm += r.delta_ppm;
+                    flags |= NMR1_FLAG_SOLVENT_REFERENCED;
+                }
+                sr
+            } else {
+                None
+            };
+            offset_ppm += recipe.manual_shift_delta_ppm;
+
+            let stage_blake3 = hash_stage(
+                &raw_blake3,
+                b"pdata_final_v1",
+                &[
+                    phase.ph0_deg.to_le_bytes(),
+                    phase.ph1_deg.to_le_bytes(),
+                    offset_ppm.to_le_bytes(),
+                ]
+                .concat(),
+            );
+            let pyramid = Arc::new(MinMaxPyramid::build(&real));
+            let digital_filter = DigitalFilterDecision {
+                resolved_grpdly: 0.0,
+                source_is_analog: true,
+                impulse_peak_idx: 0,
+                impulse_peak_mag: 0.0,
+                head_mag_0: 0.0,
+                baseopt_already_shifted: false,
+                effective_grpdly: 0.0,
+            };
+
+            return Ok(Processed1D {
+                raw_blake3,
+                stage_blake3,
+                freq_complex,
+                real: Arc::from(real),
+                pyramid,
+                offset_ppm,
+                sw_ppm,
+                sw_hz,
+                sf_mhz,
+                digital_filter,
+                dc_report: None,
+                phase,
+                auto_phase: None,
+                baseline,
+                solvent_ref,
+                nmr1_flags: flags,
+                cache_hits: 0,
+            });
+        }
+
         // `f64::from_str` accepts `nan`/`inf`, so a corrupted acqus can carry non-finite values
         // that a plain `<= 0.0` check lets through (NaN compares false) -> NaN ppm axis.
-        let positive_finite = |v: f64| v.is_finite() && v > 0.0;
         if !positive_finite(acq.sw_hz) || !positive_finite(acq.bf1) {
             return Err(NmrDspError::InvalidParameter {
                 param: "SW_h/BF1",
@@ -433,11 +730,10 @@ impl Pipeline1D {
             } else {
                 None
             };
-            if let Some(fcor) = recipe.fcor {
-                if !matches!(recipe.digital_filter, DigitalFilterMode::ModeBTopSpinPostFft) {
+            if let Some(fcor) = recipe.fcor
+                && !matches!(recipe.digital_filter, DigitalFilterMode::ModeBTopSpinPostFft) {
                     apply_first_point_scale(&mut work, fcor);
                 }
-            }
             let arc: Arc<[Complex64]> = Arc::from(work);
             self.td_cache.insert(td_key, (arc.clone(), decision, dc_rep));
             (arc, decision, dc_rep)
@@ -523,18 +819,28 @@ impl Pipeline1D {
 
         let mut real = phase_real(&freq_complex, phase);
 
-        // Stage 4: Baseline correction (arPLS default)
-        let baseline = subtract_baseline_in_place(&mut real, recipe.baseline);
-        if !matches!(recipe.baseline, BaselineMethod::None) {
+        // Stage 4: Baseline correction (arPLS default; symmetric on phase-edited pulprogs,
+        // water-masked on presat/WATERGATE pulprogs)
+        let (baseline, bl_applied) = apply_pipeline_baseline(
+            &mut real,
+            acq,
+            recipe.baseline,
+            init_offset_ppm,
+            sw_hz,
+            sf_mhz,
+        );
+        if bl_applied {
             flags |= NMR1_FLAG_BASELINE_APPLIED;
         }
 
         // Stage 5: Solvent auto-referencing (Fulmer 2010 / Gottlieb 1997)
         let mut offset_ppm = init_offset_ppm;
-        let do_reference =
-            recipe.auto_reference && !solvent_carbon_invisible(&acq.nuc1, &acq.pulprog);
+        let do_reference = recipe.auto_reference
+            && !solvent_carbon_invisible(&acq.nuc1, &acq.pulprog)
+            && !d2o_water_suppressed(&acq.nuc1, &acq.solvent, &acq.pulprog);
         let solvent_ref = if do_reference {
-            let sr = auto_reference_solvent(
+            let win_override = singlet_procs_window(exp.procs().is_some(), &acq.nuc1, &acq.solvent);
+            let sr = auto_reference_solvent_with_window(
                 &real,
                 offset_ppm,
                 sw_hz,
@@ -542,6 +848,7 @@ impl Pipeline1D {
                 &acq.nuc1,
                 &acq.solvent,
                 acq.te_kelvin,
+                win_override,
             );
             if let Some(ref r) = sr {
                 offset_ppm += r.delta_ppm;

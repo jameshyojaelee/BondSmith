@@ -2,7 +2,7 @@
   <img src="assets/bondsmith-icon.svg" alt="BondSmith" width="88" height="88" />
   <h1>BondSmith</h1>
   <p><strong>Open software for modern chemistry.</strong><br/>
-  A free, local-first, MIT-licensed alternative to ChemDraw and MestReNova (Mnova) — uniting publication chemical drawing and 120fps NMR spectroscopy in one 21 MB native studio.</p>
+  A free, local-first, MIT-licensed alternative to ChemDraw and MestReNova (Mnova) — uniting publication chemical drawing, reaction schemes, and 120fps NMR spectroscopy in one compact native studio.</p>
 
   <p>
     <a href="https://jameshyojaelee.github.io/BondSmith/download/#macos"><img src="assets/btn-macos.svg" alt="Download for macOS" height="46" /></a>&nbsp;
@@ -27,7 +27,7 @@
     <img src="https://img.shields.io/badge/PubChem-6%2C589%2F6%2C589%20Exact-c81e32?style=flat-square&labelColor=111318" alt="PubChem: 6,589/6,589 Exact" />
     <img src="https://img.shields.io/badge/Bruker%201D-45%2F45%20Verified-272c36?style=flat-square&labelColor=111318" alt="Bruker 1D: 45/45 Verified" />
     <img src="https://img.shields.io/badge/256K%20Drag--Phase-0.55%20ms-272c36?style=flat-square&labelColor=111318" alt="256K Drag-Phase: 0.55 ms" />
-    <img src="https://img.shields.io/badge/macOS%20Binary-21%20MB-c81e32?style=flat-square&labelColor=111318" alt="macOS Binary: 21 MB" />
+    <img src="https://img.shields.io/badge/v0.2-Schemes%20%2B%20MCP%20%2B%20NMR-c81e32?style=flat-square&labelColor=111318" alt="v0.2: Schemes + MCP + NMR" />
   </p>
 </div>
 
@@ -35,13 +35,14 @@
 
 ## Why BondSmith
 
-- **Two Paid Suites → One 21 MB Native App:** Replaces multi-thousand-dollar chemical drawing and NMR subscriptions with a single offline macOS / Windows / Linux studio (`224 ms` launch, `0 Hz` idle redraw, zero license servers, zero telemetry).
-- **Zero-Blur Mac ↔ Windows Office Copy:** Native OS lazy clipboards offer both **Universal Mac (`⌘C`, PDF 1.4)** and **MS Office Safe (`⇧⌥⌘C`, SVG-first)** profiles so `.docx`/`.pptx` figures never rasterize across OSes—plus embedded `SceneIR` in PDF 1.4, SVG, and 600-DPI PNG for editable paste-back.
+- **Two Paid Suites → One Compact Native Studio:** Replaces multi-thousand-dollar, multi-gigabyte chemical drawing and NMR suites with a single offline macOS / Windows / Linux installer (`224 ms` launch, `0 Hz` idle redraw, SHA-256-verified in-app updates, zero license servers, zero telemetry).
+- **v0.2 Publication Reaction Schemes & Editable Vector Export:** Multi-molecule reaction artboards, curved electron-pushing arrows, stoichiometry blocks, and callout boxes—with editable SVG/PDF 1.4 export (ready for FigSmith & Adobe Illustrator), native OS lazy clipboards (**Universal Mac `⌘C`** and **MS Office Safe `⇧⌥⌘C`**), and embedded `SceneIR` for lossless paste-back.
 - **Single Publication Geometry Engine (`0` Ink Overlaps):** One Rust layout & render stack (`parley` + `swash` + `krilla`, bundled `OFL-1.1` fonts) drives screen, PDF 1.4, SVG, and 600-DPI PNG across 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`)—**`6,589 / 6,589` PubChem molecules** with `0` overlaps (`0.12 ms` median).
 - **120fps Pure-Rust `f64` Bruker 1D NMR:** Zero vendor DLLs; reads `DTYPA 0/1/2`, mixed endianness, `DSPFVS 10–13`, and modern `baseopt` (`DIGMOD=3`) safely; `0.55 ms` 256K drag-phasing, high-pass ACME & DEPT-135 polarity auto-phasing, `O(N)` `arPLS` baseline (`10.7 ms`), and Fulmer / IUPAC $\Xi$ referencing—**`45 / 45` real CC0 BMRB Bruker datasets** (`r = 1.0000000` TopSpin `1r` parity, `L₂ < 10⁻¹²` vs `nmrglue`).
-- **Open Git-Friendly `.chem/` Format & Strict MIT Core:** Atomic double-clickable `.chem/` packages & `.chemz` archives (`structure.scene.json` + `< 30 KB` preview + SHA-256 FID provenance), self-contained `3.82 MiB` RDKit + CoordGen + InChI 1.07 bridge, and CI-enforced zero copyleft / zero ODbL (`cargo-deny`).
+- **BYO AI & Bundled `bondsmith-mcp`:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows via an optional in-app AI drawer and a bundled stdio `bondsmith-mcp` server (9 chemistry/NMR tools + loopback Live Canvas Bridge).
+- **Open Git-Friendly `.chem/` Format & Strict MIT Core:** Atomic double-clickable `.chem/` packages & `.chemz` archives (`structure.scene.json` + `< 30 KB` preview + SHA-256 FID provenance), self-contained RDKit + CoordGen + InChI 1.07 bridge, and CI-enforced zero copyleft / zero ODbL (`cargo-deny`).
 
-## Verified Benchmarks (v0.1)
+## Verified Benchmarks
 
 <p align="center">
   <img src="assets/verification-benchmarks.png" alt="BondSmith empirical verification: 6,589/6,589 PubChem exact chemistry and zero-overlap layouts, 45/45 real CC0 BMRB Bruker 1D NMR datasets below 1e-12 L2 parity, and sub-millisecond real-time DSP and layout latencies." width="100%" />
@@ -75,8 +76,9 @@ pnpm --filter @bondsmith/desktop typecheck
 pnpm --filter @bondsmith/desktop build
 ```
 
-- `apps/desktop/` — Tauri v2 host + React 19 / TypeScript HiDPI Canvas2D UI (`0 Hz` idle scheduler)
+- `apps/desktop/` — Tauri v2 host + React 19 / TypeScript HiDPI Canvas2D UI (`0 Hz` idle scheduler, SHA-256 updater)
 - `crates/chem-{model,rdkit-bridge,layout,render,clipboard}/` — Canonical `SceneGraph`, `.chem`/`.chemz` I/O, CoordGen/InChI bridge, `parley`+`swash` CAD compiler, `krilla` PDF 1.4 / SVG / 600-DPI PNG, native lazy OS clipboards
+- `crates/bondsmith-ai/` — Optional BYO AI provider router, stdio `bondsmith-mcp` server (9 chemistry/NMR tools), and loopback Live Canvas Bridge
 - `crates/{spectra-io,nmr-dsp,verify-oracle}/` — Zero-DLL Bruker 1D / JCAMP-DX readers, `f64` BLAKE3-cached DSP + `NMR1` 120fps binning, unified V1–V8 multi-oracle verifier
 - `native/rdkit-bridge/` — CMake superbuild producing self-contained `libchem_rdkit.{dylib,so}` / `chem_rdkit.dll`
 - `styles/`, `keymaps/`, `assets/fonts/`, `tests/oracle/` — 5 publisher styles, collision-free keymaps, `OFL-1.1` fonts, and SHA-256 pinned CC0 oracle fixtures

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0)'
+        description: 'Release tag name (e.g. v0.2.0)'
         required: false
         default: ''
 
@@ -16,7 +16,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: '0'
-  RDKIT_BRIDGE_RELEASE_TAG: 'rdkit-bridge-v0.1.0'
+  RDKIT_BRIDGE_RELEASE_TAG: 'rdkit-bridge-v0.2.0'
   RDKIT_BRIDGE_VERSION: '2026.03.6-abi1'
 
 jobs:
@@ -143,14 +143,19 @@ jobs:
       - name: Fetch verified prebuilt libchem_rdkit for ${{ matrix.bridge_target }}
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           BRIDGE_TARGET: ${{ matrix.bridge_target }}
         run: |
           set -euo pipefail
           ARCHIVE="libchem_rdkit-${RDKIT_BRIDGE_VERSION}-${BRIDGE_TARGET}.tar.gz"
-          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RDKIT_BRIDGE_RELEASE_TAG}"
           mkdir -p /tmp/rdkit-dl apps/desktop/src-tauri/libchem_rdkit
-          curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "/tmp/rdkit-dl/${ARCHIVE}"
-          curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "/tmp/rdkit-dl/${ARCHIVE}.sha256"
+          gh release download "${RDKIT_BRIDGE_RELEASE_TAG}" \
+            --repo "${GH_REPO}" \
+            -p "${ARCHIVE}" \
+            -p "${ARCHIVE}.sha256" \
+            -D /tmp/rdkit-dl \
+            --clobber
           (
             cd /tmp/rdkit-dl
             if command -v sha256sum >/dev/null 2>&1; then
@@ -182,17 +187,25 @@ jobs:
           pnpm --filter @bondsmith/desktop add @tauri-apps/api@~2.11.0
           pnpm --filter @bondsmith/desktop build
 
-      - name: Build macOS .app with bundled libchem_rdkit & deterministic DMG
+      - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp & deterministic DMG
         if: runner.os == 'macOS'
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          cargo build --release -p bondsmith-ai --bin bondsmith-mcp
           (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles app)
           APP_PATH="apps/desktop/src-tauri/target/release/bundle/macos/BondSmith.app"
           test -d "$APP_PATH"
+          # Verify Tauri merged UTExportedTypeDeclarations from apps/desktop/src-tauri/Info.plist
+          plutil -lint "$APP_PATH/Contents/Info.plist"
+          INFO_PLIST_DUMP="$(plutil -p "$APP_PATH/Contents/Info.plist")"
+          grep -q "UTExportedTypeDeclarations" <<< "$INFO_PLIST_DUMP"
+          grep -q "org.bioforhumanity.bondsmith.package" <<< "$INFO_PLIST_DUMP"
           mkdir -p "$APP_PATH/Contents/Frameworks" "$APP_PATH/Contents/Resources"
+          cp target/release/bondsmith-mcp "$APP_PATH/Contents/MacOS/bondsmith-mcp"
+          chmod +x "$APP_PATH/Contents/MacOS/bondsmith-mcp"
           cp apps/desktop/src-tauri/libchem_rdkit/libchem_rdkit.dylib "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
           cp -R apps/desktop/src-tauri/release-res/styles "$APP_PATH/Contents/Resources/"
           cp -R apps/desktop/src-tauri/release-res/assets "$APP_PATH/Contents/Resources/"
@@ -200,8 +213,14 @@ jobs:
           codesign --force --deep --sign - "$APP_PATH"
           codesign --verify --deep --strict "$APP_PATH"
           # Verify standalone launch from /tmp with BONDSMITH_RDKIT_LIB unset
-          ABS_BIN="$(cd "$APP_PATH/Contents/MacOS" && pwd)/$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f | head -n 1)")"
+          ABS_BIN="$(cd "$APP_PATH/Contents/MacOS" && pwd)/$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f ! -name 'bondsmith-mcp' | head -n 1)")"
           (cd /tmp && env -u BONDSMITH_RDKIT_LIB "$ABS_BIN" --benchmark-startup)
+          # Verify bundled libchem_rdkit.dylib actually loads via bondsmith-mcp from /tmp with empty env
+          ABS_MCP="$(cd "$APP_PATH/Contents/MacOS" && pwd)/bondsmith-mcp"
+          MCP_OUT="$(cd /tmp && printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}\n' | env -i "$ABS_MCP")"
+          echo "$MCP_OUT"
+          grep -q "BSYNRYMUTXBXSQ-UHFFFAOYSA-N" <<< "$MCP_OUT"
+          grep -q '"isError":false' <<< "$MCP_OUT"
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "$STAGE_DIR"' EXIT
           cp -R "$APP_PATH" "$STAGE_DIR/"
@@ -215,11 +234,13 @@ jobs:
             "release-artifacts/BondSmith-macOS-${ARCH}.dmg"
           ls -lh release-artifacts/
 
-      - name: Build Windows x64 NSIS installer with bundled chem_rdkit.dll
+      - name: Build Windows x64 NSIS installer with bundled chem_rdkit.dll & bondsmith-mcp.exe
         if: runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --release -p bondsmith-ai --bin bondsmith-mcp
+          cp target/release/bondsmith-mcp.exe apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp.exe
           node - <<'NODE'
           const fs = require('node:fs');
           const conf = JSON.parse(fs.readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8'));
@@ -231,6 +252,7 @@ jobs:
             resources = { ...existing };
           }
           resources['libchem_rdkit/chem_rdkit.dll'] = 'chem_rdkit.dll';
+          resources['libchem_rdkit/bondsmith-mcp.exe'] = 'bondsmith-mcp.exe';
           resources['release-res/styles'] = 'styles';
           resources['release-res/assets'] = 'assets';
           resources['release-res/samples'] = 'samples';
@@ -240,19 +262,31 @@ jobs:
           );
           NODE
           (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles nsis --config src-tauri/tauri.release.win.json)
+          # Verify bundled chem_rdkit.dll actually loads via bondsmith-mcp.exe from an isolated /tmp directory
+          MCP_SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$MCP_SMOKE_DIR"' EXIT
+          cp apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp.exe "$MCP_SMOKE_DIR/"
+          cp apps/desktop/src-tauri/libchem_rdkit/chem_rdkit.dll "$MCP_SMOKE_DIR/"
+          MCP_OUT="$(cd /tmp && printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}\n' | env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" "$MCP_SMOKE_DIR/bondsmith-mcp.exe")"
+          echo "$MCP_OUT"
+          grep -q "BSYNRYMUTXBXSQ-UHFFFAOYSA-N" <<< "$MCP_OUT"
+          grep -q '"isError":false' <<< "$MCP_OUT"
           mkdir -p release-artifacts
           EXE=$(find apps/desktop/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*.exe' | head -n 1)
           test -f "$EXE"
           cp "$EXE" release-artifacts/BondSmith-Windows-x64-Setup.exe
           ls -lh release-artifacts/
 
-      - name: Build Linux x64 .deb & .AppImage with bundled libchem_rdkit.so
+      - name: Build Linux x64 .deb & .AppImage with bundled libchem_rdkit.so & bondsmith-mcp
         if: runner.os == 'Linux'
         shell: bash
         env:
           NO_STRIP: 'true'
         run: |
           set -euo pipefail
+          cargo build --release -p bondsmith-ai --bin bondsmith-mcp
+          cp target/release/bondsmith-mcp apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp
+          chmod +x apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp
           cat > apps/desktop/src-tauri/tauri.release.linux.json <<'EOF'
           {
             "bundle": {
@@ -264,12 +298,14 @@ jobs:
               "linux": {
                 "deb": {
                   "files": {
-                    "/usr/lib/libchem_rdkit.so": "libchem_rdkit/libchem_rdkit.so"
+                    "/usr/lib/libchem_rdkit.so": "libchem_rdkit/libchem_rdkit.so",
+                    "/usr/bin/bondsmith-mcp": "libchem_rdkit/bondsmith-mcp"
                   }
                 },
                 "appimage": {
                   "files": {
-                    "/usr/lib/libchem_rdkit.so": "libchem_rdkit/libchem_rdkit.so"
+                    "/usr/lib/libchem_rdkit.so": "libchem_rdkit/libchem_rdkit.so",
+                    "/usr/bin/bondsmith-mcp": "libchem_rdkit/bondsmith-mcp"
                   }
                 }
               }
@@ -284,6 +320,15 @@ jobs:
           test -f "$APPIMG"
           DEB_CONTENTS=$(dpkg-deb -c "$DEB")
           grep -q "usr/lib/libchem_rdkit.so" <<< "$DEB_CONTENTS"
+          grep -q "usr/bin/bondsmith-mcp" <<< "$DEB_CONTENTS"
+          # Verify bundled libchem_rdkit.so actually loads via extracted .deb usr/bin/bondsmith-mcp from /tmp
+          DEB_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$DEB_STAGE"' EXIT
+          dpkg-deb -x "$DEB" "$DEB_STAGE"
+          MCP_OUT="$(cd /tmp && printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}\n' | env -i "$DEB_STAGE/usr/bin/bondsmith-mcp")"
+          echo "$MCP_OUT"
+          grep -q "BSYNRYMUTXBXSQ-UHFFFAOYSA-N" <<< "$MCP_OUT"
+          grep -q '"isError":false' <<< "$MCP_OUT"
           cp "$DEB" release-artifacts/BondSmith-Linux-x64.deb
           cp "$APPIMG" release-artifacts/BondSmith-Linux-x64.AppImage
           ls -lh release-artifacts/
@@ -337,21 +382,23 @@ jobs:
           )
           cat final-release/SHA256SUMS.txt
 
-          cat <<'EOF' | sed "s|__TAG__|${TAG}|g" > /tmp/release-notes.md
+          cat <<'EOF' | sed -e "s|__TAG__|${TAG}|g" -e "s|__REPO__|${GITHUB_REPOSITORY}|g" > /tmp/release-notes.md
           ### Which installer should I download?
 
           | Platform | Download | First-Launch Notes |
           | :--- | :--- | :--- |
-          | **macOS (Apple Silicon M1–M4)** | [BondSmith-macOS-arm64.dmg](https://github.com/jameshyojaelee/BondSmith/releases/download/__TAG__/BondSmith-macOS-arm64.dmg) | Drag `BondSmith.app` to Applications. Ad-hoc signed build: on first launch allow once in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/BondSmith.app` |
-          | **macOS (Intel x64)** | [BondSmith-macOS-x64.dmg](https://github.com/jameshyojaelee/BondSmith/releases/download/__TAG__/BondSmith-macOS-x64.dmg) | Drag `BondSmith.app` to Applications (`xattr -cr /Applications/BondSmith.app` if Gatekeeper prompts) |
-          | **Windows (10 / 11 64-bit)** | [BondSmith-Windows-x64-Setup.exe](https://github.com/jameshyojaelee/BondSmith/releases/download/__TAG__/BondSmith-Windows-x64-Setup.exe) | Run installer (click **More info → Run anyway** if SmartScreen prompts) |
-          | **Ubuntu / Debian (x64)** | [BondSmith-Linux-x64.deb](https://github.com/jameshyojaelee/BondSmith/releases/download/__TAG__/BondSmith-Linux-x64.deb) | `sudo apt install ./BondSmith-Linux-x64.deb` (glibc 2.35+ / Ubuntu 22.04+) |
-          | **Linux Portable (x64)** | [BondSmith-Linux-x64.AppImage](https://github.com/jameshyojaelee/BondSmith/releases/download/__TAG__/BondSmith-Linux-x64.AppImage) | `chmod +x BondSmith-Linux-x64.AppImage && ./BondSmith-Linux-x64.AppImage` (pass `--appimage-extract-and-run` if FUSE is unavailable) |
+          | **macOS (Apple Silicon M1–M4)** | [BondSmith-macOS-arm64.dmg](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-macOS-arm64.dmg) | Drag `BondSmith.app` to Applications. Ad-hoc signed build: on first launch allow once in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/BondSmith.app` |
+          | **macOS (Intel x64)** | [BondSmith-macOS-x64.dmg](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-macOS-x64.dmg) | Drag `BondSmith.app` to Applications (`xattr -cr /Applications/BondSmith.app` if Gatekeeper prompts) |
+          | **Windows (10 / 11 64-bit)** | [BondSmith-Windows-x64-Setup.exe](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Windows-x64-Setup.exe) | Run installer (click **More info → Run anyway** if SmartScreen prompts) |
+          | **Ubuntu / Debian (x64)** | [BondSmith-Linux-x64.deb](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Linux-x64.deb) | `sudo apt install ./BondSmith-Linux-x64.deb` (glibc 2.35+ / Ubuntu 22.04+) |
+          | **Linux Portable (x64)** | [BondSmith-Linux-x64.AppImage](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Linux-x64.AppImage) | `chmod +x BondSmith-Linux-x64.AppImage && ./BondSmith-Linux-x64.AppImage` (pass `--appimage-extract-and-run` if FUSE is unavailable) |
 
           ### Highlights in `__TAG__`
-          - **Unified 100% MIT Local-First Studio:** Publication chemical structure CAD (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`) + 120fps pure-Rust `f64` Bruker 1D NMR spectroscopy in one native app.
-          - **Self-Contained Chemistry Bridge:** Ships with `libchem_rdkit` (RDKit 2026.03.6 + Schrödinger CoordGen + IUPAC InChI 1.07) pre-bundled inside every installer — zero Python, Conda, Java, or network dependencies.
-          - **Verified at Scale:** `6,589 / 6,589` PubChem molecules (`0` ink overlaps, exact mass `≤ 8.04e-10 Da`), `45 / 45` real CC0 BMRB Bruker 1D datasets (`L₂ ≤ 2.66e-13` vs `nmrglue`), and `SHA256SUMS.txt` included for every binary.
+          - **Publication Reaction-Scheme Artboard:** Multi-molecule reaction schemes, curved electron-pushing arrows, stoichiometry & reagent blocks, callout boxes, publication templates, and 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
+          - **Editable Vector SVG & PDF 1.4 Export:** Clean semantic vector output with embedded `SceneIR` metadata and bundled `OFL-1.1` fonts — ready for direct editing in FigSmith, Adobe Illustrator, or cross-platform Office documents.
+          - **BYO AI Subscriptions + Bundled `bondsmith-mcp`:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows alongside a bundled stdio `bondsmith-mcp` server exposing 9 chemistry/NMR tools and a loopback Live Canvas Bridge.
+          - **Pure-Rust `f64` Bruker 1D NMR Processing:** Zero vendor DLLs; reads `1H`/`13C`/`DEPT-135`, `DTYPA 0/1/2`, `DSPFVS 10–13`, and `baseopt` (`45 / 45` CC0 BMRB datasets, `L₂ ≤ 2.66e-13` vs `nmrglue`) alongside `6,589 / 6,589` verified PubChem layouts (`0` ink overlaps).
+          - **Self-Contained Bridge & SHA-256-Verified In-App Updater:** Pre-bundles `libchem_rdkit` (RDKit 2026.03.6 + Schrödinger CoordGen + IUPAC InChI 1.07) inside every installer, ships `SHA256SUMS.txt`, and verifies in-app updates with SHA-256.
           EOF
 
           gh release upload "$TAG" final-release/* --clobber

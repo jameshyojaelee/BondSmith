@@ -92,21 +92,25 @@ pub fn analyze_digital_filter_raw(
     let head_mag_0 = fid[0].norm();
 
     // Deterministic impulse guard:
-    // When parameters claim a digital group delay (resolved_grpdly > 0, e.g. DIGMOD=3 baseopt),
-    // yet the time-domain impulse is already at n <= 2 (and |x[0]| carries >50% of peak
-    // amplitude), hardware `baseopt` has already shifted the FID to t=0; do NOT double-shift!
-    let baseopt_already_shifted = digmod != 0
+    // Restrict strictly to Bruker `baseopt` (`DIGMOD == 3`): when `baseopt` claims a digital
+    // group delay (`resolved_grpdly` finite and > 0), yet the time-domain impulse is already at
+    // n <= 2 (and |x[0]| carries >50% of peak amplitude), hardware `baseopt` has already shifted
+    // the FID to t=0; do NOT double-shift! Non-`baseopt` (`DIGMOD == 1`) FIDs with a point-0 ADC
+    // glitch must never skip digital-filter removal.
+    let valid_grpdly = resolved_grpdly.is_finite() && resolved_grpdly > 0.0;
+    let baseopt_already_shifted = digmod == 3
         && !source_is_analog
-        && resolved_grpdly > 0.0
+        && valid_grpdly
         && impulse_peak_idx <= 2
         && impulse_peak_mag > 0.0
         && head_mag_0 > 0.5 * impulse_peak_mag;
 
-    let effective_grpdly = if digmod == 0 || source_is_analog || resolved_grpdly <= 0.0 || baseopt_already_shifted {
-        0.0
-    } else {
-        resolved_grpdly
-    };
+    let effective_grpdly =
+        if digmod == 0 || source_is_analog || !valid_grpdly || baseopt_already_shifted {
+            0.0
+        } else {
+            resolved_grpdly
+        };
 
     DigitalFilterDecision {
         resolved_grpdly,
@@ -131,7 +135,7 @@ pub fn remove_digital_filter_convdta(
     truncate: bool,
     fft: &mut FftCache,
 ) -> Vec<Complex64> {
-    if fid.is_empty() || effective_grpdly <= 0.0 {
+    if fid.is_empty() || !effective_grpdly.is_finite() || effective_grpdly <= 0.0 {
         return fid.to_vec();
     }
 
@@ -174,7 +178,7 @@ pub fn remove_digital_filter_convdta(
 /// Apply Mode B (TopSpin `efp`/`PKNL`) post-FFT group-delay phase `-2 * pi * g * k / SI`
 /// in-place on a Bruker-ordered spectrum (`k = 0` is highest ppm).
 pub fn apply_post_fft_group_delay_phase(spec: &mut [Complex64], effective_grpdly: f64) {
-    if spec.is_empty() || effective_grpdly == 0.0 {
+    if spec.is_empty() || !effective_grpdly.is_finite() || effective_grpdly == 0.0 {
         return;
     }
     let n = spec.len() as f64;

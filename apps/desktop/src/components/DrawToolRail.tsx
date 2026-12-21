@@ -1,8 +1,10 @@
 import React from "react";
 import type { DrawToolId } from "../canvas/DrawCanvas";
-import type { BondPreset, RingKind } from "../ipc/client";
+import type { ArrowKind, BondPreset, RingKind, ShapeTool, StampKind } from "../ipc/client";
 import {
+  ArrowIcon,
   BondIcon,
+  BracketsIcon,
   ChainIcon,
   CleanupIcon,
   CyclohexaneIcon,
@@ -12,6 +14,7 @@ import {
   RingsIcon,
   SelectIcon,
   SolidWedgeIcon,
+  StampIcon,
   TextAtomIcon,
 } from "./Icons";
 
@@ -19,6 +22,9 @@ export interface ToolSelection {
   readonly tool: DrawToolId;
   readonly bondPreset?: BondPreset;
   readonly ringKind?: RingKind;
+  readonly arrowKind?: ArrowKind;
+  readonly shapeTool?: ShapeTool;
+  readonly stampKind?: StampKind;
 }
 
 export interface DrawToolRailProps {
@@ -31,7 +37,7 @@ export interface DrawToolRailProps {
 
 const SATURATED: readonly RingKind[] = ["cyclohexane", "cyclopentane", "cyclobutane", "cyclopropane"];
 
-/** 10 real tools, zero dead buttons. */
+/** 13 real tools (molecule + scheme authoring), zero dead buttons. */
 export const DrawToolRail: React.FC<DrawToolRailProps> = ({
   activeTool,
   bondPreset,
@@ -107,11 +113,35 @@ export const DrawToolRail: React.FC<DrawToolRailProps> = ({
     },
     {
       key: "text",
-      label: "Text: click atom, type OH / NHBoc / CO2Me",
+      label: "Text: click canvas = rich caption · click atom = OH / NHBoc / CO2Me · ⇧-click = new atom",
       shortcut: "T or ↩ on atom",
       icon: <TextAtomIcon />,
       active: activeTool === "text",
       onClick: () => onSelectTool({ tool: "text" }),
+    },
+    {
+      key: "arrow",
+      label: "Reaction Arrow: drag start → end (15° snap) · double-click arrow = conditions",
+      shortcut: "E",
+      icon: <ArrowIcon />,
+      active: activeTool === "arrow",
+      onClick: () => onSelectTool({ tool: "arrow" }),
+    },
+    {
+      key: "shape",
+      label: "Frame: drag a callout box, header bar or arc bracket",
+      shortcut: "⇧T",
+      icon: <BracketsIcon />,
+      active: activeTool === "shape",
+      onClick: () => onSelectTool({ tool: "shape" }),
+    },
+    {
+      key: "stamp",
+      label: "Chemistry Stamp: [PC] cycle, hν, radical •, +, Δ (click canvas or an arrow)",
+      shortcut: "⇧E",
+      icon: <StampIcon />,
+      active: activeTool === "stamp",
+      onClick: () => onSelectTool({ tool: "stamp" }),
     },
     {
       key: "eraser",
@@ -155,8 +185,34 @@ export interface ToolOptionsBarProps {
   readonly activeTool: DrawToolId;
   readonly bondPreset: BondPreset;
   readonly ringKind: RingKind;
+  readonly arrowKind: ArrowKind;
+  readonly shapeTool: ShapeTool;
+  readonly stampKind: StampKind;
   readonly onSelectTool: (sel: ToolSelection) => void;
 }
+
+const ARROW_OPTIONS: ReadonlyArray<{ id: ArrowKind; label: string }> = [
+  { id: "straight", label: "Straight" },
+  { id: "block_wide", label: "Block" },
+  { id: "equilibrium", label: "Equilibrium" },
+  { id: "retrosynthetic", label: "Retro" },
+  { id: "curved_mechanism", label: "Curved" },
+  { id: "curved_byproduct", label: "Byproduct" },
+];
+
+const SHAPE_OPTIONS: ReadonlyArray<{ id: ShapeTool; label: string }> = [
+  { id: "callout_box", label: "Callout Box" },
+  { id: "header_bar", label: "Header Bar" },
+  { id: "arc_bracket", label: "Arc Bracket" },
+];
+
+const STAMP_OPTIONS: ReadonlyArray<{ id: StampKind; label: string; title: string }> = [
+  { id: "photo_cat_cycle", label: "[PC]", title: "Photocatalyst cycle" },
+  { id: "lightbulb_hv", label: "hν", title: "Light / lightbulb" },
+  { id: "radical_dot", label: "•", title: "Radical dot" },
+  { id: "plus_sign", label: "+", title: "Plus" },
+  { id: "delta_heat", label: "Δ", title: "Heat" },
+];
 
 const BOND_OPTIONS: ReadonlyArray<{ id: BondPreset; label: string }> = [
   { id: "single", label: "Single" },
@@ -176,12 +232,75 @@ const RING_OPTIONS: ReadonlyArray<{ id: RingKind; label: string }> = [
 
 const HINTS: Partial<Record<DrawToolId, string>> = {
   chain: "Drag from canvas or an atom · 15° snap · live carbon count",
-  text: "Click an atom (or hover + ↩) · OH · NH2 · NHBoc · CO2Me · CF3 · Ph · TMS · NO2",
+  text: "Click canvas = caption (**bold** *italic* CO_2 R^1 {#hex|colour}) · click atom = OH / NHBoc / CO2Me · ⇧-click = new atom",
   eraser: "Click an atom or bond · ⌘A then ⌫ clears everything",
 };
 
 /** Floating sub-selector pill for the active tool (sizes, bond orders, wedges, hints). */
-export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({ activeTool, bondPreset, ringKind, onSelectTool }) => {
+export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
+  activeTool,
+  bondPreset,
+  ringKind,
+  arrowKind,
+  shapeTool,
+  stampKind,
+  onSelectTool,
+}) => {
+  if (activeTool === "arrow") {
+    return (
+      <div className="tool-options" role="toolbar" aria-label="Arrow type">
+        {ARROW_OPTIONS.map((o) => (
+          <button
+            key={o.id}
+            type="button"
+            className={`tool-option ${arrowKind === o.id ? "is-active" : ""}`}
+            aria-pressed={arrowKind === o.id}
+            onClick={() => onSelectTool({ tool: "arrow", arrowKind: o.id })}
+          >
+            {o.label}
+          </button>
+        ))}
+        <span className="tool-options-hint">drag start → end · click = 3-bond arrow · double-click = conditions</span>
+      </div>
+    );
+  }
+  if (activeTool === "shape") {
+    return (
+      <div className="tool-options" role="toolbar" aria-label="Frame type">
+        {SHAPE_OPTIONS.map((o) => (
+          <button
+            key={o.id}
+            type="button"
+            className={`tool-option ${shapeTool === o.id ? "is-active" : ""}`}
+            aria-pressed={shapeTool === o.id}
+            onClick={() => onSelectTool({ tool: "shape", shapeTool: o.id })}
+          >
+            {o.label}
+          </button>
+        ))}
+        <span className="tool-options-hint">drag a rectangle · title badge in the Inspector</span>
+      </div>
+    );
+  }
+  if (activeTool === "stamp") {
+    return (
+      <div className="tool-options" role="toolbar" aria-label="Chemistry stamp">
+        {STAMP_OPTIONS.map((o) => (
+          <button
+            key={o.id}
+            type="button"
+            title={o.title}
+            className={`tool-option ${stampKind === o.id ? "is-active" : ""}`}
+            aria-pressed={stampKind === o.id}
+            onClick={() => onSelectTool({ tool: "stamp", stampKind: o.id })}
+          >
+            {o.label}
+          </button>
+        ))}
+        <span className="tool-options-hint">click canvas · click an arrow = stamp above it</span>
+      </div>
+    );
+  }
   if (activeTool === "bond") {
     return (
       <div className="tool-options" role="toolbar" aria-label="Bond type">
@@ -237,7 +356,7 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({ activeTool, bond
         >
           Lasso
         </button>
-        <span className="tool-options-hint">drag molecule to move · double-click = whole molecule · ⌘A · ⌫</span>
+        <span className="tool-options-hint">drag = move (smart guides) · ⌥-drag / ⌘D = duplicate · double-click = molecule · ⌘A · ⌫</span>
       </div>
     );
   }

@@ -27,6 +27,7 @@ pub fn scene_from_molecule_2d(mol: &Molecule2D, style: &JournalStyle) -> SceneGr
         sa.isotope = (atom.isotope > 0).then_some(atom.isotope);
         sa.formal_charge = atom.formal_charge.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
         sa.implicit_h = atom.num_hs.min(u32::from(u8::MAX)) as u8;
+        sa.radical_electrons = atom.num_radical_electrons.min(u32::from(u8::MAX)) as u8;
         sa.cip = atom.cip.as_ref().map(|c| String::from(c.clone()));
         graph.atoms.push(sa);
     }

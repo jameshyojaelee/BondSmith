@@ -1,5 +1,5 @@
 import RBush from "rbush";
-import type { DecodedHitEntry, HitKind } from "../ipc/wire";
+import { isSchemeHitKind, type DecodedHitEntry, type HitKind } from "../ipc/wire";
 
 interface HitBoxItem {
   minX: number;
@@ -29,12 +29,29 @@ export interface BondEnds {
   readonly y2: number;
 }
 
+/** One independently movable artboard unit (a connected molecule or one scheme object), display space. */
+export interface LayoutUnit {
+  readonly key: string;
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  /** Atom ids for molecule units (empty for scheme objects). */
+  readonly atoms: ReadonlySet<string>;
+  /** Scheme object id for object units (`null` for molecules). */
+  readonly objectId: string | null;
+}
+
 const PRIORITY: Record<HitKind, number> = {
-  atom: 4,
-  superatom: 3,
-  bond: 2,
-  anchor: 1,
-  label: 0,
+  atom: 6,
+  superatom: 5,
+  bond: 4,
+  stamp: 4,
+  arrow: 3,
+  textbox: 2,
+  label: 1,
+  // Framing shapes only catch clicks near their border, and lose to anything drawn inside them.
+  shape: 0,
 };
 
 /**
@@ -51,6 +68,7 @@ export class ReadOnlyHitCache {
   private readonly bondEnds = new Map<string, BondEnds>();
   private readonly superToAtom = new Map<string, string>();
   private readonly adjacency = new Map<string, string[]>();
+  private readonly objects = new Map<string, DecodedHitEntry>();
 
   public load(entries: readonly DecodedHitEntry[]): void {
     this.tree.clear();
@@ -58,12 +76,14 @@ export class ReadOnlyHitCache {
     this.bondEnds.clear();
     this.superToAtom.clear();
     this.adjacency.clear();
+    this.objects.clear();
 
     const items: HitBoxItem[] = [];
     for (const raw of entries) {
       const entry: DecodedHitEntry =
         raw.kind === "label" ? { ...raw, kind: "atom", auxX: 0, auxY: 0 } : raw;
       if (raw.kind === "atom") this.atoms.set(raw.id, raw);
+      if (isSchemeHitKind(raw.kind)) this.objects.set(raw.id, raw);
       items.push({ minX: entry.minX, minY: entry.minY, maxX: entry.maxX, maxY: entry.maxY, entry });
     }
     this.tree.load(items);
@@ -110,6 +130,54 @@ export class ReadOnlyHitCache {
     return this.bondEnds.get(id);
   }
 
+  /** Scheme object hit entry (`arr_*`, `txt_*`, `shp_*`, `stm_*`). */
+  public object(id: string): DecodedHitEntry | undefined {
+    return this.objects.get(id);
+  }
+
+  public allObjects(): IterableIterator<DecodedHitEntry> {
+    return this.objects.values();
+  }
+
+  /**
+   * Every movable unit on the artboard: connected molecules (AABB of atom anchors) and scheme
+   * objects (Rust-emitted AABBs). Used for live smart-alignment guides while dragging.
+   */
+  public layoutUnits(): LayoutUnit[] {
+    const units: LayoutUnit[] = [];
+    const seen = new Set<string>();
+    for (const id of this.atoms.keys()) {
+      if (seen.has(id)) continue;
+      const frag = this.fragmentOf(id).atoms;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const a of frag) {
+        seen.add(a);
+        const e = this.atoms.get(a);
+        if (!e) continue;
+        minX = Math.min(minX, e.anchorX);
+        minY = Math.min(minY, e.anchorY);
+        maxX = Math.max(maxX, e.anchorX);
+        maxY = Math.max(maxY, e.anchorY);
+      }
+      if (Number.isFinite(minX)) units.push({ key: `mol:${id}`, minX, minY, maxX, maxY, atoms: frag, objectId: null });
+    }
+    for (const o of this.objects.values()) {
+      units.push({
+        key: `obj:${o.id}`,
+        minX: o.minX,
+        minY: o.minY,
+        maxX: o.maxX,
+        maxY: o.maxY,
+        atoms: new Set(),
+        objectId: o.id,
+      });
+    }
+    return units;
+  }
+
   /** Maps `s_N` superatom ids to their attachment atom id (identity for atom ids). */
   public atomIdFor(id: string): string {
     return this.superToAtom.get(id) ?? id;
@@ -154,7 +222,34 @@ export class ReadOnlyHitCache {
       const prio = PRIORITY[entry.kind];
       let d2: number;
       const ends = entry.kind === "bond" ? this.bondEnds.get(entry.id) : undefined;
-      if (ends) {
+      if (entry.kind === "arrow") {
+        // Arrow convention: anchor = start, aux = end (AABB also covers its labels).
+        const vx = entry.auxX - entry.anchorX;
+        const vy = entry.auxY - entry.anchorY;
+        const len2 = Math.max(1e-9, vx * vx + vy * vy);
+        const t = Math.max(0, Math.min(1, ((xPt - entry.anchorX) * vx + (yPt - entry.anchorY) * vy) / len2));
+        const px = entry.anchorX + t * vx - xPt;
+        const py = entry.anchorY + t * vy - yPt;
+        d2 = px * px + py * py;
+      } else if (entry.kind === "shape") {
+        const height = entry.maxY - entry.minY;
+        const edge = Math.min(
+          Math.abs(xPt - entry.minX),
+          Math.abs(xPt - entry.maxX),
+          Math.abs(yPt - entry.minY),
+          Math.abs(yPt - entry.maxY),
+        );
+        const inside = xPt >= entry.minX && xPt <= entry.maxX && yPt >= entry.minY && yPt <= entry.maxY;
+        // Solid HeaderBar banners are compact filled strips (<= 28 pt tall): hit anywhere inside.
+        // Tall framing boxes (CalloutBox / ArcBracket) only catch clicks near their border.
+        if (inside && height <= 28) {
+          d2 = 0;
+        } else if (inside && edge > tolerancePt + 1.5) {
+          continue;
+        } else {
+          d2 = edge * edge;
+        }
+      } else if (ends) {
         // Distance to the bond SEGMENT (not its midpoint) so long bonds hover naturally.
         const vx = ends.x2 - ends.x1;
         const vy = ends.y2 - ends.y1;
@@ -196,8 +291,7 @@ export class ReadOnlyHitCache {
     if (
       mergeCandidate &&
       mergeCandidate.kind === "atom" &&
-      mergeCandidate.id !== anchorId &&
-      anchorId !== null
+      mergeCandidate.id !== anchorId
     ) {
       const angleDeg =
         (Math.atan2(mergeCandidate.anchorY - startY, mergeCandidate.anchorX - startX) * 180) / Math.PI;

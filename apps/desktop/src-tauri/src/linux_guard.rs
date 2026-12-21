@@ -149,11 +149,10 @@ pub fn evaluate_linux_guard(env: &GuardEnvironment) -> LinuxGraphicsGuardReport 
 }
 
 pub fn sentinel_file_path() -> Option<PathBuf> {
-    if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME") {
-        if !xdg_state.is_empty() {
+    if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME")
+        && !xdg_state.is_empty() {
             return Some(PathBuf::from(xdg_state).join("bondsmith").join("gpu_sentinel.json"));
         }
-    }
     std::env::var_os("HOME").map(|home| {
         PathBuf::from(home)
             .join(".local")
@@ -238,7 +237,10 @@ pub fn configure_linux_webkit_quirks() -> LinuxGraphicsGuardReport {
             }
         }
 
-        if let Some(path) = sentinel_path {
+        let skip_sentinel = std::env::args()
+            .any(|arg| arg == "--benchmark-startup" || arg == "--smoke-startup");
+
+        if !skip_sentinel && let Some(path) = sentinel_path {
             write_sentinel(
                 &path,
                 &CrashSentinel {

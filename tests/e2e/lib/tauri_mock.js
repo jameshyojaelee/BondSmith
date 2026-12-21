@@ -3,7 +3,7 @@
 // so `isTauriRuntime()` is true and the REAL compiled React + Canvas2D + rbush +
 // DemandScheduler frontend exercises its Tauri code paths.
 //
-// Binary commands return real ArrayBuffers in the BSDS / NMR1 wire formats
+// Binary commands return real ArrayBuffers in the BSDS v2 / NMR1 wire formats
 // (byte layout mirrors apps/desktop/src/ipc/wire.ts). Every invoke is logged to
 // window.__ipcLog; commands this mock does not know are logged to
 // window.__ipcUnmocked and resolve with a generic receipt.
@@ -28,9 +28,26 @@
   };
 
   // ---- Wire constants (mirror src/ipc/wire.ts) -----------------------------
-  const BSDS_MAGIC = 0x42534453, BSDS_VERSION = 1, BSDS_HEADER_BYTES = 48;
+  const BSDS_MAGIC = 0x42534453, BSDS_VERSION = 2, BSDS_HEADER_BYTES = 48;
   const NMR1_MAGIC = 0x4e4d5231, NMR1_VERSION = 1, NMR1_HEADER_BYTES = 32;
   const NMR1_FLAG_BASELINE_APPLIED = 1, NMR1_FLAG_AUTO_PHASED = 2, NMR1_FLAG_SOLVENT_REFERENCED = 4;
+
+  function hexToRgba(hex, alpha = 255) {
+    if (!hex || typeof hex !== 'string') return 0x000000ff;
+    const h = hex.trim().replace(/^#/, '');
+    if (h.length === 6) {
+      const rgb = parseInt(h, 16);
+      return (((rgb << 8) | (alpha & 0xff)) >>> 0);
+    }
+    if (h.length === 8) return (parseInt(h, 16) >>> 0);
+    if (h.length === 3) {
+      const r = parseInt(h[0] + h[0], 16);
+      const g = parseInt(h[1] + h[1], 16);
+      const b = parseInt(h[2] + h[2], 16);
+      return (((r << 24) | (g << 16) | (b << 8) | (alpha & 0xff)) >>> 0);
+    }
+    return 0x000000ff;
+  }
 
   function makeCompound(id, label, blank = false) {
     return {
@@ -43,10 +60,22 @@
       inchi_key: blank ? '' : 'BSYNRYMUTXBXSQ-UHFFFAOYSA-N',
       cleared: blank,
       mutations: [],
-      extraBonds: [], // { x1, y1, x2, y2, order, stereo }
+      extraBonds: [], // { x1, y1, x2, y2, order, stereo, color }
       erasedAtoms: new Set(),
       erasedBonds: new Set(),
       labels: new Map(), // atomId or 'pt:...' -> { x, y, text }
+      atomStyles: new Map(), // atomId -> { color, badge, radical_electrons, radical_lobe }
+      bondStyles: new Map(), // bondId -> { color, bold, dashed_highlight }
+      arrows: [], // { id, kind, x1, y1, x2, y2, color, above, below }
+      textBoxes: [], // { id, x, y, markup, font_size_pt, color, bg_fill_hex }
+      shapes: [], // { id, shape, x1, y1, x2, y2, title, stroke_hex, fill_hex }
+      stamps: [], // { id, kind, x, y, label, color, fill_hex }
+      ringFills: [], // { id, atom_ids, fill_hex, opacity }
+      nextArrId: 1,
+      nextTxtId: 1,
+      nextShpId: 1,
+      nextStmId: 1,
+      nextRfId: 1,
       offsetX: 0,
       offsetY: 0,
       flipX: 1,
@@ -69,6 +98,18 @@
       erasedAtoms: new Set(c.erasedAtoms),
       erasedBonds: new Set(c.erasedBonds),
       labels: new Map(Array.from(c.labels.entries()).map(([k, v]) => [k, { ...v }])),
+      atomStyles: new Map(Array.from(c.atomStyles.entries()).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))])),
+      bondStyles: new Map(Array.from(c.bondStyles.entries()).map(([k, v]) => [k, { ...v }])),
+      arrows: c.arrows.map((x) => ({ ...x })),
+      textBoxes: c.textBoxes.map((x) => ({ ...x })),
+      shapes: c.shapes.map((x) => ({ ...x })),
+      stamps: c.stamps.map((x) => ({ ...x })),
+      ringFills: c.ringFills.map((x) => ({ ...x, atom_ids: [...x.atom_ids] })),
+      nextArrId: c.nextArrId,
+      nextTxtId: c.nextTxtId,
+      nextShpId: c.nextShpId,
+      nextStmId: c.nextStmId,
+      nextRfId: c.nextRfId,
       offsetX: c.offsetX,
       offsetY: c.offsetY,
       flipX: c.flipX,
@@ -77,24 +118,32 @@
   }
 
   function restoreCompound(c, snap) {
-    Object.assign(c, {
-      smiles: snap.smiles,
-      formula: snap.formula,
-      ciaaw_mw: snap.ciaaw_mw,
-      codata_exact_mass: snap.codata_exact_mass,
-      inchi_key: snap.inchi_key,
-      cleared: snap.cleared,
-      mutations: [...snap.mutations],
-      extraBonds: snap.extraBonds.map((b) => ({ ...b })),
-      erasedAtoms: new Set(snap.erasedAtoms),
-      erasedBonds: new Set(snap.erasedBonds),
-      labels: new Map(Array.from(snap.labels.entries()).map(([k, v]) => [k, { ...v }])),
-      offsetX: snap.offsetX,
-      offsetY: snap.offsetY,
-      flipX: snap.flipX,
-      flipY: snap.flipY,
-    });
+    Object.assign(c, snapshotCompound(snap));
   }
+
+  const SCHEME_TEMPLATES = [
+    {
+      id: 'photoredox_ch',
+      label: 'Photoredox C–H',
+      citation: 'Li et al. (Ritter), Nat. Chem. 12, 56–62 (2020)',
+      doi: '10.1038/s41557-019-0353-3',
+      license_note: 'Original schematic',
+    },
+    {
+      id: 'skeletal_edit',
+      label: 'Skeletal Edit',
+      citation: 'Cheng et al. (Studer), Nat. Chem. 16, 741–748 (2024)',
+      doi: '10.1038/s41557-023-01428-2',
+      license_note: 'CC BY 4.0 · Original schematic',
+    },
+    {
+      id: 'radical_mech',
+      label: 'Radical Mech',
+      citation: 'Flügge et al. (Wagenknecht), JACS Au 6, 965–972 (2026)',
+      doi: '10.1021/jacsau.5c01407',
+      license_note: 'CC BY-NC-ND 4.0 · Original schematic',
+    },
+  ];
 
   const mock = {
     styleId: 'acs_journal_14_4pt',
@@ -104,6 +153,22 @@
     activeId: 'cmpd_001',
     nextCompoundNum: 2,
     nextDialogCancel: false,
+    copiedFragment: null,
+    aiSettings: {
+      active_provider: 'claude_cli',
+      anthropic_key_redacted: null,
+      anthropic_model: 'claude-sonnet-4-6',
+      openai_key_redacted: null,
+      openai_base_url: 'https://api.openai.com/v1',
+      openai_model: 'gpt-4o',
+      gemini_key_redacted: null,
+      gemini_model: 'gemini-2.5-pro',
+      ollama_base_url: 'http://127.0.0.1:11434',
+      ollama_model: 'llama3.2',
+      max_tool_rounds: 6,
+    },
+    liveBridgeEnabled: false,
+    liveBridgePort: null,
     spectra: null,
     listeners: new Map(), // eventId -> {event, handlerId}
     nextEventId: 1,
@@ -178,6 +243,86 @@
     };
   }
 
+  function buildSceneJson(c) {
+    const g = mock.lastGeom || { atoms: {}, bonds: {} };
+    const atoms = Object.entries(g.atoms || {}).map(([id, p]) => {
+      const st = c.atomStyles.get(id) || {};
+      const lbl = c.labels.get(id);
+      return {
+        id,
+        position: { x: p[0], y: -p[1] },
+        element: lbl ? lbl.text : id === 'a_8' || id === 'a_9' || id === 'a_10' || id === 'a_12' ? 'O' : 'C',
+        color: st.color ?? null,
+        radical_electrons: st.radical_electrons ?? 0,
+        radical_lobe: st.radical_lobe ?? null,
+        badge: st.badge ?? null,
+        label_override: lbl ? lbl.text : null,
+      };
+    });
+    const basePairs = [
+      ['b_1', 'a_1', 'a_2', 'double'], ['b_2', 'a_2', 'a_3', 'single'], ['b_3', 'a_3', 'a_4', 'double'],
+      ['b_4', 'a_4', 'a_5', 'single'], ['b_5', 'a_5', 'a_6', 'double'], ['b_6', 'a_6', 'a_1', 'single'],
+      ['b_7', 'a_3', 'a_7', 'single'], ['b_8', 'a_7', 'a_8', 'double'], ['b_9', 'a_7', 'a_9', 'single'],
+      ['b_10', 'a_2', 'a_10', 'single'], ['b_11', 'a_10', 'a_11', 'single'], ['b_12', 'a_11', 'a_12', 'double'],
+      ['b_13', 'a_11', 'a_13', 'single'],
+    ];
+    const bonds = c.cleared ? [] : basePairs
+      .filter(([id]) => !c.erasedBonds.has(id))
+      .map(([id, begin, end, order]) => {
+        const st = c.bondStyles.get(id) || {};
+        return {
+          id,
+          begin,
+          end,
+          order,
+          stereo: 'none',
+          color: st.color ?? null,
+          bold: Boolean(st.bold),
+          dashed_highlight: Boolean(st.dashed_highlight),
+        };
+      });
+    return {
+      atoms,
+      bonds,
+      arrows: c.arrows.map((a) => ({
+        id: a.id,
+        kind: a.kind,
+        start: { x: a.x1, y: -a.y1 },
+        end: { x: a.x2, y: -a.y2 },
+        control: null,
+        color: a.color ?? null,
+        fill_hex: a.fill_hex ?? null,
+        above_label: a.above ? { runs: [{ text: a.above }] } : null,
+        below_label: a.below ? { runs: [{ text: a.below }] } : null,
+      })),
+      text_boxes: c.textBoxes.map((t) => ({
+        id: t.id,
+        pos: { x: t.x, y: -t.y },
+        content: { runs: [{ text: t.markup }] },
+        font_size_pt: t.font_size_pt || 10,
+        bg_fill_hex: t.bg_fill_hex ?? null,
+      })),
+      shapes: c.shapes.map((s) => ({
+        id: s.id,
+        kind: s.shape === 'header_bar'
+          ? { kind: 'header_bar', min: { x: Math.min(s.x1, s.x2), y: -Math.max(s.y1, s.y2) }, max: { x: Math.max(s.x1, s.x2), y: -Math.min(s.y1, s.y2) }, fill_hex: s.fill_hex || '#0f1116', text: { runs: [{ text: s.title || 'Header' }] } }
+          : s.shape === 'arc_bracket'
+            ? { kind: 'arc_bracket', center: { x: (s.x1 + s.x2) / 2, y: -(s.y1 + s.y2) / 2 }, radius_pt: Math.max(12, Math.abs(s.x2 - s.x1) / 2), start_deg: -45, end_deg: 45, stroke_hex: s.stroke_hex || '#2563eb' }
+            : { kind: 'callout_box', min: { x: Math.min(s.x1, s.x2), y: -Math.max(s.y1, s.y2) }, max: { x: Math.max(s.x1, s.x2), y: -Math.min(s.y1, s.y2) }, stroke_hex: s.stroke_hex || '#c81e32', fill_hex: s.fill_hex ?? '#eff6ff', top_badge: s.title ? { runs: [{ text: s.title }] } : null },
+      })),
+      stamps: c.stamps.map((s) => ({
+        id: s.id,
+        kind: s.kind,
+        pos: { x: s.x, y: -s.y },
+        scale: 1,
+        color: s.color ?? '#c81e32',
+        fill_hex: s.fill_hex ?? null,
+        label: s.label ?? null,
+      })),
+      ring_fills: c.ringFills.map((rf) => ({ ...rf })),
+    };
+  }
+
   // ---- Callback registry (transformCallback) -------------------------------
   const callbacks = new Map();
   let nextCb = 1;
@@ -204,7 +349,16 @@
     return n;
   };
 
-  // ---- BSDS DisplayScene encoder (exact Rust/wire.ts parity) ----------------
+  function circlePoly(cx, cy, rad, n = 12) {
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const a = (i * 2 * Math.PI) / n;
+      pts.push(cx + rad * Math.cos(a), cy + rad * Math.sin(a));
+    }
+    return pts;
+  }
+
+  // ---- BSDS v2 DisplayScene encoder (exact Rust/wire.ts parity) ------------
   function buildBsds(styleId) {
     const c = activeCompound();
     const scale = styleScale(styleId);
@@ -214,7 +368,10 @@
     const ink = 0x000000ff, oxy = 0xc62828ff;
     const tx = (p) => [p[0] * c.flipX + c.offsetX, p[1] * c.flipY + c.offsetY];
 
+    const backdropPolys = []; // { colorRgba, pts: number[] }
+    const backdropLines = []; // [x1, y1, x2, y2, width, rgba, flags]
     const lines = [];
+    const polygons = [];
     const glyphs = [];
     const atoms = [];
     const bonds = [];
@@ -240,15 +397,46 @@
         if (c.erasedAtoms.has(id)) continue;
         const p = tx(rawPos);
         const override = c.labels.get(id);
+        const st = c.atomStyles.get(id) || {};
         const lbl = override ? override.text : defaultLabel;
         atoms.push([id, p]);
         byId.set(id, { p, label: lbl });
+        if (st.badge) {
+          backdropPolys.push({
+            colorRgba: hexToRgba(st.badge.fill_hex || '#10b981', 235),
+            pts: circlePoly(p[0], p[1], st.badge.radius_pt || 5.5, 14),
+          });
+          if (st.badge.label) {
+            glyphs.push({
+              x: p[0] - fpt * 0.4,
+              y: p[1] + fpt * 0.3,
+              text: st.badge.label,
+              color: hexToRgba(st.badge.label_color_hex || '#ffffff', 255),
+            });
+          }
+        }
         if (lbl) {
+          const gColor = st.color ? hexToRgba(st.color, 255) : lbl.includes('O') ? oxy : ink;
           glyphs.push({
             x: p[0] - fpt * 0.38,
             y: p[1] + fpt * 0.35,
             text: lbl,
-            color: lbl.includes('O') ? oxy : ink,
+            color: gColor,
+          });
+        }
+      }
+
+      // Translucent ring fills in backdropPolys
+      for (const rf of c.ringFills) {
+        const pts = [];
+        for (const aid of rf.atom_ids) {
+          const entry = byId.get(aid);
+          if (entry) pts.push(entry.p[0], entry.p[1]);
+        }
+        if (pts.length >= 6) {
+          backdropPolys.push({
+            colorRgba: hexToRgba(rf.fill_hex, Math.round((rf.opacity ?? 0.32) * 255)),
+            pts,
           });
         }
       }
@@ -274,6 +462,10 @@
         const a = byId.get(aId), b = byId.get(bId);
         if (!a || !b) continue;
         bonds.push([bid, a.p, b.p]);
+        const st = c.bondStyles.get(bid) || {};
+        const bCol = st.color ? hexToRgba(st.color, 255) : ink;
+        const bW = st.bold ? lw * 2.4 : lw;
+        const bFlags = st.dashed_highlight ? (1 << 8) : 0;
         const vx = b.p[0] - a.p[0], vy = b.p[1] - a.p[1];
         const len = Math.max(1e-4, Math.hypot(vx, vy));
         const ux = vx / len, uy = vy / len;
@@ -281,31 +473,32 @@
         const x1 = a.p[0] + ux * ta, y1 = a.p[1] + uy * ta;
         const x2 = b.p[0] - ux * tb, y2 = b.p[1] - uy * tb;
         if (order === 1) {
-          lines.push([x1, y1, x2, y2, lw, ink, 0]);
+          lines.push([x1, y1, x2, y2, bW, bCol, bFlags]);
         } else if (kind === 'ring') {
           const cx = c.offsetX, cy = c.offsetY;
-          lines.push([x1, y1, x2, y2, lw, ink, 0]);
-          lines.push([cx + (x1 - cx) * 0.8, cy + (y1 - cy) * 0.8, cx + (x2 - cx) * 0.8, cy + (y2 - cy) * 0.8, lw, ink, 0]);
+          lines.push([x1, y1, x2, y2, bW, bCol, bFlags]);
+          lines.push([cx + (x1 - cx) * 0.8, cy + (y1 - cy) * 0.8, cx + (x2 - cx) * 0.8, cy + (y2 - cy) * 0.8, bW, bCol, bFlags]);
         } else {
           const off = r * 0.09;
-          lines.push([x1 - uy * off, y1 + ux * off, x2 - uy * off, y2 + ux * off, lw, ink, 0]);
-          lines.push([x1 + uy * off, y1 - ux * off, x2 + uy * off, y2 - ux * off, lw, ink, 0]);
+          lines.push([x1 - uy * off, y1 + ux * off, x2 - uy * off, y2 + ux * off, bW, bCol, bFlags]);
+          lines.push([x1 + uy * off, y1 - ux * off, x2 + uy * off, y2 - ux * off, bW, bCol, bFlags]);
         }
       }
     }
 
-    // Extra bonds/rings/chains added via structured DrawOp or legacy draw_apply_action
+    // Extra bonds/rings/chains
     let nextAtomId = 20;
     let nextBondId = 20;
     for (const eb of c.extraBonds) {
       const p1 = [eb.x1 + c.offsetX, eb.y1 + c.offsetY];
       const p2 = [eb.x2 + c.offsetX, eb.y2 + c.offsetY];
-      lines.push([p1[0], p1[1], p2[0], p2[1], lw * (eb.stereo === 1 ? 2.2 : 1), ink, 0]);
+      const eCol = eb.color ? hexToRgba(eb.color, 255) : ink;
+      lines.push([p1[0], p1[1], p2[0], p2[1], lw * (eb.stereo === 1 ? 2.2 : 1), eCol, 0]);
       if (eb.order >= 2) {
         const vx = p2[0] - p1[0], vy = p2[1] - p1[1];
         const len = Math.max(1e-4, Math.hypot(vx, vy));
         const nx = (-vy / len) * r * 0.14, ny = (vx / len) * r * 0.14;
-        lines.push([p1[0] + nx, p1[1] + ny, p2[0] + nx, p2[1] + ny, lw, ink, 0]);
+        lines.push([p1[0] + nx, p1[1] + ny, p2[0] + nx, p2[1] + ny, lw, eCol, 0]);
       }
       atoms.push([`a_${nextAtomId++}`, p2]);
       bonds.push([`b_${nextBondId++}`, p1, p2]);
@@ -317,19 +510,85 @@
       glyphs.push({ x: lbl.x, y: lbl.y, text: lbl.text, color: ink });
     }
 
+    // v0.2 Scheme Shapes (backdrops painted behind bonds)
+    for (const s of c.shapes) {
+      const x1 = Math.min(s.x1, s.x2), x2 = Math.max(s.x1, s.x2);
+      const y1 = Math.min(s.y1, s.y2), y2 = Math.max(s.y1, s.y2);
+      const fillHex = s.fill_hex || (s.shape === 'header_bar' ? '#2563eb' : '#dbeafe');
+      const strokeHex = s.stroke_hex || '#c81e32';
+      backdropPolys.push({
+        colorRgba: hexToRgba(fillHex, s.shape === 'header_bar' ? 235 : 95),
+        pts: [x1, y1, x2, y1, x2, y2, x1, y2],
+      });
+      const stCol = hexToRgba(strokeHex, 255);
+      backdropLines.push([x1, y1, x2, y1, lw * 1.4, stCol, 0]);
+      backdropLines.push([x2, y1, x2, y2, lw * 1.4, stCol, 0]);
+      backdropLines.push([x2, y2, x1, y2, lw * 1.4, stCol, 0]);
+      backdropLines.push([x1, y2, x1, y1, lw * 1.4, stCol, 0]);
+      if (s.title) {
+        glyphs.push({ x: x1 + 6, y: y1 + fpt, text: s.title, color: s.shape === 'header_bar' ? 0xffffffff : stCol });
+      }
+    }
+
+    // v0.2 Scheme Arrows
+    for (const a of c.arrows) {
+      const col = a.color ? hexToRgba(a.color, 255) : ink;
+      lines.push([a.x1, a.y1, a.x2, a.y2, lw * 1.5, col, 0]);
+      const vx = a.x2 - a.x1, vy = a.y2 - a.y1;
+      const len = Math.max(1e-4, Math.hypot(vx, vy));
+      const ux = vx / len, uy = vy / len;
+      const hx = a.x2 - ux * 5.5, hy = a.y2 - uy * 5.5;
+      polygons.push({
+        colorRgba: col,
+        pts: [a.x2, a.y2, hx - uy * 2.4, hy + ux * 2.4, hx + uy * 2.4, hy - ux * 2.4],
+      });
+      if (a.above) glyphs.push({ x: (a.x1 + a.x2) / 2 - fpt * 1.4, y: (a.y1 + a.y2) / 2 - 7, text: a.above, color: col });
+      if (a.below) glyphs.push({ x: (a.x1 + a.x2) / 2 - fpt * 2.1, y: (a.y1 + a.y2) / 2 + 12, text: a.below, color: col });
+    }
+
+    // v0.2 Scheme TextBoxes
+    for (const t of c.textBoxes) {
+      if (t.bg_fill_hex) {
+        backdropPolys.push({
+          colorRgba: hexToRgba(t.bg_fill_hex, 200),
+          pts: [t.x - 16, t.y - 8, t.x + 16, t.y - 8, t.x + 16, t.y + 6, t.x - 16, t.y + 6],
+        });
+      }
+      glyphs.push({ x: t.x, y: t.y, text: t.markup, color: t.color ? hexToRgba(t.color, 255) : ink });
+    }
+
+    // v0.2 Scheme Stamps
+    for (const st of c.stamps) {
+      const col = hexToRgba(st.color || '#d97706', 255);
+      backdropPolys.push({
+        colorRgba: hexToRgba(st.fill_hex || '#fef3c7', 210),
+        pts: circlePoly(st.x, st.y, 6.5, 12),
+      });
+      glyphs.push({ x: st.x - 4, y: st.y + 3, text: st.label || (st.kind === 'lightbulb_hv' ? 'hν' : '[PC]'), color: col });
+    }
+
     mock.lastGeom = {
       styleId,
       atoms: Object.fromEntries(atoms),
       bonds: Object.fromEntries(bonds.map(([id, p1, p2]) => [id, [(p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2]])),
+      arrows: Object.fromEntries(c.arrows.map((a) => [a.id, [(a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2]])),
+      shapes: Object.fromEntries(c.shapes.map((s) => [s.id, [(s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2]])),
+      stamps: Object.fromEntries(c.stamps.map((s) => [s.id, [s.x, s.y]])),
+      textBoxes: Object.fromEntries(c.textBoxes.map((t) => [t.id, [t.x, t.y]])),
     };
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const [, p] of atoms) {
-      if (p[0] < minX) minX = p[0];
-      if (p[1] < minY) minY = p[1];
-      if (p[0] > maxX) maxX = p[0];
-      if (p[1] > maxY) maxY = p[1];
-    }
+    const extend = (x, y) => {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    };
+    for (const [, p] of atoms) extend(p[0], p[1]);
+    for (const a of c.arrows) { extend(a.x1, a.y1); extend(a.x2, a.y2); }
+    for (const s of c.shapes) { extend(s.x1, s.y1); extend(s.x2, s.y2); }
+    for (const st of c.stamps) extend(st.x, st.y);
+    for (const t of c.textBoxes) extend(t.x, t.y);
     if (!Number.isFinite(minX)) {
       minX = -20; minY = -20; maxX = 20; maxY = 20;
     } else {
@@ -353,7 +612,6 @@
       hits.push({ kind: 0, span: intern(id), minX: p[0] - pad, minY: p[1] - pad, maxX: p[0] + pad, maxY: p[1] + pad, ax: p[0], ay: p[1], auxX: 0, auxY: 0 });
     }
     for (const [id, p1, p2] of bonds) {
-      // Exact Rust compile_scene convention: anchor = midpoint, aux = absolute END point.
       hits.push({
         kind: 1, span: intern(id),
         minX: Math.min(p1[0], p2[0]) - 2.6, minY: Math.min(p1[1], p2[1]) - 2.6,
@@ -361,14 +619,54 @@
         ax: 0.5 * (p1[0] + p2[0]), ay: 0.5 * (p1[1] + p2[1]), auxX: p2[0], auxY: p2[1],
       });
     }
-    const pad4 = (n) => (n + 3) & ~3;
-    const total = BSDS_HEADER_BYTES + lines.length * 28 + glyphs.length * 32 + hits.length * 44 + pad4(strLen);
+    for (const a of c.arrows) {
+      hits.push({
+        kind: 4, span: intern(a.id),
+        minX: Math.min(a.x1, a.x2) - 4, minY: Math.min(a.y1, a.y2) - 4,
+        maxX: Math.max(a.x1, a.x2) + 4, maxY: Math.max(a.y1, a.y2) + 4,
+        ax: 0.5 * (a.x1 + a.x2), ay: 0.5 * (a.y1 + a.y2), auxX: a.x2, auxY: a.y2,
+      });
+    }
+    for (const t of c.textBoxes) {
+      hits.push({
+        kind: 5, span: intern(t.id),
+        minX: t.x - 16, minY: t.y - 8, maxX: t.x + 16, maxY: t.y + 8,
+        ax: t.x, ay: t.y, auxX: 0, auxY: 0,
+      });
+    }
+    for (const s of c.shapes) {
+      hits.push({
+        kind: 6, span: intern(s.id),
+        minX: Math.min(s.x1, s.x2), minY: Math.min(s.y1, s.y2),
+        maxX: Math.max(s.x1, s.x2), maxY: Math.max(s.y1, s.y2),
+        ax: 0.5 * (s.x1 + s.x2), ay: 0.5 * (s.y1 + s.y2), auxX: 0, auxY: 0,
+      });
+    }
+    for (const st of c.stamps) {
+      hits.push({
+        kind: 7, span: intern(st.id),
+        minX: st.x - 8, minY: st.y - 8, maxX: st.x + 8, maxY: st.y + 8,
+        ax: st.x, ay: st.y, auxX: 0, auxY: 0,
+      });
+    }
+
+    const polyBytes = (list) => list.reduce((acc, p) => acc + 8 + p.pts.length * 4, 0);
+    const total =
+      BSDS_HEADER_BYTES +
+      lines.length * 28 +
+      polyBytes(polygons) +
+      glyphs.length * 32 +
+      hits.length * 44 +
+      strLen +
+      4 + polyBytes(backdropPolys) +
+      4 + backdropLines.length * 28;
+
     const buf = new ArrayBuffer(total);
     const v = new DataView(buf);
     v.setUint32(0, BSDS_MAGIC, true);
     v.setUint32(4, BSDS_VERSION, true);
     v.setUint32(8, lines.length, true);
-    v.setUint32(12, 0, true);
+    v.setUint32(12, polygons.length, true);
     v.setUint32(16, glyphs.length, true);
     v.setUint32(20, hits.length, true);
     v.setUint32(24, strLen, true);
@@ -378,11 +676,21 @@
     v.setFloat32(40, maxX, true);
     v.setFloat32(44, maxY, true);
     let off = BSDS_HEADER_BYTES;
+
     for (const l of lines) {
       for (let k = 0; k < 5; k++) v.setFloat32(off + k * 4, l[k], true);
       v.setUint32(off + 20, l[5], true);
       v.setUint32(off + 24, l[6], true);
       off += 28;
+    }
+    for (const poly of polygons) {
+      v.setUint32(off, poly.pts.length / 2, true);
+      v.setUint32(off + 4, poly.colorRgba, true);
+      off += 8;
+      for (const coord of poly.pts) {
+        v.setFloat32(off, coord, true);
+        off += 4;
+      }
     }
     glyphs.forEach((g, i) => {
       v.setFloat32(off, g.x, true);
@@ -407,6 +715,28 @@
     for (const ch of chunks) {
       out.set(ch, pos);
       pos += ch.length;
+    }
+    off += strLen;
+
+    // v2 trailer: backdrop polygons + backdrop lines
+    v.setUint32(off, backdropPolys.length, true);
+    off += 4;
+    for (const poly of backdropPolys) {
+      v.setUint32(off, poly.pts.length / 2, true);
+      v.setUint32(off + 4, poly.colorRgba, true);
+      off += 8;
+      for (const coord of poly.pts) {
+        v.setFloat32(off, coord, true);
+        off += 4;
+      }
+    }
+    v.setUint32(off, backdropLines.length, true);
+    off += 4;
+    for (const l of backdropLines) {
+      for (let k = 0; k < 5; k++) v.setFloat32(off + k * 4, l[k], true);
+      v.setUint32(off + 20, l[5], true);
+      v.setUint32(off + 24, l[6], true);
+      off += 28;
     }
     return buf;
   }
@@ -438,6 +768,7 @@
     const removed = [];
     const newAtoms = [];
     const removedAtoms = [];
+    let created = null;
     let message = `Applied ${kind}`;
 
     if (mutate) {
@@ -453,6 +784,11 @@
         c.erasedAtoms.clear();
         c.erasedBonds.clear();
         c.labels.clear();
+        c.arrows = [];
+        c.textBoxes = [];
+        c.shapes = [];
+        c.stamps = [];
+        c.ringFills = [];
         c.smiles = '';
         c.formula = '';
       }
@@ -522,16 +858,21 @@
       message = `Erased ${op.bond_id}`;
       if (mutate && op.bond_id) c.erasedBonds.add(op.bond_id);
     } else if (kind === 'delete_selection') {
-      message = `Deleted ${(op.atom_ids || []).length} atoms`;
+      message = `Deleted selection`;
       if (mutate) {
         for (const id of op.atom_ids || []) c.erasedAtoms.add(id);
         for (const id of op.bond_ids || []) c.erasedBonds.add(id);
+        if (op.arrow_ids?.length) c.arrows = c.arrows.filter((a) => !op.arrow_ids.includes(a.id));
+        if (op.text_ids?.length) c.textBoxes = c.textBoxes.filter((t) => !op.text_ids.includes(t.id));
+        if (op.shape_ids?.length) c.shapes = c.shapes.filter((s) => !op.shape_ids.includes(s.id));
+        if (op.stamp_ids?.length) c.stamps = c.stamps.filter((s) => !op.stamp_ids.includes(s.id));
       }
-    } else if (kind === 'move_atoms') {
-      message = `Moved ${(op.atom_ids || []).length} atoms`;
+    } else if (kind === 'move_atoms' || kind === 'move_selection') {
+      message = `Moved selection`;
       if (mutate) {
         c.offsetX += op.dx || 0;
         c.offsetY += op.dy || 0;
+        for (const a of c.arrows) { a.x1 += op.dx || 0; a.y1 += op.dy || 0; a.x2 += op.dx || 0; a.y2 += op.dy || 0; }
       }
     } else if (kind === 'set_label') {
       const key = op.atom_id || `pt:${Math.round(op.x ?? 0)}:${Math.round(op.y ?? 0)}`;
@@ -544,12 +885,98 @@
         if (op.horizontal) c.flipX *= -1;
         else c.flipY *= -1;
       }
+    } else if (kind === 'add_arrow') {
+      const id = `arr_${c.nextArrId}`;
+      added.push({ x1: op.x1 ?? 0, y1: op.y1 ?? 0, x2: op.x2 ?? 42, y2: op.y2 ?? 0, order: 1, stereo: 0 });
+      message = `Added ${op.kind || 'straight'} arrow`;
+      if (mutate) {
+        c.nextArrId++;
+        c.arrows.push({ id, kind: op.kind || 'straight', x1: op.x1 ?? 0, y1: op.y1 ?? 0, x2: op.x2 ?? 42, y2: op.y2 ?? 0, color: '#0f1116', above: op.above ?? null, below: op.below ?? null });
+        created = { arrow_ids: [id] };
+      }
+    } else if (kind === 'add_text_box') {
+      const id = `txt_${c.nextTxtId}`;
+      message = `Added text box`;
+      if (mutate) {
+        c.nextTxtId++;
+        c.textBoxes.push({ id, x: op.x ?? 0, y: op.y ?? 0, markup: op.markup || 'Label', font_size_pt: op.font_size_pt || 10, color: null, bg_fill_hex: null });
+        created = { text_ids: [id] };
+      }
+    } else if (kind === 'add_shape') {
+      const id = `shp_${c.nextShpId}`;
+      message = `Added ${op.shape || 'callout_box'}`;
+      if (mutate) {
+        c.nextShpId++;
+        c.shapes.push({ id, shape: op.shape || 'callout_box', x1: op.x1 ?? -20, y1: op.y1 ?? -20, x2: op.x2 ?? 60, y2: op.y2 ?? 40, title: op.title ?? null, stroke_hex: '#c81e32', fill_hex: op.shape === 'header_bar' ? '#2563eb' : '#dbeafe' });
+        created = { shape_ids: [id] };
+      }
+    } else if (kind === 'add_stamp') {
+      const id = `stm_${c.nextStmId}`;
+      message = `Added ${op.kind || 'photo_cat_cycle'} stamp`;
+      if (mutate) {
+        c.nextStmId++;
+        c.stamps.push({ id, kind: op.kind || 'photo_cat_cycle', x: op.x ?? 0, y: op.y ?? 0, label: null, color: '#d97706', fill_hex: '#fef3c7' });
+        created = { stamp_ids: [id] };
+      }
+    } else if (kind === 'set_style') {
+      const sel = op.selection || {};
+      const patch = op.patch || {};
+      message = 'Updated style';
+      if (mutate) {
+        for (const aid of sel.atom_ids || []) {
+          const cur = c.atomStyles.get(aid) || {};
+          if (patch.color !== undefined) cur.color = patch.color || null;
+          if (patch.radical !== undefined) cur.radical_electrons = patch.radical ? 1 : 0;
+          if (patch.radical_lobe) cur.radical_lobe = patch.radical_lobe;
+          if (patch.clear_radical_lobe) cur.radical_lobe = null;
+          if (patch.badge) cur.badge = patch.badge;
+          if (patch.clear_badge) cur.badge = null;
+          c.atomStyles.set(aid, cur);
+        }
+        for (const bid of sel.bond_ids || []) {
+          const cur = c.bondStyles.get(bid) || {};
+          if (patch.color !== undefined) cur.color = patch.color || null;
+          if (patch.bold !== undefined) cur.bold = Boolean(patch.bold);
+          if (patch.dashed !== undefined) cur.dashed_highlight = Boolean(patch.dashed);
+          c.bondStyles.set(bid, cur);
+        }
+        for (const id of sel.arrow_ids || []) {
+          const a = c.arrows.find((x) => x.id === id);
+          if (a) {
+            if (patch.color !== undefined) a.color = patch.color || null;
+            if (patch.arrow_kind) a.kind = patch.arrow_kind;
+            if (patch.above !== undefined) a.above = patch.above || null;
+            if (patch.below !== undefined) a.below = patch.below || null;
+          }
+        }
+      }
+    } else if (kind === 'shade_ring') {
+      const id = `rf_${c.nextRfId}`;
+      message = `Shaded ring ${op.fill_hex}`;
+      if (mutate) {
+        const existingIdx = c.ringFills.findIndex((x) => x.fill_hex === op.fill_hex);
+        if (existingIdx >= 0) {
+          c.ringFills.splice(existingIdx, 1);
+        } else {
+          c.nextRfId++;
+          c.ringFills.push({ id, atom_ids: ['a_1', 'a_2', 'a_3', 'a_4', 'a_5', 'a_6'], fill_hex: op.fill_hex || '#ede9fe', opacity: 0.45 });
+        }
+      }
+    } else if (kind === 'duplicate_selection' || kind === 'paste_fragment') {
+      message = kind === 'duplicate_selection' ? 'Duplicated selection' : 'Pasted fragment';
+      if (mutate) {
+        const dx = op.dx || 18, dy = op.dy || 12;
+        c.extraBonds.push({ x1: dx, y1: dy, x2: dx + r, y2: dy, order: 1, stereo: 0 });
+      }
+    } else if (kind === 'align_selection') {
+      message = `Aligned (${op.mode || 'center_y'})`;
+      if (mutate) {
+        for (const a of c.arrows) { a.y1 = 0; a.y2 = 0; }
+      }
     }
 
-    if (mutate) {
-      c.mutations.push(kind);
-    }
-    return { added, removed, new_atoms: newAtoms, removed_atoms: removedAtoms, message };
+    if (mutate) c.mutations.push(kind);
+    return { added, removed, new_atoms: newAtoms, removed_atoms: removedAtoms, message, created };
   }
 
   // ---- NMR1 min-max envelope encoder (port of buildPreviewNmr1Buffer) ------
@@ -558,7 +985,7 @@
     const buf = new ArrayBuffer(NMR1_HEADER_BYTES + numBins * 8);
     const v = new DataView(buf);
     const out = new Float32Array(buf, NMR1_HEADER_BYTES, numBins * 2);
-    const refShift = req.solvent_ref_ppm - 7.26;
+    const refShift = (req.solvent_ref_ppm ?? 7.26) - 7.26;
     const peaks = [[11.35, 0.22, 0.065], [8.11, 0.42, 0.008], [8.09, 0.42, 0.008], [7.63, 0.24, 0.008], [7.61, 0.46, 0.008],
       [7.59, 0.24, 0.008], [7.36, 0.25, 0.008], [7.34, 0.48, 0.008], [7.32, 0.25, 0.008], [7.26, 0.58, 0.004],
       [7.14, 0.41, 0.008], [7.12, 0.41, 0.008], [2.35, 1.0, 0.006], [1.56, 0.16, 0.015]];
@@ -588,7 +1015,7 @@
       if (bMin < yMin) yMin = bMin;
       if (bMax > yMax) yMax = bMax;
     }
-    let flags = NMR1_FLAG_SOLVENT_REFERENCED;
+    let flags = req.solvent_ref_ppm != null ? NMR1_FLAG_SOLVENT_REFERENCED : 0;
     if (req.arpls_enabled) flags |= NMR1_FLAG_BASELINE_APPLIED;
     if (Math.abs(req.ph0_deg) < 1e-3 && Math.abs(req.ph1_deg) < 1e-3) flags |= NMR1_FLAG_AUTO_PHASED;
     v.setUint32(0, NMR1_MAGIC, true);
@@ -603,9 +1030,11 @@
   }
 
   const receipt = (message) => ({ ok: true, message, elapsed_ms: 0.25 });
-  const editReceipt = (c, message) => {
+  const editReceipt = (c, message, created = null) => {
     const counts = compoundAtomBondCounts(c);
-    return { ok: true, message, elapsed_ms: 0.35, atoms: counts.atoms, bonds: counts.bonds, properties: compoundProps(c) };
+    const out = { ok: true, message, elapsed_ms: 0.35, atoms: counts.atoms, bonds: counts.bonds, properties: compoundProps(c) };
+    if (created) out.created = created;
+    return out;
   };
 
   const spectraDto = (folderPath) => ({
@@ -639,7 +1068,7 @@
 
   const handlers = {
     get_runtime_status: () => ({
-      app_name: 'BondSmith', version: '0.1.0-e2e', promotion_status: 'native_mac_os26_plus', low_power_mode: false, rdkit_ready: true,
+      app_name: 'BondSmith', version: '0.2.0-e2e', promotion_status: 'native_mac_os26_plus', low_power_mode: false, rdkit_ready: true,
       linux_guard: { platform: 'macos', effective_mode: 'auto', crash_sentinel_stepped_down: false, notice: null },
     }),
     list_dev_bmrb_fixtures: () => [
@@ -649,6 +1078,7 @@
       { id: 'bmse000427_DEPT135', label: 'bmse000427 · DEPT-135 (WingSymmetry)', path: 'tests/oracle/fixtures/bmrb/bmse000427_DEPT135' },
     ],
     draw_get_scene_binary: (a) => buildBsds(a.styleId || mock.styleId),
+    draw_get_scene_json: () => buildSceneJson(activeCompound()),
     draw_set_style: (a) => {
       mock.styleId = a.styleId;
       return receipt(`Style switched to ${a.styleId}`);
@@ -731,11 +1161,12 @@
     draw_apply_edit: (a) => {
       const c = activeCompound();
       const res = applyStructuredEdit(c, a.op, true);
-      return editReceipt(c, res.message);
+      return editReceipt(c, res.message, res.created);
     },
     draw_preview_edit: (a) => {
       const c = activeCompound();
-      return applyStructuredEdit(c, a.op, false);
+      const res = applyStructuredEdit(c, a.op, false);
+      return { added: res.added, removed: res.removed, new_atoms: res.new_atoms, removed_atoms: res.removed_atoms, message: res.message };
     },
     draw_refresh_properties: () => compoundProps(activeCompound()),
     clipboard_copy: (a) => {
@@ -744,6 +1175,137 @@
         throw new Error('Canvas is empty: nothing to copy');
       }
       return receipt(`Clipboard profile ${a.profile} written`);
+    },
+
+    // ---- Scheme commands ---------------------------------------------------
+    scheme_list_templates: () => SCHEME_TEMPLATES,
+    scheme_insert_template: (a) => {
+      const tmpl = SCHEME_TEMPLATES.find((t) => t.id === a.templateId) || SCHEME_TEMPLATES[0];
+      const num = mock.nextCompoundNum++;
+      const id = `cmpd_${String(num).padStart(3, '0')}`;
+      const c = makeCompound(id, `${tmpl.label} Scheme`, false);
+      c.shapes.push({ id: 'shp_1', shape: 'callout_box', x1: -28, y1: -50, x2: 158, y2: 52, title: tmpl.label, stroke_hex: '#c81e32', fill_hex: '#dbeafe' });
+      c.arrows.push({ id: 'arr_1', kind: 'straight', x1: 54, y1: 2, x2: 112, y2: 2, color: '#2563eb', above: 'Ir(ppy)3', below: 'MeCN, 450 nm' });
+      c.stamps.push({ id: 'stm_1', kind: 'lightbulb_hv', x: 83, y: -27, label: 'hν', color: '#d97706', fill_hex: '#fef3c7' });
+      c.ringFills.push({ id: 'rf_1', atom_ids: ['a_1', 'a_2', 'a_3', 'a_4', 'a_5', 'a_6'], fill_hex: '#ede9fe', opacity: 0.45 });
+      c.atomStyles.set('a_1', { color: '#7c3aed', badge: { radius_pt: 5.5, fill_hex: '#10b981', label: 'PG', label_color_hex: '#ffffff' } });
+      c.textBoxes.push({ id: 'txt_1', x: 118, y: 6, markup: '94%', font_size_pt: 10, color: '#0f766e', bg_fill_hex: null });
+      c.nextArrId = 2; c.nextShpId = 2; c.nextStmId = 2; c.nextRfId = 2; c.nextTxtId = 2;
+      mock.compounds.push(c);
+      mock.activeId = id;
+      return buildStudyState(`Inserted ${tmpl.label} template`);
+    },
+    scheme_align: (a) => {
+      const c = activeCompound();
+      const res = applyStructuredEdit(c, { op: 'align_selection', selection: a.selection, mode: a.mode }, true);
+      return editReceipt(c, res.message);
+    },
+    scheme_copy_selection: (a) => {
+      mock.copiedFragment = a.selection || {};
+      return receipt('Copied selection fragment');
+    },
+
+    // ---- BYO AI, MCP Hub & Auto-Update commands ----------------------------
+    ai_detect_providers: () => ({
+      settings: { ...mock.aiSettings },
+      providers: [
+        { kind: 'claude_cli', name: 'Claude Subscription CLI', available: true, mode: 'subscription_cli', detail: 'Local claude CLI detected', models: [] },
+        { kind: 'codex_cli', name: 'ChatGPT / Codex CLI', available: false, mode: 'subscription_cli', detail: 'codex CLI not found', models: [] },
+        { kind: 'gemini_cli', name: 'Gemini CLI', available: false, mode: 'subscription_cli', detail: 'gemini CLI not found', models: [] },
+        { kind: 'ollama_local', name: 'Ollama (Local Offline)', available: true, mode: 'local_server', detail: '127.0.0.1:11434 (2 models)', models: ['llama3.2', 'qwen2.5'] },
+        { kind: 'anthropic_api', name: 'Anthropic API', available: Boolean(mock.aiSettings.anthropic_key_redacted), mode: 'api_key', detail: 'Your own API key, direct HTTPS', models: ['claude-sonnet-4-6'] },
+        { kind: 'open_ai_compatible_api', name: 'OpenAI / OpenRouter / Custom', available: Boolean(mock.aiSettings.openai_key_redacted), mode: 'api_key', detail: 'Any OpenAI-compatible endpoint', models: ['gpt-4o'] },
+        { kind: 'gemini_api', name: 'Google Gemini API', available: Boolean(mock.aiSettings.gemini_key_redacted), mode: 'api_key', detail: 'Your own API key, direct HTTPS', models: ['gemini-2.5-pro'] },
+      ],
+      settings_note: null,
+    }),
+    ai_save_settings: (a) => {
+      const r = a.req || a || {};
+      const p = r.provider || mock.aiSettings.active_provider;
+      mock.aiSettings.active_provider = p;
+      const redact = (k) => (k ? `****${String(k).slice(-4)}` : null);
+      if (p === 'anthropic_api') {
+        if (r.model) mock.aiSettings.anthropic_model = r.model;
+        if (r.api_key) mock.aiSettings.anthropic_key_redacted = redact(r.api_key);
+        else if (r.clear_api_key) mock.aiSettings.anthropic_key_redacted = null;
+      } else if (p === 'open_ai_compatible_api') {
+        if (r.model) mock.aiSettings.openai_model = r.model;
+        if (r.base_url) mock.aiSettings.openai_base_url = r.base_url;
+        if (r.api_key) mock.aiSettings.openai_key_redacted = redact(r.api_key);
+        else if (r.clear_api_key) mock.aiSettings.openai_key_redacted = null;
+      } else if (p === 'gemini_api') {
+        if (r.model) mock.aiSettings.gemini_model = r.model;
+        if (r.api_key) mock.aiSettings.gemini_key_redacted = redact(r.api_key);
+        else if (r.clear_api_key) mock.aiSettings.gemini_key_redacted = null;
+      } else if (p === 'ollama_local') {
+        if (r.model) mock.aiSettings.ollama_model = r.model;
+        if (r.base_url) mock.aiSettings.ollama_base_url = r.base_url;
+      }
+      return { ...mock.aiSettings };
+    },
+    ai_chat: (a) => {
+      const r = a.req || a || {};
+      void r.prompt;
+      const c = activeCompound();
+      applyStructuredEdit(c, { op: 'stamp_ring', ring: 'benzene', x: 136, y: 2 }, true);
+      applyStructuredEdit(c, { op: 'add_stamp', kind: 'radical_dot', x: 136, y: -24 }, true);
+      return {
+        assistant_text: 'Built the requested photoredox reaction scheme on the canvas.',
+        tool_calls: [{ name: 'build_reaction_scheme', summary: 'Added product ring, catalytic arrow, and callout frame', ok: true }],
+        scene_changed: true,
+        provider_label: 'Claude Subscription CLI',
+        model: 'default',
+        scene_note: null,
+      };
+    },
+    mcp_get_hub_info: () => ({
+      binary_path: '/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp',
+      binary_found: true,
+      live_bridge_enabled: mock.liveBridgeEnabled,
+      live_bridge_port: mock.liveBridgePort,
+      snippets: [
+        { client: 'claude_desktop', display_name: 'Claude Desktop', format: 'json', config_path_hint: '~/Library/Application Support/Claude/claude_desktop_config.json', snippet: '{ "mcpServers": { "bondsmith": { "command": "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp" } } }' },
+        { client: 'claude_code', display_name: 'Claude Code', format: 'shell', config_path_hint: 'Run in terminal', snippet: 'claude mcp add bondsmith -- /Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp' },
+        { client: 'cursor', display_name: 'Cursor', format: 'json', config_path_hint: '~/.cursor/mcp.json', snippet: '{ "mcpServers": { "bondsmith": { "command": "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp" } } }' },
+        { client: 'open_ai_codex', display_name: 'OpenAI Codex', format: 'toml', config_path_hint: '~/.codex/config.toml', snippet: '[mcp_servers.bondsmith]\ncommand = "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp"' },
+        { client: 'gemini_cli', display_name: 'Gemini CLI', format: 'json', config_path_hint: '~/.gemini/settings.json', snippet: '{ "mcpServers": { "bondsmith": { "command": "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp" } } }' },
+        { client: 'vs_code_windsurf', display_name: 'VS Code', format: 'json', config_path_hint: '.vscode/mcp.json', snippet: '{ "servers": { "bondsmith": { "command": "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp" } } }' },
+        { client: 'windsurf', display_name: 'Windsurf', format: 'json', config_path_hint: '~/.codeium/windsurf/mcp_config.json', snippet: '{ "mcpServers": { "bondsmith": { "command": "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp" } } }' },
+      ],
+    }),
+    mcp_install_client_config: (a) => {
+      const cid = a.req?.client_id || a.client_id || 'claude_desktop';
+      const path = cid === 'cursor'
+        ? '~/.cursor/mcp.json'
+        : '~/Library/Application Support/Claude/claude_desktop_config.json';
+      return { path, backup_path: `${path}.bak`, installed: true };
+    },
+    mcp_toggle_live_bridge: (a) => {
+      const enabled = Boolean(a.req !== undefined ? a.req.enabled : a.enabled);
+      mock.liveBridgeEnabled = enabled;
+      mock.liveBridgePort = mock.liveBridgeEnabled ? 48291 : null;
+      return { enabled: mock.liveBridgeEnabled, port: mock.liveBridgePort };
+    },
+    app_check_update: () => ({
+      current_version: '0.2.0',
+      latest_version: '0.2.0',
+      update_available: false,
+      release_url: 'https://github.com/jameshyojaelee/BondSmith/releases',
+      download_url: null,
+      sha256sums_url: null,
+      asset_name: null,
+      release_notes: '',
+      status: 'up_to_date',
+    }),
+    app_open_releases_page: () => null,
+    app_download_and_open_update: (a) => {
+      const r = a.req || a || {};
+      return {
+        path: `/tmp/${r.asset_name || 'BondSmith.dmg'}`,
+        sha256: 'a'.repeat(64),
+        verified: true,
+        opened: true,
+      };
     },
 
     // ---- Multi-compound study management -----------------------------------
@@ -882,7 +1444,6 @@
       return Promise.resolve(receipt(`unmocked ${cmd}`));
     }
     return new Promise((resolve, reject) => {
-      // Async boundary like real IPC
       setTimeout(() => {
         try {
           resolve(h(args || {}));

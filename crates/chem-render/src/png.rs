@@ -15,15 +15,108 @@ use crate::svg::{SvgOptions, render_svg};
 pub const DPI_600_PIXELS_PER_METER: u32 = 23_622;
 /// Scale factor converting PostScript points (`1/72 in`) to 600-DPI pixels.
 pub const SCALE_600_DPI_PER_PT: f32 = 600.0 / 72.0;
+/// Hard pixel budget for PNG rasterization (`64 MP` ≈ 256 MB RGBA max, e.g. `8000x8000`).
+pub const MAX_PNG_PIXELS: u64 = 64_000_000;
+/// Hard single-axis pixel dimension cap for PNG rasterization.
+pub const MAX_PNG_DIMENSION: u32 = 16_384;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// Renders `display` to a 600-DPI PNG via `resvg` + `tiny-skia`, injecting exact `pHYs`
-/// (`23622, 23622, 1`) and `iTXt` (`BioForHumanityChemScene`, zstd+base64 `SceneGraph`) chunks.
+/// Computes bounded `(px_w, px_h, effective_scale_px_per_pt, phys_pixels_per_meter)` for a
+/// scene of size `(w_pt, h_pt)` in PostScript points.
+///
+/// For all normal figures whose 600-DPI raster fits within [`MAX_PNG_PIXELS`] and
+/// [`MAX_PNG_DIMENSION`], returns exact 600 DPI (`pHYs = 23_622`). Oversized canvases are
+/// scaled down proportionally so `px_w * px_h <= MAX_PNG_PIXELS` and both axes stay
+/// `<= MAX_PNG_DIMENSION`, with a matching effective DPI written into `pHYs`.
+fn compute_png_raster_plan(w_pt: f64, h_pt: f64) -> Result<(u32, u32, f32, u32), RenderError> {
+    if !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 {
+        return Err(RenderError::Png(format!(
+            "non-finite or zero-size PNG bounds: {w_pt}x{h_pt} pt"
+        )));
+    }
+
+    let scale_600 = f64::from(SCALE_600_DPI_PER_PT);
+    let req_w = (w_pt * scale_600).ceil().max(1.0);
+    let req_h = (h_pt * scale_600).ceil().max(1.0);
+
+    if req_w <= f64::from(MAX_PNG_DIMENSION) && req_h <= f64::from(MAX_PNG_DIMENSION) {
+        let pw = req_w as u64;
+        let ph = req_h as u64;
+        if pw.saturating_mul(ph) <= MAX_PNG_PIXELS {
+            return Ok((
+                pw as u32,
+                ph as u32,
+                SCALE_600_DPI_PER_PT,
+                DPI_600_PIXELS_PER_METER,
+            ));
+        }
+    }
+
+    let area_pt2 = w_pt * h_pt;
+    if !area_pt2.is_finite() || area_pt2 <= 0.0 {
+        return Err(RenderError::Png(format!(
+            "PNG bounds area overflow: {w_pt}x{h_pt} pt"
+        )));
+    }
+
+    let max_scale_dim =
+        (f64::from(MAX_PNG_DIMENSION) / w_pt).min(f64::from(MAX_PNG_DIMENSION) / h_pt);
+    let max_scale_area = (MAX_PNG_PIXELS as f64 / area_pt2).sqrt();
+    let base_scale = scale_600.min(max_scale_dim).min(max_scale_area);
+    if !base_scale.is_finite() || base_scale <= 0.0 {
+        return Err(RenderError::Png(format!(
+            "unable to compute positive PNG raster scale for {w_pt}x{h_pt} pt"
+        )));
+    }
+
+    let mut px_w = ((w_pt * base_scale).floor().max(1.0) as u64).min(u64::from(MAX_PNG_DIMENSION));
+    let mut px_h = ((h_pt * base_scale).floor().max(1.0) as u64).min(u64::from(MAX_PNG_DIMENSION));
+    while px_w.saturating_mul(px_h) > MAX_PNG_PIXELS {
+        if px_w >= px_h && px_w > 1 {
+            px_w -= 1;
+        } else if px_h > 1 {
+            px_h -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let eff_scale = (px_w as f64 / w_pt).min(px_h as f64 / h_pt).min(scale_600);
+    let eff_scale_f32 = eff_scale as f32;
+    if !eff_scale.is_finite() || !eff_scale_f32.is_finite() || eff_scale_f32 <= 0.0 {
+        return Err(RenderError::Png(format!(
+            "effective PNG raster scale underflowed for {w_pt}x{h_pt} pt"
+        )));
+    }
+
+    let eff_dpi = eff_scale * 72.0;
+    let phys_ppm = (eff_dpi / 0.0254).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+    Ok((px_w as u32, px_h as u32, eff_scale_f32, phys_ppm))
+}
+
+/// Renders `display` to a 600-DPI PNG via `resvg` + `tiny-skia`, injecting matching `pHYs`
+/// (`23622, 23622, 1` at 600 DPI, or the proportionally scaled effective DPI if the canvas
+/// exceeds [`MAX_PNG_PIXELS`] or [`MAX_PNG_DIMENSION`]) and `iTXt` (`BioForHumanityChemScene`,
+/// zstd+base64 `SceneGraph`) chunks.
 pub fn render_png_600dpi(
     display: &DisplayScene,
     scene: &SceneGraph,
 ) -> Result<Vec<u8>, RenderError> {
+    let b = display.bounds;
+    if ![b.min_x, b.min_y, b.max_x, b.max_y]
+        .iter()
+        .all(|v| v.is_finite())
+        || !b.width().is_finite()
+        || !b.height().is_finite()
+        || b.width() <= 0.0
+        || b.height() <= 0.0
+    {
+        return Err(RenderError::Png(format!(
+            "non-finite or zero-size DisplayScene bounds: {b:?}"
+        )));
+    }
+
     let svg_str = render_svg(
         display,
         scene,
@@ -42,16 +135,16 @@ pub fn render_png_600dpi(
         ..usvg::Options::default()
     };
     let tree = usvg::Tree::from_str(&svg_str, &usvg_options, &usvg::Resolvers::default())
-    .map_err(|e| RenderError::Png(format!("usvg parse error: {e}")))?;
+        .map_err(|e| RenderError::Png(format!("usvg parse error: {e}")))?;
 
     let size = tree.size();
-    let px_w = (size.width() * SCALE_600_DPI_PER_PT).ceil().max(1.0) as u32;
-    let px_h = (size.height() * SCALE_600_DPI_PER_PT).ceil().max(1.0) as u32;
+    let (px_w, px_h, eff_scale, phys_ppm) =
+        compute_png_raster_plan(f64::from(size.width()), f64::from(size.height()))?;
 
     let mut pixmap = Pixmap::new(px_w, px_h).ok_or_else(|| {
         RenderError::Png(format!("failed to allocate {px_w}x{px_h} tiny-skia pixmap"))
     })?;
-    let transform = Transform::from_scale(SCALE_600_DPI_PER_PT, SCALE_600_DPI_PER_PT);
+    let transform = Transform::from_scale(eff_scale, eff_scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     let raw_png = pixmap
@@ -59,7 +152,7 @@ pub fn render_png_600dpi(
         .map_err(|e| RenderError::Png(format!("tiny-skia PNG encode failed: {e}")))?;
 
     let encoded_scene = encode_scene_zstd_b64(scene)?;
-    inject_phys_and_itxt(&raw_png, DPI_600_PIXELS_PER_METER, &encoded_scene)
+    inject_phys_and_itxt(&raw_png, phys_ppm, &encoded_scene)
 }
 
 /// Reads the PNG `pHYs` chunk `(x_pixels_per_unit, y_pixels_per_unit, unit_specifier)`.

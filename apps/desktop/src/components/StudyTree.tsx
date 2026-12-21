@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import type { CompoundSummary } from "../ipc/client";
+import { SCHEME_TEMPLATES, type CompoundSummary, type SchemeTemplateInfo } from "../ipc/client";
 import { DuplicateIcon, PlusIcon, TrashIcon } from "./Icons";
 
 export interface SampleStructure {
@@ -17,6 +17,7 @@ export interface StudyTreeProps {
   readonly onDuplicateCompound: (id: string) => void;
   readonly onDeleteCompound: (id: string) => void;
   readonly onInsertSample: (sample: SampleStructure) => void;
+  readonly onInsertScheme: (templateId: SchemeTemplateInfo["id"]) => void;
 }
 
 /** Compounds drawer: every compound in the open study (new / switch / rename / duplicate / delete). */
@@ -30,6 +31,7 @@ export const StudyTree: React.FC<StudyTreeProps> = ({
   onDuplicateCompound,
   onDeleteCompound,
   onInsertSample,
+  onInsertScheme,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<string>("");
@@ -113,6 +115,22 @@ export const StudyTree: React.FC<StudyTreeProps> = ({
           {samples.map((s) => (
             <button key={s.label} type="button" className="sample-chip" onClick={() => onInsertSample(s)} title={s.smiles}>
               {s.label}
+            </button>
+          ))}
+        </div>
+        <div className="panel-section-title" style={{ marginTop: 8 }}>
+          Insert publication scheme
+        </div>
+        <div className="sample-chips">
+          {SCHEME_TEMPLATES.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className="sample-chip scheme-chip"
+              onClick={() => onInsertScheme(t.id)}
+              title={`${t.citation} · DOI: ${t.doi} (${t.license_note})`}
+            >
+              {t.label}
             </button>
           ))}
         </div>

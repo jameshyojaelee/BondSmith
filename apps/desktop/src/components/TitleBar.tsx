@@ -33,6 +33,11 @@ export interface TitleBarProps {
   readonly onOpen: () => void;
   readonly onSave: () => void;
   readonly onClearCanvas: () => void;
+  readonly aiOpen: boolean;
+  readonly onToggleAi: () => void;
+  /** Newer release version (e.g. `0.2.1`) when an update is available, else `null`. */
+  readonly updateVersion: string | null;
+  readonly onOpenUpdate: () => void;
 }
 
 export const TitleBar: React.FC<TitleBarProps> = ({
@@ -54,6 +59,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onOpen,
   onSave,
   onClearCanvas,
+  aiOpen,
+  onToggleAi,
+  updateVersion,
+  onOpenUpdate,
 }) => {
   const themeTitle =
     `Appearance: ${theme === "dark" ? "Dark" : "Light"}` +
@@ -101,9 +110,15 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </nav>
 
       <div className="titlebar-right" data-tauri-drag-region>
-        <button type="button" className="chrome-pill-btn is-primary" onClick={onNewCompound} title="New Compound (⌘N)">
+        <button
+          type="button"
+          className="chrome-pill-btn is-primary"
+          onClick={onNewCompound}
+          title="New Compound (⌘N)"
+          aria-label="New Compound"
+        >
           <PlusIcon />
-          <span className="pill-label">New Compound</span>
+          <span className="pill-label-always">New</span>
         </button>
         <button type="button" className="chrome-pill-btn" onClick={onOpen} title="Open study… (⌘O)">
           <OpenIcon />
@@ -125,6 +140,25 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </button>
         )}
         <span className="titlebar-divider" />
+        {updateVersion && (
+          <button
+            type="button"
+            className="chrome-pill-btn update-pill"
+            onClick={onOpenUpdate}
+            title={`BondSmith v${updateVersion} is available · click for details`}
+          >
+            Update v{updateVersion}
+          </button>
+        )}
+        <button
+          type="button"
+          className={`chrome-pill-btn ai-toggle-btn ${aiOpen ? "is-accent" : ""}`}
+          onClick={onToggleAi}
+          title="AI Assistant & MCP Hub (⇧⌘I)"
+          aria-pressed={aiOpen}
+        >
+          AI &amp; MCP
+        </button>
         <button type="button" className="chrome-pill-btn" onClick={onOpenCommandPalette} title="Command Palette (⌘K)">
           ⌘K
         </button>

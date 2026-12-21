@@ -15,11 +15,18 @@ export const NMR1_FLAG_AUTO_PHASED = 1 << 1;
 export const NMR1_FLAG_SOLVENT_REFERENCED = 1 << 2;
 
 export const BSDS_MAGIC = 0x42534453; // 'B','S','D','S'
-export const BSDS_VERSION = 1;
+/** Current wire version (v2 = v1 + trailing backdrop polygons / lines). */
+export const BSDS_VERSION = 2;
+export const BSDS_VERSION_V1 = 1;
 export const BSDS_HEADER_BYTES = 48;
+/** One line primitive: `x1, y1, x2, y2, width, rgba, cap|flags` (identical in v1 and v2). */
+export const BSDS_LINE_BYTES = 28;
 
 export type LineCapKind = "round" | "butt" | "square";
-export type HitKind = "atom" | "bond" | "superatom" | "label" | "anchor";
+/** Wire tags `0..7`: atom, bond, superatom, label, arrow (`arr_*`), text box (`txt_*`), shape (`shp_*`), stamp (`stm_*`). */
+export type HitKind = "atom" | "bond" | "superatom" | "label" | "arrow" | "textbox" | "shape" | "stamp";
+/** Scheme-object hit kinds (everything that is not part of a molecule graph). */
+export type SchemeHitKind = "arrow" | "textbox" | "shape" | "stamp";
 
 export interface DecodedNmrEnvelope {
   readonly numBins: number;
@@ -79,11 +86,16 @@ export interface DecodedHitEntry {
 }
 
 export interface DecodedDisplayScene {
+  readonly version: number;
   readonly flags: number;
   readonly boundsMinX: number;
   readonly boundsMinY: number;
   readonly boundsMaxX: number;
   readonly boundsMaxY: number;
+  /** v2 fills painted strictly behind bonds (callouts, header bars, ring fills, badges). Empty for v1. */
+  readonly backdropPolygons: readonly DecodedDisplayPolygon[];
+  /** v2 strokes painted behind bonds (box borders, arc brackets). Empty for v1. */
+  readonly backdropLines: readonly DecodedDisplayLine[];
   readonly lines: readonly DecodedDisplayLine[];
   readonly polygons: readonly DecodedDisplayPolygon[];
   readonly glyphRuns: readonly DecodedGlyphRun[];
@@ -91,7 +103,7 @@ export interface DecodedDisplayScene {
   readonly byteLength: number;
 }
 
-const utf8Decoder = new TextDecoder("utf-8");
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 const FONT_FAMILIES: readonly string[] = [
   "Arimo",
@@ -102,7 +114,83 @@ const FONT_FAMILIES: readonly string[] = [
 ];
 
 const LINE_CAPS: readonly LineCapKind[] = ["round", "butt", "square"];
-const HIT_KINDS: readonly HitKind[] = ["atom", "bond", "superatom", "label", "anchor"];
+const HIT_KINDS: readonly HitKind[] = [
+  "atom",
+  "bond",
+  "superatom",
+  "label",
+  "arrow",
+  "textbox",
+  "shape",
+  "stamp",
+];
+
+export function isSchemeHitKind(kind: HitKind): kind is SchemeHitKind {
+  return kind === "arrow" || kind === "textbox" || kind === "shape" || kind === "stamp";
+}
+
+function readLines(view: DataView, start: number, count: number): { lines: DecodedDisplayLine[]; end: number } {
+  if (count < 0 || start + count * BSDS_LINE_BYTES > view.byteLength) {
+    throw new Error("BSDS line section truncated");
+  }
+  const lines: DecodedDisplayLine[] = new Array(count);
+  let off = start;
+  for (let i = 0; i < count; i++) {
+    const capAndFlags = view.getUint32(off + 24, true);
+    const capTag = capAndFlags & 0xff;
+    const cap = LINE_CAPS[capTag];
+    if (cap === undefined) {
+      throw new Error(`Invalid BSDS line cap discriminant: ${capTag}`);
+    }
+    lines[i] = {
+      x1: view.getFloat32(off, true),
+      y1: view.getFloat32(off + 4, true),
+      x2: view.getFloat32(off + 8, true),
+      y2: view.getFloat32(off + 12, true),
+      widthPt: view.getFloat32(off + 16, true),
+      colorCss: rgbaToCss(view.getUint32(off + 20, true)),
+      cap,
+      dashed: (capAndFlags & (1 << 8)) !== 0,
+    };
+    off += BSDS_LINE_BYTES;
+  }
+  return { lines, end: off };
+}
+
+/**
+ * Polygon section reader. Main-section vertices are 4-byte aligned (zero-copy `Float32Array`
+ * view); the v2 trailer follows the variable-length string table, so unaligned vertex runs are
+ * copied through the `DataView` instead.
+ */
+function readPolygons(
+  buffer: ArrayBuffer,
+  view: DataView,
+  start: number,
+  count: number,
+): { polygons: DecodedDisplayPolygon[]; end: number } {
+  if (count < 0 || start + count * 8 > view.byteLength) {
+    throw new Error("BSDS polygon section truncated");
+  }
+  const polygons: DecodedDisplayPolygon[] = new Array(count);
+  let off = start;
+  for (let i = 0; i < count; i++) {
+    if (off + 8 > view.byteLength) throw new Error("BSDS polygon header truncated");
+    const vertexCount = view.getUint32(off, true);
+    const colorRgba = view.getUint32(off + 4, true);
+    off += 8;
+    if (off + vertexCount * 8 > view.byteLength) throw new Error("BSDS polygon vertices truncated");
+    let points: Float32Array;
+    if (off % 4 === 0) {
+      points = new Float32Array(buffer, off, vertexCount * 2);
+    } else {
+      points = new Float32Array(vertexCount * 2);
+      for (let k = 0; k < vertexCount * 2; k++) points[k] = view.getFloat32(off + k * 4, true);
+    }
+    off += vertexCount * 8;
+    polygons[i] = { colorCss: rgbaToCss(colorRgba), points };
+  }
+  return { polygons, end: off };
+}
 
 function rgbaToCss(rgba: number): string {
   const r = (rgba >>> 24) & 0xff;
@@ -164,7 +252,7 @@ export function decodeDisplayScene(buffer: ArrayBuffer): DecodedDisplayScene {
     throw new Error(`Invalid BSDS magic: 0x${magic.toString(16)}`);
   }
   const version = view.getUint32(4, true);
-  if (version !== BSDS_VERSION) {
+  if (version !== BSDS_VERSION && version !== BSDS_VERSION_V1) {
     throw new Error(`Unsupported BSDS version: ${version}`);
   }
 
@@ -182,43 +270,19 @@ export function decodeDisplayScene(buffer: ArrayBuffer): DecodedDisplayScene {
   let off = BSDS_HEADER_BYTES;
 
   // Section 1: Lines (28 bytes each)
-  const lines: DecodedDisplayLine[] = new Array(numLines);
-  for (let i = 0; i < numLines; i++) {
-    const x1 = view.getFloat32(off, true);
-    const y1 = view.getFloat32(off + 4, true);
-    const x2 = view.getFloat32(off + 8, true);
-    const y2 = view.getFloat32(off + 12, true);
-    const widthPt = view.getFloat32(off + 16, true);
-    const colorRgba = view.getUint32(off + 20, true);
-    const capAndFlags = view.getUint32(off + 24, true);
-    lines[i] = {
-      x1,
-      y1,
-      x2,
-      y2,
-      widthPt,
-      colorCss: rgbaToCss(colorRgba),
-      cap: LINE_CAPS[capAndFlags & 0xff] ?? "round",
-      dashed: (capAndFlags & (1 << 8)) !== 0,
-    };
-    off += 28;
-  }
+  const lineSection = readLines(view, off, numLines);
+  const lines = lineSection.lines;
+  off = lineSection.end;
 
   // Section 2: Filled Polygons
-  const polygons: DecodedDisplayPolygon[] = new Array(numPolygons);
-  for (let i = 0; i < numPolygons; i++) {
-    const vertexCount = view.getUint32(off, true);
-    const colorRgba = view.getUint32(off + 4, true);
-    off += 8;
-    const points = new Float32Array(buffer, off, vertexCount * 2);
-    off += vertexCount * 8;
-    polygons[i] = {
-      colorCss: rgbaToCss(colorRgba),
-      points,
-    };
-  }
+  const polySection = readPolygons(buffer, view, off, numPolygons);
+  const polygons = polySection.polygons;
+  off = polySection.end;
 
   // Section 3: Positioned Glyph Runs (32 bytes each)
+  if (off + numGlyphRuns * 32 > view.byteLength) {
+    throw new Error("BSDS glyph run section truncated");
+  }
   const rawGlyphs: Array<{
     x: number;
     y: number;
@@ -241,12 +305,17 @@ export function decodeDisplayScene(buffer: ArrayBuffer): DecodedDisplayScene {
     const textOff = view.getUint32(off + 20, true);
     const textLen = view.getUint32(off + 24, true);
     const inkWidthPt = view.getFloat32(off + 28, true);
+    const familyTag = styleFlags & 0x0f;
+    const fontFamily = FONT_FAMILIES[familyTag];
+    if (fontFamily === undefined) {
+      throw new Error(`Invalid BSDS font family discriminant: ${familyTag}`);
+    }
     rawGlyphs[i] = {
       x,
       y,
       fontSizePt,
       colorCss: rgbaToCss(colorRgba),
-      fontFamily: FONT_FAMILIES[styleFlags & 0x0f] ?? "Arimo",
+      fontFamily,
       bold: (styleFlags & (1 << 4)) !== 0,
       italic: (styleFlags & (1 << 5)) !== 0,
       textOff,
@@ -257,6 +326,9 @@ export function decodeDisplayScene(buffer: ArrayBuffer): DecodedDisplayScene {
   }
 
   // Section 4: Flat HitIndexBuffer AABBs (44 bytes each)
+  if (off + numHitEntries * 44 > view.byteLength) {
+    throw new Error("BSDS hit entry section truncated");
+  }
   const rawHits: Array<{
     kind: HitKind;
     idOff: number;
@@ -273,10 +345,14 @@ export function decodeDisplayScene(buffer: ArrayBuffer): DecodedDisplayScene {
 
   for (let i = 0; i < numHitEntries; i++) {
     const kindIdx = view.getUint32(off, true);
+    const kind = HIT_KINDS[kindIdx];
+    if (kind === undefined) {
+      throw new Error(`Invalid BSDS hit kind discriminant: ${kindIdx}`);
+    }
     const idOff = view.getUint32(off + 4, true);
     const idLen = view.getUint32(off + 8, true);
     rawHits[i] = {
-      kind: HIT_KINDS[kindIdx] ?? "atom",
+      kind,
       idOff,
       idLen,
       minX: view.getFloat32(off + 12, true),
@@ -296,8 +372,12 @@ export function decodeDisplayScene(buffer: ArrayBuffer): DecodedDisplayScene {
     throw new Error("BSDS string table truncated");
   }
   const stringTable = new Uint8Array(buffer, off, stringTableBytes);
-  const readStr = (sOff: number, sLen: number): string =>
-    utf8Decoder.decode(stringTable.subarray(sOff, sOff + sLen));
+  const readStr = (sOff: number, sLen: number): string => {
+    if (sOff < 0 || sLen < 0 || sOff + sLen > stringTable.byteLength) {
+      throw new Error(`BSDS string slice out of bounds: offset=${sOff} len=${sLen} table=${stringTable.byteLength}`);
+    }
+    return utf8Decoder.decode(stringTable.subarray(sOff, sOff + sLen));
+  };
 
   const glyphRuns: DecodedGlyphRun[] = rawGlyphs.map((g) => ({
     x: g.x,
@@ -324,12 +404,30 @@ export function decodeDisplayScene(buffer: ArrayBuffer): DecodedDisplayScene {
     auxY: h.auxY,
   }));
 
+  // Sections 6-7 (v2 only): backdrop polygons + lines immediately after the string table.
+  let backdropPolygons: DecodedDisplayPolygon[] = [];
+  let backdropLines: DecodedDisplayLine[] = [];
+  if (version === BSDS_VERSION) {
+    let tail = off + stringTableBytes;
+    if (tail + 4 > buffer.byteLength) throw new Error("BSDS v2 backdrop trailer truncated");
+    const numBackdropPolys = view.getUint32(tail, true);
+    const bp = readPolygons(buffer, view, tail + 4, numBackdropPolys);
+    backdropPolygons = bp.polygons;
+    tail = bp.end;
+    if (tail + 4 > buffer.byteLength) throw new Error("BSDS v2 backdrop lines truncated");
+    const numBackdropLines = view.getUint32(tail, true);
+    backdropLines = readLines(view, tail + 4, numBackdropLines).lines;
+  }
+
   return {
+    version,
     flags,
     boundsMinX,
     boundsMinY,
     boundsMaxX,
     boundsMaxY,
+    backdropPolygons,
+    backdropLines,
     lines,
     polygons,
     glyphRuns,

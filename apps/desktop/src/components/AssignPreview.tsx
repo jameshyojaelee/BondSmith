@@ -10,7 +10,7 @@ export interface AssignPreviewProps {
 }
 
 /**
- * Calm v0.1 preview of `⌘3 Assign` showing the unified `ChemTargetId` data model
+ * Calm v0.2 preview of `⌘3 Assign` showing the unified `ChemTargetId` data model
  * (`HeavyAtom` / `AttachedHydrogens` / `SuperatomSubAtom`) without premature v1.0
  * 2D correlation or SI PDF compiler bloat.
  */
@@ -24,7 +24,7 @@ export const AssignPreview: React.FC<AssignPreviewProps> = ({
     <div className="assign-preview">
       <div className="assign-banner">
         <div>
-          <h2>{properties.label} — Unified Assign Preview (v0.1)</h2>
+          <h2>{properties.label} — Unified Assign Preview (v0.2)</h2>
           <p>
             Single source of truth: <code>structure.scene.json</code> ↔ <code>assignments.json</code> using JS-safe prefixed <code>AtomId</code> strings and <code>ChemTargetId</code> hydrogen slots.
           </p>
@@ -59,7 +59,7 @@ export const AssignPreview: React.FC<AssignPreviewProps> = ({
           <dl className="prop-grid">
             <dt>Solvent</dt>
             <dd className="mono">
-              {spectra.solventName} ({spectra.solventRefPpm.toFixed(2)} ppm)
+              {spectra.solventName} ({spectra.solventRefPpm != null ? `${spectra.solventRefPpm.toFixed(2)} ppm` : "unreferenced"})
             </dd>
             <dt>Phase</dt>
             <dd className="mono">
@@ -78,7 +78,7 @@ export const AssignPreview: React.FC<AssignPreviewProps> = ({
       </div>
 
       <div className="assign-table-card">
-        <div className="panel-section-title">ChemTargetId Assignment Schema (v0.1 Preview)</div>
+        <div className="panel-section-title">ChemTargetId Assignment Schema (v0.2 Preview)</div>
         <table className="assign-table">
           <thead>
             <tr>
@@ -95,21 +95,21 @@ export const AssignPreview: React.FC<AssignPreviewProps> = ({
               <td className="mono">AttachedHydrogens(a_113, All)</td>
               <td className="mono">2.35</td>
               <td className="mono">s, 3H</td>
-              <td>Manual (v0.1 schema preview)</td>
+              <td>Manual (v0.2 schema preview)</td>
             </tr>
             <tr>
               <td>Ar H-3</td>
               <td className="mono">AttachedHydrogens(a_103, All)</td>
               <td className="mono">7.13</td>
               <td className="mono">dd, 1H</td>
-              <td>Manual (v0.1 schema preview)</td>
+              <td>Manual (v0.2 schema preview)</td>
             </tr>
             <tr>
               <td>Ar H-6</td>
               <td className="mono">AttachedHydrogens(a_101, All)</td>
               <td className="mono">8.10</td>
               <td className="mono">dd, 1H</td>
-              <td>Manual (v0.1 schema preview)</td>
+              <td>Manual (v0.2 schema preview)</td>
             </tr>
           </tbody>
         </table>

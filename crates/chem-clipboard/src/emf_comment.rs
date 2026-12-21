@@ -71,7 +71,7 @@ pub fn extract_scene_from_emf_bytes(emf: &[u8]) -> Option<Vec<u8>> {
     while offset + 8 <= emf.len() {
         let rec_type = u32::from_le_bytes(emf[offset..offset + 4].try_into().ok()?);
         let rec_size = u32::from_le_bytes(emf[offset + 4..offset + 8].try_into().ok()?) as usize;
-        if rec_size < 8 || rec_size % 4 != 0 || offset + rec_size > emf.len() {
+        if rec_size < 8 || !rec_size.is_multiple_of(4) || offset + rec_size > emf.len() {
             return None;
         }
 
@@ -115,7 +115,7 @@ pub fn inject_scene_comment_into_emf(emf: &[u8], scene_json: &[u8]) -> Option<Ve
     while offset + 8 <= emf.len() {
         let rec_type = u32::from_le_bytes(emf[offset..offset + 4].try_into().ok()?);
         let rec_size = u32::from_le_bytes(emf[offset + 4..offset + 8].try_into().ok()?) as usize;
-        if rec_size < 8 || rec_size % 4 != 0 || offset + rec_size > emf.len() {
+        if rec_size < 8 || !rec_size.is_multiple_of(4) || offset + rec_size > emf.len() {
             return None;
         }
         if rec_type == EMR_EOF_RECORD_TYPE {

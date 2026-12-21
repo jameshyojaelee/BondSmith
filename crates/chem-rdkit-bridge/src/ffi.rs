@@ -40,9 +40,11 @@ pub fn library_file_name() -> String {
 
 /// Candidate locations, in search order:
 /// 1. `$BONDSMITH_RDKIT_LIB` (a file, or a directory containing the library);
-/// 2. next to the executable: `<exe dir>/`, `<exe dir>/lib/`, `<exe dir>/../Frameworks/`
-///    (macOS `.app`), `<exe dir>/../lib/` (Linux `$ORIGIN/../lib`), `<exe dir>/Frameworks/`;
-/// 3. debug builds only: the in-repo dev build `native/rdkit-bridge/build/dist/lib/`.
+/// 2. next to the canonicalized executable: `<exe dir>/`, `<exe dir>/lib/`,
+///    `<exe dir>/../Frameworks/` (macOS `.app`), `<exe dir>/../lib/` (Linux `$ORIGIN/../lib`),
+///    `<exe dir>/Frameworks/`;
+/// 3. Linux AppImage: `$APPDIR/usr/lib/libchem_rdkit.so`;
+/// 4. debug builds only: the in-repo dev build `native/rdkit-bridge/build/dist/lib/`.
 pub fn candidate_paths() -> Vec<PathBuf> {
     let name = library_file_name();
     let mut out = Vec::new();
@@ -56,6 +58,7 @@ pub fn candidate_paths() -> Vec<PathBuf> {
     }
     if let Some(dir) = std::env::current_exe()
         .ok()
+        .map(|e| e.canonicalize().unwrap_or(e))
         .and_then(|e| e.parent().map(Path::to_path_buf))
     {
         out.push(dir.join(&name));
@@ -63,6 +66,11 @@ pub fn candidate_paths() -> Vec<PathBuf> {
         out.push(dir.join("..").join("Frameworks").join(&name));
         out.push(dir.join("..").join("lib").join(&name));
         out.push(dir.join("Frameworks").join(&name));
+    }
+    if cfg!(target_os = "linux")
+        && let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty())
+    {
+        out.push(PathBuf::from(appdir).join("usr").join("lib").join(&name));
     }
     if cfg!(debug_assertions) {
         out.push(
@@ -280,7 +288,7 @@ impl RdkitBridge {
             // SAFETY: the library guarantees `len` readable bytes at `buf`.
             let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
             bytes
-                .chunks_exact(8)
+                .as_chunks::<8>().0.iter()
                 .map(|c| {
                     [
                         f32::from_le_bytes([c[0], c[1], c[2], c[3]]),

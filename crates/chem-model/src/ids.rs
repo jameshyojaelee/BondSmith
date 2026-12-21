@@ -1,8 +1,9 @@
 //! Canonical JS-safe identifiers and NMR-to-structure assignment targets.
 //!
-//! All 64-bit identifiers (`AtomId`, `BondId`, `SuperatomId`) serialize strictly as prefixed
-//! strings (`"a_104"`, `"b_1"`, `"s_7"`) to eliminate JavaScript `2^53 - 1` precision loss
-//! across the Rust <-> TypeScript IPC boundary.
+//! All 64-bit identifiers (`AtomId`, `BondId`, `SuperatomId`, `ArrowId`, `TextBoxId`,
+//! `ShapeId`, `StampId`, `RingFillId`) serialize strictly as prefixed strings
+//! (`"a_104"`, `"b_1"`, `"s_7"`, `"arr_1"`, `"txt_1"`, `"shp_1"`, `"stm_1"`, `"rf_1"`)
+//! to eliminate JavaScript `2^53 - 1` precision loss across the Rust <-> TypeScript IPC boundary.
 
 use std::fmt;
 use std::str::FromStr;
@@ -122,6 +123,36 @@ define_prefixed_id!(
     /// Stable non-destructive superatom group identifier serialized strictly as `"s_<u64>"`.
     SuperatomId,
     "s_"
+);
+
+define_prefixed_id!(
+    /// Stable reaction/mechanism arrow identifier serialized strictly as `"arr_<u64>"`.
+    ArrowId,
+    "arr_"
+);
+
+define_prefixed_id!(
+    /// Stable rich-text box identifier serialized strictly as `"txt_<u64>"`.
+    TextBoxId,
+    "txt_"
+);
+
+define_prefixed_id!(
+    /// Stable framing/callout shape identifier serialized strictly as `"shp_<u64>"`.
+    ShapeId,
+    "shp_"
+);
+
+define_prefixed_id!(
+    /// Stable chemistry stamp identifier serialized strictly as `"stm_<u64>"`.
+    StampId,
+    "stm_"
+);
+
+define_prefixed_id!(
+    /// Stable translucent ring-fill identifier serialized strictly as `"rf_<u64>"`.
+    RingFillId,
+    "rf_"
 );
 
 /// Addresses implicit, exchangeable, or diastereotopic hydrogens attached to a heavy atom

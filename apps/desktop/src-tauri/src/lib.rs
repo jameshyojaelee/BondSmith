@@ -1,3 +1,4 @@
+pub mod ai_bridge;
 pub mod backend;
 pub mod bruker_import;
 pub mod commands;
@@ -8,11 +9,16 @@ mod draw_tests;
 pub mod ipc_wire;
 pub mod linux_guard;
 pub mod macos_promotion;
+pub mod scheme_ops;
+pub mod scheme_templates;
+pub mod updater;
+#[cfg(test)]
+mod scheme_tests;
 
 use std::time::{Duration, Instant};
 
 use tauri::menu::{MenuBuilder, SubmenuBuilder};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, RunEvent};
 
 use crate::commands::DesktopState;
 use crate::linux_guard::{CRASH_SENTINEL_WINDOW_SECS, LinuxGraphicsGuardReport};
@@ -28,6 +34,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             // Native OS menu bar (macOS Help fuzzy search + standard shortcuts)
             let app_menu = SubmenuBuilder::new(app, "BondSmith")
                 .about(None)
+                .text("app.check_updates", "Check for Updates…")
                 .separator()
                 .services()
                 .separator()
@@ -58,12 +65,15 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 .undo()
                 .redo()
                 .separator()
+                .cut()
+                .copy()
+                .paste()
+                .select_all()
+                .separator()
                 .text("edit.copy_universal", "Copy Vector (Universal Mac PDF 1.4)")
                 .text("edit.copy_office", "Copy Vector (MS Office SVG-First)")
                 .text("edit.copy_smiles", "Copy Canonical SMILES")
-                .separator()
-                .paste()
-                .select_all()
+                .text("edit.copy_inchikey", "Copy InChIKey")
                 .build()?;
 
             let view_menu = SubmenuBuilder::new(app, "View")
@@ -73,25 +83,40 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 .separator()
                 .text("view.print_preview", "Toggle Print Preview Lock")
                 .text("view.toggle_theme", "Toggle Dark / Light Appearance")
+                .separator()
+                .text("view.toggle_ai", "AI Assistant & MCP…  (⇧⌘I)")
+                .build()?;
+
+            let help_menu = SubmenuBuilder::new(app, "Help")
+                .text("help.toggle_ai", "AI Assistant & MCP…")
+                .text("help.check_updates", "Check for Updates…")
                 .build()?;
 
             let menu = MenuBuilder::new(app)
-                .items(&[&app_menu, &file_menu, &edit_menu, &view_menu])
+                .items(&[&app_menu, &file_menu, &edit_menu, &view_menu, &help_menu])
                 .build()?;
             app.set_menu(menu)?;
 
             app.on_menu_event(|app_handle, event| {
-                let _ = app_handle.emit("bondsmith://menu-action", event.id().as_ref());
+                let id = event.id().as_ref();
+                let _ = match id {
+                    "app.check_updates" | "help.check_updates" => {
+                        app_handle.emit("bondsmith://menu-check-updates", id)
+                    }
+                    "view.toggle_ai" | "help.toggle_ai" => {
+                        app_handle.emit("bondsmith://menu-toggle-ai", id)
+                    }
+                    _ => app_handle.emit("bondsmith://menu-action", id),
+                };
             });
 
             // Guarded macOS < 26 WKWebView 120Hz ProMotion unlock (no-op on macOS >= 26, MAS, or non-macOS)
             if let Some(window) = app.get_webview_window("main") {
                 let status = macos_promotion::enable_macos_promotion_120hz(window.as_ref());
-                if let Some(desktop_state) = app.try_state::<DesktopState>() {
-                    if let Ok(mut guard) = desktop_state.promotion_status.lock() {
+                if let Some(desktop_state) = app.try_state::<DesktopState>()
+                    && let Ok(mut guard) = desktop_state.promotion_status.lock() {
                         *guard = status;
                     }
-                }
             }
 
             // Warm libchem_rdkit on a background worker AFTER window setup (never blocks first paint),
@@ -144,7 +169,41 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             dialogs::export_structure_dialog,
             dialogs::spectra_pick_bruker_folder,
             commands::spectra_import_path,
+            commands::draw_get_scene_json,
+            commands::scheme_align,
+            commands::scheme_copy_selection,
+            commands::scheme_insert_template,
+            commands::scheme_list_templates,
+            ai_bridge::ai_detect_providers,
+            ai_bridge::ai_save_settings,
+            ai_bridge::ai_chat,
+            ai_bridge::mcp_get_hub_info,
+            ai_bridge::mcp_install_client_config,
+            ai_bridge::mcp_toggle_live_bridge,
+            updater::app_check_update,
+            updater::app_download_and_open_update,
+            updater::app_open_releases_page,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BondSmith Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building BondSmith Tauri application")
+        .run(move |app_handle, event| {
+            // Stop the Live MCP Bridge, clean up extracted Bruker temp dirs, and clear Linux
+            // crash sentinel on clean exit.
+            if matches!(event, RunEvent::Exit) {
+                linux_guard::mark_launch_healthy(effective_gpu_mode);
+                if let Some(state) = app_handle.try_state::<DesktopState>() {
+                    let server = state
+                        .live_bridge
+                        .lock()
+                        .ok()
+                        .and_then(|mut bridge| bridge.take());
+                    if let Some(mut server) = server {
+                        server.stop();
+                    }
+                    if let Ok(mut engine) = state.engine.lock() {
+                        engine.cleanup_bruker_temp_dirs();
+                    }
+                }
+            }
+        });
 }

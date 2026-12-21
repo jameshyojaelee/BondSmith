@@ -9,8 +9,16 @@ export interface ToastItem {
 }
 
 /** Transient, click-through notifications (auto-dismissed by the App timer; never block the canvas). */
-export const Toasts: React.FC<{ readonly toasts: readonly ToastItem[] }> = ({ toasts }) => (
-  <div className="toast-stack" role="status" aria-live="polite">
+export const Toasts: React.FC<{
+  readonly toasts: readonly ToastItem[];
+  readonly rightOffset?: number | string;
+}> = ({ toasts, rightOffset }) => (
+  <div
+    className="toast-stack"
+    role="status"
+    aria-live="polite"
+    style={rightOffset !== undefined ? { right: rightOffset } : undefined}
+  >
     {toasts.map((t) => (
       <div key={t.id} className={`toast toast-${t.kind}`}>
         <span className="toast-dot" />
