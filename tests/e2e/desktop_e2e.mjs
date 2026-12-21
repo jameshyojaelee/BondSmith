@@ -43,7 +43,9 @@ const bundleSha = bundles
   .join(', ');
 console.log(`dist: ${DIST}\nbundle: ${bundleSha}`);
 
-const MOCK = readFileSync(join(HERE, 'lib/tauri_mock.js'), 'utf8');
+const CAPABILITY = JSON.parse(readFileSync(join(ROOT, 'apps/desktop/src-tauri/capabilities/default.json'), 'utf8'));
+const MOCK = `window.__grantedPermissions = ${JSON.stringify(CAPABILITY.permissions)};\n`
+  + readFileSync(join(HERE, 'lib/tauri_mock.js'), 'utf8');
 const HELPERS = `(() => {
   window.__e2e = {
     canvasStats(sel = '.viewport-canvas', region = null) {
@@ -715,6 +717,328 @@ try {
     // Return to Draw mode in case file.import_bruker switched to Spectra
     await page.key('1', { modifiers: Meta });
     await settle(200);
+  }
+
+  // =============================================================================
+  // 4b-2. Unsaved work survives every route that replaces or closes the study
+  // =============================================================================
+  {
+    const G = 'Unsaved guard';
+    const OPEN_CMDS = ['study_open_dialog', 'document_open'];
+    const prompt = () => page.eval(`(() => {
+      const d = document.querySelector('.close-confirm-dialog');
+      return d ? { text: d.querySelector('.close-confirm-body')?.textContent || '', focus: document.activeElement?.textContent || '',
+        inside: d.contains(document.activeElement) } : null;
+    })()`);
+    const press = async (label) => {
+      await page.eval(`Array.from(document.querySelectorAll('.close-confirm-dialog button')).find(b => b.textContent.trim() === ${JSON.stringify(label)})?.click(), true`);
+      await settle(300);
+    };
+    const opened = (log) => log.filter((e) => OPEN_CMDS.includes(e.cmd));
+    const destroyed = () => page.eval('window.__mockState.windowDestroyed === true');
+    // A frame dragged on the canvas: generic drawing, saved nowhere yet.
+    const drawFrame = async () => {
+      page = await freshPage();
+      page.phase = 'unsaved-guard';
+      await blur();
+      await page.key('T', { modifiers: Shift });
+      await settle(150);
+      const r = await page.eval(`window.__e2e.rect('.viewport-stage')`);
+      await page.drag(r.x + r.w * 0.65, r.y + r.h * 0.2, r.x + r.w * 0.65 + 140, r.y + r.h * 0.2 + 90, 10);
+      await settle(280);
+      return page.eval(`!!document.querySelector('.dirty-indicator')`);
+    };
+    const routes = [
+      ['File > Open', `window.__mockEmit('bondsmith://menu-action', 'file.open')`, 'study_open_dialog'],
+      ['Finder open', `window.__mockEmit('bondsmith://open-files', ['/tmp/mock-studies/Other.chemz'])`, 'document_open'],
+      ['File drop', `window.__mockEmit('tauri://drag-drop', { paths: ['/tmp/mock-studies/Other.chemz'], position: { x: 400, y: 300 } })`, 'document_open'],
+    ];
+    for (const [route, trigger, cmd] of routes) {
+      const dirty = await drawFrame();
+      let n = await ipcLen();
+      await page.eval(trigger);
+      await settle(300);
+      const asked = await prompt();
+      R.record(G, `${route} with unsaved work asks before replacing it`,
+        dirty && !!asked && asked.inside && opened(await ipcSince(n)).length === 0,
+        `dirty=${dirty} prompt=${JSON.stringify(asked)} · ${fmtIpc(opened(await ipcSince(n)))}`);
+
+      await page.key('Escape');
+      await settle(200);
+      R.record(G, `${route} → Esc keeps the drawing and its unsaved state`,
+        !(await prompt()) && opened(await ipcSince(n)).length === 0 && (await page.eval(`!!document.querySelector('.dirty-indicator')`)));
+
+      n = await ipcLen();
+      await page.eval(trigger);
+      await settle(300);
+      await page.eval('window.__mockState.nextDialogCancel = true, true');
+      await press('Save & Open');
+      const cancelled = await ipcSince(n);
+      R.record(G, `${route} → Save & Open with the Save panel cancelled opens nothing`,
+        cancelled.some((e) => e.cmd === 'study_save_dialog') && opened(cancelled).length === 0 && !!(await prompt()), fmtIpc(cancelled));
+
+      n = await ipcLen();
+      await press('Save & Open');
+      const order = (await ipcSince(n)).map((e) => e.cmd).filter((c) => c === 'study_save_dialog' || OPEN_CMDS.includes(c));
+      R.record(G, `${route} → Save & Open saves first, then opens`,
+        order.join() === `study_save_dialog,${cmd}` && !(await prompt()), order.join(' → '));
+
+      n = await ipcLen();
+      await page.eval(trigger);
+      await settle(300);
+      R.record(G, `${route} with nothing unsaved opens without a prompt`, !(await prompt()) && opened(await ipcSince(n)).length === 1);
+    }
+
+    await drawFrame();
+    let n = await ipcLen();
+    await page.eval(routes[0][1]);
+    await settle(300);
+    await press('Discard & Open');
+    const discarded = (await ipcSince(n)).map((e) => e.cmd);
+    R.record(G, 'Discard & Open opens without saving', discarded.includes('study_open_dialog') && !discarded.includes('study_save_dialog'));
+
+    // Canvas shortcuts stay off while the prompt is up; Space still presses the focused button.
+    await drawFrame();
+    await page.eval(routes[0][1]);
+    await settle(300);
+    n = await ipcLen();
+    await page.key('Delete');
+    await settle(200);
+    const leaked = (await ipcSince(n)).filter((e) => !READ_ONLY.test(e.cmd));
+    await page.key(' ');
+    await settle(300);
+    const spaced = (await ipcSince(n)).map((e) => e.cmd);
+    R.record(G, 'Prompt blocks canvas Delete, and Space activates its focused button',
+      leaked.length === 0 && spaced.includes('study_save_dialog') && spaced.includes('study_open_dialog'), `leaked=${fmtIpc(leaked)}`);
+
+    page = await freshPage();
+    page.phase = 'unsaved-guard';
+    await page.eval(`window.__mockEmit('tauri://close-requested', null)`);
+    await settle(300);
+    R.record(G, 'Closing a clean window destroys it (capability grants destroy)', await destroyed());
+
+    await drawFrame();
+    await page.eval(`window.__mockEmit('tauri://close-requested', null)`);
+    await settle(300);
+    const closeAsked = !!(await prompt()) && !(await destroyed());
+    await press('Discard & Quit');
+    R.record(G, 'Close with unsaved work asks, then Discard & Quit destroys the window', closeAsked && (await destroyed()), `asked=${closeAsked}`);
+
+    await drawFrame();
+    n = await ipcLen();
+    await page.eval(`window.__mockEmit('tauri://close-requested', null)`);
+    await settle(300);
+    await press('Save & Close');
+    R.record(G, 'Save & Close saves, then destroys the window',
+      (await ipcSince(n)).some((e) => e.cmd === 'study_save_dialog') && (await destroyed()));
+  }
+
+  // =============================================================================
+  // 4b-3. Text still being typed counts as unsaved work
+  // =============================================================================
+  {
+    const G = 'Text drafts';
+    const CLOSE = `window.__mockEmit('tauri://close-requested', null)`;
+    const OPEN = `window.__mockEmit('bondsmith://menu-action', 'file.open')`;
+    const SAVE = `window.__mockEmit('bondsmith://menu-action', 'file.save')`;
+    const fire = async (expr, ms = 350) => {
+      await page.eval(`${expr}, true`);
+      await settle(ms);
+    };
+    const asked = () => page.eval(`!!document.querySelector('.close-confirm-dialog')`);
+    const destroyed = () => page.eval('window.__mockState.windowDestroyed === true');
+    const dirtyDot = () => page.eval(`!!document.querySelector('.dirty-indicator')`);
+    const press = (label) => fire(`Array.from(document.querySelectorAll('.close-confirm-dialog button')).find(b => b.textContent.trim() === ${JSON.stringify(label)})?.click()`);
+    const type = async (text) => {
+      await page.send('Input.insertText', { text });
+      await settle(80);
+    };
+    // Order of the calls that matter: text edits, saves, opens and the window closing.
+    const steps = async (n) => (await ipcSince(n)).flatMap((e) => {
+      if (e.cmd === 'draw_apply_edit') return [JSON.stringify(e.args.op.markup ?? e.args.op.patch ?? e.args.op.op)];
+      if (e.cmd === 'study_save_dialog') return ['save'];
+      if (e.cmd === 'study_open_dialog') return ['open'];
+      return e.cmd === 'plugin:window|destroy' ? ['destroy'] : [];
+    }).join(' → ');
+    const begin = async () => {
+      page = await freshPage();
+      page.phase = 'text-drafts';
+      await blur();
+      return page.eval(`window.__e2e.rect('.viewport-stage')`);
+    };
+    const openCaption = async () => {
+      const r = await begin();
+      await page.key('t');
+      await settle(120);
+      await page.click(r.x + r.w * 0.75, r.y + r.h * 0.2);
+      await settle(200);
+      return page.eval(`document.activeElement?.getAttribute('aria-label') === 'Rich caption text'`);
+    };
+    // An arrow that is already saved, so only the text typed next is at risk.
+    const savedArrow = async () => {
+      const r = await begin();
+      await page.key('e');
+      await settle(120);
+      const x = r.x + r.w * 0.22, y = r.y + r.h * 0.2;
+      await page.drag(x, y, x + 120, y, 10);
+      await settle(300);
+      await fire(SAVE);
+      return [x + 60, y];
+    };
+    const openArrowText = async () => {
+      const [x, y] = await savedArrow();
+      await page.key('t');
+      await settle(120);
+      await page.click(x, y);
+      await settle(200);
+      return page.eval(`document.activeElement?.getAttribute('aria-label') === 'Text above the arrow'`);
+    };
+    const focusBelow = () => page.eval(`document.querySelector('[aria-label="Text below the arrow"]').focus(), true`);
+    const CAPTION = '"Draft caption"';
+    const ARROW = '{"above":"step one","below":"step two"}';
+
+    for (const [kind, open, fill, op] of [
+      ['Caption', openCaption, () => type('Draft caption'), CAPTION],
+      ['Arrow text', openArrowText, async () => { await type('step one'); await focusBelow(); await type('step two'); }, ARROW],
+    ]) {
+      let ready = await open();
+      await fill();
+      const cleanBefore = !(await dirtyDot());
+      let n = await ipcLen();
+      await fire(CLOSE);
+      R.record(G, `${kind} being typed: close asks instead of dropping it`, ready && cleanBefore && (await asked()) && !(await destroyed()),
+        `editor=${ready} clean=${cleanBefore} asked=${await asked()} destroyed=${await destroyed()}`);
+      await press('Save & Close');
+      R.record(G, `${kind} being typed: Save & Close saves the text, then closes`, (await steps(n)) === `${op} → save → destroy`, await steps(n));
+
+      ready = await open();
+      await fill();
+      n = await ipcLen();
+      await fire(OPEN);
+      const openAsked = await asked();
+      await press('Save & Open');
+      R.record(G, `${kind} being typed: Save & Open saves the text, then opens`, ready && openAsked && (await steps(n)) === `${op} → save → open`,
+        `asked=${openAsked} · ${await steps(n)}`);
+
+      ready = await open();
+      await fill();
+      n = await ipcLen();
+      await fire(CLOSE);
+      await page.key('Escape');
+      await settle(200);
+      R.record(G, `${kind} being typed: cancelling the prompt keeps the text on the drawing`,
+        ready && !(await asked()) && !(await destroyed()) && (await dirtyDot()) && (await steps(n)) === op, await steps(n));
+
+      ready = await open();
+      await fill();
+      n = await ipcLen();
+      await fire(SAVE);
+      R.record(G, `${kind} being typed: Save includes the text`, ready && (await steps(n)) === `${op} → save` && !(await dirtyDot()), await steps(n));
+    }
+
+    // The inspector's own arrow fields commit on blur, which a window close never triggers.
+    await savedArrow();
+    const field = await page.eval(`(() => { const t = document.querySelector('.inspector .style-panel textarea'); t?.focus(); return !!t && document.activeElement === t; })()`);
+    await type('side panel');
+    let n = await ipcLen();
+    await fire(CLOSE);
+    const fieldAsked = await asked();
+    await press('Save & Close');
+    R.record(G, 'Inspector arrow text being typed: close asks, then Save & Close saves it',
+      field && fieldAsked && (await steps(n)) === '{"above":"side panel"} → save → destroy', `field=${field} asked=${fieldAsked} · ${await steps(n)}`);
+
+    // Nothing typed means nothing to ask about.
+    const untouched = await openArrowText();
+    n = await ipcLen();
+    await fire(CLOSE);
+    R.record(G, 'Arrow editor opened but unchanged: close neither edits nor asks', untouched && (await steps(n)) === 'destroy', await steps(n));
+
+    await openCaption();
+    await type('Dropped');
+    await page.key('Escape');
+    await settle(150);
+    n = await ipcLen();
+    await fire(CLOSE);
+    R.record(G, 'Caption cancelled with Esc: close neither edits nor asks', (await steps(n)) === 'destroy', await steps(n));
+
+    // Two close requests in a row must not add the caption twice.
+    await openCaption();
+    await type('Draft caption');
+    n = await ipcLen();
+    await fire(`(${CLOSE}, ${CLOSE})`);
+    R.record(G, 'Two close requests at once add the caption once', (await asked()) && (await steps(n)) === CAPTION, await steps(n));
+
+    // If the engine refuses the text, stay put with the text still in the editor.
+    const hook = (body) => page.eval(`(() => { const t = window.__TAURI_INTERNALS__, real = t.invoke; t.invoke = (cmd, args, opts) => { ${body} return real(cmd, args, opts); }; return true; })()`);
+    await openCaption();
+    await type('Refused text');
+    await hook(`if (cmd === 'draw_apply_edit') return Promise.reject('refused');`);
+    n = await ipcLen();
+    await fire(CLOSE);
+    const kept = await page.eval(`document.querySelector('[aria-label="Rich caption text"]')?.value || ''`);
+    const refusedStayed = !(await destroyed());
+    await fire(SAVE);
+    const notSaved = !(await steps(n)).includes('save');
+    await page.key('Escape');
+    await settle(150);
+    await fire(CLOSE);
+    R.record(G, 'Refused text stays in the editor, blocks close and save, and Esc releases it',
+      kept === 'Refused text' && refusedStayed && notSaved && (await destroyed()), `kept="${kept}" stayed=${refusedStayed} notSaved=${notSaved}`);
+
+    // The engine can be dirty before the page hears about it.
+    await begin();
+    await page.eval('window.__mockState.dirty = true, true');
+    const pageClean = !(await dirtyDot());
+    await fire(CLOSE);
+    R.record(G, 'Close asks when only the engine knows about unsaved work', pageClean && (await asked()) && !(await destroyed()));
+
+    // An edit that lands just after the file is written is not in the file, so it must stay unsaved.
+    await openCaption();
+    await type('First');
+    await page.key('Enter');
+    await settle(300);
+    await hook(`if (cmd === 'study_save_dialog') return real(cmd, args, opts).then((r) => { window.__mockState.dirty = true; return r; });`);
+    await fire(SAVE);
+    const lateDirty = (await page.eval('window.__mockState.dirty')) && (await dirtyDot());
+    await fire(CLOSE);
+    R.record(G, 'An edit landing right after a save is still unsaved', lateDirty && (await asked()) && !(await destroyed()), `dirty=${lateDirty}`);
+    await press('Save & Close');
+    R.record(G, 'Save & Close keeps asking when an edit lands during the save', (await asked()) && !(await destroyed()));
+
+    // A dirty check that fails proves nothing, so it must never let work go.
+    const failChecks = () => hook(`if (cmd === 'document_is_dirty' && !window.__checksWork) return Promise.reject('unavailable');`);
+    for (const [name, leave] of [['close', CLOSE], ['open', OPEN]]) {
+      await begin();
+      await page.eval('window.__mockState.dirty = true, true');
+      await failChecks();
+      const unaware = !(await dirtyDot());
+      n = await ipcLen();
+      await fire(leave);
+      R.record(G, `Unsaved check fails: ${name} asks first`, unaware && (await asked()) && (await steps(n)) === '', `clean=${unaware} asked=${await asked()} · ${await steps(n)}`);
+    }
+
+    await openCaption();
+    await type('Draft caption');
+    await failChecks();
+    n = await ipcLen();
+    await fire(CLOSE);
+    await press('Save & Close');
+    const told = await page.eval(`(document.querySelector('.close-confirm-dialog [role="alert"]')?.textContent || '').includes('Could not confirm that every change was saved')`);
+    R.record(G, 'Unsaved check fails after Save & Close: stays open and says why',
+      (await steps(n)) === `${CAPTION} → save` && (await asked()) && !(await destroyed()) && told, `told=${told} · ${await steps(n)}`);
+    await page.eval('window.__checksWork = true');
+    await press('Save & Close');
+    R.record(G, 'Save & Close works again once the check does', await destroyed(), await steps(n));
+
+    // The plain browser demo has no engine to ask, so it must not start out unsaved.
+    const demo = await chrome.newPage();
+    await demo.init({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+    await demo.goto(server.origin + '/');
+    await demo.waitFor(`!!document.querySelector('.titlebar')`, 10000);
+    await settle(400);
+    const demoState = await demo.eval(`({ tauri: '__TAURI_INTERNALS__' in window, dirty: !!document.querySelector('.dirty-indicator') })`);
+    await demo.close();
+    R.record(G, 'Browser demo starts without unsaved changes', !demoState.tauri && !demoState.dirty, JSON.stringify(demoState));
   }
 
   // =============================================================================

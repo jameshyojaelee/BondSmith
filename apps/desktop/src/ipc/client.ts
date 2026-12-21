@@ -1761,12 +1761,13 @@ export async function exportOpenInFigsmith(): Promise<ActionReceipt> {
   throw new Error(`Open in FigSmith ${DESKTOP_ONLY}`);
 }
 
+/** A failed check counts as dirty: asking once too often beats dropping unsaved work. */
 export async function documentIsDirty(): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   try {
     return await invoke<boolean>("document_is_dirty");
   } catch {
-    return false;
+    return true;
   }
 }
 
