@@ -26,7 +26,13 @@ fn candidates_cover_bundle_layouts_and_dev_build() {
         .iter()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .collect();
-    assert!(s.iter().any(|p| p.contains("/../Frameworks/")), "{s:?}");
+    // On Windows, canonicalized verbatim `\\?\` paths collapse `..` lexically, so
+    // `dir.join("..").join("Frameworks")` resolves to `<parent>/Frameworks/<name>`
+    // without a literal `/../` segment; verify both parent and sibling `Frameworks/`.
+    assert!(
+        s.iter().filter(|p| p.contains("/Frameworks/")).count() >= 2,
+        "{s:?}"
+    );
     assert!(s.iter().any(|p| p.contains("/lib/")), "{s:?}");
     if cfg!(debug_assertions) {
         assert!(
