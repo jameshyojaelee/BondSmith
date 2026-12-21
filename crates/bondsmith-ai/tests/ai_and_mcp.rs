@@ -25,9 +25,10 @@ use bondsmith_ai::nmr_assist::{
     ExperimentalDraftRequest, ExperimentalJournalStyle, NmrPeak, check_nmr_structure_consistency,
     draft_experimental_section, process_bruker_1d,
 };
+#[cfg(unix)]
+use bondsmith_ai::providers::find_executable;
 use bondsmith_ai::providers::{
     AiClient, ChatMessage, ChatRole, augmented_path_dirs, detect_available_providers,
-    find_executable,
 };
 use bondsmith_ai::tools::{
     ChemRenderExporter, ExportFormat, ExportedFigure, FigureExporter, MAX_INLINE_SVG_BYTES,
@@ -1429,15 +1430,25 @@ fn wire_security_normalization_and_alternation() {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
+                let mut content_len = 0usize;
                 while reader.read_line(&mut line).unwrap_or(0) > 0 {
                     if line == "\r\n" || line == "\n" {
                         break;
                     }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
                     line.clear();
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
                 }
                 let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/steal\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         let settings = AiSettings {
