@@ -64,6 +64,7 @@ fn arrow_kind_name(k: ArrowKind) -> &'static str {
         ArrowKind::BlockWide => "block_wide",
         ArrowKind::CurvedMechanism => "curved_mechanism",
         ArrowKind::CurvedByproduct => "curved_byproduct",
+        ArrowKind::CurvedFishhook => "curved_fishhook",
     }
 }
 
@@ -279,6 +280,7 @@ fn every_arrow_kind_with_rich_above_below_labels_and_inline_label_editing() {
         ArrowKind::Retrosynthetic,
         ArrowKind::CurvedMechanism,
         ArrowKind::CurvedByproduct,
+        ArrowKind::CurvedFishhook,
         ArrowKind::Resonance,
     ];
     for (i, k) in kinds.iter().enumerate() {
@@ -296,7 +298,10 @@ fn every_arrow_kind_with_rich_above_below_labels_and_inline_label_editing() {
         assert_eq!(a.kind, k);
         assert_eq!(
             a.control.is_some(),
-            matches!(k, ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct)
+            matches!(
+                k,
+                ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct | ArrowKind::CurvedFishhook
+            )
         );
         // Display Y-down -> scene Y-up conversion happens exactly once.
         assert!((a.start.y + a.end.y) <= 0.0);
@@ -1051,4 +1056,195 @@ fn zz_render_templates_png() {
         });
         std::fs::write(dir.join(format!("{}.json", info.id)), summary.to_string()).unwrap();
     }
+}
+
+#[test]
+fn v03_direct_manipulation_rotate_flip_arrow_bow_shape_resize_stamp_scale_and_cleanup_selection() {
+    let mut e = blank();
+    let (ring_a, ring_b) = two_benzenes(&mut e);
+
+    // Add a fishhook curved arrow, a callout box, an arc bracket, a text box, and a stamp.
+    edit(
+        &mut e,
+        r#"{"op":"add_arrow","kind":"curved_fishhook","x1":40,"y1":0,"x2":90,"y2":0}"#,
+    );
+    assert_eq!(e.scene.arrows.len(), 1);
+    assert_eq!(e.scene.arrows[0].kind, ArrowKind::CurvedFishhook);
+    let orig_ctrl = e.scene.arrows[0].control.expect("fishhook must have default control");
+
+    edit(
+        &mut e,
+        r#"{"op":"add_shape","shape":"callout_box","x1":-30,"y1":-30,"x2":30,"y2":30,"title":"A"}"#,
+    );
+    edit(
+        &mut e,
+        r#"{"op":"add_shape","shape":"arc_bracket","x1":10,"y1":-20,"x2":50,"y2":20}"#,
+    );
+    edit(&mut e, r#"{"op":"add_text_box","x":65,"y":-20,"markup":"hv"}"#);
+    edit(
+        &mut e,
+        r#"{"op":"add_stamp","kind":"lightbulb_hv","x":65,"y":-35}"#,
+    );
+
+    // 1. FlipArrowBow reflects control point across start->end chord (double flip = identity).
+    edit(&mut e, r#"{"op":"flip_arrow_bow","id":"arr_1"}"#);
+    let flipped_ctrl = e.scene.arrows[0].control.unwrap();
+    assert!((flipped_ctrl.y + orig_ctrl.y).abs() < 1e-6);
+    assert!((flipped_ctrl.x - orig_ctrl.x).abs() < 1e-6);
+    edit(&mut e, r#"{"op":"flip_arrow_bow","id":"arr_1"}"#);
+    let restored_ctrl = e.scene.arrows[0].control.unwrap();
+    assert!((restored_ctrl.y - orig_ctrl.y).abs() < 1e-6);
+
+    // 2. SetArrowGeometry updates start, end, and explicit control point.
+    edit(
+        &mut e,
+        r#"{"op":"set_arrow_geometry","id":"arr_1","start_x":35,"start_y":5,"end_x":95,"end_y":5,"control_x":65,"control_y":-25}"#,
+    );
+    assert!((e.scene.arrows[0].start.x - 35.0).abs() < EPS);
+    assert!((e.scene.arrows[0].start.y - (-5.0)).abs() < EPS);
+    assert!((e.scene.arrows[0].control.unwrap().y - 25.0).abs() < EPS);
+
+    // 3. SetShapeGeometry resizes CalloutBox and updates ArcBracket angles.
+    edit(
+        &mut e,
+        r#"{"op":"set_shape_geometry","id":"shp_1","x":-40,"y":-50,"width":100,"height":80}"#,
+    );
+    if let SchemeShapeKind::CalloutBox { min, max, .. } = &e.scene.shapes[0].kind {
+        assert!(((max.x - min.x) - 100.0).abs() < EPS);
+        assert!(((max.y - min.y) - 80.0).abs() < EPS);
+    } else {
+        panic!("expected CalloutBox");
+    }
+    edit(
+        &mut e,
+        r#"{"op":"set_shape_geometry","id":"shp_2","x":20,"y":-10,"width":40,"height":40,"arc_start_deg":15,"arc_end_deg":165}"#,
+    );
+    if let SchemeShapeKind::ArcBracket {
+        radius_pt,
+        start_deg,
+        end_deg,
+        ..
+    } = &e.scene.shapes[1].kind
+    {
+        assert!((*radius_pt - 20.0).abs() < EPS);
+        assert!((*start_deg - 15.0).abs() < EPS);
+        assert!((*end_deg - 165.0).abs() < EPS);
+    } else {
+        panic!("expected ArcBracket");
+    }
+
+    // 4. SetStampScale clamps safely to [0.4, 3.0].
+    edit(&mut e, r#"{"op":"set_stamp_scale","id":"stm_1","scale":9.5}"#);
+    assert!((e.scene.stamps[0].scale - 3.0).abs() < EPS);
+    edit(&mut e, r#"{"op":"set_stamp_scale","id":"stm_1","scale":0.1}"#);
+    assert!((e.scene.stamps[0].scale - 0.4).abs() < EPS);
+    edit(&mut e, r#"{"op":"set_stamp_scale","id":"stm_1","scale":1.5}"#);
+    assert!((e.scene.stamps[0].scale - 1.5).abs() < EPS);
+
+    // 5. RotateSelection rotates ONLY ring A + arr_1 + txt_1 + stm_1 in one undo step; ring B stays put!
+    let ring_b_before: Vec<_> = e
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| ring_b.contains(&a.id.to_string()))
+        .map(|a| (a.id, a.position))
+        .collect();
+    let ring_a_before: Vec<_> = e
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| ring_a.contains(&a.id.to_string()))
+        .map(|a| (a.id, a.position))
+        .collect();
+    let sel_rot = SchemeSelection {
+        atom_ids: ring_a.iter().cloned().collect(),
+        arrow_ids: vec!["arr_1".into()],
+        text_ids: vec!["txt_1".into()],
+        stamp_ids: vec!["stm_1".into()],
+        ..SchemeSelection::default()
+    };
+    let undo_before = e.undo_stack.len();
+    edit(
+        &mut e,
+        &format!(
+            r#"{{"op":"rotate_selection","selection":{},"angle_deg":90.0,"pivot_x":0.0,"pivot_y":0.0}}"#,
+            sel_json(&sel_rot)
+        ),
+    );
+    assert_eq!(e.undo_stack.len(), undo_before + 1);
+    for (id, pos_before) in &ring_b_before {
+        let now = e.scene.atom(*id).unwrap().position;
+        assert!((now.x - pos_before.x).abs() < EPS && (now.y - pos_before.y).abs() < EPS);
+    }
+    let moved_a = e
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| ring_a.contains(&a.id.to_string()))
+        .zip(&ring_a_before)
+        .any(|(now, (_, old))| (now.position.x - old.x).abs() > 1.0);
+    assert!(moved_a, "ring A atoms must have rotated");
+
+    // 6. FlipSelection flips ONLY ring A around its own center; ring B untouched!
+    let sel_flip = SchemeSelection {
+        atom_ids: ring_a.iter().cloned().collect(),
+        ..SchemeSelection::default()
+    };
+    let a_cx_before = e
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| ring_a.contains(&a.id.to_string()))
+        .map(|a| a.position.x)
+        .sum::<f64>()
+        / 6.0;
+    edit(
+        &mut e,
+        &format!(
+            r#"{{"op":"flip_selection","selection":{},"axis":"horizontal"}}"#,
+            sel_json(&sel_flip)
+        ),
+    );
+    let a_cx_after = e
+        .scene
+        .atoms
+        .iter()
+        .filter(|a| ring_a.contains(&a.id.to_string()))
+        .map(|a| a.position.x)
+        .sum::<f64>()
+        / 6.0;
+    assert!((a_cx_after - a_cx_before).abs() < 1e-6);
+    for (id, pos_before) in &ring_b_before {
+        let now = e.scene.atom(*id).unwrap().position;
+        assert!((now.x - pos_before.x).abs() < EPS && (now.y - pos_before.y).abs() < EPS);
+    }
+
+    // 7. CleanUpSelection cleans ONLY ring A (if RDKit is available), leaving ring B & arr_1 untouched.
+    if chem_rdkit_bridge::bridge().is_ok() {
+        // Distort one atom of ring A so CoordGen has work to do.
+        edit(
+            &mut e,
+            &format!(
+                r#"{{"op":"move_atoms","atom_ids":["{}"],"dx":9.0,"dy":-6.0}}"#,
+                ring_a.iter().next().unwrap()
+            ),
+        );
+        let arr_before = e.scene.arrows[0].clone();
+        edit(
+            &mut e,
+            &format!(
+                r#"{{"op":"clean_up_selection","selection":{}}}"#,
+                sel_json(&sel_flip)
+            ),
+        );
+        assert_eq!(e.scene.arrows[0], arr_before);
+        for (id, pos_before) in &ring_b_before {
+            let now = e.scene.atom(*id).unwrap().position;
+            assert!((now.x - pos_before.x).abs() < EPS && (now.y - pos_before.y).abs() < EPS);
+        }
+    }
+
+    // Compile full scene cleanly to interactive BSDS.
+    let bsds = e.encode_active_scene_bsds(None).expect("compile BSDS");
+    assert!(!bsds.is_empty());
 }

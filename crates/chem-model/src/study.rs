@@ -187,12 +187,20 @@ pub struct DspRecipe {
     pub apodization: ApodizationFunction,
     #[serde(default = "default_zero_fill_factor")]
     pub zero_fill_factor: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_fill_size: Option<usize>,
     #[serde(default)]
     pub phase: PhaseParams,
     #[serde(default)]
     pub baseline: BaselineParams,
+    #[serde(default = "default_true")]
+    pub auto_reference: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_frac: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solvent_ref: Option<SolventReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_delta_ppm: Option<f64>,
     #[serde(default)]
     pub flip_f1_sign: bool,
 }
@@ -205,9 +213,13 @@ impl Default for DspRecipe {
             dc_offset: true,
             apodization: ApodizationFunction::default(),
             zero_fill_factor: 2,
+            zero_fill_size: None,
             phase: PhaseParams::default(),
             baseline: BaselineParams::default(),
+            auto_reference: true,
+            pivot_frac: None,
             solvent_ref: None,
+            manual_delta_ppm: None,
             flip_f1_sign: false,
         }
     }
@@ -232,12 +244,39 @@ pub struct SpectrumMeta {
     pub raw_sha256: String,
 }
 
+/// Persisted 1D NMR multiplet analysis record stored in `spectra/<sid>/multiplets.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MultipletRecord {
+    pub id: Uuid,
+    pub k_start: usize,
+    pub k_end: usize,
+    pub ppm_center: f64,
+    pub ppm_high: f64,
+    pub ppm_low: f64,
+    pub raw_area: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_h: Option<f64>,
+    #[serde(default)]
+    pub lines_hz: Vec<f64>,
+    pub multiplicity: String,
+    #[serde(default)]
+    pub j_hz: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// Complete spectrum entry attached to a [`Compound`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpectrumRecord {
     pub meta: SpectrumMeta,
     #[serde(default)]
     pub recipe: DspRecipe,
+    #[serde(default)]
+    pub multiplets: Vec<MultipletRecord>,
+    /// Raw spectrometer files (e.g., `"fid"`, `"acqus"`, `"procs"`) stored separately under
+    /// `spectra/<sid>/raw/<filename>` when permitted by [`RawDataPolicy`].
+    #[serde(skip)]
+    pub raw_files: BTreeMap<String, Vec<u8>>,
 }
 
 /// Compound metadata stored in `compounds/<id>/compound.json`.

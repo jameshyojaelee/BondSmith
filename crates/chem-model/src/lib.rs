@@ -2,7 +2,9 @@
 //! and isomorphic `.chem/` + `.chemz` package persistence.
 
 pub mod ids;
+pub mod import;
 pub mod keymap;
+pub mod lint;
 pub mod package;
 pub mod scene;
 pub mod scheme;
@@ -13,10 +15,15 @@ pub use ids::{
     ArrowId, AssignmentLink, AssignmentProvenance, AtomId, BondId, ChemTargetId, HSlot,
     IdParseError, RingFillId, ShapeId, SpectralTargetId, StampId, SuperatomId, TextBoxId,
 };
+pub use import::{
+    DEFAULT_IMPORT_BOND_LENGTH_PT, ImportError, import_cdxml, import_mol, import_mol_v2000,
+    import_mol_v3000, import_sdf,
+};
 pub use keymap::{
     CollisionKind, KeyBinding, KeyScope, Keymap, KeymapCollision, KeymapError, NormalizedChord,
     load_keymaps_dir, normalize_chord, validate_keymap_set,
 };
+pub use lint::{LintReport, StructureWarning, WarningCategory, WarningSeverity, lint_scene};
 pub use package::{
     MAX_PREVIEW_SVG_BYTES, PackageError, convert_chem_dir_to_chemz, convert_chemz_to_chem_dir,
     is_valid_sha256_hex, load_chem_dir, load_chemz, save_chem_dir, save_chemz, sha256_hex,
@@ -37,8 +44,8 @@ pub use style::{
 };
 pub use study::{
     ApodizationFunction, BaselineMethod, BaselineParams, Compound, CompoundMetadata,
-    DigitalFilterMode, DspRecipe, PhaseParams, RawDataPolicy, SolventReference, SpectrumMeta,
-    SpectrumRecord, Study, StudyManifest, StyleDocument,
+    DigitalFilterMode, DspRecipe, MultipletRecord, PhaseParams, RawDataPolicy, SolventReference,
+    SpectrumMeta, SpectrumRecord, Study, StudyManifest, StyleDocument,
 };
 
 #[cfg(test)]
@@ -161,6 +168,8 @@ mod tests {
                 raw_sha256: raw_digest,
             },
             recipe: DspRecipe::default(),
+            multiplets: Vec::new(),
+            raw_files: std::collections::BTreeMap::new(),
         };
         compound.spectra.insert("spec_01_1H".to_owned(), spec);
 
@@ -781,5 +790,132 @@ mod tests {
         let mut bad2 = g.clone();
         bad2.ring_crossing_bonds[0].id = BondId(1);
         assert!(matches!(bad2.validate(), Err(SceneError::DuplicateBondId(BondId(1)))));
+    }
+
+    #[test]
+    fn chemz_round_trip_preserves_nmr_manual_delta_multiplets_raw_files_and_assignments() {
+        let root = temp_test_dir("nmr_roundtrip");
+        let chemz_path = root.join("nmr_full.chemz");
+        let chem_dir = root.join("nmr_full.chem");
+
+        let mut study = sample_study();
+        study.manifest.raw_data_policy = RawDataPolicy::EmbedUnderThresholdMb(25);
+
+        let cmpd = study.compounds.get_mut("cmpd_001").expect("compound");
+        let spec = cmpd.spectra.get_mut("spec_01_1H").expect("spectrum");
+        spec.recipe.manual_delta_ppm = Some(-0.0425);
+        spec.recipe.phase.ph0_deg = 12.5;
+        spec.recipe.phase.ph1_deg = -4.25;
+        spec.multiplets = vec![
+            MultipletRecord {
+                id: Uuid::from_u128(0x0194_0000_0000_7000_8000_0000_0000_0101),
+                k_start: 1200,
+                k_end: 1350,
+                ppm_center: 7.260,
+                ppm_high: 7.310,
+                ppm_low: 7.210,
+                raw_area: 12345.67,
+                n_h: Some(2.0),
+                lines_hz: vec![3628.1, 3635.4],
+                multiplicity: "d".to_owned(),
+                j_hz: vec![7.3],
+                label: Some("Ar-H".to_owned()),
+            },
+            MultipletRecord {
+                id: Uuid::from_u128(0x0194_0000_0000_7000_8000_0000_0000_0102),
+                k_start: 4100,
+                k_end: 4220,
+                ppm_center: 1.45,
+                ppm_high: 1.50,
+                ppm_low: 1.40,
+                raw_area: 55555.0,
+                n_h: Some(9.0),
+                lines_hz: vec![725.2],
+                multiplicity: "s".to_owned(),
+                j_hz: Vec::new(),
+                label: Some("Boc t-Bu".to_owned()),
+            },
+        ];
+        spec.raw_files
+            .insert("fid".to_owned(), vec![0x00, 0x01, 0x7f, 0xff, 0x42, 0x99]);
+        spec.raw_files
+            .insert("acqus".to_owned(), b"##TITLE= Parameter file\n##$SFO1= 500.13\n".to_vec());
+        spec.raw_files
+            .insert("procs".to_owned(), b"##TITLE= Processing file\n##$SI= 65536\n".to_vec());
+
+        save_chemz(&study, &chemz_path).expect("save chemz with NMR data");
+        save_chem_dir(&study, &chem_dir).expect("save chem dir with NMR data");
+
+        // Verify expected on-disk package layout.
+        assert!(
+            chem_dir
+                .join("compounds/cmpd_001/spectra/spec_01_1H/multiplets.json")
+                .is_file()
+        );
+        assert!(
+            chem_dir
+                .join("compounds/cmpd_001/spectra/spec_01_1H/raw/fid")
+                .is_file()
+        );
+        assert!(
+            chem_dir
+                .join("compounds/cmpd_001/spectra/spec_01_1H/raw/acqus")
+                .is_file()
+        );
+        assert!(
+            chem_dir
+                .join("compounds/cmpd_001/spectra/spec_01_1H/raw/procs")
+                .is_file()
+        );
+
+        // Reopen both `.chemz` and `.chem/` and verify byte-faithful round-trip.
+        let from_zip = load_chemz(&chemz_path).expect("load chemz");
+        let from_dir = load_chem_dir(&chem_dir).expect("load chem dir");
+        assert_eq!(from_zip.compounds, study.compounds);
+        assert_eq!(from_dir.compounds, study.compounds);
+
+        let rt_spec = &from_zip.compounds["cmpd_001"].spectra["spec_01_1H"];
+        assert_eq!(rt_spec.recipe.manual_delta_ppm, Some(-0.0425));
+        assert_eq!(rt_spec.multiplets.len(), 2);
+        assert_eq!(rt_spec.multiplets[0].j_hz, vec![7.3]);
+        assert_eq!(rt_spec.raw_files["fid"], vec![0x00, 0x01, 0x7f, 0xff, 0x42, 0x99]);
+        assert_eq!(from_zip.compounds["cmpd_001"].assignments.len(), 2);
+
+        // Verify `RawDataPolicy::LinkedOnly` omits raw files while keeping multiplets & recipes.
+        let mut linked = study.clone();
+        linked.manifest.raw_data_policy = RawDataPolicy::LinkedOnly;
+        let linked_path = root.join("nmr_linked.chemz");
+        save_chemz(&linked, &linked_path).expect("save linked chemz");
+        let loaded_linked = load_chemz(&linked_path).expect("load linked chemz");
+        let linked_spec = &loaded_linked.compounds["cmpd_001"].spectra["spec_01_1H"];
+        assert!(linked_spec.raw_files.is_empty());
+        assert_eq!(linked_spec.multiplets.len(), 2);
+        assert_eq!(linked_spec.recipe.manual_delta_ppm, Some(-0.0425));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn curved_fishhook_arrow_validates_and_round_trips_json() {
+        let mut g = SceneGraph::new("acs_journal_14_4pt");
+        g.arrows.push(SchemeArrow {
+            id: ArrowId(9),
+            kind: ArrowKind::CurvedFishhook,
+            start: Point2D::new(0.0, 0.0),
+            end: Point2D::new(28.8, 0.0),
+            control: Some(Point2D::new(14.4, 14.4)),
+            color: Some("#c81e32".to_owned()),
+            width_pt: Some(0.7),
+            fill_hex: None,
+            above_label: None,
+            below_label: None,
+            above_offset_pt: 0.0,
+            below_offset_pt: 0.0,
+        });
+        g.validate().expect("CurvedFishhook arrow must validate cleanly");
+        let json = to_canonical_json_string(&g).expect("serialize");
+        assert!(json.contains("\"curved_fishhook\""));
+        let decoded: SceneGraph = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, g);
     }
 }

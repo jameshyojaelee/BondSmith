@@ -69,6 +69,29 @@ impl ByteOrder {
     }
 }
 
+fn decode_one_sample(c: &[u8], ty: SampleType, order: ByteOrder) -> f64 {
+    match (ty, order) {
+        (SampleType::I32, ByteOrder::Little) => {
+            f64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        }
+        (SampleType::I32, ByteOrder::Big) => {
+            f64::from(i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+        }
+        (SampleType::F32, ByteOrder::Little) => {
+            f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        }
+        (SampleType::F32, ByteOrder::Big) => {
+            f64::from(f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+        }
+        (SampleType::F64, ByteOrder::Little) => {
+            f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+        }
+        (SampleType::F64, ByteOrder::Big) => {
+            f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+        }
+    }
+}
+
 /// Decode a raw binary buffer of real samples.
 ///
 /// # Errors
@@ -87,29 +110,7 @@ pub fn decode_samples(
             width: w,
         });
     }
-    let out = bytes
-        .chunks_exact(w)
-        .map(|c| match (ty, order) {
-            (SampleType::I32, ByteOrder::Little) => {
-                f64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            }
-            (SampleType::I32, ByteOrder::Big) => {
-                f64::from(i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-            }
-            (SampleType::F32, ByteOrder::Little) => {
-                f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            }
-            (SampleType::F32, ByteOrder::Big) => {
-                f64::from(f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-            }
-            (SampleType::F64, ByteOrder::Little) => {
-                f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-            }
-            (SampleType::F64, ByteOrder::Big) => {
-                f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-            }
-        })
-        .collect();
+    let out = bytes.chunks_exact(w).map(|c| decode_one_sample(c, ty, order)).collect();
     Ok(out)
 }
 
@@ -417,17 +418,42 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 impl RawDigests {
-    /// Hash `fid` and `acqus` bytes.
+    /// Hash `fid` and `acqus` bytes in a single SHA-256 pass over `fid` (cloning the mid-stream
+    /// hasher state before appending `acqus` so `fid` is never hashed twice).
     #[must_use]
     pub fn compute(fid: &[u8], acqus: &[u8]) -> Self {
-        let mut h = Sha256::new();
-        h.update(fid);
-        h.update(acqus);
+        let mut h_fid = Sha256::new();
+        h_fid.update(fid);
+        Self::from_fid_hasher(h_fid, acqus)
+    }
+
+    fn from_fid_hasher(h_fid: Sha256, acqus: &[u8]) -> Self {
+        let mut h_both = h_fid.clone();
+        h_both.update(acqus);
         Self {
-            fid_sha256: sha256_hex(fid),
+            fid_sha256: hex(&h_fid.finalize()),
             acqus_sha256: sha256_hex(acqus),
-            fid_acqus_sha256: hex(&h.finalize()),
+            fid_acqus_sha256: hex(&h_both.finalize()),
         }
+    }
+}
+
+/// Options controlling how [`Bruker1D::read_with_options`] reads a Bruker 1D experiment folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrukerReadOptions {
+    /// Preferred processing number (`pdata/<procno>`, default `1`).
+    pub procno: u32,
+    /// When `false` and a raw `fid` is present, skip eagerly reading/decoding `pdata/<n>/{1r,1i}`
+    /// binary arrays (still parsing lightweight `procs` metadata so `procs()` and
+    /// `pdata_1r_available()` stay accurate; call [`Bruker1D::load_pdata_if_needed`] to decode
+    /// `processed` on demand). Ignored when `fid` is absent so processed-`1r`-only folders always
+    /// load `pdata` eagerly.
+    pub load_pdata: bool,
+}
+
+impl Default for BrukerReadOptions {
+    fn default() -> Self {
+        Self { procno: 1, load_pdata: true }
     }
 }
 
@@ -447,7 +473,7 @@ pub struct ProcessedSpectrum {
 }
 
 /// A Bruker 1D experiment.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Bruker1D {
     /// Experiment directory.
     pub dir: PathBuf,
@@ -458,10 +484,27 @@ pub struct Bruker1D {
     /// Complex FID exactly as stored: every complete complex pair in the file, including
     /// any zero padding past `TD` (TopSpin pads each FID to a 1024-byte block), unscaled.
     pub fid: Vec<Complex64>,
-    /// Processed data from `pdata/<n>`, if present.
+    /// Processed data from `pdata/<n>`, if loaded.
     pub processed: Option<ProcessedSpectrum>,
     /// SHA-256 digests of `fid` and `acqus`.
     pub digests: RawDigests,
+    /// Pending `pdata/<n>` directory when loaded with `load_pdata: false`.
+    #[serde(skip)]
+    lazy_pdata_dir: Option<PathBuf>,
+    /// Lightweight `procs` parameters parsed without decoding `1r`/`1i` when `load_pdata: false`.
+    #[serde(skip)]
+    procs_meta: Option<ProcessingParams>,
+}
+
+impl PartialEq for Bruker1D {
+    fn eq(&self, other: &Self) -> bool {
+        self.dir == other.dir
+            && self.acqus == other.acqus
+            && self.acqus_raw == other.acqus_raw
+            && self.fid == other.fid
+            && self.processed == other.processed
+            && self.digests == other.digests
+    }
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, SpectraIoError> {
@@ -519,8 +562,12 @@ pub fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
     matches.into_iter().next()
 }
 
-fn find_dir_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
-    let direct = dir.join(name);
+/// Resolve a subdirectory inside `dir` by name, trying an exact match first and falling back
+/// to an ASCII case-insensitive directory scan (handles `PDATA` / `PData` on case-sensitive
+/// filesystems).
+#[must_use]
+pub fn find_dir_case_insensitive(dir: &Path, target: &str) -> Option<PathBuf> {
+    let direct = dir.join(target);
     if direct.is_dir() {
         return Some(direct);
     }
@@ -530,7 +577,7 @@ fn find_dir_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
         .filter(|e| {
             e.file_name()
                 .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
         })
         .map(|e| e.path())
         .filter(|p| p.is_dir())
@@ -545,12 +592,15 @@ fn has_procs_and_1r(pdir: &Path) -> bool {
 }
 
 /// Locate a valid `pdata/<n>` directory containing both `procs` and `1r` (case-insensitively),
-/// preferring `preferred_procno` and falling back to the lowest numeric `pdata/<n>`.
-fn resolve_pdata_dir(exp_dir: &Path, preferred_procno: u32) -> Option<PathBuf> {
+/// preferring `procno` when `Some` and falling back to the lowest numeric `pdata/<n>`.
+#[must_use]
+pub fn resolve_pdata_dir(exp_dir: &Path, procno: Option<u32>) -> Option<(u32, PathBuf)> {
     let pdata_root = find_dir_case_insensitive(exp_dir, "pdata")?;
-    let preferred = pdata_root.join(preferred_procno.to_string());
-    if preferred.is_dir() && has_procs_and_1r(&preferred) {
-        return Some(preferred);
+    if let Some(preferred_procno) = procno {
+        let preferred = pdata_root.join(preferred_procno.to_string());
+        if preferred.is_dir() && has_procs_and_1r(&preferred) {
+            return Some((preferred_procno, preferred));
+        }
     }
     let entries = fs::read_dir(&pdata_root).ok()?;
     let mut numeric_dirs: Vec<(u32, PathBuf)> = entries
@@ -565,8 +615,10 @@ fn resolve_pdata_dir(exp_dir: &Path, preferred_procno: u32) -> Option<PathBuf> {
             }
         })
         .collect();
-    numeric_dirs.sort_by_key(|(num, _)| *num);
-    numeric_dirs.into_iter().next().map(|(_, p)| p)
+    numeric_dirs.sort_by(|(num_a, path_a), (num_b, path_b)| {
+        num_a.cmp(num_b).then_with(|| path_a.cmp(path_b))
+    });
+    numeric_dirs.into_iter().next()
 }
 
 /// Scale decoded samples by `scale`, validating that finite inputs do not overflow past
@@ -592,13 +644,109 @@ fn scale_samples_checked(
     Ok(out)
 }
 
+/// Stream `fid`, decode complex pairs, and update SHA-256 in a single pass over the file
+/// bytes (no duplicate full-file buffer allocation and no double SHA-256 pass).
+fn read_decode_hash_fid(
+    path: &Path,
+    ty: SampleType,
+    order: ByteOrder,
+) -> Result<(Vec<Complex64>, Sha256), SpectraIoError> {
+    use std::io::Read;
+
+    let mut file = fs::File::open(path)
+        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+    let w = ty.width();
+    let pair_w = w * 2;
+    let capacity = file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .map_or(0, |len| len / pair_w);
+
+    let mut fid = Vec::with_capacity(capacity);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut carry = [0u8; 16]; // pair_w is at most 16 bytes (2 * f64)
+    let mut carry_len = 0usize;
+    let mut total_bytes = 0usize;
+
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n;
+        let chunk = &buf[..n];
+        hasher.update(chunk);
+
+        let mut offset = 0usize;
+        if carry_len > 0 {
+            let need = pair_w - carry_len;
+            if n < need {
+                carry[carry_len..carry_len + n].copy_from_slice(chunk);
+                carry_len += n;
+                continue;
+            }
+            carry[carry_len..pair_w].copy_from_slice(&chunk[..need]);
+            let re = decode_one_sample(&carry[..w], ty, order);
+            let im = decode_one_sample(&carry[w..pair_w], ty, order);
+            fid.push(Complex64::new(re, im));
+            carry_len = 0;
+            offset = need;
+        }
+
+        let rem = &chunk[offset..];
+        let pairs_iter = rem.chunks_exact(pair_w);
+        let tail = pairs_iter.remainder();
+        for c in pairs_iter {
+            let re = decode_one_sample(&c[..w], ty, order);
+            let im = decode_one_sample(&c[w..pair_w], ty, order);
+            fid.push(Complex64::new(re, im));
+        }
+        if !tail.is_empty() {
+            carry[..tail.len()].copy_from_slice(tail);
+            carry_len = tail.len();
+        }
+    }
+
+    if carry_len != 0 {
+        if !total_bytes.is_multiple_of(w) {
+            return Err(SpectraIoError::Truncated {
+                what: "fid".to_string(),
+                bytes: total_bytes,
+                width: w,
+            });
+        }
+        return Err(SpectraIoError::OddSampleCount(total_bytes / w));
+    }
+
+    Ok((fid, hasher))
+}
+
 impl Bruker1D {
-    /// Read a Bruker 1D experiment folder using processing number `1`.
+    /// Read a Bruker 1D experiment folder using processing number `1` (eagerly decoding `pdata`
+    /// when present for full backwards compatibility).
     ///
     /// # Errors
     /// I/O errors, missing required parameters, unsupported `DTYPA`, truncated `fid`.
     pub fn read(dir: impl AsRef<Path>) -> Result<Self, SpectraIoError> {
         Self::read_with_procno(dir, 1)
+    }
+
+    /// Read a Bruker 1D experiment folder quickly, skipping eager decode of `pdata/<n>/{1r,1i}`
+    /// binary arrays whenever a raw `fid` is present.
+    ///
+    /// Lightweight `procs` metadata is still parsed so [`Self::procs`] and
+    /// [`Self::pdata_1r_available`] remain accurate; call [`Self::load_pdata_if_needed`] to
+    /// materialize `processed` on demand. Processed-`1r`-only folders (without `fid`) still load
+    /// `pdata` eagerly.
+    ///
+    /// # Errors
+    /// I/O errors, missing required parameters, unsupported `DTYPA`, truncated `fid`.
+    pub fn read_fast(dir: impl AsRef<Path>) -> Result<Self, SpectraIoError> {
+        Self::read_with_options(dir, BrukerReadOptions { procno: 1, load_pdata: false })
     }
 
     /// Read a Bruker 1D experiment folder with an explicit processing number.
@@ -612,6 +760,18 @@ impl Bruker1D {
     /// I/O errors (including when neither `fid` nor `pdata/<n>/{procs,1r}` exists),
     /// missing required parameters, unsupported data types, truncated files.
     pub fn read_with_procno(dir: impl AsRef<Path>, procno: u32) -> Result<Self, SpectraIoError> {
+        Self::read_with_options(dir, BrukerReadOptions { procno, load_pdata: true })
+    }
+
+    /// Read a Bruker 1D experiment folder with explicit [`BrukerReadOptions`].
+    ///
+    /// # Errors
+    /// I/O errors (including when neither `fid` nor `pdata/<n>/{procs,1r}` exists),
+    /// missing required parameters, unsupported data types, truncated files.
+    pub fn read_with_options(
+        dir: impl AsRef<Path>,
+        opts: BrukerReadOptions,
+    ) -> Result<Self, SpectraIoError> {
         let dir = dir.as_ref().to_path_buf();
         let acqus_path = find_file_case_insensitive(&dir, "acqus")
             .unwrap_or_else(|| dir.join("acqus"));
@@ -619,33 +779,38 @@ impl Bruker1D {
         let acqus_raw = ParamSet::parse(&acqus_text);
         let acqus = AcquisitionParams::from_params(&acqus_raw)?;
 
-        let pdata_res = resolve_pdata_dir(&dir, procno).map(|pdir| Self::read_pdata(&pdir));
+        let pdata_dir = resolve_pdata_dir(&dir, Some(opts.procno)).map(|(_, p)| p);
 
-        let (fid, fid_bytes, processed) =
+        let (fid, fid_hasher, processed, lazy_pdata_dir, procs_meta) =
             if let Some(fid_path) = find_file_case_insensitive(&dir, "fid") {
-                let fid_bytes = read_file(&fid_path)?;
-                let samples = decode_samples(&fid_bytes, acqus.dtypa, acqus.bytorda, "fid")?;
-                if samples.len() % 2 != 0 {
-                    return Err(SpectraIoError::OddSampleCount(samples.len()));
+                let (fid, fid_hasher) =
+                    read_decode_hash_fid(&fid_path, acqus.dtypa, acqus.bytorda)?;
+                if opts.load_pdata || fid.is_empty() || acqus.td_complex() == 0 {
+                    // When a valid raw FID exists, treat corrupt/unsupported pdata (e.g. a broken
+                    // secondary procno with unsupported DTYPP) as non-fatal so the FID stays readable.
+                    let processed = pdata_dir.and_then(|pdir| Self::read_pdata(&pdir).ok());
+                    (fid, fid_hasher, processed, None, None)
+                } else {
+                    let (lazy_dir, meta) = match pdata_dir {
+                        Some(pdir) => match Self::read_procs_meta(&pdir) {
+                            Ok((procs, has_nonempty_1r)) => {
+                                (has_nonempty_1r.then_some(pdir), Some(procs))
+                            }
+                            Err(_) => (None, None),
+                        },
+                        None => (None, None),
+                    };
+                    (fid, fid_hasher, None, lazy_dir, meta)
                 }
-                let fid: Vec<Complex64> =
-                    samples.as_chunks::<2>().0.iter().map(|c| Complex64::new(c[0], c[1])).collect();
-                // When a valid raw FID exists, treat corrupt/unsupported pdata (e.g. a broken
-                // secondary procno with unsupported DTYPP) as non-fatal so the FID stays readable.
-                let processed = match pdata_res {
-                    Some(Ok(p)) => Some(p),
-                    Some(Err(_)) | None => None,
-                };
-                (fid, fid_bytes, processed)
             } else {
-                let processed = match pdata_res {
+                let processed = match pdata_dir.map(|pdir| Self::read_pdata(&pdir)) {
                     Some(Ok(p)) => Some(p),
                     Some(Err(e)) => return Err(e),
                     None => None,
                 };
                 if processed.as_ref().is_some_and(|p| !p.real.is_empty()) {
                     // Processed-1r-only Bruker folder: no raw `fid`, but valid `pdata/<n>/{procs,1r}`.
-                    (Vec::new(), Vec::new(), processed)
+                    (Vec::new(), Sha256::new(), processed, None, None)
                 } else {
                     return Err(SpectraIoError::Io {
                         path: dir.join("fid"),
@@ -657,8 +822,30 @@ impl Bruker1D {
                 }
             };
 
-        let digests = RawDigests::compute(&fid_bytes, &acqus_bytes);
-        Ok(Self { dir, acqus, acqus_raw, fid, processed, digests })
+        let digests = RawDigests::from_fid_hasher(fid_hasher, &acqus_bytes);
+        Ok(Self {
+            dir,
+            acqus,
+            acqus_raw,
+            fid,
+            processed,
+            digests,
+            lazy_pdata_dir,
+            procs_meta,
+        })
+    }
+
+    fn read_procs_meta(pdir: &Path) -> Result<(ProcessingParams, bool), SpectraIoError> {
+        let procs_path = find_file_case_insensitive(pdir, "procs")
+            .unwrap_or_else(|| pdir.join("procs"));
+        let (text, _) = read_text(&procs_path)?;
+        let procs_raw = ParamSet::parse(&text);
+        let procs = ProcessingParams::from_params(&procs_raw)?;
+        let sample_width = procs.dtypp.width() as u64;
+        let has_nonempty_1r = find_file_case_insensitive(pdir, "1r")
+            .and_then(|p| fs::metadata(p).ok())
+            .is_some_and(|m| m.len() > 0 && m.len().is_multiple_of(sample_width));
+        Ok((procs, has_nonempty_1r))
     }
 
     fn read_pdata(pdir: &Path) -> Result<ProcessedSpectrum, SpectraIoError> {
@@ -682,16 +869,38 @@ impl Bruker1D {
         Ok(ProcessedSpectrum { procs, procs_raw, real, imag, real_unscaled })
     }
 
+    /// Decode and cache `pdata/<n>/{procs,1r,1i}` on demand when the experiment was opened
+    /// with lazy `pdata` loading (`load_pdata: false`).
+    ///
+    /// If `processed` is already loaded, returns it immediately without disk I/O.
+    ///
+    /// # Errors
+    /// Returns any I/O, parameter, or sample-decoding error from reading `pdata`.
+    pub fn load_pdata_if_needed(&mut self) -> Result<Option<&ProcessedSpectrum>, SpectraIoError> {
+        if self.processed.is_some() {
+            return Ok(self.processed.as_ref());
+        }
+        if let Some(pdir) = self.lazy_pdata_dir.as_deref() {
+            let parsed = Self::read_pdata(pdir)?;
+            self.processed = Some(parsed);
+            self.lazy_pdata_dir = None;
+            self.procs_meta = None;
+        }
+        Ok(self.processed.as_ref())
+    }
+
     /// `true` when raw time-domain FID samples are present.
     #[must_use]
     pub fn has_fid(&self) -> bool {
         !self.fid.is_empty()
     }
 
-    /// `true` when a non-empty processed `1r` spectrum (`pdata/<n>/{procs,1r}`) is available.
+    /// `true` when a non-empty processed `1r` spectrum (`pdata/<n>/{procs,1r}`) is available
+    /// (whether already decoded or available for lazy decode via [`Self::load_pdata_if_needed`]).
     #[must_use]
     pub fn pdata_1r_available(&self) -> bool {
         self.processed.as_ref().is_some_and(|p| !p.real.is_empty())
+            || self.lazy_pdata_dir.is_some()
     }
 
     /// The acquired portion of the FID (`min(len, TD/2)` complex points; drops block padding).
@@ -719,10 +928,10 @@ impl Bruker1D {
         self.fid.iter().map(|z| z * s).collect()
     }
 
-    /// Typed processing parameters, if `pdata` was found.
+    /// Typed processing parameters, if `pdata` was found (available even before lazy `1r` decode).
     #[must_use]
     pub fn procs(&self) -> Option<&ProcessingParams> {
-        self.processed.as_ref().map(|p| &p.procs)
+        self.processed.as_ref().map(|p| &p.procs).or(self.procs_meta.as_ref())
     }
 
     /// nmrglue-compatible unit conversion (needs `procs`).

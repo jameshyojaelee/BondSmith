@@ -1,13 +1,13 @@
 # Font Provenance & License Audit (`assets/fonts/`)
 
-All bundled fonts in BondSmith are strictly permissive (`OFL-1.1` / `Apache-2.0`) and metric-compatible with publication chemistry typography. **Zero LPPL, GUST Font License (including TeX Gyre Heros), GPL, or proprietary fonts are included.**
+All bundled fonts in BondSmith are strictly permissive (`OFL-1.1` / `Apache-2.0`) and metric-compatible with publication chemistry typography. **Zero LPPL, GUST Font License, GPL, or proprietary fonts are included.**
 
 ## Font Family Inventory
 
 | Family | Role | Upstream Repository | Version / Ref | License (SPDX) | License File |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Arimo** | Primary metric-exact sans-serif for chemical atom/caption labels (ACS, RSC, Wiley, Nature) | `https://github.com/googlefonts/arimo` | `main` (`fonts/ttf/`) | `OFL-1.1` *(originally Apache-2.0; upstream relicensed to SIL OFL 1.1)* | `arimo/LICENSE.txt` |
-| **Liberation Sans** | Fallback metric-exact sans-serif for Helvetica/Arial chemical compatibility | `https://github.com/liberationfonts/liberation-fonts` | `2.1.5` (`liberation-fonts-ttf-2.1.5.tar.gz`) | `OFL-1.1` | `liberation-sans/LICENSE.txt` |
+| **Liberation Sans** | Fallback metric-compatible sans-serif typeface for chemical atom/caption labels | `https://github.com/liberationfonts/liberation-fonts` | `2.1.5` (`liberation-fonts-ttf-2.1.5.tar.gz`) | `OFL-1.1` | `liberation-sans/LICENSE.txt` |
 | **STIX Two Text & Math** | Scientific/mathematical glyphs, Greek symbols ($\delta$, $\Xi$), reaction & spectroscopy notation | `https://github.com/stipub/stixfonts` | `v2.13b171` (`fonts/static_ttf/`) | `OFL-1.1` | `stix-two/LICENSE.txt` |
 | **Inter** | Application UI chrome and 16:9 HD Slide Deck bold typography | `https://github.com/rsms/inter` | `v4.1` (`Inter-4.1.zip`) | `OFL-1.1` | `inter/LICENSE.txt` |
 | **JetBrains Mono** | Monospace numeric readouts, ppm/Hz tables, SMILES/InChI, CLI/JSON inspection | `https://github.com/JetBrains/JetBrainsMono` | `v2.304` (`JetBrainsMono-2.304.zip`) | `OFL-1.1` | `jetbrains-mono/LICENSE.txt` |

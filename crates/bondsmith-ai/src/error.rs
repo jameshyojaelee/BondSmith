@@ -40,4 +40,7 @@ pub enum AiError {
 
     #[error("tool-calling loop exceeded maximum of {0} rounds")]
     MaxToolRoundsExceeded(usize),
+
+    #[error("request cancelled")]
+    Cancelled,
 }

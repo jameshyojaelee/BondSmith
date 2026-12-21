@@ -61,6 +61,7 @@ fn has_processed_1r(dir: &Path) -> bool {
     };
     if let Some(p1) = find_child_ci(&pdata, "1").filter(|p| p.is_dir())
         && has_file_ci(&p1, "1r")
+        && has_file_ci(&p1, "procs")
     {
         return true;
     }
@@ -69,7 +70,7 @@ fn has_processed_1r(dir: &Path) -> bool {
     };
     rd.filter_map(Result::ok).any(|e| {
         let p = e.path();
-        p.is_dir() && has_file_ci(&p, "1r")
+        p.is_dir() && has_file_ci(&p, "1r") && has_file_ci(&p, "procs")
     })
 }
 
@@ -416,4 +417,35 @@ pub fn describe_experiments(effective_root: &Path, exps: &[PathBuf]) -> Vec<Bruk
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_p2_13_has_processed_1r_requires_both_procs_and_1r() {
+        let dir = std::env::temp_dir().join(format!(
+            "bondsmith-bruker-import-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let p1 = dir.join("pdata").join("1");
+        fs::create_dir_all(&p1).expect("create pdata/1");
+        fs::write(dir.join("acqus"), "##$NUC1= <1H>\n").expect("write acqus");
+        fs::write(p1.join("1r"), [0u8; 16]).expect("write 1r");
+
+        assert!(
+            !is_experiment_dir(&dir),
+            "pdata/1/1r without procs must not be accepted as a Bruker experiment"
+        );
+
+        fs::write(p1.join("procs"), "##$SI= 4\n").expect("write procs");
+        assert!(
+            is_experiment_dir(&dir),
+            "pdata/1 with both procs and 1r must be accepted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

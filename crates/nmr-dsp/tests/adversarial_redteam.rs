@@ -1111,3 +1111,98 @@ fn huge_nc_proc_1r_stays_finite_through_arpls_and_nmr1() {
     assert!(y_min.is_finite() && y_max.is_finite(), "NMR1 envelope overflowed: {y_min}..{y_max}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `arPLS` and `SymmetricArPls` must produce identical finite baselines at both
+/// `n = 16_384` (direct solver) and `n = 16_385` (decimated 8K solver) even when `y`
+/// contains `NaN`/`Inf` samples or `lambda` is `NaN`/`<= 0.0`/`Inf`.
+#[test]
+fn arpls_nan_inf_inputs_and_bad_lambda_at_decimation_boundary() {
+    use nmr_dsp::estimate_baseline;
+
+    for &n in &[16_384usize, 16_385usize] {
+        let mut y: Vec<f64> = (0..n)
+            .map(|i| {
+                let x = i as f64 / n as f64;
+                let hump = 3.0 * (-((x - 0.5) / 0.2).powi(2)).exp();
+                let d = (x - 0.3) / 0.001;
+                hump + 20.0 / (1.0 + d * d)
+            })
+            .collect();
+        // Inject NaN, +Inf, -Inf into the spectrum.
+        y[100] = f64::NAN;
+        y[n / 2] = f64::INFINITY;
+        y[n - 101] = f64::NEG_INFINITY;
+
+        for method in [
+            BaselineMethod::ArPls { lambda: None, ratio: 1e-3, max_iter: 12 },
+            BaselineMethod::ArPls { lambda: Some(f64::NAN), ratio: 1e-3, max_iter: 12 },
+            BaselineMethod::ArPls { lambda: Some(0.0), ratio: 1e-3, max_iter: 12 },
+            BaselineMethod::ArPls { lambda: Some(-1e5), ratio: 1e-3, max_iter: 12 },
+            BaselineMethod::ArPls { lambda: Some(f64::INFINITY), ratio: 1e-3, max_iter: 12 },
+            BaselineMethod::SymmetricArPls { lambda: None, ratio: 1e-3, max_iter: 12 },
+            BaselineMethod::SymmetricArPls { lambda: Some(f64::NAN), ratio: 1e-3, max_iter: 12 },
+            BaselineMethod::AsLs { lambda: f64::NAN, p: f64::NAN, max_iter: 10 },
+        ] {
+            let res = estimate_baseline(&y, method);
+            assert_eq!(res.baseline.len(), n);
+            assert!(
+                res.lambda.is_finite() && res.lambda > 0.0,
+                "n={n} {method:?}: bad effective lambda {}",
+                res.lambda
+            );
+            assert!(
+                res.baseline.iter().all(|v| v.is_finite()),
+                "n={n} {method:?}: baseline contained non-finite values"
+            );
+            // Smooth hump near center (~3.0) must still be tracked reasonably despite Inf at n/2.
+            assert!(
+                (res.baseline[n / 2] - 3.0).abs() < 1.0,
+                "n={n} {method:?}: center baseline drifted to {}",
+                res.baseline[n / 2]
+            );
+        }
+    }
+}
+
+/// Mutating an interior FID sample (while keeping `fid[0]`, `fid[len/2]`, `fid[len-1]` and
+/// `digests.fid_sha256` untouched) AND changing digital-filter parameters (`digmod`/`grpdly`)
+/// must both invalidate `Pipeline1D` caches rather than returning stale spectra.
+#[test]
+fn pipeline_interior_fid_mutation_and_digital_filter_params_invalidate_cache() {
+    let mut exp = Bruker1D::read(oracle_bmrb_dir("bmse000001_1H")).expect("read bmse000001_1H");
+    let recipe = DspRecipe1D {
+        manual_phase: Some(PhaseParams::default()),
+        baseline: BaselineMethod::None,
+        auto_reference: false,
+        ..DspRecipe1D::default()
+    };
+
+    let mut pipe = Pipeline1D::new();
+    let p1 = pipe.process_bruker(&exp, &recipe).expect("first pass");
+    let p1_cached = pipe.process_bruker(&exp, &recipe).expect("cached pass");
+    assert_eq!(p1_cached.cache_hits, 2, "identical input should hit td + freq caches");
+
+    // 1. Mutate an interior FID sample (not 0, len/2, or len-1) without touching digests!
+    let interior_idx = 37;
+    assert_ne!(interior_idx, 0);
+    assert_ne!(interior_idx, exp.fid_td().len() / 2);
+    assert_ne!(interior_idx, exp.fid_td().len() - 1);
+    let mut exp_mut = exp.clone();
+    exp_mut.fid[interior_idx] += Complex64::new(1.0e7, -5.0e6);
+    assert_eq!(exp_mut.digests.fid_sha256, exp.digests.fid_sha256);
+
+    let p_mut = pipe.process_bruker(&exp_mut, &recipe).expect("mutated interior fid");
+    assert_eq!(p_mut.cache_hits, 0, "interior FID mutation must invalidate td and freq caches");
+    assert_ne!(p_mut.raw_blake3, p1.raw_blake3, "raw_blake3 must change on interior mutation");
+    assert_ne!(&*p_mut.real, &*p1.real, "spectrum must reflect interior FID mutation");
+
+    // 2. Changing digital-filter settings on identical FID bytes must invalidate td_cache!
+    exp.acqus.digmod = 0;
+    let p_digmod0 = pipe.process_bruker(&exp, &recipe).expect("digmod=0");
+    assert_eq!(
+        p_digmod0.cache_hits, 0,
+        "changing DIGMOD on identical FID must miss td_cache"
+    );
+    assert_eq!(p_digmod0.digital_filter.effective_grpdly, 0.0);
+    assert_ne!(&*p_digmod0.real, &*p1.real);
+}

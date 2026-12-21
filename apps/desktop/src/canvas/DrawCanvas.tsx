@@ -1,8 +1,9 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import React, { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cmToPt, getStyleSpec, type StyleSheetId } from "../data/styles";
 import {
   previewDrawEdit,
   richTextToMarkup,
+  type AlignMode,
   type ArrowKind,
   type BondPreset,
   type DrawOp,
@@ -12,10 +13,14 @@ import {
   type SchemeSelection,
   type ShapeTool,
   type StampKind,
+  type StructureWarningDto,
+  type StylePatch,
+  type WarningSeverity,
 } from "../ipc/client";
 import { isSchemeHitKind, type DecodedDisplayScene, type DecodedHitEntry, type SchemeHitKind } from "../ipc/wire";
+import { setEphemeralHover, setEphemeralTelemetry } from "../state/ephemeral";
 import { canvasPalette, themeBackdrop, themeInk, type ResolvedTheme } from "../theme";
-import { ReadOnlyHitCache, type LayoutUnit, type SnapGuideResult } from "./hitCache";
+import { isCurvedArrowKind, ReadOnlyHitCache, type LayoutUnit, type SnapGuideResult } from "./hitCache";
 import { DemandScheduler, type SchedulerTelemetry } from "./scheduler";
 import { attachDrawTrackpadNormalizer } from "./trackpad";
 
@@ -85,6 +90,14 @@ export interface DrawCanvasHandle {
   getSelection(): DrawSelection;
   setSelection(sel: DrawSelection): void;
   fitCamera(): void;
+  fitSelection(): void;
+  zoomIn(): void;
+  zoomOut(): void;
+  zoom100(): void;
+  setZoomPct(pct: number): void;
+  getZoomPct(): number;
+  flashEntity(id: string): void;
+  focusWarning(warning: StructureWarningDto): void;
 }
 
 export interface DrawCanvasProps {
@@ -96,17 +109,35 @@ export interface DrawCanvasProps {
   readonly arrowKind: ArrowKind;
   readonly shapeTool: ShapeTool;
   readonly stampKind: StampKind;
-  /** Canonical scene JSON (inline editors prefill existing text-box / arrow-label markup). */
+  /** Canonical scene JSON (inline editors & curved arrow hit/handles). */
   readonly sceneJson: SceneJson | null;
   readonly printPreviewLock: boolean;
   readonly spacePanHeld: boolean;
   readonly theme: ResolvedTheme;
-  readonly onHoverChange: (entry: DecodedHitEntry | null, worldPt: { x: number; y: number } | null) => void;
-  readonly onTelemetry: (telemetry: SchedulerTelemetry) => void;
   readonly onEdit: (op: DrawOp) => void;
+  readonly onAction?: (action: string, targetId?: string) => void;
   readonly onSelectionChange: (selection: DrawSelection) => void;
   readonly onHint?: (text: string) => void;
   readonly onSpacePanUsed?: () => void;
+  readonly onSmartPaste?: (xPt?: number, yPt?: number) => void;
+  readonly onOpenSmilesInsert?: () => void;
+  readonly onAlign?: (mode: AlignMode) => void;
+  readonly onDuplicate?: () => void;
+  readonly onDeleteSelection?: () => void;
+  readonly onStyle?: (patch: StylePatch) => void;
+  readonly onHoverChange?: (entry: DecodedHitEntry | null, worldPt: { x: number; y: number } | null) => void;
+  readonly onTelemetry?: (telemetry: SchedulerTelemetry) => void;
+  /** Read-only interactive mode used by `⌘3 Assign` split view. */
+  readonly readOnly?: boolean;
+  readonly highlightedAtomIds?: ReadonlySet<string>;
+  readonly assignedAtomIds?: ReadonlySet<string>;
+  readonly armedHint?: string | null;
+  readonly onAtomClick?: (atomId: string, altKey: boolean) => void;
+  readonly onAtomHover?: (atomId: string | null) => void;
+  /** Live non-blocking structure lint diagnostics (never painted in Print Preview Lock). */
+  readonly warnings?: readonly StructureWarningDto[];
+  readonly showWarnings?: boolean;
+  readonly focusedWarningId?: string | null;
 }
 
 interface Camera {
@@ -116,7 +147,17 @@ interface Camera {
   pxPerPt: number;
 }
 
-type PressMode = "pending" | "pan" | "bond" | "chain" | "marquee" | "lasso" | "move" | "arrow" | "shape";
+const BASE_PX_PER_PT = 4.2;
+
+type HandleDragKind =
+  | { readonly kind: "rotate"; readonly pivotX: number; readonly pivotY: number; readonly startAngleRad: number; curDeg: number }
+  | { readonly kind: "arrow_start"; readonly id: string; readonly endX: number; readonly endY: number; readonly ctrlX: number | null; readonly ctrlY: number | null; readonly curved: boolean }
+  | { readonly kind: "arrow_end"; readonly id: string; readonly startX: number; readonly startY: number; readonly ctrlX: number | null; readonly ctrlY: number | null; readonly curved: boolean }
+  | { readonly kind: "arrow_ctrl"; readonly id: string; readonly startX: number; readonly startY: number; readonly endX: number; readonly endY: number }
+  | { readonly kind: "shape_resize"; readonly id: string; readonly corner: "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w"; readonly origMinX: number; readonly origMinY: number; readonly origMaxX: number; readonly origMaxY: number }
+  | { readonly kind: "stamp_scale"; readonly id: string; readonly cx: number; readonly cy: number; readonly origScale: number; readonly startDist: number };
+
+type PressMode = "pending" | "pan" | "bond" | "chain" | "marquee" | "lasso" | "move" | "arrow" | "shape" | "handle";
 
 interface SelSets {
   atoms: Set<string>;
@@ -166,10 +207,8 @@ function setsSize(s: SelSets): number {
   return s.atoms.size + s.bonds.size + s.arrows.size + s.texts.size + s.shapes.size + s.stamps.size;
 }
 
-/** Smart-alignment guide lines (display space) shown while dragging a selection. */
 interface AlignGuide {
   readonly axis: "h" | "v";
-  /** y for horizontal guides, x for vertical guides. */
   readonly at: number;
   readonly from: number;
   readonly to: number;
@@ -179,6 +218,18 @@ type FloatEditor =
   | { readonly kind: "label"; readonly atomId: string | null; readonly wx: number; readonly wy: number; readonly sx: number; readonly sy: number }
   | { readonly kind: "text"; readonly textId: string | null; readonly wx: number; readonly wy: number; readonly sx: number; readonly sy: number }
   | { readonly kind: "arrow"; readonly arrowId: string; readonly sx: number; readonly sy: number };
+
+interface ContextMenuState {
+  readonly kind: "atom" | "bond" | "empty";
+  readonly targetId: string | null;
+  readonly wx: number;
+  readonly wy: number;
+  readonly rawX: number;
+  readonly rawY: number;
+  readonly sx: number;
+  readonly sy: number;
+  readonly label?: string;
+}
 
 interface Press {
   mode: PressMode;
@@ -195,16 +246,13 @@ interface Press {
   origCy: number;
   lasso: Array<[number, number]>;
   moveAtoms: Set<string>;
-  /** ⌥ held at press: the drag duplicates instead of moving. */
   duplicate: boolean;
-  /** Snapped drag delta (smart alignment guides applied). */
   snapDx: number;
   snapDy: number;
-  /** Bounding box of the moving selection at drag start (display space). */
   moveBox: { minX: number; minY: number; maxX: number; maxY: number } | null;
-  /** Static artboard units that the moving selection can align to. */
   targets: LayoutUnit[];
   guides: AlignGuide[];
+  handle?: HandleDragKind;
 }
 
 interface PreviewState {
@@ -214,29 +262,62 @@ interface PreviewState {
   offY: number;
 }
 
+interface ScreenRect {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+}
+
 const CLICK_SLOP_PX = 4;
 const HIT_TOL_PT = 2.6;
-/** Smart-alignment snap distance (centre-to-centre), pt. */
 const ALIGN_SNAP_PT = 4;
-/** Default ⌥-click / click-to-place arrow length in bond lengths. */
 const DEFAULT_ARROW_BONDS = 3;
+const HANDLE_HIT_PX = 9;
+const ROTATE_STEM_PX = 20;
+
 const ARROW_KIND_LABEL: Record<ArrowKind, string> = {
   straight: "→",
   block_wide: "block",
   equilibrium: "⇌",
   retrosynthetic: "⇒ retro",
   curved_mechanism: "curved",
+  curved_fishhook: "fishhook",
   curved_byproduct: "byproduct",
   resonance: "↔",
 };
+
 const TEXT_SUGGESTIONS = ["**3a**", "*hν*", "–CO_2", "{#2563eb|*this work*}", "R^1", "92%"];
 const LABEL_SUGGESTIONS = ["OH", "NH2", "NHBoc", "CO2Me", "CF3", "Ph", "TMS", "NO2", "CHO", "COOH", "OMe", "Cl", "Br"];
+
+const MINI_SWATCHES: ReadonlyArray<{ readonly hex: string; readonly name: string }> = [
+  { hex: "", name: "Default" },
+  { hex: "#c81e32", name: "Crimson" },
+  { hex: "#2563eb", name: "Cobalt" },
+  { hex: "#7c3aed", name: "Purple" },
+  { hex: "#0f766e", name: "Teal" },
+  { hex: "#10b981", name: "Mint" },
+  { hex: "#d97706", name: "Amber" },
+];
+
+const CTX_ELEMENTS: ReadonlyArray<{ readonly el: string; readonly key: string }> = [
+  { el: "C", key: "C" },
+  { el: "N", key: "N" },
+  { el: "O", key: "O" },
+  { el: "S", key: "S" },
+  { el: "P", key: "P" },
+  { el: "F", key: "F" },
+  { el: "Cl", key: "L" },
+  { el: "Br", key: "B" },
+  { el: "I", key: "I" },
+];
+
+const CTX_GROUPS = ["Me", "Et", "Ph", "Boc", "Bpin", "Fmoc", "N3"];
 
 function isAtomish(h: DecodedHitEntry | null): h is DecodedHitEntry & { readonly kind: "atom" | "superatom" } {
   return h !== null && (h.kind === "atom" || h.kind === "superatom");
 }
 
-/** 15°-snapped arrow end point (length preserved), display space. */
 function snapArrowEnd(p: { startX: number; startY: number; curX: number; curY: number }): {
   x: number;
   y: number;
@@ -254,7 +335,6 @@ function snapArrowEnd(p: { startX: number; startY: number; curX: number; curY: n
   };
 }
 
-/** Conventional counter-clockwise angle label for a display-space (Y-down) angle. */
 function displayAngleLabel(deg: number): string {
   let a = -deg;
   while (a <= -180) a += 360;
@@ -278,6 +358,163 @@ function cssLuminance(css: string): number {
   return 0;
 }
 
+type WarningStyleSpec = {
+  readonly stroke: string;
+  readonly fill: string;
+  readonly focusFill: string;
+  readonly icon: string;
+  readonly rank: number;
+};
+
+const WARNING_COLORS_LIGHT: Record<WarningSeverity, WarningStyleSpec> = {
+  error: {
+    stroke: "#b91c1c",
+    fill: "rgba(185, 28, 28, 0.11)",
+    focusFill: "rgba(185, 28, 28, 0.22)",
+    icon: "✕",
+    rank: 3,
+  },
+  warning: {
+    stroke: "#b45309",
+    fill: "rgba(180, 83, 9, 0.12)",
+    focusFill: "rgba(180, 83, 9, 0.23)",
+    icon: "⚠",
+    rank: 2,
+  },
+  info: {
+    stroke: "#2563eb",
+    fill: "rgba(37, 99, 235, 0.09)",
+    focusFill: "rgba(37, 99, 235, 0.19)",
+    icon: "ℹ",
+    rank: 1,
+  },
+};
+
+const WARNING_COLORS_DARK: Record<WarningSeverity, WarningStyleSpec> = {
+  error: {
+    stroke: "#f87171",
+    fill: "rgba(248, 113, 113, 0.16)",
+    focusFill: "rgba(248, 113, 113, 0.28)",
+    icon: "✕",
+    rank: 3,
+  },
+  warning: {
+    stroke: "#fbbf24",
+    fill: "rgba(251, 191, 36, 0.16)",
+    focusFill: "rgba(251, 191, 36, 0.28)",
+    icon: "⚠",
+    rank: 2,
+  },
+  info: {
+    stroke: "#60a5fa",
+    fill: "rgba(96, 165, 250, 0.16)",
+    focusFill: "rgba(96, 165, 250, 0.28)",
+    icon: "ℹ",
+    rank: 1,
+  },
+};
+
+function warningColorsFor(theme: ResolvedTheme): Record<WarningSeverity, WarningStyleSpec> {
+  return theme === "dark" ? WARNING_COLORS_DARK : WARNING_COLORS_LIGHT;
+}
+
+const WARNING_COLORS = WARNING_COLORS_LIGHT;
+
+function findWarningForHit(
+  hit: DecodedHitEntry | null,
+  warnings: readonly StructureWarningDto[],
+  cache: ReadOnlyHitCache,
+): StructureWarningDto | null {
+  if (!hit || warnings.length === 0) return null;
+  let best: StructureWarningDto | null = null;
+  const atomId = isAtomish(hit) ? cache.atomIdFor(hit.id) : null;
+  const bondId = hit.kind === "bond" ? hit.id : null;
+  if (!atomId && !bondId) return null;
+  for (let i = 0; i < warnings.length; i++) {
+    const w = warnings[i]!;
+    const matches =
+      (atomId !== null && w.atom_ids.includes(atomId)) ||
+      (bondId !== null && w.bond_ids.includes(bondId));
+    if (!matches) continue;
+    if (!best || WARNING_COLORS[w.severity].rank > WARNING_COLORS[best.severity].rank) {
+      best = w;
+    }
+  }
+  return best;
+}
+
+function resolveWarningDisplayPoint(
+  w: StructureWarningDto,
+  cache: ReadOnlyHitCache,
+  scene: DecodedDisplayScene | null,
+): { x: number; y: number } {
+  let sx = 0;
+  let sy = 0;
+  let count = 0;
+  for (const aid of w.atom_ids) {
+    const a = cache.atom(aid);
+    if (a) {
+      sx += a.anchorX;
+      sy += a.anchorY;
+      count += 1;
+    }
+  }
+  if (count > 0) return { x: sx / count, y: sy / count };
+  for (const bid of w.bond_ids) {
+    const b = cache.bond(bid);
+    if (b) {
+      sx += 0.5 * (b.x1 + b.x2);
+      sy += 0.5 * (b.y1 + b.y2);
+      count += 1;
+    }
+  }
+  if (count > 0) return { x: sx / count, y: sy / count };
+  if (scene) {
+    const cy = 0.5 * (scene.boundsMinY + scene.boundsMaxY);
+    if (Math.abs(-w.y_pt - cy) < Math.abs(w.y_pt - cy)) {
+      return { x: w.x_pt, y: -w.y_pt };
+    }
+  }
+  return { x: w.x_pt, y: w.y_pt };
+}
+
+/** Human-readable chemistry description for StatusBar & delayed hover chip (never raw internal IDs). */
+function describeHoverEntry(
+  hit: DecodedHitEntry | null,
+  sceneJson: SceneJson | null,
+): { status: string | null; chip: string | null } {
+  if (!hit) return { status: null, chip: null };
+  if (hit.kind === "atom" || hit.kind === "superatom") {
+    const atom = sceneJson?.atoms?.find((a) => a.id === hit.id);
+    const sym = atom?.label_override || atom?.element || "C";
+    return {
+      status: `${sym} · press N S F Cl Br · 3–6 ring · ↩ label`,
+      chip: `${sym} · N O S F · 3–6 · ↩`,
+    };
+  }
+  if (hit.kind === "bond") {
+    const bond = sceneJson?.bonds?.find((b) => b.id === hit.id);
+    const ord = bond?.order ? bond.order.charAt(0).toUpperCase() + bond.order.slice(1) : "Single";
+    return {
+      status: `${ord} bond · 1/2/3 · W/H wedge · a/z fuse`,
+      chip: `${ord} · 1/2/3 · W/H · a`,
+    };
+  }
+  if (hit.kind === "arrow") {
+    return { status: "Reaction arrow · drag endpoints · double-click conditions", chip: null };
+  }
+  if (hit.kind === "textbox") {
+    return { status: "Text caption · double-click to edit", chip: null };
+  }
+  if (hit.kind === "shape") {
+    return { status: "Frame · drag handles to resize", chip: null };
+  }
+  if (hit.kind === "stamp") {
+    return { status: "Chemistry stamp · drag corner to scale", chip: null };
+  }
+  return { status: null, chip: null };
+}
+
 export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function DrawCanvas(
   {
     scene,
@@ -292,19 +529,40 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     printPreviewLock,
     spacePanHeld,
     theme,
-    onHoverChange,
-    onTelemetry,
     onEdit,
+    onAction,
     onSelectionChange,
     onHint,
     onSpacePanUsed,
+    onSmartPaste,
+    onOpenSmilesInsert,
+    onAlign,
+    onDuplicate,
+    onDeleteSelection,
+    onStyle,
+    onHoverChange,
+    onTelemetry,
+    readOnly = false,
+    highlightedAtomIds,
+    assignedAtomIds,
+    armedHint,
+    onAtomClick,
+    onAtomHover,
+    warnings = [],
+    showWarnings = true,
+    focusedWarningId = null,
   },
   ref,
 ) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cachedRectRef = useRef<{ left: number; top: number; width: number; height: number }>({
+    left: 0,
+    top: 0,
+    width: 800,
+    height: 600,
+  });
 
-  // Offscreen Layer-0 bitmap cache (re-rasterized ONLY when scene, camera, DPR, theme or Print Preview changes)
   const layer0CanvasRef = useRef<HTMLCanvasElement | null>(null);
   const layer0DirtyRef = useRef<boolean>(true);
 
@@ -323,8 +581,20 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const printLockRef = useRef<boolean>(printPreviewLock);
   const spacePanRef = useRef<boolean>(spacePanHeld);
   const themeRef = useRef<ResolvedTheme>(theme);
+  const readOnlyRef = useRef<boolean>(readOnly);
+  readOnlyRef.current = readOnly;
+  const highlightedAtomsRef = useRef<ReadonlySet<string> | undefined>(highlightedAtomIds);
+  highlightedAtomsRef.current = highlightedAtomIds;
+  const assignedAtomsRef = useRef<ReadonlySet<string> | undefined>(assignedAtomIds);
+  assignedAtomsRef.current = assignedAtomIds;
+  const warningsRef = useRef<readonly StructureWarningDto[]>(warnings);
+  warningsRef.current = warnings;
+  const showWarningsRef = useRef<boolean>(showWarnings);
+  showWarningsRef.current = showWarnings;
+  const focusedWarningIdRef = useRef<string | null>(focusedWarningId);
+  focusedWarningIdRef.current = focusedWarningId;
 
-  const cameraRef = useRef<Camera>({ cx: 22, cy: 0, pxPerPt: 4.2 });
+  const cameraRef = useRef<Camera>({ cx: 22, cy: 0, pxPerPt: BASE_PX_PER_PT });
   const cameraFittedRef = useRef<boolean>(false);
   const hoveredRef = useRef<DecodedHitEntry | null>(null);
   const lastWorldRef = useRef<{ x: number; y: number } | null>(null);
@@ -332,63 +602,236 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const snapGuideRef = useRef<SnapGuideResult | null>(null);
   const chainBadgeRef = useRef<{ x: number; y: number; text: string } | null>(null);
   const selectionRef = useRef<SelSets>(emptySets());
+  const flashRef = useRef<{ id: string; until: number } | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
 
   const previewRef = useRef<PreviewState>({ key: null, data: null, offX: 0, offY: 0 });
   const wantedPreviewRef = useRef<{ key: string; offX: number; offY: number } | null>(null);
   const pendingPreviewRef = useRef<{ key: string; op: DrawOp } | null>(null);
   const previewInFlightRef = useRef<boolean>(false);
   const refreshHoverRef = useRef<() => void>(() => {});
+  const hoverChipTimerRef = useRef<number | null>(null);
 
   const [editor, setEditor] = useState<FloatEditor | null>(null);
   const [labelDraft, setLabelDraft] = useState<string>("");
   const [belowDraft, setBelowDraft] = useState<string>("");
   const labelCancelledRef = useRef<boolean>(false);
 
-  const callbacksRef = useRef({ onHoverChange, onTelemetry, onEdit, onSelectionChange, onHint, onSpacePanUsed });
-  callbacksRef.current = { onHoverChange, onTelemetry, onEdit, onSelectionChange, onHint, onSpacePanUsed };
+  const [zoomPct, setZoomPctState] = useState<number>(100);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState<boolean>(false);
+  const [miniPopover, setMiniPopover] = useState<"none" | "color" | "badge" | "align">("none");
+  const [selectionBoxScreen, setSelectionBoxScreen] = useState<ScreenRect | null>(null);
+  const [isDraggingOverlay, setIsDraggingOverlay] = useState<boolean>(false);
+  const [flipBowPos, setFlipBowPos] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [hoverChip, setHoverChip] = useState<{ text: string; severity?: WarningSeverity; x: number; y: number } | null>(null);
+  const miniBarRef = useRef<HTMLDivElement | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [miniBarSize, setMiniBarSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+
+  const callbacksRef = useRef({
+    onHoverChange,
+    onTelemetry,
+    onEdit,
+    onAction,
+    onSelectionChange,
+    onHint,
+    onSpacePanUsed,
+    onSmartPaste,
+    onOpenSmilesInsert,
+    onAlign,
+    onDuplicate,
+    onDeleteSelection,
+    onStyle,
+    onAtomClick,
+    onAtomHover,
+  });
+  callbacksRef.current = {
+    onHoverChange,
+    onTelemetry,
+    onEdit,
+    onAction,
+    onSelectionChange,
+    onHint,
+    onSpacePanUsed,
+    onSmartPaste,
+    onOpenSmilesInsert,
+    onAlign,
+    onDuplicate,
+    onDeleteSelection,
+    onStyle,
+    onAtomClick,
+    onAtomHover,
+  };
 
   const markDirty = (): void => schedulerRef.current?.markDirty();
 
+  const syncZoomDisplay = (): void => {
+    const pct = Math.max(10, Math.round((cameraRef.current.pxPerPt / BASE_PX_PER_PT) * 100));
+    setZoomPctState((prev) => (prev === pct ? prev : pct));
+  };
+
+  const computeSelectionWorldBox = (sel: SelSets): ScreenRect | null => {
+    const cache = hitCacheRef.current;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const grow = (x0: number, y0: number, x1: number, y1: number): void => {
+      if (x0 < minX) minX = x0;
+      if (y0 < minY) minY = y0;
+      if (x1 > maxX) maxX = x1;
+      if (y1 > maxY) maxY = y1;
+    };
+    for (const id of sel.atoms) {
+      const a = cache.atom(id);
+      if (a) grow(a.anchorX - 4, a.anchorY - 4, a.anchorX + 4, a.anchorY + 4);
+    }
+    for (const id of sel.bonds) {
+      const b = cache.bond(id);
+      if (b) grow(Math.min(b.x1, b.x2), Math.min(b.y1, b.y2), Math.max(b.x1, b.x2), Math.max(b.y1, b.y2));
+    }
+    for (const key of ["arrows", "texts", "shapes", "stamps"] as const) {
+      for (const id of sel[key]) {
+        const o = cache.object(id);
+        if (o) grow(o.minX, o.minY, o.maxX, o.maxY);
+      }
+    }
+    return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+  };
+
+  const worldToLocalPx = (wx: number, wy: number): [number, number] => {
+    const rect = cachedRectRef.current;
+    const cam = cameraRef.current;
+    return [rect.width * 0.5 + (wx - cam.cx) * cam.pxPerPt, rect.height * 0.5 + (wy - cam.cy) * cam.pxPerPt];
+  };
+
+  const syncSelectionOverlay = (): void => {
+    if (readOnlyRef.current) {
+      setSelectionBoxScreen(null);
+      setFlipBowPos(null);
+      return;
+    }
+    const sel = selectionRef.current;
+    const wbox = computeSelectionWorldBox(sel);
+    if (!wbox || setsSize(sel) === 0) {
+      setSelectionBoxScreen(null);
+      setFlipBowPos(null);
+      setMiniPopover("none");
+      return;
+    }
+    const [x1, y1] = worldToLocalPx(wbox.minX, wbox.minY);
+    const [x2, y2] = worldToLocalPx(wbox.maxX, wbox.maxY);
+    setSelectionBoxScreen({
+      minX: Math.min(x1, x2),
+      minY: Math.min(y1, y2),
+      maxX: Math.max(x1, x2),
+      maxY: Math.max(y1, y2),
+    });
+
+    // If a single curved arrow is selected, position the Flip Bow badge near its control point.
+    if (
+      sel.arrows.size === 1 &&
+      sel.atoms.size === 0 &&
+      sel.bonds.size === 0 &&
+      sel.texts.size === 0 &&
+      sel.shapes.size === 0 &&
+      sel.stamps.size === 0
+    ) {
+      const aid = [...sel.arrows][0]!;
+      const curve = hitCacheRef.current.arrowCurve(aid);
+      if (curve && curve.curved) {
+        const [bx, by] = worldToLocalPx(curve.cx, curve.cy);
+        setFlipBowPos({ id: aid, x: bx, y: by - 22 });
+      } else {
+        setFlipBowPos(null);
+      }
+    } else {
+      setFlipBowPos(null);
+    }
+  };
+
   const emitSelection = (): void => {
     callbacksRef.current.onSelectionChange(setsToSelection(selectionRef.current));
+    syncSelectionOverlay();
     markDirty();
   };
 
-  const worldToClient = (wx: number, wy: number): { x: number; y: number } => {
-    const canvas = canvasRef.current;
-    const rect = canvas?.getBoundingClientRect();
-    const cam = cameraRef.current;
-    const w = rect?.width ?? 0;
-    const h = rect?.height ?? 0;
-    return { x: w * 0.5 + (wx - cam.cx) * cam.pxPerPt, y: h * 0.5 + (wy - cam.cy) * cam.pxPerPt };
+  const fitBounds = (minX: number, minY: number, maxX: number, maxY: number): void => {
+    const domRect = containerRef.current?.getBoundingClientRect();
+    if (domRect && domRect.width > 10 && domRect.height > 10) {
+      cachedRectRef.current = { left: domRect.left, top: domRect.top, width: domRect.width, height: domRect.height };
+    }
+    const rect = cachedRectRef.current;
+    const w = Math.max(120, rect.width || containerRef.current?.clientWidth || 800);
+    const h = Math.max(120, rect.height || containerRef.current?.clientHeight || 600);
+    const bw = Math.max(28, maxX - minX);
+    const bh = Math.max(28, maxY - minY);
+    const pad = readOnlyRef.current ? 34 : 42;
+    const pxPerPt = Math.max(0.8, Math.min(24, Math.min(w / (bw + pad), h / (bh + pad))));
+    cameraRef.current = {
+      cx: 0.5 * (minX + maxX),
+      cy: 0.5 * (minY + maxY),
+      pxPerPt,
+    };
+    cameraFittedRef.current = true;
+    layer0DirtyRef.current = true;
+    syncZoomDisplay();
+    syncSelectionOverlay();
+    markDirty();
+  };
+
+  const setZoomFactor = (nextPxPerPt: number): void => {
+    cameraRef.current.pxPerPt = Math.max(0.8, Math.min(24, nextPxPerPt));
+    layer0DirtyRef.current = true;
+    syncZoomDisplay();
+    syncSelectionOverlay();
+    markDirty();
+  };
+
+  const panToWarningIfOffCenter = (w: StructureWarningDto): void => {
+    const pt = resolveWarningDisplayPoint(w, hitCacheRef.current, sceneRef.current);
+    const rect = cachedRectRef.current;
+    const [sx, sy] = worldToLocalPx(pt.x, pt.y);
+    const marginX = rect.width * 0.2;
+    const marginY = rect.height * 0.2;
+    const offCenter =
+      rect.width > 0 &&
+      rect.height > 0 &&
+      (sx < marginX || sx > rect.width - marginX || sy < marginY || sy > rect.height - marginY);
+    if (offCenter) {
+      cameraRef.current.cx = pt.x;
+      cameraRef.current.cy = pt.y;
+      layer0DirtyRef.current = true;
+      syncSelectionOverlay();
+    }
+    markDirty();
   };
 
   const openEditorAt = (atomId: string | null, wx: number, wy: number): void => {
-    const p = worldToClient(wx, wy);
+    const [sx, sy] = worldToLocalPx(wx, wy);
     labelCancelledRef.current = false;
     setLabelDraft("");
-    setEditor({ kind: "label", atomId, wx, wy, sx: p.x, sy: p.y });
+    setEditor({ kind: "label", atomId, wx, wy, sx, sy });
   };
 
-  /** Rich caption editor: `textId === null` creates a new TextBox at `(wx, wy)`. */
   const openTextEditorAt = (textId: string | null, wx: number, wy: number): void => {
-    const p = worldToClient(wx, wy);
+    const [sx, sy] = worldToLocalPx(wx, wy);
     labelCancelledRef.current = false;
     const existing = textId ? sceneJsonRef.current?.text_boxes?.find((t) => t.id === textId) : undefined;
     setLabelDraft(existing ? richTextToMarkup(existing.content) : "");
-    setEditor({ kind: "text", textId, wx, wy, sx: p.x, sy: p.y });
+    setEditor({ kind: "text", textId, wx, wy, sx, sy });
   };
 
-  /** Above / below condition editor for an existing reaction arrow. */
   const openArrowEditor = (arrowId: string): void => {
     const hit = hitCacheRef.current.object(arrowId);
     if (!hit) return;
-    const p = worldToClient(0.5 * (hit.anchorX + hit.auxX), 0.5 * (hit.anchorY + hit.auxY));
+    const [sx, sy] = worldToLocalPx(0.5 * (hit.anchorX + hit.auxX), 0.5 * (hit.anchorY + hit.auxY));
     const arrow = sceneJsonRef.current?.arrows?.find((a) => a.id === arrowId);
     labelCancelledRef.current = false;
     setLabelDraft(richTextToMarkup(arrow?.above_label));
     setBelowDraft(richTextToMarkup(arrow?.below_label));
-    setEditor({ kind: "arrow", arrowId, sx: p.x, sy: p.y });
+    setEditor({ kind: "arrow", arrowId, sx, sy });
   };
   const openArrowEditorRef = useRef(openArrowEditor);
   openArrowEditorRef.current = openArrowEditor;
@@ -421,26 +864,54 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       emitSelection();
     },
     fitCamera: () => {
-      cameraFittedRef.current = false;
       const cur = sceneRef.current;
       if (cur && cur.hitEntries.length > 0) {
-        cameraFittedRef.current = true;
-        cameraRef.current.cx = 0.5 * (cur.boundsMinX + cur.boundsMaxX);
-        cameraRef.current.cy = 0.5 * (cur.boundsMinY + cur.boundsMaxY);
+        fitBounds(cur.boundsMinX, cur.boundsMinY, cur.boundsMaxX, cur.boundsMaxY);
+      } else {
+        cameraRef.current = { cx: 0, cy: 0, pxPerPt: BASE_PX_PER_PT };
         layer0DirtyRef.current = true;
+        syncZoomDisplay();
         markDirty();
       }
     },
+    fitSelection: () => {
+      const wbox = computeSelectionWorldBox(selectionRef.current);
+      if (wbox) {
+        fitBounds(wbox.minX, wbox.minY, wbox.maxX, wbox.maxY);
+      } else {
+        const cur = sceneRef.current;
+        if (cur && cur.hitEntries.length > 0) {
+          fitBounds(cur.boundsMinX, cur.boundsMinY, cur.boundsMaxX, cur.boundsMaxY);
+        }
+      }
+    },
+    zoomIn: () => setZoomFactor(cameraRef.current.pxPerPt * 1.25),
+    zoomOut: () => setZoomFactor(cameraRef.current.pxPerPt / 1.25),
+    zoom100: () => setZoomFactor(BASE_PX_PER_PT),
+    setZoomPct: (pct: number) => setZoomFactor((BASE_PX_PER_PT * pct) / 100),
+    getZoomPct: () => Math.round((cameraRef.current.pxPerPt / BASE_PX_PER_PT) * 100),
+    flashEntity: (id: string) => {
+      flashRef.current = { id, until: performance.now() + 280 };
+      markDirty();
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => {
+        flashRef.current = null;
+        flashTimerRef.current = null;
+        markDirty();
+      }, 290);
+    },
+    focusWarning: (warning: StructureWarningDto) => {
+      panToWarningIfOffCenter(warning);
+    },
   }));
 
-  // Keep refs synced and mark dirty on prop changes
   useEffect(() => {
     setEditor(null);
     sceneRef.current = scene;
     const cache = hitCacheRef.current;
     if (scene) {
       cache.load(scene.hitEntries);
-      // Drop stale selection ids; invalidate cached ghost previews (scene changed).
+      cache.loadArrowCurves(sceneJsonRef.current);
       const sel = selectionRef.current;
       const live = (ids: Set<string>): Set<string> => new Set([...ids].filter((id) => cache.object(id) !== undefined));
       selectionRef.current = {
@@ -452,11 +923,14 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         stamps: live(sel.stamps),
       };
       callbacksRef.current.onSelectionChange(setsToSelection(selectionRef.current));
-      if (!cameraFittedRef.current && scene.hitEntries.length > 0) {
+      if (scene.hitEntries.length > 0 && readOnlyRef.current) {
+        fitBounds(scene.boundsMinX, scene.boundsMinY, scene.boundsMaxX, scene.boundsMaxY);
+      } else if (!cameraFittedRef.current && scene.hitEntries.length > 0) {
         cameraFittedRef.current = true;
         cameraRef.current.cx = 0.5 * (scene.boundsMinX + scene.boundsMaxX);
         cameraRef.current.cy = 0.5 * (scene.boundsMinY + scene.boundsMaxY);
       }
+      syncSelectionOverlay();
     }
     previewRef.current = { key: null, data: null, offX: 0, offY: 0 };
     wantedPreviewRef.current = null;
@@ -464,6 +938,35 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     refreshHoverRef.current();
     markDirty();
   }, [scene]);
+
+  useEffect(() => {
+    hitCacheRef.current.loadArrowCurves(sceneJson);
+    syncSelectionOverlay();
+    markDirty();
+  }, [sceneJson]);
+
+  useEffect(() => {
+    markDirty();
+  }, [highlightedAtomIds, assignedAtomIds]);
+
+  useEffect(() => {
+    warningsRef.current = warnings;
+    showWarningsRef.current = showWarnings;
+    refreshHoverRef.current();
+    markDirty();
+  }, [warnings, showWarnings]);
+
+  useEffect(() => {
+    focusedWarningIdRef.current = focusedWarningId;
+    if (focusedWarningId) {
+      const target = warningsRef.current.find((w) => w.id === focusedWarningId);
+      if (target) {
+        panToWarningIfOffCenter(target);
+        return;
+      }
+    }
+    markDirty();
+  }, [focusedWarningId]);
 
   useEffect(() => {
     styleIdRef.current = activeStyleId;
@@ -486,6 +989,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
   useEffect(() => {
     printLockRef.current = printPreviewLock;
+    if (printPreviewLock) {
+      setHoverChip(null);
+    }
     layer0DirtyRef.current = true;
     markDirty();
   }, [printPreviewLock]);
@@ -508,8 +1014,18 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     const layer0 = document.createElement("canvas");
     layer0CanvasRef.current = layer0;
 
+    const refreshCachedRect = (): void => {
+      const r = container.getBoundingClientRect();
+      cachedRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
+    };
+    refreshCachedRect();
+    if (readOnlyRef.current && sceneRef.current && sceneRef.current.hitEntries.length > 0) {
+      const s = sceneRef.current;
+      fitBounds(s.boundsMinX, s.boundsMinY, s.boundsMaxX, s.boundsMaxY);
+    }
+
     const screenToWorld = (clientX: number, clientY: number): { x: number; y: number } => {
-      const rect = canvas.getBoundingClientRect();
+      const rect = cachedRectRef.current;
       const cam = cameraRef.current;
       return {
         x: cam.cx + (clientX - rect.left - rect.width * 0.5) / cam.pxPerPt,
@@ -523,7 +1039,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     // ---------------------------------------------------------------------------------------
-    // Rust dry-run ghost previews (single source of truth; coalesced, never more than 1 in flight)
+    // Rust dry-run ghost previews
     // ---------------------------------------------------------------------------------------
     const pumpPreview = (): void => {
       if (previewInFlightRef.current || !pendingPreviewRef.current) return;
@@ -569,13 +1085,13 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     const updateHoverPreview = (hit: DecodedHitEntry | null, world: { x: number; y: number }): void => {
-      const tool = toolRef.current;
-      const preset = presetRef.current;
-      const ring = ringRef.current;
-      if (printLockRef.current) {
+      if (readOnlyRef.current || printLockRef.current) {
         wantPreview(null, null);
         return;
       }
+      const tool = toolRef.current;
+      const preset = presetRef.current;
+      const ring = ringRef.current;
       if (tool === "ring") {
         if (isAtomish(hit)) {
           wantPreview(`ring_atom:${ring}:${hit.id}`, { op: "ring_on_atom", ring, atom_id: hit.id });
@@ -605,16 +1121,176 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       }
     };
 
+    const publishHover = (hit: DecodedHitEntry | null, world: { x: number; y: number } | null): void => {
+      const desc = describeHoverEntry(hit, sceneJsonRef.current);
+      const warn =
+        !readOnlyRef.current && !printLockRef.current && showWarningsRef.current
+          ? findWarningForHit(hit, warningsRef.current, hitCacheRef.current)
+          : null;
+      const statusText = warn
+        ? `${WARNING_COLORS[warn.severity].icon} ${warn.title}${desc.status ? ` · ${desc.status}` : ""}`
+        : desc.status;
+      if (!readOnlyRef.current) {
+        setEphemeralHover(hit, world, statusText, warn?.severity ?? null);
+      }
+      callbacksRef.current.onHoverChange?.(hit, world);
+      if (readOnlyRef.current) {
+        const atomId = isAtomish(hit) ? hitCacheRef.current.atomIdFor(hit.id) : null;
+        callbacksRef.current.onAtomHover?.(atomId);
+      }
+    };
+
     const refreshHover = (): void => {
       const world = lastWorldRef.current;
       if (!world || pressRef.current) return;
       const hit = hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT);
       hoveredRef.current = hit;
-      callbacksRef.current.onHoverChange(hit, world);
+      publishHover(hit, world);
       updateHoverPreview(hit, world);
       scheduler.markDirty();
     };
     refreshHoverRef.current = refreshHover;
+
+    // ---------------------------------------------------------------------------------------
+    // Handle hit-testing for direct manipulation (selection rotation, arrow endpoints/bow, shapes, stamps)
+    // ---------------------------------------------------------------------------------------
+    const hitTestHandle = (localX: number, localY: number): HandleDragKind | null => {
+      if (readOnlyRef.current || printLockRef.current) return null;
+      const sel = selectionRef.current;
+      if (setsSize(sel) === 0) return null;
+      const rect = cachedRectRef.current;
+      const toScreen = (x: number, y: number): [number, number] => worldToScreen(x, y, rect.width, rect.height);
+      const near = (hx: number, hy: number): boolean => Math.hypot(localX - hx, localY - hy) <= HANDLE_HIT_PX;
+
+      // Single arrow direct handles: Start, End, Control (for curved arrows)
+      if (
+        sel.arrows.size === 1 &&
+        sel.atoms.size === 0 &&
+        sel.bonds.size === 0 &&
+        sel.texts.size === 0 &&
+        sel.shapes.size === 0 &&
+        sel.stamps.size === 0
+      ) {
+        const id = [...sel.arrows][0]!;
+        const curve = hitCacheRef.current.arrowCurve(id);
+        const obj = hitCacheRef.current.object(id);
+        const x1 = curve ? curve.x1 : obj?.anchorX ?? 0;
+        const y1 = curve ? curve.y1 : obj?.anchorY ?? 0;
+        const x2 = curve ? curve.x2 : obj?.auxX ?? 0;
+        const y2 = curve ? curve.y2 : obj?.auxY ?? 0;
+        const curved = Boolean(curve?.curved);
+        const cx = curve ? curve.cx : 0.5 * (x1 + x2);
+        const cy = curve ? curve.cy : 0.5 * (y1 + y2);
+
+        const [sx1, sy1] = toScreen(x1, y1);
+        const [sx2, sy2] = toScreen(x2, y2);
+        if (near(sx1, sy1)) {
+          return { kind: "arrow_start", id, endX: x2, endY: y2, ctrlX: curved ? cx : null, ctrlY: curved ? cy : null, curved };
+        }
+        if (near(sx2, sy2)) {
+          return { kind: "arrow_end", id, startX: x1, startY: y1, ctrlX: curved ? cx : null, ctrlY: curved ? cy : null, curved };
+        }
+        if (curved) {
+          const [scx, scy] = toScreen(cx, cy);
+          if (near(scx, scy)) {
+            return { kind: "arrow_ctrl", id, startX: x1, startY: y1, endX: x2, endY: y2 };
+          }
+        }
+        // Rotation knob is hidden on single-arrow selections; do not hit-test it.
+        return null;
+      }
+
+      // Single shape resize handles (matched to the 4 px outward visual handles)
+      if (
+        sel.shapes.size === 1 &&
+        sel.atoms.size === 0 &&
+        sel.bonds.size === 0 &&
+        sel.arrows.size === 0 &&
+        sel.texts.size === 0 &&
+        sel.stamps.size === 0
+      ) {
+        const id = [...sel.shapes][0]!;
+        const o = hitCacheRef.current.object(id);
+        if (o) {
+          const [bx1, by1] = toScreen(o.minX, o.minY);
+          const [bx2, by2] = toScreen(o.maxX, o.maxY);
+          const rx1 = Math.min(bx1, bx2) - 4;
+          const ry1 = Math.min(by1, by2) - 4;
+          const rx2 = Math.max(bx1, bx2) + 4;
+          const ry2 = Math.max(by1, by2) + 4;
+          const mx = 0.5 * (rx1 + rx2);
+          const my = 0.5 * (ry1 + ry2);
+          const corners: Array<["nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w", number, number]> = [
+            ["nw", rx1, ry1],
+            ["ne", rx2, ry1],
+            ["sw", rx1, ry2],
+            ["se", rx2, ry2],
+            ["n", mx, ry1],
+            ["s", mx, ry2],
+            ["w", rx1, my],
+            ["e", rx2, my],
+          ];
+          for (const [corner, hx, hy] of corners) {
+            if (near(hx, hy)) {
+              return { kind: "shape_resize", id, corner, origMinX: o.minX, origMinY: o.minY, origMaxX: o.maxX, origMaxY: o.maxY };
+            }
+          }
+        }
+      }
+
+      // Single stamp corner scale handle
+      if (
+        sel.stamps.size === 1 &&
+        sel.atoms.size === 0 &&
+        sel.bonds.size === 0 &&
+        sel.arrows.size === 0 &&
+        sel.texts.size === 0 &&
+        sel.shapes.size === 0
+      ) {
+        const id = [...sel.stamps][0]!;
+        const o = hitCacheRef.current.object(id);
+        if (o) {
+          const [x2, y2] = toScreen(o.maxX, o.maxY);
+          if (near(x2 + 3, y2 + 3)) {
+            const stamp = sceneJsonRef.current?.stamps?.find((s) => s.id === id);
+            const cx = 0.5 * (o.minX + o.maxX);
+            const cy = 0.5 * (o.minY + o.maxY);
+            const [scx, scy] = toScreen(cx, cy);
+            return {
+              kind: "stamp_scale",
+              id,
+              cx,
+              cy,
+              origScale: stamp?.scale ?? 1,
+              startDist: Math.max(8, Math.hypot(localX - scx, localY - scy)),
+            };
+          }
+        }
+      }
+
+      // General selection top-center rotation knob
+      const wbox = computeSelectionWorldBox(sel);
+      if (wbox) {
+        const [x1, y1] = toScreen(wbox.minX, wbox.minY);
+        const [x2, y2] = toScreen(wbox.maxX, wbox.maxY);
+        const rx = 0.5 * (x1 + x2);
+        const ry = Math.min(y1, y2) - ROTATE_STEM_PX;
+        if (near(rx, ry)) {
+          const pivotX = 0.5 * (wbox.minX + wbox.maxX);
+          const pivotY = 0.5 * (wbox.minY + wbox.maxY);
+          const [pcx, pcy] = toScreen(pivotX, pivotY);
+          return {
+            kind: "rotate",
+            pivotX,
+            pivotY,
+            startAngleRad: Math.atan2(localY - pcy, localX - pcx),
+            curDeg: 0,
+          };
+        }
+      }
+
+      return null;
+    };
 
     // ---------------------------------------------------------------------------------------
     // Layer 0: Rust BSDS primitives (cached bitmap)
@@ -633,9 +1309,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       const isPrint = printLockRef.current;
       const th = themeRef.current;
       const pal = canvasPalette(th);
-      // Print Preview Lock: monochrome #000000 proof for bonds / wedges / glyphs on #FFFFFF paper.
-      // Backdrop fills (callouts, header bars, ring tints, badges) keep their colour so they never
-      // turn into solid black slabs, and high-luminance white labels on dark badges/headers stay white.
       const ink = (css: string): string => (isPrint ? "#000000" : themeInk(css, th));
       const glyphInk = (css: string): string =>
         isPrint ? (cssLuminance(css) > 0.85 ? css : "#000000") : themeInk(css, th);
@@ -647,7 +1320,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       ctx.fillRect(0, 0, cssW, cssH);
 
       const cam = cameraRef.current;
-      if (!isPrint && cam.pxPerPt >= 2.0) {
+      if (!isPrint && !readOnlyRef.current && cam.pxPerPt >= 2.0) {
         const stepPx = 14.4 * cam.pxPerPt;
         if (stepPx >= 18) {
           const offsetX = (cssW * 0.5 - cam.cx * cam.pxPerPt) % stepPx;
@@ -661,11 +1334,17 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         }
       }
 
-      // Print Preview Lock: exact journal 1-column & 2-column rulers (always on white paper)
       if (isPrint) {
         const spec = getStyleSpec(styleIdRef.current);
         if (spec.singleColumnCm !== null && spec.doubleColumnCm !== null) {
-          const drawColumnRule = (cm: number, label: string, color: string): void => {
+          const half1 = cmToPt(spec.singleColumnCm) * 0.5;
+          const half2 = cmToPt(spec.doubleColumnCm) * 0.5;
+          const [left1X] = worldToScreen(cam.cx - half1, 0, cssW, cssH);
+          const [left2X] = worldToScreen(cam.cx - half2, 0, cssW, cssH);
+          const label1X = Math.max(12, left1X + 6);
+          const label2X = Math.max(12, left2X + 6);
+          const labelsCollide = Math.abs(label1X - label2X) < 165;
+          const drawColumnRule = (cm: number, label: string, color: string, labelY: number): void => {
             const halfPt = cmToPt(cm) * 0.5;
             const [leftX] = worldToScreen(cam.cx - halfPt, 0, cssW, cssH);
             const [rightX] = worldToScreen(cam.cx + halfPt, 0, cssW, cssH);
@@ -682,16 +1361,23 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             ctx.setLineDash([]);
             ctx.fillStyle = color;
             ctx.font = '600 10px "JetBrains Mono", monospace';
-            ctx.fillText(`${label} (${cm.toFixed(2)} cm)`, Math.max(12, leftX + 6), 18);
+            ctx.fillText(`${label} (${cm.toFixed(2)} cm)`, Math.max(12, leftX + 6), labelY);
             ctx.restore();
           };
-          drawColumnRule(spec.singleColumnCm, `${spec.shortName} 1-Col`, "rgba(0, 0, 0, 0.72)");
-          drawColumnRule(spec.doubleColumnCm, `${spec.shortName} 2-Col`, "rgba(200, 30, 50, 0.7)");
+          drawColumnRule(spec.singleColumnCm, `${spec.shortName} 1-Col`, "rgba(0, 0, 0, 0.72)", 18);
+          drawColumnRule(spec.doubleColumnCm, `${spec.shortName} 2-Col`, "rgba(200, 30, 50, 0.7)", labelsCollide ? 32 : 18);
         }
       }
 
-      // Render Rust-emitted BSDS primitives ONLY (zero independent TS typography/clipping)
       const currentScene = sceneRef.current;
+      if (currentScene) {
+        const [sbx1, sby1] = worldToScreen(currentScene.boundsMinX, currentScene.boundsMinY, cssW, cssH);
+        const [sbx2, sby2] = worldToScreen(currentScene.boundsMaxX, currentScene.boundsMaxY, cssW, cssH);
+        canvas.dataset.sceneMinX = String(Math.round(Math.min(sbx1, sbx2)));
+        canvas.dataset.sceneMinY = String(Math.round(Math.min(sby1, sby2)));
+        canvas.dataset.sceneMaxX = String(Math.round(Math.max(sbx1, sbx2)));
+        canvas.dataset.sceneMaxY = String(Math.round(Math.max(sby1, sby2)));
+      }
       if (currentScene) {
         ctx.translate(cssW * 0.5 - cam.cx * cam.pxPerPt, cssH * 0.5 - cam.cy * cam.pxPerPt);
         ctx.scale(cam.pxPerPt, cam.pxPerPt);
@@ -725,8 +1411,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           ctx.setLineDash([]);
         };
 
-        // Strict Layer-0 order: backdrop fills -> backdrop strokes -> bonds / shafts -> wedges /
-        // arrowheads / lobes -> glyph runs (labels, rich text, conditions, badge labels).
         fillPolygons(currentScene.backdropPolygons, backdropInk);
         strokeLines(currentScene.backdropLines, backdropInk);
         strokeLines(currentScene.lines);
@@ -749,7 +1433,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     // ---------------------------------------------------------------------------------------
-    // Layer 1: hover halos, selection, ghost previews, marquee / lasso, snap guides
+    // Layer 1: selection frame + handles, hover halos, ghosts, snap guides, Assign highlights
     // ---------------------------------------------------------------------------------------
     const drawGhostBond = (
       ctx: CanvasRenderingContext2D,
@@ -803,8 +1487,18 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       }
     };
 
+    const drawHandleKnob = (ctx: CanvasRenderingContext2D, x: number, y: number, fill: string, stroke: string, radius = 4): void => {
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    };
+
     const drawFrame = (): void => {
-      const rect = container.getBoundingClientRect();
+      const rect = cachedRectRef.current;
       const cssW = Math.max(1, Math.floor(rect.width));
       const cssH = Math.max(1, Math.floor(rect.height));
       const dpr = Math.min(3, window.devicePixelRatio || 1);
@@ -841,70 +1535,319 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+      // Read-only Assign mode: draw assigned atom badges & cross-highlighted atoms
+      if (readOnlyRef.current) {
+        const assigned = assignedAtomsRef.current;
+        if (assigned) {
+          for (const id of assigned) {
+            const a = cache.atom(id);
+            if (!a) continue;
+            const [sx, sy] = toScreen(a.anchorX, a.anchorY);
+            ctx.beginPath();
+            ctx.arc(sx, sy, Math.max(8, 3.2 * cam.pxPerPt), 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(16, 185, 129, 0.18)";
+            ctx.fill();
+            ctx.strokeStyle = "#10b981";
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
+        }
+        const highlighted = highlightedAtomsRef.current;
+        if (highlighted) {
+          for (const id of highlighted) {
+            const a = cache.atom(id);
+            if (!a) continue;
+            const [sx, sy] = toScreen(a.anchorX, a.anchorY);
+            ctx.beginPath();
+            ctx.arc(sx, sy, Math.max(11, 4.2 * cam.pxPerPt), 0, Math.PI * 2);
+            ctx.fillStyle = pal.selectionSoft;
+            ctx.fill();
+            ctx.strokeStyle = pal.selection;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          }
+        }
+        const hovered = hoveredRef.current;
+        if (isAtomish(hovered)) {
+          const a = cache.atom(hovered.id) ?? hovered;
+          const [sx, sy] = toScreen(a.anchorX, a.anchorY);
+          ctx.beginPath();
+          ctx.arc(sx, sy, Math.max(9, 3.8 * cam.pxPerPt), 0, Math.PI * 2);
+          ctx.fillStyle = pal.selectionFaint;
+          ctx.fill();
+          ctx.strokeStyle = pal.selection;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        ctx.restore();
+        return;
+      }
+
       const objectRect = (o: DecodedHitEntry, dx = 0, dy = 0): [number, number, number, number] => {
         const [x1, y1] = toScreen(o.minX + dx, o.minY + dy);
         const [x2, y2] = toScreen(o.maxX + dx, o.maxY + dy);
         return [Math.min(x1, x2) - 3, Math.min(y1, y2) - 3, Math.abs(x2 - x1) + 6, Math.abs(y2 - y1) + 6];
       };
 
-      // Selection halos
-      const sel = selectionRef.current;
-      const moving = press?.mode === "move";
-      for (const key of ["arrows", "texts", "shapes", "stamps"] as const) {
-        for (const id of sel[key]) {
-          const o = cache.object(id);
-          if (!o) continue;
-          const [rx, ry, rw, rh] = objectRect(o);
-          ctx.fillStyle = pal.accentFaint;
-          ctx.fillRect(rx, ry, rw, rh);
-          ctx.strokeStyle = pal.accent;
-          ctx.lineWidth = 1.25;
-          ctx.setLineDash([4, 3]);
-          ctx.strokeRect(rx, ry, rw, rh);
-          ctx.setLineDash([]);
+      // Live non-blocking Structure Check halos (NEVER painted in Print Preview Lock or when disabled)
+      const activeWarnings = warningsRef.current;
+      if (showWarningsRef.current && !printLockRef.current && activeWarnings.length > 0) {
+        const focusedId = focusedWarningIdRef.current;
+        const themeWarnings = warningColorsFor(themeRef.current);
+        for (let i = 0; i < activeWarnings.length; i++) {
+          const w = activeWarnings[i]!;
+          const style = themeWarnings[w.severity] ?? themeWarnings.warning;
+          const isFocused = focusedId === w.id;
+          let drewAny = false;
+
+          // Subtle dashed glow lines alongside offending bonds
+          for (const bid of w.bond_ids) {
+            const b = cache.bond(bid);
+            if (!b) continue;
+            drewAny = true;
+            const [x1, y1] = toScreen(b.x1, b.y1);
+            const [x2, y2] = toScreen(b.x2, b.y2);
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            const len = Math.max(1e-4, Math.hypot(dx, dy));
+            const nx = -dy / len;
+            const ny = dx / len;
+            const off = Math.max(3.5, 1.25 * cam.pxPerPt);
+
+            ctx.save();
+            ctx.strokeStyle = isFocused ? style.focusFill : style.fill;
+            ctx.lineWidth = isFocused ? Math.max(9, 2.9 * cam.pxPerPt) : Math.max(6, 2.0 * cam.pxPerPt);
+            ctx.lineCap = "round";
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x2, y2);
+            ctx.stroke();
+
+            ctx.strokeStyle = style.stroke;
+            ctx.lineWidth = isFocused ? 2.0 : 1.5;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(x1 + nx * off, y1 + ny * off);
+            ctx.lineTo(x2 + nx * off, y2 + ny * off);
+            ctx.moveTo(x1 - nx * off, y1 - ny * off);
+            ctx.lineTo(x2 - nx * off, y2 - ny * off);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.restore();
+          }
+
+          // Subtle 1.5 px dashed halos around offending atoms
+          const atomR = Math.max(9, 3.6 * cam.pxPerPt);
+          for (const aid of w.atom_ids) {
+            const a = cache.atom(aid);
+            if (!a) continue;
+            drewAny = true;
+            const [sx, sy] = toScreen(a.anchorX, a.anchorY);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, atomR, 0, Math.PI * 2);
+            ctx.fillStyle = isFocused ? style.focusFill : style.fill;
+            ctx.fill();
+            ctx.strokeStyle = style.stroke;
+            ctx.lineWidth = isFocused ? 2.0 : 1.5;
+            ctx.setLineDash([4, 3]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            if (isFocused) {
+              ctx.beginPath();
+              ctx.arc(sx, sy, atomR + 4.5, 0, Math.PI * 2);
+              ctx.strokeStyle = style.stroke;
+              ctx.lineWidth = 2.0;
+              ctx.globalAlpha = 0.85;
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+
+          // Fallback halo at warning centroid if no atom/bond ID matched
+          if (!drewAny) {
+            const pt = resolveWarningDisplayPoint(w, cache, sceneRef.current);
+            const [sx, sy] = toScreen(pt.x, pt.y);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, atomR, 0, Math.PI * 2);
+            ctx.fillStyle = isFocused ? style.focusFill : style.fill;
+            ctx.fill();
+            ctx.strokeStyle = style.stroke;
+            ctx.lineWidth = isFocused ? 2.0 : 1.5;
+            ctx.setLineDash([4, 3]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.restore();
+          }
         }
       }
-      if (sel.atoms.size > 0 || sel.bonds.size > 0) {
-        ctx.strokeStyle = pal.accentSoft;
-        ctx.lineCap = "round";
-        ctx.lineWidth = Math.max(6, 2.2 * cam.pxPerPt);
-        for (const id of sel.bonds) {
-          const b = cache.bond(id);
-          if (!b) continue;
+
+      // Selection rendering using dedicated --selection cobalt blue (never colliding with crimson O atoms!)
+      const sel = selectionRef.current;
+      const moving = press?.mode === "move" || press?.mode === "handle";
+      let rotKnobTopPx: number | null = null;
+      if (setsSize(sel) > 0) {
+        // Subtle bond & atom tint (no noisy pink discs!)
+        if (sel.bonds.size > 0) {
+          ctx.strokeStyle = pal.selectionSoft;
+          ctx.lineCap = "round";
+          ctx.lineWidth = Math.max(5, 1.9 * cam.pxPerPt);
+          for (const id of sel.bonds) {
+            const b = cache.bond(id);
+            if (!b) continue;
+            const [x1, y1] = toScreen(b.x1, b.y1);
+            const [x2, y2] = toScreen(b.x2, b.y2);
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x2, y2);
+            ctx.stroke();
+          }
+        }
+        if (sel.atoms.size > 0) {
+          ctx.fillStyle = pal.selectionSoft;
+          const r = Math.max(4.5, 1.8 * cam.pxPerPt);
+          for (const id of sel.atoms) {
+            const a = cache.atom(id);
+            if (!a) continue;
+            const [sx, sy] = toScreen(a.anchorX, a.anchorY);
+            ctx.beginPath();
+            ctx.arc(sx, sy, r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        for (const key of ["arrows", "texts", "shapes", "stamps"] as const) {
+          for (const id of sel[key]) {
+            const o = cache.object(id);
+            if (!o) continue;
+            const [rx, ry, rw, rh] = objectRect(o);
+            ctx.fillStyle = pal.selectionFaint;
+            ctx.fillRect(rx, ry, rw, rh);
+          }
+        }
+
+        // Crisp 1 px --selection bounding frame + 8 handles + top-center 15° rotation knob
+        const wbox = computeSelectionWorldBox(sel);
+        if (wbox && !moving) {
+          const [bx1, by1] = toScreen(wbox.minX, wbox.minY);
+          const [bx2, by2] = toScreen(wbox.maxX, wbox.maxY);
+          const rx = Math.min(bx1, bx2) - 4;
+          const ry = Math.min(by1, by2) - 4;
+          const rw = Math.abs(bx2 - bx1) + 8;
+          const rh = Math.abs(by2 - by1) + 8;
+
+          ctx.strokeStyle = pal.selection;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(rx, ry, rw, rh);
+
+          const singleArrow =
+            sel.arrows.size === 1 &&
+            sel.atoms.size === 0 &&
+            sel.bonds.size === 0 &&
+            sel.texts.size === 0 &&
+            sel.shapes.size === 0 &&
+            sel.stamps.size === 0;
+
+          if (singleArrow) {
+            const aid = [...sel.arrows][0]!;
+            const curve = cache.arrowCurve(aid);
+            const obj = cache.object(aid);
+            const ax1 = curve ? curve.x1 : obj?.anchorX ?? 0;
+            const ay1 = curve ? curve.y1 : obj?.anchorY ?? 0;
+            const ax2 = curve ? curve.x2 : obj?.auxX ?? 0;
+            const ay2 = curve ? curve.y2 : obj?.auxY ?? 0;
+            const [sx1, sy1] = toScreen(ax1, ay1);
+            const [sx2, sy2] = toScreen(ax2, ay2);
+            if (curve && curve.curved) {
+              const [scx, scy] = toScreen(curve.cx, curve.cy);
+              ctx.save();
+              ctx.strokeStyle = pal.selection;
+              ctx.lineWidth = 1;
+              ctx.setLineDash([3, 3]);
+              ctx.beginPath();
+              ctx.moveTo(sx1, sy1);
+              ctx.lineTo(scx, scy);
+              ctx.lineTo(sx2, sy2);
+              ctx.stroke();
+              ctx.restore();
+              drawHandleKnob(ctx, scx, scy, pal.selection, pal.paper, 4.5);
+            }
+            drawHandleKnob(ctx, sx1, sy1, pal.paper, pal.selection, 4.5);
+            drawHandleKnob(ctx, sx2, sy2, pal.paper, pal.selection, 4.5);
+          } else {
+            // 8 square handles on bounding box
+            const pts: Array<[number, number]> = [
+              [rx, ry],
+              [rx + rw * 0.5, ry],
+              [rx + rw, ry],
+              [rx + rw, ry + rh * 0.5],
+              [rx + rw, ry + rh],
+              [rx + rw * 0.5, ry + rh],
+              [rx, ry + rh],
+              [rx, ry + rh * 0.5],
+            ];
+            for (const [hx, hy] of pts) {
+              ctx.fillStyle = pal.paper;
+              ctx.strokeStyle = pal.selection;
+              ctx.lineWidth = 1.25;
+              ctx.fillRect(hx - 3, hy - 3, 6, 6);
+              ctx.strokeRect(hx - 3, hy - 3, 6, 6);
+            }
+
+            // Top-center rotation stem & knob
+            const rotX = rx + rw * 0.5;
+            const rotY = ry - ROTATE_STEM_PX + 4;
+            rotKnobTopPx = rotY - 4.5;
+            ctx.strokeStyle = pal.selection;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(rotX, ry);
+            ctx.lineTo(rotX, rotY);
+            ctx.stroke();
+            drawHandleKnob(ctx, rotX, rotY, pal.paper, pal.selection, 4.5);
+          }
+        }
+      }
+      canvas.dataset.rotKnobTop = rotKnobTopPx !== null ? String(Math.round(rotKnobTopPx)) : "";
+
+      // Brief flash ring after hover-key mutation
+      const flash = flashRef.current;
+      if (flash && flash.until > performance.now()) {
+        const a = cache.atom(flash.id);
+        const b = cache.bond(flash.id);
+        if (a) {
+          const [sx, sy] = toScreen(a.anchorX, a.anchorY);
+          ctx.beginPath();
+          ctx.arc(sx, sy, Math.max(12, 4.6 * cam.pxPerPt), 0, Math.PI * 2);
+          ctx.fillStyle = pal.selectionSoft;
+          ctx.fill();
+          ctx.strokeStyle = pal.selection;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        } else if (b) {
           const [x1, y1] = toScreen(b.x1, b.y1);
           const [x2, y2] = toScreen(b.x2, b.y2);
+          ctx.strokeStyle = pal.selection;
+          ctx.lineWidth = Math.max(6, 2.2 * cam.pxPerPt);
+          ctx.lineCap = "round";
           ctx.beginPath();
           ctx.moveTo(x1, y1);
           ctx.lineTo(x2, y2);
           ctx.stroke();
         }
-        for (const id of sel.atoms) {
-          const a = cache.atom(id);
-          if (!a) continue;
-          const [sx, sy] = toScreen(a.anchorX, a.anchorY);
-          ctx.beginPath();
-          ctx.arc(sx, sy, Math.max(6, 2.6 * cam.pxPerPt), 0, Math.PI * 2);
-          ctx.fillStyle = pal.accentSoft;
-          ctx.fill();
-          ctx.strokeStyle = pal.accent;
-          ctx.lineWidth = 1.25;
-          ctx.stroke();
-          ctx.strokeStyle = pal.accentSoft;
-          ctx.lineWidth = Math.max(6, 2.2 * cam.pxPerPt);
-        }
       }
 
-      // Hover halo (eraser = crimson danger target)
+      // Hover halo (eraser = crimson danger target; normal = cobalt selection tint)
       const hovered = hoveredRef.current;
       if (hovered && !moving && !(press && press.mode !== "pending")) {
         const danger = tool === "eraser";
-        const stroke = danger ? pal.danger : pal.accent;
-        const fill = danger ? pal.dangerSoft : pal.accentFaint;
+        const stroke = danger ? pal.danger : pal.selection;
+        const fill = danger ? pal.dangerSoft : pal.selectionFaint;
         if (isAtomish(hovered)) {
           const a = cache.atom(hovered.id) ?? hovered;
           const [sx, sy] = toScreen(a.anchorX, a.anchorY);
           ctx.beginPath();
-          ctx.arc(sx, sy, Math.max(9, 4.0 * cam.pxPerPt), 0, Math.PI * 2);
+          ctx.arc(sx, sy, Math.max(8, 3.6 * cam.pxPerPt), 0, Math.PI * 2);
           ctx.fillStyle = fill;
           ctx.fill();
           ctx.strokeStyle = stroke;
@@ -922,7 +1865,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           if (b) {
             const [x1, y1] = toScreen(b.x1, b.y1);
             const [x2, y2] = toScreen(b.x2, b.y2);
-            ctx.strokeStyle = danger ? pal.dangerSoft : pal.accentSoft;
+            ctx.strokeStyle = danger ? pal.dangerSoft : pal.selectionSoft;
             ctx.lineWidth = Math.max(7, 2.4 * cam.pxPerPt);
             ctx.lineCap = "round";
             ctx.beginPath();
@@ -977,13 +1920,87 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.restore();
       }
 
-      // Move / ⌥-duplicate drag ghost: incident bonds + scheme objects translated live, with smart
-      // centre-alignment guides (thin crimson dashed lines) to other molecules / arrows / boxes.
+      // Direct handle drag previews (rotation, arrow endpoints/bow, shape resize, stamp scale)
+      if (press?.mode === "handle" && press.handle) {
+        const h = press.handle;
+        ctx.save();
+        ctx.strokeStyle = pal.selection;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        if (h.kind === "rotate") {
+          const rad = (h.curDeg * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const rotPt = (wx: number, wy: number): [number, number] => {
+            const dx = wx - h.pivotX;
+            const dy = wy - h.pivotY;
+            return toScreen(h.pivotX + dx * cos - dy * sin, h.pivotY + dx * sin + dy * cos);
+          };
+          for (const b of cache.allBonds()) {
+            if (!sel.atoms.has(b.a) && !sel.atoms.has(b.b) && !sel.bonds.has(b.id)) continue;
+            const [x1, y1] = rotPt(b.x1, b.y1);
+            const [x2, y2] = rotPt(b.x2, b.y2);
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x2, y2);
+            ctx.stroke();
+          }
+          const [px, py] = toScreen(h.pivotX, h.pivotY);
+          ctx.setLineDash([]);
+          ctx.fillStyle = pal.pillBg;
+          ctx.fillRect(px - 22, py - 24, 44, 17);
+          ctx.fillStyle = pal.pillText;
+          ctx.font = '600 10.5px "JetBrains Mono", monospace';
+          ctx.textAlign = "center";
+          ctx.fillText(`${Math.round(-h.curDeg)}°`, px, py - 12);
+          ctx.textAlign = "left";
+        } else if (h.kind === "arrow_start" || h.kind === "arrow_end" || h.kind === "arrow_ctrl") {
+          const sx = h.kind === "arrow_start" ? press.curX : h.startX;
+          const sy = h.kind === "arrow_start" ? press.curY : h.startY;
+          const ex = h.kind === "arrow_end" ? press.curX : h.endX;
+          const ey = h.kind === "arrow_end" ? press.curY : h.endY;
+          const curved = h.kind === "arrow_ctrl" || h.curved;
+          const cx = h.kind === "arrow_ctrl" ? press.curX : h.ctrlX ?? 0.5 * (sx + ex);
+          const cy = h.kind === "arrow_ctrl" ? press.curY : h.ctrlY ?? 0.5 * (sy + ey);
+          const [p1x, p1y] = toScreen(sx, sy);
+          const [p2x, p2y] = toScreen(ex, ey);
+          const [pcx, pcy] = toScreen(cx, cy);
+          ctx.beginPath();
+          ctx.moveTo(p1x, p1y);
+          if (curved) ctx.quadraticCurveTo(pcx, pcy, p2x, p2y);
+          else ctx.lineTo(p2x, p2y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          drawHandleKnob(ctx, p1x, p1y, pal.paper, pal.selection, 4.5);
+          drawHandleKnob(ctx, p2x, p2y, pal.paper, pal.selection, 4.5);
+          if (curved) drawHandleKnob(ctx, pcx, pcy, pal.selection, pal.paper, 4.5);
+        } else if (h.kind === "shape_resize") {
+          const minX = h.corner.includes("w") ? Math.min(press.curX, h.origMaxX - 6) : h.origMinX;
+          const maxX = h.corner.includes("e") ? Math.max(press.curX, h.origMinX + 6) : h.origMaxX;
+          const minY = h.corner.includes("n") ? Math.min(press.curY, h.origMaxY - 6) : h.origMinY;
+          const maxY = h.corner.includes("s") ? Math.max(press.curY, h.origMinY + 6) : h.origMaxY;
+          const [x1, y1] = toScreen(minX, minY);
+          const [x2, y2] = toScreen(maxX, maxY);
+          ctx.fillStyle = pal.selectionFaint;
+          ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        } else if (h.kind === "stamp_scale") {
+          const [scx, scy] = toScreen(h.cx, h.cy);
+          const [ccx, ccy] = toScreen(press.curX, press.curY);
+          const r = Math.max(8, Math.hypot(ccx - scx, ccy - scy));
+          ctx.beginPath();
+          ctx.arc(scx, scy, r, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Move / ⌥-duplicate drag ghost (with real quadratic curves for curved arrows!)
       if (press?.mode === "move") {
         const dx = press.snapDx;
         const dy = press.snapDy;
         ctx.save();
-        ctx.strokeStyle = pal.accent;
+        ctx.strokeStyle = pal.selection;
         ctx.lineWidth = 1;
         ctx.setLineDash([5, 4]);
         for (const g of press.guides) {
@@ -1007,23 +2024,35 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.restore();
         ctx.save();
         ctx.globalAlpha = 0.9;
-        ctx.strokeStyle = pal.ghost;
-        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = pal.selection;
+        ctx.lineWidth = 1.4;
         ctx.setLineDash([3, 3]);
         for (const key of ["arrows", "texts", "shapes", "stamps"] as const) {
           for (const id of sel[key]) {
             const o = cache.object(id);
             if (!o) continue;
-            const [rx, ry, rw, rh] = objectRect(o, dx, dy);
-            ctx.strokeRect(rx, ry, rw, rh);
             if (o.kind === "arrow") {
+              const curve = cache.arrowCurve(id);
+              if (curve && curve.curved) {
+                const [ax, ay] = toScreen(curve.x1 + dx, curve.y1 + dy);
+                const [cx, cy] = toScreen(curve.cx + dx, curve.cy + dy);
+                const [bx, by] = toScreen(curve.x2 + dx, curve.y2 + dy);
+                ctx.beginPath();
+                ctx.moveTo(ax, ay);
+                ctx.quadraticCurveTo(cx, cy, bx, by);
+                ctx.stroke();
+                continue;
+              }
               const [ax, ay] = toScreen(o.anchorX + dx, o.anchorY + dy);
               const [bx, by] = toScreen(o.auxX + dx, o.auxY + dy);
               ctx.beginPath();
               ctx.moveTo(ax, ay);
               ctx.lineTo(bx, by);
               ctx.stroke();
+              continue;
             }
+            const [rx, ry, rw, rh] = objectRect(o, dx, dy);
+            ctx.strokeRect(rx, ry, rw, rh);
           }
         }
         ctx.setLineDash([]);
@@ -1042,9 +2071,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           if (!ma && !mb) continue;
           const [x1, y1] = toScreen(b.x1 + (ma ? dx : 0), b.y1 + (ma ? dy : 0));
           const [x2, y2] = toScreen(b.x2 + (mb ? dx : 0), b.y2 + (mb ? dy : 0));
-          drawGhostBond(ctx, x1, y1, x2, y2, 1, 0, pal.ghost, cam);
+          drawGhostBond(ctx, x1, y1, x2, y2, 1, 0, pal.selection, cam);
         }
-        ctx.fillStyle = pal.ghost;
+        ctx.fillStyle = pal.selection;
         for (const id of press.moveAtoms) {
           const a = cache.atom(id);
           if (!a) continue;
@@ -1056,7 +2085,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.restore();
       }
 
-      // Bond drag: 15-degree snap guide + magnetic merge halo + CCW angle pill
+      // Bond drag snap guide
       const snap = snapGuideRef.current;
       if (snap && press?.mode === "bond") {
         const [x1, y1] = toScreen(snap.startX, snap.startY);
@@ -1072,7 +2101,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.setLineDash([]);
         ctx.beginPath();
         ctx.arc(x2, y2, snap.mergeTarget ? 10 : 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = snap.mergeTarget ? pal.accentSoft : pal.accentFaint;
+        ctx.fillStyle = snap.mergeTarget ? pal.selectionSoft : pal.selectionFaint;
         ctx.fill();
         ctx.stroke();
         const mx = (x1 + x2) * 0.5 + 10;
@@ -1085,12 +2114,18 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.restore();
       }
 
-      // Reaction-arrow tool drag: 15°-snapped ghost arrow + kind pill
+      // Arrow tool drag ghost (curved kinds show a real quadratic curve!)
       if (press?.mode === "arrow") {
         const end = snapArrowEnd(press);
         const [x1, y1] = toScreen(press.startX, press.startY);
         const [x2, y2] = toScreen(end.x, end.y);
-        const ang = Math.atan2(y2 - y1, x2 - x1);
+        const curved = isCurvedArrowKind(arrowKindRef.current);
+        const vx = x2 - x1;
+        const vy = y2 - y1;
+        const len = Math.max(1e-4, Math.hypot(vx, vy));
+        const cx = 0.5 * (x1 + x2) + (vy / len) * (len * 0.35);
+        const cy = 0.5 * (y1 + y2) - (vx / len) * (len * 0.35);
+        const ang = curved ? Math.atan2(y2 - cy, x2 - cx) : Math.atan2(y2 - y1, x2 - x1);
         const head = 9;
         ctx.save();
         ctx.strokeStyle = pal.ghost;
@@ -1099,26 +2134,29 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.setLineDash(arrowKindRef.current === "retrosynthetic" ? [] : [5, 3]);
         ctx.beginPath();
         ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
+        if (curved) ctx.quadraticCurveTo(cx, cy, x2, y2);
+        else ctx.lineTo(x2, y2);
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.beginPath();
         ctx.moveTo(x2, y2);
         ctx.lineTo(x2 - head * Math.cos(ang - 0.4), y2 - head * Math.sin(ang - 0.4));
-        ctx.lineTo(x2 - head * Math.cos(ang + 0.4), y2 - head * Math.sin(ang + 0.4));
+        if (arrowKindRef.current !== "curved_fishhook") {
+          ctx.lineTo(x2 - head * Math.cos(ang + 0.4), y2 - head * Math.sin(ang + 0.4));
+        }
         ctx.closePath();
         ctx.fill();
         const mx = (x1 + x2) * 0.5 + 8;
         const my = (y1 + y2) * 0.5 - 14;
         ctx.fillStyle = pal.pillBg;
-        ctx.fillRect(mx - 5, my - 11, 92, 16);
+        ctx.fillRect(mx - 5, my - 11, 96, 16);
         ctx.fillStyle = pal.pillText;
         ctx.font = '600 10px "JetBrains Mono", monospace';
         ctx.fillText(`${ARROW_KIND_LABEL[arrowKindRef.current]} ${displayAngleLabel(end.deg)}`, mx, my + 1);
         ctx.restore();
       }
 
-      // Framing-shape tool drag: live ghost rectangle / arc bracket
+      // Framing-shape tool drag ghost
       if (press?.mode === "shape") {
         const [x1, y1] = toScreen(press.startX, press.startY);
         const [x2, y2] = toScreen(press.curX, press.curY);
@@ -1130,16 +2168,15 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.strokeStyle = pal.ghost;
         ctx.lineWidth = 1.5;
         ctx.setLineDash([5, 3]);
-        const tool = shapeToolRef.current;
-        if (tool === "arc_bracket") {
+        const shTool = shapeToolRef.current;
+        if (shTool === "arc_bracket") {
           const r = 0.5 * Math.max(rw, rh);
           ctx.beginPath();
-          // Matches the Rust default sweep (200°..340° CCW, scene Y-up) drawn on a Y-down screen.
           ctx.arc(rx + rw / 2, ry + rh / 2, r, (-340 * Math.PI) / 180, (-200 * Math.PI) / 180);
           ctx.stroke();
         } else {
-          if (tool === "header_bar") {
-            ctx.fillStyle = pal.accentFaint;
+          if (shTool === "header_bar") {
+            ctx.fillStyle = pal.selectionFaint;
             ctx.fillRect(rx, ry, rw, rh);
           }
           ctx.strokeRect(rx, ry, rw, rh);
@@ -1162,8 +2199,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       if (press?.mode === "marquee") {
         const [x1, y1] = toScreen(press.startX, press.startY);
         const [x2, y2] = toScreen(press.curX, press.curY);
-        ctx.fillStyle = pal.accentFaint;
-        ctx.strokeStyle = pal.accent;
+        ctx.fillStyle = pal.selectionFaint;
+        ctx.strokeStyle = pal.selection;
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 3]);
         ctx.fillRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
@@ -1177,9 +2214,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           else ctx.lineTo(sx, sy);
         });
         ctx.closePath();
-        ctx.fillStyle = pal.accentFaint;
+        ctx.fillStyle = pal.selectionFaint;
         ctx.fill();
-        ctx.strokeStyle = pal.accent;
+        ctx.strokeStyle = pal.selection;
         ctx.setLineDash([4, 3]);
         ctx.lineWidth = 1;
         ctx.stroke();
@@ -1191,16 +2228,32 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
     const scheduler = new DemandScheduler(
       () => drawFrame(),
-      (t) => callbacksRef.current.onTelemetry(t),
+      (t) => {
+        if (!readOnlyRef.current) setEphemeralTelemetry(t);
+        callbacksRef.current.onTelemetry?.(t);
+      },
     );
     schedulerRef.current = scheduler;
     scheduler.markDirty();
 
     const resizeObserver = new ResizeObserver(() => {
+      refreshCachedRect();
+      if (readOnlyRef.current && sceneRef.current && sceneRef.current.hitEntries.length > 0) {
+        const s = sceneRef.current;
+        fitBounds(s.boundsMinX, s.boundsMinY, s.boundsMaxX, s.boundsMaxY);
+        return;
+      }
       layer0DirtyRef.current = true;
+      syncSelectionOverlay();
       scheduler.markDirty();
     });
     resizeObserver.observe(container);
+
+    const onWindowResize = (): void => {
+      refreshCachedRect();
+      syncSelectionOverlay();
+    };
+    window.addEventListener("resize", onWindowResize);
 
     const detachTrackpad = attachDrawTrackpadNormalizer(canvas, {
       onPan: (dxPx, dyPx) => {
@@ -1208,6 +2261,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         cam.cx -= dxPx / cam.pxPerPt;
         cam.cy -= dyPx / cam.pxPerPt;
         layer0DirtyRef.current = true;
+        syncSelectionOverlay();
         scheduler.markDirty();
       },
       onZoom: (factor, clientX, clientY) => {
@@ -1218,6 +2272,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         cam.cx += before.x - after.x;
         cam.cy += before.y - after.y;
         layer0DirtyRef.current = true;
+        syncZoomDisplay();
+        syncSelectionOverlay();
         scheduler.markDirty();
       },
     });
@@ -1227,21 +2283,32 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     // ---------------------------------------------------------------------------------------
     const styleLen = (): number => getStyleSpec(styleIdRef.current).fixedBondLengthPt;
 
-    const setCursor = (hit: DecodedHitEntry | null): void => {
-      const tool = toolRef.current;
+    const setCursor = (hit: DecodedHitEntry | null, localX?: number, localY?: number): void => {
       let c = "default";
-      if (spacePanRef.current) c = "grab";
-      else if (tool === "text") c = isAtomish(hit) || hit?.kind === "textbox" ? "text" : "copy";
-      else if (tool === "arrow" || tool === "shape" || tool === "stamp") c = hit?.kind === "arrow" ? "pointer" : "crosshair";
-      else if (tool === "select" || tool === "lasso") {
-        const sel = selectionRef.current;
-        const onSel =
-          hit !== null &&
-          (isSchemeHitKind(hit.kind)
-            ? sel[OBJECT_SET[hit.kind]].has(hit.id)
-            : sel.atoms.has(hitCacheRef.current.atomIdFor(hit.id)) || sel.bonds.has(hit.id));
-        c = hit ? (onSel ? "move" : "pointer") : tool === "lasso" ? "crosshair" : "default";
-      } else c = hit ? "pointer" : "crosshair";
+      const handleHit =
+        !readOnlyRef.current && !spacePanRef.current && localX !== undefined && localY !== undefined
+          ? hitTestHandle(localX, localY)
+          : null;
+      if (readOnlyRef.current) {
+        c = isAtomish(hit) ? "pointer" : "grab";
+      } else if (spacePanRef.current) {
+        c = "grab";
+      } else if (handleHit) {
+        c = handleHit.kind === "rotate" ? "grab" : handleHit.kind === "shape_resize" ? "nwse-resize" : "crosshair";
+      } else {
+        const tool = toolRef.current;
+        if (tool === "text") c = isAtomish(hit) || hit?.kind === "textbox" ? "text" : "copy";
+        else if (tool === "arrow" || tool === "shape" || tool === "stamp") c = hit?.kind === "arrow" ? "pointer" : "crosshair";
+        else if (tool === "select" || tool === "lasso") {
+          const sel = selectionRef.current;
+          const onSel =
+            hit !== null &&
+            (isSchemeHitKind(hit.kind)
+              ? sel[OBJECT_SET[hit.kind]].has(hit.id)
+              : sel.atoms.has(hitCacheRef.current.atomIdFor(hit.id)) || sel.bonds.has(hit.id));
+          c = hit ? (onSel ? "move" : "pointer") : tool === "lasso" ? "crosshair" : "default";
+        } else c = hit ? "pointer" : "crosshair";
+      }
       if (canvas.style.cursor !== c) canvas.style.cursor = c;
     };
 
@@ -1261,7 +2328,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     const setKeyFor = (hit: DecodedHitEntry): keyof SelSets =>
       isSchemeHitKind(hit.kind) ? OBJECT_SET[hit.kind] : hit.kind === "bond" ? "bonds" : "atoms";
 
-    /** Marquee / lasso: atoms by anchor, bonds when both ends are in, objects by centre (shapes: all corners). */
     const collectSelection = (additive: boolean, inside: (x: number, y: number) => boolean): SelSets => {
       const cache = hitCacheRef.current;
       const out = additive ? selectionRef.current : emptySets();
@@ -1282,7 +2348,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       return out;
     };
 
-    /** Captures the moving selection's box and every static unit it may align to. */
     const beginAlignment = (p: Press): void => {
       const cache = hitCacheRef.current;
       const sel = selectionRef.current;
@@ -1320,7 +2385,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       p.guides = [];
     };
 
-    /** Live smart alignment: snap the moving centre to other units' centres within 4 pt. */
     const updateAlignment = (p: Press): void => {
       let dx = p.curX - p.startX;
       let dy = p.curY - p.startY;
@@ -1372,6 +2436,12 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     const commitClick = (p: Press): void => {
+      if (readOnlyRef.current) {
+        if (isAtomish(p.hit)) {
+          callbacksRef.current.onAtomClick?.(hitCacheRef.current.atomIdFor(p.hit.id), p.alt);
+        }
+        return;
+      }
       const tool = toolRef.current;
       const preset = presetRef.current;
       const ring = ringRef.current;
@@ -1422,7 +2492,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           } else if (hit?.kind === "arrow") {
             openArrowEditorRef.current(hit.id);
           } else if (p.shift) {
-            // ⇧-click: place a new atom by label (N, OH, Ph, ...).
             openEditorAt(null, p.startX, p.startY);
           } else {
             openTextEditorRef.current(null, p.startX, p.startY);
@@ -1470,11 +2539,16 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     const beginDrag = (p: Press): void => {
+      if (readOnlyRef.current) {
+        p.mode = "pan";
+        return;
+      }
       const tool = toolRef.current;
       const hit = p.hit;
       wantPreview(null, null);
+      setIsDraggingOverlay(true);
       if (tool === "bond") {
-        if (hit?.kind === "bond") return; // clicks only
+        if (hit?.kind === "bond") return;
         p.mode = "bond";
       } else if (tool === "chain") {
         p.mode = "chain";
@@ -1488,7 +2562,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           const key = setKeyFor(hit);
           const id = key === "atoms" ? hitCacheRef.current.atomIdFor(hit.id) : hit.id;
           if (!sel[key].has(id)) {
-            // Dragging an unselected atom / bond grabs its whole molecule; an object grabs itself.
             const next = emptySets();
             if (key === "atoms" || key === "bonds") {
               const anchorAtom = key === "bonds" ? hitCacheRef.current.bond(id)?.a ?? id : id;
@@ -1501,7 +2574,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             selectionRef.current = next;
             emitSelection();
           }
-          // ⌥ held: the drop duplicates the selection (fresh ids) instead of moving it.
           p.mode = "move";
           p.duplicate = p.alt;
           p.moveAtoms = atomsForSelection();
@@ -1514,6 +2586,18 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     const updateDrag = (p: Press): void => {
+      if (p.mode === "handle" && p.handle) {
+        if (p.handle.kind === "rotate") {
+          const rect = cachedRectRef.current;
+          const [pcx, pcy] = worldToScreen(p.handle.pivotX, p.handle.pivotY, rect.width, rect.height);
+          const [curSx, curSy] = worldToScreen(p.curX, p.curY, rect.width, rect.height);
+          const curRad = Math.atan2(curSy - pcy, curSx - pcx);
+          const rawDeg = ((curRad - p.handle.startAngleRad) * 180) / Math.PI;
+          p.handle.curDeg = p.shift ? rawDeg : Math.round(rawDeg / 15) * 15;
+        }
+        scheduler.markDirty();
+        return;
+      }
       if (p.mode === "bond") {
         const from = isAtomish(p.hit) ? hitCacheRef.current.atom(p.hit.id) ?? p.hit : null;
         const sx = from ? from.anchorX : p.startX;
@@ -1557,8 +2641,76 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     const finishDrag = (p: Press): void => {
+      setIsDraggingOverlay(false);
       const emit = callbacksRef.current.onEdit;
       const preset = presetRef.current;
+      if (p.mode === "handle" && p.handle) {
+        const h = p.handle;
+        if (h.kind === "rotate" && Math.abs(h.curDeg) >= 1) {
+          emit({
+            op: "rotate_selection",
+            selection: toSchemeSelection(setsToSelection(selectionRef.current)),
+            angle_deg: h.curDeg,
+            pivot_x: h.pivotX,
+            pivot_y: h.pivotY,
+          });
+        } else if (h.kind === "arrow_start") {
+          emit({
+            op: "set_arrow_geometry",
+            id: h.id,
+            start_x: p.curX,
+            start_y: p.curY,
+            end_x: h.endX,
+            end_y: h.endY,
+            control_x: h.ctrlX,
+            control_y: h.ctrlY,
+          });
+        } else if (h.kind === "arrow_end") {
+          emit({
+            op: "set_arrow_geometry",
+            id: h.id,
+            start_x: h.startX,
+            start_y: h.startY,
+            end_x: p.curX,
+            end_y: p.curY,
+            control_x: h.ctrlX,
+            control_y: h.ctrlY,
+          });
+        } else if (h.kind === "arrow_ctrl") {
+          emit({
+            op: "set_arrow_geometry",
+            id: h.id,
+            start_x: h.startX,
+            start_y: h.startY,
+            end_x: h.endX,
+            end_y: h.endY,
+            control_x: p.curX,
+            control_y: p.curY,
+          });
+        } else if (h.kind === "shape_resize") {
+          const minX = h.corner.includes("w") ? Math.min(p.curX, h.origMaxX - 6) : h.origMinX;
+          const maxX = h.corner.includes("e") ? Math.max(p.curX, h.origMinX + 6) : h.origMaxX;
+          const minY = h.corner.includes("n") ? Math.min(p.curY, h.origMaxY - 6) : h.origMinY;
+          const maxY = h.corner.includes("s") ? Math.max(p.curY, h.origMinY + 6) : h.origMaxY;
+          emit({
+            op: "set_shape_geometry",
+            id: h.id,
+            x: minX,
+            y: minY,
+            width: Math.max(8, maxX - minX),
+            height: Math.max(8, maxY - minY),
+          });
+        } else if (h.kind === "stamp_scale") {
+          const rect = cachedRectRef.current;
+          const [scx, scy] = worldToScreen(h.cx, h.cy, rect.width, rect.height);
+          const [ccx, ccy] = worldToScreen(p.curX, p.curY, rect.width, rect.height);
+          const dist = Math.max(8, Math.hypot(ccx - scx, ccy - scy));
+          const nextScale = Math.max(0.4, Math.min(3.5, (h.origScale * dist) / h.startDist));
+          emit({ op: "set_stamp_scale", id: h.id, scale: Number(nextScale.toFixed(2)) });
+        }
+        return;
+      }
+
       if (p.mode === "bond") {
         const snap = snapGuideRef.current;
         if (snap) {
@@ -1624,7 +2776,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
               emit({ op: "duplicate_selection", selection, dx, dy });
             }
           } else if (Math.hypot(dx, dy) > 0.05) {
-            // Pure-molecule drags keep the v0.1 `move_atoms` wire op; mixed selections move together.
             if (objects === 0 && p.moveAtoms.size > 0) emit({ op: "move_atoms", atom_ids: [...p.moveAtoms], dx, dy });
             else emit({ op: "move_selection", selection, dx, dy });
           }
@@ -1636,15 +2787,15 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         }
       } else if (p.mode === "shape") {
         if (Math.abs(p.curX - p.startX) >= 2 && Math.abs(p.curY - p.startY) >= 2) {
-          const tool = shapeToolRef.current;
+          const shTool = shapeToolRef.current;
           emit({
             op: "add_shape",
-            shape: tool,
+            shape: shTool,
             x1: p.startX,
             y1: p.startY,
             x2: p.curX,
             y2: p.curY,
-            title: tool === "header_bar" ? "**Header**" : null,
+            title: shTool === "header_bar" ? "**Header**" : null,
           });
         }
       }
@@ -1653,11 +2804,41 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       wantPreview(null, null);
     };
 
+    const scheduleHoverChip = (hit: DecodedHitEntry | null, localX: number, localY: number): void => {
+      if (hoverChipTimerRef.current !== null) {
+        window.clearTimeout(hoverChipTimerRef.current);
+        hoverChipTimerRef.current = null;
+      }
+      setHoverChip(null);
+      if (readOnlyRef.current || printLockRef.current || !hit) return;
+      const warn = showWarningsRef.current
+        ? findWarningForHit(hit, warningsRef.current, hitCacheRef.current)
+        : null;
+      const desc = describeHoverEntry(hit, sceneJsonRef.current);
+      const chipText = warn ? `${WARNING_COLORS[warn.severity].icon} ${warn.title}` : desc.chip;
+      if (!chipText) return;
+      const delayMs = warn ? 110 : 350;
+      const severity = warn?.severity;
+      hoverChipTimerRef.current = window.setTimeout(() => {
+        if (hoveredRef.current?.id === hit.id && !pressRef.current) {
+          setHoverChip({ text: chipText, severity, x: localX + 14, y: localY + 14 });
+        }
+      }, delayMs);
+    };
+
     const onPointerMove = (e: PointerEvent): void => {
+      const rect = cachedRectRef.current;
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
       const world = screenToWorld(e.clientX, e.clientY);
       lastWorldRef.current = world;
       const p = pressRef.current;
       if (p) {
+        if (hoverChipTimerRef.current !== null) {
+          window.clearTimeout(hoverChipTimerRef.current);
+          hoverChipTimerRef.current = null;
+        }
+        setHoverChip(null);
         if (p.mode === "pan") {
           if (spacePanRef.current && Math.hypot(e.clientX - p.startClientX, e.clientY - p.startClientY) > CLICK_SLOP_PX) {
             callbacksRef.current.onSpacePanUsed?.();
@@ -1666,6 +2847,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           cam.cx = p.origCx - (e.clientX - p.startClientX) / cam.pxPerPt;
           cam.cy = p.origCy - (e.clientY - p.startClientY) / cam.pxPerPt;
           layer0DirtyRef.current = true;
+          syncSelectionOverlay();
           scheduler.markDirty();
           return;
         }
@@ -1677,7 +2859,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           }
         }
         if (p.mode !== "pending") updateDrag(p);
-        callbacksRef.current.onHoverChange(hoveredRef.current, world);
+        publishHover(hoveredRef.current, world);
         return;
       }
 
@@ -1686,20 +2868,57 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       if (hit?.id !== prev?.id || hit?.kind !== prev?.kind) {
         hoveredRef.current = hit;
         scheduler.markDirty();
+        scheduleHoverChip(hit, localX, localY);
       }
       updateHoverPreview(hit, world);
-      setCursor(hit);
-      callbacksRef.current.onHoverChange(hit, world);
+      setCursor(hit, localX, localY);
+      publishHover(hit, world);
     };
 
     const onPointerDown = (e: PointerEvent): void => {
+      setCtxMenu(null);
+      setZoomMenuOpen(false);
+      setMiniPopover("none");
+      setHoverChip(null);
       if (e.button !== 0 && e.button !== 1) return;
       const pan = spacePanRef.current || e.button === 1;
-      // Under Print Preview Lock, allow camera panning only (ignore drawing/editing clicks).
       if (printLockRef.current && !pan) return;
       canvas.setPointerCapture(e.pointerId);
+      const rect = cachedRectRef.current;
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
       const world = screenToWorld(e.clientX, e.clientY);
       const cam = cameraRef.current;
+
+      const handleHit = !pan ? hitTestHandle(localX, localY) : null;
+      if (handleHit) {
+        setIsDraggingOverlay(true);
+        pressRef.current = {
+          mode: "handle",
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startX: world.x,
+          startY: world.y,
+          curX: world.x,
+          curY: world.y,
+          hit: null,
+          shift: e.shiftKey,
+          alt: e.altKey,
+          origCx: cam.cx,
+          origCy: cam.cy,
+          lasso: [],
+          moveAtoms: new Set(),
+          duplicate: false,
+          snapDx: 0,
+          snapDy: 0,
+          moveBox: null,
+          targets: [],
+          guides: [],
+          handle: handleHit,
+        };
+        return;
+      }
+
       pressRef.current = {
         mode: pan ? "pan" : "pending",
         startClientX: e.clientX,
@@ -1734,6 +2953,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       if (!p) return;
       if (p.mode === "pending") commitClick(p);
       else if (p.mode !== "pan") finishDrag(p);
+      else setIsDraggingOverlay(false);
       scheduler.markDirty();
       refreshHover();
     };
@@ -1742,16 +2962,16 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       pressRef.current = null;
       snapGuideRef.current = null;
       chainBadgeRef.current = null;
+      setIsDraggingOverlay(false);
       wantPreview(null, null);
       scheduler.markDirty();
     };
 
     const onDoubleClick = (e: MouseEvent): void => {
-      if (printLockRef.current) return;
+      if (readOnlyRef.current || printLockRef.current) return;
       const tool = toolRef.current;
       const world = screenToWorld(e.clientX, e.clientY);
       const hit = hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT);
-      // Double-click an arrow (any tool) edits its above / below conditions; a text box edits inline.
       if (hit?.kind === "arrow" && (tool === "select" || tool === "lasso" || tool === "arrow")) {
         openArrowEditorRef.current(hit.id);
         return;
@@ -1765,7 +2985,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       const atomId =
         hit.kind === "bond" ? hitCacheRef.current.bond(hit.id)?.a : hitCacheRef.current.atomIdFor(hit.id);
       if (!atomId) return;
-      // Double-click = whole connected molecule; ⇧ double-click adds it to the selection.
       const frag = hitCacheRef.current.fragmentOf(atomId);
       const next = e.shiftKey ? selectionRef.current : emptySets();
       for (const id of frag.atoms) next.atoms.add(id);
@@ -1774,14 +2993,68 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       emitSelection();
     };
 
+    const onContextMenu = (e: MouseEvent): void => {
+      if (readOnlyRef.current || printLockRef.current) return;
+      e.preventDefault();
+      const rect = cachedRectRef.current;
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      const world = screenToWorld(e.clientX, e.clientY);
+      const hit = hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT);
+      setHoverChip(null);
+      if (isAtomish(hit)) {
+        const atomId = hitCacheRef.current.atomIdFor(hit.id);
+        const atom = sceneJsonRef.current?.atoms?.find((a) => a.id === atomId);
+        setCtxMenu({
+          kind: "atom",
+          targetId: atomId,
+          wx: world.x,
+          wy: world.y,
+          rawX: localX,
+          rawY: localY,
+          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
+          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 290))),
+          label: atom?.label_override || atom?.element || "Atom",
+        });
+      } else if (hit?.kind === "bond") {
+        setCtxMenu({
+          kind: "bond",
+          targetId: hit.id,
+          wx: world.x,
+          wy: world.y,
+          rawX: localX,
+          rawY: localY,
+          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
+          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 240))),
+          label: "Bond",
+        });
+      } else {
+        setCtxMenu({
+          kind: "empty",
+          targetId: null,
+          wx: world.x,
+          wy: world.y,
+          rawX: localX,
+          rawY: localY,
+          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
+          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 190))),
+        });
+      }
+    };
+
     const onPointerLeave = (): void => {
       lastWorldRef.current = null;
+      if (hoverChipTimerRef.current !== null) {
+        window.clearTimeout(hoverChipTimerRef.current);
+        hoverChipTimerRef.current = null;
+      }
+      setHoverChip(null);
       if (hoveredRef.current !== null) {
         hoveredRef.current = null;
         scheduler.markDirty();
       }
       if (!pressRef.current) wantPreview(null, null);
-      callbacksRef.current.onHoverChange(null, null);
+      publishHover(null, null);
     };
 
     canvas.addEventListener("pointermove", onPointerMove);
@@ -1790,9 +3063,11 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     canvas.addEventListener("pointercancel", onPointerCancel);
     canvas.addEventListener("pointerleave", onPointerLeave);
     canvas.addEventListener("dblclick", onDoubleClick);
+    canvas.addEventListener("contextmenu", onContextMenu);
 
     return () => {
       resizeObserver.disconnect();
+      window.removeEventListener("resize", onWindowResize);
       detachTrackpad();
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerdown", onPointerDown);
@@ -1800,6 +3075,12 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       canvas.removeEventListener("pointercancel", onPointerCancel);
       canvas.removeEventListener("pointerleave", onPointerLeave);
       canvas.removeEventListener("dblclick", onDoubleClick);
+      canvas.removeEventListener("contextmenu", onContextMenu);
+      if (hoverChipTimerRef.current !== null) window.clearTimeout(hoverChipTimerRef.current);
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      if (!readOnlyRef.current) {
+        setEphemeralHover(null, null, null);
+      }
       refreshHoverRef.current = () => {};
       scheduler.dispose();
     };
@@ -1807,7 +3088,6 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
   const closeEditor = (): void => setEditor(null);
 
-  /** Commits the floating editor (atom label, rich caption, or arrow conditions). */
   const commitEditor = (text: string, below?: string): void => {
     const ed = editor;
     setEditor(null);
@@ -1838,7 +3118,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     }
   };
 
-  const editorKeys = (e: React.KeyboardEvent<HTMLInputElement>): void => {
+  const inputKeys = (e: React.KeyboardEvent<HTMLInputElement>): void => {
     e.stopPropagation();
     if (e.key === "Enter") commitEditor(labelDraft, belowDraft);
     else if (e.key === "Escape") {
@@ -1847,13 +3127,584 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     }
   };
 
+  const textareaKeys = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
+    e.stopPropagation();
+    if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      commitEditor(labelDraft, belowDraft);
+    } else if (e.key === "Escape") {
+      labelCancelledRef.current = true;
+      closeEditor();
+    }
+  };
+
+  const miniVisible = Boolean(
+    selectionBoxScreen && !isDraggingOverlay && !readOnly && !printPreviewLock && !editor && !ctxMenu,
+  );
+
+  // Measure floating mini-toolbar width/height so horizontal clamping & rotation-knob clearance are exact
+  useLayoutEffect(() => {
+    const el = miniBarRef.current;
+    if (!miniVisible || !el) return;
+    const measure = (): void => {
+      const r = el.getBoundingClientRect();
+      setMiniBarSize((prev) =>
+        Math.abs(prev.width - r.width) > 0.5 || Math.abs(prev.height - r.height) > 0.5
+          ? { width: r.width, height: r.height }
+          : prev,
+      );
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [miniVisible, selectionBoxScreen]);
+
+  // Clamp right-click context menu inside viewport-stage using measured dimensions
+  useLayoutEffect(() => {
+    if (!ctxMenu || !ctxMenuRef.current) return;
+    const stageRect = containerRef.current?.getBoundingClientRect() ?? cachedRectRef.current;
+    const menuRect = ctxMenuRef.current.getBoundingClientRect();
+    const clampedX = Math.max(8, Math.min(ctxMenu.rawX, Math.max(8, stageRect.width - menuRect.width - 8)));
+    const clampedY = Math.max(8, Math.min(ctxMenu.rawY, Math.max(8, stageRect.height - menuRect.height - 8)));
+    if (Math.abs(clampedX - ctxMenu.sx) > 0.5 || Math.abs(clampedY - ctxMenu.sy) > 0.5) {
+      setCtxMenu((prev) => (prev ? { ...prev, sx: clampedX, sy: clampedY } : null));
+    }
+  }, [ctxMenu]);
+
+  // Clamped screen coordinates for the floating contextual mini-toolbar
+  const miniBarStyle = useMemo<React.CSSProperties | null>(() => {
+    if (!miniVisible || !selectionBoxScreen) {
+      return null;
+    }
+    const rect = containerRef.current?.getBoundingClientRect() ?? cachedRectRef.current;
+    const barW = miniBarSize.width > 0 ? miniBarSize.width : 360;
+    const barH = miniBarSize.height > 0 ? miniBarSize.height : 34;
+    const cx = 0.5 * (selectionBoxScreen.minX + selectionBoxScreen.maxX);
+    // Rotation knob sits at minY - 20 (radius 4.5 => top at minY - 24.5); keep >= 10px above it or flip below.
+    const desiredTop = selectionBoxScreen.minY - Math.max(68, barH + 34);
+    const flippedTop = Math.min(Math.max(46, rect.height - barH - 12), selectionBoxScreen.maxY + 14);
+    const isFlipped = desiredTop < 46;
+    let top = isFlipped ? flippedTop : desiredTop;
+    const effectiveW = Math.min(barW, Math.max(0, rect.width - 16));
+    const halfW = effectiveW * 0.5;
+    const zoomHudTop = rect.height - 48;
+    const zoomHudRight = 156;
+    let minLeftEdge = 8;
+    if (isFlipped && top + barH > zoomHudTop) {
+      if (rect.width >= effectiveW + zoomHudRight + 8) {
+        minLeftEdge = zoomHudRight;
+      } else {
+        top = Math.max(46, zoomHudTop - barH - 4);
+      }
+    }
+    const left =
+      rect.width <= effectiveW + minLeftEdge + 8
+        ? Math.max(8 + halfW, rect.width * 0.5)
+        : Math.max(minLeftEdge + halfW, Math.min(rect.width - 8 - halfW, cx));
+    return { left, top };
+  }, [miniVisible, selectionBoxScreen, miniBarSize]);
+
+  const currentSel = setsToSelection(selectionRef.current);
+  const firstBond = sceneJson?.bonds?.find((b) => b.id === currentSel.bonds[0]);
+
   return (
     <div
       ref={containerRef}
-      className={`viewport-stage ${printPreviewLock ? "is-print-lock" : ""}`}
-      aria-label="BondSmith Draw Canvas"
+      className={`viewport-stage ${printPreviewLock ? "is-print-lock" : ""} ${readOnly ? "is-readonly" : ""}`}
+      aria-label={readOnly ? "BondSmith Assign Structure Canvas" : "BondSmith Draw Canvas"}
     >
       <canvas ref={canvasRef} className="viewport-canvas" />
+
+      {readOnly && armedHint && (
+        <div className="assign-armed-banner">{armedHint}</div>
+      )}
+
+      {/* Subtle delayed near-cursor hover chip */}
+      {hoverChip && !printPreviewLock && !editor && !ctxMenu && !isDraggingOverlay && (
+        <div
+          className={`canvas-hover-chip ${hoverChip.severity ? `is-${hoverChip.severity}` : ""}`}
+          style={{ left: hoverChip.x, top: hoverChip.y }}
+          aria-hidden="true"
+        >
+          {hoverChip.text}
+        </div>
+      )}
+
+      {/* Flip Bow badge for single selected curved arrow */}
+      {flipBowPos && !isDraggingOverlay && !readOnly && !printPreviewLock && (
+        <button
+          type="button"
+          className="flip-bow-badge"
+          style={{ left: flipBowPos.x, top: Math.max(12, flipBowPos.y) }}
+          onClick={() => onEdit({ op: "flip_arrow_bow", id: flipBowPos.id })}
+          title="Flip curved arrow bow direction"
+        >
+          Flip Bow
+        </button>
+      )}
+
+      {/* Floating Contextual Mini-Toolbar above selection */}
+      {miniBarStyle && (
+        <div
+          ref={miniBarRef}
+          className="selection-mini-toolbar"
+          style={miniBarStyle}
+          role="toolbar"
+          aria-label="Selection quick actions"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="mini-tool-group">
+            <button
+              type="button"
+              className="mini-tool-btn"
+              onClick={() => setMiniPopover((v) => (v === "color" ? "none" : "color"))}
+              title="Color"
+            >
+              <span className="mini-color-dot" /> Color ▾
+            </button>
+            {miniPopover === "color" && (
+              <div className="mini-popover swatch-popover">
+                {MINI_SWATCHES.map((sw) => (
+                  <button
+                    key={sw.name}
+                    type="button"
+                    className={`swatch ${sw.hex === "" ? "swatch-default" : ""}`}
+                    style={sw.hex ? { background: sw.hex } : undefined}
+                    title={sw.name}
+                    aria-label={`Color ${sw.name}`}
+                    onClick={() => {
+                      onStyle?.({ color: sw.hex });
+                      setMiniPopover("none");
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+          {currentSel.bonds.length > 0 && (
+            <>
+              <button
+                type="button"
+                className={`mini-tool-btn ${firstBond?.bold ? "is-active" : ""}`}
+                onClick={() => onStyle?.({ bold: !firstBond?.bold })}
+              >
+                Bold
+              </button>
+              <button
+                type="button"
+                className={`mini-tool-btn ${firstBond?.dashed_highlight ? "is-active" : ""}`}
+                onClick={() => onStyle?.({ dashed: !firstBond?.dashed_highlight })}
+              >
+                Dashed
+              </button>
+            </>
+          )}
+          {currentSel.atoms.length > 0 && (
+            <div className="mini-tool-group">
+              <button
+                type="button"
+                className="mini-tool-btn"
+                onClick={() => setMiniPopover((v) => (v === "badge" ? "none" : "badge"))}
+              >
+                Badge ▾
+              </button>
+              {miniPopover === "badge" && (
+                <div className="mini-popover list-popover">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onStyle?.({ badge: { radius_pt: 5.5, fill_hex: "#10b981" } });
+                      setMiniPopover("none");
+                    }}
+                  >
+                    Mint Sphere
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onStyle?.({ badge: { radius_pt: 6.5, fill_hex: "#2563eb", label: "PG", label_color_hex: "#ffffff" } });
+                      setMiniPopover("none");
+                    }}
+                  >
+                    Blue PG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onStyle?.({ clear_badge: true });
+                      setMiniPopover("none");
+                    }}
+                  >
+                    Remove Badge
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          <span className="mini-tool-sep" />
+          <button
+            type="button"
+            className="mini-tool-btn"
+            onClick={() =>
+              onEdit({
+                op: "flip_selection",
+                selection: toSchemeSelection(currentSel),
+                axis: "horizontal",
+              })
+            }
+            title="Flip selection horizontally"
+          >
+            Flip
+          </button>
+          <button
+            type="button"
+            className="mini-tool-btn"
+            onClick={() =>
+              onEdit({
+                op: "clean_up_selection",
+                selection: toSchemeSelection(currentSel),
+              })
+            }
+            title="Clean Up 2D selection"
+          >
+            Clean 2D
+          </button>
+          <div className="mini-tool-group">
+            <button
+              type="button"
+              className="mini-tool-btn"
+              onClick={() => setMiniPopover((v) => (v === "align" ? "none" : "align"))}
+            >
+              Align ▾
+            </button>
+            {miniPopover === "align" && (
+              <div className="mini-popover list-popover">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAlign?.("center_y");
+                    setMiniPopover("none");
+                  }}
+                >
+                  Center Y
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAlign?.("center_x");
+                    setMiniPopover("none");
+                  }}
+                >
+                  Center X
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAlign?.("distribute_horizontally");
+                    setMiniPopover("none");
+                  }}
+                >
+                  Distribute H
+                </button>
+              </div>
+            )}
+          </div>
+          <button type="button" className="mini-tool-btn" onClick={() => onDuplicate?.()} title="Duplicate (⌘D)">
+            Duplicate
+          </button>
+          <button type="button" className="mini-tool-btn danger" onClick={() => onDeleteSelection?.()} title="Delete (⌫)">
+            Delete
+          </button>
+        </div>
+      )}
+
+      {/* Right-Click Context Menu */}
+      {ctxMenu && !readOnly && (
+        <div
+          ref={ctxMenuRef}
+          className="canvas-context-menu"
+          style={{ left: ctxMenu.sx, top: ctxMenu.sy }}
+          role="menu"
+          aria-label="Canvas context menu"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {ctxMenu.kind === "atom" && ctxMenu.targetId && (
+            <>
+              <div className="ctx-section-label">Element ({ctxMenu.label})</div>
+              <div className="ctx-chip-grid">
+                {CTX_ELEMENTS.map((item) => (
+                  <button
+                    key={item.el}
+                    type="button"
+                    className="ctx-chip-btn"
+                    role="menuitem"
+                    onClick={() => {
+                      onAction?.(`atom.set_element.${item.el}`, ctxMenu.targetId!);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    <span>{item.el}</span>
+                    <kbd>{item.key}</kbd>
+                  </button>
+                ))}
+              </div>
+              <div className="ctx-divider" />
+              <div className="ctx-row-pair">
+                <button
+                  type="button"
+                  className="ctx-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    onAction?.("atom.charge_increment", ctxMenu.targetId!);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span>Charge +</span>
+                  <kbd>+</kbd>
+                </button>
+                <button
+                  type="button"
+                  className="ctx-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    onAction?.("atom.charge_decrement", ctxMenu.targetId!);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span>Charge −</span>
+                  <kbd>−</kbd>
+                </button>
+              </div>
+              <div className="ctx-section-label">Quick Groups</div>
+              <div className="ctx-chip-wrap">
+                {CTX_GROUPS.map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    className="ctx-mini-chip"
+                    role="menuitem"
+                    onClick={() => {
+                      onEdit({ op: "set_label", atom_id: ctxMenu.targetId!, x: ctxMenu.wx, y: ctxMenu.wy, text: g });
+                      setCtxMenu(null);
+                    }}
+                  >
+                    {g}
+                  </button>
+                ))}
+              </div>
+              <div className="ctx-section-label">Sprout Ring</div>
+              <div className="ctx-chip-wrap">
+                {([3, 4, 5, 6] as const).map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className="ctx-mini-chip"
+                    role="menuitem"
+                    onClick={() => {
+                      onAction?.(`atom.sprout_ring.${n}`, ctxMenu.targetId!);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    {n}-ring <kbd>{n}</kbd>
+                  </button>
+                ))}
+              </div>
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                className="ctx-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  const id = ctxMenu.targetId!;
+                  setCtxMenu(null);
+                  const a = hitCacheRef.current.atom(id);
+                  if (a) openEditorAt(id, a.anchorX, a.anchorY);
+                }}
+              >
+                <span>Edit Label…</span>
+                <kbd>↩</kbd>
+              </button>
+              <button
+                type="button"
+                className="ctx-menu-item danger"
+                role="menuitem"
+                onClick={() => {
+                  onEdit({ op: "erase_atom", atom_id: ctxMenu.targetId! });
+                  setCtxMenu(null);
+                }}
+              >
+                <span>Delete Atom</span>
+                <kbd>⌫</kbd>
+              </button>
+            </>
+          )}
+
+          {ctxMenu.kind === "bond" && ctxMenu.targetId && (
+            <>
+              <div className="ctx-section-label">Bond Order</div>
+              <div className="ctx-chip-wrap">
+                {(
+                  [
+                    ["Single", "bond.set_order.single", "1"],
+                    ["Double", "bond.set_order.double", "2"],
+                    ["Triple", "bond.set_order.triple", "3"],
+                  ] as const
+                ).map(([lbl, act, k]) => (
+                  <button
+                    key={act}
+                    type="button"
+                    className="ctx-mini-chip"
+                    role="menuitem"
+                    onClick={() => {
+                      onAction?.(act, ctxMenu.targetId!);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    {lbl} <kbd>{k}</kbd>
+                  </button>
+                ))}
+              </div>
+              <div className="ctx-section-label">Stereo &amp; Style</div>
+              <div className="ctx-chip-wrap">
+                {(
+                  [
+                    ["Wedge", "bond.set_style.solid_wedge", "W"],
+                    ["Hash", "bond.set_style.hashed_wedge", "H"],
+                    ["Bold", "bond.set_style.bold", "B"],
+                    ["Dashed", "bond.set_style.dashed", "D"],
+                    ["Wavy", "bond.set_style.wavy", "Y"],
+                  ] as const
+                ).map(([lbl, act, k]) => (
+                  <button
+                    key={act}
+                    type="button"
+                    className="ctx-mini-chip"
+                    role="menuitem"
+                    onClick={() => {
+                      onAction?.(act, ctxMenu.targetId!);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    {lbl} <kbd>{k}</kbd>
+                  </button>
+                ))}
+              </div>
+              <div className="ctx-section-label">Fuse Ring</div>
+              <div className="ctx-chip-wrap">
+                {(
+                  [
+                    ["Benzene", "bond.fuse_ring.benzene", "a"],
+                    ["Cp", "bond.fuse_ring.cyclopentadiene", "z"],
+                    ["3", "bond.fuse_ring.3", "⇧3"],
+                    ["4", "bond.fuse_ring.4", "4"],
+                    ["5", "bond.fuse_ring.5", "5"],
+                    ["6", "bond.fuse_ring.6", "6"],
+                    ["7", "bond.fuse_ring.7", "7"],
+                    ["8", "bond.fuse_ring.8", "8"],
+                  ] as const
+                ).map(([lbl, act, k]) => (
+                  <button
+                    key={act}
+                    type="button"
+                    className="ctx-mini-chip"
+                    role="menuitem"
+                    onClick={() => {
+                      onAction?.(act, ctxMenu.targetId!);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    {lbl} <kbd>{k}</kbd>
+                  </button>
+                ))}
+              </div>
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                className="ctx-menu-item danger"
+                role="menuitem"
+                onClick={() => {
+                  onEdit({ op: "erase_bond", bond_id: ctxMenu.targetId! });
+                  setCtxMenu(null);
+                }}
+              >
+                <span>Delete Bond</span>
+                <kbd>⌫</kbd>
+              </button>
+            </>
+          )}
+
+          {ctxMenu.kind === "empty" && (
+            <>
+              <button
+                type="button"
+                className="ctx-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  onSmartPaste?.(ctxMenu.wx, ctxMenu.wy);
+                  setCtxMenu(null);
+                }}
+              >
+                <span>Smart Paste</span>
+                <kbd>⌘V</kbd>
+              </button>
+              <button
+                type="button"
+                className="ctx-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  onOpenSmilesInsert?.();
+                  setCtxMenu(null);
+                }}
+              >
+                <span>Insert SMILES…</span>
+              </button>
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                className="ctx-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  onAction?.("draw.select_all");
+                  setCtxMenu(null);
+                }}
+              >
+                <span>Select All</span>
+                <kbd>⌘A</kbd>
+              </button>
+              <button
+                type="button"
+                className="ctx-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  onAction?.("structure.cleanup_2d");
+                  setCtxMenu(null);
+                }}
+              >
+                <span>Clean Up 2D</span>
+                <kbd>⇧⌘K</kbd>
+              </button>
+              <button
+                type="button"
+                className="ctx-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  const cur = sceneRef.current;
+                  if (cur && cur.hitEntries.length > 0) {
+                    fitBounds(cur.boundsMinX, cur.boundsMinY, cur.boundsMaxX, cur.boundsMaxY);
+                  }
+                  setCtxMenu(null);
+                }}
+              >
+                <span>Fit to Window</span>
+                <kbd>⌘0</kbd>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Inline editors */}
       {editor?.kind === "label" && (
         <div className="label-editor" style={{ left: editor.sx, top: editor.sy }}>
           <input
@@ -1864,7 +3715,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             aria-label="Atom label or abbreviation"
             spellCheck={false}
             onChange={(e) => setLabelDraft(e.target.value)}
-            onKeyDown={editorKeys}
+            onKeyDown={inputKeys}
             onBlur={() => {
               if (!labelCancelledRef.current && labelDraft.trim()) commitEditor(labelDraft);
               else closeEditor();
@@ -1887,17 +3738,19 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           </div>
         </div>
       )}
+
       {editor?.kind === "text" && (
         <div className="label-editor rich-editor" style={{ left: editor.sx, top: editor.sy }}>
-          <input
+          <textarea
             autoFocus
-            className="label-editor-input"
+            rows={2}
+            className="label-editor-input label-editor-textarea"
             value={labelDraft}
             placeholder="**bold** *italic* CO_2 R^1 {#2563eb|colour}"
             aria-label="Rich caption text"
             spellCheck={false}
             onChange={(e) => setLabelDraft(e.target.value)}
-            onKeyDown={editorKeys}
+            onKeyDown={textareaKeys}
             onBlur={() => {
               if (!labelCancelledRef.current && labelDraft.trim()) commitEditor(labelDraft);
               else closeEditor();
@@ -1918,29 +3771,32 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
               </button>
             ))}
           </div>
-          <div className="rich-editor-hint">↩ {editor.textId ? "update" : "place"} caption · esc cancel</div>
+          <div className="rich-editor-hint">↩ commit · ⇧↩ newline · esc cancel</div>
         </div>
       )}
+
       {editor?.kind === "arrow" && (
         <div className="label-editor rich-editor" style={{ left: editor.sx, top: editor.sy }}>
-          <input
+          <textarea
             autoFocus
-            className="label-editor-input"
+            rows={2}
+            className="label-editor-input label-editor-textarea"
             value={labelDraft}
-            placeholder="Above: *dialkylaniline*, [Ir], hν"
+            placeholder="Above: Pd(OAc)_2 (5 mol%)\nXPhos (10 mol%)"
             aria-label="Text above the arrow"
             spellCheck={false}
             onChange={(e) => setLabelDraft(e.target.value)}
-            onKeyDown={editorKeys}
+            onKeyDown={textareaKeys}
           />
-          <input
-            className="label-editor-input"
+          <textarea
+            rows={2}
+            className="label-editor-input label-editor-textarea"
             value={belowDraft}
-            placeholder="Below: –CO_2, MeCN, 25 °C"
+            placeholder="Below: K_2CO_3, THF/H_2O\n80 °C, 12 h"
             aria-label="Text below the arrow"
             spellCheck={false}
             onChange={(e) => setBelowDraft(e.target.value)}
-            onKeyDown={editorKeys}
+            onKeyDown={textareaKeys}
           />
           <div className="label-editor-chips">
             <button
@@ -1964,9 +3820,123 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             >
               Cancel
             </button>
+            <span className="rich-editor-hint">⇧↩ newline · ↩ apply</span>
           </div>
         </div>
       )}
+
+      {/* Bottom-left Zoom HUD */}
+      {!printPreviewLock && !readOnly && (
+        <div className="zoom-hud" role="toolbar" aria-label="Canvas zoom controls">
+          <button
+            type="button"
+            className="zoom-hud-btn"
+            onClick={() => setZoomFactor(cameraRef.current.pxPerPt / 1.25)}
+            title="Zoom Out (⌘−)"
+            aria-label="Zoom out"
+          >
+            −
+          </button>
+          <div className="zoom-hud-pct-wrap">
+            <button
+              type="button"
+              className="zoom-hud-pct mono"
+              onClick={() => setZoomMenuOpen((v) => !v)}
+              title="Zoom presets"
+              aria-label="Zoom level"
+              aria-expanded={zoomMenuOpen}
+            >
+              {zoomPct}%
+            </button>
+            {zoomMenuOpen && (
+              <div className="zoom-hud-popover" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setZoomFactor(BASE_PX_PER_PT * 0.5);
+                    setZoomMenuOpen(false);
+                  }}
+                >
+                  <span>50%</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setZoomFactor(BASE_PX_PER_PT);
+                    setZoomMenuOpen(false);
+                  }}
+                >
+                  <span>100%</span>
+                  <kbd>⌥⌘0</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setZoomFactor(BASE_PX_PER_PT * 2);
+                    setZoomMenuOpen(false);
+                  }}
+                >
+                  <span>200%</span>
+                </button>
+                <div className="ctx-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const cur = sceneRef.current;
+                    if (cur && cur.hitEntries.length > 0) {
+                      fitBounds(cur.boundsMinX, cur.boundsMinY, cur.boundsMaxX, cur.boundsMaxY);
+                    }
+                    setZoomMenuOpen(false);
+                  }}
+                >
+                  <span>Fit All</span>
+                  <kbd>⌘0</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const wbox = computeSelectionWorldBox(selectionRef.current);
+                    if (wbox) fitBounds(wbox.minX, wbox.minY, wbox.maxX, wbox.maxY);
+                    setZoomMenuOpen(false);
+                  }}
+                >
+                  <span>Fit Selection</span>
+                  <kbd>⇧1</kbd>
+                </button>
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="zoom-hud-btn"
+            onClick={() => setZoomFactor(cameraRef.current.pxPerPt * 1.25)}
+            title="Zoom In (⌘=)"
+            aria-label="Zoom in"
+          >
+            +
+          </button>
+          <button
+            type="button"
+            className="zoom-hud-btn zoom-hud-fit"
+            onClick={() => {
+              const cur = sceneRef.current;
+              if (cur && cur.hitEntries.length > 0) {
+                fitBounds(cur.boundsMinX, cur.boundsMinY, cur.boundsMaxX, cur.boundsMaxY);
+              }
+            }}
+            title="Fit structure to viewport (⌘0)"
+            aria-label="Fit to window"
+          >
+            Fit
+          </button>
+        </div>
+      )}
+
       {printPreviewLock && (
         <div className="print-lock-badge">
           Print Preview Lock · #FFFFFF / #000000 · {getStyleSpec(activeStyleId).shortName}

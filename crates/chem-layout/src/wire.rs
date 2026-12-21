@@ -563,6 +563,8 @@ mod tests {
             })
             .collect(),
             label_boxes: Vec::new(),
+            semantic_groups: Vec::new(),
+            vector_paths: Vec::new(),
         }
     }
 

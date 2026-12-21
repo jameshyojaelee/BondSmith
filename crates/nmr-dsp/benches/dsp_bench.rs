@@ -112,11 +112,40 @@ fn bench_arpls_64k_noisy_default(c: &mut Criterion) {
     });
 }
 
+fn bench_arpls_256k_decimated(c: &mut Criterion) {
+    let n = 262_144usize;
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut uniform = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let x = i as f64 / n as f64;
+            let hump = 4.0 * (-((x - 0.5) / 0.18).powi(2)).exp();
+            let d = (x - 0.35) / 0.0002;
+            let peak = 25.0 / (1.0 + d * d);
+            let noise = 0.05 * ((0..4).map(|_| uniform()).sum::<f64>() - 2.0) * 1.732;
+            hump + peak + noise
+        })
+        .collect();
+    let method = BaselineMethod::default();
+    c.bench_function("arpls_baseline_256k_decimated", |b| {
+        b.iter(|| {
+            let res = estimate_baseline(black_box(&y), method);
+            black_box(res.baseline[0]);
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_fft_64k,
     bench_drag_phase_256k,
     bench_arpls_64k,
-    bench_arpls_64k_noisy_default
+    bench_arpls_64k_noisy_default,
+    bench_arpls_256k_decimated
 );
 criterion_main!(benches);

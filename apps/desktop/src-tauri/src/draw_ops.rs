@@ -291,6 +291,52 @@ pub enum DrawOp {
         bond_id: Option<String>,
         fill_hex: String,
     },
+    // ----------------------------------------------------------------- v0.3 direct manipulation
+    /// Rotates selected atoms, arrows, text boxes, shapes, and stamps around `(pivot_x, pivot_y)`
+    /// (display `pt`, clockwise `angle_deg`) in one undo step.
+    RotateSelection {
+        selection: SchemeSelection,
+        angle_deg: f64,
+        pivot_x: f64,
+        pivot_y: f64,
+    },
+    /// Flips ONLY the selected objects (`"horizontal" | "vertical"`) around their bounding-box
+    /// center; if `selection` is empty, flips the whole scene.
+    FlipSelection {
+        selection: SchemeSelection,
+        axis: String,
+    },
+    /// Direct-manipulation endpoint / control-point drag on a reaction or mechanism arrow.
+    SetArrowGeometry {
+        id: String,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        #[serde(default)]
+        control_x: Option<f64>,
+        #[serde(default)]
+        control_y: Option<f64>,
+    },
+    /// Reflects a curved arrow's control point across its start->end chord.
+    FlipArrowBow { id: String },
+    /// Direct-manipulation bounding-box resize/move (and optional arc angles) on a scheme shape.
+    SetShapeGeometry {
+        id: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        #[serde(default)]
+        arc_start_deg: Option<f64>,
+        #[serde(default)]
+        arc_end_deg: Option<f64>,
+    },
+    /// Direct-manipulation scale on a chemistry stamp (clamped to `0.4..=3.0`).
+    SetStampScale { id: String, scale: f64 },
+    /// Runs RDKit CoordGen 2D clean-up ONLY on the selected molecule(s), preserving centroids
+    /// and leaving unselected molecules, arrows, shapes, and stamps untouched.
+    CleanUpSelection { selection: SchemeSelection },
 }
 
 // ---------------------------------------------------------------------------
@@ -459,8 +505,9 @@ fn has_multiple_bond(g: &SceneGraph, id: AtomId) -> bool {
 /// Target valence for implicit-hydrogen perception (charge-aware, Kekule input).
 fn target_valence(element: &str, charge: i8, bond_sum: u32) -> Option<u32> {
     let base: &[i32] = match element {
-        "C" | "Si" | "Ge" => &[4],
-        "N" | "P" | "As" => &[3, 5],
+        "C" | "Si" | "Ge" | "Sn" => &[4],
+        "N" => &[3],
+        "P" | "As" => &[3, 5],
         "O" => &[2],
         "S" | "Se" | "Te" => &[2, 4, 6],
         "B" | "Al" => &[3],
@@ -484,6 +531,116 @@ fn target_valence(element: &str, charge: i8, bond_sum: u32) -> Option<u32> {
         }
     }
     Some(bond_sum)
+}
+
+/// Standard maximum covalent valence for main-group elements (used to prevent `merge_atoms`
+/// from creating hypervalent atoms like pentavalent carbons on bridged polycycles).
+fn standard_max_valence(element: &str, charge: i8) -> Option<u32> {
+    let q = i32::from(charge);
+    match element.trim() {
+        "C" | "Si" | "Ge" | "Sn" => Some((4 - q.abs()).max(0) as u32),
+        "N" => Some(match charge {
+            0 => 3,
+            1 => 4,
+            -1 => 2,
+            2 => 3,
+            -2 => 1,
+            _ => 0,
+        }),
+        "P" | "As" => Some(match charge {
+            0 => 5,
+            1 | -1 => 4,
+            _ => (5 - q.abs()).max(0) as u32,
+        }),
+        "O" => Some(match charge {
+            0 => 2,
+            1 => 3,
+            -1 => 1,
+            _ => 0,
+        }),
+        "S" | "Se" | "Te" => Some(match charge {
+            0 => 6,
+            1 | -1 => 5,
+            _ => 0,
+        }),
+        "B" | "Al" => Some((3 - q).max(0) as u32),
+        "F" => Some(match charge {
+            0 => 1,
+            1 => 2,
+            _ => 0,
+        }),
+        "Cl" | "Br" | "I" => Some(match charge {
+            0 => 7,
+            1 => 6,
+            _ => 0,
+        }),
+        "H" | "D" | "T" => Some(if charge == 0 { 1 } else { 0 }),
+        _ => None,
+    }
+}
+
+fn is_in_5_membered_aromatic_ring(g: &SceneGraph, start: AtomId) -> bool {
+    let mut arom_adj: BTreeMap<AtomId, Vec<AtomId>> = BTreeMap::new();
+    for b in &g.bonds {
+        if b.order == BondOrder::Aromatic && b.begin != b.end {
+            arom_adj.entry(b.begin).or_default().push(b.end);
+            arom_adj.entry(b.end).or_default().push(b.begin);
+        }
+    }
+    let Some(n1) = arom_adj.get(&start) else {
+        return false;
+    };
+    if n1.len() < 2 {
+        return false;
+    }
+    for &a in n1 {
+        let Some(n2) = arom_adj.get(&a) else { continue };
+        for &b in n2 {
+            if b == start { continue; }
+            let Some(n3) = arom_adj.get(&b) else { continue };
+            for &c in n3 {
+                if c == start || c == a { continue; }
+                let Some(n4) = arom_adj.get(&c) else { continue };
+                for &d in n4 {
+                    if d == start || d == a || d == b { continue; }
+                    if arom_adj.get(&d).is_some_and(|n5| n5.contains(&start)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Effective valence (bond-order sum + explicit H + radical electrons) matching `chem_model::lint_scene`.
+#[must_use]
+pub fn effective_valence(g: &SceneGraph, id: AtomId) -> Option<u32> {
+    let atom = g.atom(id)?;
+    let mut non_arom: u32 = 0;
+    let mut arom_count: u32 = 0;
+    for b in &g.bonds {
+        if (b.begin == id || b.end == id) && b.begin != b.end {
+            match b.order {
+                BondOrder::Single => non_arom += 1,
+                BondOrder::Double => non_arom += 2,
+                BondOrder::Triple => non_arom += 3,
+                BondOrder::Quadruple => non_arom += 4,
+                BondOrder::Aromatic => arom_count += 1,
+            }
+        }
+    }
+    let arom_contrib = if arom_count == 0 {
+        0
+    } else if arom_count >= 2
+        && matches!(atom.element.trim(), "N" | "O" | "S" | "P")
+        && is_in_5_membered_aromatic_ring(g, id)
+    {
+        arom_count
+    } else {
+        (arom_count * 3) / 2
+    };
+    Some(non_arom + arom_contrib + u32::from(atom.explicit_h) + u32::from(atom.radical_electrons))
 }
 
 fn max_valence(element: &str, charge: i8) -> u32 {
@@ -540,6 +697,184 @@ pub fn prune_dangling(g: &mut SceneGraph) {
         .retain(|b| ids.contains(&b.begin) && ids.contains(&b.end) && b.begin != b.end);
     g.superatoms.retain(|s| ids.contains(&s.attachment_atom));
     scheme_ops::prune_scheme_dangling(g);
+}
+
+fn is_bare_neutral_carbon(a: &SceneAtom) -> bool {
+    a.element.trim() == "C"
+        && a.formal_charge == 0
+        && a.isotope.is_none()
+        && a.explicit_h == 0
+        && a.label_override.is_none()
+        && a.atom_number.is_none()
+        && a.color.is_none()
+        && a.radical_electrons == 0
+        && a.radical_lobe.is_none()
+        && a.badge.is_none()
+}
+
+/// Safely merges two overlapping atoms, choosing the richer atom to keep when one is a bare
+/// neutral unlabelled carbon and the other is a heteroatom or carries annotations/charge/label.
+///
+/// Refuses to merge if either atom belongs to a [`SuperatomGroup`] or if combining bonds would
+/// exceed the kept atom's standard valence. Migrates `ring_fills` and `ring_crossing_bonds`
+/// from the dropped atom onto the kept atom, preserves metadata (`badge`, `radical_lobe`,
+/// `formal_charge`, `atom_number`, `color`, `label_override`, `isotope`, `radical_electrons`)
+/// when the kept atom lacked it, drops self-loops and duplicate bonds, and returns
+/// `(kept_id, dropped_id)` so callers can migrate external references (e.g. NMR assignments).
+pub fn merge_atoms(
+    g: &mut SceneGraph,
+    keep_id: AtomId,
+    drop_id: AtomId,
+) -> Result<(AtomId, AtomId), String> {
+    if keep_id == drop_id {
+        return Err("cannot merge an atom with itself".to_owned());
+    }
+    let Some(a_keep_orig) = g.atom(keep_id).cloned() else {
+        return Err(format!("atom {keep_id} not found"));
+    };
+    let Some(a_drop_orig) = g.atom(drop_id).cloned() else {
+        return Err(format!("atom {drop_id} not found"));
+    };
+
+    if g.superatoms
+        .iter()
+        .any(|s| s.attachment_atom == keep_id || s.attachment_atom == drop_id)
+    {
+        return Err(
+            "cannot merge overlapping atoms: one or both atoms belong to a superatom group"
+                .to_owned(),
+        );
+    }
+
+    // Choose the richer atom to keep when one is a bare neutral unlabelled carbon.
+    let (keep_id, drop_id, a_keep, a_drop) =
+        if is_bare_neutral_carbon(&a_keep_orig) && !is_bare_neutral_carbon(&a_drop_orig) {
+            (drop_id, keep_id, a_drop_orig, a_keep_orig)
+        } else {
+            (keep_id, drop_id, a_keep_orig, a_drop_orig)
+        };
+
+    // Preserve annotations / metadata from `a_drop` if `a_keep` lacked them.
+    let mut merged_atom = a_keep;
+    if merged_atom.badge.is_none() {
+        merged_atom.badge = a_drop.badge;
+    }
+    if merged_atom.radical_lobe.is_none() {
+        merged_atom.radical_lobe = a_drop.radical_lobe;
+    }
+    if merged_atom.formal_charge == 0 && a_drop.formal_charge != 0 {
+        merged_atom.formal_charge = a_drop.formal_charge;
+    }
+    if merged_atom.atom_number.is_none() {
+        merged_atom.atom_number = a_drop.atom_number;
+    }
+    if merged_atom.color.is_none() {
+        merged_atom.color = a_drop.color;
+    }
+    if merged_atom.label_override.is_none() && a_drop.label_override.is_some() {
+        merged_atom.label_override = a_drop.label_override;
+    }
+    if merged_atom.isotope.is_none() {
+        merged_atom.isotope = a_drop.isotope;
+    }
+    if merged_atom.radical_electrons == 0 && a_drop.radical_electrons > 0 {
+        merged_atom.radical_electrons = a_drop.radical_electrons;
+    }
+
+    let canonical_pair = |u: AtomId, v: AtomId| {
+        if u.0 <= v.0 { (u, v) } else { (v, u) }
+    };
+
+    // Build candidate merged bond list WITHOUT mutating `g` yet so valence failure is clean.
+    // Preserve bonds not touching `drop_id` first so existing bonds on `keep_id` win over
+    // duplicates that would result from re-pointing `drop_id`'s bonds onto `keep_id`.
+    let mut seen_pairs: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
+    let mut kept_bonds: Vec<SceneBond> = Vec::with_capacity(g.bonds.len());
+    let mut repointed: Vec<SceneBond> = Vec::new();
+
+    for b in &g.bonds {
+        if b.begin == drop_id || b.end == drop_id {
+            let mut nb = b.clone();
+            if nb.begin == drop_id {
+                nb.begin = keep_id;
+            }
+            if nb.end == drop_id {
+                nb.end = keep_id;
+            }
+            if nb.begin != nb.end {
+                repointed.push(nb);
+            }
+        } else {
+            seen_pairs.insert(canonical_pair(b.begin, b.end));
+            kept_bonds.push(b.clone());
+        }
+    }
+
+    for b in repointed {
+        if seen_pairs.insert(canonical_pair(b.begin, b.end)) {
+            kept_bonds.push(b);
+        }
+    }
+
+    // Refuse merging if combining bonds would exceed standard valence of the kept atom.
+    if merged_atom.element.trim() != "*" && merged_atom.label_override.is_none() {
+        let halves: u32 = kept_bonds
+            .iter()
+            .filter(|b| b.begin == keep_id || b.end == keep_id)
+            .map(|b| bond_halves(b.order))
+            .sum();
+        let merged_bond_sum = halves.div_ceil(2);
+        let merged_total_valence = merged_bond_sum
+            + u32::from(merged_atom.explicit_h)
+            + u32::from(merged_atom.radical_electrons);
+        if let Some(max_val) =
+            standard_max_valence(&merged_atom.element, merged_atom.formal_charge)
+            && merged_total_valence > max_val
+        {
+            return Err(format!(
+                "cannot merge {drop_id} into {keep_id}: combined valence ({merged_total_valence}) exceeds standard maximum ({max_val}) for {}",
+                merged_atom.element
+            ));
+        }
+    }
+
+    // Commit merged atom, bonds, and migrate ring_fills / ring_crossing_bonds.
+    g.bonds = kept_bonds;
+    if let Some(slot) = g.atoms.iter_mut().find(|a| a.id == keep_id) {
+        *slot = merged_atom;
+    }
+    g.atoms.retain(|a| a.id != drop_id);
+
+    for rf in &mut g.ring_fills {
+        let mut seen = BTreeSet::new();
+        let mut migrated = Vec::with_capacity(rf.atom_ids.len());
+        for &id in &rf.atom_ids {
+            let next_id = if id == drop_id { keep_id } else { id };
+            if seen.insert(next_id) {
+                migrated.push(next_id);
+            }
+        }
+        rf.atom_ids = migrated;
+    }
+
+    for rc in &mut g.ring_crossing_bonds {
+        if rc.external_atom == drop_id {
+            rc.external_atom = keep_id;
+        }
+        let mut seen = BTreeSet::new();
+        let mut migrated = Vec::with_capacity(rc.ring_atom_ids.len());
+        for &id in &rc.ring_atom_ids {
+            let next_id = if id == drop_id { keep_id } else { id };
+            if seen.insert(next_id) {
+                migrated.push(next_id);
+            }
+        }
+        rc.ring_atom_ids = migrated;
+    }
+
+    prune_dangling(g);
+    recompute_implicit_h(g);
+    Ok((keep_id, drop_id))
 }
 
 fn remove_atoms(g: &mut SceneGraph, ids: &BTreeSet<AtomId>) {
@@ -1121,6 +1456,20 @@ pub fn flip(g: &mut SceneGraph, horizontal: bool) {
         } else {
             a.position.y = 2.0 * cy - a.position.y;
         }
+        if let Some(lobe) = a.radical_lobe.as_mut() {
+            lobe.angle_deg = if horizontal {
+                180.0 - lobe.angle_deg
+            } else {
+                -lobe.angle_deg
+            };
+        }
+    }
+    for b in &mut g.bonds {
+        b.double_bond_offset = match b.double_bond_offset {
+            DoubleBondOffset::Left => DoubleBondOffset::Right,
+            DoubleBondOffset::Right => DoubleBondOffset::Left,
+            other => other,
+        };
     }
     scheme_ops::mirror_scheme(g, horizontal, cx, cy);
 }
@@ -1235,6 +1584,36 @@ const ABBREVIATIONS: &[(&str, &[&str], &str)] = &[
     ("Ts", &["Ts"], "S(=O)(=O)C1=CC=C(C)C=C1"),
     ("OTs", &["OTs"], "OS(=O)(=O)C1=CC=C(C)C=C1"),
     ("OTf", &["OTf"], "OS(=O)(=O)C(F)(F)F"),
+    ("Bpin", &["Bpin", "BPin"], "B1OC(C)(C)C(C)(C)O1"),
+    ("B(OH)2", &["B(OH)2", "B(OH)\u{2082}"], "B(O)O"),
+    ("Fmoc", &["Fmoc"], "C(=O)OCC1C2=CC=CC=C2C3=CC=CC=C31"),
+    ("NHFmoc", &["NHFmoc"], "NC(=O)OCC1C2=CC=CC=C2C3=CC=CC=C31"),
+    ("PMB", &["PMB"], "CC1=CC=C(OC)C=C1"),
+    ("OPMB", &["OPMB"], "OCC1=CC=C(OC)C=C1"),
+    ("MOM", &["MOM"], "COC"),
+    ("SEM", &["SEM"], "COCC[Si](C)(C)C"),
+    ("THP", &["THP"], "C1CCCCO1"),
+    ("TBDPS", &["TBDPS"], "[Si](C(C)(C)C)(C1=CC=CC=C1)C2=CC=CC=C2"),
+    ("TES", &["TES"], "[Si](CC)(CC)CC"),
+    ("Piv", &["Piv"], "C(=O)C(C)(C)C"),
+    ("Alloc", &["Alloc"], "C(=O)OCC=C"),
+    ("Troc", &["Troc"], "C(=O)OCC(Cl)(Cl)Cl"),
+    ("Tr", &["Tr", "Trt"], "C(C1=CC=CC=C1)(C2=CC=CC=C2)C3=CC=CC=C3"),
+    ("Ns", &["Ns"], "S(=O)(=O)C1=CC=C([N+](=O)[O-])C=C1"),
+    ("Tf", &["Tf"], "S(=O)(=O)C(F)(F)F"),
+    ("N3", &["N3", "N\u{2083}"], "N=[N+]=[N-]"),
+    ("SO2Me", &["SO2Me", "SO\u{2082}Me"], "S(=O)(=O)C"),
+    ("NHTs", &["NHTs"], "NS(=O)(=O)C1=CC=C(C)C=C1"),
+    ("NHCbz", &["NHCbz"], "NC(=O)OCC1=CC=CC=C1"),
+    ("NHEt", &["NHEt"], "NCC"),
+    ("NHPh", &["NHPh"], "NC1=CC=CC=C1"),
+    ("NEt2", &["NEt2", "NEt\u{2082}"], "N(CC)CC"),
+    ("PO3H2", &["PO3H2", "PO\u{2083}H\u{2082}"], "P(=O)(O)O"),
+    ("Cy", &["Cy"], "C1CCCCC1"),
+    ("iBu", &["iBu", "i-Bu"], "CC(C)C"),
+    ("sBu", &["sBu", "s-Bu"], "C(C)CC"),
+    ("Mes", &["Mes"], "C1=C(C)C=C(C)C=C1C"),
+    ("SnBu3", &["SnBu3", "SnBu\u{2083}", "Sn(nBu)3"], "[Sn](CCCC)(CCCC)CCCC"),
 ];
 
 /// Abbreviation display formula + mini-SMILES for a typed label (case-sensitive, aliases allowed).
@@ -1375,8 +1754,10 @@ fn build_superatom_subgraph(smiles: &str, bond_len: f64) -> Result<SuperatomSubg
     })
 }
 
-/// Sets an element (`N`, `OH`, `NH2`, `Cl`, `O-`, `NH3+`) or a non-destructive superatom
-/// (`NHBoc`, `CO2Me`, `CF3`, `Ph`, `TMS`, ...). Creates a lone atom when `atom` is `None`.
+/// Sets an element (`N`, `OH`, `NH2`, `Cl`, `O-`, `NH3+`), a non-destructive superatom
+/// (`NHBoc`, `CO2Me`, `Bpin`, `Fmoc`, `PMB`, `SnBu3`, ...), or a custom free-text generic
+/// label (`R¹`, `R²`, `Ar`, `Het`, `PG`, `Nu`, `E⁺`, `LG`, `X¹`, `FG`).
+/// Creates a lone atom when `atom` is `None`.
 pub fn set_label(
     g: &mut SceneGraph,
     atom: Option<AtomId>,
@@ -1388,18 +1769,20 @@ pub fn set_label(
     if text.is_empty() {
         return Err("label text is empty".into());
     }
+    if text.len() > chem_model::MAX_LABEL_BYTES {
+        return Err(format!(
+            "label exceeds maximum length ({} bytes)",
+            chem_model::MAX_LABEL_BYTES
+        ));
+    }
     let abbreviation = lookup_abbreviation(text);
-    let element = if abbreviation.is_none() {
+    // `Ar` is universally "Aryl" in organic drawing, not covalently bonded Argon.
+    let is_organic_generic = text == "Ar";
+    let element = if abbreviation.is_none() && !is_organic_generic {
         parse_element_label(text)
     } else {
         None
     };
-    if abbreviation.is_none() && element.is_none() {
-        return Err(format!(
-            "Unknown label `{text}`. Use an element (N, OH, NH2, Cl, O-) or an abbreviation ({})",
-            abbreviation_names().join(", ")
-        ));
-    }
 
     let target = match atom {
         Some(a) => a,
@@ -1415,14 +1798,39 @@ pub fn set_label(
             .ok_or("atom vanished")?;
         a.element = el.clone();
         a.formal_charge = charge;
+        a.radical_electrons = 0;
+        a.explicit_h = 0;
         a.label_override = None;
         a.isotope = None;
         return Ok(format!("Set {target} -> {text}"));
     }
 
-    let (display, smiles) = abbreviation.ok_or("unreachable")?;
-    let subgraph = build_superatom_subgraph(smiles, bond_len)?;
-    let next_sid = g.superatoms.iter().map(|s| s.id.0).max().unwrap_or(0) + 1;
+    if let Some((display, smiles)) = abbreviation {
+        let subgraph = build_superatom_subgraph(smiles, bond_len)?;
+        let next_sid = g.superatoms.iter().map(|s| s.id.0).max().unwrap_or(0) + 1;
+        let a = g
+            .atoms
+            .iter_mut()
+            .find(|a| a.id == target)
+            .ok_or("atom vanished")?;
+        a.element = "*".into();
+        a.formal_charge = 0;
+        a.radical_electrons = 0;
+        a.explicit_h = 0;
+        a.label_override = None;
+        a.isotope = None;
+        g.superatoms.push(SuperatomGroup {
+            id: SuperatomId(next_sid),
+            attachment_atom: target,
+            display_formula: display.to_owned(),
+            collapsed: true,
+            auto_rtl: true,
+            internal_subgraph: subgraph,
+        });
+        return Ok(format!("Applied superatom {display} on {target}"));
+    }
+
+    // Free-text generic / custom atom label (R¹, R², Ar, Het, PG, Nu, E⁺, LG, X¹, FG, ...).
     let a = g
         .atoms
         .iter_mut()
@@ -1430,17 +1838,11 @@ pub fn set_label(
         .ok_or("atom vanished")?;
     a.element = "*".into();
     a.formal_charge = 0;
-    a.label_override = None;
+    a.radical_electrons = 0;
+    a.explicit_h = 0;
+    a.label_override = Some(text.to_owned());
     a.isotope = None;
-    g.superatoms.push(SuperatomGroup {
-        id: SuperatomId(next_sid),
-        attachment_atom: target,
-        display_formula: display.to_owned(),
-        collapsed: true,
-        auto_rtl: true,
-        internal_subgraph: subgraph,
-    });
-    Ok(format!("Applied superatom {display} on {target}"))
+    Ok(format!("Set label {text} on {target}"))
 }
 
 /// Generic `R` / `X` / `Q` attachment label (dummy atom).
@@ -1454,6 +1856,8 @@ pub fn set_generic(g: &mut SceneGraph, atom: AtomId, label: &str) -> Result<(), 
     a.element = "*".into();
     a.label_override = Some(label.to_owned());
     a.formal_charge = 0;
+    a.radical_electrons = 0;
+    a.explicit_h = 0;
     Ok(())
 }
 
@@ -1473,6 +1877,29 @@ pub fn set_double_offset(g: &mut SceneGraph, bond: BondId, offset: DoubleBondOff
 // ---------------------------------------------------------------------------
 // Chemistry export: flatten superatoms, V3000 molblock, pure-Rust composition
 // ---------------------------------------------------------------------------
+
+/// Maps each 0-indexed atom position in [`flatten_superatoms`] back to its owning [`AtomId`]
+/// in `g` (collapsed superatom internal atoms map back to the superatom's `attachment_atom`).
+#[must_use]
+pub fn flat_to_scene_atom_map(g: &SceneGraph) -> Vec<AtomId> {
+    let collapsed: BTreeMap<AtomId, &SuperatomGroup> = g
+        .superatoms
+        .iter()
+        .filter(|s| s.collapsed)
+        .map(|s| (s.attachment_atom, s))
+        .collect();
+    let mut map = Vec::with_capacity(g.atoms.len());
+    for a in &g.atoms {
+        if let Some(sup) = collapsed.get(&a.id) {
+            for _ in &sup.internal_subgraph.atoms {
+                map.push(a.id);
+            }
+        } else {
+            map.push(a.id);
+        }
+    }
+    map
+}
 
 /// Expands every collapsed superatom into real atoms (for formula / molblock / InChIKey).
 #[must_use]
@@ -1544,10 +1971,13 @@ pub fn write_molblock_v3000(g: &SceneGraph) -> String {
     let _ = writeln!(s, "M  V30 COUNTS {} {} 0 0 0", g.atoms.len(), g.bonds.len());
     s.push_str("M  V30 BEGIN ATOM\n");
     for (i, a) in g.atoms.iter().enumerate() {
-        let (sym, iso) = match a.element.as_str() {
-            "D" => ("H".to_owned(), Some(2u16)),
-            "T" => ("H".to_owned(), Some(3u16)),
-            other => (other.to_owned(), a.isotope),
+        let trimmed = a.element.trim();
+        let (sym, iso) = match trimmed {
+            "D" => ("H".to_owned(), a.isotope.or(Some(2u16))),
+            "T" => ("H".to_owned(), a.isotope.or(Some(3u16))),
+            "*" | "Ar" => ("*".to_owned(), None),
+            other if element_z(other).is_some() => (other.to_owned(), a.isotope),
+            _ => ("*".to_owned(), None),
         };
         let _ = write!(
             s,
@@ -1563,6 +1993,9 @@ pub fn write_molblock_v3000(g: &SceneGraph) -> String {
         if a.radical_electrons > 0 {
             let rad = if a.radical_electrons == 1 { 2 } else { 3 };
             let _ = write!(s, " RAD={rad}");
+        }
+        if a.explicit_h > 0 {
+            let _ = write!(s, " HCOUNT={}", a.explicit_h);
         }
         if let Some(m) = iso {
             let _ = write!(s, " MASS={m}");
@@ -1585,7 +2018,7 @@ pub fn write_molblock_v3000(g: &SceneGraph) -> String {
         match b.stereo {
             BondStereo::SolidWedge if ty == 1 => s.push_str(" CFG=1"),
             BondStereo::HashedWedge if ty == 1 => s.push_str(" CFG=3"),
-            BondStereo::Wavy if ty == 1 => s.push_str(" CFG=2"),
+            BondStereo::Wavy if ty == 1 || ty == 2 => s.push_str(" CFG=2"),
             _ => {}
         }
         s.push('\n');

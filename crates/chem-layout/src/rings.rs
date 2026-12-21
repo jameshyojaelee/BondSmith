@@ -26,6 +26,9 @@ pub fn find_small_rings(bonds: &[SceneBond]) -> Vec<RingCycle> {
     for seed in bonds {
         if let Some((path_atoms, path_bonds)) = shortest_alt_path(&adj, seed.begin, seed.end, seed.id, 7)
         {
+            if path_atoms.len() < 3 {
+                continue;
+            }
             let mut key = path_atoms.clone();
             key.sort();
             if seen_sets.insert(key) {

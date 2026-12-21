@@ -15,17 +15,61 @@ export interface KeyBinding {
   readonly chord: string;
   readonly action: string;
   readonly description: string;
+  readonly keywords?: string;
 }
 
 export interface KeyDispatchContext {
   readonly mode: "draw" | "spectra" | "assign";
   readonly hoveredKind: "atom" | "bond" | "superatom" | "none";
+  readonly hoverKeysEnabled?: boolean;
+}
+
+const HOVER_KEYS_STORAGE_KEY = "bondsmith.hoverKeysInDrawTools";
+
+export function readHoverKeysPreference(): boolean {
+  try {
+    const raw = window.localStorage.getItem(HOVER_KEYS_STORAGE_KEY);
+    if (raw === "false") return false;
+  } catch {
+    // Ignore storage errors
+  }
+  return true;
+}
+
+export function saveHoverKeysPreference(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(HOVER_KEYS_STORAGE_KEY, enabled ? "true" : "false");
+  } catch {
+    // Non-fatal
+  }
+}
+
+/** Formats canonical chord strings (`Shift+Mod+I`, `Alt+Mod+0`) into crisp macOS/native symbols. */
+export function formatChord(chord: string): string {
+  if (!chord || chord === "Menu") return chord;
+  const isMac = typeof navigator !== "undefined" && navigator.platform.toUpperCase().includes("MAC");
+  const parts = chord.split("+");
+  const out: string[] = [];
+  for (const part of parts) {
+    if (part === "Shift") out.push(isMac ? "⇧" : "Shift+");
+    else if (part === "Alt") out.push(isMac ? "⌥" : "Alt+");
+    else if (part === "Mod") out.push(isMac ? "⌘" : "Ctrl+");
+    else if (part === "Backspace") out.push("⌫");
+    else if (part === "Delete") out.push("⌦");
+    else if (part === "Enter") out.push("↩");
+    else if (part === "Escape") out.push("Esc");
+    else if (part === "Space") out.push("Space");
+    else if (part === "-") out.push("−");
+    else if (part.length === 1) out.push(part.toUpperCase());
+    else out.push(part);
+  }
+  return out.join("");
 }
 
 const GLOBAL_BINDINGS: Record<string, KeyBinding> = {
   "Mod+1": { scope: "Global", chord: "Mod+1", action: "mode.draw", description: "Switch Mode: Draw" },
   "Mod+2": { scope: "Global", chord: "Mod+2", action: "mode.spectra", description: "Switch Mode: Spectra" },
-  "Mod+3": { scope: "Global", chord: "Mod+3", action: "mode.assign_si", description: "Switch Mode: Assign Preview" },
+  "Mod+3": { scope: "Global", chord: "Mod+3", action: "mode.assign_si", description: "Switch Mode: Assign" },
   "Mod+K": { scope: "Global", chord: "Mod+K", action: "ui.command_palette", description: "Open Command Palette" },
   "Shift+Mod+I": { scope: "Global", chord: "Shift+Mod+I", action: "ui.toggle_ai", description: "AI Assistant & MCP Hub" },
   "Shift+Mod+P": { scope: "Global", chord: "Shift+Mod+P", action: "view.print_preview_lock", description: "Toggle Publication Print Preview Lock" },
@@ -41,46 +85,52 @@ const GLOBAL_BINDINGS: Record<string, KeyBinding> = {
   "Mod+S": { scope: "Global", chord: "Mod+S", action: "study.save", description: "Save Study" },
   "Shift+Mod+S": { scope: "Global", chord: "Shift+Mod+S", action: "study.save_as", description: "Save Study As…" },
   "Mod+O": { scope: "Global", chord: "Mod+O", action: "study.open", description: "Open Study…" },
-  "Shift+Mod+E": { scope: "Global", chord: "Shift+Mod+E", action: "study.export_pdf", description: "Export Structure as PDF 1.4…" },
+  "Shift+Mod+E": { scope: "Global", chord: "Shift+Mod+E", action: "ui.export_options", description: "Export Options (SVG / PDF / PNG)…" },
   "Shift+Mod+Z": { scope: "Global", chord: "Shift+Mod+Z", action: "history.redo", description: "Atomic Redo" },
-  "Mod+V": { scope: "Global", chord: "Mod+V", action: "clipboard.smart_paste", description: "Paste (canvas clipboard, fresh ids)" },
+  "Mod+V": { scope: "Global", chord: "Mod+V", action: "clipboard.smart_paste", description: "Smart Paste (SMILES / MOL / Canvas)" },
+  "Mod+=": { scope: "Global", chord: "Mod+=", action: "view.zoom_in", description: "Zoom In" },
+  "Mod++": { scope: "Global", chord: "Mod+=", action: "view.zoom_in", description: "Zoom In" },
+  "Mod+-": { scope: "Global", chord: "Mod+-", action: "view.zoom_out", description: "Zoom Out" },
+  "Mod+0": { scope: "Global", chord: "Mod+0", action: "view.zoom_fit", description: "Zoom to Fit All" },
+  "Alt+Mod+0": { scope: "Global", chord: "Alt+Mod+0", action: "view.zoom_100", description: "Zoom to 100% Actual Size" },
+  "?": { scope: "Global", chord: "?", action: "ui.guide_book", description: "Open BondSmith Guide Book", keywords: "help docs manual shortcuts" },
 };
 
 const DRAW_HOVER_ATOM_BINDINGS: Record<string, KeyBinding> = {
-  c: { scope: "DrawHoverAtom", chord: "c", action: "atom.set_element.C", description: "Set element C" },
-  n: { scope: "DrawHoverAtom", chord: "n", action: "atom.set_element.N", description: "Set element N" },
-  o: { scope: "DrawHoverAtom", chord: "o", action: "atom.set_element.O", description: "Set element O" },
-  s: { scope: "DrawHoverAtom", chord: "s", action: "atom.set_element.S", description: "Set element S" },
-  p: { scope: "DrawHoverAtom", chord: "p", action: "atom.set_element.P", description: "Set element P" },
-  f: { scope: "DrawHoverAtom", chord: "f", action: "atom.set_element.F", description: "Set element F" },
-  l: { scope: "DrawHoverAtom", chord: "l", action: "atom.set_element.Cl", description: "Set element Cl" },
-  b: { scope: "DrawHoverAtom", chord: "b", action: "atom.set_element.Br", description: "Set element Br" },
-  i: { scope: "DrawHoverAtom", chord: "i", action: "atom.set_element.I", description: "Set element I" },
-  h: { scope: "DrawHoverAtom", chord: "h", action: "atom.set_element.H", description: "Set element H" },
-  d: { scope: "DrawHoverAtom", chord: "d", action: "atom.set_element.D", description: "Set element D" },
-  k: { scope: "DrawHoverAtom", chord: "k", action: "atom.set_element.K", description: "Set element K" },
-  m: { scope: "DrawHoverAtom", chord: "m", action: "atom.set_superatom.Me", description: "Apply superatom Me" },
-  e: { scope: "DrawHoverAtom", chord: "e", action: "atom.set_superatom.Et", description: "Apply superatom Et" },
-  a: { scope: "DrawHoverAtom", chord: "a", action: "atom.set_superatom.Ph", description: "Apply superatom Ph" },
-  t: { scope: "DrawHoverAtom", chord: "t", action: "atom.set_superatom.TMS", description: "Apply superatom TMS" },
-  y: { scope: "DrawHoverAtom", chord: "y", action: "atom.set_superatom.Boc", description: "Apply superatom Boc" },
-  "1": { scope: "DrawHoverAtom", chord: "1", action: "atom.set_superatom.n-Bu", description: "Apply superatom n-Bu" },
-  "2": { scope: "DrawHoverAtom", chord: "2", action: "atom.set_superatom.Ac", description: "Apply superatom Ac" },
-  "7": { scope: "DrawHoverAtom", chord: "7", action: "atom.set_superatom.CH2OH", description: "Apply superatom CH2OH" },
-  "8": { scope: "DrawHoverAtom", chord: "8", action: "atom.set_superatom.NH2", description: "Apply superatom NH2" },
-  "9": { scope: "DrawHoverAtom", chord: "9", action: "atom.set_superatom.COOH", description: "Apply superatom COOH" },
-  "3": { scope: "DrawHoverAtom", chord: "3", action: "atom.sprout_ring.3", description: "Sprout 3-ring" },
-  "4": { scope: "DrawHoverAtom", chord: "4", action: "atom.sprout_ring.4", description: "Sprout 4-ring" },
-  "5": { scope: "DrawHoverAtom", chord: "5", action: "atom.sprout_ring.5", description: "Sprout 5-ring" },
-  "6": { scope: "DrawHoverAtom", chord: "6", action: "atom.sprout_ring.6", description: "Sprout 6-ring" },
-  r: { scope: "DrawHoverAtom", chord: "r", action: "atom.set_generic.R", description: "Set generic R" },
-  x: { scope: "DrawHoverAtom", chord: "x", action: "atom.set_generic.X", description: "Set generic X" },
-  q: { scope: "DrawHoverAtom", chord: "q", action: "atom.set_generic.Q", description: "Set generic Q" },
-  "+": { scope: "DrawHoverAtom", chord: "+", action: "atom.charge_increment", description: "Formal charge +1" },
-  "-": { scope: "DrawHoverAtom", chord: "-", action: "atom.charge_decrement", description: "Formal charge -1" },
-  Enter: { scope: "DrawHoverAtom", chord: "Enter", action: "atom.inline_label_edit", description: "Inline label editor" },
-  Backspace: { scope: "DrawHoverAtom", chord: "Backspace", action: "atom.delete", description: "Delete atom" },
-  Delete: { scope: "DrawHoverAtom", chord: "Delete", action: "atom.delete", description: "Delete atom" },
+  c: { scope: "DrawHoverAtom", chord: "c", action: "atom.set_element.C", description: "Set atom to Carbon (C)", keywords: "carbon element" },
+  n: { scope: "DrawHoverAtom", chord: "n", action: "atom.set_element.N", description: "Set atom to Nitrogen (N)", keywords: "nitrogen amine element" },
+  o: { scope: "DrawHoverAtom", chord: "o", action: "atom.set_element.O", description: "Set atom to Oxygen (O)", keywords: "oxygen hydroxyl element" },
+  s: { scope: "DrawHoverAtom", chord: "s", action: "atom.set_element.S", description: "Set atom to Sulfur (S)", keywords: "sulfur thiol element" },
+  p: { scope: "DrawHoverAtom", chord: "p", action: "atom.set_element.P", description: "Set atom to Phosphorus (P)", keywords: "phosphorus element" },
+  f: { scope: "DrawHoverAtom", chord: "f", action: "atom.set_element.F", description: "Set atom to Fluorine (F)", keywords: "fluorine halogen element" },
+  l: { scope: "DrawHoverAtom", chord: "l", action: "atom.set_element.Cl", description: "Set atom to Chlorine (Cl)", keywords: "chlorine halogen element" },
+  b: { scope: "DrawHoverAtom", chord: "b", action: "atom.set_element.Br", description: "Set atom to Bromine (Br)", keywords: "bromine halogen element" },
+  i: { scope: "DrawHoverAtom", chord: "i", action: "atom.set_element.I", description: "Set atom to Iodine (I)", keywords: "iodine halogen element" },
+  h: { scope: "DrawHoverAtom", chord: "h", action: "atom.set_element.H", description: "Set atom to Hydrogen (H)", keywords: "hydrogen element" },
+  d: { scope: "DrawHoverAtom", chord: "d", action: "atom.set_element.D", description: "Set atom to Deuterium (D)", keywords: "deuterium isotope" },
+  k: { scope: "DrawHoverAtom", chord: "k", action: "atom.set_element.K", description: "Set atom to Potassium (K)", keywords: "potassium metal" },
+  m: { scope: "DrawHoverAtom", chord: "m", action: "atom.set_superatom.Me", description: "Apply superatom Me (Methyl)", keywords: "methyl group" },
+  e: { scope: "DrawHoverAtom", chord: "e", action: "atom.set_superatom.Et", description: "Apply superatom Et (Ethyl)", keywords: "ethyl group" },
+  a: { scope: "DrawHoverAtom", chord: "a", action: "atom.set_superatom.Ph", description: "Apply superatom Ph (Phenyl)", keywords: "phenyl aryl group" },
+  t: { scope: "DrawHoverAtom", chord: "t", action: "atom.set_superatom.TMS", description: "Apply superatom TMS", keywords: "trimethylsilyl protecting group" },
+  y: { scope: "DrawHoverAtom", chord: "y", action: "atom.set_superatom.Boc", description: "Apply superatom Boc", keywords: "protecting group carbamate" },
+  "1": { scope: "DrawHoverAtom", chord: "1", action: "atom.set_superatom.n-Bu", description: "Apply superatom n-Bu", keywords: "butyl group" },
+  "2": { scope: "DrawHoverAtom", chord: "2", action: "atom.set_superatom.Ac", description: "Apply superatom Ac (Acetyl)", keywords: "acetyl group" },
+  "7": { scope: "DrawHoverAtom", chord: "7", action: "atom.set_superatom.CH2OH", description: "Apply superatom CH2OH", keywords: "hydroxymethyl" },
+  "8": { scope: "DrawHoverAtom", chord: "8", action: "atom.set_superatom.NH2", description: "Apply superatom NH2", keywords: "amine amino" },
+  "9": { scope: "DrawHoverAtom", chord: "9", action: "atom.set_superatom.COOH", description: "Apply superatom COOH", keywords: "carboxylic acid" },
+  "3": { scope: "DrawHoverAtom", chord: "3", action: "atom.sprout_ring.3", description: "Sprout 3-ring (cyclopropane)", keywords: "cyclopropane ring" },
+  "4": { scope: "DrawHoverAtom", chord: "4", action: "atom.sprout_ring.4", description: "Sprout 4-ring (cyclobutane)", keywords: "cyclobutane ring" },
+  "5": { scope: "DrawHoverAtom", chord: "5", action: "atom.sprout_ring.5", description: "Sprout 5-ring (cyclopentane)", keywords: "cyclopentane ring" },
+  "6": { scope: "DrawHoverAtom", chord: "6", action: "atom.sprout_ring.6", description: "Sprout 6-ring (cyclohexane)", keywords: "cyclohexane ring" },
+  r: { scope: "DrawHoverAtom", chord: "r", action: "atom.set_generic.R", description: "Set generic substituent R", keywords: "markush generic" },
+  x: { scope: "DrawHoverAtom", chord: "x", action: "atom.set_generic.X", description: "Set generic halide X", keywords: "markush generic" },
+  q: { scope: "DrawHoverAtom", chord: "q", action: "atom.set_generic.Q", description: "Set generic heteroatom Q", keywords: "markush generic" },
+  "+": { scope: "DrawHoverAtom", chord: "+", action: "atom.charge_increment", description: "Formal charge +1", keywords: "cation positive" },
+  "-": { scope: "DrawHoverAtom", chord: "-", action: "atom.charge_decrement", description: "Formal charge −1", keywords: "anion negative" },
+  Enter: { scope: "DrawHoverAtom", chord: "Enter", action: "atom.inline_label_edit", description: "Inline label editor", keywords: "rename custom label" },
+  Backspace: { scope: "DrawHoverAtom", chord: "Backspace", action: "atom.delete", description: "Delete hovered atom" },
+  Delete: { scope: "DrawHoverAtom", chord: "Delete", action: "atom.delete", description: "Delete hovered atom" },
 };
 
 const DRAW_HOVER_BOND_BINDINGS: Record<string, KeyBinding> = {
@@ -88,16 +138,16 @@ const DRAW_HOVER_BOND_BINDINGS: Record<string, KeyBinding> = {
   "2": { scope: "DrawHoverBond", chord: "2", action: "bond.set_order.double", description: "Double bond" },
   "3": { scope: "DrawHoverBond", chord: "3", action: "bond.set_order.triple", description: "Triple bond" },
   "Shift+4": { scope: "DrawHoverBond", chord: "Shift+4", action: "bond.set_order.quadruple", description: "Quadruple bond" },
-  w: { scope: "DrawHoverBond", chord: "w", action: "bond.set_style.solid_wedge", description: "Solid wedge (repeat flips)" },
-  h: { scope: "DrawHoverBond", chord: "h", action: "bond.set_style.hashed_wedge", description: "Hashed wedge (repeat flips)" },
+  w: { scope: "DrawHoverBond", chord: "w", action: "bond.set_style.solid_wedge", description: "Solid wedge (repeat flips)", keywords: "stereo wedge up" },
+  h: { scope: "DrawHoverBond", chord: "h", action: "bond.set_style.hashed_wedge", description: "Hashed wedge (repeat flips)", keywords: "stereo hash dash down" },
   b: { scope: "DrawHoverBond", chord: "b", action: "bond.set_style.bold", description: "Bold bond" },
   d: { scope: "DrawHoverBond", chord: "d", action: "bond.set_style.dashed", description: "Dashed bond" },
-  y: { scope: "DrawHoverBond", chord: "y", action: "bond.set_style.wavy", description: "Wavy stereobond" },
+  y: { scope: "DrawHoverBond", chord: "y", action: "bond.set_style.wavy", description: "Wavy stereobond", keywords: "racemic wavy" },
   f: { scope: "DrawHoverBond", chord: "f", action: "bond.set_style.front_undercut", description: "Front crossing undercut" },
   l: { scope: "DrawHoverBond", chord: "l", action: "bond.double_offset.left", description: "Double-bond offset: Left" },
   c: { scope: "DrawHoverBond", chord: "c", action: "bond.double_offset.centered", description: "Double-bond offset: Centered" },
   r: { scope: "DrawHoverBond", chord: "r", action: "bond.double_offset.right", description: "Double-bond offset: Right" },
-  a: { scope: "DrawHoverBond", chord: "a", action: "bond.fuse_ring.benzene", description: "Fuse benzene ring" },
+  a: { scope: "DrawHoverBond", chord: "a", action: "bond.fuse_ring.benzene", description: "Fuse benzene ring", keywords: "benzene phenyl aromatic" },
   z: { scope: "DrawHoverBond", chord: "z", action: "bond.fuse_ring.cyclopentadiene", description: "Fuse cyclopentadiene ring" },
   "Shift+3": { scope: "DrawHoverBond", chord: "Shift+3", action: "bond.fuse_ring.3", description: "Fuse 3-ring" },
   "4": { scope: "DrawHoverBond", chord: "4", action: "bond.fuse_ring.4", description: "Fuse 4-ring" },
@@ -105,23 +155,24 @@ const DRAW_HOVER_BOND_BINDINGS: Record<string, KeyBinding> = {
   "6": { scope: "DrawHoverBond", chord: "6", action: "bond.fuse_ring.6", description: "Fuse 6-ring" },
   "7": { scope: "DrawHoverBond", chord: "7", action: "bond.fuse_ring.7", description: "Fuse 7-ring" },
   "8": { scope: "DrawHoverBond", chord: "8", action: "bond.fuse_ring.8", description: "Fuse 8-ring" },
-  Backspace: { scope: "DrawHoverBond", chord: "Backspace", action: "bond.delete", description: "Delete bond" },
-  Delete: { scope: "DrawHoverBond", chord: "Delete", action: "bond.delete", description: "Delete bond" },
+  Backspace: { scope: "DrawHoverBond", chord: "Backspace", action: "bond.delete", description: "Delete hovered bond" },
+  Delete: { scope: "DrawHoverBond", chord: "Delete", action: "bond.delete", description: "Delete hovered bond" },
 };
 
 const DRAW_OPEN_SPACE_BINDINGS: Record<string, KeyBinding> = {
   Space: { scope: "DrawOpenSpace", chord: "Space", action: "draw.select_molecule_or_marquee", description: "Select Molecule / Hold+Drag Pan" },
   "Shift+Space": { scope: "DrawOpenSpace", chord: "Shift+Space", action: "draw.toggle_lasso", description: "Toggle Lasso Tool" },
+  "Shift+1": { scope: "DrawOpenSpace", chord: "Shift+1", action: "view.zoom_selection", description: "Zoom to Fit Selection" },
   x: { scope: "DrawOpenSpace", chord: "x", action: "tool.bond", description: "Bond Tool" },
   "Shift+X": { scope: "DrawOpenSpace", chord: "Shift+X", action: "tool.chain", description: "Acyclic Chain Tool" },
   t: { scope: "DrawOpenSpace", chord: "t", action: "tool.text", description: "Text Tool" },
   w: { scope: "DrawOpenSpace", chord: "w", action: "tool.solid_wedge", description: "Solid Wedge Bond Tool" },
   "Shift+W": { scope: "DrawOpenSpace", chord: "Shift+W", action: "tool.hashed_wedge", description: "Hashed Wedge Bond Tool" },
-  j: { scope: "DrawOpenSpace", chord: "j", action: "tool.benzene", description: "Benzene Ring Tool" },
+  j: { scope: "DrawOpenSpace", chord: "j", action: "tool.benzene", description: "Benzene Ring Tool", keywords: "benzene aromatic ring" },
   "Shift+J": { scope: "DrawOpenSpace", chord: "Shift+J", action: "tool.cyclohexane", description: "Cyclohexane Ring Tool" },
   g: { scope: "DrawOpenSpace", chord: "g", action: "tool.eraser", description: "Eraser Tool" },
-  e: { scope: "DrawOpenSpace", chord: "e", action: "tool.reaction_arrows", description: "Reaction Arrow Tool" },
-  "Shift+E": { scope: "DrawOpenSpace", chord: "Shift+E", action: "tool.symbols", description: "Chemistry Stamp Tool ([PC], hν, •, +, Δ)" },
+  e: { scope: "DrawOpenSpace", chord: "e", action: "tool.reaction_arrows", description: "Reaction Arrow Tool", keywords: "fishhook resonance equilibrium" },
+  "Shift+E": { scope: "DrawOpenSpace", chord: "Shift+E", action: "tool.symbols", description: "Chemistry Stamp Tool ([PC], hν, •, +, −, Δ)" },
   "Shift+T": { scope: "DrawOpenSpace", chord: "Shift+T", action: "tool.brackets", description: "Frame Tool (callout box, header bar, arc bracket)" },
   "Mod+D": { scope: "DrawOpenSpace", chord: "Mod+D", action: "draw.duplicate", description: "Duplicate Selection (fresh ids)" },
   "Shift+Mod+K": { scope: "DrawOpenSpace", chord: "Shift+Mod+K", action: "structure.cleanup_2d", description: "Clean Up 2D (CoordGen)" },
@@ -137,12 +188,18 @@ const SPECTRA_BINDINGS: Record<string, KeyBinding> = {
   "Shift+Z": { scope: "Spectra", chord: "Shift+Z", action: "spectra.zoom_out", description: "Zoom Out" },
   f: { scope: "Spectra", chord: "f", action: "spectra.full_spectrum", description: "Full Spectrum" },
   h: { scope: "Spectra", chord: "h", action: "spectra.fit_height", description: "Fit Vertical Height" },
+  "+": { scope: "Spectra", chord: "+", action: "spectra.scale_up", description: "Increase Vertical Intensity Scale" },
+  "=": { scope: "Spectra", chord: "+", action: "spectra.scale_up", description: "Increase Vertical Intensity Scale" },
+  "-": { scope: "Spectra", chord: "-", action: "spectra.scale_down", description: "Decrease Vertical Intensity Scale" },
   c: { scope: "Spectra", chord: "c", action: "spectra.toggle_crosshair", description: "Toggle Crosshair" },
   Escape: { scope: "Spectra", chord: "Escape", action: "spectra.pointer", description: "Pointer Tool" },
   p: { scope: "Spectra", chord: "p", action: "spectra.phase_hud", description: "Phase HUD (drag PH0, right/Alt-drag PH1)" },
   "Shift+P": { scope: "Spectra", chord: "Shift+P", action: "spectra.auto_phase", description: "Auto-Phase" },
   b: { scope: "Spectra", chord: "b", action: "spectra.baseline_hud", description: "Baseline HUD (arPLS)" },
   l: { scope: "Spectra", chord: "l", action: "spectra.solvent_lock_ref", description: "Solvent Lock-Ref (Fulmer 2010)" },
+  r: { scope: "Spectra", chord: "r", action: "spectra.manual_ref", description: "Manual Shift Reference (click peak)" },
+  m: { scope: "Spectra", chord: "m", action: "spectra.analyze_multiplets", description: "Auto-Pick Peaks & Multiplets" },
+  i: { scope: "Spectra", chord: "i", action: "spectra.integrate_mode", description: "Integrate Region Drag Mode" },
 };
 
 export function isEditableElement(target: EventTarget | null): boolean {
@@ -164,6 +221,10 @@ export function normalizeChord(e: KeyboardEvent): string {
   let key = e.key;
   if (e.code === "Space" || key === " ") {
     key = "Space";
+  } else if (e.code === "Equal" && mod) {
+    key = "=";
+  } else if (e.code === "Minus" && mod) {
+    key = "-";
   } else if (e.code.startsWith("Digit") && (e.shiftKey || mod || e.altKey)) {
     key = e.code.slice(5);
   } else if ((mod || e.altKey) && /^Key[A-Z]$/.test(e.code)) {
@@ -173,13 +234,13 @@ export function normalizeChord(e: KeyboardEvent): string {
     key = mod || e.altKey || e.shiftKey ? key.toUpperCase() : key.toLowerCase();
   }
 
-  // Handle '+' and '-' directly without prefixing Shift on unmodded atom charge keys
-  if (!mod && !e.altKey && (key === "+" || key === "-")) {
+  // Handle '?', '+', '=', '-' directly without prefixing Shift on unmodded keys
+  if (!mod && !e.altKey && (key === "+" || key === "-" || key === "=" || key === "?")) {
     return key;
   }
 
   const parts: string[] = [];
-  if (e.shiftKey) parts.push("Shift");
+  if (e.shiftKey && !(mod && (key === "=" || key === "-"))) parts.push("Shift");
   if (e.altKey) parts.push("Alt");
   if (mod) parts.push("Mod");
   parts.push(key);
@@ -196,6 +257,7 @@ export function dispatchKeyEvent(
   // Global chords with Mod always work except native text editing copy/paste/undo inside inputs
   const globalMatch = GLOBAL_BINDINGS[chord];
   if (globalMatch) {
+    if (chord === "?" && inInput) return null;
     if (
       inInput &&
       (chord === "Mod+C" || chord === "Mod+V" || chord === "Mod+Z" || chord === "Shift+Mod+Z")
@@ -211,11 +273,17 @@ export function dispatchKeyEvent(
     return SPECTRA_BINDINGS[chord] ?? null;
   }
 
+  if (ctx.mode === "assign") {
+    if (chord === "f") return SPECTRA_BINDINGS.f ?? null;
+    return null;
+  }
+
   if (ctx.mode === "draw") {
-    if (ctx.hoveredKind === "atom" || ctx.hoveredKind === "superatom") {
+    const allowHover = ctx.hoverKeysEnabled !== false;
+    if (allowHover && (ctx.hoveredKind === "atom" || ctx.hoveredKind === "superatom")) {
       const atomHit = DRAW_HOVER_ATOM_BINDINGS[chord];
       if (atomHit) return atomHit;
-    } else if (ctx.hoveredKind === "bond") {
+    } else if (allowHover && ctx.hoveredKind === "bond") {
       const bondHit = DRAW_HOVER_BOND_BINDINGS[chord];
       if (bondHit) return bondHit;
     }
@@ -225,9 +293,27 @@ export function dispatchKeyEvent(
   return null;
 }
 
-export const ALL_PALETTE_BINDINGS: readonly KeyBinding[] = [
+const dedupedBindings = (list: readonly KeyBinding[]): KeyBinding[] => {
+  const seen = new Set<string>();
+  const out: KeyBinding[] = [];
+  for (const b of list) {
+    if (b.action === "ui.command_palette") continue;
+    const key = `${b.scope}:${b.action}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(b);
+  }
+  return out;
+};
+
+export const ALL_PALETTE_BINDINGS: readonly KeyBinding[] = dedupedBindings([
   ...Object.values(GLOBAL_BINDINGS),
+  { scope: "DrawOpenSpace", chord: "Menu", action: "view.toggle_warnings", description: "Toggle Structure Check Overlay", keywords: "lint warning valence stereo halos check" },
+  { scope: "Global", chord: "Menu", action: "ai.review_structure", description: "Ask My AI to Review Structure", keywords: "lint warning valence stereo check ai review" },
   { scope: "Global", chord: "Menu", action: "ui.check_updates", description: "Check for Updates…" },
+  { scope: "Global", chord: "Menu", action: "export.open_figsmith", description: "Open in FigSmith…" },
   ...Object.values(DRAW_OPEN_SPACE_BINDINGS),
   ...Object.values(SPECTRA_BINDINGS),
-];
+  ...Object.values(DRAW_HOVER_ATOM_BINDINGS),
+  ...Object.values(DRAW_HOVER_BOND_BINDINGS),
+]);

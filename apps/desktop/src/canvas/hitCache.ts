@@ -1,5 +1,56 @@
 import RBush from "rbush";
+import type { ArrowKind, SceneJson } from "../ipc/client";
 import { isSchemeHitKind, type DecodedHitEntry, type HitKind } from "../ipc/wire";
+
+export interface ArrowCurveGeom {
+  readonly id: string;
+  readonly kind: ArrowKind;
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+  readonly cx: number;
+  readonly cy: number;
+  readonly curved: boolean;
+}
+
+export function isCurvedArrowKind(kind: ArrowKind): boolean {
+  return kind === "curved_mechanism" || kind === "curved_fishhook" || kind === "curved_byproduct";
+}
+
+/** Distance squared from `(px, py)` to a quadratic Bezier `(x1,y1)-(cx,cy)-(x2,y2)` sampled across 16 chords. */
+function distSqToQuadBezier(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  cx: number,
+  cy: number,
+  x2: number,
+  y2: number,
+): number {
+  const STEPS = 16;
+  let best = Infinity;
+  let prevX = x1;
+  let prevY = y1;
+  for (let i = 1; i <= STEPS; i++) {
+    const t = i / STEPS;
+    const u = 1 - t;
+    const nx = u * u * x1 + 2 * u * t * cx + t * t * x2;
+    const ny = u * u * y1 + 2 * u * t * cy + t * t * y2;
+    const vx = nx - prevX;
+    const vy = ny - prevY;
+    const len2 = Math.max(1e-9, vx * vx + vy * vy);
+    const s = Math.max(0, Math.min(1, ((px - prevX) * vx + (py - prevY) * vy) / len2));
+    const dx = prevX + s * vx - px;
+    const dy = prevY + s * vy - py;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < best) best = d2;
+    prevX = nx;
+    prevY = ny;
+  }
+  return best;
+}
 
 interface HitBoxItem {
   minX: number;
@@ -69,6 +120,40 @@ export class ReadOnlyHitCache {
   private readonly superToAtom = new Map<string, string>();
   private readonly adjacency = new Map<string, string[]>();
   private readonly objects = new Map<string, DecodedHitEntry>();
+  private readonly arrowCurves = new Map<string, ArrowCurveGeom>();
+
+  public loadArrowCurves(sceneJson: SceneJson | null): void {
+    this.arrowCurves.clear();
+    if (!sceneJson?.arrows) return;
+    for (const a of sceneJson.arrows) {
+      // SceneJson is Y-up; display space is Y-down.
+      const x1 = a.start.x;
+      const y1 = -a.start.y;
+      const x2 = a.end.x;
+      const y2 = -a.end.y;
+      const curved = isCurvedArrowKind(a.kind);
+      let cx: number;
+      let cy: number;
+      if (a.control) {
+        cx = a.control.x;
+        cy = -a.control.y;
+      } else {
+        const mx = 0.5 * (x1 + x2);
+        const my = 0.5 * (y1 + y2);
+        const vx = x2 - x1;
+        const vy = y2 - y1;
+        const len = Math.max(1e-4, Math.hypot(vx, vy));
+        const bow = curved ? len * 0.35 : 0;
+        cx = mx + (vy / len) * bow;
+        cy = my - (vx / len) * bow;
+      }
+      this.arrowCurves.set(a.id, { id: a.id, kind: a.kind, x1, y1, x2, y2, cx, cy, curved });
+    }
+  }
+
+  public arrowCurve(id: string): ArrowCurveGeom | undefined {
+    return this.arrowCurves.get(id);
+  }
 
   public load(entries: readonly DecodedHitEntry[]): void {
     this.tree.clear();
@@ -223,14 +308,24 @@ export class ReadOnlyHitCache {
       let d2: number;
       const ends = entry.kind === "bond" ? this.bondEnds.get(entry.id) : undefined;
       if (entry.kind === "arrow") {
-        // Arrow convention: anchor = start, aux = end (AABB also covers its labels).
-        const vx = entry.auxX - entry.anchorX;
-        const vy = entry.auxY - entry.anchorY;
-        const len2 = Math.max(1e-9, vx * vx + vy * vy);
-        const t = Math.max(0, Math.min(1, ((xPt - entry.anchorX) * vx + (yPt - entry.anchorY) * vy) / len2));
-        const px = entry.anchorX + t * vx - xPt;
-        const py = entry.anchorY + t * vy - yPt;
-        d2 = px * px + py * py;
+        const curve = this.arrowCurves.get(entry.id);
+        if (curve && curve.curved) {
+          d2 = distSqToQuadBezier(xPt, yPt, curve.x1, curve.y1, curve.cx, curve.cy, curve.x2, curve.y2);
+          if (d2 > (tolerancePt + 3.2) ** 2) continue;
+        } else {
+          // Arrow convention: anchor = start, aux = end (AABB also covers its labels).
+          const x1 = curve ? curve.x1 : entry.anchorX;
+          const y1 = curve ? curve.y1 : entry.anchorY;
+          const x2 = curve ? curve.x2 : entry.auxX;
+          const y2 = curve ? curve.y2 : entry.auxY;
+          const vx = x2 - x1;
+          const vy = y2 - y1;
+          const len2 = Math.max(1e-9, vx * vx + vy * vy);
+          const t = Math.max(0, Math.min(1, ((xPt - x1) * vx + (yPt - y1) * vy) / len2));
+          const px = x1 + t * vx - xPt;
+          const py = y1 + t * vy - yPt;
+          d2 = px * px + py * py;
+        }
       } else if (entry.kind === "shape") {
         const height = entry.maxY - entry.minY;
         const edge = Math.min(
@@ -259,6 +354,21 @@ export class ReadOnlyHitCache {
         const py = ends.y1 + t * vy - yPt;
         d2 = px * px + py * py;
         if (d2 > (tolerancePt + 1.2) ** 2) continue;
+      } else if (entry.kind === "atom" || entry.kind === "superatom") {
+        const dx = xPt - entry.anchorX;
+        const dy = yPt - entry.anchorY;
+        d2 = dx * dx + dy * dy;
+        const boxW = entry.maxX - entry.minX;
+        const boxH = entry.maxY - entry.minY;
+        const isWideLabelBox = boxW > boxH * 1.35 || boxH > boxW * 1.35;
+        const insideExactBox =
+          xPt >= entry.minX && xPt <= entry.maxX && yPt >= entry.minY && yPt <= entry.maxY;
+        const hitRadius = Math.max(0.5 * Math.min(boxW, boxH), tolerancePt);
+        // Enforce circular Euclidean radius on vertex atoms so square AABB corners
+        // never hijack diagonal bond hover or right-click.
+        if (d2 > hitRadius * hitRadius && !(isWideLabelBox && insideExactBox)) {
+          continue;
+        }
       } else {
         const dx = xPt - entry.anchorX;
         const dy = yPt - entry.anchorY;

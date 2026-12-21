@@ -3,27 +3,36 @@
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use chem_layout::{FontRegistry, LayoutOptions, compile_scene};
 use chem_model::{
-    DEFAULT_STYLE_ID, JournalStyle, SceneGraph, Study, load_chem_dir, load_chemz, load_styles_dir,
+    AtomId, BondId, BondOrder, BondStereo, DEFAULT_STYLE_ID, JournalStyle, LintReport, SceneBond,
+    SceneGraph, StructureWarning, Study, SuperatomGroup, WarningCategory, WarningSeverity,
+    load_chem_dir, load_chemz, load_styles_dir,
 };
 use chem_render::{SvgOptions, render_pdf_1_4, render_png_600dpi, render_svg};
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{LiveBridgeDiscovery, LiveBridgeInfo};
+use crate::config::{
+    LiveBridgeDiscovery, LiveBridgeInfo, discover_live_bridge, is_process_alive,
+    validate_loopback_bridge_url,
+};
 use crate::error::AiError;
 use crate::nmr_assist::{
-    ExperimentalDraftRequest, NmrPeak, check_nmr_structure_consistency_with_temp,
-    draft_experimental_section, process_bruker_1d,
+    ExperimentalDraftRequest, LiveNmrSnapshot, NmrPeak, check_nmr_structure_consistency_with_temp,
+    draft_experimental_section, process_bruker_1d, process_live_nmr_snapshot,
 };
+use crate::providers::ImageAttachment;
+use crate::reagents::lookup_reagent;
 use crate::scheme_builder::{
     ReactionSchemeSpec, StyleAnnotateSpec, add_molecule_to_scene, build_reaction_scheme,
-    style_and_annotate_scene,
+    molecule_to_fragment, style_and_annotate_scene,
 };
 
 /// Maximum inline SVG size returned directly in JSON tool outputs (512 KiB).
@@ -185,6 +194,19 @@ pub struct ToolContext {
     pub live_bridge_discovery: Option<LiveBridgeDiscovery>,
     /// Optional directory sandbox for `export_publication_figure` (`None` = unrestricted for MCP CLI).
     pub allowed_export_dir: Option<PathBuf>,
+    /// Optional live open-canvas `SceneGraph` JSON (in-app or fetched from the live bridge).
+    pub live_scene_json: Option<String>,
+    /// Currently selected atom/bond/arrow/shape IDs in the desktop canvas.
+    pub live_selection_ids: Vec<String>,
+    /// Compact atom-ID -> element/neighbors/(x, y) table grounding AI edits to exact real atoms.
+    pub live_atom_topology: Option<String>,
+    /// Live processed 1D NMR spectrum snapshot currently displayed on screen.
+    pub live_nmr_snapshot: Option<LiveNmrSnapshot>,
+    /// Active scientific structure validation warnings on the live canvas (including RDKit
+    /// sanitization diagnostics hydrated from the desktop app or Live Bridge `GET /api/study`).
+    pub live_warnings: Vec<StructureWarning>,
+    /// Optional validated image attachments applied to the latest user turn in `AiClient::chat*`.
+    pub attached_images: Vec<ImageAttachment>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -196,6 +218,12 @@ impl std::fmt::Debug for ToolContext {
             .field("live_bridge", &self.live_bridge)
             .field("live_bridge_discovery", &self.live_bridge_discovery)
             .field("allowed_export_dir", &self.allowed_export_dir)
+            .field("has_live_scene_json", &self.live_scene_json.is_some())
+            .field("live_selection_count", &self.live_selection_ids.len())
+            .field("has_live_atom_topology", &self.live_atom_topology.is_some())
+            .field("has_live_nmr_snapshot", &self.live_nmr_snapshot.is_some())
+            .field("live_warning_count", &self.live_warnings.len())
+            .field("attached_image_count", &self.attached_images.len())
             .finish()
     }
 }
@@ -218,6 +246,12 @@ impl ToolContext {
             live_bridge: None,
             live_bridge_discovery: None,
             allowed_export_dir: None,
+            live_scene_json: None,
+            live_selection_ids: Vec::new(),
+            live_atom_topology: None,
+            live_nmr_snapshot: None,
+            live_warnings: Vec::new(),
+            attached_images: Vec::new(),
         }
     }
 
@@ -249,6 +283,65 @@ impl ToolContext {
     pub fn with_allowed_export_dir(mut self, dir: PathBuf) -> Self {
         self.allowed_export_dir = Some(dir);
         self
+    }
+
+    #[must_use]
+    pub fn with_live_scene_json(mut self, scene_json: impl Into<String>) -> Self {
+        self.live_scene_json = Some(scene_json.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_live_selection_ids(mut self, ids: Vec<String>) -> Self {
+        self.live_selection_ids = ids;
+        self
+    }
+
+    #[must_use]
+    pub fn with_live_atom_topology(mut self, topology: impl Into<String>) -> Self {
+        self.live_atom_topology = Some(topology.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_live_nmr_snapshot(mut self, snapshot: LiveNmrSnapshot) -> Self {
+        self.live_nmr_snapshot = Some(snapshot);
+        self
+    }
+
+    #[must_use]
+    pub fn with_live_warnings(mut self, warnings: Vec<StructureWarning>) -> Self {
+        self.live_warnings = warnings;
+        self
+    }
+
+    #[must_use]
+    pub fn with_attached_images(mut self, images: Vec<ImageAttachment>) -> Self {
+        self.attached_images = images;
+        self
+    }
+
+    /// Returns a compact atom-ID -> element/neighbors/(x, y) topology table from
+    /// `live_atom_topology`, `active_scene`, or `live_scene_json`.
+    #[must_use]
+    pub fn resolved_atom_topology(&self) -> Option<String> {
+        if let Some(ref topo) = self.live_atom_topology
+            && !topo.trim().is_empty()
+        {
+            return Some(topo.clone());
+        }
+        if let Some(ref scene) = self.active_scene
+            && !scene.atoms.is_empty()
+        {
+            return Some(format_atom_topology_table(scene));
+        }
+        if let Some(ref raw) = self.live_scene_json
+            && let Ok(scene) = serde_json::from_str::<SceneGraph>(raw)
+            && !scene.atoms.is_empty()
+        {
+            return Some(format_atom_topology_table(&scene));
+        }
+        None
     }
 
     /// Resolves a style ID, failing on an unknown explicit `style_id` and defaulting to
@@ -345,7 +438,7 @@ impl ToolEngine {
         Self
     }
 
-    /// Returns the canonical JSON-Schema registry of all 9 BondSmith chemistry & NMR tools.
+    /// Returns the canonical JSON-Schema registry of all 11 BondSmith chemistry & NMR tools.
     #[must_use]
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         vec![
@@ -588,12 +681,11 @@ impl ToolEngine {
             },
             ToolSpec {
                 name: "process_bruker_1d_nmr".to_owned(),
-                description: "Read and process a Bruker 1D experiment folder (fid + acqus) using pure-Rust spectra-io and nmr-dsp (digital filter correction, FFT, auto-phase, arPLS baseline, Fulmer solvent referencing) and return metadata, diagnostics, SNR, and picked top peaks (including DEPT-135 sign/polarity).".to_owned(),
+                description: "Read and process a Bruker 1D experiment folder (fid + acqus) using pure-Rust spectra-io and nmr-dsp (digital filter correction, FFT, auto-phase, arPLS baseline, Fulmer solvent referencing) OR analyze the live on-screen NMR spectrum when `bruker_path` is omitted or `\"live\"`, returning metadata, diagnostics, SNR, unrounded parabolic peaks, and clustered first-order multiplets.".to_owned(),
                 input_schema: json!({
                     "type": "object",
-                    "required": ["bruker_path"],
                     "properties": {
-                        "bruker_path": { "type": "string", "description": "Filesystem path to Bruker 1D experiment folder containing fid and acqus" },
+                        "bruker_path": { "type": "string", "description": "Optional filesystem path to Bruker 1D experiment folder containing fid and acqus (omit or pass \"live\" to analyze the live desktop NMR spectrum)" },
                         "max_peaks": { "type": "integer", "description": "Maximum peaks to return (default 40)" }
                     }
                 }),
@@ -627,7 +719,7 @@ impl ToolEngine {
             },
             ToolSpec {
                 name: "draft_experimental_section".to_owned(),
-                description: "Draft a copy-ready publication Experimental Section NMR + calculated HRMS paragraph in ACS, RSC, or Nature house style from SMILES, compound name, and NMR peak metadata.".to_owned(),
+                description: "Draft a copy-ready publication Experimental Section NMR + calculated HRMS paragraph in ACS, RSC, or Nature house style from SMILES, compound name, and NMR peak metadata (or directly from a Bruker folder / live on-screen NMR spectrum).".to_owned(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["smiles", "compound_name"],
@@ -638,9 +730,10 @@ impl ToolEngine {
                         "nucleus": { "type": "string" },
                         "spectrometer_mhz": { "type": "number" },
                         "solvent": { "type": "string" },
+                        "bruker_path": { "type": "string", "description": "Optional Bruker 1D folder to extract clustered multiplets from when `peaks` is omitted" },
                         "peaks": {
                             "type": "array",
-                            "description": "Peak list (objects with {ppm, multiplicity, integral, j_hz}; bare numeric ppm values also accepted)",
+                            "description": "Peak list (objects with {ppm, multiplicity, integral, j_hz, ppm_range}; bare numeric ppm values also accepted)",
                             "items": {
                                 "type": "object",
                                 "required": ["ppm"],
@@ -648,7 +741,8 @@ impl ToolEngine {
                                     "ppm": { "type": "number" },
                                     "multiplicity": { "type": "string" },
                                     "integral": { "type": "number" },
-                                    "j_hz": { "type": "array", "items": { "type": "number" } }
+                                    "j_hz": { "type": "array", "items": { "type": "number" } },
+                                    "ppm_range": { "type": "array", "items": { "type": "number" } }
                                 }
                             }
                         },
@@ -659,11 +753,34 @@ impl ToolEngine {
             },
             ToolSpec {
                 name: "inspect_study".to_owned(),
-                description: "Inspect a .chemz archive, .chem package directory, or the active study session, listing compounds, formulas, InChIKeys, and attached NMR spectra.".to_owned(),
+                description: "Inspect a .chemz archive, .chem package directory, or the active study session (including live desktop scene, selection IDs, atom topology, and live NMR snapshot over the Live Bridge).".to_owned(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "Optional path to .chemz archive or .chem directory" }
+                    }
+                }),
+            },
+            ToolSpec {
+                name: "lookup_reagent".to_owned(),
+                description: "Fuzzy, case-insensitive offline lookup in BondSmith's curated synthetic, medicinal, and photoredox reagent/catalyst/ligand/solvent library (317 entries), returning canonical name, aliases, formula, MW, role, RDKit-parseable SMILES, and journal condition markup.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string", "description": "Reagent name, abbreviation, alias, formula, or role (e.g. HATU, Pd(PPh3)4, 4CzIPN, Dess-Martin, K2CO3, photocatalyst)" },
+                        "limit": { "type": "integer", "description": "Maximum matches to return (default 8, max 25)" }
+                    }
+                }),
+            },
+            ToolSpec {
+                name: "validate_structure".to_owned(),
+                description: "Run deterministic scientific chemical structure validation (valence, formal charge, stereochemistry/wedge orientation, aromaticity, 2D drawing geometry, plus RDKit sanitization when loaded) on a SMILES string, a serialized BondSmith SceneGraph JSON, or the live open canvas when both are omitted.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "smiles": { "type": "string", "description": "Optional SMILES string to validate" },
+                        "scene_json": { "type": "string", "description": "Optional serialized BondSmith SceneGraph JSON string to validate (omit both `smiles` and `scene_json` to validate the live open canvas)" }
                     }
                 }),
             },
@@ -683,13 +800,279 @@ impl ToolEngine {
             "build_reaction_scheme" => exec_build_reaction_scheme(args, ctx),
             "style_and_annotate_scene" => exec_style_and_annotate(args, ctx),
             "export_publication_figure" => exec_export_figure(args, ctx),
-            "process_bruker_1d_nmr" => exec_process_bruker(args),
-            "check_nmr_structure_consistency" => exec_check_consistency(args),
-            "draft_experimental_section" => exec_draft_experimental(args),
+            "process_bruker_1d_nmr" => exec_process_bruker(args, ctx),
+            "check_nmr_structure_consistency" => exec_check_consistency(args, ctx),
+            "draft_experimental_section" => exec_draft_experimental(args, ctx),
             "inspect_study" => exec_inspect_study(args, ctx),
+            "lookup_reagent" => exec_lookup_reagent(args),
+            "validate_structure" => exec_validate_structure(args, ctx),
             other => Err(AiError::UnknownTool(other.to_owned())),
         }
     }
+}
+
+/// Formats a compact, deterministic atom topology table for grounding AI atom-targeted edits
+/// (`"Highlight Reactive Site"`, circular badges, ring fills) to exact real atom indices & IDs.
+#[must_use]
+pub fn format_atom_topology_table(scene: &SceneGraph) -> String {
+    let mut id_to_idx: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut id_to_elem: BTreeMap<u64, &str> = BTreeMap::new();
+    for (idx, a) in scene.atoms.iter().enumerate() {
+        id_to_idx.insert(a.id.0, idx);
+        id_to_elem.insert(a.id.0, a.element.as_str());
+    }
+    let mut adj: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for b in &scene.bonds {
+        let ord = format!("{:?}", b.order).to_ascii_lowercase();
+        let e_end = id_to_elem.get(&b.end.0).copied().unwrap_or("?");
+        let i_end = id_to_idx.get(&b.end.0).copied().unwrap_or(0);
+        adj.entry(b.begin.0)
+            .or_default()
+            .push(format!("idx={i_end}(id={},{}[{ord}])", b.end.0, e_end));
+
+        let e_beg = id_to_elem.get(&b.begin.0).copied().unwrap_or("?");
+        let i_beg = id_to_idx.get(&b.begin.0).copied().unwrap_or(0);
+        adj.entry(b.end.0)
+            .or_default()
+            .push(format!("idx={i_beg}(id={},{}[{ord}])", b.begin.0, e_beg));
+    }
+
+    let mut lines = Vec::with_capacity(scene.atoms.len() + 1);
+    lines.push(format!(
+        "Atom Topology ({} atoms, {} bonds; style={}):",
+        scene.atoms.len(),
+        scene.bonds.len(),
+        scene.style_id
+    ));
+    for (idx, a) in scene.atoms.iter().enumerate() {
+        let chg = if a.formal_charge > 0 {
+            format!("+{}", a.formal_charge)
+        } else if a.formal_charge < 0 {
+            format!("{}", a.formal_charge)
+        } else {
+            "0".to_owned()
+        };
+        let nbs = adj
+            .get(&a.id.0)
+            .map(|v| v.join(", "))
+            .unwrap_or_default();
+        lines.push(format!(
+            "idx={idx} id={} {} q={chg} H={} ({:.1}, {:.1}) -> [{nbs}]",
+            a.id.0, a.element, a.implicit_h, a.position.x, a.position.y
+        ));
+    }
+    lines.join("\n")
+}
+
+// ============================================================================
+// Bidirectional Live Bridge GET Client Helpers (1.5s timeout, PID & loopback verified)
+// ============================================================================
+
+/// Maximum HTTP response payload accepted from the local desktop Live Bridge (32 MiB).
+const MAX_BRIDGE_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn live_bridge_http_client() -> Option<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_millis(1500))
+                .redirect(Policy::none())
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+pub(crate) fn resolve_live_bridge_info(ctx: &mut ToolContext) -> Option<LiveBridgeInfo> {
+    let stale_or_invalid = ctx.live_bridge.as_ref().is_some_and(|b| {
+        b.pid.is_some_and(|pid| !is_process_alive(pid))
+            || validate_loopback_bridge_url(&b.url).is_err()
+    });
+    if stale_or_invalid {
+        ctx.live_bridge = None;
+    }
+    if ctx.live_bridge.is_none()
+        && let Some(ref cfg) = ctx.live_bridge_discovery
+    {
+        ctx.live_bridge = discover_live_bridge(
+            cfg.url_override.as_deref(),
+            cfg.token_override.as_deref(),
+            cfg.discovery_file.as_deref(),
+        );
+    }
+    ctx.live_bridge.clone()
+}
+
+fn live_bridge_get_json<T: serde::de::DeserializeOwned>(
+    bridge: &LiveBridgeInfo,
+    path: &str,
+) -> Option<T> {
+    if let Some(pid) = bridge.pid
+        && !is_process_alive(pid)
+    {
+        return None;
+    }
+    let base_url = validate_loopback_bridge_url(&bridge.url).ok()?;
+    let client = live_bridge_http_client()?;
+    let url = format!("{}{path}", base_url.as_str().trim_end_matches('/'));
+    let mut req = client.get(&url);
+    if !bridge.token.is_empty() {
+        req = req
+            .header("X-BondSmith-Token", bridge.token.expose())
+            .bearer_auth(bridge.token.expose());
+    }
+    let resp = req.send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    resp.take(MAX_BRIDGE_RESPONSE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > MAX_BRIDGE_RESPONSE_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<T>(&buf).ok()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LiveScenePayload {
+    Wrapped { scene: SceneGraph },
+    Direct(SceneGraph),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SelectionIdItem {
+    Str(String),
+    Num(u64),
+}
+
+impl SelectionIdItem {
+    fn into_string(self) -> String {
+        match self {
+            Self::Str(s) => s,
+            Self::Num(n) => n.to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LiveSelectionPayload {
+    Selection { selection: Vec<SelectionIdItem> },
+    SelectionIds { selection_ids: Vec<SelectionIdItem> },
+    Ids { ids: Vec<SelectionIdItem> },
+    Direct(Vec<SelectionIdItem>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LiveNmrPayload {
+    Nmr { nmr: LiveNmrSnapshot },
+    Snapshot { snapshot: LiveNmrSnapshot },
+    Direct(LiveNmrSnapshot),
+}
+
+/// Fetches `GET /api/study` from a live BondSmith desktop instance (gracefully returning `None`
+/// if unavailable, dead PID, non-loopback URL, 404, oversized > 32 MiB, or timeout > 1.5s).
+#[must_use]
+pub fn fetch_live_study(bridge: &LiveBridgeInfo) -> Option<Value> {
+    live_bridge_get_json::<Value>(bridge, "/api/study")
+}
+
+/// Fetches `GET /api/scene` from a live BondSmith desktop instance.
+#[must_use]
+pub fn fetch_live_scene(bridge: &LiveBridgeInfo) -> Option<SceneGraph> {
+    match live_bridge_get_json::<LiveScenePayload>(bridge, "/api/scene")? {
+        LiveScenePayload::Wrapped { scene } | LiveScenePayload::Direct(scene) => Some(scene),
+    }
+}
+
+/// Fetches `GET /api/selection` from a live BondSmith desktop instance.
+#[must_use]
+pub fn fetch_live_selection(bridge: &LiveBridgeInfo) -> Option<Vec<String>> {
+    let items = match live_bridge_get_json::<LiveSelectionPayload>(bridge, "/api/selection")? {
+        LiveSelectionPayload::Selection { selection } => selection,
+        LiveSelectionPayload::SelectionIds { selection_ids } => selection_ids,
+        LiveSelectionPayload::Ids { ids } => ids,
+        LiveSelectionPayload::Direct(v) => v,
+    };
+    Some(items.into_iter().map(SelectionIdItem::into_string).collect())
+}
+
+/// Fetches `GET /api/nmr` from a live BondSmith desktop instance.
+#[must_use]
+pub fn fetch_live_nmr(bridge: &LiveBridgeInfo) -> Option<LiveNmrSnapshot> {
+    match live_bridge_get_json::<LiveNmrPayload>(bridge, "/api/nmr")? {
+        LiveNmrPayload::Nmr { nmr }
+        | LiveNmrPayload::Snapshot { snapshot: nmr }
+        | LiveNmrPayload::Direct(nmr) => Some(nmr),
+    }
+}
+
+fn resolve_live_nmr_snapshot(ctx: &mut ToolContext) -> Option<LiveNmrSnapshot> {
+    if let Some(bridge) = resolve_live_bridge_info(ctx) {
+        if let Some(fetched) = fetch_live_nmr(&bridge) {
+            ctx.live_nmr_snapshot = Some(fetched.clone());
+            return Some(fetched);
+        }
+        return None;
+    }
+    ctx.live_nmr_snapshot.clone()
+}
+
+fn exec_lookup_reagent(args: Value) -> Result<ToolExecutionOutput, AiError> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AiError::InvalidArgs {
+            tool: "lookup_reagent".to_owned(),
+            message: "`query` is required and must be non-empty".to_owned(),
+        })?;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 25) as usize;
+    let all_matches = lookup_reagent(query);
+    let total_matches = all_matches.len();
+    let shown: Vec<Value> = all_matches
+        .into_iter()
+        .take(limit)
+        .map(|entry| serde_json::to_value(entry).unwrap_or_else(|_| json!({})))
+        .collect();
+
+    let summary = if let Some(first) = shown.first() {
+        format!(
+            "Found {total_matches} reagent match(es) for `{query}` (top: {}, MW {})",
+            first
+                .get("canonical_name")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            first
+                .get("mw")
+                .and_then(Value::as_f64)
+                .map(|m| format!("{m:.2}"))
+                .unwrap_or_else(|| "?".to_owned())
+        )
+    } else {
+        format!("No offline reagent catalog matches for `{query}`")
+    };
+
+    Ok(ToolExecutionOutput {
+        result: json!({
+            "query": query,
+            "total_matches": total_matches,
+            "matches": shown,
+        }),
+        mutated_scene: None,
+        summary,
+    })
 }
 
 fn exec_analyze_molecule(args: Value) -> Result<ToolExecutionOutput, AiError> {
@@ -792,10 +1175,15 @@ fn exec_add_molecule(args: Value, ctx: &mut ToolContext) -> Result<ToolExecution
         .from_smiles(smiles)
         .map_err(|e| AiError::Chemistry(e.to_string()))?;
 
-    let mut scene = ctx
-        .active_scene
-        .clone()
-        .unwrap_or_else(|| SceneGraph::new(&style.id));
+    let mut scene = if let Some(bridge) = resolve_live_bridge_info(ctx)
+        && let Some(live_scene) = fetch_live_scene(&bridge)
+    {
+        live_scene
+    } else if let Some(ref active) = ctx.active_scene {
+        active.clone()
+    } else {
+        SceneGraph::new(&style.id)
+    };
 
     let x_val = args.get("x").filter(|v| !v.is_null());
     let y_val = args.get("y").filter(|v| !v.is_null());
@@ -823,7 +1211,7 @@ fn exec_add_molecule(args: Value, ctx: &mut ToolContext) -> Result<ToolExecution
     let color = args.get("color").and_then(Value::as_str);
 
     let (added_ids, center) = add_molecule_to_scene(&mut scene, &mol, pos, label, color, &style)?;
-    ctx.active_scene = Some(scene.clone());
+    refresh_context_after_scene_mutation(ctx, &scene);
 
     let props = mol
         .properties()
@@ -863,7 +1251,7 @@ fn exec_build_reaction_scheme(
     })?;
     let style = ctx.resolve_style(spec.style_id.as_deref())?;
     let (scene, summary_dto) = build_reaction_scheme(&spec, &style)?;
-    ctx.active_scene = Some(scene.clone());
+    refresh_context_after_scene_mutation(ctx, &scene);
 
     let summary = format!(
         "Built {}-panel reaction scheme in {} ({} atoms, {} bonds, {} arrows, {} shapes, {:.1}x{:.1} pt)",
@@ -900,12 +1288,22 @@ fn exec_style_and_annotate(
     if let Some(ref sid) = spec.style_id {
         let _ = ctx.resolve_style(Some(sid))?;
     }
-    let mut scene = ctx
-        .active_scene
-        .clone()
-        .unwrap_or_else(|| SceneGraph::new(DEFAULT_STYLE_ID));
+    let mut scene = if let Some(bridge) = resolve_live_bridge_info(ctx)
+        && let Some(live_scene) = fetch_live_scene(&bridge)
+    {
+        live_scene
+    } else if let Some(ref active) = ctx.active_scene {
+        active.clone()
+    } else if let Some(ref raw_json) = ctx.live_scene_json
+        && let Ok(parsed) = serde_json::from_str::<SceneGraph>(raw_json)
+    {
+        parsed
+    } else {
+        SceneGraph::new(DEFAULT_STYLE_ID)
+    };
+
     let changes = style_and_annotate_scene(&mut scene, &spec)?;
-    ctx.active_scene = Some(scene.clone());
+    refresh_context_after_scene_mutation(ctx, &scene);
 
     let result = json!({
         "changes_applied": changes,
@@ -934,7 +1332,7 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
             message: "`format` is required (svg, pdf, or png_600dpi)".to_owned(),
         })?;
     let format = ExportFormat::parse(fmt_str)?;
-    let exporter = ctx.exporter.as_ref().ok_or_else(|| {
+    let exporter = ctx.exporter.clone().ok_or_else(|| {
         AiError::NoRenderer(
             "no FigureExporter is attached in this host context; connect chem-render to export vector/raster figures"
                 .to_owned(),
@@ -956,6 +1354,10 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
             .next()
             .map(|c| c.structure)
             .ok_or_else(|| AiError::Scene("study contains no compounds".to_owned()))?
+    } else if let Some(bridge) = resolve_live_bridge_info(ctx)
+        && let Some(live_scene) = fetch_live_scene(&bridge)
+    {
+        live_scene
     } else if let Some(ref active) = ctx.active_scene {
         active.clone()
     } else {
@@ -1003,6 +1405,14 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
                     "output_path `{out}` must end with `.{expected_ext}` for format `{}`",
                     fmt_str
                 ),
+            });
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(p)
+            && meta.file_type().is_symlink()
+        {
+            return Err(AiError::InvalidArgs {
+                tool: "export_publication_figure".to_owned(),
+                message: format!("refusing to export through symlink `{out}`"),
             });
         }
         if let Some(ref allowed_dir) = ctx.allowed_export_dir {
@@ -1089,28 +1499,41 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
     })
 }
 
-fn exec_process_bruker(args: Value) -> Result<ToolExecutionOutput, AiError> {
-    let path_str = args
-        .get("bruker_path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AiError::InvalidArgs {
-            tool: "process_bruker_1d_nmr".to_owned(),
-            message: "`bruker_path` is required".to_owned(),
-        })?;
+fn exec_process_bruker(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutionOutput, AiError> {
     let max_peaks = args
         .get("max_peaks")
         .and_then(Value::as_u64)
         .unwrap_or(40) as usize;
-    let summary_dto = process_bruker_1d(Path::new(path_str), max_peaks)?;
+
+    let path_opt = args
+        .get("bruker_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let summary_dto = match path_opt {
+        Some(p) if !p.eq_ignore_ascii_case("live") => process_bruker_1d(Path::new(p), max_peaks)?,
+        _ => {
+            if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
+                process_live_nmr_snapshot(&snap, max_peaks)?
+            } else {
+                return Err(AiError::InvalidArgs {
+                    tool: "process_bruker_1d_nmr".to_owned(),
+                    message: "`bruker_path` is required when no live NMR spectrum is active"
+                        .to_owned(),
+                });
+            }
+        }
+    };
+
     let summary = format!(
-        "Processed {} {} ({:.1} MHz, {}): {} peaks picked, SNR {:.1}, PH0 {:.1}°",
+        "Processed {} {} ({:.1} MHz, {}): {} peaks, {} multiplets, SNR {:.1}, PH0 {:.1}°",
         summary_dto.nucleus,
         summary_dto.pulse_program,
         summary_dto.spectrometer_mhz,
         summary_dto.solvent,
         summary_dto.peaks.len(),
+        summary_dto.multiplets.len(),
         summary_dto.snr,
         summary_dto.ph0_deg
     );
@@ -1121,7 +1544,10 @@ fn exec_process_bruker(args: Value) -> Result<ToolExecutionOutput, AiError> {
     })
 }
 
-fn exec_check_consistency(args: Value) -> Result<ToolExecutionOutput, AiError> {
+fn exec_check_consistency(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
     let smiles = args
         .get("smiles")
         .and_then(Value::as_str)
@@ -1137,11 +1563,11 @@ fn exec_check_consistency(args: Value) -> Result<ToolExecutionOutput, AiError> {
         .from_smiles(smiles)
         .map_err(|e| AiError::Chemistry(e.to_string()))?;
 
-    let (peaks, inferred_nuc, inferred_solvent, temp_k) = if let Some(bpath) = args
+    let (peaks, inferred_nuc, inferred_solvent, temp_k, pre_excluded) = if let Some(bpath) = args
         .get("bruker_path")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("live"))
     {
         let proc = process_bruker_1d(Path::new(bpath), 50)?;
         (
@@ -1149,10 +1575,22 @@ fn exec_check_consistency(args: Value) -> Result<ToolExecutionOutput, AiError> {
             Some(proc.nucleus),
             Some(proc.solvent),
             proc.temperature_k,
+            proc.excluded_peaks,
+        )
+    } else if args.get("peaks").is_some_and(|v| !v.is_null()) {
+        let pks = parse_flexible_peaks(args.get("peaks"))?;
+        (pks, None, None, None, Vec::new())
+    } else if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
+        let proc = process_live_nmr_snapshot(&snap, 50)?;
+        (
+            proc.peaks,
+            Some(proc.nucleus),
+            Some(proc.solvent),
+            proc.temperature_k,
+            proc.excluded_peaks,
         )
     } else {
-        let pks = parse_flexible_peaks(args.get("peaks"))?;
-        (pks, None, None, None)
+        (Vec::new(), None, None, None, Vec::new())
     };
 
     let nucleus = args
@@ -1167,8 +1605,24 @@ fn exec_check_consistency(args: Value) -> Result<ToolExecutionOutput, AiError> {
         .map(ToOwned::to_owned)
         .or(inferred_solvent);
 
-    let report =
-        check_nmr_structure_consistency_with_temp(&mol, &peaks, &nucleus, solvent.as_deref(), temp_k)?;
+    let mut report = check_nmr_structure_consistency_with_temp(
+        &mol,
+        &peaks,
+        &nucleus,
+        solvent.as_deref(),
+        temp_k,
+    )?;
+    if !pre_excluded.is_empty() {
+        for m in pre_excluded {
+            if !report
+                .solvent_matches
+                .iter()
+                .any(|e| (e.ppm - m.ppm).abs() < 1e-4)
+            {
+                report.solvent_matches.push(m);
+            }
+        }
+    }
     let summary = format!(
         "Heuristic {} consistency check for {}: {} non-solvent peaks, {} solvent matches, {} finding(s)",
         report.nucleus,
@@ -1184,14 +1638,61 @@ fn exec_check_consistency(args: Value) -> Result<ToolExecutionOutput, AiError> {
     })
 }
 
-fn exec_draft_experimental(args: Value) -> Result<ToolExecutionOutput, AiError> {
+fn exec_draft_experimental(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
     // Allow flexible `peaks` (bare ppm floats or full NmrPeak objects)
     let mut normalized = args.clone();
-    if let Some(obj) = normalized.as_object_mut()
+    let has_explicit_peaks = if let Some(obj) = normalized.as_object_mut()
         && let Some(pks_val) = obj.get("peaks").cloned()
     {
         let parsed = parse_flexible_peaks(Some(&pks_val))?;
+        let non_empty = !parsed.is_empty();
         obj.insert("peaks".to_owned(), serde_json::to_value(parsed)?);
+        non_empty
+    } else {
+        false
+    };
+
+    if !has_explicit_peaks {
+        let maybe_proc = if let Some(bpath) = args
+            .get("bruker_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("live"))
+        {
+            Some(process_bruker_1d(Path::new(bpath), 50)?)
+        } else if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
+            Some(process_live_nmr_snapshot(&snap, 50)?)
+        } else {
+            None
+        };
+
+        if let Some(proc) = maybe_proc
+            && let Some(obj) = normalized.as_object_mut()
+        {
+            let chosen = if !proc.multiplets.is_empty() {
+                proc.multiplets
+            } else {
+                proc.peaks
+            };
+            obj.insert("peaks".to_owned(), serde_json::to_value(chosen)?);
+            if obj.get("nucleus").and_then(Value::as_str).is_none() {
+                obj.insert("nucleus".to_owned(), json!(proc.nucleus));
+            }
+            if obj.get("spectrometer_mhz").and_then(Value::as_f64).is_none()
+                && proc.spectrometer_mhz.is_finite()
+                && proc.spectrometer_mhz > 0.0
+            {
+                obj.insert("spectrometer_mhz".to_owned(), json!(proc.spectrometer_mhz));
+            }
+            if obj.get("solvent").and_then(Value::as_str).is_none()
+                && !proc.solvent.trim().is_empty()
+            {
+                obj.insert("solvent".to_owned(), json!(proc.solvent));
+            }
+        }
     }
 
     let req: ExperimentalDraftRequest =
@@ -1265,12 +1766,94 @@ fn exec_inspect_study(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
         });
     }
 
-    if let Some(ref active_summary) = ctx.active_study_summary {
+    // Always re-fetch fresh live state when connected to a desktop Live Bridge (never serve
+    // stale cached fields from an earlier tool call, and do NOT call GET /api/nmr here — use
+    // `/api/study`'s existing `nmr_experiment` summary instead).
+    let live_bridge = resolve_live_bridge_info(ctx);
+    if live_bridge.is_none()
+        && let Some(ref active_summary) = ctx.active_study_summary
+    {
+        let mut enriched = active_summary.clone();
+        let effective_warnings: Vec<StructureWarning> = if !ctx.live_warnings.is_empty() {
+            ctx.live_warnings.clone()
+        } else {
+            parse_live_study_warnings(active_summary)
+        };
+        if let Some(obj) = enriched.as_object_mut() {
+            if !ctx.live_selection_ids.is_empty() && !obj.contains_key("selection_ids") {
+                obj.insert("selection_ids".to_owned(), json!(ctx.live_selection_ids));
+            }
+            if let Some(topo) = ctx.resolved_atom_topology()
+                && !obj.contains_key("atom_topology")
+            {
+                obj.insert("atom_topology".to_owned(), Value::String(topo));
+            }
+            if !effective_warnings.is_empty() {
+                if !obj.contains_key("warnings") {
+                    obj.insert("warnings".to_owned(), json!(effective_warnings));
+                }
+                if !obj.contains_key("warnings_summary") {
+                    obj.insert(
+                        "warnings_summary".to_owned(),
+                        Value::String(format_structure_warnings_summary(&effective_warnings)),
+                    );
+                }
+            }
+            if let Some(ref nmr) = ctx.live_nmr_snapshot
+                && !obj.contains_key("live_nmr")
+            {
+                obj.insert(
+                    "live_nmr".to_owned(),
+                    json!({
+                        "nucleus": nmr.nucleus,
+                        "spectrometer_mhz": nmr.spectrometer_mhz,
+                        "solvent": nmr.solvent,
+                        "points": nmr.intensity.len(),
+                        "ph0_deg": nmr.ph0_deg,
+                        "ph1_deg": nmr.ph1_deg,
+                        "manual_shift_delta_ppm": nmr.manual_shift_delta_ppm,
+                        "baseline_applied": nmr.baseline_applied,
+                        "experiment_title": nmr.experiment_title,
+                    }),
+                );
+            }
+        }
+        let summary = if effective_warnings.is_empty() {
+            "Returned active study summary".to_owned()
+        } else {
+            format!(
+                "Returned active study summary ({} active structure validation warning(s))",
+                effective_warnings.len()
+            )
+        };
         return Ok(ToolExecutionOutput {
-            result: active_summary.clone(),
+            result: enriched,
             mutated_scene: None,
-            summary: "Returned active study summary".to_owned(),
+            summary,
         });
+    }
+
+    let mut live_study: Option<Value> = None;
+    if let Some(bridge) = live_bridge {
+        live_study = fetch_live_study(&bridge);
+        if let Some(ref st) = live_study {
+            ctx.live_warnings = parse_live_study_warnings(st);
+        }
+        if let Some(sc) = fetch_live_scene(&bridge) {
+            ctx.live_atom_topology = Some(format_atom_topology_table(&sc));
+            ctx.active_scene = Some(sc);
+        }
+        if let Some(sel) = fetch_live_selection(&bridge) {
+            ctx.live_selection_ids = sel;
+        }
+    }
+
+    if ctx.active_scene.is_none()
+        && let Some(ref raw) = ctx.live_scene_json
+        && let Ok(sc) = serde_json::from_str::<SceneGraph>(raw)
+    {
+        ctx.live_atom_topology = Some(format_atom_topology_table(&sc));
+        ctx.active_scene = Some(sc);
     }
 
     let scene_summary = ctx.active_scene.as_ref().map(|s| {
@@ -1284,13 +1867,466 @@ fn exec_inspect_study(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
             "stamps": s.stamps.len(),
         })
     });
+    let nmr_summary = live_study
+        .as_ref()
+        .and_then(|v| v.get("nmr_experiment"))
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or_else(|| {
+            ctx.live_nmr_snapshot.as_ref().map(|nmr| {
+                json!({
+                    "nucleus": nmr.nucleus,
+                    "spectrometer_mhz": nmr.spectrometer_mhz,
+                    "solvent": nmr.solvent,
+                    "points": nmr.intensity.len(),
+                    "ph0_deg": nmr.ph0_deg,
+                    "ph1_deg": nmr.ph1_deg,
+                    "manual_shift_delta_ppm": nmr.manual_shift_delta_ppm,
+                    "baseline_applied": nmr.baseline_applied,
+                    "experiment_title": nmr.experiment_title,
+                })
+            })
+        });
+    let warnings_summary = (!ctx.live_warnings.is_empty())
+        .then(|| format_structure_warnings_summary(&ctx.live_warnings));
+    let base_summary = if live_study.is_some() {
+        "Inspected live BondSmith desktop study via bidirectional bridge"
+    } else {
+        "Inspected active session"
+    };
+    let summary = if ctx.live_warnings.is_empty() {
+        base_summary.to_owned()
+    } else {
+        format!(
+            "{base_summary} ({} active structure validation warning(s))",
+            ctx.live_warnings.len()
+        )
+    };
     Ok(ToolExecutionOutput {
         result: json!({
-            "source": "active_session",
+            "source": if live_study.is_some() { "live_desktop_bridge" } else { "active_session" },
+            "live_study": live_study,
             "active_scene": scene_summary,
+            "selection_ids": ctx.live_selection_ids,
+            "atom_topology": ctx.resolved_atom_topology(),
+            "live_nmr": nmr_summary,
+            "warnings": ctx.live_warnings,
+            "warnings_summary": warnings_summary,
         }),
         mutated_scene: None,
-        summary: "Inspected active session".to_owned(),
+        summary,
+    })
+}
+
+/// Extracts any optional `"warnings"` array from a Live Bridge `GET /api/study` JSON payload,
+/// gracefully defaulting to an empty `Vec` when absent or non-array.
+#[must_use]
+pub fn parse_live_study_warnings(study: &Value) -> Vec<StructureWarning> {
+    let Some(arr) = study.get("warnings").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| serde_json::from_value::<StructureWarning>(item.clone()).ok())
+        .collect()
+}
+
+/// Formats a concise plain-text summary of active [`StructureWarning`] diagnostics for AI
+/// system prompts and `inspect_study` outputs.
+#[must_use]
+pub fn format_structure_warnings_summary(warnings: &[StructureWarning]) -> String {
+    if warnings.is_empty() {
+        return "No active structure validation warnings.".to_owned();
+    }
+    let mut errors = 0usize;
+    let mut warns = 0usize;
+    let mut infos = 0usize;
+    for w in warnings {
+        match w.severity {
+            WarningSeverity::Error => errors += 1,
+            WarningSeverity::Warning => warns += 1,
+            WarningSeverity::Info => infos += 1,
+        }
+    }
+    const MAX_SHOWN: usize = 20;
+    let mut lines = Vec::with_capacity(warnings.len().min(MAX_SHOWN) + 2);
+    lines.push(format!(
+        "Active structure validation diagnostics ({errors} error(s), {warns} warning(s), {infos} info):"
+    ));
+    for w in warnings.iter().take(MAX_SHOWN) {
+        let sev = match w.severity {
+            WarningSeverity::Error => "ERROR",
+            WarningSeverity::Warning => "WARNING",
+            WarningSeverity::Info => "INFO",
+        };
+        let cat = match w.category {
+            WarningCategory::Valence => "valence",
+            WarningCategory::Stereochemistry => "stereochemistry",
+            WarningCategory::Geometry => "geometry",
+            WarningCategory::Sanitization => "sanitization",
+            WarningCategory::Aromaticity => "aromaticity",
+            WarningCategory::Charge => "charge",
+        };
+        let mut target_parts = Vec::new();
+        if !w.atom_ids.is_empty() {
+            target_parts.push(format!("atoms: {}", w.atom_ids.join(", ")));
+        }
+        if !w.bond_ids.is_empty() {
+            target_parts.push(format!("bonds: {}", w.bond_ids.join(", ")));
+        }
+        let target_suffix = if target_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", target_parts.join("; "))
+        };
+        let fix_suffix = w
+            .fix_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|hint| format!(" (quick-fix: {hint})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- [{sev}] {cat}/{}: {} — {}{target_suffix}{fix_suffix}",
+            w.code, w.title, w.message
+        ));
+    }
+    if warnings.len() > MAX_SHOWN {
+        lines.push(format!(
+            "... (+{} additional diagnostic(s))",
+            warnings.len() - MAX_SHOWN
+        ));
+    }
+    lines.join("\n")
+}
+
+fn scene_centroid(scene: &SceneGraph) -> (f64, f64) {
+    if scene.atoms.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    for a in &scene.atoms {
+        sx += a.position.x;
+        sy += a.position.y;
+    }
+    let n = scene.atoms.len() as f64;
+    (sx / n, sy / n)
+}
+
+fn rdkit_sanitization_warning(err_msg: &str, x_pt: f64, y_pt: f64) -> StructureWarning {
+    StructureWarning {
+        id: "rdkit:sanitization".to_owned(),
+        code: "RDKIT_SANITIZATION_ERROR".to_owned(),
+        severity: WarningSeverity::Error,
+        category: WarningCategory::Sanitization,
+        title: "RDKit structure sanitization failed".to_owned(),
+        message: err_msg.trim().to_owned(),
+        atom_ids: Vec::new(),
+        bond_ids: Vec::new(),
+        x_pt,
+        y_pt,
+        can_auto_fix: false,
+        fix_hint: None,
+    }
+}
+
+fn flatten_collapsed_superatoms(g: &SceneGraph) -> SceneGraph {
+    let collapsed: BTreeMap<AtomId, &SuperatomGroup> = g
+        .superatoms
+        .iter()
+        .filter(|s| s.collapsed)
+        .map(|s| (s.attachment_atom, s))
+        .collect();
+    if collapsed.is_empty() {
+        return g.clone();
+    }
+    let mut out = SceneGraph::new(&g.style_id);
+    let mut next = g.atoms.iter().map(|a| a.id.0).max().unwrap_or(0) + 1;
+    let mut remap: BTreeMap<AtomId, AtomId> = BTreeMap::new();
+    let mut internal_bonds: Vec<(AtomId, AtomId, BondOrder)> = Vec::new();
+
+    for a in &g.atoms {
+        if let Some(sup) = collapsed.get(&a.id) {
+            let mut local: BTreeMap<AtomId, AtomId> = BTreeMap::new();
+            for ia in &sup.internal_subgraph.atoms {
+                let mut na = ia.clone();
+                na.id = AtomId(next);
+                next += 1;
+                na.position.x += a.position.x;
+                na.position.y += a.position.y;
+                local.insert(ia.id, na.id);
+                out.atoms.push(na);
+            }
+            for ib in &sup.internal_subgraph.bonds {
+                if let (Some(&u), Some(&v)) = (local.get(&ib.begin), local.get(&ib.end)) {
+                    internal_bonds.push((u, v, ib.order));
+                }
+            }
+            if let Some(&att) = local.get(&sup.internal_subgraph.internal_attachment_atom) {
+                remap.insert(a.id, att);
+            }
+        } else {
+            out.atoms.push(a.clone());
+        }
+    }
+    let mut bid = 1u64;
+    for b in &g.bonds {
+        let mut nb = b.clone();
+        nb.id = BondId(bid);
+        bid += 1;
+        nb.begin = remap.get(&b.begin).copied().unwrap_or(b.begin);
+        nb.end = remap.get(&b.end).copied().unwrap_or(b.end);
+        out.bonds.push(nb);
+    }
+    for (u, v, o) in internal_bonds {
+        out.bonds.push(SceneBond::new(BondId(bid), u, v, o));
+        bid += 1;
+    }
+    out
+}
+
+fn scene_to_v3000_molblock(scene: &SceneGraph) -> String {
+    use std::fmt::Write as _;
+    let g = flatten_collapsed_superatoms(scene);
+    let index: BTreeMap<AtomId, usize> = g
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.id, i + 1))
+        .collect();
+    let mut s = String::new();
+    s.push_str("\n  BondSmith\n\n");
+    s.push_str("  0  0  0     0  0            999 V3000\n");
+    s.push_str("M  V30 BEGIN CTAB\n");
+    let _ = writeln!(s, "M  V30 COUNTS {} {} 0 0 0", g.atoms.len(), g.bonds.len());
+    s.push_str("M  V30 BEGIN ATOM\n");
+    for (i, a) in g.atoms.iter().enumerate() {
+        let (sym, iso) = match a.element.as_str() {
+            "D" => ("H", Some(2u16)),
+            "T" => ("H", Some(3u16)),
+            other => (other, a.isotope),
+        };
+        let _ = write!(
+            s,
+            "M  V30 {} {} {:.4} {:.4} 0 0",
+            i + 1,
+            sym,
+            a.position.x / 14.4,
+            a.position.y / 14.4
+        );
+        if a.formal_charge != 0 {
+            let _ = write!(s, " CHG={}", a.formal_charge);
+        }
+        if a.radical_electrons > 0 {
+            let rad = if a.radical_electrons == 1 { 2 } else { 3 };
+            let _ = write!(s, " RAD={rad}");
+        }
+        if let Some(m) = iso {
+            let _ = write!(s, " MASS={m}");
+        }
+        s.push('\n');
+    }
+    s.push_str("M  V30 END ATOM\n");
+    s.push_str("M  V30 BEGIN BOND\n");
+    for (i, b) in g.bonds.iter().enumerate() {
+        let ty = match b.order {
+            BondOrder::Single | BondOrder::Quadruple => 1,
+            BondOrder::Double => 2,
+            BondOrder::Triple => 3,
+            BondOrder::Aromatic => 4,
+        };
+        let (Some(u), Some(v)) = (index.get(&b.begin), index.get(&b.end)) else {
+            continue;
+        };
+        let _ = write!(s, "M  V30 {} {ty} {u} {v}", i + 1);
+        match b.stereo {
+            BondStereo::SolidWedge if ty == 1 => s.push_str(" CFG=1"),
+            BondStereo::HashedWedge if ty == 1 => s.push_str(" CFG=3"),
+            BondStereo::Wavy if ty == 1 => s.push_str(" CFG=2"),
+            _ => {}
+        }
+        s.push('\n');
+    }
+    s.push_str("M  V30 END BOND\n");
+    s.push_str("M  V30 END CTAB\n");
+    s.push_str("M  END\n");
+    s
+}
+
+fn exec_validate_structure(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let smiles_opt = args
+        .get("smiles")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let scene_json_opt: Option<SceneGraph> = match args.get("scene_json") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let parsed: SceneGraph = serde_json::from_str(trimmed).map_err(|e| {
+                    AiError::InvalidArgs {
+                        tool: "validate_structure".to_owned(),
+                        message: format!("invalid `scene_json`: {e}"),
+                    }
+                })?;
+                Some(parsed)
+            }
+        }
+        Some(obj) if obj.is_object() => {
+            let parsed: SceneGraph = serde_json::from_value(obj.clone()).map_err(|e| {
+                AiError::InvalidArgs {
+                    tool: "validate_structure".to_owned(),
+                    message: format!("invalid `scene_json` object: {e}"),
+                }
+            })?;
+            Some(parsed)
+        }
+        Some(_) => {
+            return Err(AiError::InvalidArgs {
+                tool: "validate_structure".to_owned(),
+                message: "`scene_json` must be a serialized SceneGraph JSON string".to_owned(),
+            });
+        }
+    };
+
+    let (warnings, atom_count, bond_count) = if let Some(smiles) = smiles_opt {
+        let rd = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
+        match rd.from_smiles(smiles) {
+            Ok(mol) => {
+                let style = ctx.resolve_style(None)?;
+                let mut next_atom_id = 1u64;
+                let mut next_bond_id = 1u64;
+                let (atoms, bonds, _) =
+                    molecule_to_fragment(&mol, &style, &mut next_atom_id, &mut next_bond_id, None);
+                let mut scene = SceneGraph::new(&style.id);
+                scene.atoms = atoms;
+                scene.bonds = bonds;
+                let lint = chem_model::lint::lint_scene(&scene);
+                (lint.warnings, scene.atoms.len(), scene.bonds.len())
+            }
+            Err(err) => (
+                vec![rdkit_sanitization_warning(&err.to_string(), 0.0, 0.0)],
+                0,
+                0,
+            ),
+        }
+    } else if let Some(scene) = scene_json_opt {
+        let mut warnings = chem_model::lint::lint_scene(&scene).warnings;
+        if !scene.atoms.is_empty()
+            && let Ok(rd) = chem_rdkit_bridge::bridge()
+        {
+            let molblock = scene_to_v3000_molblock(&scene);
+            if let Err(err) = rd.properties_from_molblock(&molblock) {
+                let (cx, cy) = scene_centroid(&scene);
+                if !warnings
+                    .iter()
+                    .any(|w| w.id == "rdkit:sanitization" || w.code == "RDKIT_SANITIZATION_ERROR")
+                {
+                    warnings.push(rdkit_sanitization_warning(&err.to_string(), cx, cy));
+                }
+            }
+        }
+        (warnings, scene.atoms.len(), scene.bonds.len())
+    } else {
+        // Validate live open canvas: hydrate fresh scene + live desktop warnings when connected.
+        let mut live_scene: Option<SceneGraph> = None;
+        if let Some(bridge) = resolve_live_bridge_info(ctx) {
+            if let Some(sc) = fetch_live_scene(&bridge) {
+                ctx.live_atom_topology = Some(format_atom_topology_table(&sc));
+                ctx.active_scene = Some(sc.clone());
+                live_scene = Some(sc);
+            }
+            if let Some(st) = fetch_live_study(&bridge) {
+                ctx.live_warnings = parse_live_study_warnings(&st);
+            }
+        }
+        let scene = if let Some(sc) = live_scene {
+            sc
+        } else if let Some(ref active) = ctx.active_scene {
+            active.clone()
+        } else if let Some(ref raw) = ctx.live_scene_json
+            && let Ok(parsed) = serde_json::from_str::<SceneGraph>(raw)
+        {
+            ctx.live_atom_topology = Some(format_atom_topology_table(&parsed));
+            ctx.active_scene = Some(parsed.clone());
+            parsed
+        } else {
+            return Err(AiError::InvalidArgs {
+                tool: "validate_structure".to_owned(),
+                message: "no active SceneGraph on canvas; supply `smiles`, `scene_json`, or connect to a live BondSmith canvas".to_owned(),
+            });
+        };
+
+        let mut warnings = chem_model::lint::lint_scene(&scene).warnings;
+        for lw in &ctx.live_warnings {
+            if !warnings.iter().any(|w| w.id == lw.id) {
+                warnings.push(lw.clone());
+            }
+        }
+        let has_sanitization_warning = warnings
+            .iter()
+            .any(|w| w.category == WarningCategory::Sanitization || w.code == "RDKIT_SANITIZATION_ERROR");
+        if !has_sanitization_warning
+            && !scene.atoms.is_empty()
+            && let Ok(rd) = chem_rdkit_bridge::bridge()
+        {
+            let molblock = scene_to_v3000_molblock(&scene);
+            if let Err(err) = rd.properties_from_molblock(&molblock) {
+                let (cx, cy) = scene_centroid(&scene);
+                warnings.push(rdkit_sanitization_warning(&err.to_string(), cx, cy));
+            }
+        }
+        (warnings, scene.atoms.len(), scene.bonds.len())
+    };
+
+    let report = LintReport::from_warnings(warnings);
+    let valid = report.error_count == 0;
+    let summary = if report.warnings.is_empty() {
+        format!(
+            "Structure valid ({atom_count} atom(s), {bond_count} bond(s)): 0 errors, 0 warnings, 0 info."
+        )
+    } else {
+        let status = if valid {
+            "Structure valid with advisories"
+        } else {
+            "Structure invalid"
+        };
+        let headline: Vec<&str> = report
+            .warnings
+            .iter()
+            .take(3)
+            .map(|w| w.title.as_str())
+            .collect();
+        format!(
+            "{status} ({atom_count} atom(s), {bond_count} bond(s)): {} error(s), {} warning(s), {} info — {}",
+            report.error_count,
+            report.warning_count,
+            report.info_count,
+            headline.join("; ")
+        )
+    };
+
+    let result = json!({
+        "valid": valid,
+        "error_count": report.error_count,
+        "warning_count": report.warning_count,
+        "info_count": report.info_count,
+        "warnings": report.warnings,
+        "atom_count": atom_count,
+        "bond_count": bond_count,
+        "summary": summary,
+    });
+    Ok(ToolExecutionOutput {
+        result,
+        mutated_scene: None,
+        summary,
     })
 }
 
@@ -1390,6 +2426,7 @@ fn parse_flexible_peaks(val: Option<&Value>) -> Result<Vec<NmrPeak>, AiError> {
                 multiplicity: None,
                 integral: None,
                 j_hz: None,
+                ppm_range: None,
             });
         } else if item.is_object() {
             let ppm = item
@@ -1424,6 +2461,18 @@ fn parse_flexible_peaks(val: Option<&Value>) -> Result<Vec<NmrPeak>, AiError> {
                     .filter(|v| v.is_finite())
                     .collect::<Vec<f64>>()
             });
+            let ppm_range = item
+                .get("ppm_range")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() == 2 {
+                        let a = arr[0].as_f64().filter(|v| v.is_finite())?;
+                        let b = arr[1].as_f64().filter(|v| v.is_finite())?;
+                        Some([a, b])
+                    } else {
+                        None
+                    }
+                });
             out.push(NmrPeak {
                 ppm,
                 rel_intensity,
@@ -1431,6 +2480,7 @@ fn parse_flexible_peaks(val: Option<&Value>) -> Result<Vec<NmrPeak>, AiError> {
                 multiplicity,
                 integral,
                 j_hz,
+                ppm_range,
             });
         } else {
             return Err(AiError::InvalidArgs {
@@ -1442,6 +2492,19 @@ fn parse_flexible_peaks(val: Option<&Value>) -> Result<Vec<NmrPeak>, AiError> {
         }
     }
     Ok(out)
+}
+
+fn refresh_context_after_scene_mutation(ctx: &mut ToolContext, scene: &SceneGraph) {
+    ctx.active_scene = Some(scene.clone());
+    if ctx.live_scene_json.is_some()
+        && let Ok(serialized) = serde_json::to_string(scene)
+    {
+        ctx.live_scene_json = Some(serialized);
+    }
+    ctx.live_atom_topology = Some(format_atom_topology_table(scene));
+    // Recompute deterministic warnings immediately and clear any stale pre-repair RDKit errors
+    // so a follow-up `validate_structure` call in the same turn reflects the repaired structure.
+    ctx.live_warnings = chem_model::lint::lint_scene(scene).warnings;
 }
 
 fn round4(v: f64) -> f64 {

@@ -17,21 +17,81 @@ mod scheme_tests;
 
 use std::time::{Duration, Instant};
 
-use tauri::menu::{MenuBuilder, SubmenuBuilder};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{Emitter, Manager, RunEvent};
 
 use crate::commands::DesktopState;
 use crate::linux_guard::{CRASH_SENTINEL_WINDOW_SECS, LinuxGraphicsGuardReport};
+
+/// Tauri event emitted when the OS opens files with BondSmith (Finder double-click / dock drop).
+pub const OPEN_FILES_EVENT: &str = "bondsmith://open-files";
+
+/// Normalizes a CLI argument or `file://` URL into a local filesystem path string.
+#[must_use]
+pub fn normalize_open_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode_path(path_part);
+        if decoded.is_empty() {
+            return None;
+        }
+        return Some(decoded);
+    }
+    Some(trimmed.to_owned())
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
     let effective_gpu_mode = linux_guard.effective_mode;
     let state = DesktopState::new(linux_guard);
     let smoke_exit = std::env::args().any(|a| a == "--smoke-startup");
 
+    // Capture any file paths passed on the CLI (skip flags like `--smoke-startup`, `-psn_*`).
+    let cli_paths: Vec<String> = std::env::args()
+        .skip(1)
+        .filter_map(|a| normalize_open_path(&a))
+        .collect();
+    if !cli_paths.is_empty()
+        && let Ok(mut pending) = state.pending_open_paths.lock()
+    {
+        pending.extend(cli_paths);
+    }
+
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
-            // Native OS menu bar (macOS Help fuzzy search + standard shortcuts)
+            // Native OS menu bar (macOS Help fuzzy search + real native accelerators)
             let app_menu = SubmenuBuilder::new(app, "BondSmith")
                 .about(None)
                 .text("app.check_updates", "Check for Updates…")
@@ -45,14 +105,31 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 .quit()
                 .build()?;
 
+            let mi_new_compound = MenuItemBuilder::with_id("file.new_compound", "New Compound")
+                .accelerator("CmdOrCtrl+N")
+                .build(app)?;
+            let mi_open = MenuItemBuilder::with_id("file.open", "Open Study…")
+                .accelerator("CmdOrCtrl+O")
+                .build(app)?;
+            let mi_save = MenuItemBuilder::with_id("file.save", "Save Study")
+                .accelerator("CmdOrCtrl+S")
+                .build(app)?;
+            let mi_save_as = MenuItemBuilder::with_id("file.save_as", "Save Study As…")
+                .accelerator("Shift+CmdOrCtrl+S")
+                .build(app)?;
+            let mi_export_options = MenuItemBuilder::with_id("file.export_options", "Export Options…")
+                .accelerator("CmdOrCtrl+Shift+E")
+                .build(app)?;
+
             let file_menu = SubmenuBuilder::new(app, "File")
-                .text("file.new_compound", "New Compound  (⌘N)")
+                .item(&mi_new_compound)
                 .text("file.new", "New Blank Canvas")
                 .separator()
-                .text("file.open", "Open Study…  (⌘O)")
-                .text("file.save", "Save Study  (⌘S)")
-                .text("file.save_as", "Save Study As…  (⇧⌘S)")
+                .item(&mi_open)
+                .item(&mi_save)
+                .item(&mi_save_as)
                 .separator()
+                .item(&mi_export_options)
                 .text("file.export_pdf", "Export Structure as PDF 1.4…")
                 .text("file.export_svg", "Export Structure as SVG…")
                 .text("file.export_png", "Export Structure as 600-DPI PNG…")
@@ -76,18 +153,55 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 .text("edit.copy_inchikey", "Copy InChIKey")
                 .build()?;
 
+            let mi_mode_draw = MenuItemBuilder::with_id("view.mode_draw", "Draw Mode")
+                .accelerator("CmdOrCtrl+1")
+                .build(app)?;
+            let mi_mode_spectra = MenuItemBuilder::with_id("view.mode_spectra", "Spectra Mode")
+                .accelerator("CmdOrCtrl+2")
+                .build(app)?;
+            let mi_mode_assign = MenuItemBuilder::with_id("view.mode_assign", "Assign Mode")
+                .accelerator("CmdOrCtrl+3")
+                .build(app)?;
+            let mi_zoom_in = MenuItemBuilder::with_id("view.zoom_in", "Zoom In")
+                .accelerator("CmdOrCtrl+=")
+                .build(app)?;
+            let mi_zoom_out = MenuItemBuilder::with_id("view.zoom_out", "Zoom Out")
+                .accelerator("CmdOrCtrl+-")
+                .build(app)?;
+            let mi_fit_window = MenuItemBuilder::with_id("view.zoom_fit", "Fit to Window")
+                .accelerator("CmdOrCtrl+0")
+                .build(app)?;
+            let mi_actual_size = MenuItemBuilder::with_id("view.zoom_100", "Actual Size")
+                .accelerator("Alt+CmdOrCtrl+0")
+                .build(app)?;
+            let mi_toggle_ai = MenuItemBuilder::with_id("view.toggle_ai", "AI Assistant & MCP…")
+                .accelerator("Shift+CmdOrCtrl+I")
+                .build(app)?;
+
             let view_menu = SubmenuBuilder::new(app, "View")
-                .text("view.mode_draw", "Draw Mode")
-                .text("view.mode_spectra", "Spectra Mode")
-                .text("view.mode_assign", "Assign Preview")
+                .item(&mi_mode_draw)
+                .item(&mi_mode_spectra)
+                .item(&mi_mode_assign)
+                .separator()
+                .item(&mi_zoom_in)
+                .item(&mi_zoom_out)
+                .item(&mi_fit_window)
+                .item(&mi_actual_size)
                 .separator()
                 .text("view.print_preview", "Toggle Print Preview Lock")
                 .text("view.toggle_theme", "Toggle Dark / Light Appearance")
                 .separator()
-                .text("view.toggle_ai", "AI Assistant & MCP…  (⇧⌘I)")
+                .item(&mi_toggle_ai)
                 .build()?;
 
+            let mi_guide_book =
+                MenuItemBuilder::with_id("help.guide_book", "BondSmith Guide Book")
+                    .accelerator("Shift+CmdOrCtrl+/")
+                    .build(app)?;
+
             let help_menu = SubmenuBuilder::new(app, "Help")
+                .item(&mi_guide_book)
+                .separator()
                 .text("help.toggle_ai", "AI Assistant & MCP…")
                 .text("help.check_updates", "Check for Updates…")
                 .build()?;
@@ -114,9 +228,10 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             if let Some(window) = app.get_webview_window("main") {
                 let status = macos_promotion::enable_macos_promotion_120hz(window.as_ref());
                 if let Some(desktop_state) = app.try_state::<DesktopState>()
-                    && let Ok(mut guard) = desktop_state.promotion_status.lock() {
-                        *guard = status;
-                    }
+                    && let Ok(mut guard) = desktop_state.promotion_status.lock()
+                {
+                    *guard = status;
+                }
             }
 
             // Warm libchem_rdkit on a background worker AFTER window setup (never blocks first paint),
@@ -143,20 +258,40 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_runtime_status,
+            commands::app_consume_pending_open_paths,
             commands::draw_get_scene_binary,
             commands::draw_set_style,
             commands::draw_load_smiles,
+            commands::draw_insert_smiles,
+            commands::draw_smart_paste,
+            commands::draw_import_file,
             commands::draw_apply_action,
             commands::draw_apply_edit,
             commands::draw_preview_edit,
             commands::draw_refresh_properties,
+            commands::draw_validate_structure,
+            commands::draw_apply_lint_fix,
             commands::clipboard_copy,
             commands::document_save,
             commands::document_open,
+            commands::document_is_dirty,
+            commands::document_mark_clean,
+            commands::export_structure_with_options,
+            commands::export_open_in_figsmith,
             commands::list_dev_bmrb_fixtures,
             commands::open_bruker_1d,
             commands::spectra_update_recipe,
             commands::spectra_auto_phase,
+            commands::spectra_analyze_multiplets,
+            commands::spectra_get_multiplets,
+            commands::spectra_add_integral_region,
+            commands::spectra_delete_multiplet,
+            commands::spectra_calibrate_integral,
+            commands::spectra_draft_experimental,
+            commands::spectra_export_figure,
+            commands::assign_list_links,
+            commands::assign_create_link,
+            commands::assign_delete_link,
             commands::drag_phase_frame,
             commands::study_state,
             commands::compound_new,
@@ -177,33 +312,62 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             ai_bridge::ai_detect_providers,
             ai_bridge::ai_save_settings,
             ai_bridge::ai_chat,
+            ai_bridge::ai_chat_stream,
+            ai_bridge::ai_chat_cancel,
+            ai_bridge::ai_list_models,
+            ai_bridge::ai_test_connection,
+            ai_bridge::ai_update_selection,
             ai_bridge::mcp_get_hub_info,
             ai_bridge::mcp_install_client_config,
             ai_bridge::mcp_toggle_live_bridge,
             updater::app_check_update,
             updater::app_download_and_open_update,
             updater::app_open_releases_page,
+            updater::app_open_guide_book,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BondSmith Tauri application")
         .run(move |app_handle, event| {
-            // Stop the Live MCP Bridge, clean up extracted Bruker temp dirs, and clear Linux
-            // crash sentinel on clean exit.
-            if matches!(event, RunEvent::Exit) {
-                linux_guard::mark_launch_healthy(effective_gpu_mode);
-                if let Some(state) = app_handle.try_state::<DesktopState>() {
-                    let server = state
-                        .live_bridge
-                        .lock()
-                        .ok()
-                        .and_then(|mut bridge| bridge.take());
-                    if let Some(mut server) = server {
-                        server.stop();
-                    }
-                    if let Ok(mut engine) = state.engine.lock() {
-                        engine.cleanup_bruker_temp_dirs();
+            match event {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                RunEvent::Opened { urls } => {
+                    let paths: Vec<String> = urls
+                        .iter()
+                        .filter_map(|u| {
+                            u.to_file_path()
+                                .ok()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .or_else(|| normalize_open_path(u.as_str()))
+                        })
+                        .collect();
+                    if !paths.is_empty() {
+                        if let Some(state) = app_handle.try_state::<DesktopState>()
+                            && let Ok(mut pending) = state.pending_open_paths.lock()
+                        {
+                            pending.extend(paths.iter().cloned());
+                        }
+                        let _ = app_handle.emit(OPEN_FILES_EVENT, paths);
                     }
                 }
+                RunEvent::Exit => {
+                    // Stop the Live MCP Bridge, clean up extracted Bruker temp dirs, and clear Linux
+                    // crash sentinel on clean exit.
+                    linux_guard::mark_launch_healthy(effective_gpu_mode);
+                    if let Some(state) = app_handle.try_state::<DesktopState>() {
+                        let server = state
+                            .live_bridge
+                            .lock()
+                            .ok()
+                            .and_then(|mut bridge| bridge.take());
+                        if let Some(mut server) = server {
+                            server.stop();
+                        }
+                        if let Ok(mut engine) = state.engine.lock() {
+                            engine.cleanup_bruker_temp_dirs();
+                        }
+                    }
+                }
+                _ => {}
             }
         });
 }

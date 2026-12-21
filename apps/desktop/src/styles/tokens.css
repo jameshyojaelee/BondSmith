@@ -97,8 +97,18 @@
   --accent-rgb: 200, 30, 50;
   --accent-tint: rgba(200, 30, 50, 0.1);
 
+  --selection: #2563eb;
+  --selection-soft: rgba(37, 99, 235, 0.16);
+  --selection-faint: rgba(37, 99, 235, 0.08);
+
   --danger: #c81e32;
-  --ok: #1f8a4c;
+  --ok: #157347;
+  --lint-error: #b91c1c;
+  --lint-error-bg: rgba(185, 28, 28, 0.1);
+  --lint-warning: #b45309;
+  --lint-warning-bg: rgba(180, 83, 9, 0.12);
+  --lint-info: #2563eb;
+  --lint-info-bg: rgba(37, 99, 235, 0.1);
   --info-bg: rgba(37, 99, 235, 0.12);
   --info-ink: #1d4ed8;
   --invert-bg: #111214;
@@ -142,8 +152,18 @@
   --accent-rgb: 217, 45, 58;
   --accent-tint: rgba(217, 45, 58, 0.16);
 
+  --selection: #60a5fa;
+  --selection-soft: rgba(96, 165, 250, 0.22);
+  --selection-faint: rgba(96, 165, 250, 0.11);
+
   --danger: #f43f5e;
   --ok: #4ade80;
+  --lint-error: #f87171;
+  --lint-error-bg: rgba(248, 113, 113, 0.16);
+  --lint-warning: #fbbf24;
+  --lint-warning-bg: rgba(251, 191, 36, 0.16);
+  --lint-info: #60a5fa;
+  --lint-info-bg: rgba(96, 165, 250, 0.16);
   --info-bg: rgba(96, 165, 250, 0.16);
   --info-ink: #93c5fd;
   --invert-bg: #eceef2;

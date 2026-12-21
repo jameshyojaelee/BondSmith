@@ -11,14 +11,16 @@ pub mod baseline;
 pub mod digital_filter;
 pub mod error;
 pub mod fft;
+pub mod multiplet;
 pub mod phase;
 pub mod pipeline;
 pub mod reference;
 
 pub use apodize::{Apodization, DcOffsetReport, apply_apodization, apply_first_point_scale, remove_dc_offset};
 pub use baseline::{
-    BaselineMethod, BaselineResult, PentadiagonalWorkspace, auto_arpls_lambda, estimate_baseline,
-    estimate_baseline_with_mask, subtract_baseline_in_place, subtract_baseline_with_mask_in_place,
+    ARPLS_DECIMATE_GRID, ARPLS_DECIMATE_THRESHOLD, BaselineMethod, BaselineResult,
+    PentadiagonalWorkspace, auto_arpls_lambda, estimate_baseline, estimate_baseline_with_mask,
+    subtract_baseline_in_place, subtract_baseline_with_mask_in_place,
 };
 pub use digital_filter::{
     DigitalFilterDecision, DigitalFilterMode, analyze_digital_filter, analyze_digital_filter_raw,
@@ -26,6 +28,11 @@ pub use digital_filter::{
 };
 pub use error::NmrDspError;
 pub use fft::{FftCache, fftshift, ifftshift, zero_fill_to};
+pub use multiplet::{
+    ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D, Multiplet1D, MultipletConfig,
+    Peak1D, analyze_multiplets, calibrate_integrals, format_experimental_1d, integrate_region,
+    pick_peaks_1d, solvent_exclusion_windows, solvent_exclusion_windows_for_nucleus,
+};
 pub use phase::{
     AutoPhaseConfig, AutoPhaseMethod, AutoPhaseResult, NMR1_FLAG_AUTO_PHASED,
     NMR1_FLAG_BASELINE_APPLIED, NMR1_FLAG_SOLVENT_REFERENCED, NMR1_HEADER_BYTES, NMR1_MAGIC,
@@ -34,7 +41,9 @@ pub use phase::{
     haar_mad_sigma, is_phase_edited_pulprog, is_presat_watergate_pulprog, phase_and_bin_viewport,
     phase_and_bin_viewport_with_baseline, phase_real, phase_real_into, wrap_deg_180,
 };
-pub use pipeline::{DspRecipe1D, MinMaxPyramid, Pipeline1D, Processed1D};
+pub use pipeline::{
+    DEFAULT_MAX_CACHE_ENTRIES, DspRecipe1D, MinMaxPyramid, Pipeline1D, Processed1D,
+};
 pub use reference::{
     FULMER_SOLVENT_TABLE, IUPAC_XI_1H, IUPAC_XI_13C, IUPAC_XI_15N, IUPAC_XI_19F, IUPAC_XI_31P,
     Solvent, SolventMultiplet, SolventReferenceEntry, SolventReferenceResult,

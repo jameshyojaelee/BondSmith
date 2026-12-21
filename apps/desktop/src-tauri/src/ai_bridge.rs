@@ -20,9 +20,11 @@ use std::time::{Duration, Instant};
 
 use bondsmith_ai::{
     AiClient, AiSettings, AiSettingsSummary, ChatMessage, ChatRole, ChemRenderExporter,
-    DetectedProvider, LiveBridgeInfo, McpClientKind, McpClientSnippet, ProviderKind, SecretString,
+    DetectedProvider, ImageAttachment, LiveBridgeInfo, LiveNmrSnapshot, McpClientKind,
+    McpClientSnippet, ModelInfo, MultimodalChatMessage, ProviderKind, SecretString, StreamEvent,
     ToolContext, default_live_bridge_path, default_settings_path, detect_available_providers,
-    generate_all_client_snippets, load_settings, merge_mcp_server_into_json_file, save_settings,
+    format_atom_topology_table, generate_all_client_snippets, list_models, load_settings,
+    merge_mcp_server_into_json_file, save_settings, test_connection,
 };
 use chem_model::SceneGraph;
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,8 @@ use crate::commands::DesktopState;
 
 /// Tauri event emitted after the Live MCP Bridge commits a pushed scene.
 pub const SCENE_UPDATED_EVENT: &str = "bondsmith://scene-updated";
+/// Tauri event emitted incrementally during [`ai_chat_stream`].
+pub const AI_STREAM_EVENT: &str = "bondsmith://ai-stream";
 /// Maximum accepted `POST /api/scene` body (8 MiB).
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -156,8 +160,14 @@ pub fn apply_settings_update(settings: &mut AiSettings, req: &AiSaveSettingsRequ
             settings.ollama_base_url =
                 base_url.unwrap_or_else(|| AiSettings::default().ollama_base_url);
         }
+        ProviderKind::ClaudeCli => {
+            settings.claude_cli_model = model.filter(|m| {
+                !m.eq_ignore_ascii_case("claude-subscription")
+                    && !m.eq_ignore_ascii_case("default")
+            });
+        }
         // Subscription CLIs authenticate through their own login; only the active choice is stored.
-        ProviderKind::ClaudeCli | ProviderKind::CodexCli | ProviderKind::GeminiCli => {}
+        ProviderKind::CodexCli | ProviderKind::GeminiCli => {}
     }
 }
 
@@ -208,21 +218,107 @@ pub struct AiChatResult {
     pub scene_note: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct AiChatMsgDto {
+    pub role: ChatRole,
+    pub content: String,
+    #[serde(default)]
+    pub images: Vec<ImageAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiChatResponseDto {
+    pub request_id: String,
+    pub assistant_text: String,
+    pub tool_calls: Vec<AiToolCallDto>,
+    pub scene_changed: bool,
+    pub provider_label: String,
+    pub model: String,
+    pub scene_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiModelInfoDto {
+    pub id: String,
+    pub label: String,
+    pub supports_vision: bool,
+    pub local: bool,
+}
+
+impl From<ModelInfo> for AiModelInfoDto {
+    fn from(m: ModelInfo) -> Self {
+        Self {
+            id: m.id,
+            label: m.label,
+            supports_vision: m.supports_vision,
+            local: m.local,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiConnectionTestDto {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub summary: String,
+    pub detected_version: Option<String>,
+    pub models: Vec<AiModelInfoDto>,
+}
+
 struct ChatSnapshot {
     compound_id: String,
     scene: SceneGraph,
     summary: Value,
+    selection_ids: Vec<String>,
+    nmr_snapshot: Option<LiveNmrSnapshot>,
 }
 
-fn snapshot_active(app: &AppHandle) -> Result<ChatSnapshot, String> {
-    let state = app.state::<DesktopState>();
-    let engine = state
-        .engine
-        .lock()
-        .map_err(|_| "engine lock poisoned".to_owned())?;
+fn format_structure_check_summary(report: &chem_model::LintReport) -> String {
+    if report.warnings.is_empty() {
+        return "Structure Check warnings: None (0 errors, 0 warnings)".to_owned();
+    }
+    let items: Vec<String> = report
+        .warnings
+        .iter()
+        .map(|w| {
+            let sev = match w.severity {
+                chem_model::WarningSeverity::Error => "ERROR",
+                chem_model::WarningSeverity::Warning => "WARN",
+                chem_model::WarningSeverity::Info => "INFO",
+            };
+            let mut refs = Vec::new();
+            if !w.atom_ids.is_empty() {
+                refs.push(format!("atoms: {}", w.atom_ids.join(", ")));
+            }
+            if !w.bond_ids.is_empty() {
+                refs.push(format!("bonds: {}", w.bond_ids.join(", ")));
+            }
+            let target = if refs.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", refs.join("; "))
+            };
+            format!("[{sev} {}] {}{target}: {}", w.code, w.title, w.message)
+        })
+        .collect();
+    format!(
+        "Structure Check warnings: {} error(s), {} warning(s) — {}",
+        report.error_count,
+        report.warning_count,
+        items.join(" | ")
+    )
+}
+
+fn build_study_summary_json(engine: &crate::backend::EngineCore) -> Value {
     let p = &engine.properties;
-    let summary = json!({
+    let state_dto = engine.study_state("");
+    let report = engine.current_lint_report();
+    let structure_check_summary = format_structure_check_summary(&report);
+    json!({
         "source": "bondsmith_desktop",
+        "document_name": state_dto.document_name,
+        "document_path": state_dto.document_path,
+        "dirty": state_dto.dirty,
         "compound_id": engine.active_compound_id(),
         "label": p.label,
         "formula": p.formula,
@@ -233,18 +329,115 @@ fn snapshot_active(app: &AppHandle) -> Result<ChatSnapshot, String> {
         "bonds": engine.scene.bonds.len(),
         "arrows": engine.scene.arrows.len(),
         "text_boxes": engine.scene.text_boxes.len(),
-        "compounds": engine.slots.len(),
+        "compounds": state_dto.compounds,
+        "compound_count": engine.slots.len(),
+        "multiplets_count": engine.multiplets.len(),
+        "assignments_count": engine.assignments.len(),
         "nmr_experiment": engine.bruker_summary(),
-    });
+        "warnings": report.warnings,
+        "error_count": report.error_count,
+        "warning_count": report.warning_count,
+        "info_count": report.info_count,
+        "structure_check_summary": structure_check_summary,
+    })
+}
+
+fn snapshot_active(app: &AppHandle) -> Result<ChatSnapshot, String> {
+    let state = app.state::<DesktopState>();
+    let selection_ids = state
+        .live_selection_ids
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    if chem_rdkit_bridge::is_loaded() {
+        engine.refresh_properties(false);
+    }
+    let summary = build_study_summary_json(&engine);
+    let nmr_snapshot = engine.live_nmr_snapshot();
     Ok(ChatSnapshot {
         compound_id: engine.active_compound_id().to_owned(),
         scene: engine.scene.clone(),
         summary,
+        selection_ids,
+        nmr_snapshot,
     })
 }
 
-/// Runs one assistant turn with the shared 9-tool chemistry/NMR engine. A mutated scene is
-/// committed to the SAME compound as one undo step (skipped if the user switched compounds).
+fn build_grounded_tool_context(snap: &ChatSnapshot) -> ToolContext {
+    let export_dir = default_settings_path()
+        .parent()
+        .map(|p| p.join("ai-exports"))
+        .unwrap_or_else(|| std::env::temp_dir().join("bondsmith-ai-exports"));
+    let _ = std::fs::create_dir_all(&export_dir);
+
+    let mut ctx = ToolContext::new()
+        .with_scene(snap.scene.clone())
+        .with_exporter(Arc::new(ChemRenderExporter::new()))
+        .with_allowed_export_dir(export_dir)
+        .with_live_selection_ids(snap.selection_ids.clone());
+    if let Ok(scene_json) = serde_json::to_string(&snap.scene) {
+        ctx = ctx.with_live_scene_json(scene_json);
+    }
+    if !snap.scene.atoms.is_empty() {
+        ctx = ctx.with_live_atom_topology(format_atom_topology_table(&snap.scene));
+    }
+    if let Some(ref nmr) = snap.nmr_snapshot {
+        ctx = ctx.with_live_nmr_snapshot(nmr.clone());
+    }
+    if let Some(warnings_val) = snap.summary.get("warnings")
+        && let Ok(warnings) =
+            serde_json::from_value::<Vec<chem_model::StructureWarning>>(warnings_val.clone())
+    {
+        ctx = ctx.with_live_warnings(warnings);
+    }
+    ctx.active_study_summary = Some(snap.summary.clone());
+    ctx
+}
+
+fn commit_ai_mutated_scene(
+    app: &AppHandle,
+    snap_compound_id: &str,
+    original: &SceneGraph,
+    mutated: Option<&SceneGraph>,
+) -> Result<(bool, Option<String>), String> {
+    let Some(next) = mutated.filter(|s| *s != original) else {
+        return Ok((false, None));
+    };
+    let state = app.state::<DesktopState>();
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    if engine.active_compound_id() != snap_compound_id {
+        return Ok((
+            false,
+            Some(
+                "AI edit not applied: the active compound changed while the assistant was working"
+                    .to_owned(),
+            ),
+        ));
+    }
+    match engine.commit_external_scene(next.clone(), "AI Assistant edit") {
+        Ok(receipt) => {
+            engine.refresh_properties(true);
+            let msg = receipt.message;
+            drop(engine);
+            let _ = app.emit(
+                SCENE_UPDATED_EVENT,
+                json!({ "source": "ai_assistant", "message": msg }),
+            );
+            Ok((true, None))
+        }
+        Err(e) => Ok((false, Some(format!("AI edit rejected: {e}")))),
+    }
+}
+
+/// Runs one assistant turn with the shared chemistry/NMR tool engine grounded in the live
+/// canvas scene, selection, atom topology, and live processed 1D NMR spectrum.
 #[tauri::command]
 pub async fn ai_chat(app: AppHandle, req: AiChatRequest) -> Result<AiChatResult, String> {
     if req.prompt.trim().is_empty() {
@@ -272,18 +465,8 @@ pub async fn ai_chat(app: AppHandle, req: AiChatRequest) -> Result<AiChatResult,
             content: req.prompt,
         });
 
-        let export_dir = default_settings_path()
-            .parent()
-            .map(|p| p.join("ai-exports"))
-            .unwrap_or_else(|| std::env::temp_dir().join("bondsmith-ai-exports"));
-        let _ = std::fs::create_dir_all(&export_dir);
-
         let original = snap.scene.clone();
-        let mut ctx = ToolContext::new()
-            .with_scene(snap.scene)
-            .with_exporter(Arc::new(ChemRenderExporter::new()))
-            .with_allowed_export_dir(export_dir);
-        ctx.active_study_summary = Some(snap.summary);
+        let mut ctx = build_grounded_tool_context(&snap);
 
         let client = AiClient::new();
         let resp = client
@@ -300,31 +483,12 @@ pub async fn ai_chat(app: AppHandle, req: AiChatRequest) -> Result<AiChatResult,
             })
             .collect();
 
-        let mut scene_changed = false;
-        let mut scene_note = None;
-        if let Some(next) = resp.mutated_scene.clone().filter(|s| *s != original) {
-            let state = app.state::<DesktopState>();
-            let mut engine = state
-                .engine
-                .lock()
-                .map_err(|_| "engine lock poisoned".to_owned())?;
-            if engine.active_compound_id() != snap.compound_id {
-                scene_note = Some(
-                    "AI edit not applied: the active compound changed while the assistant was working"
-                        .to_owned(),
-                );
-            } else {
-                // `commit_external_scene` validates AND test-compiles the scene before pushing
-                // undo or mutating `self.scene`, so failed compiles never poison `redo_stack`.
-                match engine.commit_external_scene(next, "AI Assistant edit") {
-                    Ok(_) => {
-                        engine.refresh_properties(true);
-                        scene_changed = true;
-                    }
-                    Err(e) => scene_note = Some(format!("AI edit rejected: {e}")),
-                }
-            }
-        }
+        let (scene_changed, scene_note) = commit_ai_mutated_scene(
+            &app,
+            &snap.compound_id,
+            &original,
+            resp.mutated_scene.as_ref(),
+        )?;
 
         Ok(AiChatResult {
             assistant_text: resp.text,
@@ -337,6 +501,230 @@ pub async fn ai_chat(app: AppHandle, req: AiChatRequest) -> Result<AiChatResult,
     })
     .await
     .map_err(|e| format!("assistant task failed: {e}"))?
+}
+
+struct CancelCleanup {
+    id: String,
+    token: Arc<AtomicBool>,
+    map: Arc<std::sync::Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+}
+
+impl Drop for CancelCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock()
+            && map
+                .get(&self.id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.token))
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+fn register_cancel_token(
+    map: &Arc<std::sync::Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    id: &str,
+) -> Result<(Arc<AtomicBool>, CancelCleanup), String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut tokens = map
+            .lock()
+            .map_err(|_| "ai_cancel_tokens lock poisoned".to_owned())?;
+        if let Some(prev) = tokens.insert(id.to_owned(), Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+    let cleanup = CancelCleanup {
+        id: id.to_owned(),
+        token: Arc::clone(&cancel),
+        map: Arc::clone(map),
+    };
+    Ok((cancel, cleanup))
+}
+
+/// Streaming multimodal AI chat emitting `"bondsmith://ai-stream"` events (`delta`,
+/// `tool_start`, `tool_finish`, `done`, `error`) with immediate per-request cancellation.
+#[tauri::command]
+pub async fn ai_chat_stream(
+    request_id: String,
+    messages: Vec<AiChatMsgDto>,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<AiChatResponseDto, String> {
+    let req_id = request_id.trim().to_owned();
+    if req_id.is_empty() {
+        return Err("request_id cannot be empty".into());
+    }
+    let mm_messages: Vec<MultimodalChatMessage> = messages
+        .into_iter()
+        .filter(|m| m.role != ChatRole::System && (!m.content.trim().is_empty() || !m.images.is_empty()))
+        .map(|m| MultimodalChatMessage {
+            role: m.role,
+            content: m.content,
+            images: m.images,
+        })
+        .collect();
+    if mm_messages.is_empty() {
+        return Err("messages cannot be empty".into());
+    }
+
+    let snap = snapshot_active(&app)?;
+    let (cancel, cleanup) = register_cancel_token(&state.ai_cancel_tokens, &req_id)?;
+
+    let app_for_task = app.clone();
+    let req_id_for_task = req_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cleanup = cleanup;
+
+        let (settings, _) = load_settings_or_default();
+        let original = snap.scene.clone();
+        let mut ctx = build_grounded_tool_context(&snap);
+
+        let app_emit = app_for_task.clone();
+        let id_emit = req_id_for_task.clone();
+        let client = AiClient::new();
+        let resp = client.chat_stream_multimodal(
+            &settings,
+            &mm_messages,
+            &mut ctx,
+            cancel,
+            move |ev| match ev {
+                StreamEvent::Delta { text } => {
+                    let _ = app_emit.emit(
+                        AI_STREAM_EVENT,
+                        json!({ "request_id": id_emit, "kind": "delta", "text": text }),
+                    );
+                }
+                StreamEvent::ToolStart { name } => {
+                    let _ = app_emit.emit(
+                        AI_STREAM_EVENT,
+                        json!({ "request_id": id_emit, "kind": "tool_start", "name": name }),
+                    );
+                }
+                StreamEvent::ToolFinish { name, summary } => {
+                    let _ = app_emit.emit(
+                        AI_STREAM_EVENT,
+                        json!({
+                            "request_id": id_emit,
+                            "kind": "tool_finish",
+                            "name": name,
+                            "summary": summary
+                        }),
+                    );
+                }
+                StreamEvent::Error { message } => {
+                    let _ = app_emit.emit(
+                        AI_STREAM_EVENT,
+                        json!({ "request_id": id_emit, "kind": "error", "message": message }),
+                    );
+                }
+                // Defer emitting `done` until after any mutated_scene is committed to EngineCore.
+                StreamEvent::Done { .. } => {}
+            },
+        );
+
+        let resp = resp.map_err(|e| e.to_string())?;
+        let tool_calls = resp
+            .tool_calls_made
+            .iter()
+            .map(|t| AiToolCallDto {
+                name: t.name.clone(),
+                summary: t.summary.clone(),
+                ok: t.ok,
+            })
+            .collect();
+
+        let (scene_changed, scene_note) = commit_ai_mutated_scene(
+            &app_for_task,
+            &snap.compound_id,
+            &original,
+            resp.mutated_scene.as_ref(),
+        )?;
+
+        let dto = AiChatResponseDto {
+            request_id: req_id_for_task.clone(),
+            assistant_text: resp.text,
+            tool_calls,
+            scene_changed,
+            provider_label: resp.provider.display_name().to_owned(),
+            model: resp.model,
+            scene_note,
+        };
+        let _ = app_for_task.emit(
+            AI_STREAM_EVENT,
+            json!({
+                "request_id": req_id_for_task,
+                "kind": "done",
+                "response": &dto
+            }),
+        );
+        Ok(dto)
+    })
+    .await
+    .map_err(|e| format!("streaming assistant task failed: {e}"))?
+}
+
+/// Cancels an in-flight [`ai_chat_stream`] request by setting its atomic cancel token.
+#[tauri::command]
+pub fn ai_chat_cancel(
+    request_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<bool, String> {
+    let tokens = state
+        .ai_cancel_tokens
+        .lock()
+        .map_err(|_| "ai_cancel_tokens lock poisoned".to_owned())?;
+    if let Some(flag) = tokens.get(request_id.trim()) {
+        flag.store(true, Ordering::SeqCst);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Discovers live or curated models for the active BYO AI provider.
+#[tauri::command]
+pub async fn ai_list_models() -> Result<Vec<AiModelInfoDto>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (settings, _) = load_settings_or_default();
+        list_models(&settings)
+            .map(|list| list.into_iter().map(AiModelInfoDto::from).collect())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("list_models task failed: {e}"))?
+}
+
+/// Tests connectivity / authentication for the active BYO AI provider.
+#[tauri::command]
+pub async fn ai_test_connection() -> Result<AiConnectionTestDto, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (settings, _) = load_settings_or_default();
+        let res = test_connection(&settings);
+        AiConnectionTestDto {
+            ok: res.ok,
+            latency_ms: res.latency_ms,
+            summary: res.summary,
+            detected_version: res.detected_version,
+            models: res.models.into_iter().map(AiModelInfoDto::from).collect(),
+        }
+    })
+    .await
+    .map_err(|e| format!("test_connection task failed: {e}"))
+}
+
+/// Syncs the current canvas selection IDs so AI chats and `GET /api/selection` stay live-grounded.
+#[tauri::command]
+pub fn ai_update_selection(
+    selection_ids: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    let mut guard = state
+        .live_selection_ids
+        .lock()
+        .map_err(|_| "live_selection_ids lock poisoned".to_owned())?;
+    *guard = selection_ids;
+    Ok(())
 }
 
 // =============================================================================
@@ -394,9 +782,80 @@ pub fn discover_mcp_binary(settings_override: Option<&str>) -> (String, bool) {
     ("bondsmith-mcp".to_owned(), false)
 }
 
+/// Discovers `(command, args, found)` for MCP client configs:
+/// prefers explicit override, AppImage binary with `["--mcp"]`, or sibling `bondsmith-mcp` wrapper
+/// (`args = []`), falling back to the single multi-call `bondsmith-desktop` binary with `["--mcp"]`.
+pub fn discover_mcp_command(settings_override: Option<&str>) -> (String, Vec<String>, bool) {
+    if let Some(p) = settings_override.map(str::trim).filter(|p| !p.is_empty())
+        && Path::new(p).is_file()
+    {
+        return (p.to_owned(), Vec::new(), true);
+    }
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let p = PathBuf::from(&appimage);
+        if p.is_file() {
+            return (
+                p.to_string_lossy().into_owned(),
+                vec!["--mcp".to_owned()],
+                true,
+            );
+        }
+    }
+    let (bin, found) = discover_mcp_binary(settings_override);
+    if found {
+        return (bin, Vec::new(), true);
+    }
+    let running_in_appimage = std::env::var_os("APPIMAGE").is_some();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().unwrap_or(exe);
+        let in_deps = exe
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("deps");
+        if !running_in_appimage && !is_ephemeral_appimage_mount(&exe) && !in_deps && exe.is_file() {
+            return (
+                exe.to_string_lossy().into_owned(),
+                vec!["--mcp".to_owned()],
+                true,
+            );
+        }
+    }
+    (bin, Vec::new(), false)
+}
+
+fn generate_snippets_with_args(command: &str, args: &[String]) -> Vec<McpClientSnippet> {
+    let mut snippets = generate_all_client_snippets(command);
+    if args.is_empty() {
+        return snippets;
+    }
+    let json_args = serde_json::to_string(args).unwrap_or_else(|_| "[\"--mcp\"]".to_owned());
+    let joined_cli = args.join(" ");
+    for s in &mut snippets {
+        match s.format.as_str() {
+            "json" => {
+                s.snippet = s
+                    .snippet
+                    .replace("\"args\": []", &format!("\"args\": {json_args}"));
+            }
+            "toml" => {
+                s.snippet = s
+                    .snippet
+                    .replace("args = []", &format!("args = {json_args}"));
+            }
+            "shell" => {
+                s.snippet = format!("{} {joined_cli}", s.snippet);
+            }
+            _ => {}
+        }
+    }
+    snippets
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct McpHubInfo {
     pub binary_path: String,
+    pub binary_args: Vec<String>,
     pub binary_found: bool,
     pub live_bridge_enabled: bool,
     pub live_bridge_port: Option<u16>,
@@ -406,7 +865,8 @@ pub struct McpHubInfo {
 #[tauri::command]
 pub fn mcp_get_hub_info(state: State<'_, DesktopState>) -> Result<McpHubInfo, String> {
     let (settings, _) = load_settings_or_default();
-    let (binary_path, binary_found) = discover_mcp_binary(settings.mcp_binary_path.as_deref());
+    let (binary_path, binary_args, binary_found) =
+        discover_mcp_command(settings.mcp_binary_path.as_deref());
     let port = state
         .live_bridge
         .lock()
@@ -414,8 +874,9 @@ pub fn mcp_get_hub_info(state: State<'_, DesktopState>) -> Result<McpHubInfo, St
         .as_ref()
         .map(LiveBridgeServer::port);
     Ok(McpHubInfo {
-        snippets: generate_all_client_snippets(&binary_path),
+        snippets: generate_snippets_with_args(&binary_path, &binary_args),
         binary_path,
+        binary_args,
         binary_found,
         live_bridge_enabled: port.is_some(),
         live_bridge_port: port,
@@ -472,15 +933,39 @@ pub struct McpInstallResult {
 
 /// Merges `mcpServers.bondsmith` into `path` (atomic write; `<name>.bak` when a file existed).
 pub fn install_into_config(path: &Path, binary_path: &str) -> Result<McpInstallResult, String> {
-    let existed = path.exists();
-    merge_mcp_server_into_json_file(path, "bondsmith", binary_path, &[], &BTreeMap::new())
+    install_into_config_with_args(path, binary_path, &[])
+}
+
+/// Merges `mcpServers.bondsmith` with explicit `args` (e.g. `["--mcp"]` for single-binary mode).
+pub fn install_into_config_with_args(
+    path: &Path,
+    binary_path: &str,
+    args: &[String],
+) -> Result<McpInstallResult, String> {
+    let target_path: PathBuf = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else if path.symlink_metadata().is_ok() {
+        match fs::read_link(path) {
+            Ok(link_target) if link_target.is_absolute() => link_target,
+            Ok(link_target) => path
+                .parent()
+                .map(|p| p.join(&link_target))
+                .unwrap_or(link_target),
+            Err(_) => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let existed = target_path.exists();
+    merge_mcp_server_into_json_file(path, "bondsmith", binary_path, args, &BTreeMap::new())
         .map_err(|e| e.to_string())?;
     let backup_path = existed.then(|| {
-        let name = path
+        let name = target_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("mcp_config.json");
-        path.with_file_name(format!("{name}.bak"))
+        target_path
+            .with_file_name(format!("{name}.bak"))
             .to_string_lossy()
             .into_owned()
     });
@@ -500,8 +985,8 @@ pub struct McpInstallRequest {
 pub fn mcp_install_client_config(req: McpInstallRequest) -> Result<McpInstallResult, String> {
     let path = client_config_path(req.client_id)?;
     let (settings, _) = load_settings_or_default();
-    let (binary_path, _) = discover_mcp_binary(settings.mcp_binary_path.as_deref());
-    install_into_config(&path, &binary_path)
+    let (binary_path, binary_args, _) = discover_mcp_command(settings.mcp_binary_path.as_deref());
+    install_into_config_with_args(&path, &binary_path, &binary_args)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -529,9 +1014,10 @@ pub fn mcp_toggle_live_bridge(
             .map_err(|_| "live bridge lock poisoned".to_owned())?;
         if guard.is_none() {
             let token = generate_token()?;
-            let server = LiveBridgeServer::start(
+            let server = LiveBridgeServer::start_bidirectional(
                 token,
-                app_scene_sink(app),
+                app_scene_sink(app.clone()),
+                app_read_handlers(app),
                 Some(default_live_bridge_path()),
             )?;
             *guard = Some(server);
@@ -565,6 +1051,66 @@ pub fn mcp_toggle_live_bridge(
 
 /// Receives a validated pushed scene; returns a human-readable commit message.
 pub type SceneSink = Arc<dyn Fn(SceneGraph) -> Result<String, String> + Send + Sync>;
+
+/// Type aliases for authenticated read closures backing `GET /api/{study,scene,selection,nmr}`.
+pub type StudyReader = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
+pub type SceneReader = Arc<dyn Fn() -> Result<SceneGraph, String> + Send + Sync>;
+pub type SelectionReader = Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>;
+pub type NmrReader = Arc<dyn Fn() -> Result<Option<LiveNmrSnapshot>, String> + Send + Sync>;
+
+/// Authenticated read handlers backing `GET /api/{study,scene,selection,nmr}`.
+#[derive(Clone, Default)]
+pub struct LiveBridgeReadHandlers {
+    pub get_study: Option<StudyReader>,
+    pub get_scene: Option<SceneReader>,
+    pub get_selection: Option<SelectionReader>,
+    pub get_nmr: Option<NmrReader>,
+}
+
+/// Production read handlers querying live `DesktopState`.
+fn app_read_handlers(app: AppHandle) -> LiveBridgeReadHandlers {
+    let app_study = app.clone();
+    let app_scene = app.clone();
+    let app_sel = app.clone();
+    let app_nmr = app;
+    LiveBridgeReadHandlers {
+        get_study: Some(Arc::new(move || {
+            let state = app_study.state::<DesktopState>();
+            let mut engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            if chem_rdkit_bridge::is_loaded() {
+                engine.refresh_properties(false);
+            }
+            Ok(build_study_summary_json(&engine))
+        })),
+        get_scene: Some(Arc::new(move || {
+            let state = app_scene.state::<DesktopState>();
+            let engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            Ok(engine.scene.clone())
+        })),
+        get_selection: Some(Arc::new(move || {
+            let state = app_sel.state::<DesktopState>();
+            let guard = state
+                .live_selection_ids
+                .lock()
+                .map_err(|_| "live_selection_ids lock poisoned".to_owned())?;
+            Ok(guard.clone())
+        })),
+        get_nmr: Some(Arc::new(move || {
+            let state = app_nmr.state::<DesktopState>();
+            let engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            Ok(engine.live_nmr_snapshot())
+        })),
+    }
+}
 
 /// Production sink: commit onto the active compound (one undo step), then notify the UI.
 fn app_scene_sink(app: AppHandle) -> SceneSink {
@@ -656,6 +1202,22 @@ impl LiveBridgeServer {
         sink: SceneSink,
         discovery_path: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::start_bidirectional(
+            token,
+            sink,
+            LiveBridgeReadHandlers::default(),
+            discovery_path,
+        )
+    }
+
+    /// Starts the bidirectional Live Bridge supporting both `POST /api/scene` and authenticated
+    /// `GET /api/{study,scene,selection,nmr}`.
+    pub fn start_bidirectional(
+        token: String,
+        sink: SceneSink,
+        readers: LiveBridgeReadHandlers,
+        discovery_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         if token.len() < 32 {
             return Err("live bridge token too short".into());
         }
@@ -681,6 +1243,7 @@ impl LiveBridgeServer {
         let stop = Arc::clone(&shutdown);
         let active_conns = Arc::new(AtomicUsize::new(0));
         let token = Arc::new(token);
+        let readers = Arc::new(readers);
         let thread = std::thread::Builder::new()
             .name("bondsmith-live-bridge".into())
             .spawn(move || {
@@ -715,6 +1278,7 @@ impl LiveBridgeServer {
                     }
                     let tok = Arc::clone(&token);
                     let sink = Arc::clone(&sink);
+                    let readers = Arc::clone(&readers);
                     let counter = Arc::clone(&active_conns);
                     let spawned = std::thread::Builder::new()
                         .name("bondsmith-bridge-conn".into())
@@ -726,7 +1290,7 @@ impl LiveBridgeServer {
                                 }
                             }
                             let _guard = ConnGuard(counter);
-                            handle_connection(stream, &tok, &sink);
+                            handle_connection(stream, &tok, &sink, &readers);
                         });
                     if spawned.is_err() {
                         active_conns.fetch_sub(1, Ordering::SeqCst);
@@ -783,6 +1347,13 @@ impl HttpRequest {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+
+    fn headers_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 fn set_remaining_read_timeout(
@@ -836,11 +1407,12 @@ fn read_head(stream: &mut TcpStream, deadline: Instant) -> Result<HttpRequest, (
     })
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, body: &Value) {
+fn write_response(stream: &mut TcpStream, status: u16, payload: &str) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -852,7 +1424,6 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &Value) {
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
-    let payload = body.to_string();
     let auth = if status == 401 {
         "WWW-Authenticate: Bearer\r\n"
     } else {
@@ -867,8 +1438,42 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &Value) {
     let _ = stream.flush();
 }
 
-fn error_body(msg: &str) -> Value {
-    json!({ "ok": false, "error": msg })
+fn error_body(msg: &str) -> String {
+    json!({ "ok": false, "error": msg }).to_string()
+}
+
+fn is_valid_u16_port(p: &str) -> bool {
+    !p.is_empty()
+        && p.bytes().all(|b| b.is_ascii_digit())
+        && p.parse::<u16>().is_ok_and(|n| n > 0)
+}
+
+/// Returns `true` only when `Host` names loopback (`127.0.0.1`, `localhost`, or `[::1]`) with
+/// an optional valid `u16` port — blocks DNS-rebinding requests from untrusted browser origins.
+fn is_loopback_host(raw: &str) -> bool {
+    let h = raw.trim();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_ok = after.is_empty()
+            || after.strip_prefix(':').is_some_and(is_valid_u16_port);
+        return port_ok && addr.eq_ignore_ascii_case("::1");
+    }
+    let (host, port_ok) = match h.split_once(':') {
+        Some((host, port)) => (host, is_valid_u16_port(port)),
+        None => (h, true),
+    };
+    port_ok && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+}
+
+#[derive(Serialize)]
+struct ApiNmrResponse<'a> {
+    ok: bool,
+    nmr: Option<&'a LiveNmrSnapshot>,
 }
 
 /// Accepts `{"scene": <SceneGraph>}` (what `bondsmith-mcp` posts) or a bare `SceneGraph`.
@@ -882,12 +1487,17 @@ fn parse_scene_body(body: &[u8]) -> Result<SceneGraph, String> {
     serde_json::from_value(inner).map_err(|e| format!("invalid SceneGraph: {e}"))
 }
 
-fn handle_connection(mut stream: TcpStream, token: &str, sink: &SceneSink) {
+fn handle_connection(
+    mut stream: TcpStream,
+    token: &str,
+    sink: &SceneSink,
+    readers: &LiveBridgeReadHandlers,
+) {
     let deadline = Instant::now() + STREAM_TIMEOUT;
     let _ = stream.set_read_timeout(Some(STREAM_TIMEOUT));
     let _ = stream.set_write_timeout(Some(STREAM_TIMEOUT));
     let (status, body) = match read_head(&mut stream, deadline) {
-        Ok(req) => route(&mut stream, &req, token, sink, deadline),
+        Ok(req) => route(&mut stream, &req, token, sink, readers, deadline),
         Err((status, msg)) => (status, error_body(msg)),
     };
     let rem_write = deadline
@@ -924,8 +1534,24 @@ fn route(
     req: &HttpRequest,
     token: &str,
     sink: &SceneSink,
+    readers: &LiveBridgeReadHandlers,
     deadline: Instant,
-) -> (u16, Value) {
+) -> (u16, String) {
+    // DNS-rebinding & cross-origin defense BEFORE authentication.
+    if req.header("origin").is_some() {
+        return (403, error_body("browser Origin header is not permitted"));
+    }
+    let mut hosts = req.headers_named("host");
+    let Some(host) = hosts.next() else {
+        return (403, error_body("missing Host header rejected"));
+    };
+    if hosts.next().is_some() {
+        return (403, error_body("duplicate Host headers rejected"));
+    }
+    if !is_loopback_host(host) {
+        return (403, error_body("non-loopback Host header rejected"));
+    }
+
     let presented = req
         .header("authorization")
         .and_then(|v| {
@@ -941,8 +1567,47 @@ fn route(
     match (req.method.as_str(), path) {
         ("GET", "/health") => (
             200,
-            json!({ "ok": true, "app": "BondSmith", "version": env!("CARGO_PKG_VERSION") }),
+            json!({ "ok": true, "app": "BondSmith", "version": env!("CARGO_PKG_VERSION") })
+                .to_string(),
         ),
+        ("GET", "/api/study") => match &readers.get_study {
+            Some(f) => match f() {
+                Ok(val) => (200, val.to_string()),
+                Err(e) => (500, error_body(&e)),
+            },
+            None => (503, error_body("study reader unavailable")),
+        },
+        ("GET", "/api/scene") => match &readers.get_scene {
+            Some(f) => match f() {
+                Ok(scene) => (200, json!({ "ok": true, "scene": scene }).to_string()),
+                Err(e) => (500, error_body(&e)),
+            },
+            None => (503, error_body("scene reader unavailable")),
+        },
+        ("GET", "/api/selection") => match &readers.get_selection {
+            Some(f) => match f() {
+                Ok(selection) => (
+                    200,
+                    json!({ "ok": true, "selection": selection }).to_string(),
+                ),
+                Err(e) => (500, error_body(&e)),
+            },
+            None => (503, error_body("selection reader unavailable")),
+        },
+        ("GET", "/api/nmr") => match &readers.get_nmr {
+            Some(f) => match f() {
+                Ok(Some(nmr)) => match serde_json::to_string(&ApiNmrResponse {
+                    ok: true,
+                    nmr: Some(&nmr),
+                }) {
+                    Ok(payload) => (200, payload),
+                    Err(e) => (500, error_body(&format!("NMR serialization failed: {e}"))),
+                },
+                Ok(None) => (404, error_body("no NMR spectrum loaded")),
+                Err(e) => (500, error_body(&e)),
+            },
+            None => (503, error_body("nmr reader unavailable")),
+        },
         ("POST", "/api/scene") => {
             let Some(len) = req
                 .header("content-length")
@@ -975,11 +1640,14 @@ fn route(
                 return (422, error_body(&format!("scene validation failed: {e}")));
             }
             match sink(scene) {
-                Ok(message) => (200, json!({ "ok": true, "message": message })),
+                Ok(message) => (200, json!({ "ok": true, "message": message }).to_string()),
                 Err(e) => (409, error_body(&e)),
             }
         }
-        (_, "/health" | "/api/scene") => (405, error_body("method not allowed")),
+        (
+            _,
+            "/health" | "/api/study" | "/api/scene" | "/api/selection" | "/api/nmr",
+        ) => (405, error_body("method not allowed")),
         _ => (404, error_body("not found")),
     }
 }
@@ -1075,24 +1743,65 @@ mod tests {
         assert_eq!(post_scene(port, None, &body).0, 401);
         assert_eq!(post_scene(port, Some(&"0".repeat(64)), &body).0, 401);
         let basic = format!(
-            "POST /api/scene HTTP/1.1\r\nAuthorization: Basic {token}\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /api/scene HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic {token}\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         assert_eq!(http(port, basic.as_bytes()).0, 401);
-        let health_noauth = http(port, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        let health_noauth = http(port, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert_eq!(health_noauth.0, 401);
+        // DNS-rebinding & Origin header rejections fire BEFORE auth (403 Forbidden).
+        let missing_host = http(
+            port,
+            format!("GET /health HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(missing_host.0, 403, "missing Host header must return 403");
+        let dup_host = http(
+            port,
+            format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(dup_host.0, 403, "duplicate Host headers must return 403");
+        let overflow_port = http(
+            port,
+            format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:65536\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(overflow_port.0, 403, "non-u16 port must return 403");
+        let bad_host = http(
+            port,
+            format!(
+                "GET /health HTTP/1.1\r\nHost: evil.example:12345\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(bad_host.0, 403);
+        let with_origin = http(
+            port,
+            format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(with_origin.0, 403);
         assert_eq!(engine.lock().expect("lock").undo_stack.len(), base_undo);
 
         // Authenticated health check.
         let health = http(
             port,
-            format!("GET /health HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n").as_bytes(),
+            format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
         );
         assert_eq!(health.0, 200, "{}", health.1);
 
         // Oversized body is refused before it is read.
         let big = format!(
-            "POST /api/scene HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+            "POST /api/scene HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
             MAX_BODY_BYTES + 1
         );
         assert_eq!(http(port, big.as_bytes()).0, 413);
@@ -1225,5 +1934,248 @@ mod tests {
             names.join(","),
             r#""claude_desktop","claude_code","open_ai_codex","cursor","gemini_cli","vs_code_windsurf""#
         );
+    }
+
+    #[test]
+    fn v03_bidirectional_live_bridge_serves_authenticated_study_scene_selection_and_nmr() {
+        let engine = Arc::new(Mutex::new(EngineCore::new()));
+        let selection = Arc::new(Mutex::new(vec!["a_1".to_owned(), "b_1".to_owned()]));
+        let token = generate_token().expect("token");
+
+        let e_study = Arc::clone(&engine);
+        let e_scene = Arc::clone(&engine);
+        let sel_read = Arc::clone(&selection);
+        let e_nmr = Arc::clone(&engine);
+        let readers = LiveBridgeReadHandlers {
+            get_study: Some(Arc::new(move || {
+                let e = e_study.lock().map_err(|_| "poisoned".to_owned())?;
+                Ok(build_study_summary_json(&e))
+            })),
+            get_scene: Some(Arc::new(move || {
+                let e = e_scene.lock().map_err(|_| "poisoned".to_owned())?;
+                Ok(e.scene.clone())
+            })),
+            get_selection: Some(Arc::new(move || {
+                let s = sel_read.lock().map_err(|_| "poisoned".to_owned())?;
+                Ok(s.clone())
+            })),
+            get_nmr: Some(Arc::new(move || {
+                let e = e_nmr.lock().map_err(|_| "poisoned".to_owned())?;
+                Ok(e.live_nmr_snapshot())
+            })),
+        };
+
+        let mut server = LiveBridgeServer::start_bidirectional(
+            token.clone(),
+            engine_sink(&engine),
+            readers,
+            None,
+        )
+        .expect("start bidirectional bridge");
+        let port = server.port();
+
+        // Unauthenticated requests to all 4 GET endpoints must return 401.
+        for ep in ["/api/study", "/api/scene", "/api/selection", "/api/nmr"] {
+            let raw = format!("GET {ep} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert_eq!(http(port, raw.as_bytes()).0, 401, "unauth {ep}");
+        }
+
+        let info = LiveBridgeInfo {
+            url: format!("http://127.0.0.1:{port}"),
+            token: SecretString::new(token.clone()),
+            pid: Some(std::process::id()),
+        };
+
+        // Authenticated GET /api/study, /api/scene, /api/selection succeed via bondsmith_ai helpers.
+        let study = bondsmith_ai::fetch_live_study(&info).expect("fetch_live_study");
+        assert_eq!(study["compound_id"], "cmpd_001");
+        assert_eq!(study["atoms"], 13);
+        assert!(
+            study["warnings"].is_array(),
+            "GET /api/study must include warnings array"
+        );
+        assert!(study["error_count"].is_u64());
+        assert!(study["warning_count"].is_u64());
+        assert!(
+            study["structure_check_summary"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Structure Check warnings:"))
+        );
+
+        let scene = bondsmith_ai::fetch_live_scene(&info).expect("fetch_live_scene");
+        assert_eq!(scene.atoms.len(), 13);
+
+        let sel = bondsmith_ai::fetch_live_selection(&info).expect("fetch_live_selection");
+        assert_eq!(sel, vec!["a_1".to_owned(), "b_1".to_owned()]);
+
+        // Push a pentavalent carbon, validate, and verify GET /api/study exposes live warnings.
+        if chem_rdkit_bridge::bridge().is_ok() {
+            use chem_model::{AtomId, BondId, BondOrder, SceneAtom, SceneBond};
+            let mut bad = SceneGraph::new("acs_journal_14_4pt");
+            bad.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+            for i in 2..=6u64 {
+                let ang = ((i - 2) as f64) * std::f64::consts::TAU / 5.0;
+                bad.atoms.push(SceneAtom::new(
+                    AtomId(i),
+                    "C",
+                    14.4 * ang.cos(),
+                    14.4 * ang.sin(),
+                ));
+                bad.bonds.push(SceneBond::new(
+                    BondId(i - 1),
+                    AtomId(1),
+                    AtomId(i),
+                    BondOrder::Single,
+                ));
+            }
+            {
+                let mut e = engine.lock().unwrap();
+                e.commit_external_scene(bad, "seed pentavalent carbon")
+                    .unwrap();
+                e.validate_active_structure();
+            }
+            let study_bad = bondsmith_ai::fetch_live_study(&info).expect("fetch_live_study bad");
+            let warns = study_bad["warnings"]
+                .as_array()
+                .expect("warnings array on GET /api/study");
+            assert!(
+                !warns.is_empty(),
+                "expected non-empty warnings on pentavalent carbon"
+            );
+            assert!(study_bad["error_count"].as_u64().unwrap_or(0) >= 1);
+            assert!(
+                warns.iter().any(|w| {
+                    w["atom_ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == "a_1"))
+                }),
+                "expected warning targeting a_1 in GET /api/study: {warns:?}"
+            );
+        }
+
+        // Before loading NMR, GET /api/nmr returns 404 -> fetch_live_nmr returns None.
+        assert!(bondsmith_ai::fetch_live_nmr(&info).is_none());
+
+        // Load a real BMRB 1D spectrum and verify GET /api/nmr returns a compact live snapshot!
+        let fixtures = EngineCore::list_dev_bmrb_fixtures();
+        if let Some(f_1h) = fixtures.iter().find(|f| f.id == "bmse000427_1H") {
+            engine.lock().unwrap().open_bruker_1d(&f_1h.path).unwrap();
+            let nmr = bondsmith_ai::fetch_live_nmr(&info).expect("fetch_live_nmr after load");
+            assert!(nmr.ppm_axis.is_empty(), "compact snapshot omits redundant ppm_axis");
+            assert!(nmr.offset_ppm.is_some() && nmr.sw_ppm.is_some());
+            assert_eq!(nmr.resolved_ppm_axis().len(), nmr.intensity.len());
+            assert!(nmr.intensity.len() >= 16_384);
+            assert!(nmr.nucleus.contains("1H"));
+        }
+
+        server.stop();
+    }
+
+    #[test]
+    fn v03_normalize_open_path_handles_file_urls_and_skips_flags() {
+        assert_eq!(
+            crate::normalize_open_path("file:///Users/chemist/My%20Study.chemz").as_deref(),
+            Some("/Users/chemist/My Study.chemz")
+        );
+        assert_eq!(
+            crate::normalize_open_path("/tmp/test.chemz").as_deref(),
+            Some("/tmp/test.chemz")
+        );
+        assert_eq!(crate::normalize_open_path("--smoke-startup"), None);
+        assert_eq!(crate::normalize_open_path("-psn_0_123456"), None);
+    }
+
+    #[test]
+    fn r3_cancel_token_duplicate_request_id_and_drop_safety() {
+        let map = Arc::new(Mutex::new(BTreeMap::<String, Arc<AtomicBool>>::new()));
+        let (tok1, cleanup1) = register_cancel_token(&map, "req-dup").expect("first");
+        assert!(!tok1.load(Ordering::Relaxed));
+
+        let (tok2, cleanup2) = register_cancel_token(&map, "req-dup").expect("second");
+        assert!(
+            tok1.load(Ordering::Relaxed),
+            "displaced duplicate request_id token must be cancelled"
+        );
+        assert!(!tok2.load(Ordering::Relaxed));
+
+        // Dropping the older cleanup must NOT remove the newer token from the map.
+        drop(cleanup1);
+        {
+            let guard = map.lock().unwrap();
+            let cur = guard.get("req-dup").expect("newer token still registered");
+            assert!(Arc::ptr_eq(cur, &tok2));
+        }
+
+        // Dropping the active cleanup removes it cleanly.
+        drop(cleanup2);
+        assert!(map.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn r3_dns_rebinding_host_validator() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:49152",
+            "localhost",
+            "LOCALHOST:8080",
+            "[::1]",
+            "[::1]:12345",
+        ] {
+            assert!(is_loopback_host(ok), "should accept loopback host `{ok}`");
+        }
+        for bad in [
+            "",
+            "evil.com",
+            "evil.com:49152",
+            "127.0.0.1.evil.com",
+            "localhost.evil.com",
+            "127.0.0.1:notaport",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:99999999999",
+            "127.0.0.1:+80",
+            "[::1]:65536",
+            "[::1]:0",
+            "[::1]evil",
+            "0.0.0.0",
+        ] {
+            assert!(!is_loopback_host(bad), "should reject hostile host `{bad}`");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_install_into_config_symlink_backup_uses_resolved_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bondsmith-mcp-symlink-backup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let real_dir = dir.join("real");
+        let link_dir = dir.join("link");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&link_dir).unwrap();
+
+        let real_cfg = real_dir.join("real_mcp.json");
+        fs::write(&real_cfg, r#"{"mcpServers":{}}"#).unwrap();
+        let link_cfg = link_dir.join("claude_desktop_config.json");
+        symlink(&real_cfg, &link_cfg).unwrap();
+
+        let res = install_into_config_with_args(
+            &link_cfg,
+            "/opt/bondsmith",
+            &["--mcp".to_owned()],
+        )
+        .expect("install through symlink");
+        let backup = res.backup_path.expect("backup path present");
+        let expected_bak = fs::canonicalize(&real_cfg)
+            .unwrap()
+            .with_file_name("real_mcp.json.bak");
+        assert_eq!(PathBuf::from(&backup), expected_bak);
+        assert!(expected_bak.exists(), "backup created next to resolved target");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

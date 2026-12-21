@@ -86,7 +86,7 @@ console.log(`chrome: ${chrome.version.product}`);
 const allErrors = [];
 const allUnmocked = new Set();
 // Commands that only read state; anything else logged during a canvas gesture counts as a mutation.
-const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|scheme_list_templates|drag_phase_frame|ai_detect_providers|mcp_get_hub_info|app_check_update|plugin:event\|.*)$/;
+const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|draw_validate_structure|scheme_list_templates|drag_phase_frame|ai_detect_providers|ai_list_models|ai_update_selection|mcp_get_hub_info|app_check_update|document_is_dirty|app_consume_pending_open_paths|spectra_get_multiplets|assign_list_links|plugin:event\|.*)$/;
 let page;
 
 async function freshPage({ clearStorage = true } = {}) {
@@ -156,7 +156,13 @@ async function calibrateDraw() {
 async function hoverBadge(x, y) {
   await page.mouse('mouseMoved', x, y);
   await settle(70);
-  return page.eval(`document.querySelector('.status-bar .status-badge')?.textContent.trim() || ''`);
+  return page.eval(`(() => {
+    const el = document.querySelector('.status-bar .status-badge');
+    if (!el) return '';
+    const kind = el.getAttribute('data-hit-kind');
+    const id = el.getAttribute('data-hit-id');
+    return kind && id ? kind + ': ' + id + ' | ' + el.textContent.trim() : el.textContent.trim();
+  })()`);
 }
 
 try {
@@ -206,15 +212,15 @@ try {
     await settle(200);
     R.record('Modes', `Native menu event ${payload}`, n > 0 && (await activeModeText()).includes(label), `listeners=${n}`);
   }
-  // Assign-mode buttons route back
+  // Assign-mode workbench renders & routes back
   await page.key('3', { modifiers: Meta });
-  await settle(200);
-  const assignBtns = await page.eval(`Array.from(document.querySelectorAll('.secondary-btn')).map(b=>b.textContent.trim())`);
-  R.record('Modes', 'Assign preview renders', assignBtns.length >= 2, assignBtns.join(' / '));
+  await settle(250);
+  const assignBtns = await page.eval(`Array.from(document.querySelectorAll('.assign-workbench button')).map(b=>b.textContent.trim())`);
+  R.record('Modes', 'Assign workbench renders', assignBtns.length >= 4 && await page.eval(`!!document.querySelector('.assign-workbench')`), assignBtns.slice(0, 6).join(' / '));
   writeFileSync(join(OUT, 'desktop_assign.png'), await page.screenshot());
-  await page.clickSelector('.secondary-btn');
+  await page.eval(`Array.from(document.querySelectorAll('.assign-workbench button')).find(b => /Draw/.test(b.textContent || ''))?.click()`);
   await settle(200);
-  R.record('Modes', 'Assign → "switch to Draw" button', (await activeModeText()).includes('Draw'));
+  R.record('Modes', 'Assign → "⌘1 Draw" button', (await activeModeText()).includes('Draw'));
 
   // =============================================================================
   // 2. Theme: Light ↔ Dark ↔ ⇧⌘P Print Preview Lock
@@ -332,21 +338,23 @@ try {
   const unlock = await stats();
   R.record('Theme', '⇧⌘P again restores live palette', unlock.hash === preLock.hash && !(await page.eval(`!!document.querySelector('.print-lock-badge')`)),
     `hash ${preLock.hash} vs ${unlock.hash}`);
-  // Title-bar Print pill (find dynamically by text/aria-label so adding a Theme pill does not shift indices)
-  const printPillSel = await page.eval(`(() => {
-    const b = Array.from(document.querySelectorAll('.titlebar-right button')).find(el => /print/i.test((el.getAttribute('aria-label')||'') + ' ' + (el.title||'') + ' ' + el.textContent));
-    if (!b) return null;
-    b.id ||= 'e2e-print-pill';
-    return '#' + b.id;
-  })()`);
-  if (printPillSel) {
-    await page.clickSelector(printPillSel);
+  // Title-bar Style popover Print Preview Lock toggle
+  {
+    const openedStyle = await page.clickSelector('.style-chip-btn');
+    await settle(160);
+    const clickedPrint = await page.eval(`(() => {
+      const b = Array.from(document.querySelectorAll('.style-popover button')).find(el => /Print Preview Lock/i.test(el.textContent || ''));
+      if (!b) return false;
+      b.click();
+      return true;
+    })()`);
     await settle(200);
-    R.record('Theme', 'Title-bar "Print" pill toggles lock', await page.eval(`!!document.querySelector('.print-lock-badge')`));
-    await page.clickSelector(printPillSel);
+    const on = await page.eval(`!!document.querySelector('.print-lock-badge')`);
+    await page.clickSelector('.style-chip-btn');
+    await settle(140);
+    await page.eval(`Array.from(document.querySelectorAll('.style-popover button')).find(el => /Print Preview Lock/i.test(el.textContent || ''))?.click()`);
     await settle(200);
-  } else {
-    R.record('Theme', 'Title-bar "Print" pill toggles lock', false, 'Print pill not found in .titlebar-right');
+    R.record('Theme', 'Title-bar Style popover "Print Preview Lock" toggles lock', openedStyle && clickedPrint && on);
   }
 
   // =============================================================================
@@ -415,7 +423,10 @@ try {
     if (!cal) continue;
     if (/text|label/i.test(label)) {
       // Text tool opens an inline label <input> on click (mutation happens on Enter, tested below).
-      await page.click(...atomXY);
+      // Look up current a_3 position because earlier Select-drag moved the molecule.
+      const gCur = await page.eval('window.__mockState.lastGeom');
+      const liveAtomXY = gCur?.atoms?.a_3 ? cal.toScreen(gCur.atoms.a_3) : atomXY;
+      await page.click(...liveAtomXY);
       await settle(150);
       const opened = await page.eval(`!!document.querySelector('.viewport-stage input, .inline-label-input, input[data-inline-label]')`);
       if (opened) {
@@ -763,12 +774,12 @@ try {
     R.record('v0.2 Scheme', 'Stamp tool (⇧E) click → add_stamp IPC',
       !!stampOp, stampOp ? JSON.stringify(stampOp.args.op) : fmtIpc(stampLog));
 
-    // 4. Insert Publication Scheme template ("Photoredox C–H")
-    const tplCount = await page.eval(`document.querySelectorAll('.template-list .template-option').length`);
-    R.record('v0.2 Scheme', 'Insert Publication Scheme lists 3 templates', tplCount >= 3, `${tplCount} templates`);
+    // 4. Insert Publication Scheme template ("Photoredox C–H") from StudyTree
+    const tplCount = await page.eval(`document.querySelectorAll('.study-tree .scheme-chip').length`);
+    R.record('v0.2 Scheme', 'Insert Publication Scheme lists 3 templates in StudyTree', tplCount >= 3, `${tplCount} templates`);
     const nTpl = await ipcLen();
     const clickedTpl = await page.eval(`(() => {
-      const btn = Array.from(document.querySelectorAll('.template-list .template-option'))
+      const btn = Array.from(document.querySelectorAll('.study-tree .scheme-chip'))
         .find((b) => /Photoredox/i.test(b.textContent || ''));
       if (!btn) return false;
       btn.click();
@@ -864,12 +875,16 @@ try {
   }
 
   // =============================================================================
-  // 4. Journal style switching (5 canonical styles)
+  // 4. Journal style switching (5 canonical styles in TitleBar Style popover)
   // =============================================================================
   page.phase = 'styles';
   await parkMouse();
-  const styleNames = await page.eval(`window.__e2e.text('.style-option .style-option-name')`);
-  R.record('Styles', '5 canonical styles listed', styleNames.length === 5, styleNames.join(' · '));
+  await page.clickSelector('.style-chip-btn');
+  await settle(160);
+  const styleNames = await page.eval(`window.__e2e.text('.style-popover .style-option .style-option-name')`);
+  R.record('Styles', '5 canonical styles listed in TitleBar Style popover', styleNames.length === 5, styleNames.join(' · '));
+  await page.key('Escape');
+  await settle(100);
   const wantStyles = [
     ['rsc_journal_12_2pt', /RSC/i],
     ['wiley_angewandte', /Wiley|Angew/i],
@@ -884,16 +899,18 @@ try {
       R.record('Styles', `Style ${id}`, false, 'button not found');
       continue;
     }
+    await page.clickSelector('.style-chip-btn');
+    await settle(120);
     const n = await ipcLen();
-    await page.clickSelector(`.style-list .style-option:nth-child(${idx + 1})`);
+    await page.clickSelector(`.style-popover .style-option:nth-child(${idx + 1})`);
     await settle(300);
     const log = await ipcSince(n);
     const set = log.find((e) => e.cmd === 'draw_set_style');
     const fetched = log.find((e) => e.cmd === 'draw_get_scene_binary');
-    const active = await page.eval(`document.querySelector('.style-option.is-active .style-option-name')?.textContent || ''`);
+    const chipText = await page.eval(`document.querySelector('.style-chip-btn')?.textContent || ''`);
     const s = await stats();
-    R.record('Styles', `${styleNames[idx]} → draw_set_style(${id}) + scene refetch + active`, set?.args.styleId === id && fetched?.args.styleId === id && re.test(active),
-      `set=${set?.args.styleId} fetch=${fetched?.args.styleId} active="${active}"`);
+    R.record('Styles', `${styleNames[idx]} → draw_set_style(${id}) + scene refetch + chip`, set?.args.styleId === id && fetched?.args.styleId === id && chipText.includes('Style:'),
+      `set=${set?.args.styleId} fetch=${fetched?.args.styleId} chip="${chipText.trim()}"`);
     R.record('Styles', `${styleNames[idx]} → canvas re-rendered`, s.hash !== prevHash, `hash ${prevHash}→${s.hash}`);
     prevHash = s.hash;
   }
@@ -934,14 +951,23 @@ try {
     R.record('Copy', '⌘C inside SMILES input left to native copy', !log.some((e) => e.cmd === 'clipboard_copy'), fmtIpc(log) || 'no IPC (correct)');
     await blur();
   }
-  // SMILES submit + study tree
+  // SMILES submit: default inserts (draw_insert_smiles), Replace checkbox calls draw_load_smiles
   {
+    const nIns = await ipcLen();
+    await page.eval(`(() => { const i = document.querySelector('.smiles-form .mono-input'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(i, 'c1ccccc1'); i.dispatchEvent(new Event('input', {bubbles: true})); })()`);
+    await page.clickSelector('.smiles-form button[type=submit]');
+    await settle(300);
+    const logIns = await ipcSince(nIns);
+    R.record('Draw', 'SMILES submit (default) → draw_insert_smiles + scene refetch', logIns.some((e) => e.cmd === 'draw_insert_smiles') && logIns.some((e) => e.cmd === 'draw_get_scene_binary'), fmtIpc(logIns));
+
+    await page.clickSelector('.smiles-form input[type=checkbox]');
+    await settle(100);
     const n = await ipcLen();
     await page.eval(`(() => { const i = document.querySelector('.smiles-form .mono-input'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(i, 'CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O'); i.dispatchEvent(new Event('input', {bubbles: true})); })()`);
     await page.clickSelector('.smiles-form button[type=submit]');
     await settle(300);
     const log = await ipcSince(n);
-    R.record('Draw', 'SMILES submit → draw_load_smiles + scene refetch', log.some((e) => e.cmd === 'draw_load_smiles') && log.some((e) => e.cmd === 'draw_get_scene_binary'), fmtIpc(log));
+    R.record('Draw', 'SMILES submit (Replace checked) → draw_load_smiles + scene refetch', log.some((e) => e.cmd === 'draw_load_smiles') && log.some((e) => e.cmd === 'draw_get_scene_binary'), fmtIpc(log));
   }
   // Panels + palette
   for (const [k, mods, label, sel] of [['\\', Meta, '⌘\\ inspector', '.inspector'], ['B', Shift | Meta, '⇧⌘B study tree', '.study-tree, [aria-label*="tudy"]']]) {
@@ -1133,7 +1159,7 @@ try {
 
     // Load Photoredox C–H template so the artboard behind the AI Drawer screenshot is rich
     await page.eval(`(() => {
-      const btn = Array.from(document.querySelectorAll('.template-list .template-option'))
+      const btn = Array.from(document.querySelectorAll('.study-tree .scheme-chip'))
         .find((b) => /Photoredox/i.test(b.textContent || ''));
       if (btn) btn.click();
     })()`);
@@ -1159,15 +1185,15 @@ try {
       drawerVisible && openLog.some((e) => e.cmd === 'ai_detect_providers'),
       fmtIpc(openLog));
 
-    // 3. Assistant tab: click Quick Action chip -> ai_chat IPC + tool pill + canvas refresh
+    // 3. Assistant tab: click Quick Action chip -> ai_chat_stream IPC + streaming tool pill + canvas refresh
     const nChat = await ipcLen();
     const clickedChip = await page.clickSelector('.ai-quick-actions .ai-chip');
-    await settle(380);
+    await settle(480);
     const chatLog = await ipcSince(nChat);
-    const chatHit = chatLog.find((e) => e.cmd === 'ai_chat');
+    const chatHit = chatLog.find((e) => e.cmd === 'ai_chat_stream');
     const toolPill = await page.eval(`document.querySelector('.ai-tool-pill')?.textContent?.trim() || ''`);
     const refreshed = chatLog.some((e) => e.cmd === 'draw_get_scene_binary');
-    R.record('v0.2 AI/MCP', 'Assistant quick action chip → ai_chat + tool pill + canvas refresh',
+    R.record('v0.2 AI/MCP', 'Assistant quick action chip → ai_chat_stream + tool pill + canvas refresh',
       clickedChip && !!chatHit && /build_reaction_scheme/.test(toolPill) && refreshed,
       `pill="${toolPill}" · ${fmtIpc(chatLog)}`);
 
@@ -1439,6 +1465,584 @@ try {
   }
 
   // =============================================================================
+  // 6d. v0.3 Features: Zoom HUD, Palette nav, Context Menu, Mini-Toolbar, Fishhook/Minus/Textarea,
+  //     Export Options Modal, Spectra Multiplets/Ref/Experimental, Real Assign Split View,
+  //     AI Streaming/Cancel/Test/Models, Offline Guide Book Modal
+  // =============================================================================
+  {
+    page = await freshPage();
+    page.phase = 'v0.3-features';
+
+    // 1. Zoom HUD + real fitCamera() rescaling + ⌘0 / ⌥⌘0
+    const z0 = await page.eval(`document.querySelector('.zoom-hud-pct')?.textContent?.trim() || ''`);
+    await page.clickSelector('.zoom-hud button[aria-label="Zoom in"]');
+    await settle(160);
+    const zIn = await page.eval(`document.querySelector('.zoom-hud-pct')?.textContent?.trim() || ''`);
+    await page.clickSelector('.zoom-hud-pct');
+    await settle(120);
+    const presetClicked = await page.eval(`(() => {
+      const b = Array.from(document.querySelectorAll('.zoom-hud-popover button')).find(el => /200%/.test(el.textContent || ''));
+      if (!b) return false; b.click(); return true;
+    })()`);
+    await settle(160);
+    const z200 = await page.eval(`document.querySelector('.zoom-hud-pct')?.textContent?.trim() || ''`);
+    await page.clickSelector('.zoom-hud-fit');
+    await settle(200);
+    const zFit = await page.eval(`document.querySelector('.zoom-hud-pct')?.textContent?.trim() || ''`);
+    R.record('v0.3 Zoom', 'Zoom HUD (+, 200% preset, Fit) rescales camera',
+      z0 === '100%' && zIn !== z0 && presetClicked && z200 === '200%' && zFit !== '200%',
+      `start=${z0} in=${zIn} preset=${z200} fit=${zFit}`);
+
+    // 2. Command Palette: no self-referential top entry, native symbols, ↑/↓ keyboard nav, hover-action search
+    await parkMouse();
+    await blur();
+    await page.key('k', { modifiers: Meta });
+    await settle(180);
+    const palInit = await page.eval(`({
+      firstText: document.querySelector('.palette-row')?.textContent || '',
+      hasSelf: Array.from(document.querySelectorAll('.palette-row')).some(r => /Open Command Palette/i.test(r.textContent || '')),
+      hasSymbol: Array.from(document.querySelectorAll('.palette-row kbd')).some(k => /[⌘⇧⌥]/.test(k.textContent || '')),
+    })`);
+    await page.key('ArrowDown');
+    await settle(80);
+    const secondActive = await page.eval(`document.querySelectorAll('.palette-row')[1]?.classList.contains('is-active') === true`);
+    await page.eval(`(() => {
+      const i = document.querySelector('.palette-input');
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      set.call(i, 'nitrogen');
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await settle(120);
+    const nitrogenMatch = await page.eval(`document.querySelector('.palette-row')?.textContent || ''`);
+    await page.key('Escape');
+    await settle(140);
+    R.record('v0.3 Palette', 'Command palette omits self-entry, uses native ⌘/⇧ symbols, supports ↑/↓ & hover-action search',
+      !palInit.hasSelf && palInit.hasSymbol && secondActive && /Nitrogen/i.test(nitrogenMatch),
+      `hasSelf=${palInit.hasSelf} symbol=${palInit.hasSymbol} downActive=${secondActive} query="${nitrogenMatch.slice(0, 50)}"`);
+
+    // 3. Human-readable hover badge (no raw "atom: a_3") + Right-click Context Menu on atom + Floating Mini-Toolbar
+    const calV3 = await calibrateDraw();
+    const geomV3 = await page.eval('window.__mockState.lastGeom');
+    if (calV3 && geomV3?.atoms?.a_3) {
+      const pt = calV3.toScreen(geomV3.atoms.a_3);
+      await page.mouse('mouseMoved', pt[0], pt[1]);
+      await settle(100);
+      const rawText = await page.eval(`document.querySelector('.status-bar .status-badge')?.textContent?.trim() || ''`);
+      R.record('v0.3 Hover', 'StatusBar shows human-readable atom hint (never raw "atom: a_3")',
+        rawText.length > 0 && !/atom:\s*a_/i.test(rawText), rawText);
+
+      // Right-click context menu on atom a_3 -> click "N"
+      const nCtx = await ipcLen();
+      await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt[0], y: pt[1], button: 'right', clickCount: 1 });
+      await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt[0], y: pt[1], button: 'right', clickCount: 1 });
+      await settle(180);
+      const ctxOpen = await page.eval(`!!document.querySelector('.canvas-context-menu')`);
+      const clickedN = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.canvas-context-menu .ctx-chip-btn')).find(el => /^N/.test(el.textContent?.trim() || ''));
+        if (!b) return false; b.click(); return true;
+      })()`);
+      await settle(240);
+      const ctxLog = await ipcSince(nCtx);
+      R.record('v0.3 ContextMenu', 'Right-click atom opens context menu & clicking N dispatches atom.set_element.N',
+        ctxOpen && clickedN && ctxLog.some((e) => e.cmd === 'draw_apply_action' && e.args?.action === 'atom.set_element.N'),
+        `open=${ctxOpen} clickedN=${clickedN} · ${fmtIpc(ctxLog)}`);
+    }
+
+    // Floating Mini-Toolbar on selection (⌘A) + Flip Selection
+    await parkMouse();
+    await blur();
+    await page.key('a', { modifiers: Meta });
+    await settle(220);
+    const miniVisible = await page.eval(`!!document.querySelector('.selection-mini-toolbar')`);
+    const delText = await page.eval(`Array.from(document.querySelectorAll('.inspector button')).find(b => /Delete selection/.test(b.textContent || ''))?.textContent?.trim() || ''`);
+    const nFlip = await ipcLen();
+    const clickedFlip = await page.eval(`(() => {
+      const b = Array.from(document.querySelectorAll('.selection-mini-toolbar button')).find(el => el.textContent?.trim() === 'Flip');
+      if (!b) return false; b.click(); return true;
+    })()`);
+    await settle(240);
+    const flipLog = await ipcSince(nFlip);
+    R.record('v0.3 Selection', 'Selection reveals Floating Mini-Toolbar, atom-only Delete count & Flip dispatches flip_selection',
+      miniVisible && /atoms\)/.test(delText) && clickedFlip && flipLog.some((e) => e.cmd === 'draw_apply_edit' && e.args?.op?.op === 'flip_selection'),
+      `mini=${miniVisible} del="${delText}" · ${fmtIpc(flipLog)}`);
+    await page.key('Escape');
+    await settle(120);
+
+    // 4. Fishhook arrow, Resonance arrow, Minus stamp, and multi-line condition <textarea>
+    await page.key('e');
+    await settle(140);
+    const arrowOpts = await page.eval(`window.__e2e.text('.tool-options button')`);
+    const hasFishRes = arrowOpts.includes('Fishhook') && arrowOpts.includes('Resonance');
+    await page.eval(`Array.from(document.querySelectorAll('.tool-options button')).find(b => b.textContent?.trim() === 'Fishhook')?.click()`);
+    await settle(120);
+    const stageR = await page.eval(`window.__e2e.rect('.viewport-stage')`);
+    const nFish = await ipcLen();
+    await page.drag(stageR.x + 120, stageR.y + 120, stageR.x + 240, stageR.y + 120, 8);
+    await settle(260);
+    const fishLog = await ipcSince(nFish);
+    const fishOp = fishLog.find((e) => e.cmd === 'draw_apply_edit' && e.args?.op?.op === 'add_arrow' && e.args?.op?.kind === 'curved_fishhook');
+    const styleHasTextarea = await page.eval(`document.querySelectorAll('.inspector .style-panel textarea').length >= 2`);
+    await page.key('E', { modifiers: Shift });
+    await settle(140);
+    const stampOpts = await page.eval(`window.__e2e.text('.tool-options button')`);
+    R.record('v0.3 SchemeTools', 'Fishhook & Resonance arrows, Minus stamp, and multi-line condition <textarea>',
+      hasFishRes && !!fishOp && styleHasTextarea && stampOpts.includes('−'),
+      `arrows=${arrowOpts.join(',')} fish=${!!fishOp} textarea=${styleHasTextarea} stamps=${stampOpts.join(',')}`);
+
+    // 5. Export Options Modal (⇧⌘E) + export_structure_with_options + FigSmith handoff
+    await parkMouse();
+    await blur();
+    await page.key('E', { modifiers: Shift | Meta });
+    await settle(220);
+    const expOpen = await page.eval(`!!document.querySelector('.export-dialog')`);
+    const nExp = await ipcLen();
+    await page.eval(`Array.from(document.querySelectorAll('.export-dialog button')).find(b => /Export SVG/.test(b.textContent || ''))?.click()`);
+    await settle(240);
+    const expLog = await ipcSince(nExp);
+    R.record('v0.3 Export', '⇧⌘E opens Export Options modal & dispatches export_structure_with_options',
+      expOpen && expLog.some((e) => e.cmd === 'export_structure_with_options'),
+      `open=${expOpen} · ${fmtIpc(expLog)}`);
+
+    // 6. Spectra: Auto-Pick multiplets, real active EM/ZF display, Manual Ref, Copy Experimental
+    await page.key('2', { modifiers: Meta });
+    await settle(380);
+    const emText = await page.eval(`Array.from(document.querySelectorAll('.inspector .recipe-step-detail')).map(e => e.textContent).join(' | ')`);
+    const nMult = await ipcLen();
+    await page.eval(`Array.from(document.querySelectorAll('.spectra-pill-bar button')).find(b => /Auto-Pick/.test(b.textContent || ''))?.click()`);
+    await settle(280);
+    const multLog = await ipcSince(nMult);
+    const multCall = multLog.find((e) => e.cmd === 'spectra_analyze_multiplets');
+    const multRows = await page.eval(`document.querySelectorAll('.inspector .multiplet-row').length`);
+    const nExpDraft = await ipcLen();
+    await page.eval(`Array.from(document.querySelectorAll('.inspector button')).find(b => /Copy Experimental/.test(b.textContent || ''))?.click()`);
+    await settle(240);
+    const expDraftLog = await ipcSince(nExpDraft);
+    const expDraftCall = expDraftLog.find((e) => e.cmd === 'spectra_draft_experimental');
+    // Manual Reference popover
+    await page.eval(`Array.from(document.querySelectorAll('.spectra-pill-bar button')).find(b => /^R\\s*Ref$/.test(b.textContent?.trim() || ''))?.click()`);
+    await settle(140);
+    const spR = await page.eval(`window.__e2e.rect('.viewport-canvas')`);
+    await page.click(spR.x + spR.w * 0.42, spR.y + spR.h * 0.5);
+    await settle(160);
+    const refPopState = await page.eval(`(() => {
+      const pop = document.querySelector('.spectra-inline-popover');
+      if (!pop) return null;
+      const title = pop.querySelector('.popover-section-title');
+      const inp = pop.querySelector('input');
+      return {
+        open: true,
+        textTransform: title ? getComputedStyle(title).textTransform : '',
+        titleText: title?.textContent?.trim() || '',
+        draftVal: inp?.value || '',
+      };
+    })()`);
+    const nRef = await ipcLen();
+    await page.eval(`document.querySelector('.spectra-inline-popover button[type="submit"]')?.click()`);
+    await settle(240);
+    const refLog = await ipcSince(nRef);
+    R.record('v0.3 Spectra', 'Auto-Pick multiplets (expectedTotalH + assign refresh), real EM (0.35 Hz), Manual Ref (δ lowercase) & native Copy Experimental',
+      /0\.35 Hz/.test(emText) &&
+      !!multCall &&
+      multCall.args?.expectedTotalH === 8 &&
+      multLog.some((e) => e.cmd === 'assign_list_links') &&
+      multRows >= 5 &&
+      !!expDraftCall &&
+      expDraftCall.args?.copyToClipboard === true &&
+      !!refPopState?.open &&
+      refPopState.textTransform === 'none' &&
+      /Reference δ/.test(refPopState.titleText) &&
+      refLog.some((e) => e.cmd === 'spectra_update_recipe' && typeof e.args?.req?.manual_shift_delta_ppm === 'number') &&
+      refLog.some((e) => e.cmd === 'spectra_get_multiplets'),
+      `rows=${multRows} expectedH=${multCall?.args?.expectedTotalH} copyNative=${expDraftCall?.args?.copyToClipboard} refTx=${refPopState?.textTransform}`);
+
+    // 7. Real ⌘3 Assign split view: arm multiplet + click atom -> assign_create_link + table row
+    await page.key('3', { modifiers: Meta });
+    await settle(340);
+    const assignSplit = await page.eval(`({
+      canvases: document.querySelectorAll('.assign-workbench canvas').length,
+      hBadge: document.querySelector('.assign-h-badge')?.textContent?.trim() || '',
+      chips: document.querySelectorAll('.assign-m-chip').length,
+    })`);
+    // Arm M2 chip
+    await page.eval(`document.querySelector('.assign-m-chip')?.click()`);
+    await settle(160);
+    // Click an atom on the left Assign DrawCanvas
+    const leftRect = await page.eval(`window.__e2e.rect('.assign-pane-left .viewport-canvas')`);
+    const nLink = await ipcLen();
+    let linked = false;
+    for (const [fx, fy] of [[0.5, 0.5], [0.45, 0.45], [0.55, 0.5], [0.48, 0.52], [0.52, 0.42]]) {
+      await page.click(leftRect.x + leftRect.w * fx, leftRect.y + leftRect.h * fy);
+      await settle(160);
+      const curLog = await ipcSince(nLink);
+      if (curLog.some((e) => e.cmd === 'assign_create_link')) {
+        linked = true;
+        break;
+      }
+    }
+    const assignRows = await page.eval(`document.querySelectorAll('.assign-table tbody tr').length`);
+    R.record('v0.3 Assign', 'Real ⌘3 Assign split view creates & displays atom↔multiplet link',
+      assignSplit.canvases === 2 && /Σ n_H/.test(assignSplit.hBadge) && assignSplit.chips >= 5 && linked && assignRows >= 1,
+      `canvases=${assignSplit.canvases} badge="${assignSplit.hBadge}" linked=${linked} rows=${assignRows}`);
+
+    // 8. AI Streaming + Stop/Cancel (preserves assistant bubble, not red error) + Test Connection + Live Model Picker
+    await page.key('1', { modifiers: Meta });
+    await settle(200);
+    await page.key('I', { modifiers: Shift | Meta });
+    await settle(260);
+    // Click Quick Action then immediately click Stop to test ai_chat_cancel
+    const nCancel = await ipcLen();
+    await page.clickSelector('.ai-quick-actions .ai-chip');
+    await settle(35);
+    const stopClicked = await page.eval(`(() => {
+      const b = document.querySelector('.ai-stop-btn');
+      if (!b) return false; b.click(); return true;
+    })()`);
+    await settle(220);
+    const cancelLog = await ipcSince(nCancel);
+    const cancelUi = await page.eval(`({
+      errorCount: document.querySelectorAll('.ai-msg-error').length,
+      lastAssist: Array.from(document.querySelectorAll('.ai-msg-assistant .ai-msg-body')).at(-1)?.textContent?.trim() || '',
+    })`);
+    // Switch to Providers tab -> Test Connection & Live Model Picker
+    await page.eval(`Array.from(document.querySelectorAll('.ai-tabs .ai-tab')).find(b => /Providers/i.test(b.textContent || ''))?.click()`);
+    await settle(220);
+    const nConn = await ipcLen();
+    await page.eval(`Array.from(document.querySelectorAll('.ai-providers button')).find(b => /Test Connection/i.test(b.textContent || ''))?.click()`);
+    await settle(220);
+    const connLog = await ipcSince(nConn);
+    const connOk = await page.eval(`!!document.querySelector('.ai-conn-pill.is-ok')`);
+    const modelOpts = await page.eval(`document.querySelectorAll('select[aria-label="Live AI model picker"] option').length`);
+    await page.key('Escape');
+    await settle(160);
+    R.record('v0.3 AI', 'AI stream cancel (Stop preserves assistant text with stopped suffix, 0 error bubbles), Test Connection pill & Live Model Picker',
+      stopClicked &&
+      cancelLog.some((e) => e.cmd === 'ai_chat_cancel') &&
+      cancelUi.errorCount === 0 &&
+      /\(stopped\)/.test(cancelUi.lastAssist) &&
+      connLog.some((e) => e.cmd === 'ai_test_connection') &&
+      connOk &&
+      modelOpts >= 4,
+      `stop=${stopClicked} errs=${cancelUi.errorCount} last="${cancelUi.lastAssist}" connOk=${connOk} models=${modelOpts - 1}`);
+
+    // 8b. P4 Polish checks: 13C hides proton integral controls, Assign Esc disarm + Full button + preserves mode on compound switch, Export PDF disables text toggle
+    await page.key('2', { modifiers: Meta });
+    await settle(260);
+    await page.eval(`(() => {
+      const s = document.querySelector('select[aria-label^="Quick-load"]');
+      if (!s) return false;
+      const opt = Array.from(s.options).find(o => /13C/.test(o.value));
+      if (!opt) return false;
+      const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      set.call(s, opt.value);
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    await settle(300);
+    const c13SpectraUi = await page.eval(`({
+      hasSigmaHInput: !!document.querySelector('.inspector .tiny-h-input'),
+      hasHCalBtn: Array.from(document.querySelectorAll('.inspector .multiplet-controls .mini-link-btn')).some(b => /H|—/.test(b.textContent || '')),
+    })`);
+    await page.key('3', { modifiers: Meta });
+    await settle(260);
+    const c13AssignUi = await page.eval(`({
+      badge: document.querySelector('.assign-h-badge')?.textContent?.trim() || '',
+      hasFullBtn: Array.from(document.querySelectorAll('.assign-pane-right .mini-link-btn')).some(b => b.textContent?.trim() === 'Full'),
+    })`);
+    // Arm chip, press Esc -> disarms
+    await page.eval(`document.querySelector('.assign-m-chip')?.click()`);
+    await settle(120);
+    const armedBeforeEsc = await page.eval(`!!document.querySelector('.assign-armed-pill')`);
+    await page.key('Escape');
+    await settle(120);
+    const armedAfterEsc = await page.eval(`!!document.querySelector('.assign-armed-pill')`);
+    // Create a second compound via mock, then switch compounds while in Assign mode -> stays in Assign mode
+    await page.eval(`window.__TAURI_INTERNALS__.invoke('compound_new', {})`);
+    await page.key('3', { modifiers: Meta });
+    await settle(200);
+    await page.eval(`(() => {
+      const btn = Array.from(document.querySelectorAll('.study-tree button')).find(b => /Acetylsalicylic|1a/i.test(b.textContent || ''));
+      if (btn) btn.click();
+    })()`);
+    await settle(240);
+    const modeAfterSwitch = await activeModeText();
+    // ExportOptionsModal disables text mode toggle when PDF is selected
+    await page.key('E', { modifiers: Shift | Meta });
+    await settle(180);
+    await page.eval(`Array.from(document.querySelectorAll('.export-dialog [role="radio"]')).find(b => /PDF/.test(b.textContent || ''))?.click()`);
+    await settle(120);
+    const pdfTextDisabled = await page.eval(`(() => {
+      const btns = Array.from(document.querySelectorAll('.export-dialog [aria-label="Text rendering mode"] button'));
+      return btns.length === 2 && btns.every(b => b.disabled);
+    })()`);
+    await page.key('Escape');
+    await settle(140);
+    R.record('v0.3 P4', '13C hides proton integral UI, Assign Esc disarm/Full/mode-preservation, PDF disables text toggle',
+      !c13SpectraUi.hasSigmaHInput &&
+      !c13SpectraUi.hasHCalBtn &&
+      /13C · \d+ signal/.test(c13AssignUi.badge) &&
+      c13AssignUi.hasFullBtn &&
+      armedBeforeEsc &&
+      !armedAfterEsc &&
+      /Assign/.test(modeAfterSwitch) &&
+      pdfTextDisabled,
+      `13C_H_in=${c13SpectraUi.hasSigmaHInput} badge="${c13AssignUi.badge}" full=${c13AssignUi.hasFullBtn} esc=${armedBeforeEsc}->${armedAfterEsc} mode="${modeAfterSwitch}" pdfDis=${pdfTextDisabled}`);
+
+    // 9. Offline Guide Book modal opens on `?`, syncs theme, and closes on Esc even when iframe is focused
+    await parkMouse();
+    await blur();
+    await page.key('?', { modifiers: Shift });
+    await settle(320);
+    const guideOpen = await page.eval(`document.querySelector('.guide-dialog iframe')?.getAttribute('src') || ''`);
+    const iframeFocused = await page.eval(`(() => {
+      const f = document.querySelector('.guide-dialog iframe');
+      if (!f || !f.contentWindow) return false;
+      f.focus();
+      f.contentWindow.focus();
+      const inp = f.contentDocument?.getElementById('guide-search');
+      if (inp) inp.focus();
+      return document.activeElement === f;
+    })()`);
+    await settle(100);
+    await page.key('Escape');
+    await settle(180);
+    const guideClosed = !(await page.eval(`!!document.querySelector('.guide-dialog')`));
+    R.record('v0.3 Guide', '? opens offline Guide Book modal (/guide/index.html) & Esc closes when iframe focused',
+      guideOpen === '/guide/index.html' && iframeFocused && guideClosed,
+      `src="${guideOpen}" iframeFocused=${iframeFocused} closed=${guideClosed}`);
+
+    // 10. R4-UI visual/layout assertions: Mini-toolbar vs rotation knob, 960×640 bounds, Context Menu clamp, Assign auto-fit
+    await page.key('1', { modifiers: Meta });
+    await settle(200);
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 960, height: 640, deviceScaleFactor: 1, mobile: false });
+    await settle(260);
+
+    // 10a. Floating Mini-Toolbar does NOT cover rotation knob & stays inside canvas bounds at 960×640
+    await parkMouse();
+    await blur();
+    await page.key('a', { modifiers: Meta });
+    await settle(260);
+    const miniGeom960 = await page.eval(`(() => {
+      const stage = document.querySelector('.viewport-stage')?.getBoundingClientRect();
+      const bar = document.querySelector('.selection-mini-toolbar')?.getBoundingClientRect();
+      const canvas = document.querySelector('.viewport-canvas');
+      if (!stage || !bar || !canvas) return null;
+      const rotTopLocal = Number(canvas.dataset.rotKnobTop);
+      const barTopLocal = bar.top - stage.top;
+      const barBottomLocal = bar.bottom - stage.top;
+      const clearsKnob = !Number.isFinite(rotTopLocal) || barBottomLocal <= rotTopLocal - 1 || barTopLocal >= rotTopLocal + 24;
+      const insideBounds =
+        bar.left >= stage.left - 1 &&
+        bar.right <= stage.right + 1 &&
+        bar.top >= stage.top - 1 &&
+        bar.bottom <= stage.bottom + 1;
+      return {
+        clearsKnob,
+        insideBounds,
+        rotTopLocal: Math.round(rotTopLocal),
+        barTopLocal: Math.round(barTopLocal),
+        barBottomLocal: Math.round(barBottomLocal),
+        barW: Math.round(bar.width),
+        stageW: Math.round(stage.width),
+      };
+    })()`);
+    R.record('v0.3 R4-UI', '960×640: Floating Mini-Toolbar clears rotation knob & stays inside canvas bounds',
+      !!miniGeom960 && miniGeom960.clearsKnob && miniGeom960.insideBounds,
+      miniGeom960 ? JSON.stringify(miniGeom960) : 'missing mini-toolbar or stage');
+    await page.key('Escape');
+    await settle(120);
+
+    // 10b. Right-click atom context menu stays inside stage bounds at 960×640
+    const cal960 = await calibrateDraw();
+    const geom960 = await page.eval('window.__mockState.lastGeom');
+    if (cal960 && geom960?.atoms?.a_3) {
+      const pt960 = cal960.toScreen(geom960.atoms.a_3);
+      await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt960[0], y: pt960[1], button: 'right', clickCount: 1 });
+      await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt960[0], y: pt960[1], button: 'right', clickCount: 1 });
+      await settle(220);
+      const ctxBounds = await page.eval(`(() => {
+        const stage = document.querySelector('.viewport-stage')?.getBoundingClientRect();
+        const menu = document.querySelector('.canvas-context-menu')?.getBoundingClientRect();
+        if (!stage || !menu) return null;
+        return {
+          inside:
+            menu.left >= stage.left - 1 &&
+            menu.right <= stage.right + 1 &&
+            menu.top >= stage.top - 1 &&
+            menu.bottom <= stage.bottom + 1,
+          menu: { l: Math.round(menu.left - stage.left), r: Math.round(menu.right - stage.left), t: Math.round(menu.top - stage.top), b: Math.round(menu.bottom - stage.top) },
+          stage: { w: Math.round(stage.width), h: Math.round(stage.height) },
+        };
+      })()`);
+      R.record('v0.3 R4-UI', '960×640: Right-click atom context menu clamped inside stage bounds',
+        !!ctxBounds?.inside, ctxBounds ? JSON.stringify(ctxBounds) : 'missing context menu');
+      await page.click(cal960.rect.x + 12, cal960.rect.y + 12);
+      await settle(120);
+    } else {
+      R.record('v0.3 R4-UI', '960×640: Right-click atom context menu clamped inside stage bounds', false, 'could not calibrate 960×640 Draw canvas');
+    }
+
+    // 10c. Spectra header bar clearance at 960×640 (padTop clears wrapped badge bar)
+    await page.key('2', { modifiers: Meta });
+    await settle(300);
+    const spHeader960 = await page.eval(`(() => {
+      const stage = document.querySelector('.viewport-stage')?.getBoundingClientRect();
+      const bar = document.querySelector('.spectra-badge-bar')?.getBoundingClientRect();
+      const canvas = document.querySelector('.viewport-canvas');
+      if (!stage || !bar || !canvas) return null;
+      const padTop = Number(canvas.dataset.padTop);
+      const barBottomLocal = bar.bottom - stage.top;
+      return {
+        ok: Number.isFinite(padTop) && padTop >= barBottomLocal,
+        padTop: Math.round(padTop),
+        barBottomLocal: Math.round(barBottomLocal),
+      };
+    })()`);
+    R.record('v0.3 R4-UI', '960×640: Spectra padTop dynamically clears wrapped header badge bar',
+      !!spHeader960?.ok, spHeader960 ? JSON.stringify(spHeader960) : 'missing spectra elements');
+
+    // 10d. AssignWorkbench renders cleanly without clipping at 960×640
+    await page.key('3', { modifiers: Meta });
+    await settle(320);
+    const assign960 = await page.eval(`(() => {
+      const wb = document.querySelector('.assign-workbench')?.getBoundingClientRect();
+      const leftPane = document.querySelector('.assign-pane-left .viewport-stage')?.getBoundingClientRect();
+      const leftCanvas = document.querySelector('.assign-pane-left .viewport-canvas');
+      const rightPane = document.querySelector('.assign-pane-right .viewport-stage')?.getBoundingClientRect();
+      if (!wb || !leftPane || !leftCanvas || !rightPane) return null;
+      const minX = Number(leftCanvas.dataset.sceneMinX);
+      const minY = Number(leftCanvas.dataset.sceneMinY);
+      const maxX = Number(leftCanvas.dataset.sceneMaxX);
+      const maxY = Number(leftCanvas.dataset.sceneMaxY);
+      const fitsLeft =
+        Number.isFinite(minX) &&
+        minX >= -2 &&
+        minY >= -2 &&
+        maxX <= leftPane.width + 2 &&
+        maxY <= leftPane.height + 2;
+      const fitsViewport = wb.right <= 961 && wb.bottom <= 641 && leftPane.width > 120 && rightPane.width > 120;
+      return {
+        ok: fitsLeft && fitsViewport,
+        fitsLeft,
+        fitsViewport,
+        scene: { minX, minY, maxX, maxY },
+        leftPane: { w: Math.round(leftPane.width), h: Math.round(leftPane.height) },
+      };
+    })()`);
+    R.record('v0.3 R4-UI', '960×640: AssignWorkbench auto-fits structure & renders without clipping',
+      !!assign960?.ok, assign960 ? JSON.stringify(assign960) : 'missing assign elements');
+
+    // Restore 1440×900 viewport
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await settle(160);
+
+    // =========================================================================
+    // [v0.3 Lint] Live Structure Check, On-Canvas Halos, Print Lock, 1-Click Fix & Ask My AI
+    // =========================================================================
+    page = await freshPage();
+    page.phase = 'v0.3-lint';
+    await parkMouse();
+    await settle(220);
+
+    // 1. Default Aspirin shows "✓ Valid" in StatusBar and 0 warnings in Inspector
+    const lintInit = await page.eval(`({
+      pill: document.querySelector('.status-lint-pill')?.textContent?.trim() || '',
+      pillCount: Number(document.querySelector('.status-lint-pill')?.getAttribute('data-warning-count') ?? -1),
+      inspCount: Number(document.querySelector('.structure-check-section')?.getAttribute('data-warning-count') ?? -1),
+      inspText: document.querySelector('.structure-check-section')?.textContent?.trim() || '',
+    })`);
+    R.record('v0.3 Lint', 'Default Aspirin shows ✓ Valid in StatusBar and 0 warnings in Inspector',
+      lintInit.pill === '✓ Valid' && lintInit.pillCount === 0 && lintInit.inspCount === 0 && /No valence or stereo issues/.test(lintInit.inspText),
+      `pill="${lintInit.pill}" inspCount=${lintInit.inspCount}`);
+
+    // 2. Hover double bond b_8 and press 'w' (wedge on double/sp² bond) -> live warning + Inspector card + visible halo
+    const calLint = await calibrateDraw();
+    const geomLint = await page.eval('window.__mockState.lastGeom');
+    await parkMouse();
+    await settle(140);
+    const preLintCanvas = await stats();
+    let molBoxLint = null;
+    if (calLint && geomLint?.atoms) {
+      const pts = Object.values(geomLint.atoms).map((w) => calLint.toScreen(w));
+      const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+      molBoxLint = { x: Math.min(...xs) - 44, y: Math.min(...ys) - 44, w: Math.max(...xs) - Math.min(...xs) + 88, h: Math.max(...ys) - Math.min(...ys) + 88 };
+    }
+    if (calLint && geomLint?.bonds?.b_8) {
+      const bPt = calLint.toScreen(geomLint.bonds.b_8);
+      await page.mouse('mouseMoved', bPt[0], bPt[1]);
+      await settle(100);
+      await page.key('w');
+      await settle(260);
+    }
+    await parkMouse();
+    await settle(160);
+    const afterBadCanvas = await stats();
+    const lintFlagged = await page.eval(`({
+      pill: document.querySelector('.status-lint-pill')?.textContent?.trim() || '',
+      pillCount: Number(document.querySelector('.status-lint-pill')?.getAttribute('data-warning-count') ?? 0),
+      cards: document.querySelectorAll('.structure-check-section .lint-card').length,
+      cardTitle: document.querySelector('.structure-check-section .lint-card-title')?.textContent?.trim() || '',
+      hasFixBtn: !!document.querySelector('.structure-check-section .lint-fix-btn'),
+      hasAiBtn: !!document.querySelector('.structure-check-section .lint-ai-btn'),
+    })`);
+    R.record('v0.3 Lint', 'Bad stereo wedge on double bond triggers live StatusBar count, Inspector card & canvas halo',
+      lintFlagged.pillCount >= 1 &&
+      /warning|error/i.test(lintFlagged.pill) &&
+      lintFlagged.cards >= 1 &&
+      /Wedge on double/i.test(lintFlagged.cardTitle) &&
+      lintFlagged.hasFixBtn &&
+      lintFlagged.hasAiBtn &&
+      afterBadCanvas.hash !== preLintCanvas.hash,
+      `pill="${lintFlagged.pill}" cards=${lintFlagged.cards} title="${lintFlagged.cardTitle}" canvasChanged=${afterBadCanvas.hash !== preLintCanvas.hash}`);
+
+    // 3. Print Preview Lock hides warning overlays cleanly (0 colored pixels in molecule bbox!)
+    await blur();
+    await page.key('P', { modifiers: Shift | Meta });
+    await settle(260);
+    const printLockLintMol = await stats('.viewport-canvas', molBoxLint);
+    R.record('v0.3 Lint', 'Print Preview Lock hides warning overlays cleanly (0 colored px in molecule bbox)',
+      !!printLockLintMol && printLockLintMol.colored === 0 && printLockLintMol.black > 0,
+      printLockLintMol ? `colored=${printLockLintMol.colored} black=${printLockLintMol.black}` : 'missing molBox');
+    await page.key('P', { modifiers: Shift | Meta });
+    await settle(220);
+
+    // 4. Clicking "Ask My AI" opens AI Drawer (⇧⌘I) and sends grounded structure-review prompt
+    const nAskAi = await ipcLen();
+    await page.clickSelector('.structure-check-section .lint-ai-btn');
+    await settle(340);
+    const askAiLog = await ipcSince(nAskAi);
+    const aiStreamCall = askAiLog.find((e) => e.cmd === 'ai_chat_stream');
+    const sentPrompt = aiStreamCall?.args?.messages?.[aiStreamCall.args.messages.length - 1]?.content || '';
+    const drawerVisible = await page.eval(`!!document.querySelector('.ai-drawer')`);
+    R.record('v0.3 Lint', 'Clicking "Ask My AI" opens AI Drawer & sends grounded SMILES + warning prompt',
+      drawerVisible &&
+      !!aiStreamCall &&
+      /CC\(=O\)Oc1ccccc1C\(=O\)O/.test(sentPrompt) &&
+      /WEDGE_ON_SP2/.test(sentPrompt),
+      `drawer=${drawerVisible} streamed=${!!aiStreamCall} promptLen=${sentPrompt.length}`);
+    await page.key('Escape');
+    await settle(180);
+
+    // 5. Clicking 1-click "Fix" dispatches draw_apply_lint_fix and clears the warning
+    const nFix = await ipcLen();
+    await page.clickSelector('.structure-check-section .lint-fix-btn');
+    await settle(280);
+    const fixLog = await ipcSince(nFix);
+    const afterFix = await page.eval(`({
+      pill: document.querySelector('.status-lint-pill')?.textContent?.trim() || '',
+      pillCount: Number(document.querySelector('.status-lint-pill')?.getAttribute('data-warning-count') ?? -1),
+      inspCount: Number(document.querySelector('.structure-check-section')?.getAttribute('data-warning-count') ?? -1),
+      cards: document.querySelectorAll('.structure-check-section .lint-card').length,
+    })`);
+    R.record('v0.3 Lint', '1-click "Fix" dispatches draw_apply_lint_fix and restores ✓ Valid (0 warnings)',
+      fixLog.some((e) => e.cmd === 'draw_apply_lint_fix') &&
+      afterFix.pill === '✓ Valid' &&
+      afterFix.pillCount === 0 &&
+      afterFix.inspCount === 0 &&
+      afterFix.cards === 0,
+      `pill="${afterFix.pill}" cards=${afterFix.cards} · ${fmtIpc(fixLog)}`);
+  }
+
+  // =============================================================================
   // 7. Dead-button sweep (each visible button on a fresh page)
   // =============================================================================
   if (!QUICK) {
@@ -1461,7 +2065,7 @@ try {
         await settle(600);
         const target = await page.eval(`(() => { const bs = Array.from(document.querySelectorAll('button')).filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
           const b = bs[${i}]; if (!b) return null;
-          if (b.matches('.mode-tab.is-active, .rail-btn.is-active, .style-option.is-active, [aria-pressed="true"]')) return { skip: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48) };
+          if (b.matches('.mode-tab.is-active, .rail-btn.is-active, .style-option.is-active, .choice-btn.is-active, [aria-pressed="true"], [aria-checked="true"]')) return { skip: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48) };
           b.id ||= 'e2e-btn-${i}';
           window.__mut = 0; new MutationObserver(m => { window.__mut += m.filter(x => !(x.target.closest && x.target.closest('.hz-telemetry'))).length; }).observe(document.body, {subtree: true, childList: true, attributes: true, characterData: true});
           window.__ipc0 = window.__ipcLog.length; window.__cv0 = window.__e2e.canvasStats()?.hash;

@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "bondsmith-ai"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chem-layout",
  "chem-model",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "bondsmith-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bondsmith-ai",
  "cc",
@@ -211,6 +211,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "thiserror 2.0.21",
+ "uuid",
  "zip",
 ]
 
@@ -394,7 +395,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chem-clipboard"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -405,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "chem-layout"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chem-model",
  "chem-rdkit-bridge",
@@ -420,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "chem-model"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -433,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "chem-rdkit-bridge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libloading 0.8.9",
  "serde",
@@ -443,12 +444,13 @@ dependencies = [
 
 [[package]]
 name = "chem-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chem-layout",
  "chem-model",
  "crc32fast",
+ "flate2",
  "krilla",
  "resvg",
  "ruzstd",
@@ -2273,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-dsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "num-complex",
@@ -3699,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "spectra-io"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "num-complex",
  "serde",

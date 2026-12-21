@@ -5,7 +5,11 @@ use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
 
 use crate::geom::{Rect, RectF, Vec2, polygon_intersects_rect, segment_rect_distance};
-use crate::text::GlyphOutline;
+use crate::text::{GlyphOutline, PathVerb};
+
+const fn default_line_cap() -> LineCap {
+    LineCap::Round
+}
 
 /// Line cap style matching `apps/desktop/src-tauri/src/ipc_wire.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -121,6 +125,101 @@ pub struct LabelBox {
     pub margin_box: RectF,
 }
 
+/// Semantic category of a logical group in [`DisplayScene::semantic_groups`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticGroupKind {
+    Molecule,
+    Arrow,
+    Shape,
+    Stamp,
+    TextBox,
+}
+
+/// Paint layer for a continuous [`DisplayVectorPath`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorPathLayer {
+    /// Painted behind bonds (callout boxes, header bars, arc brackets, ring fills, badges, radical lobes, block arrows).
+    Backdrop,
+    /// Painted with foreground bonds and arrows (curved arrow shafts, lightbulb, photocat arc, radical dots).
+    Front,
+}
+
+/// Compact continuous vector path primitive carrying optional fill and/or stroke styling
+/// alongside its BSDS tessellation so SVG/PDF exporters emit crisp single `<path>` elements.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DisplayVectorPath {
+    pub layer: VectorPathLayer,
+    /// Owning semantic group ID (e.g., `"mol_1"`, `"arrow_1"`, `"shape_1"`, `"stamp_1"`, `"text_1"`).
+    pub group_id: String,
+    /// Continuous path commands in display space (`pt`, y-down).
+    pub verbs: Vec<PathVerb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_rgba: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_rgba: Option<u32>,
+    #[serde(default)]
+    pub stroke_width_pt: f32,
+    #[serde(default = "default_line_cap")]
+    pub stroke_cap: LineCap,
+    #[serde(default)]
+    pub dashed: bool,
+}
+
+/// Logical semantic group indexing all display primitives belonging to one molecule fragment,
+/// reaction arrow, callout/frame shape, chemistry stamp, or standalone text box.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticGroup {
+    /// Stable SVG-safe identifier (`"mol_1"`, `"arrow_1"`, `"shape_1"`, `"stamp_1"`, `"text_1"`).
+    pub id: String,
+    pub kind: SemanticGroupKind,
+    #[serde(default)]
+    pub backdrop_polygon_indices: Vec<usize>,
+    #[serde(default)]
+    pub backdrop_line_indices: Vec<usize>,
+    #[serde(default)]
+    pub line_indices: Vec<usize>,
+    #[serde(default)]
+    pub polygon_indices: Vec<usize>,
+    #[serde(default)]
+    pub vector_path_indices: Vec<usize>,
+    #[serde(default)]
+    pub glyph_run_indices: Vec<usize>,
+    #[serde(default)]
+    pub glyph_outline_indices: Vec<usize>,
+}
+
+impl SemanticGroup {
+    /// Creates an empty semantic group with the given identifier and kind.
+    #[must_use]
+    pub fn new(id: impl Into<String>, kind: SemanticGroupKind) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            backdrop_polygon_indices: Vec::new(),
+            backdrop_line_indices: Vec::new(),
+            line_indices: Vec::new(),
+            polygon_indices: Vec::new(),
+            vector_path_indices: Vec::new(),
+            glyph_run_indices: Vec::new(),
+            glyph_outline_indices: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if the group references no geometry or text primitives.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.backdrop_polygon_indices.is_empty()
+            && self.backdrop_line_indices.is_empty()
+            && self.line_indices.is_empty()
+            && self.polygon_indices.is_empty()
+            && self.vector_path_indices.is_empty()
+            && self.glyph_run_indices.is_empty()
+            && self.glyph_outline_indices.is_empty()
+    }
+}
+
 /// Complete output of the single authoritative Rust layout compiler (`crates/chem-layout`).
 ///
 /// Paint order (identical in Canvas2D, PDF, SVG and PNG):
@@ -142,6 +241,12 @@ pub struct DisplayScene {
     pub glyph_outlines: Vec<GlyphOutline>,
     pub hit_entries: Vec<HitEntry>,
     pub label_boxes: Vec<LabelBox>,
+    /// Semantic object grouping (`mol_1`, `arrow_<id>`, `shape_<id>`, `stamp_<id>`, `text_<id>`).
+    #[serde(default)]
+    pub semantic_groups: Vec<SemanticGroup>,
+    /// Compact continuous vector paths for curved/rounded primitives (for low-element SVG/PDF).
+    #[serde(default)]
+    pub vector_paths: Vec<DisplayVectorPath>,
 }
 
 impl DisplayScene {

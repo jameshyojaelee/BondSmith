@@ -445,11 +445,9 @@ fn editable_svg_strips_xml_illegal_control_chars_and_emits_semantic_layers() {
     assert!(svg.contains("badctrlok"));
     assert!(svg.contains("lblclean"));
     for id in [
-        "id=\"backdrop-fills\"",
-        "id=\"backdrop-strokes\"",
-        "id=\"bonds\"",
-        "id=\"fills\"",
-        "id=\"glyphs\"",
+        "id=\"shape_1\"",
+        "id=\"mol_1\"",
+        "id=\"text_1\"",
         "stroke-linejoin=\"round\"",
     ] {
         assert!(svg.contains(id), "missing {id} in SVG:\n{svg}");
@@ -476,6 +474,8 @@ fn render_svg_and_pdf_defensively_guard_non_finite_bounds_and_invalid_line_width
         glyph_outlines: Vec::new(),
         hit_entries: Vec::new(),
         label_boxes: Vec::new(),
+        semantic_groups: Vec::new(),
+        vector_paths: Vec::new(),
     };
     assert!(render_svg(&bad_bounds, &empty_scene, &SvgOptions::default()).is_err());
     assert!(render_pdf_1_4(&bad_bounds, &empty_scene).is_err());
@@ -522,6 +522,8 @@ fn render_svg_and_pdf_defensively_guard_non_finite_bounds_and_invalid_line_width
         glyph_outlines: Vec::new(),
         hit_entries: Vec::new(),
         label_boxes: Vec::new(),
+        semantic_groups: Vec::new(),
+        vector_paths: Vec::new(),
     };
     let svg = render_svg(&bad_lines, &empty_scene, &SvgOptions::default())
         .expect("invalid lines skipped in SVG");
@@ -559,6 +561,8 @@ fn png_rasterizer_enforces_pixel_budget_scales_phys_and_rejects_invalid_bounds()
             glyph_outlines: Vec::new(),
             hit_entries: Vec::new(),
             label_boxes: Vec::new(),
+            semantic_groups: Vec::new(),
+            vector_paths: Vec::new(),
         };
         assert!(
             render_png_600dpi(&ds, &empty_scene).is_err(),
@@ -585,6 +589,8 @@ fn png_rasterizer_enforces_pixel_budget_scales_phys_and_rejects_invalid_bounds()
         glyph_outlines: Vec::new(),
         hit_entries: Vec::new(),
         label_boxes: Vec::new(),
+        semantic_groups: Vec::new(),
+        vector_paths: Vec::new(),
     };
     let normal_png = render_png_600dpi(&normal_ds, &empty_scene).expect("normal PNG");
     let (nw, nh) = png_dims(&normal_png);
@@ -606,6 +612,8 @@ fn png_rasterizer_enforces_pixel_budget_scales_phys_and_rejects_invalid_bounds()
         glyph_outlines: Vec::new(),
         hit_entries: Vec::new(),
         label_boxes: Vec::new(),
+        semantic_groups: Vec::new(),
+        vector_paths: Vec::new(),
     };
     let huge_png = render_png_600dpi(&huge_ds, &empty_scene).expect("bounded huge PNG");
     let (hw, hh) = png_dims(&huge_png);
@@ -676,4 +684,119 @@ fn svg_strips_xml_noncharacters_fffe_and_ffff_for_usvg_validity() {
         )
         .unwrap_or_else(|e| panic!("usvg rejected SVG (outline={outline_glyphs}): {e}"));
     }
+}
+
+#[test]
+fn p1_2_ring_fill_paints_before_atom_badge_and_radical_lobe_in_svg() {
+    use chem_model::{AtomBadge, RadicalLobe, RingFill, RingFillId};
+    use chem_render::{SvgOptions, render_svg};
+
+    let mut g = SceneGraph::default();
+    let mut a1 = atom(1, "C", 0.0, 0.0);
+    a1.badge = Some(AtomBadge {
+        radius_pt: 4.5,
+        fill_hex: "#0f766e".to_owned(),
+        stroke_hex: None,
+        label: Some("R".to_owned()),
+        label_color_hex: Some("#ffffff".to_owned()),
+    });
+    let mut a2 = atom(2, "C", 14.4, 0.0);
+    a2.radical_electrons = 1;
+    a2.radical_lobe = Some(RadicalLobe {
+        angle_deg: 60.0,
+        color_hex: "#c81e32".to_owned(),
+        show_electron: true,
+    });
+    let a3 = atom(3, "C", 7.2, 12.47);
+    g.atoms.extend([a1, a2, a3]);
+    g.bonds.extend([
+        bond(1, 1, 2, BondOrder::Single),
+        bond(2, 2, 3, BondOrder::Single),
+        bond(3, 3, 1, BondOrder::Single),
+    ]);
+    g.ring_fills.push(RingFill {
+        id: RingFillId(1),
+        atom_ids: vec![AtomId(1), AtomId(2), AtomId(3)],
+        fill_hex: "#7c3aed".to_owned(),
+        opacity: 0.25,
+    });
+
+    let st = style();
+    let mut fonts = FontRegistry::new();
+    let d = compile_scene(&g, &st, &mut fonts, LayoutOptions::default()).unwrap();
+    let svg = render_svg(&d, &g, &SvgOptions::default()).expect("render svg");
+
+    let mol_start = svg.find("<g id=\"mol_1\">").expect("mol_1 group");
+    let mol_slice = &svg[mol_start..];
+    let ring_fill_pos = mol_slice
+        .find("fill=\"#7c3aed\"")
+        .expect("RingFill polygon");
+    let badge_pos = mol_slice.find("fill=\"#0f766e\"").expect("AtomBadge path");
+    let lobe_pos = mol_slice
+        .find("stroke=\"#c81e32\"")
+        .expect("RadicalLobe path");
+    assert!(
+        ring_fill_pos < badge_pos && ring_fill_pos < lobe_pos,
+        "RingFill must paint BEFORE AtomBadge and RadicalLobe inside mol_1"
+    );
+}
+
+#[test]
+fn p1_5_outline_free_display_scene_rejected_by_pdf_png_and_outlined_svg() {
+    use chem_layout::compile_scene_interactive;
+    use chem_render::{
+        ExportOptions, RenderError, render_pdf_1_4, render_pdf_with_options, render_png_600dpi,
+        render_png_with_options, render_svg_with_options,
+    };
+
+    let mut g = SceneGraph::default();
+    g.atoms.push(atom(1, "C", 0.0, 0.0));
+    g.atoms.push(atom(2, "O", 14.4, 0.0));
+    g.bonds.push(bond(1, 1, 2, BondOrder::Double));
+
+    let st = style();
+    let mut fonts = FontRegistry::new();
+    let interactive = compile_scene_interactive(&g, &st, &mut fonts, LayoutOptions::default())
+        .expect("interactive compile");
+    assert!(!interactive.glyph_runs.is_empty());
+    assert!(interactive.glyph_outlines.is_empty());
+
+    assert!(matches!(
+        render_pdf_1_4(&interactive, &g),
+        Err(RenderError::Pdf(_))
+    ));
+    assert!(matches!(
+        render_pdf_with_options(&interactive, &g, ExportOptions::default()),
+        Err(RenderError::Pdf(_))
+    ));
+    assert!(matches!(
+        render_png_600dpi(&interactive, &g),
+        Err(RenderError::Png(_))
+    ));
+    assert!(matches!(
+        render_png_with_options(&interactive, &g, ExportOptions::default()),
+        Err(RenderError::Png(_))
+    ));
+    assert!(matches!(
+        render_svg_with_options(
+            &interactive,
+            &g,
+            ExportOptions {
+                outline_text: true,
+                ..ExportOptions::default()
+            }
+        ),
+        Err(RenderError::Svg(_))
+    ));
+    // Editable `<text>` SVG still succeeds on an interactive DisplayScene.
+    let editable = render_svg_with_options(
+        &interactive,
+        &g,
+        ExportOptions {
+            outline_text: false,
+            ..ExportOptions::default()
+        },
+    )
+    .expect("editable text SVG should succeed without outlines");
+    assert!(editable.contains("<text "));
 }

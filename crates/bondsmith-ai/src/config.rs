@@ -173,6 +173,8 @@ pub struct AiSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cli_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_cli_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_cli_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_cli_path: Option<String>,
@@ -199,6 +201,7 @@ impl Default for AiSettings {
             ollama_base_url: default_ollama_base_url(),
             ollama_model: default_ollama_model(),
             claude_cli_path: None,
+            claude_cli_model: None,
             codex_cli_path: None,
             gemini_cli_path: None,
             mcp_binary_path: None,
@@ -284,6 +287,7 @@ impl AiSettings {
             gemini_model: self.gemini_model.clone(),
             ollama_base_url: self.ollama_base_url.clone(),
             ollama_model: self.ollama_model.clone(),
+            claude_cli_model: self.claude_cli_model.clone(),
             max_tool_rounds: self.max_tool_rounds,
         }
     }
@@ -302,6 +306,8 @@ pub struct AiSettingsSummary {
     pub gemini_model: String,
     pub ollama_base_url: String,
     pub ollama_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_cli_model: Option<String>,
     pub max_tool_rounds: usize,
 }
 
@@ -333,11 +339,66 @@ pub struct LiveBridgeDiscovery {
     pub discovery_file: Option<PathBuf>,
 }
 
+/// Validates that a Live Bridge URL is strictly a loopback `http://` origin with an explicit
+/// port, no userinfo, root-only path (`""` or `"/"`), and no query or fragment.
+///
+/// Enforced before sending Bearer tokens or `SceneGraph` payloads so non-loopback or spoofed
+/// URLs can never receive local bridge credentials or scene data.
+pub fn validate_loopback_bridge_url(raw: &str) -> Result<reqwest::Url, AiError> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| AiError::Config(format!("invalid live bridge URL `{trimmed}`: {e}")))?;
+    if url.scheme() != "http" {
+        return Err(AiError::Config(format!(
+            "live bridge URL must use `http` scheme, got `{}`",
+            url.scheme()
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AiError::Config(
+            "live bridge URL must not contain userinfo/credentials".to_owned(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| AiError::Config("live bridge URL is missing a host".to_owned()))?;
+    let is_loopback = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "::1" | "[::1]" | "localhost"
+    );
+    if !is_loopback {
+        return Err(AiError::Config(format!(
+            "live bridge URL host `{host}` is not a loopback address"
+        )));
+    }
+    if url.port().is_none() {
+        return Err(AiError::Config(
+            "live bridge URL must specify an explicit port".to_owned(),
+        ));
+    }
+    if !matches!(url.path(), "" | "/") {
+        return Err(AiError::Config(format!(
+            "live bridge URL must not contain a path (`{}`)",
+            url.path()
+        )));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(AiError::Config(
+            "live bridge URL must not contain a query or fragment".to_owned(),
+        ));
+    }
+    Ok(url)
+}
+
 pub(crate) fn url_host_is(raw_url: &str, expected_host: &str) -> bool {
-    reqwest::Url::parse(raw_url.trim())
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(expected_host)))
-        .unwrap_or(false)
+    reqwest::Url::parse(raw_url.trim()).ok().is_some_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port().is_none()
+            && u.host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
+    })
 }
 
 /// Checks whether a local OS process with `pid` is currently alive (without `unsafe` FFI).
@@ -376,10 +437,29 @@ pub fn is_process_alive(pid: u32) -> bool {
             Err(_) => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        match Command::new("tasklist")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let pid_token = format!("\"{pid}\"");
+                stdout.lines().any(|line| {
+                    line.split(',')
+                        .nth(1)
+                        .is_some_and(|col| col.trim() == pid_token)
+                })
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
-        true
+        false
     }
 }
 
@@ -455,8 +535,9 @@ pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), AiError> 
 /// Discovers an active BondSmith desktop live bridge via explicit override, env vars
 /// (`BONDSMITH_BRIDGE_URL` + `BONDSMITH_BRIDGE_TOKEN`), or `live-bridge.json`.
 ///
-/// When loaded from `live-bridge.json`, any recorded `pid` is verified to still be alive
-/// before returning the discovery entry, preventing bearer-token transmission to stale ports.
+/// Every candidate URL is validated via [`validate_loopback_bridge_url`]. When loaded from
+/// `live-bridge.json`, a live `pid` is required (`pid.is_none()` or dead PID is rejected),
+/// preventing bearer-token transmission to stale ports or remote hosts.
 #[must_use]
 pub fn discover_live_bridge(
     url_override: Option<&str>,
@@ -469,6 +550,7 @@ pub fn discover_live_bridge(
         .map(ToOwned::to_owned)
         .or_else(|| non_empty_env("BONDSMITH_BRIDGE_URL"))
     {
+        let validated = validate_loopback_bridge_url(&url).ok()?;
         let token = token_override
             .map(str::trim)
             .filter(|t| !t.is_empty())
@@ -476,7 +558,7 @@ pub fn discover_live_bridge(
             .or_else(|| non_empty_env("BONDSMITH_BRIDGE_TOKEN"))
             .unwrap_or_default();
         return Some(LiveBridgeInfo {
-            url,
+            url: validated.as_str().trim_end_matches('/').to_owned(),
             token: SecretString::new(token),
             pid: None,
         });
@@ -485,10 +567,11 @@ pub fn discover_live_bridge(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_live_bridge_path);
     let raw = fs::read_to_string(path).ok()?;
-    let info = serde_json::from_str::<LiveBridgeInfo>(&raw).ok()?;
-    if let Some(pid) = info.pid
-        && !is_process_alive(pid)
-    {
+    let mut info = serde_json::from_str::<LiveBridgeInfo>(&raw).ok()?;
+    let validated = validate_loopback_bridge_url(&info.url).ok()?;
+    info.url = validated.as_str().trim_end_matches('/').to_owned();
+    let pid = info.pid?;
+    if !is_process_alive(pid) {
         return None;
     }
     Some(info)

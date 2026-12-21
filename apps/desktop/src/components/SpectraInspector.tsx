@@ -1,47 +1,82 @@
 import React, { useState } from "react";
 import type { SpectraState } from "../canvas/SpectraCanvas";
-import type { BrukerExperiment, DevBmrbFixture } from "../ipc/client";
+import {
+  isProtonSpectrum,
+  multipletDisplayLabel,
+  multipletNormalizedH,
+  type BrukerExperiment,
+  type DevBmrbFixture,
+  type ExperimentalStyle,
+  type MultipletDto,
+  type SpectraExportFigureRequest,
+} from "../ipc/client";
+import { useEphemeralIpcTiming } from "../state/ephemeral";
 
 export interface SpectraInspectorProps {
   readonly state: SpectraState;
+  readonly multiplets: readonly MultipletDto[];
   readonly devFixtures: readonly DevBmrbFixture[];
-  readonly lastIpcMs: number;
-  readonly lastPayloadBytes: number;
   readonly onUpdateState: (patch: Partial<SpectraState>) => void;
   readonly onToggleBaseline: (enabled: boolean) => void;
   readonly onAutoPhase: () => void;
   readonly onSolventLockRef: () => void;
+  readonly onAnalyzeMultiplets: (expectedTotalH?: number | null) => void;
+  readonly onDeleteMultiplet: (id: string) => void;
+  readonly onCalibrateIntegral: (id: string, referenceH: number) => void;
+  readonly onCopyExperimental: (style: ExperimentalStyle) => void;
+  readonly onExportFigure: (req: SpectraExportFigureRequest) => void;
   readonly onLoadBrukerFolder: (folderPath: string) => void;
   readonly onPickBrukerFolder: () => void;
   readonly onPickBrukerFile: () => void;
-  /** Every experiment discovered by the last import (sample folder / zip with several expnos). */
   readonly experiments: readonly BrukerExperiment[];
   readonly onSelectExperiment: (exp: BrukerExperiment) => void;
 }
 
-export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
+export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   state,
+  multiplets,
   devFixtures,
-  lastIpcMs,
-  lastPayloadBytes,
   onToggleBaseline,
   onAutoPhase,
   onSolventLockRef,
+  onAnalyzeMultiplets,
+  onDeleteMultiplet,
+  onCalibrateIntegral,
+  onCopyExperimental,
+  onExportFigure,
   onLoadBrukerFolder,
   onPickBrukerFolder,
   onPickBrukerFile,
   experiments,
   onSelectExperiment,
 }) => {
+  const { rustIpcMs, spectraBytes } = useEphemeralIpcTiming();
+  const isProton = isProtonSpectrum(state.nucleus);
   const [folderDraft, setFolderDraft] = useState<string>(
     state.loadedFolder ?? devFixtures[0]?.path ?? "tests/oracle/fixtures/bmrb/bmse000427_1H",
   );
+  const [expectedH, setExpectedH] = useState<string>("");
+  const [expStyle, setExpStyle] = useState<ExperimentalStyle>("acs");
+  const [insetHigh, setInsetHigh] = useState<string>("");
+  const [insetLow, setInsetLow] = useState<string>("");
+  const [exportTransparent, setExportTransparent] = useState<boolean>(true);
+  const [calId, setCalId] = useState<string | null>(null);
+  const [calVal, setCalVal] = useState<string>("1.0");
 
   React.useEffect(() => {
     if (state.loadedFolder) {
       setFolderDraft(state.loadedFolder);
     }
   }, [state.loadedFolder]);
+
+  const parsedInset = (): { insetPpmHigh: number | null; insetPpmLow: number | null } => {
+    const hi = insetHigh.trim() ? Number(insetHigh) : NaN;
+    const lo = insetLow.trim() ? Number(insetLow) : NaN;
+    if (Number.isFinite(hi) && Number.isFinite(lo) && hi > lo) {
+      return { insetPpmHigh: hi, insetPpmLow: lo };
+    }
+    return { insetPpmHigh: null, insetPpmLow: null };
+  };
 
   return (
     <aside className="inspector" aria-label="1D NMR recipe stack inspector">
@@ -123,6 +158,205 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
       </section>
 
       <section className="inspector-section">
+        <div className="panel-section-title">Peaks &amp; Multiplets ({multiplets.length})</div>
+        <div className="multiplet-action-row">
+          {isProton && (
+            <input
+              type="number"
+              min={1}
+              step={1}
+              className="mono-input tiny-h-input"
+              value={expectedH}
+              onChange={(e) => setExpectedH(e.target.value)}
+              placeholder="Σ H"
+              aria-label="Expected total proton count"
+              title="Optional expected total H count for integral normalization"
+            />
+          )}
+          <button
+            type="button"
+            className="primary-btn"
+            style={{ flex: 1 }}
+            onClick={() => {
+              const n = isProton && expectedH.trim() ? Number(expectedH) : null;
+              onAnalyzeMultiplets(n && Number.isFinite(n) && n > 0 ? n : null);
+            }}
+          >
+            Auto-Pick Multiplets
+          </button>
+        </div>
+        {multiplets.length > 0 && (
+          <div className="multiplet-list" role="list" aria-label="Detected multiplets">
+            {multiplets.map((m) => {
+              const displayLabel = multipletDisplayLabel(m);
+              const normH = multipletNormalizedH(m);
+              return (
+              <div key={m.id} className="multiplet-row" role="listitem">
+                <div className="multiplet-main">
+                  <span className="mono multiplet-id">{displayLabel}</span>
+                  <span className="mono">
+                    δ {m.ppm_center.toFixed(2)} ({m.multiplicity}
+                    {m.j_hz.length > 0 ? `, J=${m.j_hz.map((j) => j.toFixed(1)).join(",")}` : ""})
+                  </span>
+                </div>
+                <div className="multiplet-controls">
+                  {isProton &&
+                    (calId === m.id ? (
+                      <form
+                        className="multiplet-cal-inline"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const v = Number(calVal);
+                          if (Number.isFinite(v) && v > 0) onCalibrateIntegral(m.id, v);
+                          setCalId(null);
+                        }}
+                      >
+                        <input
+                          autoFocus
+                          type="number"
+                          step="0.5"
+                          min="0.1"
+                          className="mono-input"
+                          style={{ width: 48, padding: "2px 4px" }}
+                          value={calVal}
+                          onChange={(e) => setCalVal(e.target.value)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === "Escape") setCalId(null);
+                          }}
+                        />
+                        <button type="submit" className="mini-link-btn">
+                          OK
+                        </button>
+                      </form>
+                    ) : (
+                      <button
+                        type="button"
+                        className="mini-link-btn mono"
+                        title="Click to calibrate integral H count"
+                        onClick={() => {
+                          setCalId(m.id);
+                          setCalVal(normH != null ? normH.toFixed(1) : "1.0");
+                        }}
+                      >
+                        {normH != null ? `${normH.toFixed(1)}H` : "—"}
+                      </button>
+                    ))}
+                  <button
+                    type="button"
+                    className="compound-action danger"
+                    aria-label={`Delete ${displayLabel}`}
+                    title="Delete multiplet"
+                    onClick={() => onDeleteMultiplet(m.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="inspector-section">
+        <div className="panel-section-title">Experimental &amp; Figure Export</div>
+        <div className="segmented-choice" role="radiogroup" aria-label="Experimental journal style">
+          {(
+            [
+              ["acs", "ACS"],
+              ["nature", "Nature"],
+              ["rsc", "RSC"],
+            ] as const
+          ).map(([id, lbl]) => (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={expStyle === id}
+              className={`choice-btn ${expStyle === id ? "is-active" : ""}`}
+              onClick={() => setExpStyle(id)}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="secondary-btn wide"
+          style={{ marginTop: 6 }}
+          onClick={() => onCopyExperimental(expStyle)}
+        >
+          Copy Experimental ({expStyle.toUpperCase()})
+        </button>
+
+        <div className="inset-row" style={{ marginTop: 8 }}>
+          <span className="panel-subtitle">Zoom inset (optional ppm)</span>
+          <div className="inset-inputs">
+            <input
+              type="number"
+              step="0.1"
+              className="mono-input"
+              value={insetHigh}
+              onChange={(e) => setInsetHigh(e.target.value)}
+              placeholder="8.5"
+              aria-label="Inset high ppm"
+            />
+            <span className="muted">–</span>
+            <input
+              type="number"
+              step="0.1"
+              className="mono-input"
+              value={insetLow}
+              onChange={(e) => setInsetLow(e.target.value)}
+              placeholder="6.8"
+              aria-label="Inset low ppm"
+            />
+          </div>
+          <label className="inspector-checkbox">
+            <input
+              type="checkbox"
+              checked={exportTransparent}
+              onChange={(e) => setExportTransparent(e.target.checked)}
+            />
+            <span>Transparent background</span>
+          </label>
+        </div>
+        <div className="inspector-row-actions" style={{ marginTop: 6 }}>
+          <button
+            type="button"
+            className="secondary-btn"
+            style={{ flex: 1 }}
+            onClick={() =>
+              onExportFigure({
+                format: "svg",
+                path: null,
+                transparentBg: exportTransparent,
+                ...parsedInset(),
+              })
+            }
+          >
+            Export SVG
+          </button>
+          <button
+            type="button"
+            className="secondary-btn"
+            style={{ flex: 1 }}
+            onClick={() =>
+              onExportFigure({
+                format: "pdf",
+                path: null,
+                transparentBg: exportTransparent,
+                ...parsedInset(),
+              })
+            }
+          >
+            Export PDF
+          </button>
+        </div>
+      </section>
+
+      <section className="inspector-section">
         <div className="panel-section-title">Non-Destructive Recipe Stack</div>
         <ol className="recipe-stack">
           <li className="recipe-step">
@@ -143,7 +377,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
               <span className="recipe-tag">f64 rustfft</span>
             </div>
             <div className="recipe-step-detail">
-              {state.pulprog} · EM 0.30 Hz · 2× ZF · BLAKE3 DAG
+              {state.pulprog} · EM {state.lbHz.toFixed(2)} Hz · {state.zfFactor}× ZF · BLAKE3 DAG
             </div>
           </li>
 
@@ -187,8 +421,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
             </div>
             <div className="recipe-step-detail mono">
               {state.solventRefMatched && state.solventRefPpm != null
-                ? `${state.solventName} → ${state.solventRefPpm.toFixed(2)} ppm (from acqus · Fulmer 2010)`
+                ? `${state.solventName} → ${state.solventRefPpm.toFixed(2)} ppm (Fulmer 2010)`
                 : `${state.solventName} · unreferenced`}
+              {Math.abs(state.manualShiftDeltaPpm) > 1e-4 &&
+                ` · Δ ${state.manualShiftDeltaPpm >= 0 ? "+" : ""}${state.manualShiftDeltaPpm.toFixed(3)} ppm`}
             </div>
           </li>
         </ol>
@@ -204,9 +440,9 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
             {state.ppmLeft.toFixed(2)} → {state.ppmRight.toFixed(2)} ppm
           </dd>
           <dt>Frame Size</dt>
-          <dd className="mono">{(lastPayloadBytes / 1024).toFixed(1)} KB</dd>
+          <dd className="mono">{(spectraBytes / 1024).toFixed(1)} KB</dd>
           <dt>Rust Frame Time</dt>
-          <dd className="mono">{lastIpcMs.toFixed(2)} ms</dd>
+          <dd className="mono">{rustIpcMs.toFixed(2)} ms</dd>
           {state.rawSha256 && (
             <>
               <dt>FID SHA-256</dt>
@@ -217,4 +453,4 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = ({
       </section>
     </aside>
   );
-};
+});

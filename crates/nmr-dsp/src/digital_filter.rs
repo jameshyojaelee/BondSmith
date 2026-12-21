@@ -152,19 +152,31 @@ pub fn remove_digital_filter_convdta(
     }
     let add = skip.saturating_sub(6);
 
-    // Exact nmrglue `proc_base.fsh2(data, phase)`:
-    // fft_positive(exp(+2j * pi * phase * arange(n) / n) * ifft_positive(data))
+    // Split `phase = int_part + frac`. The integer circular shift is exact via `rotate_left`
+    // in O(N) time (avoiding O(N log N) or Bluestein prime-length FFTs), while any non-zero
+    // fractional remainder applies the exact frequency-domain phase ramp
+    // `fft_positive(exp(+2j * pi * frac * arange(n) / n) * ifft_positive(data))`.
     let mut buf = fid.to_vec();
-    ifftshift(&mut buf);
-    fft.forward(&mut buf);
-    let inv_n = 1.0 / n as f64;
-    let factor = 2.0 * PI * phase * inv_n;
-    for (k, z) in buf.iter_mut().enumerate() {
-        let rot = Complex64::from_polar(inv_n, factor * k as f64);
-        *z *= rot;
+    let int_part = phase.round();
+    let frac = phase - int_part;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let shift = (int_part.max(0.0) as usize) % n;
+    if shift != 0 {
+        buf.rotate_left(shift);
     }
-    fft.inverse_unnormalized(&mut buf);
-    fftshift(&mut buf);
+
+    if frac.abs() > 1e-12 {
+        ifftshift(&mut buf);
+        fft.forward(&mut buf);
+        let inv_n = 1.0 / n as f64;
+        let factor = 2.0 * PI * frac * inv_n;
+        for (k, z) in buf.iter_mut().enumerate() {
+            let rot = Complex64::from_polar(inv_n, factor * k as f64);
+            *z *= rot;
+        }
+        fft.inverse_unnormalized(&mut buf);
+        fftshift(&mut buf);
+    }
 
     // Fold reversed tail onto head and truncate `skip` points.
     for i in 0..add {
@@ -218,5 +230,76 @@ mod tests {
         assert!(!dec.baseopt_already_shifted);
         assert_eq!(dec.impulse_peak_idx, 76);
         assert!((dec.effective_grpdly - 76.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn prime_length_integer_convdta_matches_fft_fsh2_and_is_dramatically_faster() {
+        use std::time::Instant;
+
+        // Prime FID length matching real BMRB bmse000001_1H (9739 complex points).
+        let n = 9739usize;
+        let grpdly = 67.986_206_054_687_5_f64;
+        let fid: Vec<Complex64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / 6000.0;
+                Complex64::from_polar((-2.0 * t).exp(), 2.0 * PI * 750.0 * t)
+            })
+            .collect();
+
+        let mut fft = FftCache::new();
+        let fast = remove_digital_filter_convdta(&fid, grpdly, true, &mut fft);
+
+        // Reference full-FFT `fsh2` for exact parity and timing comparison.
+        let reference_fft_convdta = |data: &[Complex64], phase: f64, cache: &mut FftCache| {
+            let len = data.len();
+            let skip = (phase + 2.0).floor() as usize;
+            let add = skip.saturating_sub(6);
+            let mut buf = data.to_vec();
+            ifftshift(&mut buf);
+            cache.forward(&mut buf);
+            let inv_n = 1.0 / len as f64;
+            let factor = 2.0 * PI * phase * inv_n;
+            for (k, z) in buf.iter_mut().enumerate() {
+                *z *= Complex64::from_polar(inv_n, factor * k as f64);
+            }
+            cache.inverse_unnormalized(&mut buf);
+            fftshift(&mut buf);
+            for i in 0..add {
+                let tail = buf[len - 1 - i];
+                buf[i] += tail;
+            }
+            buf.truncate(len - skip);
+            buf
+        };
+
+        let ref_out = reference_fft_convdta(&fid, grpdly.floor(), &mut fft);
+        assert_eq!(fast.len(), ref_out.len());
+        let diff_l2 = fast
+            .iter()
+            .zip(&ref_out)
+            .map(|(a, b)| (a - b).norm_sqr())
+            .sum::<f64>()
+            .sqrt();
+        let ref_l2 = ref_out.iter().map(Complex64::norm_sqr).sum::<f64>().sqrt();
+        assert!(diff_l2 / ref_l2 < 1e-12, "prime convdta rel L2 drift: {}", diff_l2 / ref_l2);
+
+        // Measure speedup across iterations (plan already warmed).
+        let iters = 20u32;
+        let t_ref = Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(reference_fft_convdta(&fid, grpdly.floor(), &mut fft));
+        }
+        let ref_us = t_ref.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+        let t_fast = Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(remove_digital_filter_convdta(&fid, grpdly, true, &mut fft));
+        }
+        let fast_us = t_fast.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+        let speedup = ref_us / fast_us.max(1e-6);
+        eprintln!(
+            "convdta prime n={n}: ref_fft={ref_us:.1} us, fast_rotate={fast_us:.1} us, speedup={speedup:.1}x"
+        );
+        assert!(speedup > 10.0, "expected >10x speedup on prime-length convdta, got {speedup:.1}x");
     }
 }

@@ -241,3 +241,44 @@ fn mixed_endianness_and_f64_fixtures_decode() {
     assert_eq!(padded.acqus.nc, -6);
     assert_eq!(padded.procs().unwrap().nc_proc, -7);
 }
+
+#[test]
+fn lazy_pdata_and_single_pass_digests_match_eager_read() {
+    let dir = oracle_root().join("fixtures/bmrb/bmse000001_1H");
+    let eager = Bruker1D::read(&dir).unwrap();
+    let mut fast = Bruker1D::read_fast(&dir).unwrap();
+
+    // Digests, FID, acqus, and lightweight procs metadata match eagerly loaded experiment.
+    assert_eq!(fast.digests, eager.digests);
+    assert_eq!(fast.fid, eager.fid);
+    assert_eq!(fast.acqus, eager.acqus);
+    assert!(fast.processed.is_none(), "read_fast must defer 1r/1i decode when fid exists");
+    assert!(fast.pdata_1r_available(), "pdata_1r_available must stay accurate before lazy decode");
+    assert_eq!(fast.procs(), eager.procs(), "procs metadata must stay available before lazy decode");
+
+    // Materialize pdata on demand and verify full equality with eager read.
+    let loaded = fast.load_pdata_if_needed().unwrap().expect("lazy pdata loaded");
+    assert_eq!(loaded, eager.processed.as_ref().unwrap());
+    assert_eq!(fast, eager);
+
+    // Calling load_pdata_if_needed a second time is a cheap no-op returning the same slice.
+    assert!(fast.load_pdata_if_needed().unwrap().is_some());
+
+    // Processed-1r-only folder (without raw fid) still loads pdata eagerly under read_fast!
+    let tmp = std::env::temp_dir().join(format!("bondsmith-fast-1r-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let p1 = tmp.join("pdata").join("1");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::copy(dir.join("acqus"), tmp.join("acqus")).unwrap();
+    std::fs::copy(dir.join("pdata/1/procs"), p1.join("procs")).unwrap();
+    std::fs::copy(dir.join("pdata/1/1r"), p1.join("1r")).unwrap();
+    let fast_1r = Bruker1D::read_fast(&tmp).unwrap();
+    assert!(!fast_1r.has_fid());
+    assert!(fast_1r.pdata_1r_available());
+    assert!(fast_1r.processed.is_some());
+    assert_eq!(
+        fast_1r.processed.as_ref().unwrap().real,
+        eager.processed.as_ref().unwrap().real
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

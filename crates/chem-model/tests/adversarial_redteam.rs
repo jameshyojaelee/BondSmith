@@ -649,3 +649,305 @@ fn scene_validate_enforces_bounding_span_and_label_length_caps() {
     });
     assert!(ok_tb.validate().is_ok());
 }
+
+#[test]
+fn p0_2_arc_bracket_angle_bounds_and_p1_4_duplicate_bond_pairs() {
+    use chem_model::{Point2D, SceneError, SchemeShape, SchemeShapeKind, ShapeId};
+
+    let make_arc = |start_deg: f64, end_deg: f64| -> SceneGraph {
+        let mut g = SceneGraph::default();
+        g.shapes.push(SchemeShape {
+            id: ShapeId(1),
+            kind: SchemeShapeKind::ArcBracket {
+                center: Point2D::new(0.0, 0.0),
+                radius_pt: 12.0,
+                start_deg,
+                end_deg,
+                stroke_hex: "#000000".to_owned(),
+                stroke_width_pt: 0.8,
+            },
+        });
+        g
+    };
+
+    assert!(make_arc(-180.0, 180.0).validate().is_ok());
+    assert!(make_arc(3600.0, 3240.0).validate().is_ok());
+    assert_eq!(
+        make_arc(0.0, 361.0).validate(),
+        Err(SceneError::InvalidShapeGeometry(ShapeId(1)))
+    );
+    assert_eq!(
+        make_arc(3601.0, 3610.0).validate(),
+        Err(SceneError::InvalidShapeGeometry(ShapeId(1)))
+    );
+    assert_eq!(
+        make_arc(-3601.0, -3500.0).validate(),
+        Err(SceneError::InvalidShapeGeometry(ShapeId(1)))
+    );
+    assert_eq!(
+        make_arc(0.0, 1e12).validate(),
+        Err(SceneError::InvalidShapeGeometry(ShapeId(1)))
+    );
+
+    // P1-4: duplicate unordered atom-pair bond rejected by SceneGraph::validate.
+    let mut dup = ethanol();
+    dup.bonds.push(SceneBond::new(
+        BondId(99),
+        AtomId(2),
+        AtomId(1),
+        BondOrder::Double,
+    ));
+    assert_eq!(
+        dup.validate(),
+        Err(SceneError::DuplicateBondPair {
+            bond: BondId(99),
+            a: AtomId(1),
+            b: AtomId(2),
+        })
+    );
+}
+
+#[test]
+fn p1_3_p2_3_dsp_recipe_fields_float_validation_and_package_hardening() {
+    use chem_model::{
+        ApodizationFunction, AssignmentLink, AssignmentProvenance, ChemTargetId, DspRecipe,
+        MultipletRecord, RawDataPolicy, SolventReference, SpectralTargetId, SpectrumMeta,
+        SpectrumRecord,
+    };
+
+    // 1. DspRecipe defaults + legacy JSON compatibility + round-trip.
+    let def = DspRecipe::default();
+    assert!(def.auto_reference);
+    assert_eq!(def.pivot_frac, None);
+    let legacy: DspRecipe = serde_json::from_str("{}").expect("legacy DspRecipe JSON");
+    assert!(legacy.auto_reference);
+    assert_eq!(legacy.pivot_frac, None);
+
+    let dir = scratch("p1_3_pkg");
+    let mut study = study_with(ethanol());
+    study.manifest.raw_data_policy = RawDataPolicy::AlwaysEmbed;
+    let mut spec = SpectrumRecord {
+        meta: SpectrumMeta {
+            id: "spec_1h".to_owned(),
+            nucleus: "1H".to_owned(),
+            spectrometer_mhz: 500.0,
+            solvent: Some("CDCl3".to_owned()),
+            pulse_program: None,
+            vendor: "bruker".to_owned(),
+            raw_ref: None,
+            raw_sha256: String::new(),
+        },
+        recipe: DspRecipe {
+            auto_reference: false,
+            pivot_frac: Some(0.37),
+            ..DspRecipe::default()
+        },
+        multiplets: vec![MultipletRecord {
+            id: uuid::Uuid::now_v7(),
+            k_start: 10,
+            k_end: 20,
+            ppm_center: 7.26,
+            ppm_high: 7.30,
+            ppm_low: 7.22,
+            raw_area: 100.0,
+            n_h: Some(1.0),
+            lines_hz: vec![3630.0],
+            multiplicity: "s".to_owned(),
+            j_hz: vec![],
+            label: None,
+        }],
+        raw_files: std::collections::BTreeMap::new(),
+    };
+    study
+        .compounds
+        .get_mut("cpd-1")
+        .unwrap()
+        .spectra
+        .insert("spec_1h".to_owned(), spec.clone());
+    study
+        .compounds
+        .get_mut("cpd-1")
+        .unwrap()
+        .assignments
+        .push(AssignmentLink {
+            id: uuid::Uuid::now_v7(),
+            compound_id: "cpd-1".to_owned(),
+            targets: vec![ChemTargetId::HeavyAtom { atom_id: AtomId(1) }],
+            spectrum_id: "spec_1h".to_owned(),
+            spectral_target: SpectralTargetId::Peak {
+                peak_id: "p1".to_owned(),
+            },
+            provenance: AssignmentProvenance::Manual,
+            confidence: 0.95,
+            interchangeable_group: None,
+        });
+
+    let ok_path = dir.join("ok.chemz");
+    save_chemz(&study, &ok_path).expect("valid study saves");
+    let reloaded = load_chemz(&ok_path).expect("valid study reloads");
+    let r = &reloaded.compounds["cpd-1"].spectra["spec_1h"].recipe;
+    assert!(!r.auto_reference);
+    assert_eq!(r.pivot_frac, Some(0.37));
+
+    // 2. Non-finite floats in DspRecipe, MultipletRecord, SpectrumMeta, CompoundMetadata, AssignmentLink.
+    let assert_validation_err = |mutated: Study, tag: &str| {
+        let res = save_chemz(&mutated, &dir.join(format!("bad-{tag}.chemz")));
+        assert!(
+            matches!(res, Err(PackageError::Validation(_))),
+            "{tag}: expected PackageError::Validation, got {res:?}"
+        );
+    };
+
+    let mut s = study.clone();
+    s.compounds.get_mut("cpd-1").unwrap().meta.molecular_weight = Some(f64::NAN);
+    assert_validation_err(s, "mw-nan");
+
+    let mut s = study.clone();
+    s.compounds.get_mut("cpd-1").unwrap().meta.exact_mass = Some(f64::INFINITY);
+    assert_validation_err(s, "mass-inf");
+
+    let mut s = study.clone();
+    s.compounds.get_mut("cpd-1").unwrap().assignments[0].confidence = f32::NAN;
+    assert_validation_err(s, "assign-conf-nan");
+
+    let mut s = study.clone();
+    s.compounds
+        .get_mut("cpd-1")
+        .unwrap()
+        .spectra
+        .get_mut("spec_1h")
+        .unwrap()
+        .meta
+        .spectrometer_mhz = f64::INFINITY;
+    assert_validation_err(s, "mhz-inf");
+
+    let mut s = study.clone();
+    s.compounds
+        .get_mut("cpd-1")
+        .unwrap()
+        .spectra
+        .get_mut("spec_1h")
+        .unwrap()
+        .recipe
+        .pivot_frac = Some(f64::NAN);
+    assert_validation_err(s, "pivot-frac-nan");
+
+    let mut s = study.clone();
+    s.compounds
+        .get_mut("cpd-1")
+        .unwrap()
+        .spectra
+        .get_mut("spec_1h")
+        .unwrap()
+        .recipe
+        .apodization = ApodizationFunction::Gaussian {
+        lb_hz: 0.3,
+        gb: f64::NEG_INFINITY,
+    };
+    assert_validation_err(s, "apod-inf");
+
+    let mut s = study.clone();
+    s.compounds
+        .get_mut("cpd-1")
+        .unwrap()
+        .spectra
+        .get_mut("spec_1h")
+        .unwrap()
+        .recipe
+        .solvent_ref = Some(SolventReference {
+        solvent: "CDCl3".to_owned(),
+        target_ppm: 7.26,
+        detected_ppm: Some(f64::NAN),
+        delta_ppm: 0.0,
+        locked: false,
+    });
+    assert_validation_err(s, "solv-ref-nan");
+
+    let mut s = study.clone();
+    s.compounds
+        .get_mut("cpd-1")
+        .unwrap()
+        .spectra
+        .get_mut("spec_1h")
+        .unwrap()
+        .multiplets[0]
+        .j_hz = vec![7.2, f64::NAN];
+    assert_validation_err(s, "multiplet-j-nan");
+
+    // 3. Hardened archive path checks (`\0`, control chars, `:`).
+    for bad_rel in ["a\0b", "bad\x01name", "C:drive", "stream:alt"] {
+        let mut s = study.clone();
+        s.compounds
+            .get_mut("cpd-1")
+            .unwrap()
+            .spectra
+            .get_mut("spec_1h")
+            .unwrap()
+            .raw_files
+            .insert(bad_rel.to_owned(), b"123".to_vec());
+        assert!(
+            matches!(
+                save_chemz(&s, &dir.join("badpath.chemz")),
+                Err(PackageError::UnsafeArchiveEntry(_))
+            ),
+            "unsafe raw path {bad_rel:?} must be rejected"
+        );
+    }
+
+    // 4. File/directory prefix collision (`"a"` and `"a/b"`, even with `"a-mid"` between them).
+    spec.raw_files.insert("a".to_owned(), b"file".to_vec());
+    spec.raw_files.insert("a-mid".to_owned(), b"mid".to_vec());
+    spec.raw_files.insert("a/b".to_owned(), b"nested".to_vec());
+    let mut s_coll = study.clone();
+    s_coll
+        .compounds
+        .get_mut("cpd-1")
+        .unwrap()
+        .spectra
+        .insert("spec_1h".to_owned(), spec);
+    assert_validation_err(s_coll, "prefix-collision");
+
+    // 5. reconstruct_study enforces meta.id == cid, spec_meta.id == sid, and preview_svg contains `<svg`.
+    let files = entries(&ok_path);
+    let p_mismatch = dir.join("mismatch.chemz");
+    write_zip(
+        &p_mismatch,
+        &with_replaced(&files, "compounds/cpd-1/compound.json", |s| {
+            s.replace("\"id\": \"cpd-1\"", "\"id\": \"other\"")
+        }),
+    );
+    assert!(matches!(
+        load_chemz(&p_mismatch),
+        Err(PackageError::Validation(_))
+    ));
+
+    write_zip(
+        &p_mismatch,
+        &with_replaced(&files, "compounds/cpd-1/spectra/spec_1h/meta.json", |s| {
+            s.replace("\"id\": \"spec_1h\"", "\"id\": \"other_spec\"")
+        }),
+    );
+    assert!(matches!(
+        load_chemz(&p_mismatch),
+        Err(PackageError::Validation(_))
+    ));
+
+    write_zip(
+        &p_mismatch,
+        &with_replaced(&files, "preview.svg", |_| "<html>not svg</html>".to_owned()),
+    );
+    assert!(matches!(
+        load_chemz(&p_mismatch),
+        Err(PackageError::InvalidPreviewSvg)
+    ));
+
+    // 6. load_chem_dir rejects unsafe control/colon paths and enforces directory file limits.
+    let dir_pkg = dir.join("ok.chem");
+    save_chem_dir(&study, &dir_pkg).expect("save dir");
+    assert!(load_chem_dir(&dir_pkg).is_ok());
+    std::fs::write(dir_pkg.join("preview.svg"), "plain text").unwrap();
+    assert!(matches!(
+        load_chem_dir(&dir_pkg),
+        Err(PackageError::InvalidPreviewSvg)
+    ));
+}

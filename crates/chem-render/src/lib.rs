@@ -6,6 +6,7 @@
 pub mod metadata;
 pub mod pdf;
 pub mod png;
+pub mod spectrum;
 pub mod svg;
 
 use chem_layout::{DisplayScene, FontRegistry, LayoutError, LayoutOptions, compile_scene};
@@ -15,12 +16,40 @@ use thiserror::Error;
 pub use metadata::{
     PDF_SCENE_MARKER, PNG_SCENE_ITXT_KEYWORD, decode_scene_zstd_b64, encode_scene_zstd_b64,
 };
-pub use pdf::{extract_scene_from_pdf, render_pdf_1_4};
+pub use pdf::{extract_scene_from_pdf, render_pdf_1_4, render_pdf_with_options};
 pub use png::{
     DPI_600_PIXELS_PER_METER, MAX_PNG_DIMENSION, MAX_PNG_PIXELS, SCALE_600_DPI_PER_PT,
-    extract_scene_from_png, read_png_phys_dpi, render_png_600dpi,
+    extract_scene_from_png, read_png_phys_dpi, render_png_600dpi, render_png_with_options,
 };
-pub use svg::{SvgOptions, extract_scene_from_svg, render_preview_svg, render_svg};
+pub use spectrum::{
+    SpectrumExportSpec, SpectrumInsetSpec, SpectrumIntegralMark, SpectrumPeakMark,
+    render_spectrum_pdf, render_spectrum_svg,
+};
+pub use svg::{
+    SvgOptions, extract_scene_from_svg, render_preview_svg, render_svg, render_svg_with_options,
+};
+
+/// Unified export options shared by SVG, PDF 1.4, and PNG export entry points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Omit opaque background rectangle (transparent canvas).
+    pub transparent_bg: bool,
+    /// Render text glyphs as vector `<path>` outlines (`true`, font-independent) vs editable
+    /// `<text>` elements (`false`, default).
+    pub outline_text: bool,
+    /// Target raster resolution in dots per inch (default `600`).
+    pub dpi: u32,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            transparent_bg: false,
+            outline_text: false,
+            dpi: 600,
+        }
+    }
+}
 
 /// Errors returned by `chem-render` PDF, SVG, PNG, or metadata pipelines.
 #[derive(Debug, Error)]

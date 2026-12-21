@@ -47,10 +47,11 @@ const ARROW_KINDS: ReadonlyArray<{ readonly id: ArrowKind; readonly name: string
   { id: "straight", name: "Straight" },
   { id: "block_wide", name: "Block" },
   { id: "equilibrium", name: "Equilibrium" },
+  { id: "resonance", name: "Resonance" },
   { id: "retrosynthetic", name: "Retro" },
   { id: "curved_mechanism", name: "Curved" },
+  { id: "curved_fishhook", name: "Fishhook" },
   { id: "curved_byproduct", name: "Byproduct" },
-  { id: "resonance", name: "Resonance" },
 ];
 
 export interface SchemeStylePanelProps {
@@ -62,13 +63,14 @@ export interface SchemeStylePanelProps {
   readonly onDuplicate: () => void;
 }
 
-/** Inline markup field that commits on ↩ / blur (Rust parses the markup). */
+/** Inline markup field that commits on ↩ / ⌘↩ / blur (⇧↩ inserts newline). */
 const MarkupField: React.FC<{
   readonly label: string;
   readonly value: string;
   readonly placeholder: string;
+  readonly multiline?: boolean;
   readonly onCommit: (v: string) => void;
-}> = ({ label, value, placeholder, onCommit }) => {
+}> = ({ label, value, placeholder, multiline = false, onCommit }) => {
   const [draft, setDraft] = useState(value);
   const lastCommittedRef = useRef(value);
   useEffect(() => {
@@ -84,18 +86,37 @@ const MarkupField: React.FC<{
   return (
     <label className="style-field">
       <span>{label}</span>
-      <input
-        className="mono-input"
-        value={draft}
-        placeholder={placeholder}
-        spellCheck={false}
-        onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === "Enter") commitOnce();
-        }}
-        onBlur={commitOnce}
-      />
+      {multiline ? (
+        <textarea
+          rows={2}
+          className="mono-input style-textarea"
+          value={draft}
+          placeholder={placeholder}
+          spellCheck={false}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              commitOnce();
+            }
+          }}
+          onBlur={commitOnce}
+        />
+      ) : (
+        <input
+          className="mono-input"
+          value={draft}
+          placeholder={placeholder}
+          spellCheck={false}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") commitOnce();
+          }}
+          onBlur={commitOnce}
+        />
+      )}
     </label>
   );
 };
@@ -399,13 +420,15 @@ export const SchemeStylePanel: React.FC<SchemeStylePanelProps> = ({
           <MarkupField
             label="Above"
             value={richTextToMarkup(arrow.above_label)}
-            placeholder="*dialkylaniline*"
+            placeholder="*dialkylaniline* (⇧↩ newline)"
+            multiline
             onCommit={(v) => onStyle({ above: v })}
           />
           <MarkupField
             label="Below"
             value={richTextToMarkup(arrow.below_label)}
-            placeholder="–CO_2, MeCN"
+            placeholder="–CO_2, MeCN (⇧↩ newline)"
+            multiline
             onCommit={(v) => onStyle({ below: v })}
           />
           {arrow.kind === "block_wide" && (
@@ -424,6 +447,7 @@ export const SchemeStylePanel: React.FC<SchemeStylePanelProps> = ({
           label="Text"
           value={richTextToMarkup(text.content)}
           placeholder="**bold** *italic* CO_2"
+          multiline
           onCommit={(v) => onStyle({ markup: v })}
         />
       )}

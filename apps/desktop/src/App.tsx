@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   DrawCanvas,
   EMPTY_DRAW_SELECTION,
@@ -12,41 +13,67 @@ import {
   type DrawToolId,
 } from "./canvas/DrawCanvas";
 import { SpectraCanvas, type SpectraState } from "./canvas/SpectraCanvas";
-import type { SchedulerTelemetry } from "./canvas/scheduler";
-import { AiAssistantDrawer } from "./components/AiAssistantDrawer";
-import { AssignPreview } from "./components/AssignPreview";
+import {
+  AiAssistantDrawer,
+  buildStructureReviewPrompt,
+  type PendingAiPrompt,
+} from "./components/AiAssistantDrawer";
+import { AssignWorkbench } from "./components/AssignWorkbench";
 import { CommandPalette } from "./components/CommandPalette";
 import { DrawInspector } from "./components/DrawInspector";
 import { DrawToolRail, ToolOptionsBar, type ToolSelection } from "./components/DrawToolRail";
+import { ExportOptionsModal } from "./components/ExportOptionsModal";
+import { GuideBookModal } from "./components/GuideBookModal";
 import { SpectraInspector } from "./components/SpectraInspector";
 import { StatusBar } from "./components/StatusBar";
 import { StudyTree, type SampleStructure } from "./components/StudyTree";
 import { TitleBar, type AppMode } from "./components/TitleBar";
 import { Toasts, type ToastItem, type ToastKind } from "./components/Toasts";
 import { UpdateModal, readAutoCheckUpdates } from "./components/UpdateModal";
-import { dispatchKeyEvent, isEditableElement } from "./data/keymaps";
+import {
+  dispatchKeyEvent,
+  isEditableElement,
+  readHoverKeysPreference,
+  saveHoverKeysPreference,
+} from "./data/keymaps";
 import type { StyleSheetId } from "./data/styles";
 import {
+  aiUpdateSelection,
   appCheckUpdate,
+  appConsumePendingOpenPaths,
   applyDrawAction,
   applyDrawEdit,
+  assignCreateLink,
+  assignDeleteLink,
+  assignListLinks,
   copyToClipboard,
   deleteCompound,
+  documentIsDirty,
+  documentMarkClean,
+  drawApplyLintFix,
+  drawImportFile,
+  drawInsertSmiles,
+  drawSmartPaste,
   duplicateCompound,
+  exportOpenInFigsmith,
   exportStructureDialog,
+  exportStructureWithOptions,
   fetchDisplaySceneBinary,
+  fetchSceneJson,
+  formulaHydrogenCount,
   getRuntimeStatus,
   getStudyState,
   importBrukerPath,
+  isProtonSpectrum,
   isTauriRuntime,
   listDevBmrbFixtures,
   loadSmiles,
+  multipletDisplayLabel,
   newCompound,
   openBruker1d,
   openStudyDialog,
   openStudyDocument,
   pickBrukerDialog,
-  fetchSceneJson,
   refreshProperties,
   renameCompound,
   runAutoPhase,
@@ -56,10 +83,18 @@ import {
   schemeInsertTemplate,
   selectCompound,
   setActiveStyle,
+  spectraAddIntegralRegion,
+  spectraAnalyzeMultiplets,
+  spectraCalibrateIntegral,
+  spectraDeleteMultiplet,
+  spectraDraftExperimental,
+  spectraExportFigure,
+  spectraGetMultiplets,
   updateSpectraRecipe,
   SCHEME_TEMPLATES,
   type AlignMode,
   type ArrowKind,
+  type AssignmentLinkDto,
   type BondPreset,
   type BrukerExperiment,
   type BrukerImport,
@@ -69,19 +104,25 @@ import {
   type DevBmrbFixture,
   type DrawOp,
   type EditReceipt,
+  type ExperimentalStyle,
   type ExportFormat,
+  type ExportOptionsRequest,
+  type MultipletDto,
   type RingKind,
   type RuntimeStatus,
   type SceneJson,
   type SchemeTemplateInfo,
   type ShapeTool,
+  type SpectraExportFigureRequest,
   type SpectraLoadedDto,
   type StampKind,
+  type StructureWarningDto,
   type StudyState,
   type StylePatch,
   type UpdateInfo,
 } from "./ipc/client";
-import type { DecodedDisplayScene, DecodedHitEntry } from "./ipc/wire";
+import type { DecodedDisplayScene } from "./ipc/wire";
+import { getEphemeralSnapshot, setEphemeralIpcTiming } from "./state/ephemeral";
 import {
   applyThemeToDocument,
   readThemePreference,
@@ -100,8 +141,7 @@ const SAMPLE_STRUCTURES: readonly SampleStructure[] = [
   { label: "Naphthalene", smiles: "c1ccc2ccccc2c1" },
 ];
 
-/** Shown until `get_runtime_status` reports the real `CARGO_PKG_VERSION`. */
-const APP_VERSION_FALLBACK = "0.2.0";
+const APP_VERSION_FALLBACK = "0.3.0";
 
 const INITIAL_PROPERTIES: CompoundPropertiesDto = {
   compound_id: "cmpd_001",
@@ -130,6 +170,9 @@ const INITIAL_SPECTRA_STATE: SpectraState = {
   pivotPpm: 7.26,
   arplsEnabled: true,
   arplsLog10Lambda: 6.0,
+  lbHz: 0.3,
+  zfFactor: 2,
+  manualShiftDeltaPpm: 0.0,
   solventName: "CDCl₃",
   solventRefPpm: 7.26,
   solventRefMatched: true,
@@ -142,28 +185,30 @@ const INITIAL_SPECTRA_STATE: SpectraState = {
   rawSha256: null,
   crosshairEnabled: true,
   boxZoomActive: false,
+  manualRefActive: false,
+  integrateActive: false,
   activeHud: "none",
   loadedFolder: null,
   recipeVersion: 0,
 };
 
-const IDLE_TELEMETRY: SchedulerTelemetry = {
-  hz: 0,
-  idle: true,
-  lastRenderMs: 0,
-  totalFrames: 0,
-};
-
 const EMPTY_SELECTION: DrawSelection = EMPTY_DRAW_SELECTION;
-/** Edits after which the current selection stays live (move, restyle, align, ring shading). */
+
 const KEEP_SELECTION_OPS = new Set<DrawOp["op"]>([
   "move_atoms",
   "move_selection",
   "set_style",
   "align_selection",
   "shade_ring",
+  "rotate_selection",
+  "flip_selection",
+  "set_arrow_geometry",
+  "flip_arrow_bow",
+  "set_shape_geometry",
+  "set_stamp_scale",
+  "clean_up_selection",
 ]);
-/** Edits whose freshly created objects become the new selection (duplicates, pastes, new scheme objects). */
+
 const SELECT_CREATED_OPS = new Set<DrawOp["op"]>([
   "duplicate_selection",
   "paste_fragment",
@@ -172,11 +217,28 @@ const SELECT_CREATED_OPS = new Set<DrawOp["op"]>([
   "add_shape",
   "add_stamp",
 ]);
+
 const STUDY_EXTENSIONS = /\.(chem|chemz)$/i;
+const STRUCTURE_IMPORT_EXTENSIONS = /\.(png|pdf|svg|mol|sdf|cdxml|json)$/i;
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+function hoverActionShortLabel(action: string): string {
+  if (action.startsWith("atom.set_element.")) return action.slice("atom.set_element.".length);
+  if (action.startsWith("atom.set_superatom.")) return action.slice("atom.set_superatom.".length);
+  if (action.startsWith("atom.sprout_ring.")) return `${action.slice("atom.sprout_ring.".length)}-ring`;
+  if (action.startsWith("atom.set_generic.")) return action.slice("atom.set_generic.".length);
+  if (action === "atom.charge_increment") return "+1 charge";
+  if (action === "atom.charge_decrement") return "−1 charge";
+  if (action === "atom.delete") return "Atom deleted";
+  if (action === "bond.delete") return "Bond deleted";
+  if (action.startsWith("bond.set_order.")) return `${action.slice("bond.set_order.".length)} bond`;
+  if (action.startsWith("bond.set_style.")) return action.slice("bond.set_style.".length).replace(/_/g, " ");
+  if (action.startsWith("bond.fuse_ring.")) return `Fused ${action.slice("bond.fuse_ring.".length)}`;
+  return action;
 }
 
 function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: SpectraState): SpectraState {
@@ -198,6 +260,9 @@ function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: SpectraState): S
     pivotPpm: loaded.pivot_ppm,
     arplsEnabled: loaded.arpls_enabled,
     arplsLog10Lambda: loaded.arpls_log10_lambda,
+    lbHz: loaded.lb_hz ?? 0.3,
+    zfFactor: loaded.zf_factor ?? 2,
+    manualShiftDeltaPpm: loaded.manual_shift_delta_ppm ?? 0.0,
     ppmLeft: loaded.ppm_left,
     ppmRight: loaded.ppm_right,
     fullPpmLeft: loaded.ppm_left,
@@ -205,6 +270,8 @@ function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: SpectraState): S
     yScale: 1.0,
     activeHud: "none",
     boxZoomActive: false,
+    manualRefActive: false,
+    integrateActive: false,
     recipeVersion: prev.recipeVersion + 1,
   };
 }
@@ -216,8 +283,16 @@ export const App: React.FC = () => {
   const [showInspector, setShowInspector] = useState<boolean>(true);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [aiOpen, setAiOpen] = useState<boolean>(false);
+  const [exportOpen, setExportOpen] = useState<boolean>(false);
+  const [guideOpen, setGuideOpen] = useState<boolean>(false);
   const [updateOpen, setUpdateOpen] = useState<boolean>(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState<boolean>(false);
+  const [dirty, setDirty] = useState<boolean>(false);
+  const [hoverKeysEnabled, setHoverKeysEnabled] = useState<boolean>(readHoverKeysPreference);
+  const [showWarnings, setShowWarnings] = useState<boolean>(true);
+  const [focusedWarningId, setFocusedWarningId] = useState<string | null>(null);
+  const [pendingAiPrompt, setPendingAiPrompt] = useState<PendingAiPrompt | null>(null);
 
   const [themePreference, setThemePreference] = useState<ThemePreference>(readThemePreference);
   const [theme, setTheme] = useState<ResolvedTheme>(() => resolveTheme(readThemePreference()));
@@ -240,27 +315,35 @@ export const App: React.FC = () => {
   const [atomCount, setAtomCount] = useState<number>(13);
   const [study, setStudy] = useState<StudyState | null>(null);
   const [spectra, setSpectra] = useState<SpectraState>(INITIAL_SPECTRA_STATE);
+  const [multiplets, setMultiplets] = useState<readonly MultipletDto[]>([]);
+  const [assignLinks, setAssignLinks] = useState<readonly AssignmentLinkDto[]>([]);
   const [experiments, setExperiments] = useState<readonly BrukerExperiment[]>([]);
   const [devFixtures, setDevFixtures] = useState<readonly DevBmrbFixture[]>([]);
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
   const [dropActive, setDropActive] = useState<boolean>(false);
 
-  const [telemetry, setTelemetry] = useState<SchedulerTelemetry>(IDLE_TELEMETRY);
-  const [rustIpcMs, setRustIpcMs] = useState<number>(0);
-  const [spectraBytes, setSpectraBytes] = useState<number>(0);
-  const [hoveredHit, setHoveredHit] = useState<DecodedHitEntry | null>(null);
-  const [cursorWorldPt, setCursorWorldPt] = useState<{ x: number; y: number } | null>(null);
-  const [cursorPpm, setCursorPpm] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>("Ready · hover an atom or bond and press a key");
   const [toasts, setToasts] = useState<readonly ToastItem[]>([]);
 
   const drawRef = useRef<DrawCanvasHandle | null>(null);
-  const hoveredHitRef = useRef<DecodedHitEntry | null>(null);
-  hoveredHitRef.current = hoveredHit;
+  const smilesInputRef = useRef<HTMLInputElement | null>(null);
+  const structureCheckRef = useRef<HTMLElement | null>(null);
+  const aiPromptSeqRef = useRef<number>(0);
   const selectionRef = useRef<DrawSelection>(EMPTY_SELECTION);
   selectionRef.current = selection;
   const activeStyleRef = useRef<StyleSheetId>(activeStyleId);
   activeStyleRef.current = activeStyleId;
+  const dirtyRef = useRef<boolean>(dirty);
+  dirtyRef.current = dirty;
+  const allowCloseRef = useRef<boolean>(false);
+  const spectraRef = useRef<SpectraState>(spectra);
+  spectraRef.current = spectra;
+  const multipletsRef = useRef<readonly MultipletDto[]>(multiplets);
+  multipletsRef.current = multiplets;
+  const devFixturesRef = useRef<readonly DevBmrbFixture[]>(devFixtures);
+  devFixturesRef.current = devFixtures;
+  const hoverKeysRef = useRef<boolean>(hoverKeysEnabled);
+  hoverKeysRef.current = hoverKeysEnabled;
   const editSeqRef = useRef<number>(0);
   const sceneSeqRef = useRef<number>(0);
   const spacePanHeldRef = useRef<boolean>(false);
@@ -302,6 +385,69 @@ export const App: React.FC = () => {
     [theme, toast],
   );
 
+  const handleToggleHoverKeys = useCallback(() => {
+    setHoverKeysEnabled((prev) => {
+      const next = !prev;
+      saveHoverKeysPreference(next);
+      toast("info", next ? "Hover keys enabled on atoms & bonds" : "Hover keys paused (tool keys only)");
+      return next;
+    });
+  }, [toast]);
+
+  const activeWarnings: readonly StructureWarningDto[] = properties.warnings ?? [];
+  const activeWarningsRef = useRef<readonly StructureWarningDto[]>(activeWarnings);
+  activeWarningsRef.current = activeWarnings;
+  const propertiesRef = useRef<CompoundPropertiesDto>(properties);
+  propertiesRef.current = properties;
+
+  useEffect(() => {
+    if (focusedWarningId && !activeWarnings.some((w) => w.id === focusedWarningId)) {
+      setFocusedWarningId(null);
+    }
+  }, [activeWarnings, focusedWarningId]);
+
+  const handleToggleWarnings = useCallback(() => {
+    setShowWarnings((prev) => {
+      const next = !prev;
+      toast("info", next ? "Structure Check overlay enabled" : "Structure Check overlay hidden");
+      return next;
+    });
+  }, [toast]);
+
+  const handleFocusStructureCheck = useCallback(() => {
+    setShowInspector(true);
+    window.setTimeout(() => {
+      structureCheckRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 40);
+  }, []);
+
+  const handleFocusWarning = useCallback((warning: StructureWarningDto) => {
+    setShowWarnings(true);
+    setFocusedWarningId(warning.id);
+    drawRef.current?.focusWarning(warning);
+  }, []);
+
+  const handleAskAiAboutWarning = useCallback((warning?: StructureWarningDto) => {
+    const p = propertiesRef.current;
+    const prompt = buildStructureReviewPrompt(
+      {
+        label: p.label,
+        smiles: p.smiles,
+        formula: p.formula,
+        cipLabels: p.cip_labels,
+        warnings: activeWarningsRef.current,
+      },
+      warning,
+    );
+    aiPromptSeqRef.current += 1;
+    setPendingAiPrompt({
+      id: aiPromptSeqRef.current,
+      prompt,
+      focusProvidersIfUnready: true,
+    });
+    setAiOpen(true);
+  }, []);
+
   // ------------------------------------------------------------------ scene + study
   const refreshScene = useCallback(async (styleId?: StyleSheetId) => {
     sceneSeqRef.current += 1;
@@ -313,22 +459,42 @@ export const App: React.FC = () => {
     if (seq !== sceneSeqRef.current) return;
     setScene(decoded);
     setSceneJson(json);
-    setRustIpcMs(ipcMs);
+    setEphemeralIpcTiming(ipcMs);
   }, []);
 
-  const applyStudy = useCallback((next: StudyState) => {
-    setStudy(next);
-    setProperties(next.properties);
-    const sid = next.properties.active_style_id;
-    if (sid && sid !== activeStyleRef.current) {
-      setActiveStyleId(sid);
-      activeStyleRef.current = sid;
-    }
-    const active = next.compounds.find((c) => c.active);
-    if (active) setAtomCount(active.atoms);
+  const refreshMultipletsAndLinks = useCallback(async () => {
+    const [m, l] = await Promise.all([spectraGetMultiplets(), assignListLinks()]);
+    setMultiplets(m);
+    setAssignLinks(l);
   }, []);
 
-  /** RDKit-quality properties land after the fast pure-Rust ones; stale answers are dropped. */
+  const applyStudy = useCallback(
+    (next: StudyState, syncSpectra = false) => {
+      setStudy(next);
+      setProperties(next.properties);
+      if (typeof next.dirty === "boolean") setDirty(next.dirty);
+      const sid = next.properties.active_style_id;
+      if (sid && sid !== activeStyleRef.current) {
+        setActiveStyleId(sid);
+        activeStyleRef.current = sid;
+      }
+      const active = next.compounds.find((c) => c.active);
+      if (active) setAtomCount(active.atoms);
+      if (syncSpectra && next.spectra !== undefined) {
+        if (next.spectra) {
+          setSpectra((prev) => spectraPatchFromLoaded(next.spectra!, prev));
+        } else {
+          setSpectra((prev) => ({
+            ...INITIAL_SPECTRA_STATE,
+            recipeVersion: prev.recipeVersion + 1,
+          }));
+        }
+        void refreshMultipletsAndLinks();
+      }
+    },
+    [refreshMultipletsAndLinks],
+  );
+
   const scheduleRdkitRefresh = useCallback(() => {
     editSeqRef.current += 1;
     const seq = editSeqRef.current;
@@ -346,6 +512,19 @@ export const App: React.FC = () => {
     scheduleRdkitRefresh();
   }, [applyStudy, refreshScene, scheduleRdkitRefresh]);
 
+  // Sync canvas selection to AI backend whenever selection changes
+  useEffect(() => {
+    const ids = [
+      ...selection.atoms,
+      ...selection.bonds,
+      ...selection.arrows,
+      ...selection.texts,
+      ...selection.shapes,
+      ...selection.stamps,
+    ];
+    void aiUpdateSelection(ids);
+  }, [selection]);
+
   useEffect(() => {
     void getRuntimeStatus().then((status) => {
       setRuntimeStatus(status);
@@ -354,16 +533,58 @@ export const App: React.FC = () => {
     void listDevBmrbFixtures().then(setDevFixtures);
     void refreshScene("acs_journal_14_4pt");
     void getStudyState().then((st) => {
-      if (st) applyStudy(st);
+      if (st) applyStudy(st, true);
+    });
+    void documentIsDirty().then((d) => {
+      if (d) setDirty(true);
     });
     if (isTauriRuntime()) scheduleRdkitRefresh();
   }, [applyStudy, refreshScene, scheduleRdkitRefresh]);
+
+  // Non-blocking in-app unsaved-changes close guard on native window close
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    try {
+      void getCurrentWindow()
+        .onCloseRequested((event) => {
+          if (dirtyRef.current && !allowCloseRef.current) {
+            event.preventDefault();
+            setCloseConfirmOpen(true);
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => undefined);
+    } catch {
+      // Non-fatal in headless mock
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!closeConfirmOpen) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCloseConfirmOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [closeConfirmOpen]);
 
   const appVersion = runtimeStatus?.version ?? APP_VERSION_FALLBACK;
   const appVersionRef = useRef<string>(appVersion);
   appVersionRef.current = appVersion;
 
-  // Silent launch-time update check: a no-op when disabled, offline, private, or failing.
   useEffect(() => {
     if (!isTauriRuntime() || !readAutoCheckUpdates()) return;
     let cancelled = false;
@@ -391,6 +612,7 @@ export const App: React.FC = () => {
         setStatusMessage(receipt.message);
         return;
       }
+      setDirty(true);
       editSeqRef.current += 1;
       const sid = receipt.properties.active_style_id;
       if (sid && sid !== activeStyleRef.current) {
@@ -414,6 +636,25 @@ export const App: React.FC = () => {
         if (SELECT_CREATED_OPS.has(op.op) && receipt.created) {
           drawRef.current?.setSelection(fromSchemeSelection(receipt.created));
         }
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [afterEdit, toast],
+  );
+
+  const handleApplyLintFix = useCallback(
+    async (warning: StructureWarningDto) => {
+      try {
+        const receipt = await drawApplyLintFix({
+          warningId: warning.id,
+          code: warning.code,
+          atomIds: warning.atom_ids,
+          bondIds: warning.bond_ids,
+        });
+        await afterEdit(receipt);
+        setFocusedWarningId(null);
+        toast("ok", receipt.message || `Fixed: ${warning.title} · ⌘Z to undo`);
       } catch (err) {
         toast("error", errorText(err));
       }
@@ -474,7 +715,6 @@ export const App: React.FC = () => {
     await runEdit({ op: "duplicate_selection", selection: toSchemeSelection(sel), dx: off, dy: off });
   }, [currentSelection, runEdit, toast]);
 
-  /** ⌘C also keeps the selection in the in-app canvas clipboard (⌘V pastes it with fresh ids). */
   const copySelectionToCanvas = useCallback(async () => {
     const sel = currentSelection();
     if (selectionCount(sel) === 0) return;
@@ -482,25 +722,40 @@ export const App: React.FC = () => {
       await schemeCopySelection(toSchemeSelection(sel));
       pasteCountRef.current = 0;
     } catch {
-      // Non-fatal: vector copy already ran.
+      // Non-fatal
     }
   }, [currentSelection]);
 
-  const pasteCanvasFragment = useCallback(async () => {
-    const nextCount = pasteCountRef.current + 1;
-    const off = 14.4 * nextCount;
-    try {
-      const receipt = await applyDrawEdit({ op: "paste_fragment", dx: off, dy: off });
-      pasteCountRef.current = nextCount;
-      drawRef.current?.clearSelection();
-      await afterEdit(receipt);
-      if (receipt.created) {
-        drawRef.current?.setSelection(fromSchemeSelection(receipt.created));
+  const handleSmartPaste = useCallback(
+    async (xPt?: number, yPt?: number) => {
+      try {
+        const pt = xPt !== undefined && yPt !== undefined ? { x: xPt, y: yPt } : getEphemeralSnapshot().cursorWorldPt;
+        const receipt = await drawSmartPaste(pt?.x ?? null, pt?.y ?? null);
+        drawRef.current?.clearSelection();
+        await afterEdit(receipt);
+        if (receipt.created) {
+          drawRef.current?.setSelection(fromSchemeSelection(receipt.created));
+        }
+        toast("ok", receipt.message || "Smart pasted · ⌘Z to undo");
+      } catch {
+        // Fallback to local canvas fragment paste if system clipboard had nothing chemical
+        const nextCount = pasteCountRef.current + 1;
+        const off = 14.4 * nextCount;
+        try {
+          const receipt = await applyDrawEdit({ op: "paste_fragment", dx: off, dy: off });
+          pasteCountRef.current = nextCount;
+          drawRef.current?.clearSelection();
+          await afterEdit(receipt);
+          if (receipt.created) {
+            drawRef.current?.setSelection(fromSchemeSelection(receipt.created));
+          }
+        } catch (err) {
+          toast("error", errorText(err));
+        }
       }
-    } catch (err) {
-      toast("error", errorText(err));
-    }
-  }, [afterEdit, toast]);
+    },
+    [afterEdit, toast],
+  );
 
   const runAction = useCallback(
     async (action: string, targetId?: string, okToast?: string) => {
@@ -545,6 +800,7 @@ export const App: React.FC = () => {
       activeStyleRef.current = styleId;
       try {
         const receipt = await setActiveStyle(styleId);
+        setDirty(true);
         await refreshScene(styleId);
         setStatusMessage(receipt.message);
       } catch (err) {
@@ -555,33 +811,43 @@ export const App: React.FC = () => {
   );
 
   const handleSubmitSmiles = useCallback(
-    async (smiles: string) => {
+    async (smiles: string, replace: boolean) => {
       if (!smiles) {
         toast("info", "Type or paste a SMILES string first (e.g. c1ccc2ccccc2c1)");
         return;
       }
       try {
-        const nextProps = await loadSmiles(smiles);
-        setProperties(nextProps);
-        drawRef.current?.clearSelection();
-        setSelection(EMPTY_SELECTION);
-        await syncAfterChange();
-        drawRef.current?.fitCamera();
-        toast("ok", `Loaded ${nextProps.formula} · 2D coordinates by CoordGen`);
+        if (replace) {
+          const nextProps = await loadSmiles(smiles);
+          setDirty(true);
+          setProperties(nextProps);
+          drawRef.current?.clearSelection();
+          setSelection(EMPTY_SELECTION);
+          await syncAfterChange();
+          drawRef.current?.fitCamera();
+          toast("ok", `Loaded ${nextProps.formula} · 2D coordinates by CoordGen`);
+        } else {
+          const pt = getEphemeralSnapshot().cursorWorldPt;
+          const receipt = await drawInsertSmiles(smiles, pt?.x ?? null, pt?.y ?? null);
+          await afterEdit(receipt);
+          drawRef.current?.fitCamera();
+          toast("ok", `Inserted ${receipt.properties.formula || smiles} · ⌘Z to undo`);
+        }
       } catch (err) {
         toast("error", `SMILES not loaded: ${errorText(err)}`);
       }
     },
-    [syncAfterChange, toast],
+    [afterEdit, syncAfterChange, toast],
   );
 
   // ------------------------------------------------------------------ compounds
   const studyCall = useCallback(
-    async (fn: () => Promise<StudyState>, okText: (s: StudyState) => string) => {
+    async (fn: () => Promise<StudyState>, okText: (s: StudyState) => string, markDirty = true) => {
       try {
         const next = await fn();
         pasteCountRef.current = 0;
-        applyStudy(next);
+        applyStudy(next, true);
+        if (markDirty && next.dirty === undefined) setDirty(true);
         drawRef.current?.clearSelection();
         setSelection(EMPTY_SELECTION);
         await refreshScene();
@@ -605,10 +871,10 @@ export const App: React.FC = () => {
 
   const handleSelectCompound = useCallback(
     (id: string) => {
-      setActiveMode("draw");
       void studyCall(
         () => selectCompound(id),
         (s) => `Switched to ${s.compounds.find((c) => c.active)?.label ?? id}`,
+        false,
       );
     },
     [studyCall],
@@ -645,7 +911,8 @@ export const App: React.FC = () => {
         createdId = created.active_id;
         await loadSmiles(sample.smiles);
         const renamed = await renameCompound(createdId, sample.label);
-        applyStudy(renamed);
+        applyStudy(renamed, true);
+        setDirty(true);
         drawRef.current?.clearSelection();
         await refreshScene();
         drawRef.current?.fitCamera();
@@ -672,13 +939,14 @@ export const App: React.FC = () => {
       const info = SCHEME_TEMPLATES.find((t) => t.id === templateId);
       try {
         const st = await schemeInsertTemplate(templateId);
-        applyStudy(st);
+        applyStudy(st, true);
+        setDirty(true);
         drawRef.current?.clearSelection();
         await refreshScene();
         drawRef.current?.fitCamera();
         scheduleRdkitRefresh();
         setActiveTool("select");
-        toast("ok", `Inserted ${info?.label ?? templateId} scheme · after ${info?.citation ?? ""}`);
+        toast("ok", `Inserted ${info?.label ?? templateId} scheme`);
       } catch (err) {
         toast("error", errorText(err));
       }
@@ -686,23 +954,45 @@ export const App: React.FC = () => {
     [applyStudy, refreshScene, scheduleRdkitRefresh, toast],
   );
 
-  // ------------------------------------------------------------------ files
+  // ------------------------------------------------------------------ files & export
   const handleSave = useCallback(
-    async (saveAs: boolean) => {
+    async (saveAs: boolean): Promise<boolean> => {
       try {
         const outcome = await saveStudyDialog(saveAs);
         if (outcome.cancelled) {
           setStatusMessage(outcome.message);
-          return;
+          return false;
         }
         if (outcome.result) applyStudy(outcome.result);
+        setDirty(false);
+        await documentMarkClean();
         toast("ok", outcome.message);
+        return true;
       } catch (err) {
         toast("error", `Save failed: ${errorText(err)}`);
+        return false;
       }
     },
     [applyStudy, toast],
   );
+
+  const handleConfirmSaveAndClose = useCallback(async () => {
+    const saved = await handleSave(false);
+    if (!saved) return;
+    allowCloseRef.current = true;
+    setCloseConfirmOpen(false);
+    if (isTauriRuntime()) {
+      await getCurrentWindow().destroy();
+    }
+  }, [handleSave]);
+
+  const handleConfirmDiscardAndQuit = useCallback(async () => {
+    allowCloseRef.current = true;
+    setCloseConfirmOpen(false);
+    if (isTauriRuntime()) {
+      await getCurrentWindow().destroy();
+    }
+  }, []);
 
   const handleOpen = useCallback(async () => {
     try {
@@ -712,10 +1002,11 @@ export const App: React.FC = () => {
         return;
       }
       if (outcome.result) {
-        applyStudy(outcome.result);
+        applyStudy(outcome.result, true);
         setActiveStyleId(outcome.result.properties.active_style_id);
         activeStyleRef.current = outcome.result.properties.active_style_id;
       }
+      setDirty(false);
       setActiveMode("draw");
       drawRef.current?.clearSelection();
       await refreshScene();
@@ -743,6 +1034,27 @@ export const App: React.FC = () => {
     [toast],
   );
 
+  const handleExportWithOptions = useCallback(
+    async (req: ExportOptionsRequest) => {
+      try {
+        const receipt = await exportStructureWithOptions(req);
+        toast(receipt.ok ? "ok" : "error", receipt.message);
+      } catch (err) {
+        toast("error", `Export failed: ${errorText(err)}`);
+      }
+    },
+    [toast],
+  );
+
+  const handleOpenInFigsmith = useCallback(async () => {
+    try {
+      const receipt = await exportOpenInFigsmith();
+      toast(receipt.ok ? "ok" : "info", receipt.message);
+    } catch (err) {
+      toast("error", `FigSmith hand-off failed: ${errorText(err)}`);
+    }
+  }, [toast]);
+
   const handleCopyProfile = useCallback(
     async (profile: CopyProfileId) => {
       setActiveCopyProfile(profile);
@@ -756,11 +1068,16 @@ export const App: React.FC = () => {
     [toast],
   );
 
-  // ------------------------------------------------------------------ spectra
-  const applyLoaded = useCallback((loaded: SpectraLoadedDto) => {
-    setSpectra((prev) => spectraPatchFromLoaded(loaded, prev));
-    setActiveMode("spectra");
-  }, []);
+  // ------------------------------------------------------------------ spectra & multiplets & assign
+  const applyLoaded = useCallback(
+    (loaded: SpectraLoadedDto, markDirty = true) => {
+      setSpectra((prev) => spectraPatchFromLoaded(loaded, prev));
+      if (markDirty) setDirty(true);
+      setActiveMode("spectra");
+      void refreshMultipletsAndLinks();
+    },
+    [refreshMultipletsAndLinks],
+  );
 
   const applyImport = useCallback(
     (imported: BrukerImport) => {
@@ -781,7 +1098,6 @@ export const App: React.FC = () => {
     [applyLoaded, toast],
   );
 
-  /** Smart import of any path: expno, fid / acqus, pdata/1/1r, a parent sample folder or a .zip. */
   const handleImportPath = useCallback(
     async (path: string) => {
       try {
@@ -838,60 +1154,87 @@ export const App: React.FC = () => {
     [applyImport, toast],
   );
 
-  // Entering Spectra with nothing loaded opens the first built-in BMRB sample (when bundled).
+  // Entering Spectra or Assign with nothing loaded opens the first built-in BMRB sample (when bundled).
   useEffect(() => {
-    if (activeMode !== "spectra" || spectra.loadedFolder || autoLoadedRef.current) return;
+    if ((activeMode !== "spectra" && activeMode !== "assign") || spectra.loadedFolder || autoLoadedRef.current) return;
     const first = devFixtures[0];
     if (!first) return;
     autoLoadedRef.current = true;
-    void handleLoadFixture(first.path);
-  }, [activeMode, devFixtures, handleLoadFixture, spectra.loadedFolder]);
+    void openBruker1d(first.path)
+      .then((loaded) => {
+        setSpectra((prev) => spectraPatchFromLoaded(loaded, prev));
+        void refreshMultipletsAndLinks();
+      })
+      .catch(() => undefined);
+  }, [activeMode, devFixtures, refreshMultipletsAndLinks, spectra.loadedFolder]);
 
-  const handleCommitPhase = useCallback(async (ph0Deg: number, ph1Deg: number) => {
-    const updated = await updateSpectraRecipe({ ph0_deg: ph0Deg, ph1_deg: ph1Deg });
-    if (updated) {
-      setSpectra((prev) => ({
-        ...prev,
-        ph0Deg: updated.ph0_deg,
-        ph1Deg: updated.ph1_deg,
-        recipeVersion: prev.recipeVersion + 1,
-      }));
+  useEffect(() => {
+    if (activeMode === "assign") {
+      void refreshMultipletsAndLinks();
     }
-  }, []);
+  }, [activeMode, refreshMultipletsAndLinks]);
 
-  const handleToggleBaseline = useCallback(async (enabled: boolean) => {
-    setSpectra((prev) => ({ ...prev, arplsEnabled: enabled }));
-    const updated = await updateSpectraRecipe({ arpls_enabled: enabled });
-    if (updated) {
-      setSpectra((prev) => ({
-        ...prev,
-        arplsEnabled: updated.arpls_enabled,
-        arplsLog10Lambda: updated.arpls_log10_lambda,
-        recipeVersion: prev.recipeVersion + 1,
-      }));
-      setStatusMessage(
-        enabled ? `arPLS baseline applied (${updated.elapsed_ms.toFixed(1)} ms)` : "Baseline correction bypassed",
-      );
-    }
-  }, []);
+  const handleCommitPhase = useCallback(
+    async (ph0Deg: number, ph1Deg: number) => {
+      const updated = await updateSpectraRecipe({ ph0_deg: ph0Deg, ph1_deg: ph1Deg });
+      if (updated) {
+        setDirty(true);
+        setSpectra((prev) => ({
+          ...prev,
+          ph0Deg: updated.ph0_deg,
+          ph1Deg: updated.ph1_deg,
+          recipeVersion: prev.recipeVersion + 1,
+        }));
+        void refreshMultipletsAndLinks();
+      }
+    },
+    [refreshMultipletsAndLinks],
+  );
 
-  const handleCommitLambda = useCallback(async (log10Lambda: number) => {
-    setSpectra((prev) => ({ ...prev, arplsLog10Lambda: log10Lambda }));
-    const updated = await updateSpectraRecipe({ arpls_log10_lambda: log10Lambda });
-    if (updated) {
-      setSpectra((prev) => ({
-        ...prev,
-        arplsEnabled: updated.arpls_enabled,
-        arplsLog10Lambda: updated.arpls_log10_lambda,
-        recipeVersion: prev.recipeVersion + 1,
-      }));
-      setStatusMessage(`arPLS λ = 10^${updated.arpls_log10_lambda.toFixed(1)} (${updated.elapsed_ms.toFixed(1)} ms)`);
-    }
-  }, []);
+  const handleToggleBaseline = useCallback(
+    async (enabled: boolean) => {
+      setSpectra((prev) => ({ ...prev, arplsEnabled: enabled }));
+      const updated = await updateSpectraRecipe({ arpls_enabled: enabled });
+      if (updated) {
+        setDirty(true);
+        setSpectra((prev) => ({
+          ...prev,
+          arplsEnabled: updated.arpls_enabled,
+          arplsLog10Lambda: updated.arpls_log10_lambda,
+          recipeVersion: prev.recipeVersion + 1,
+        }));
+        void refreshMultipletsAndLinks();
+        setStatusMessage(
+          enabled ? `arPLS baseline applied (${updated.elapsed_ms.toFixed(1)} ms)` : "Baseline correction bypassed",
+        );
+      }
+    },
+    [refreshMultipletsAndLinks],
+  );
+
+  const handleCommitLambda = useCallback(
+    async (log10Lambda: number) => {
+      setSpectra((prev) => ({ ...prev, arplsLog10Lambda: log10Lambda }));
+      const updated = await updateSpectraRecipe({ arpls_log10_lambda: log10Lambda });
+      if (updated) {
+        setDirty(true);
+        setSpectra((prev) => ({
+          ...prev,
+          arplsEnabled: updated.arpls_enabled,
+          arplsLog10Lambda: updated.arpls_log10_lambda,
+          recipeVersion: prev.recipeVersion + 1,
+        }));
+        void refreshMultipletsAndLinks();
+        setStatusMessage(`arPLS λ = 10^${updated.arpls_log10_lambda.toFixed(1)} (${updated.elapsed_ms.toFixed(1)} ms)`);
+      }
+    },
+    [refreshMultipletsAndLinks],
+  );
 
   const handleAutoPhase = useCallback(async () => {
     try {
       const res = await runAutoPhase();
+      setDirty(true);
       setSpectra((prev) => ({
         ...prev,
         ph0Deg: res.ph0_deg,
@@ -900,15 +1243,17 @@ export const App: React.FC = () => {
         autoPhaseMethod: res.method,
         recipeVersion: prev.recipeVersion + 1,
       }));
+      void refreshMultipletsAndLinks();
       toast("ok", `Auto-phase · PH0 ${res.ph0_deg.toFixed(1)}°, PH1 ${res.ph1_deg.toFixed(1)}° (${res.elapsed_ms.toFixed(1)} ms)`);
     } catch (err) {
       toast("error", errorText(err));
     }
-  }, [toast]);
+  }, [refreshMultipletsAndLinks, toast]);
 
   const handleSolventLockRef = useCallback(async () => {
     const updated = await updateSpectraRecipe({ auto_reference: true });
     if (updated) {
+      setDirty(true);
       setSpectra((prev) => ({
         ...prev,
         solventName: updated.solvent || prev.solventName,
@@ -920,19 +1265,167 @@ export const App: React.FC = () => {
         fullPpmRight: updated.ppm_right,
         recipeVersion: prev.recipeVersion + 1,
       }));
+      void refreshMultipletsAndLinks();
       if (updated.solvent_ref_matched && updated.solvent_ref_ppm != null) {
         toast("ok", `Lock-Ref: ${updated.solvent || "solvent"} → ${updated.solvent_ref_ppm.toFixed(2)} ppm`);
       } else {
-        toast(
-          "info",
-          `Lock-Ref: no reference peak locked for ${updated.solvent || "solvent"} (${updated.nucleus})`,
-        );
+        toast("info", `Lock-Ref: no reference peak locked for ${updated.solvent || "solvent"} (${updated.nucleus})`);
       }
       return;
     }
     setSpectra((prev) => ({ ...prev, solventName: "CDCl₃", solventRefPpm: 7.26, solventRefMatched: true, pivotPpm: 7.26 }));
     setStatusMessage("Lock-Ref: CDCl₃ → 7.26 ppm (preview)");
-  }, [toast]);
+  }, [refreshMultipletsAndLinks, toast]);
+
+  const handleManualReference = useCallback(
+    async (deltaPpm: number) => {
+      const nextDelta = spectraRef.current.manualShiftDeltaPpm + deltaPpm;
+      const updated = await updateSpectraRecipe({ manual_shift_delta_ppm: nextDelta });
+      if (updated) {
+        setDirty(true);
+        setSpectra((prev) => ({
+          ...prev,
+          ppmLeft: updated.ppm_left,
+          ppmRight: updated.ppm_right,
+          fullPpmLeft: updated.ppm_left,
+          fullPpmRight: updated.ppm_right,
+          manualShiftDeltaPpm: updated.manual_shift_delta_ppm ?? nextDelta,
+          recipeVersion: prev.recipeVersion + 1,
+        }));
+        void refreshMultipletsAndLinks();
+      }
+      toast("ok", `Manual shift reference applied (Δ ${deltaPpm >= 0 ? "+" : ""}${deltaPpm.toFixed(3)} ppm)`);
+    },
+    [refreshMultipletsAndLinks, toast],
+  );
+
+  const handleAnalyzeMultiplets = useCallback(
+    async (expectedTotalH?: number | null) => {
+      try {
+        let resolvedH: number | null =
+          typeof expectedTotalH === "number" && Number.isFinite(expectedTotalH) && expectedTotalH > 0
+            ? expectedTotalH
+            : null;
+        if (resolvedH == null && isProtonSpectrum(spectraRef.current.nucleus)) {
+          const formulaH = formulaHydrogenCount(propertiesRef.current.formula);
+          if (formulaH !== null && formulaH > 0) {
+            resolvedH = formulaH;
+          }
+        }
+        const list = await spectraAnalyzeMultiplets(resolvedH);
+        setMultiplets(list);
+        const freshLinks = await assignListLinks();
+        setAssignLinks(freshLinks);
+        setDirty(true);
+        toast("ok", `Picked ${list.length} multiplet${list.length === 1 ? "" : "s"}`);
+      } catch (err) {
+        toast("error", `Multiplet analysis failed: ${errorText(err)}`);
+      }
+    },
+    [toast],
+  );
+
+  const handleAddIntegralRegion = useCallback(
+    async (ppmHigh: number, ppmLow: number) => {
+      try {
+        const list = await spectraAddIntegralRegion(ppmHigh, ppmLow);
+        setMultiplets(list);
+        setDirty(true);
+        toast("ok", `Added integral ${ppmHigh.toFixed(2)}–${ppmLow.toFixed(2)} ppm`);
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [toast],
+  );
+
+  const handleDeleteMultiplet = useCallback(
+    async (id: string) => {
+      try {
+        const m = multipletsRef.current.find((item) => item.id === id);
+        const label = m ? multipletDisplayLabel(m) : id;
+        const list = await spectraDeleteMultiplet(id);
+        setMultiplets(list);
+        const freshLinks = await assignListLinks();
+        setAssignLinks(freshLinks);
+        setDirty(true);
+        toast("info", `Deleted multiplet ${label}`);
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [toast],
+  );
+
+  const handleCalibrateIntegral = useCallback(
+    async (id: string, referenceH: number) => {
+      try {
+        const m = multipletsRef.current.find((item) => item.id === id);
+        const label = m ? multipletDisplayLabel(m) : id;
+        const list = await spectraCalibrateIntegral(id, referenceH);
+        setMultiplets(list);
+        setDirty(true);
+        toast("ok", `Calibrated ${label} = ${referenceH.toFixed(1)} H`);
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [toast],
+  );
+
+  const handleCopyExperimental = useCallback(
+    async (style: ExperimentalStyle) => {
+      try {
+        const text = await spectraDraftExperimental(style, true);
+        toast("ok", `Copied ${style.toUpperCase()} Experimental text (${text.length} chars)`);
+      } catch (err) {
+        toast("error", `Copy failed: ${errorText(err)}`);
+      }
+    },
+    [toast],
+  );
+
+  const handleExportSpectraFigure = useCallback(
+    async (req: SpectraExportFigureRequest) => {
+      try {
+        const receipt = await spectraExportFigure(req);
+        toast(receipt.ok ? "ok" : "error", receipt.message);
+      } catch (err) {
+        toast("error", `Spectrum export failed: ${errorText(err)}`);
+      }
+    },
+    [toast],
+  );
+
+  const handleCreateAssignLink = useCallback(
+    async (atomId: string, multipletId: string, hSlot?: string | null) => {
+      try {
+        const m = multipletsRef.current.find((item) => item.id === multipletId);
+        const label = m ? multipletDisplayLabel(m) : multipletId;
+        const list = await assignCreateLink(atomId, multipletId, hSlot ?? "All");
+        setAssignLinks(list);
+        setDirty(true);
+        toast("ok", `Linked ${label} ↔ ${atomId} (${hSlot ?? "All"})`);
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [toast],
+  );
+
+  const handleDeleteAssignLink = useCallback(
+    async (id: string) => {
+      try {
+        const list = await assignDeleteLink(id);
+        setAssignLinks(list);
+        setDirty(true);
+        toast("info", "Removed assignment link");
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [toast],
+  );
 
   const handleFullSpectrum = useCallback(() => {
     setSpectra((prev) => ({
@@ -941,6 +1434,8 @@ export const App: React.FC = () => {
       ppmRight: prev.fullPpmRight,
       yScale: 1.0,
       boxZoomActive: false,
+      manualRefActive: false,
+      integrateActive: false,
     }));
     setStatusMessage("Full spectrum");
   }, []);
@@ -957,7 +1452,7 @@ export const App: React.FC = () => {
 
   // ------------------------------------------------------------------ action router
   const executeAction = useCallback(
-    async (action: string, targetId?: string) => {
+    async (action: string, targetId?: string, fromHoverKey = false) => {
       switch (action) {
         case "mode.draw":
           setActiveMode("draw");
@@ -974,14 +1469,44 @@ export const App: React.FC = () => {
         case "ui.toggle_ai":
           setAiOpen((v) => !v);
           return;
+        case "ui.export_options":
+          setExportOpen(true);
+          return;
+        case "export.open_figsmith":
+          await handleOpenInFigsmith();
+          return;
+        case "ui.guide_book":
+          setGuideOpen((v) => !v);
+          return;
         case "ui.check_updates":
           openUpdates();
           return;
         case "view.print_preview_lock":
           setPrintPreviewLock((v) => !v);
           return;
+        case "view.toggle_warnings":
+          handleToggleWarnings();
+          return;
+        case "ai.review_structure":
+          handleAskAiAboutWarning(undefined);
+          return;
         case "view.toggle_theme":
           handleToggleTheme(false);
+          return;
+        case "view.zoom_in":
+          drawRef.current?.zoomIn();
+          return;
+        case "view.zoom_out":
+          drawRef.current?.zoomOut();
+          return;
+        case "view.zoom_fit":
+          drawRef.current?.fitCamera();
+          return;
+        case "view.zoom_100":
+          drawRef.current?.zoom100();
+          return;
+        case "view.zoom_selection":
+          drawRef.current?.fitSelection();
           return;
         case "ui.toggle_inspector":
           setShowInspector((v) => !v);
@@ -994,7 +1519,7 @@ export const App: React.FC = () => {
           if (activeMode === "draw") await copySelectionToCanvas();
           return;
         case "clipboard.smart_paste":
-          if (activeMode === "draw") await pasteCanvasFragment();
+          if (activeMode === "draw") await handleSmartPaste();
           return;
         case "draw.duplicate":
           await duplicateSelection();
@@ -1072,7 +1597,11 @@ export const App: React.FC = () => {
           selectTool({ tool: "eraser" });
           return;
         case "atom.inline_label_edit":
-          if (targetId) drawRef.current?.openLabelEditor(targetId);
+          if (!targetId) {
+            toast("info", "Hover an atom or bond on the canvas first, then press its shortcut or right-click");
+            return;
+          }
+          drawRef.current?.openLabelEditor(targetId);
           return;
         case "structure.clear":
           await clearCanvas();
@@ -1085,6 +1614,8 @@ export const App: React.FC = () => {
             ...p,
             activeHud: p.activeHud === "phase" ? "none" : "phase",
             boxZoomActive: false,
+            manualRefActive: false,
+            integrateActive: false,
           }));
           return;
         case "spectra.auto_phase":
@@ -1095,10 +1626,33 @@ export const App: React.FC = () => {
             ...p,
             activeHud: p.activeHud === "baseline" ? "none" : "baseline",
             boxZoomActive: false,
+            manualRefActive: false,
+            integrateActive: false,
           }));
           return;
         case "spectra.solvent_lock_ref":
           await handleSolventLockRef();
+          return;
+        case "spectra.manual_ref":
+          setSpectra((p) => ({
+            ...p,
+            manualRefActive: !p.manualRefActive,
+            boxZoomActive: false,
+            integrateActive: false,
+            activeHud: "none",
+          }));
+          return;
+        case "spectra.analyze_multiplets":
+          await handleAnalyzeMultiplets();
+          return;
+        case "spectra.integrate_mode":
+          setSpectra((p) => ({
+            ...p,
+            integrateActive: !p.integrateActive,
+            boxZoomActive: false,
+            manualRefActive: false,
+            activeHud: "none",
+          }));
           return;
         case "spectra.full_spectrum":
           handleFullSpectrum();
@@ -1106,10 +1660,18 @@ export const App: React.FC = () => {
         case "spectra.fit_height":
           setSpectra((p) => ({ ...p, yScale: 1.0 }));
           return;
+        case "spectra.scale_up":
+          setSpectra((p) => ({ ...p, yScale: Math.min(64, p.yScale * 1.25) }));
+          return;
+        case "spectra.scale_down":
+          setSpectra((p) => ({ ...p, yScale: Math.max(0.15, p.yScale / 1.25) }));
+          return;
         case "spectra.box_zoom":
           setSpectra((p) => ({
             ...p,
             boxZoomActive: !p.boxZoomActive,
+            manualRefActive: false,
+            integrateActive: false,
             ...(p.boxZoomActive ? {} : { activeHud: "none" }),
           }));
           return;
@@ -1127,11 +1689,25 @@ export const App: React.FC = () => {
           setSpectra((p) => ({ ...p, crosshairEnabled: !p.crosshairEnabled }));
           return;
         case "spectra.pointer":
-          setSpectra((p) => ({ ...p, boxZoomActive: false, activeHud: "none" }));
+          setSpectra((p) => ({
+            ...p,
+            boxZoomActive: false,
+            manualRefActive: false,
+            integrateActive: false,
+            activeHud: "none",
+          }));
           return;
-        default:
-          // Every remaining keymap action (atom.*, bond.*, history.*, structure.flip_*) is a Rust edit.
-          await runAction(action, targetId);
+        default: {
+          if ((action.startsWith("atom.") || action.startsWith("bond.")) && !targetId) {
+            toast("info", "Hover an atom or bond on the canvas first, then press its shortcut or right-click");
+            return;
+          }
+          const okToast = fromHoverKey ? `${hoverActionShortLabel(action)} applied · ⌘Z` : undefined;
+          await runAction(action, targetId, okToast);
+          if (fromHoverKey && targetId) {
+            drawRef.current?.flashEntity(targetId);
+          }
+        }
       }
     },
     [
@@ -1139,16 +1715,20 @@ export const App: React.FC = () => {
       clearCanvas,
       copySelectionToCanvas,
       duplicateSelection,
-      pasteCanvasFragment,
+      handleAnalyzeMultiplets,
       handleAutoPhase,
       handleCopyProfile,
       handleExport,
       handleFullSpectrum,
       handleNewCompound,
       handleOpen,
+      handleOpenInFigsmith,
       handleSave,
+      handleSmartPaste,
       handleSolventLockRef,
       handleToggleTheme,
+      handleToggleWarnings,
+      handleAskAiAboutWarning,
       openUpdates,
       runAction,
       selectTool,
@@ -1180,7 +1760,6 @@ export const App: React.FC = () => {
         return;
       }
 
-      // A live selection wins over hover: ⌘A then ⌫ / Delete removes everything in one undo step.
       if (
         activeMode === "draw" &&
         !inField &&
@@ -1197,7 +1776,7 @@ export const App: React.FC = () => {
         }
       }
 
-      const hovered = hoveredHitRef.current;
+      const hovered = getEphemeralSnapshot().hoveredHit;
       const hoveredKind =
         hovered?.kind === "atom"
           ? "atom"
@@ -1207,11 +1786,18 @@ export const App: React.FC = () => {
               ? "superatom"
               : "none";
 
-      const match = dispatchKeyEvent(e, { mode: activeMode, hoveredKind });
+      const match = dispatchKeyEvent(e, {
+        mode: activeMode,
+        hoveredKind,
+        hoverKeysEnabled: hoverKeysRef.current,
+      });
       if (!match) return;
 
       e.preventDefault();
-      void executeAction(match.action, hovered?.id);
+      const isHoverMutation =
+        (match.scope === "DrawHoverAtom" || match.scope === "DrawHoverBond") &&
+        match.action !== "atom.inline_label_edit";
+      void executeAction(match.action, hovered?.id, isHoverMutation);
     };
 
     const onKeyUp = (e: KeyboardEvent): void => {
@@ -1264,6 +1850,27 @@ export const App: React.FC = () => {
       case "view.toggle_theme":
         handleToggleTheme(false);
         break;
+      case "view.zoom_in":
+        drawRef.current?.zoomIn();
+        break;
+      case "view.zoom_out":
+        drawRef.current?.zoomOut();
+        break;
+      case "view.zoom_fit":
+        drawRef.current?.fitCamera();
+        break;
+      case "view.zoom_100":
+        drawRef.current?.zoom100();
+        break;
+      case "view.zoom_selection":
+        drawRef.current?.fitSelection();
+        break;
+      case "help.guide_book":
+        setGuideOpen(true);
+        break;
+      case "file.export_options":
+        setExportOpen(true);
+        break;
       case "edit.undo":
         if (isEditableElement(document.activeElement)) {
           document.execCommand("undo");
@@ -1305,7 +1912,6 @@ export const App: React.FC = () => {
         void handleCopyProfile("inchikey_text");
         break;
       case "file.new":
-        // "New Blank Canvas": clears the active compound (one undo step).
         setActiveMode("draw");
         void clearCanvas();
         break;
@@ -1355,7 +1961,6 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Native menu (Check for Updates… / AI Assistant & MCP…) + Live MCP Bridge pushes.
   const liveEventRef = useRef<(kind: "updates" | "ai" | "scene") => void>(() => undefined);
   liveEventRef.current = (kind): void => {
     if (kind === "updates") {
@@ -1390,7 +1995,7 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // ------------------------------------------------------------------ app-wide Finder drag-and-drop
+  // ------------------------------------------------------------------ Smart Finder drag-and-drop & OS open-files
   const dropRef = useRef<(paths: readonly string[]) => void>(() => undefined);
   dropRef.current = (paths: readonly string[]): void => {
     if (paths.length === 0) return;
@@ -1400,7 +2005,8 @@ export const App: React.FC = () => {
         try {
           await openStudyDocument(studyPath);
           const st = await getStudyState();
-          if (st) applyStudy(st);
+          if (st) applyStudy(st, true);
+          setDirty(false);
           setActiveMode("draw");
           drawRef.current?.clearSelection();
           await refreshScene();
@@ -1413,6 +2019,25 @@ export const App: React.FC = () => {
       })();
       return;
     }
+
+    const structurePaths = paths.filter((p) => STRUCTURE_IMPORT_EXTENSIONS.test(p));
+    if (structurePaths.length > 0) {
+      void (async () => {
+        setActiveMode("draw");
+        for (const sp of structurePaths) {
+          try {
+            const receipt = await drawImportFile(sp, false);
+            await afterEdit(receipt);
+            drawRef.current?.fitCamera();
+            toast("ok", `Imported ${sp.split("/").pop() ?? sp}`);
+          } catch (err) {
+            toast("error", `Import failed: ${errorText(err)}`);
+          }
+        }
+      })();
+      return;
+    }
+
     toast("info", "Importing NMR data…");
     void (async () => {
       const collected: BrukerExperiment[] = [];
@@ -1434,10 +2059,34 @@ export const App: React.FC = () => {
       if (lastImported) {
         applyImport({ ...lastImported, experiments: collected.length > 0 ? collected : lastImported.experiments });
       } else {
-        toast("error", "No supported NMR experiment found in dropped files");
+        toast("error", "No supported structure or NMR file found in dropped items");
       }
     })();
   };
+
+  // Consume pending OS-launched open-file paths & listen for future Finder double-clicks
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void appConsumePendingOpenPaths().then((paths) => {
+      if (!disposed && paths.length > 0) dropRef.current(paths);
+    });
+    void listen<string[]>("bondsmith://open-files", (event) => {
+      if (Array.isArray(event.payload) && event.payload.length > 0) {
+        dropRef.current(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1469,27 +2118,115 @@ export const App: React.FC = () => {
   const activeCompound = study?.compounds.find((c) => c.active);
   const studyName = study?.document_name ?? "Untitled Study.chemz";
 
+  const handleOpenSmilesInsert = useCallback(() => {
+    setShowInspector(true);
+    window.setTimeout(() => smilesInputRef.current?.focus(), 40);
+  }, []);
+
+  const handleUpdateSpectra = useCallback((patch: Partial<SpectraState>) => {
+    setSpectra((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleLoadBrukerFolder = useCallback(
+    (p: string) => {
+      void (devFixturesRef.current.some((f) => f.path === p) ? handleLoadFixture(p) : handleImportPath(p));
+    },
+    [handleImportPath, handleLoadFixture],
+  );
+
+  const handlePickBrukerFolder = useCallback(() => {
+    void handlePickBruker(true);
+  }, [handlePickBruker]);
+
+  const handlePickBrukerFile = useCallback(() => {
+    void handlePickBruker(false);
+  }, [handlePickBruker]);
+
+  const handleAutoPickMultiplets = useCallback(() => {
+    void handleAnalyzeMultiplets();
+  }, [handleAnalyzeMultiplets]);
+
+  const handleAnalyzeMultipletsClick = useCallback(
+    (expectedTotalH?: number | null) => {
+      void handleAnalyzeMultiplets(expectedTotalH);
+    },
+    [handleAnalyzeMultiplets],
+  );
+
+  const handleToggleBaselineClick = useCallback(
+    (enabled: boolean) => {
+      void handleToggleBaseline(enabled);
+    },
+    [handleToggleBaseline],
+  );
+
+  const handleAutoPhaseClick = useCallback(() => {
+    void handleAutoPhase();
+  }, [handleAutoPhase]);
+
+  const handleSolventLockRefClick = useCallback(() => {
+    void handleSolventLockRef();
+  }, [handleSolventLockRef]);
+
+  const handleDeleteMultipletClick = useCallback(
+    (id: string) => {
+      void handleDeleteMultiplet(id);
+    },
+    [handleDeleteMultiplet],
+  );
+
+  const handleCalibrateIntegralClick = useCallback(
+    (id: string, refH: number) => {
+      void handleCalibrateIntegral(id, refH);
+    },
+    [handleCalibrateIntegral],
+  );
+
+  const handleCopyExperimentalClick = useCallback(
+    (style: ExperimentalStyle) => {
+      void handleCopyExperimental(style);
+    },
+    [handleCopyExperimental],
+  );
+
+  const handleExportSpectraFigureClick = useCallback(
+    (req: SpectraExportFigureRequest) => {
+      void handleExportSpectraFigure(req);
+    },
+    [handleExportSpectraFigure],
+  );
+
+  const handleSelectExperimentClick = useCallback(
+    (exp: BrukerExperiment) => {
+      void handleSelectExperiment(exp);
+    },
+    [handleSelectExperiment],
+  );
+
   return (
     <div className="app-shell">
       <TitleBar
         studyName={studyName}
         compoundLabel={activeCompound?.label ?? properties.label}
+        dirty={dirty}
         activeMode={activeMode}
+        activeStyleId={activeStyleId}
         printPreviewLock={printPreviewLock}
         showStudyTree={showStudyTree}
         showInspector={showInspector}
         theme={theme}
         themePreference={themePreference}
         onChangeMode={setActiveMode}
+        onChangeStyle={(id) => void handleChangeStyle(id)}
         onTogglePrintPreview={() => setPrintPreviewLock((v) => !v)}
         onToggleStudyTree={() => setShowStudyTree((v) => !v)}
         onToggleInspector={() => setShowInspector((v) => !v)}
         onOpenCommandPalette={() => setPaletteOpen(true)}
+        onOpenExportOptions={() => setExportOpen(true)}
+        onCopyProfile={(p) => void handleCopyProfile(p)}
+        onOpenInFigsmith={() => void handleOpenInFigsmith()}
+        onOpenGuideBook={() => setGuideOpen(true)}
         onToggleTheme={handleToggleTheme}
-        onNewCompound={handleNewCompound}
-        onOpen={() => void handleOpen()}
-        onSave={() => void handleSave(false)}
-        onClearCanvas={() => void clearCanvas()}
         aiOpen={aiOpen}
         onToggleAi={() => setAiOpen((v) => !v)}
         updateVersion={updateInfo?.update_available === true ? updateInfo.latest_version : null}
@@ -1548,17 +2285,22 @@ export const App: React.FC = () => {
                 printPreviewLock={printPreviewLock}
                 spacePanHeld={spacePanHeld}
                 theme={theme}
-                onHoverChange={(hit, pt) => {
-                  setHoveredHit(hit);
-                  setCursorWorldPt(pt);
-                }}
-                onTelemetry={setTelemetry}
                 onEdit={(op) => void runEdit(op)}
+                onAction={(action, targetId) => void executeAction(action, targetId, false)}
                 onSelectionChange={setSelection}
                 onHint={setStatusMessage}
                 onSpacePanUsed={() => {
                   spacePanDraggedRef.current = true;
                 }}
+                onSmartPaste={(x, y) => void handleSmartPaste(x, y)}
+                onOpenSmilesInsert={handleOpenSmilesInsert}
+                onAlign={(mode) => void alignSelection(mode)}
+                onDuplicate={() => void duplicateSelection()}
+                onDeleteSelection={() => void deleteSelection()}
+                onStyle={(patch) => void styleSelection(patch)}
+                warnings={activeWarnings}
+                showWarnings={showWarnings}
+                focusedWarningId={focusedWarningId}
               />
             </>
           )}
@@ -1566,30 +2308,42 @@ export const App: React.FC = () => {
           {activeMode === "spectra" && (
             <SpectraCanvas
               state={spectra}
+              multiplets={multiplets}
               printPreviewLock={printPreviewLock}
               theme={theme}
-              onUpdateState={(patch) => setSpectra((prev) => ({ ...prev, ...patch }))}
+              onUpdateState={handleUpdateSpectra}
               onCommitPhase={(p0, p1) => void handleCommitPhase(p0, p1)}
-              onToggleBaseline={(enabled) => void handleToggleBaseline(enabled)}
+              onToggleBaseline={handleToggleBaselineClick}
               onCommitLambda={(l) => void handleCommitLambda(l)}
-              onAutoPhase={() => void handleAutoPhase()}
-              onSolventLockRef={() => void handleSolventLockRef()}
+              onAutoPhase={handleAutoPhaseClick}
+              onSolventLockRef={handleSolventLockRefClick}
+              onManualReference={(delta) => void handleManualReference(delta)}
+              onAnalyzeMultiplets={handleAutoPickMultiplets}
+              onAddIntegralRegion={(hi, lo) => void handleAddIntegralRegion(hi, lo)}
+              onCalibrateIntegral={handleCalibrateIntegralClick}
               onFullSpectrum={handleFullSpectrum}
-              onPickBrukerFolder={() => void handlePickBruker(true)}
-              onPickBrukerFile={() => void handlePickBruker(false)}
-              onTelemetry={setTelemetry}
-              onRustFrameTiming={(ipcMs, bytes) => {
-                setRustIpcMs(ipcMs);
-                setSpectraBytes(bytes);
-              }}
-              onCursorPpm={setCursorPpm}
+              onPickBrukerFolder={handlePickBrukerFolder}
+              onPickBrukerFile={handlePickBrukerFile}
             />
           )}
 
           {activeMode === "assign" && (
-            <AssignPreview
+            <AssignWorkbench
+              scene={scene}
+              sceneJson={sceneJson}
+              activeStyleId={activeStyleId}
               properties={properties}
               spectra={spectra}
+              multiplets={multiplets}
+              links={assignLinks}
+              printPreviewLock={printPreviewLock}
+              theme={theme}
+              onUpdateSpectra={handleUpdateSpectra}
+              onFullSpectrum={handleFullSpectrum}
+              onAnalyzeMultiplets={handleAutoPickMultiplets}
+              onCreateLink={(atomId, multipletId, slot) => void handleCreateAssignLink(atomId, multipletId, slot)}
+              onDeleteLink={(id) => void handleDeleteAssignLink(id)}
+              onCopyExperimental={handleCopyExperimentalClick}
               onSwitchToDraw={() => setActiveMode("draw")}
               onSwitchToSpectra={() => setActiveMode("spectra")}
             />
@@ -1599,16 +2353,14 @@ export const App: React.FC = () => {
         {showInspector && activeMode === "draw" && (
           <DrawInspector
             properties={properties}
-            activeStyleId={activeStyleId}
             activeCopyProfile={activeCopyProfile}
             selection={selection}
             atomCount={atomCount}
-            onSubmitSmiles={(s) => void handleSubmitSmiles(s)}
-            onChangeStyle={(id) => void handleChangeStyle(id)}
+            smilesInputRef={smilesInputRef}
+            onSubmitSmiles={(s, replace) => void handleSubmitSmiles(s, replace)}
             onCopyProfile={(p) => void handleCopyProfile(p)}
-            onSave={(saveAs) => void handleSave(saveAs)}
-            onOpen={() => void handleOpen()}
-            onExport={(f) => void handleExport(f)}
+            onOpenExportOptions={() => setExportOpen(true)}
+            onOpenInFigsmith={() => void handleOpenInFigsmith()}
             onClearCanvas={() => void clearCanvas()}
             onDeleteSelection={() => void deleteSelection()}
             sceneJson={sceneJson}
@@ -1616,66 +2368,133 @@ export const App: React.FC = () => {
             onShadeRing={(hex) => void shadeRing(hex)}
             onAlign={(mode) => void alignSelection(mode)}
             onDuplicate={() => void duplicateSelection()}
-            onInsertScheme={(id) => void handleInsertScheme(id)}
+            warnings={activeWarnings}
+            showWarnings={showWarnings}
+            focusedWarningId={focusedWarningId}
+            structureCheckRef={structureCheckRef}
+            onToggleWarnings={handleToggleWarnings}
+            onFocusWarning={handleFocusWarning}
+            onApplyLintFix={(w) => void handleApplyLintFix(w)}
+            onAskAiAboutWarning={handleAskAiAboutWarning}
           />
         )}
 
         {showInspector && activeMode === "spectra" && (
           <SpectraInspector
             state={spectra}
+            multiplets={multiplets}
             devFixtures={devFixtures}
-            lastIpcMs={rustIpcMs}
-            lastPayloadBytes={spectraBytes}
-            onUpdateState={(patch) => setSpectra((prev) => ({ ...prev, ...patch }))}
-            onToggleBaseline={(enabled) => void handleToggleBaseline(enabled)}
-            onAutoPhase={() => void handleAutoPhase()}
-            onSolventLockRef={() => void handleSolventLockRef()}
-            onLoadBrukerFolder={(p) => void (devFixtures.some((f) => f.path === p) ? handleLoadFixture(p) : handleImportPath(p))}
-            onPickBrukerFolder={() => void handlePickBruker(true)}
-            onPickBrukerFile={() => void handlePickBruker(false)}
+            onUpdateState={handleUpdateSpectra}
+            onToggleBaseline={handleToggleBaselineClick}
+            onAutoPhase={handleAutoPhaseClick}
+            onSolventLockRef={handleSolventLockRefClick}
+            onAnalyzeMultiplets={handleAnalyzeMultipletsClick}
+            onDeleteMultiplet={handleDeleteMultipletClick}
+            onCalibrateIntegral={handleCalibrateIntegralClick}
+            onCopyExperimental={handleCopyExperimentalClick}
+            onExportFigure={handleExportSpectraFigureClick}
+            onLoadBrukerFolder={handleLoadBrukerFolder}
+            onPickBrukerFolder={handlePickBrukerFolder}
+            onPickBrukerFile={handlePickBrukerFile}
             experiments={experiments}
-            onSelectExperiment={(exp) => void handleSelectExperiment(exp)}
+            onSelectExperiment={handleSelectExperimentClick}
           />
         )}
       </main>
 
       <StatusBar
         mode={activeMode}
-        telemetry={telemetry}
-        rustIpcMs={rustIpcMs}
-        hoveredHit={hoveredHit}
-        cursorWorldPt={cursorWorldPt}
-        cursorPpm={cursorPpm}
         statusMessage={statusMessage}
         runtimeStatus={runtimeStatus}
         printPreviewLock={printPreviewLock}
+        hoverKeysEnabled={hoverKeysEnabled}
+        onToggleHoverKeys={handleToggleHoverKeys}
+        warnings={activeWarnings}
+        showWarnings={showWarnings}
+        onToggleWarnings={handleToggleWarnings}
+        onFocusStructureCheck={handleFocusStructureCheck}
       />
 
       {dropActive && (
         <div className="app-drop-overlay" aria-hidden="true">
           <div className="app-drop-card">
-            <strong>Drop to import 1D NMR</strong>
-            <span>Bruker experiment or sample folder · .zip · fid / acqus / pdata/1/1r</span>
+            <strong>Drop to open or import</strong>
+            <span>.chemz / .mol / .sdf / .cdxml / .json / .svg / .pdf / .png · or Bruker 1D NMR folder / .zip</span>
           </div>
         </div>
       )}
 
       <Toasts
         toasts={toasts}
-        rightOffset={
-          aiOpen
-            ? 416
-            : showInspector && activeMode !== "assign"
-              ? "calc(var(--inspector-w) + 16px)"
-              : 16
-        }
+        rightOffset={aiOpen ? 416 : 16}
       />
 
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onExecute={(action) => void executeAction(action, hoveredHit?.id)}
+        onExecute={(action) => void executeAction(action, getEphemeralSnapshot().hoveredHit?.id)}
       />
+
+      <ExportOptionsModal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        onExport={handleExportWithOptions}
+        onOpenInFigsmith={handleOpenInFigsmith}
+      />
+
+      <GuideBookModal
+        open={guideOpen}
+        theme={theme}
+        onClose={() => setGuideOpen(false)}
+        onToast={toast}
+      />
+
+      {closeConfirmOpen && (
+        <div className="palette-backdrop export-backdrop" onClick={() => setCloseConfirmOpen(false)}>
+          <div
+            className="close-confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Unsaved Changes"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="update-head">
+              <strong>Unsaved Changes</strong>
+              <button
+                type="button"
+                className="chrome-icon-btn"
+                onClick={() => setCloseConfirmOpen(false)}
+                aria-label="Cancel close"
+                title="Cancel (Esc)"
+              >
+                ×
+              </button>
+            </header>
+            <p className="close-confirm-body">
+              You have unsaved changes in <strong>{studyName}</strong>. Do you want to save your study before closing?
+            </p>
+            <div className="close-confirm-actions">
+              <button type="button" className="secondary-btn" onClick={() => setCloseConfirmOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="secondary-btn danger"
+                onClick={() => void handleConfirmDiscardAndQuit()}
+              >
+                Discard &amp; Quit
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => void handleConfirmSaveAndClose()}
+              >
+                Save &amp; Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <AiAssistantDrawer
         open={aiOpen}
@@ -1691,6 +2510,17 @@ export const App: React.FC = () => {
         onUndoAiEdit={() => runAction("history.undo", undefined, "Undid AI edit")}
         onOpenUpdates={openUpdates}
         onToast={toast}
+        pendingAiPrompt={pendingAiPrompt}
+        onConsumePendingAiPrompt={(id) =>
+          setPendingAiPrompt((cur) => (cur && cur.id === id ? null : cur))
+        }
+        structureContext={{
+          label: properties.label,
+          smiles: properties.smiles,
+          formula: properties.formula,
+          cipLabels: properties.cip_labels,
+          warnings: activeWarnings,
+        }}
       />
 
       <UpdateModal

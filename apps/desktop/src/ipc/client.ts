@@ -36,6 +36,37 @@ export interface RuntimeStatus {
   };
 }
 
+export type WarningSeverity = "error" | "warning" | "info";
+export type WarningCategory =
+  | "valence"
+  | "stereochemistry"
+  | "geometry"
+  | "sanitization"
+  | "aromaticity"
+  | "charge";
+
+export interface StructureWarningDto {
+  readonly id: string;
+  readonly code: string;
+  readonly severity: WarningSeverity;
+  readonly category: WarningCategory;
+  readonly title: string;
+  readonly message: string;
+  readonly atom_ids: readonly string[];
+  readonly bond_ids: readonly string[];
+  readonly x_pt: number;
+  readonly y_pt: number;
+  readonly can_auto_fix: boolean;
+  readonly fix_hint?: string | null;
+}
+
+export interface LintReportDto {
+  readonly warnings: readonly StructureWarningDto[];
+  readonly error_count: number;
+  readonly warning_count: number;
+  readonly info_count: number;
+}
+
 export interface CompoundPropertiesDto {
   readonly compound_id: string;
   readonly label: string;
@@ -50,6 +81,7 @@ export interface CompoundPropertiesDto {
   readonly cip_labels: readonly string[];
   readonly active_style_id: StyleSheetId;
   readonly rdkit_ready: boolean;
+  readonly warnings?: readonly StructureWarningDto[];
 }
 
 export interface DevBmrbFixture {
@@ -83,6 +115,9 @@ export interface SpectraLoadedDto {
   readonly ppm_right: number;
   readonly num_points: number;
   readonly elapsed_ms: number;
+  readonly manual_shift_delta_ppm?: number;
+  readonly lb_hz?: number;
+  readonly zf_factor?: number;
 }
 
 export interface SpectraFrameRequest {
@@ -106,6 +141,8 @@ export interface UpdateRecipeRequest {
   readonly arpls_log10_lambda?: number;
   readonly auto_reference?: boolean;
   readonly manual_shift_delta_ppm?: number;
+  readonly lb_hz?: number;
+  readonly zf_factor?: number;
 }
 
 export interface ActionReceipt {
@@ -148,6 +185,7 @@ export type ArrowKind =
   | "retrosynthetic"
   | "block_wide"
   | "curved_mechanism"
+  | "curved_fishhook"
   | "curved_byproduct";
 
 /** Mirror of `chem_model::ChemStampKind`. */
@@ -298,7 +336,42 @@ export type DrawOp =
       readonly atom_id?: string | null;
       readonly bond_id?: string | null;
       readonly fill_hex: string;
-    };
+    }
+  | {
+      readonly op: "rotate_selection";
+      readonly selection: SchemeSelection;
+      readonly angle_deg: number;
+      readonly pivot_x: number;
+      readonly pivot_y: number;
+    }
+  | {
+      readonly op: "flip_selection";
+      readonly selection: SchemeSelection;
+      readonly axis: "horizontal" | "vertical";
+    }
+  | {
+      readonly op: "set_arrow_geometry";
+      readonly id: string;
+      readonly start_x: number;
+      readonly start_y: number;
+      readonly end_x: number;
+      readonly end_y: number;
+      readonly control_x?: number | null;
+      readonly control_y?: number | null;
+    }
+  | { readonly op: "flip_arrow_bow"; readonly id: string }
+  | {
+      readonly op: "set_shape_geometry";
+      readonly id: string;
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+      readonly arc_start_deg?: number | null;
+      readonly arc_end_deg?: number | null;
+    }
+  | { readonly op: "set_stamp_scale"; readonly id: string; readonly scale: number }
+  | { readonly op: "clean_up_selection"; readonly selection: SchemeSelection };
 
 export interface EditReceipt extends ActionReceipt {
   readonly atoms: number;
@@ -518,7 +591,7 @@ export async function getRuntimeStatus(): Promise<RuntimeStatus> {
   }
   return {
     app_name: "BondSmith",
-    version: "0.2.0",
+    version: "0.3.0",
     promotion_status: "non_mac_os",
     low_power_mode: false,
     rdkit_ready: false,
@@ -663,6 +736,30 @@ export async function schemeInsertTemplate(templateId: SchemeTemplateInfo["id"])
 export async function refreshProperties(): Promise<CompoundPropertiesDto | null> {
   if (!isTauriRuntime()) return null;
   return invoke<CompoundPropertiesDto>("draw_refresh_properties");
+}
+
+export async function drawValidateStructure(): Promise<LintReportDto> {
+  if (isTauriRuntime()) {
+    return invoke<LintReportDto>("draw_validate_structure");
+  }
+  return { warnings: [], error_count: 0, warning_count: 0, info_count: 0 };
+}
+
+export async function drawApplyLintFix(args: {
+  readonly warningId: string;
+  readonly code: string;
+  readonly atomIds: readonly string[];
+  readonly bondIds: readonly string[];
+}): Promise<EditReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<EditReceipt>("draw_apply_lint_fix", {
+      warningId: args.warningId,
+      code: args.code,
+      atomIds: [...args.atomIds],
+      bondIds: [...args.bondIds],
+    });
+  }
+  throw new Error(WEB_PREVIEW_READ_ONLY);
 }
 
 export async function copyToClipboard(profile: CopyProfileId): Promise<ActionReceipt> {
@@ -1089,7 +1186,9 @@ export interface StudyState {
   readonly active_id: string;
   readonly compounds: readonly CompoundSummary[];
   readonly properties: CompoundPropertiesDto;
+  readonly spectra?: SpectraLoadedDto | null;
   readonly message: string;
+  readonly dirty?: boolean;
 }
 
 export interface DialogOutcome<T> {
@@ -1197,6 +1296,7 @@ export interface AiSettingsSummary {
   readonly gemini_model: string;
   readonly ollama_base_url: string;
   readonly ollama_model: string;
+  readonly claude_cli_model?: string | null;
   readonly max_tool_rounds: number;
 }
 
@@ -1306,6 +1406,7 @@ export interface DownloadUpdateResult {
 }
 
 export const RELEASES_PAGE_URL = "https://github.com/jameshyojaelee/BondSmith/releases";
+export const GUIDE_BOOK_URL = "https://jameshyojaelee.github.io/BondSmith/guide/";
 
 export async function aiDetectProviders(): Promise<AiProvidersInfo> {
   if (!isTauriRuntime()) throw new Error(`AI provider detection ${DESKTOP_ONLY}`);
@@ -1377,7 +1478,477 @@ export async function appOpenReleasesPage(): Promise<void> {
   await invoke<void>("app_open_releases_page");
 }
 
+/** Opens the online Guide Book via Tauri opener or browser, falling back cleanly if offline/blocked. */
+export async function appOpenGuideBook(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    try {
+      const w = window.open(GUIDE_BOOK_URL, "_blank", "noopener,noreferrer");
+      return w !== null;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    await invoke<void>("app_open_guide_book");
+    return true;
+  } catch {
+    try {
+      const w = window.open(GUIDE_BOOK_URL, "_blank", "noopener,noreferrer");
+      if (w) return true;
+    } catch {
+      // Ignore WKWebView popup block
+    }
+    try {
+      await navigator.clipboard?.writeText(GUIDE_BOOK_URL);
+    } catch {
+      // Ignore clipboard restriction
+    }
+    return false;
+  }
+}
+
 export async function appDownloadAndOpenUpdate(req: DownloadUpdateRequest): Promise<DownloadUpdateResult> {
   if (!isTauriRuntime()) throw new Error(`Updating ${DESKTOP_ONLY}`);
   return invoke<DownloadUpdateResult>("app_download_and_open_update", { req });
+}
+
+// =============================================================================
+// v0.3 · Direct CAD, Smart Import/Export, NMR Multiplets, Assign Links, AI Stream
+// =============================================================================
+
+export type ExperimentalStyle = "acs" | "nature" | "rsc";
+
+export interface MultipletDto {
+  readonly id: string;
+  readonly label?: string | null;
+  readonly k_start?: number;
+  readonly k_end?: number;
+  readonly ppm_center: number;
+  readonly ppm_high: number;
+  readonly ppm_low: number;
+  readonly raw_area: number;
+  readonly normalized_h?: number | null;
+  readonly n_h?: number | null;
+  readonly lines_hz?: readonly number[];
+  readonly multiplicity: string;
+  readonly j_hz: readonly number[];
+}
+
+export function multipletDisplayLabel(m: Pick<MultipletDto, "id" | "label">): string {
+  return m.label || m.id;
+}
+
+export function multipletNormalizedH(m: Pick<MultipletDto, "normalized_h" | "n_h">): number | null {
+  return m.normalized_h ?? m.n_h ?? null;
+}
+
+/** Returns true for proton (`1H` / `H1` / `H`) spectra and false for heteronuclei (`13C`, `DEPT-135`, etc.). */
+export function isProtonSpectrum(nucleus?: string | null): boolean {
+  if (!nucleus) return true;
+  const norm = nucleus
+    .replace(/¹/g, "1")
+    .replace(/²/g, "2")
+    .replace(/³/g, "3")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+  return norm === "1H" || norm === "H1" || norm === "H";
+}
+
+/** Returns true when a molecular formula contains a generic dummy substituent `R` (not `Rh`, `Ru`, `Rb`, etc.). */
+export function formulaHasDummyGroup(formula: string): boolean {
+  return /R(?![a-z])/.test(formula);
+}
+
+/**
+ * Extracts total hydrogen count from a molecular formula like `C9H8O4` -> `8`.
+ * Ignores two-letter elements beginning with H (`He`, `Hf`, `Hg`, `Ho`, `Hs`) and returns `null` when empty or dummy `R` is present.
+ */
+export function formulaHydrogenCount(formula: string): number | null {
+  const clean = formula.trim();
+  if (!clean || formulaHasDummyGroup(clean)) return null;
+  const re = /H(?![a-z])(\d*)/g;
+  let total = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(clean)) !== null) {
+    total += match[1] === "" ? 1 : Number(match[1]);
+  }
+  return total;
+}
+
+/** Counts O and N heteroatoms in a molecular formula (ignoring `Os`, `Na`, `Nb`, `Ni`, etc.). */
+export function formulaExchangeableHeteroatomCount(formula: string): number {
+  const re = /(?:O|N)(?![a-z])(\d*)/g;
+  let total = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(formula)) !== null) {
+    total += match[1] === "" ? 1 : Number(match[1]);
+  }
+  return total;
+}
+
+/** Formats raw H-slot strings (`pro_r`, `ProR`, `pro_s`, `all`, etc.) cleanly as `ProR` / `ProS` / `All`. */
+export function formatHSlot(raw?: string | null): "All" | "ProR" | "ProS" {
+  const norm = (raw ?? "all").trim().toLowerCase().replace(/[^a-z]/g, "");
+  if (norm === "pror") return "ProR";
+  if (norm === "pros") return "ProS";
+  return "All";
+}
+
+export type HSlotKind = "all" | "pro_r" | "pro_s";
+
+export interface AssignmentLinkDto {
+  readonly id: string;
+  readonly atom_id?: string;
+  readonly multiplet_id?: string;
+  readonly h_slot?: string | null;
+  readonly compound_id?: string;
+  readonly spectrum_id?: string;
+  readonly provenance?: string;
+  readonly confidence?: number;
+  readonly targets?: ReadonlyArray<{
+    readonly target?: string;
+    readonly atom_id?: string;
+    readonly parent?: string;
+    readonly slot?: { readonly kind?: string; readonly index?: number } | string;
+  }>;
+  readonly spectral_target?: {
+    readonly kind?: string;
+    readonly multiplet_id?: string;
+    readonly peak_id?: string;
+  };
+}
+
+/** Extracts normalized `{ atomId, multipletId, hSlot, provenance }` from either flat or nested AssignmentLinkDto. */
+export function normalizeAssignmentLink(link: AssignmentLinkDto): {
+  readonly id: string;
+  readonly atomId: string;
+  readonly multipletId: string;
+  readonly hSlot: string;
+  readonly provenance: string;
+} {
+  let atomId = link.atom_id ?? "";
+  let rawSlot = link.h_slot ?? "All";
+  if (!atomId && link.targets && link.targets.length > 0) {
+    const t = link.targets[0]!;
+    atomId = t.parent ?? t.atom_id ?? "";
+    if (typeof t.slot === "string") {
+      rawSlot = t.slot;
+    } else if (t.slot && typeof t.slot === "object" && t.slot.kind) {
+      rawSlot = t.slot.kind;
+    }
+  }
+  const hSlot = formatHSlot(rawSlot);
+  const multipletId =
+    link.multiplet_id ??
+    link.spectral_target?.multiplet_id ??
+    link.spectral_target?.peak_id ??
+    "";
+  const provenance = link.provenance ?? "manual";
+  return { id: link.id, atomId, multipletId, hSlot, provenance };
+}
+
+export interface ExportOptionsRequest {
+  readonly format: ExportFormat;
+  readonly path?: string | null;
+  readonly transparentBg: boolean;
+  readonly outlineText: boolean;
+  readonly dpi: number;
+}
+
+export interface SpectraExportFigureRequest {
+  readonly format: "svg" | "pdf";
+  readonly path?: string | null;
+  readonly transparentBg: boolean;
+  readonly insetPpmHigh?: number | null;
+  readonly insetPpmLow?: number | null;
+}
+
+export interface AiImageAttachment {
+  readonly mime_type: "image/png" | "image/jpeg" | "image/webp";
+  readonly base64_data: string;
+}
+
+export interface AiStreamMessage {
+  readonly role: "user" | "assistant";
+  readonly content: string;
+  readonly images?: readonly AiImageAttachment[];
+}
+
+export interface AiStreamEvent {
+  readonly request_id: string;
+  readonly kind?: "delta" | "tool_start" | "tool_finish" | "done" | "error";
+  readonly type?: "delta" | "tool_start" | "tool_finish" | "done" | "error";
+  readonly text?: string;
+  readonly name?: string;
+  readonly summary?: string;
+  readonly message?: string;
+}
+
+export interface AiChatResponseDto extends AiChatResult {
+  readonly cancelled?: boolean;
+}
+
+export interface AiModelInfoDto {
+  readonly id: string;
+  readonly label: string;
+  readonly supports_vision: boolean;
+  readonly local: boolean;
+}
+
+export interface AiConnectionTestDto {
+  readonly ok: boolean;
+  readonly latency_ms: number;
+  readonly summary: string;
+  readonly detected_version: string | null;
+  readonly models: readonly AiModelInfoDto[];
+}
+
+export async function drawInsertSmiles(
+  smiles: string,
+  xPt?: number | null,
+  yPt?: number | null,
+): Promise<EditReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<EditReceipt>("draw_insert_smiles", {
+      smiles,
+      xPt: xPt ?? null,
+      yPt: yPt ?? null,
+    });
+  }
+  throw new Error(WEB_PREVIEW_READ_ONLY);
+}
+
+export async function drawSmartPaste(
+  xPt?: number | null,
+  yPt?: number | null,
+): Promise<EditReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<EditReceipt>("draw_smart_paste", {
+      xPt: xPt ?? null,
+      yPt: yPt ?? null,
+    });
+  }
+  throw new Error(WEB_PREVIEW_READ_ONLY);
+}
+
+export async function drawImportFile(path: string, replace: boolean): Promise<EditReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<EditReceipt>("draw_import_file", { path, replace });
+  }
+  throw new Error(WEB_PREVIEW_READ_ONLY);
+}
+
+export async function exportStructureWithOptions(
+  req: ExportOptionsRequest,
+): Promise<ActionReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<ActionReceipt>("export_structure_with_options", {
+      format: req.format,
+      path: req.path ?? null,
+      transparentBg: req.transparentBg,
+      outlineText: req.outlineText,
+      dpi: req.dpi,
+    });
+  }
+  throw new Error(`Export ${DESKTOP_ONLY}`);
+}
+
+export async function exportOpenInFigsmith(): Promise<ActionReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<ActionReceipt>("export_open_in_figsmith");
+  }
+  throw new Error(`Open in FigSmith ${DESKTOP_ONLY}`);
+}
+
+export async function documentIsDirty(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("document_is_dirty");
+  } catch {
+    return false;
+  }
+}
+
+export async function documentMarkClean(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>("document_mark_clean");
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function appConsumePendingOpenPaths(): Promise<readonly string[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const res = await invoke<string[]>("app_consume_pending_open_paths");
+    return Array.isArray(res) ? res : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function spectraAnalyzeMultiplets(
+  expectedTotalH?: number | null,
+): Promise<readonly MultipletDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<MultipletDto[]>("spectra_analyze_multiplets", {
+      expectedTotalH: expectedTotalH ?? null,
+    });
+  }
+  return [
+    { id: "M1", ppm_center: 8.10, ppm_high: 8.18, ppm_low: 8.02, raw_area: 1.0, normalized_h: 1.0, multiplicity: "dd", j_hz: [7.8, 1.6] },
+    { id: "M2", ppm_center: 7.61, ppm_high: 7.69, ppm_low: 7.53, raw_area: 1.0, normalized_h: 1.0, multiplicity: "td", j_hz: [7.8, 1.6] },
+    { id: "M3", ppm_center: 7.34, ppm_high: 7.42, ppm_low: 7.28, raw_area: 1.0, normalized_h: 1.0, multiplicity: "td", j_hz: [7.6, 1.2] },
+    { id: "M4", ppm_center: 7.13, ppm_high: 7.20, ppm_low: 7.06, raw_area: 1.0, normalized_h: 1.0, multiplicity: "dd", j_hz: [8.0, 1.2] },
+    { id: "M5", ppm_center: 2.35, ppm_high: 2.42, ppm_low: 2.28, raw_area: 3.0, normalized_h: 3.0, multiplicity: "s", j_hz: [] },
+  ];
+}
+
+export async function spectraGetMultiplets(): Promise<readonly MultipletDto[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const res = await invoke<MultipletDto[]>("spectra_get_multiplets");
+    return Array.isArray(res) ? res : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function spectraAddIntegralRegion(
+  ppmHigh: number,
+  ppmLow: number,
+): Promise<readonly MultipletDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<MultipletDto[]>("spectra_add_integral_region", { ppmHigh, ppmLow });
+  }
+  throw new Error(`NMR integration ${DESKTOP_ONLY}`);
+}
+
+export async function spectraDeleteMultiplet(id: string): Promise<readonly MultipletDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<MultipletDto[]>("spectra_delete_multiplet", { id });
+  }
+  throw new Error(`NMR multiplet edit ${DESKTOP_ONLY}`);
+}
+
+export async function spectraCalibrateIntegral(
+  id: string,
+  referenceH: number,
+): Promise<readonly MultipletDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<MultipletDto[]>("spectra_calibrate_integral", { id, referenceH });
+  }
+  throw new Error(`Integral calibration ${DESKTOP_ONLY}`);
+}
+
+export async function spectraDraftExperimental(
+  style: ExperimentalStyle,
+  copyToClipboard = false,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("spectra_draft_experimental", { style, copyToClipboard });
+  }
+  const text =
+    "1H NMR (400 MHz, CDCl3) δ 8.10 (dd, J = 7.8, 1.6 Hz, 1H), 7.61 (td, J = 7.8, 1.6 Hz, 1H), 7.34 (td, J = 7.6, 1.2 Hz, 1H), 7.13 (dd, J = 8.0, 1.2 Hz, 1H), 2.35 (s, 3H).";
+  if (copyToClipboard) {
+    if (!navigator.clipboard?.writeText) {
+      throw new Error("Clipboard API unavailable in this browser");
+    }
+    await navigator.clipboard.writeText(text);
+  }
+  return text;
+}
+
+export async function spectraExportFigure(
+  req: SpectraExportFigureRequest,
+): Promise<ActionReceipt> {
+  if (isTauriRuntime()) {
+    return invoke<ActionReceipt>("spectra_export_figure", {
+      format: req.format,
+      path: req.path ?? null,
+      transparentBg: req.transparentBg,
+      insetPpmHigh: req.insetPpmHigh ?? null,
+      insetPpmLow: req.insetPpmLow ?? null,
+    });
+  }
+  throw new Error(`Spectrum export ${DESKTOP_ONLY}`);
+}
+
+export async function assignListLinks(): Promise<readonly AssignmentLinkDto[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const res = await invoke<AssignmentLinkDto[]>("assign_list_links");
+    return Array.isArray(res) ? res : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function assignCreateLink(
+  atomId: string,
+  multipletId: string,
+  hSlot?: string | null,
+): Promise<readonly AssignmentLinkDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<AssignmentLinkDto[]>("assign_create_link", {
+      atomId,
+      multipletId,
+      hSlot: hSlot ?? null,
+    });
+  }
+  throw new Error(`Assign links ${DESKTOP_ONLY}`);
+}
+
+export async function assignDeleteLink(id: string): Promise<readonly AssignmentLinkDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<AssignmentLinkDto[]>("assign_delete_link", { id });
+  }
+  throw new Error(`Assign links ${DESKTOP_ONLY}`);
+}
+
+export async function aiChatStream(
+  requestId: string,
+  messages: readonly AiStreamMessage[],
+): Promise<AiChatResponseDto> {
+  if (isTauriRuntime()) {
+    return invoke<AiChatResponseDto>("ai_chat_stream", { requestId, messages });
+  }
+  throw new Error(`The AI assistant ${DESKTOP_ONLY}`);
+}
+
+export async function aiChatCancel(requestId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("ai_chat_cancel", { requestId });
+  } catch {
+    return false;
+  }
+}
+
+export async function aiListModels(): Promise<readonly AiModelInfoDto[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const res = await invoke<AiModelInfoDto[]>("ai_list_models");
+    return Array.isArray(res) ? res : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function aiTestConnection(): Promise<AiConnectionTestDto> {
+  if (isTauriRuntime()) {
+    return invoke<AiConnectionTestDto>("ai_test_connection");
+  }
+  throw new Error(`AI connection test ${DESKTOP_ONLY}`);
+}
+
+export async function aiUpdateSelection(selectionIds: readonly string[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>("ai_update_selection", { selectionIds });
+  } catch {
+    // Non-fatal
+  }
 }

@@ -1,30 +1,26 @@
 import React, { useState } from "react";
-import { CANONICAL_STYLES, type StyleSheetId } from "../data/styles";
 import type {
   AlignMode,
   CompoundPropertiesDto,
   CopyProfileId,
-  ExportFormat,
   SceneJson,
-  SchemeTemplateInfo,
+  StructureWarningDto,
   StylePatch,
 } from "../ipc/client";
 import { selectionCount, type DrawSelection } from "../canvas/DrawCanvas";
-import { ClearIcon, ExportIcon, OpenIcon, SaveIcon } from "./Icons";
-import { SchemeStylePanel, SchemeTemplateMenu } from "./SchemeStylePanel";
+import { ClearIcon, ExportIcon } from "./Icons";
+import { SchemeStylePanel } from "./SchemeStylePanel";
 
 export interface DrawInspectorProps {
   readonly properties: CompoundPropertiesDto;
-  readonly activeStyleId: StyleSheetId;
   readonly activeCopyProfile: CopyProfileId;
   readonly selection: DrawSelection;
   readonly atomCount: number;
-  readonly onSubmitSmiles: (smiles: string) => void;
-  readonly onChangeStyle: (styleId: StyleSheetId) => void;
+  readonly smilesInputRef?: React.RefObject<HTMLInputElement | null>;
+  readonly onSubmitSmiles: (smiles: string, replace: boolean) => void;
   readonly onCopyProfile: (profile: CopyProfileId) => void;
-  readonly onSave: (saveAs: boolean) => void;
-  readonly onOpen: () => void;
-  readonly onExport: (format: ExportFormat) => void;
+  readonly onOpenExportOptions: () => void;
+  readonly onOpenInFigsmith: () => void;
   readonly onClearCanvas: () => void;
   readonly onDeleteSelection: () => void;
   readonly sceneJson: SceneJson | null;
@@ -32,21 +28,41 @@ export interface DrawInspectorProps {
   readonly onShadeRing: (fillHex: string) => void;
   readonly onAlign: (mode: AlignMode) => void;
   readonly onDuplicate: () => void;
-  readonly onInsertScheme: (templateId: SchemeTemplateInfo["id"]) => void;
+  readonly warnings: readonly StructureWarningDto[];
+  readonly showWarnings: boolean;
+  readonly focusedWarningId: string | null;
+  readonly structureCheckRef?: React.RefObject<HTMLElement | null>;
+  readonly onToggleWarnings: () => void;
+  readonly onFocusWarning: (warning: StructureWarningDto) => void;
+  readonly onApplyLintFix: (warning: StructureWarningDto) => void;
+  readonly onAskAiAboutWarning: (warning?: StructureWarningDto) => void;
 }
 
-export const DrawInspector: React.FC<DrawInspectorProps> = ({
+/** Human-readable selection count: shows atoms (without double-counting bonds) or scheme object count. */
+function formatSelectionDeleteLabel(sel: DrawSelection): string {
+  const parts: string[] = [];
+  if (sel.atoms.length > 0) {
+    parts.push(`${sel.atoms.length} atom${sel.atoms.length === 1 ? "" : "s"}`);
+  } else if (sel.bonds.length > 0) {
+    parts.push(`${sel.bonds.length} bond${sel.bonds.length === 1 ? "" : "s"}`);
+  }
+  const objs = sel.arrows.length + sel.texts.length + sel.shapes.length + sel.stamps.length;
+  if (objs > 0) {
+    parts.push(`${objs} object${objs === 1 ? "" : "s"}`);
+  }
+  return parts.length > 0 ? `Delete selection (${parts.join(" + ")})` : "Delete selection";
+}
+
+export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
   properties,
-  activeStyleId,
   activeCopyProfile,
   selection,
   atomCount,
+  smilesInputRef,
   onSubmitSmiles,
-  onChangeStyle,
   onCopyProfile,
-  onSave,
-  onOpen,
-  onExport,
+  onOpenExportOptions,
+  onOpenInFigsmith,
   onClearCanvas,
   onDeleteSelection,
   sceneJson,
@@ -54,15 +70,23 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
   onShadeRing,
   onAlign,
   onDuplicate,
-  onInsertScheme,
+  warnings,
+  showWarnings,
+  focusedWarningId,
+  structureCheckRef,
+  onToggleWarnings,
+  onFocusWarning,
+  onApplyLintFix,
+  onAskAiAboutWarning,
 }) => {
   const [smilesDraft, setSmilesDraft] = useState<string>("");
+  const [replaceOnSmiles, setReplaceOnSmiles] = useState<boolean>(false);
+  const [propsExpanded, setPropsExpanded] = useState<boolean>(false);
+  const [copyMenuOpen, setCopyMenuOpen] = useState<boolean>(false);
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>): void => {
     e.preventDefault();
-    {
-      onSubmitSmiles(smilesDraft.trim());
-    }
+    onSubmitSmiles(smilesDraft.trim(), replaceOnSmiles);
   };
 
   const noAtoms = atomCount === 0;
@@ -73,26 +97,54 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
     (sceneJson?.stamps?.length ?? 0) > 0;
   const canvasEmpty = noAtoms && !hasSchemeObjects;
   const selCount = selectionCount(selection);
+  const hasSelection = selCount > 0;
   const rdkitPending = !properties.rdkit_ready && !noAtoms;
+
+  const activeCopyLabel =
+    activeCopyProfile === "ms_office_svg_first"
+      ? "Copy · MS Office (SVG)"
+      : activeCopyProfile === "canonical_smiles"
+        ? "Copy · Canonical SMILES"
+        : activeCopyProfile === "inchikey_text"
+          ? "Copy · InChIKey"
+          : "Copy · Universal (PDF 1.4)";
 
   return (
     <aside className="inspector" aria-label="Structure inspector">
-      <SchemeStylePanel
-        selection={selection}
-        scene={sceneJson}
-        onStyle={onStyle}
-        onShadeRing={onShadeRing}
-        onAlign={onAlign}
-        onDuplicate={onDuplicate}
-      />
+      {hasSelection && (
+        <SchemeStylePanel
+          selection={selection}
+          scene={sceneJson}
+          onStyle={onStyle}
+          onShadeRing={onShadeRing}
+          onAlign={onAlign}
+          onDuplicate={onDuplicate}
+        />
+      )}
+
       <section className="inspector-section">
-        <div className="panel-section-title">Live Properties · {properties.label}</div>
+        <div className="inspector-section-head">
+          <div className="panel-section-title">Properties · {properties.label}</div>
+          {hasSelection && !noAtoms && (
+            <button
+              type="button"
+              className="mini-link-btn"
+              onClick={() => setPropsExpanded((v) => !v)}
+            >
+              {propsExpanded ? "Collapse" : "Details"}
+            </button>
+          )}
+        </div>
         {noAtoms ? (
           <p className="inspector-caption">
             {hasSchemeObjects
               ? "Scheme-only canvas (0 atoms). Add a molecule with Benzene (J) or Bond (X) for live mass/SMILES."
               : <>Empty canvas. Pick <strong>Benzene</strong> (J) and click anywhere, or drag with <strong>Bond</strong> (X).</>}
           </p>
+        ) : hasSelection && !propsExpanded ? (
+          <div className="prop-summary-line mono">
+            <strong>{properties.formula}</strong> · MW {properties.ciaaw_mw.toFixed(2)} · [M+H]⁺ {properties.esi_m_plus_h.toFixed(4)}
+          </div>
         ) : (
           <dl className="prop-grid">
             <dt>Formula</dt>
@@ -120,87 +172,197 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
           </dl>
         )}
         <div className="inspector-row-actions">
-          {selCount > 0 && (
+          {hasSelection && (
             <button type="button" className="secondary-btn danger" onClick={onDeleteSelection}>
-              Delete selection ({selCount})
+              {formatSelectionDeleteLabel(selection)}
             </button>
           )}
-          <button type="button" className="secondary-btn" onClick={onClearCanvas} disabled={canvasEmpty} title="⌥⌘⌫ · undo with ⌘Z">
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={onClearCanvas}
+            disabled={canvasEmpty}
+            title="⌥⌘⌫ · undo with ⌘Z"
+          >
             <ClearIcon size={12} /> Clear canvas
           </button>
         </div>
       </section>
 
-      <SchemeTemplateMenu onInsert={onInsertScheme} />
-
-      <section className="inspector-section">
-        <div className="panel-section-title">Study · Save / Open / Export</div>
-        <div className="doc-btn-row">
-          <button type="button" className="secondary-btn" onClick={onOpen} title="⌘O">
-            <OpenIcon size={12} /> Open…
-          </button>
-          <button type="button" className="secondary-btn" onClick={() => onSave(false)} title="⌘S">
-            <SaveIcon size={12} /> Save
-          </button>
-          <button type="button" className="secondary-btn" onClick={() => onSave(true)} title="⇧⌘S">
-            Save As…
-          </button>
-        </div>
-        <div className="doc-btn-row" style={{ marginTop: 5 }}>
-          {(["pdf", "svg", "png"] as const).map((f) => (
-            <button key={f} type="button" className="secondary-btn" onClick={() => onExport(f)} disabled={canvasEmpty}>
-              <ExportIcon /> {f === "pdf" ? "PDF 1.4" : f === "svg" ? "SVG" : "PNG 600"}
+      <section
+        ref={structureCheckRef}
+        className="inspector-section structure-check-section"
+        aria-label="Structure Check"
+        data-warning-count={warnings.length}
+      >
+        {warnings.length === 0 ? (
+          <div className="structure-check-clean-row">
+            <span className="lint-ok-text">✓ Structure Check · No valence or stereo issues</span>
+            <button
+              type="button"
+              className="mini-link-btn"
+              onClick={() => onAskAiAboutWarning(undefined)}
+              title="Ask your connected AI for a deeper review (tautomerism, stereochemistry, synthetic feasibility)"
+            >
+              Ask AI
             </button>
-          ))}
-        </div>
+          </div>
+        ) : (
+          <>
+            <div className="inspector-section-head">
+              <div className="panel-section-title">Structure Check ({warnings.length})</div>
+              <div className="structure-check-head-actions">
+                <button
+                  type="button"
+                  className="mini-link-btn"
+                  onClick={onToggleWarnings}
+                  title="Toggle on-canvas warning halos"
+                >
+                  {showWarnings ? "Hide" : "Show"}
+                </button>
+                <button
+                  type="button"
+                  className="mini-link-btn"
+                  onClick={() => onAskAiAboutWarning(undefined)}
+                  title="Ask your connected AI to review all structure warnings"
+                >
+                  Ask AI (All)
+                </button>
+              </div>
+            </div>
+            <div className="lint-list">
+              {warnings.map((w) => (
+                <div
+                  key={w.id}
+                  className={`lint-card is-${w.severity} ${focusedWarningId === w.id ? "is-focused" : ""}`}
+                  data-warning-id={w.id}
+                  data-warning-code={w.code}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onFocusWarning(w)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onFocusWarning(w);
+                    }
+                  }}
+                >
+                  <div className="lint-card-head">
+                    <span className={`lint-sev-dot is-${w.severity}`} aria-hidden="true" />
+                    <span className="lint-card-title" title={w.title}>
+                      {w.title}
+                    </span>
+                    <span className="lint-cat-badge">{w.category}</span>
+                  </div>
+                  <p className="lint-card-msg">{w.message}</p>
+                  <div className="lint-card-actions" onClick={(e) => e.stopPropagation()}>
+                    {w.can_auto_fix && (
+                      <button
+                        type="button"
+                        className="lint-fix-btn"
+                        title={w.fix_hint || "Apply 1-click deterministic fix"}
+                        onClick={() => onApplyLintFix(w)}
+                      >
+                        Fix
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="lint-ai-btn"
+                      onClick={() => onAskAiAboutWarning(w)}
+                      title="Ask your connected AI to explain and resolve this warning"
+                    >
+                      Ask My AI
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
       </section>
 
       <section className="inspector-section">
-        <div className="panel-section-title">Copy to Clipboard</div>
-        <div className="action-stack">
+        <div className="panel-section-title">Copy as…</div>
+        <div className="copy-split-row">
           <button
             type="button"
-            className={`copy-btn ${activeCopyProfile === "universal_mac_pdf14" ? "is-active" : ""}`}
-            onClick={() => onCopyProfile("universal_mac_pdf14")}
+            className="copy-btn is-active copy-split-main"
+            onClick={() => onCopyProfile(activeCopyProfile)}
             disabled={canvasEmpty}
           >
-            <span>Vector · Universal (PDF 1.4)</span>
+            <span>{activeCopyLabel}</span>
             <kbd>⌘C</kbd>
           </button>
           <button
             type="button"
-            className={`copy-btn ${activeCopyProfile === "ms_office_svg_first" ? "is-active" : ""}`}
-            onClick={() => onCopyProfile("ms_office_svg_first")}
-            disabled={canvasEmpty}
+            className="secondary-btn copy-split-toggle"
+            aria-label="More copy formats"
+            aria-expanded={copyMenuOpen}
+            onClick={() => setCopyMenuOpen((v) => !v)}
           >
-            <span>Vector · MS Office (SVG-first)</span>
-            <kbd>⇧⌥⌘C</kbd>
-          </button>
-          <button
-            type="button"
-            className={`copy-btn ${activeCopyProfile === "canonical_smiles" ? "is-active" : ""}`}
-            onClick={() => onCopyProfile("canonical_smiles")}
-            disabled={noAtoms}
-          >
-            <span>Canonical SMILES (live)</span>
-            <kbd>⌥⌘C</kbd>
-          </button>
-          <button
-            type="button"
-            className={`copy-btn ${activeCopyProfile === "inchikey_text" ? "is-active" : ""}`}
-            onClick={() => onCopyProfile("inchikey_text")}
-            disabled={noAtoms}
-          >
-            <span>InChIKey</span>
-            <kbd>⇧⌘C</kbd>
+            ▾
           </button>
         </div>
+        {copyMenuOpen && (
+          <div className="action-stack" style={{ marginTop: 6 }}>
+            <button
+              type="button"
+              className={`copy-btn ${activeCopyProfile === "universal_mac_pdf14" ? "is-active" : ""}`}
+              onClick={() => {
+                onCopyProfile("universal_mac_pdf14");
+                setCopyMenuOpen(false);
+              }}
+              disabled={canvasEmpty}
+            >
+              <span>Vector · Universal (PDF 1.4)</span>
+              <kbd>⌘C</kbd>
+            </button>
+            <button
+              type="button"
+              className={`copy-btn ${activeCopyProfile === "ms_office_svg_first" ? "is-active" : ""}`}
+              onClick={() => {
+                onCopyProfile("ms_office_svg_first");
+                setCopyMenuOpen(false);
+              }}
+              disabled={canvasEmpty}
+            >
+              <span>Vector · MS Office (SVG-first)</span>
+              <kbd>⇧⌥⌘C</kbd>
+            </button>
+            <button
+              type="button"
+              className={`copy-btn ${activeCopyProfile === "canonical_smiles" ? "is-active" : ""}`}
+              onClick={() => {
+                onCopyProfile("canonical_smiles");
+                setCopyMenuOpen(false);
+              }}
+              disabled={noAtoms}
+            >
+              <span>Canonical SMILES (live)</span>
+              <kbd>⌥⌘C</kbd>
+            </button>
+            <button
+              type="button"
+              className={`copy-btn ${activeCopyProfile === "inchikey_text" ? "is-active" : ""}`}
+              onClick={() => {
+                onCopyProfile("inchikey_text");
+                setCopyMenuOpen(false);
+              }}
+              disabled={noAtoms}
+            >
+              <span>InChIKey</span>
+              <kbd>⇧⌘C</kbd>
+            </button>
+          </div>
+        )}
       </section>
 
       <section className="inspector-section">
-        <div className="panel-section-title">Replace with SMILES → CoordGen 2D</div>
+        <div className="panel-section-title">Insert SMILES → CoordGen 2D</div>
         <form onSubmit={handleSubmit} className="smiles-form">
           <input
+            ref={smilesInputRef}
             type="text"
             className="mono-input"
             value={smilesDraft}
@@ -209,33 +371,42 @@ export const DrawInspector: React.FC<DrawInspectorProps> = ({
             aria-label="SMILES input"
             spellCheck={false}
           />
+          <label className="inspector-checkbox">
+            <input
+              type="checkbox"
+              checked={replaceOnSmiles}
+              onChange={(e) => setReplaceOnSmiles(e.target.checked)}
+            />
+            <span>Replace current structure</span>
+          </label>
           <button type="submit" className="primary-btn">
-            Generate 2D (undoable)
+            {replaceOnSmiles ? "Replace with 2D" : "Insert at Canvas"}
           </button>
         </form>
       </section>
 
       <section className="inspector-section">
-        <div className="panel-section-title">Journal Style</div>
-        <div className="style-list">
-          {CANONICAL_STYLES.map((style) => {
-            const active = style.id === activeStyleId;
-            return (
-              <button
-                key={style.id}
-                type="button"
-                className={`style-option ${active ? "is-active" : ""}`}
-                onClick={() => onChangeStyle(style.id)}
-              >
-                <span className="style-option-name">{style.name}</span>
-                <span className="style-option-meta">
-                  L={style.fixedBondLengthPt}pt · w={style.plainLineWidthPt}pt · {style.atomFontFamily} {style.atomFontSizePt}pt
-                </span>
-              </button>
-            );
-          })}
+        <div className="panel-section-title">Export &amp; Hand-Off</div>
+        <div className="inspector-row-actions">
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={onOpenExportOptions}
+            disabled={canvasEmpty}
+            title="Export Options (⇧⌘E)"
+          >
+            <ExportIcon /> Export Options…
+          </button>
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={onOpenInFigsmith}
+            disabled={canvasEmpty}
+          >
+            Open in FigSmith…
+          </button>
         </div>
       </section>
     </aside>
   );
-};
+});

@@ -19,6 +19,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/jameshyojaelee/BondSmith/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/jameshyojaelee/BondSmith/releases";
+pub const GUIDE_BOOK_URL: &str = "https://jameshyojaelee.github.io/BondSmith/guide/";
 const REPO_PATH_PREFIX: &str = "/jameshyojaelee/BondSmith/";
 const SHA256SUMS_NAME: &str = "SHA256SUMS.txt";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
@@ -493,6 +494,17 @@ pub async fn app_open_releases_page() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(|| open_with_os(RELEASES_PAGE_URL))
         .await
         .map_err(|e| format!("open task failed: {e}"))?
+}
+
+/// Opens the fixed BondSmith User Guide Book in the default browser (takes no URL argument).
+#[tauri::command]
+pub async fn app_open_guide_book() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        open_with_os(GUIDE_BOOK_URL)?;
+        Ok(GUIDE_BOOK_URL.to_owned())
+    })
+    .await
+    .map_err(|e| format!("open guide book task failed: {e}"))?
 }
 
 #[tauri::command]

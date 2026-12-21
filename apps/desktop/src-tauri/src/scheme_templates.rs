@@ -152,7 +152,7 @@ impl Pen {
         let (s, e) = (Point2D::new(start.0, start.1), Point2D::new(end.0, end.1));
         let control = matches!(
             kind,
-            ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct
+            ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct | ArrowKind::CurvedFishhook
         )
         .then(|| scheme_ops::curved_control(s, e));
         self.g.arrows.push(SchemeArrow {

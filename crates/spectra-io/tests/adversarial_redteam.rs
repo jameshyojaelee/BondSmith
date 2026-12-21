@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use spectra_io::{
     Bruker1D, ByteOrder, GroupDelaySource, SampleType, SpectraIoError, decode_samples,
-    find_file_case_insensitive,
+    find_dir_case_insensitive, find_file_case_insensitive, resolve_pdata_dir,
 };
 
 fn scratch(tag: &str) -> PathBuf {
@@ -279,4 +279,113 @@ fn valid_fid_remains_readable_when_secondary_pdata_is_corrupt() {
     assert_eq!(e.fid.len(), 2);
     assert!(e.processed.is_none(), "corrupt pdata should degrade to None");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn exported_dir_and_pdata_resolvers_and_read_fast_edge_cases() {
+    // 1. Exported `find_dir_case_insensitive` & `resolve_pdata_dir` (case-insensitive + numeric fallback).
+    let d_ci = scratch("r2-resolve-pdata");
+    let p10 = d_ci.join("PDATA").join("10");
+    let p2 = d_ci.join("PDATA").join("2");
+    let p1_incomplete = d_ci.join("PDATA").join("1");
+    std::fs::create_dir_all(&p10).unwrap();
+    std::fs::create_dir_all(&p2).unwrap();
+    std::fs::create_dir_all(&p1_incomplete).unwrap();
+    // pdata/1 has procs only (no 1r) -> must be skipped!
+    std::fs::write(p1_incomplete.join("PROCS"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p10.join("PROCS"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p10.join("1R"), encode_i32_le(&[10, 20, 30, 40])).unwrap();
+    std::fs::write(p2.join("PROCS"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p2.join("1R"), encode_i32_le(&[1, 2, 3, 4])).unwrap();
+
+    assert!(find_dir_case_insensitive(&d_ci, "pdata").is_some());
+    let (num_any, path_any) = resolve_pdata_dir(&d_ci, None).expect("lowest valid numeric procno");
+    assert_eq!(num_any, 2);
+    assert_eq!(
+        std::fs::canonicalize(&path_any).unwrap(),
+        std::fs::canonicalize(&p2).unwrap()
+    );
+    let (num_pref, path_pref) = resolve_pdata_dir(&d_ci, Some(10)).expect("preferred procno 10");
+    assert_eq!(num_pref, 10);
+    assert_eq!(
+        std::fs::canonicalize(&path_pref).unwrap(),
+        std::fs::canonicalize(&p10).unwrap()
+    );
+    let (num_fb, path_fb) = resolve_pdata_dir(&d_ci, Some(1)).expect("fallback from incomplete 1 to 2");
+    assert_eq!(num_fb, 2);
+    assert_eq!(
+        std::fs::canonicalize(&path_fb).unwrap(),
+        std::fs::canonicalize(&p2).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&d_ci);
+
+    // 2. `read_fast()` on 0-byte `fid` + valid `1r` must eagerly load `pdata`!
+    let d_zero_fid = scratch("r2-zero-fid-fast");
+    std::fs::write(d_zero_fid.join("acqus"), acqus("16", "0", "")).unwrap();
+    std::fs::write(d_zero_fid.join("fid"), []).unwrap();
+    let p1 = d_zero_fid.join("pdata").join("1");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::write(p1.join("procs"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p1.join("1r"), encode_i32_le(&[5, 10, 15, 20])).unwrap();
+
+    let e_zero = Bruker1D::read_fast(&d_zero_fid).expect("read_fast on 0-byte fid + valid 1r");
+    assert!(!e_zero.has_fid());
+    assert!(e_zero.pdata_1r_available());
+    let proc = e_zero.processed.as_ref().expect("pdata must be eagerly loaded when fid is 0 bytes");
+    assert_eq!(proc.real, vec![5.0, 10.0, 15.0, 20.0]);
+    let _ = std::fs::remove_dir_all(&d_zero_fid);
+
+    // 3. `read_fast()` on non-empty `fid` with `TD = 0` + valid `1r` must eagerly load `pdata`!
+    let d_td0 = scratch("r2-td0-fast");
+    std::fs::write(d_td0.join("acqus"), acqus("0", "0", "")).unwrap();
+    std::fs::write(d_td0.join("fid"), encode_i32_le(&[1, 2, 3, 4])).unwrap();
+    let p1_td0 = d_td0.join("pdata").join("1");
+    std::fs::create_dir_all(&p1_td0).unwrap();
+    std::fs::write(p1_td0.join("procs"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p1_td0.join("1r"), encode_i32_le(&[7, 8, 9, 10])).unwrap();
+
+    let e_td0 = Bruker1D::read_fast(&d_td0).expect("read_fast on TD=0 + valid 1r");
+    assert!(e_td0.fid_td().is_empty());
+    assert!(e_td0.processed.is_some(), "pdata must be eagerly loaded when acqus.td_complex() == 0");
+    let _ = std::fs::remove_dir_all(&d_td0);
+
+    // 4. `read_fast()` on valid `fid` + truncated `1r` must NOT report `pdata_1r_available() == true`.
+    let d_trunc = scratch("r2-trunc-1r-fast");
+    std::fs::write(d_trunc.join("acqus"), acqus("4", "0", "")).unwrap();
+    std::fs::write(d_trunc.join("fid"), encode_i32_le(&[1, 2, 3, 4])).unwrap();
+    let p1_tr = d_trunc.join("pdata").join("1");
+    std::fs::create_dir_all(&p1_tr).unwrap();
+    std::fs::write(p1_tr.join("procs"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p1_tr.join("1r"), [1u8, 2, 3, 4, 5]).unwrap(); // 5 bytes, not a multiple of 4!
+
+    let e_trunc = Bruker1D::read_fast(&d_trunc).expect("read_fast with truncated 1r");
+    assert!(e_trunc.has_fid());
+    assert!(
+        !e_trunc.pdata_1r_available(),
+        "truncated 1r (len % sample_width != 0) must not report pdata_1r_available() == true"
+    );
+    let _ = std::fs::remove_dir_all(&d_trunc);
+
+    // 5. `load_pdata_if_needed()` must NOT clear `lazy_pdata_dir` on error (repeat call must still fail!).
+    let d_err = scratch("r2-lazy-err-repeat");
+    std::fs::write(d_err.join("acqus"), acqus("4", "0", "")).unwrap();
+    std::fs::write(d_err.join("fid"), encode_i32_le(&[1, 2, 3, 4])).unwrap();
+    let p1_err = d_err.join("pdata").join("1");
+    std::fs::create_dir_all(&p1_err).unwrap();
+    std::fs::write(p1_err.join("procs"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p1_err.join("1r"), encode_i32_le(&[1, 2, 3, 4])).unwrap();
+    // Corrupt 1i (truncated to 3 bytes) so read_procs_meta succeeds, but read_pdata fails!
+    std::fs::write(p1_err.join("1i"), [1u8, 2, 3]).unwrap();
+
+    let mut e_err = Bruker1D::read_fast(&d_err).expect("read_fast succeeds");
+    assert!(e_err.pdata_1r_available());
+    assert!(e_err.load_pdata_if_needed().is_err(), "first lazy load must return error");
+    assert!(
+        e_err.load_pdata_if_needed().is_err(),
+        "second lazy load must NOT swallow the error and return Ok(None)"
+    );
+    // Fixing the corrupt 1i then allows a subsequent retry to succeed.
+    std::fs::write(p1_err.join("1i"), encode_i32_le(&[0, 0, 0, 0])).unwrap();
+    assert!(e_err.load_pdata_if_needed().expect("retry succeeds after repair").is_some());
+    let _ = std::fs::remove_dir_all(&d_err);
 }

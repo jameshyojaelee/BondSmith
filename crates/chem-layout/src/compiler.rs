@@ -1,6 +1,6 @@
 //! Single authoritative chemical CAD geometry & typography layout compiler.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chem_model::{
     AtomId, BondId, BondOrder, BondStereo, DoubleBondOffset, FontWeight, JournalStyle, SceneAtom,
@@ -10,11 +10,11 @@ use parley::LayoutContext;
 use swash::scale::ScaleContext;
 use thiserror::Error;
 
+use crate::color::parse_hex_rgba;
 use crate::display::{
     DisplayGlyphRun, DisplayLine, DisplayPolygon, DisplayScene, HitEntry, HitKind, LabelBox,
-    LineCap,
+    LineCap, SemanticGroup, SemanticGroupKind,
 };
-use crate::color::parse_hex_rgba;
 use crate::fonts::{FontFace, FontRegistry};
 use crate::geom::{Rect, Vec2, polygon_intersects_rect, segment_intersection};
 use crate::rings::{RingCycle, find_small_rings};
@@ -23,7 +23,9 @@ use crate::scheme::{
     layout_ring_crossing_bond, layout_ring_fill, layout_shape, layout_stamp, layout_text_box,
     neighbor_dirs,
 };
-use crate::text::{GlyphOutline, PathVerb, build_atom_label_spans, shape_label};
+use crate::text::{
+    GlyphOutline, PathVerb, build_atom_label_spans, shape_label_with_options,
+};
 
 /// Default publication black RGBA (`#000000FF`).
 pub const COLOR_INK_BLACK: u32 = 0x0000_00FF;
@@ -53,6 +55,23 @@ impl Default for LayoutOptions {
     }
 }
 
+/// Controls optional compilation work such as `swash` vector glyph outline tessellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// When `true` (default), tessellates `swash` vector glyph outlines for PDF / outlined SVG.
+    /// When `false`, skips `swash` outline tessellation while keeping exact glyph positions,
+    /// metrics, bounding box, lines, polygons, backdrops, and hit targets.
+    pub include_glyph_outlines: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            include_glyph_outlines: true,
+        }
+    }
+}
+
 /// Compiles a canonical [`SceneGraph`] under a [`JournalStyle`] into a single authoritative
 /// [`DisplayScene`] (`lines`, `polygons`, `glyph_runs`, `glyph_outlines`, `hit_entries`, `label_boxes`).
 pub fn compile_scene(
@@ -60,6 +79,36 @@ pub fn compile_scene(
     style: &JournalStyle,
     fonts: &mut FontRegistry,
     options: LayoutOptions,
+) -> Result<DisplayScene, LayoutError> {
+    compile_scene_with_options(scene, style, fonts, options, CompileOptions::default())
+}
+
+/// Fast outline-free interactive compiler (`include_glyph_outlines: false`), skipping `swash`
+/// glyph outline tessellation for responsive live desktop frames.
+pub fn compile_scene_interactive(
+    scene: &SceneGraph,
+    style: &JournalStyle,
+    fonts: &mut FontRegistry,
+    options: LayoutOptions,
+) -> Result<DisplayScene, LayoutError> {
+    compile_scene_with_options(
+        scene,
+        style,
+        fonts,
+        options,
+        CompileOptions {
+            include_glyph_outlines: false,
+        },
+    )
+}
+
+/// Compiles a canonical [`SceneGraph`] with explicit [`CompileOptions`].
+pub fn compile_scene_with_options(
+    scene: &SceneGraph,
+    style: &JournalStyle,
+    fonts: &mut FontRegistry,
+    options: LayoutOptions,
+    compile_opts: CompileOptions,
 ) -> Result<DisplayScene, LayoutError> {
     scene.validate()?;
 
@@ -107,7 +156,10 @@ pub fn compile_scene(
         }
     }
 
-    // Step 1: Shape all visible atom / superatom labels using parley + fontique + swash.
+    // Partition atoms into deterministic connected molecular fragments (`mol_1`, `mol_2`, ...).
+    let (atom_to_mol, mut mol_groups) = build_molecule_components(scene);
+
+    // Step 1: Shape all visible atom / superatom labels using parley + fontique (+ optional swash).
     let mut layout_cx: LayoutContext<()> = LayoutContext::new();
     let mut scale_cx = ScaleContext::new();
     let mut glyph_runs: Vec<DisplayGlyphRun> = Vec::new();
@@ -155,7 +207,7 @@ pub fn compile_scene(
             bold_text,
         );
 
-        let shaped = shape_label(
+        let shaped = shape_label_with_options(
             fonts,
             &mut layout_cx,
             &mut scale_cx,
@@ -165,6 +217,7 @@ pub fn compile_scene(
             face,
             font_size,
             color,
+            compile_opts.include_glyph_outlines,
         );
 
         let tight = shaped.tight_ink_box;
@@ -175,8 +228,18 @@ pub fn compile_scene(
             tight_ink: tight.to_f32(),
             margin_box: margin_box.to_f32(),
         });
+        let run_start = glyph_runs.len();
+        let out_start = glyph_outlines.len();
         glyph_runs.extend(shaped.glyph_runs);
         glyph_outlines.extend(shaped.outlines);
+        if let Some(&comp_idx) = atom_to_mol.get(&atom.id) {
+            mol_groups[comp_idx]
+                .glyph_run_indices
+                .extend(run_start..glyph_runs.len());
+            mol_groups[comp_idx]
+                .glyph_outline_indices
+                .extend(out_start..glyph_outlines.len());
+        }
     }
 
     // Collect all tight-ink boxes and safety-inflated clearance boxes for zero-overlap guarantee.
@@ -452,10 +515,23 @@ pub fn compile_scene(
                 lines.extend(tail);
             }
         }
+        if let Some(&comp_idx) = atom_to_mol.get(&bond.begin) {
+            mol_groups[comp_idx]
+                .line_indices
+                .extend(lines_start..lines.len());
+            mol_groups[comp_idx]
+                .polygon_indices
+                .extend(polys_start..polygons.len());
+        }
     }
 
-    // Step 4b: Publication scheme primitives (v0.2).
-    let mut layer = SchemeLayer::default();
+    // Step 4b: Publication scheme primitives (v0.2+).
+    let mut layer = SchemeLayer::with_bases(
+        lines.len(),
+        polygons.len(),
+        glyph_runs.len(),
+        glyph_outlines.len(),
+    );
     {
         let label_margin: BTreeMap<AtomId, Rect> =
             label_boxes_map.iter().map(|(&id, &(_, m))| (id, m)).collect();
@@ -465,6 +541,7 @@ pub fn compile_scene(
             scale_cx: &mut scale_cx,
             plain_w,
             bond_len,
+            include_glyph_outlines: compile_opts.include_glyph_outlines,
         };
         for shape in &scene.shapes {
             layout_shape(&mut ctx, &mut layer, shape);
@@ -473,7 +550,12 @@ pub fn compile_scene(
             layout_text_box(&mut ctx, &mut layer, tb);
         }
         for rf in &scene.ring_fills {
-            layout_ring_fill(&mut layer, rf, &atom_pos);
+            let mg = rf
+                .atom_ids
+                .first()
+                .and_then(|aid| atom_to_mol.get(aid).copied())
+                .map(|idx| &mut mol_groups[idx]);
+            layout_ring_fill(&mut layer, rf, &atom_pos, mg);
         }
         for rcb in &scene.ring_crossing_bonds {
             let ext_badge_r = atom_map
@@ -481,6 +563,10 @@ pub fn compile_scene(
                 .and_then(|a| a.badge.as_ref())
                 .map(|b| b.radius_pt)
                 .filter(|r| r.is_finite() && *r > 0.0);
+            let mg = atom_to_mol
+                .get(&rcb.external_atom)
+                .copied()
+                .map(|idx| &mut mol_groups[idx]);
             layout_ring_crossing_bond(
                 &mut layer,
                 rcb,
@@ -489,6 +575,7 @@ pub fn compile_scene(
                 ext_badge_r,
                 plain_w,
                 dbl_sep,
+                mg,
             );
         }
         for arrow in &scene.arrows {
@@ -502,14 +589,17 @@ pub fn compile_scene(
                 continue;
             }
             let dirs = neighbor_dirs(atom.id, &neighbors, &atom_pos);
-            layout_atom_decorations(
-                &mut ctx,
-                &mut layer,
-                atom,
-                atom_pos[&atom.id],
-                &dirs,
-                label_boxes_map.get(&atom.id).map(|(t, _)| *t),
-            );
+            if let Some(&comp_idx) = atom_to_mol.get(&atom.id) {
+                layout_atom_decorations(
+                    &mut ctx,
+                    &mut layer,
+                    atom,
+                    atom_pos[&atom.id],
+                    &dirs,
+                    label_boxes_map.get(&atom.id).map(|(t, _)| *t),
+                    &mut mol_groups[comp_idx],
+                );
+            }
         }
     }
     let SchemeLayer {
@@ -520,11 +610,32 @@ pub fn compile_scene(
         glyph_runs: scheme_runs,
         glyph_outlines: scheme_outlines,
         hit_entries: scheme_hits,
+        vector_paths,
+        shape_groups,
+        arrow_groups,
+        stamp_groups,
+        text_groups,
+        ..
     } = layer;
     lines.extend(scheme_lines);
     polygons.extend(scheme_polygons);
     glyph_runs.extend(scheme_runs);
     glyph_outlines.extend(scheme_outlines);
+
+    // Assemble semantic groups in clean paint order:
+    // framing shapes -> molecular fragments -> reaction arrows -> chemistry stamps -> text boxes.
+    let mut semantic_groups = Vec::with_capacity(
+        shape_groups.len()
+            + mol_groups.len()
+            + arrow_groups.len()
+            + stamp_groups.len()
+            + text_groups.len(),
+    );
+    semantic_groups.extend(shape_groups);
+    semantic_groups.extend(mol_groups.into_iter().filter(|g| !g.is_empty()));
+    semantic_groups.extend(arrow_groups);
+    semantic_groups.extend(stamp_groups);
+    semantic_groups.extend(text_groups);
 
     // Step 5: Compute overall tight bounds and normalize to positive coordinates with padding.
     let mut raw_bounds = Rect::empty();
@@ -558,6 +669,15 @@ pub fn compile_scene(
     }
     for lb in &label_boxes {
         raw_bounds = raw_bounds.union(lb.tight_ink.to_rect());
+    }
+    if !compile_opts.include_glyph_outlines {
+        for run in &glyph_runs {
+            let x0 = f64::from(run.x);
+            let y_base = f64::from(run.y);
+            let w = f64::from(run.ink_width_pt).max(0.0);
+            let h = f64::from(run.font_size_pt);
+            raw_bounds = raw_bounds.union(Rect::new(x0, y_base - h * 0.8, x0 + w, y_base + h * 0.25));
+        }
     }
     if raw_bounds.is_empty() {
         raw_bounds = Rect::new(0.0, 0.0, 40.0, 30.0);
@@ -665,7 +785,63 @@ pub fn compile_scene(
         glyph_outlines,
         hit_entries,
         label_boxes,
+        semantic_groups,
+        vector_paths,
     })
+}
+
+/// Computes connected molecular fragments over `scene.bonds` and `scene.ring_crossing_bonds`,
+/// returning `(atom_id -> component_index, mol_groups)` ordered deterministically by each
+/// fragment's smallest [`AtomId`] (`mol_1`, `mol_2`, ...).
+fn build_molecule_components(
+    scene: &SceneGraph,
+) -> (BTreeMap<AtomId, usize>, Vec<SemanticGroup>) {
+    let mut adj: BTreeMap<AtomId, Vec<AtomId>> = BTreeMap::new();
+    for a in &scene.atoms {
+        adj.entry(a.id).or_default();
+    }
+    for b in &scene.bonds {
+        adj.entry(b.begin).or_default().push(b.end);
+        adj.entry(b.end).or_default().push(b.begin);
+    }
+    for rcb in &scene.ring_crossing_bonds {
+        for &ra in &rcb.ring_atom_ids {
+            adj.entry(rcb.external_atom).or_default().push(ra);
+            adj.entry(ra).or_default().push(rcb.external_atom);
+        }
+    }
+
+    let mut visited: BTreeSet<AtomId> = BTreeSet::new();
+    let mut atom_to_mol: BTreeMap<AtomId, usize> = BTreeMap::new();
+    let mut groups: Vec<SemanticGroup> = Vec::new();
+
+    // Iterating `adj` keys in `BTreeMap` order visits components in strictly ascending order
+    // of their minimum `AtomId`.
+    let all_ids: Vec<AtomId> = adj.keys().copied().collect();
+    for seed in all_ids {
+        if !visited.insert(seed) {
+            continue;
+        }
+        let comp_idx = groups.len();
+        groups.push(SemanticGroup::new(
+            format!("mol_{}", comp_idx + 1),
+            SemanticGroupKind::Molecule,
+        ));
+        let mut queue = VecDeque::new();
+        queue.push_back(seed);
+        while let Some(curr) = queue.pop_front() {
+            atom_to_mol.insert(curr, comp_idx);
+            if let Some(nbrs) = adj.get(&curr) {
+                for &nxt in nbrs {
+                    if visited.insert(nxt) {
+                        queue.push_back(nxt);
+                    }
+                }
+            }
+        }
+    }
+
+    (atom_to_mol, groups)
 }
 
 fn should_show_atom_label(atom: &SceneAtom, degree: usize, is_collapsed_superatom: bool) -> bool {

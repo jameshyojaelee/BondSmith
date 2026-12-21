@@ -66,6 +66,8 @@
       labels: new Map(), // atomId or 'pt:...' -> { x, y, text }
       atomStyles: new Map(), // atomId -> { color, badge, radical_electrons, radical_lobe }
       bondStyles: new Map(), // bondId -> { color, bold, dashed_highlight }
+      bondOrders: new Map(), // bondId -> 1 | 2 | 3 | 4
+      bondStereos: new Map(), // bondId -> 'none' | 'solid_wedge' | 'hashed_wedge' | 'reversed_wedge'
       arrows: [], // { id, kind, x1, y1, x2, y2, color, above, below }
       textBoxes: [], // { id, x, y, markup, font_size_pt, color, bg_fill_hex }
       shapes: [], // { id, shape, x1, y1, x2, y2, title, stroke_hex, fill_hex }
@@ -100,6 +102,8 @@
       labels: new Map(Array.from(c.labels.entries()).map(([k, v]) => [k, { ...v }])),
       atomStyles: new Map(Array.from(c.atomStyles.entries()).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))])),
       bondStyles: new Map(Array.from(c.bondStyles.entries()).map(([k, v]) => [k, { ...v }])),
+      bondOrders: new Map(c.bondOrders ? Array.from(c.bondOrders.entries()) : []),
+      bondStereos: new Map(c.bondStereos ? Array.from(c.bondStereos.entries()) : []),
       arrows: c.arrows.map((x) => ({ ...x })),
       textBoxes: c.textBoxes.map((x) => ({ ...x })),
       shapes: c.shapes.map((x) => ({ ...x })),
@@ -149,6 +153,7 @@
     styleId: 'acs_journal_14_4pt',
     documentName: 'Untitled.chemz',
     documentPath: null,
+    dirty: false,
     compounds: [makeCompound('cmpd_001', 'Acetylsalicylic Acid (1a)', false)],
     activeId: 'cmpd_001',
     nextCompoundNum: 2,
@@ -165,11 +170,18 @@
       gemini_model: 'gemini-2.5-pro',
       ollama_base_url: 'http://127.0.0.1:11434',
       ollama_model: 'llama3.2',
+      claude_cli_model: null,
       max_tool_rounds: 6,
     },
+    aiSelection: [],
+    cancelledAiRequests: new Set(),
     liveBridgeEnabled: false,
     liveBridgePort: null,
     spectra: null,
+    multiplets: [],
+    nextMultipletNum: 1,
+    assignLinks: [],
+    nextAssignNum: 1,
     listeners: new Map(), // eventId -> {event, handlerId}
     nextEventId: 1,
   };
@@ -201,6 +213,171 @@
     };
   }
 
+  const BASE_ASPIRIN_BONDS = [
+    ['b_1', 'a_1', 'a_2', 2], ['b_2', 'a_2', 'a_3', 1], ['b_3', 'a_3', 'a_4', 2],
+    ['b_4', 'a_4', 'a_5', 1], ['b_5', 'a_5', 'a_6', 2], ['b_6', 'a_6', 'a_1', 1],
+    ['b_7', 'a_3', 'a_7', 1], ['b_8', 'a_7', 'a_8', 2], ['b_9', 'a_7', 'a_9', 1],
+    ['b_10', 'a_2', 'a_10', 1], ['b_11', 'a_10', 'a_11', 1], ['b_12', 'a_11', 'a_12', 2],
+    ['b_13', 'a_11', 'a_13', 1],
+  ];
+
+  function computeCompoundWarnings(c) {
+    if (c.cleared && c.extraBonds.length === 0) return [];
+    const warnings = [];
+    const g = mock.lastGeom || { atoms: {}, bonds: {} };
+    const aPos = (id) => (g.atoms && g.atoms[id]) || [0, 0];
+    const bPos = (id, aId, bId) => {
+      if (g.bonds && g.bonds[id]) return g.bonds[id];
+      const p1 = aPos(aId), p2 = aPos(bId);
+      return [(p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2];
+    };
+
+    const atomValence = new Map();
+    const atomBonds = new Map();
+    const addVal = (aid, ord, bid) => {
+      atomValence.set(aid, (atomValence.get(aid) || 0) + ord);
+      if (!atomBonds.has(aid)) atomBonds.set(aid, []);
+      atomBonds.get(aid).push(bid);
+    };
+
+    if (!c.cleared) {
+      for (const [bid, aId, bId, defOrd] of BASE_ASPIRIN_BONDS) {
+        if (c.erasedBonds.has(bid) || c.erasedAtoms.has(aId) || c.erasedAtoms.has(bId)) continue;
+        const ord = c.bondOrders?.get(bid) ?? defOrd;
+        const stereo = c.bondStereos?.get(bid) ?? 'none';
+        addVal(aId, ord, bid);
+        addVal(bId, ord, bid);
+
+        if ((stereo === 'solid_wedge' || stereo === 'hashed_wedge') && ord >= 2) {
+          const mid = bPos(bid, aId, bId);
+          warnings.push({
+            id: `stereo:${bid}`,
+            code: 'WEDGE_ON_SP2',
+            severity: 'warning',
+            category: 'stereochemistry',
+            title: 'Wedge on double/sp² bond',
+            message: `Bond ${bid} has order ${ord} with a stereo wedge; wedges are only valid on single bonds at sp³ centers.`,
+            atom_ids: [aId, bId],
+            bond_ids: [bid],
+            x_pt: mid[0],
+            y_pt: mid[1],
+            can_auto_fix: true,
+            fix_hint: 'Clear stereo wedge on multiple bond',
+          });
+        } else if (stereo === 'reversed_wedge') {
+          const mid = bPos(bid, aId, bId);
+          warnings.push({
+            id: `stereo:rev:${bid}`,
+            code: 'REVERSED_WEDGE',
+            severity: 'warning',
+            category: 'stereochemistry',
+            title: 'Reversed stereo wedge',
+            message: `Wedge on ${bid} points away from the stereocenter; invert wedge direction for IUPAC clarity.`,
+            atom_ids: [aId, bId],
+            bond_ids: [bid],
+            x_pt: mid[0],
+            y_pt: mid[1],
+            can_auto_fix: true,
+            fix_hint: 'Invert wedge direction',
+          });
+        }
+      }
+    }
+
+    // Account for extraBonds attached to base atoms + detect overlapping endpoints
+    const extraEndpoints = [];
+    c.extraBonds.forEach((eb, idx) => {
+      const bid = `b_${20 + idx}`;
+      if (eb.fromAtomId && !c.erasedAtoms.has(eb.fromAtomId)) {
+        addVal(eb.fromAtomId, eb.order || 1, bid);
+      }
+      if ((eb.stereo === 1 || eb.stereo === 2) && (eb.order || 1) >= 2) {
+        warnings.push({
+          id: `stereo:${bid}`,
+          code: 'WEDGE_ON_SP2',
+          severity: 'warning',
+          category: 'stereochemistry',
+          title: 'Wedge on double/sp² bond',
+          message: `Multiple bond ${bid} carries a stereo wedge; clear wedge on sp²/sp bonds.`,
+          atom_ids: eb.fromAtomId ? [eb.fromAtomId] : [],
+          bond_ids: [bid],
+          x_pt: (eb.x1 + eb.x2) / 2 + c.offsetX,
+          y_pt: (eb.y1 + eb.y2) / 2 + c.offsetY,
+          can_auto_fix: true,
+          fix_hint: 'Clear stereo wedge',
+        });
+      }
+      const px = eb.x2 + c.offsetX;
+      const py = eb.y2 + c.offsetY;
+      for (const prev of extraEndpoints) {
+        if (Math.hypot(px - prev.x, py - prev.y) < 3.0) {
+          warnings.push({
+            id: `geom:overlap:${bid}`,
+            code: 'OVERLAPPING_ATOMS',
+            severity: 'warning',
+            category: 'geometry',
+            title: 'Overlapping atoms',
+            message: `Atoms at ${bid} and ${prev.bid} overlap within 3 pt; separate or merge vertices.`,
+            atom_ids: [`a_${20 + idx}`],
+            bond_ids: [bid],
+            x_pt: px,
+            y_pt: py,
+            can_auto_fix: true,
+            fix_hint: 'Clean up overlapping atoms',
+          });
+          break;
+        }
+      }
+      extraEndpoints.push({ x: px, y: py, bid });
+    });
+
+    // Check neutral valence on carbon / oxygen / nitrogen base atoms
+    const maxValence = (aid) => {
+      const lbl = c.labels.get(aid)?.text;
+      const el = lbl || (aid === 'a_8' || aid === 'a_9' || aid === 'a_10' || aid === 'a_12' ? 'O' : 'C');
+      if (el === 'C') return { el: 'C', max: 4 };
+      if (el === 'O') return { el: 'O', max: 2 };
+      if (el === 'F' || el === 'Cl' || el === 'Br' || el === 'I' || el === 'H') return { el, max: 1 };
+      return null;
+    };
+
+    for (const [aid, val] of atomValence.entries()) {
+      const spec = maxValence(aid);
+      if (!spec || val <= spec.max) continue;
+      const pos = aPos(aid);
+      const isCarbon = spec.el === 'C';
+      warnings.push({
+        id: `valence:${aid}`,
+        code: 'VALENCE_EXCEEDED',
+        severity: 'error',
+        category: 'valence',
+        title: isCarbon && val === 5 ? 'Pentavalent carbon (5 bonds)' : `Valence exceeded on ${spec.el} (${val} > ${spec.max})`,
+        message: `Atom ${aid} (${spec.el}) has total bond order ${val}, exceeding neutral valence ${spec.max}.`,
+        atom_ids: [aid],
+        bond_ids: atomBonds.get(aid) || [],
+        x_pt: pos[0],
+        y_pt: pos[1],
+        can_auto_fix: true,
+        fix_hint: 'Reduce excess bond order',
+      });
+    }
+
+    const sevRank = { error: 0, warning: 1, info: 2 };
+    warnings.sort((a, b) => (sevRank[a.severity] ?? 2) - (sevRank[b.severity] ?? 2) || a.id.localeCompare(b.id));
+    return warnings;
+  }
+
+  function buildLintReport(c) {
+    const warnings = computeCompoundWarnings(c);
+    let error_count = 0, warning_count = 0, info_count = 0;
+    for (const w of warnings) {
+      if (w.severity === 'error') error_count++;
+      else if (w.severity === 'warning') warning_count++;
+      else info_count++;
+    }
+    return { warnings, error_count, warning_count, info_count };
+  }
+
   function compoundProps(c) {
     const { atoms } = compoundAtomBondCounts(c);
     const empty = atoms === 0;
@@ -219,6 +396,7 @@
       cip_labels: [],
       active_style_id: mock.styleId,
       rdkit_ready: true,
+      warnings: computeCompoundWarnings(c),
     };
   }
 
@@ -228,6 +406,7 @@
       document_name: mock.documentName,
       document_path: mock.documentPath,
       active_id: active.id,
+      dirty: mock.dirty,
       compounds: mock.compounds.map((c) => {
         const { atoms } = compoundAtomBondCounts(c);
         return {
@@ -239,6 +418,7 @@
         };
       }),
       properties: compoundProps(active),
+      spectra: mock.spectra ? { ...mock.spectra } : null,
       message,
     };
   }
@@ -289,7 +469,7 @@
         kind: a.kind,
         start: { x: a.x1, y: -a.y1 },
         end: { x: a.x2, y: -a.y2 },
-        control: null,
+        control: a.cx != null && a.cy != null ? { x: a.cx, y: -a.cy } : null,
         color: a.color ?? null,
         fill_hex: a.fill_hex ?? null,
         above_label: a.above ? { runs: [{ text: a.above }] } : null,
@@ -314,7 +494,7 @@
         id: s.id,
         kind: s.kind,
         pos: { x: s.x, y: -s.y },
-        scale: 1,
+        scale: s.scale ?? 1,
         color: s.color ?? '#c81e32',
         fill_hex: s.fill_hex ?? null,
         label: s.label ?? null,
@@ -783,6 +963,8 @@
         c.extraBonds = [];
         c.erasedAtoms.clear();
         c.erasedBonds.clear();
+        c.bondOrders?.clear();
+        c.bondStereos?.clear();
         c.labels.clear();
         c.arrows = [];
         c.textBoxes = [];
@@ -815,7 +997,7 @@
       const p2 = op.to_atom_id ? atomPos(op.to_atom_id) : [p1[0] + r * Math.cos(rad), p1[1] + r * Math.sin(rad)];
       const order = op.preset === 'double' ? 2 : op.preset === 'triple' ? 3 : 1;
       const stereo = op.preset === 'solid_wedge' ? 1 : op.preset === 'hashed_wedge' ? 2 : 0;
-      const seg = { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], order, stereo };
+      const seg = { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], order, stereo, fromAtomId: kind === 'bond_from_atom' ? op.atom_id : null };
       added.push(seg);
       newAtoms.push(p2);
       message = `Added ${op.preset || 'single'} bond`;
@@ -828,6 +1010,16 @@
       added.push({ x1: mid[0] - r * 0.4, y1: mid[1], x2: mid[0] + r * 0.4, y2: mid[1], order: 2, stereo: op.preset === 'solid_wedge' ? 1 : op.preset === 'hashed_wedge' ? 2 : 0 });
       message = `Updated ${op.bond_id} (${op.preset || 'single'})`;
       if (mutate) {
+        if (op.bond_id && (op.preset === 'solid_wedge' || op.preset === 'hashed_wedge')) {
+          c.bondStereos.set(op.bond_id, op.preset);
+        } else if (op.bond_id && op.preset === 'double') {
+          c.bondOrders.set(op.bond_id, 2);
+        } else if (op.bond_id && op.preset === 'triple') {
+          c.bondOrders.set(op.bond_id, 3);
+        } else if (op.bond_id && op.preset === 'single') {
+          const cur = c.bondOrders.get(op.bond_id) ?? BASE_ASPIRIN_BONDS.find((b) => b[0] === op.bond_id)?.[3] ?? 1;
+          c.bondOrders.set(op.bond_id, cur === 1 ? 2 : cur === 2 ? 3 : 1);
+        }
         c.extraBonds.push({ x1: mid[0] - r * 0.3, y1: mid[1] - 1.5, x2: mid[0] + r * 0.3, y2: mid[1] - 1.5, order: 1, stereo: op.preset === 'solid_wedge' ? 1 : 0 });
       }
     } else if (kind === 'chain') {
@@ -973,9 +1165,65 @@
       if (mutate) {
         for (const a of c.arrows) { a.y1 = 0; a.y2 = 0; }
       }
+    } else if (kind === 'rotate_selection') {
+      message = `Rotated selection ${op.angle_deg ?? 0}°`;
+      if (mutate) {
+        c.offsetX += 1;
+      }
+    } else if (kind === 'flip_selection') {
+      message = `Flipped selection (${op.axis || 'horizontal'})`;
+      if (mutate) {
+        if (op.axis === 'vertical') c.flipY *= -1;
+        else c.flipX *= -1;
+      }
+    } else if (kind === 'set_arrow_geometry') {
+      message = `Updated arrow ${op.id}`;
+      if (mutate) {
+        const a = c.arrows.find((x) => x.id === op.id);
+        if (a) {
+          a.x1 = op.start_x; a.y1 = op.start_y;
+          a.x2 = op.end_x; a.y2 = op.end_y;
+          if (op.control_x != null && op.control_y != null) {
+            a.cx = op.control_x; a.cy = op.control_y;
+          }
+        }
+      }
+    } else if (kind === 'flip_arrow_bow') {
+      message = `Flipped bow on ${op.id}`;
+      if (mutate) {
+        const a = c.arrows.find((x) => x.id === op.id);
+        if (a) {
+          const mx = (a.x1 + a.x2) / 2, my = (a.y1 + a.y2) / 2;
+          const cx = a.cx ?? mx, cy = a.cy ?? (my - 12);
+          a.cx = 2 * mx - cx;
+          a.cy = 2 * my - cy;
+        }
+      }
+    } else if (kind === 'set_shape_geometry') {
+      message = `Resized shape ${op.id}`;
+      if (mutate) {
+        const s = c.shapes.find((x) => x.id === op.id);
+        if (s) {
+          s.x1 = op.x; s.y1 = op.y; s.x2 = op.x + op.width; s.y2 = op.y + op.height;
+        }
+      }
+    } else if (kind === 'set_stamp_scale') {
+      message = `Scaled stamp ${op.id}`;
+      if (mutate) {
+        const s = c.stamps.find((x) => x.id === op.id);
+        if (s) s.scale = op.scale ?? 1;
+      }
+    } else if (kind === 'clean_up_selection') {
+      message = 'Cleaned up selection 2D';
+      if (mutate) {
+        c.offsetX += 0.5;
+      }
     }
 
-    if (mutate) c.mutations.push(kind);
+    if (mutate) {
+      c.mutations.push(kind);
+      mock.dirty = true;
+    }
     return { added, removed, new_atoms: newAtoms, removed_atoms: removedAtoms, message, created };
   }
 
@@ -1040,7 +1288,7 @@
   const spectraDto = (folderPath) => ({
     loaded_path: folderPath,
     name: String(folderPath).split('/').pop() || 'Bruker 1D',
-    nucleus: String(folderPath).includes('13C') ? '13C' : '1H',
+    nucleus: /13C|DEPT/i.test(String(folderPath)) ? '13C' : '1H',
     spectrometer_mhz: 499.84,
     pulprog: String(folderPath).includes('DEPT135') ? 'deptsp135' : 'zg30',
     solvent: 'D2O',
@@ -1062,13 +1310,16 @@
     ppm_right: -0.4,
     num_points: 65536,
     elapsed_ms: 1.2,
+    manual_shift_delta_ppm: 0,
+    lb_hz: 0.35,
+    zf_factor: 2,
   });
 
   const GEOMETRY = /^(bond\.(sprout|merge|fuse_ring|delete)|atom\.(sprout|delete|set_element|set_superatom)|structure\.(cleanup_2d|clear|flip)|tool\.|draw\.(place|add|erase|text|chain|ring))/;
 
   const handlers = {
     get_runtime_status: () => ({
-      app_name: 'BondSmith', version: '0.2.0-e2e', promotion_status: 'native_mac_os26_plus', low_power_mode: false, rdkit_ready: true,
+      app_name: 'BondSmith', version: '0.3.0-e2e', promotion_status: 'native_mac_os26_plus', low_power_mode: false, rdkit_ready: true,
       linux_guard: { platform: 'macos', effective_mode: 'auto', crash_sentinel_stepped_down: false, notice: null },
     }),
     list_dev_bmrb_fixtures: () => [
@@ -1148,6 +1399,25 @@
         const res = applyStructuredEdit(c, { op: 'fuse_ring', ring, bond_id: a.targetId }, true);
         return editReceipt(c, res.message);
       }
+      if (act.startsWith('bond.set_order.') && a.targetId) {
+        const ordName = act.slice('bond.set_order.'.length);
+        const ordVal = ordName === 'double' ? 2 : ordName === 'triple' ? 3 : ordName === 'quadruple' ? 4 : 1;
+        c.undoStack.push(snapshotCompound(c));
+        c.redoStack = [];
+        c.bondOrders.set(a.targetId, ordVal);
+        c.mutations.push(act);
+        mock.dirty = true;
+        return editReceipt(c, `Set ${a.targetId} to ${ordName} bond`);
+      }
+      if ((act === 'bond.set_style.solid_wedge' || act === 'bond.set_style.hashed_wedge') && a.targetId) {
+        const st = act.endsWith('solid_wedge') ? 'solid_wedge' : 'hashed_wedge';
+        c.undoStack.push(snapshotCompound(c));
+        c.redoStack = [];
+        c.bondStereos.set(a.targetId, st);
+        c.mutations.push(act);
+        mock.dirty = true;
+        return editReceipt(c, `Set ${a.targetId} to ${st.replace('_', ' ')}`);
+      }
       if (GEOMETRY.test(act)) {
         const r = 14.4 * styleScale(mock.styleId);
         const base = (a.targetId && mock.lastGeom?.atoms?.[a.targetId]) || [40, 20];
@@ -1169,6 +1439,58 @@
       return { added: res.added, removed: res.removed, new_atoms: res.new_atoms, removed_atoms: res.removed_atoms, message: res.message };
     },
     draw_refresh_properties: () => compoundProps(activeCompound()),
+    draw_validate_structure: () => buildLintReport(activeCompound()),
+    draw_apply_lint_fix: (a) => {
+      const c = activeCompound();
+      c.undoStack.push(snapshotCompound(c));
+      c.redoStack = [];
+      const code = String(a.code || '');
+      const warningId = String(a.warningId || '');
+      const atomIds = Array.isArray(a.atomIds) ? a.atomIds : [];
+      const bondIds = Array.isArray(a.bondIds) ? a.bondIds : [];
+
+      if (code === 'WEDGE_ON_SP2' || code === 'REVERSED_WEDGE' || warningId.startsWith('stereo:')) {
+        for (const bid of bondIds) {
+          c.bondStereos.delete(bid);
+          const m = /^b_(\d+)$/.exec(bid);
+          if (m) {
+            const idx = Number(m[1]) - 20;
+            if (idx >= 0 && c.extraBonds[idx]) c.extraBonds[idx].stereo = 0;
+          }
+        }
+        mock.dirty = true;
+        return editReceipt(c, 'Cleared invalid stereo wedge · ⌘Z to undo');
+      }
+      if (code === 'VALENCE_EXCEEDED' || warningId.startsWith('valence:')) {
+        const aid = atomIds[0];
+        if (aid) {
+          c.extraBonds = c.extraBonds.filter((eb) => eb.fromAtomId !== aid);
+          for (const [bid, aId, bId] of BASE_ASPIRIN_BONDS) {
+            if ((aId === aid || bId === aid) && (c.bondOrders.get(bid) ?? 0) > 1) {
+              c.bondOrders.set(bid, 1);
+            }
+          }
+        }
+        mock.dirty = true;
+        return editReceipt(c, 'Fixed excess valence · ⌘Z to undo');
+      }
+      if (code === 'OVERLAPPING_ATOMS' || warningId.startsWith('geom:')) {
+        for (const bid of bondIds) {
+          const m = /^b_(\d+)$/.exec(bid);
+          if (m) {
+            const idx = Number(m[1]) - 20;
+            if (idx >= 0 && c.extraBonds[idx]) {
+              c.extraBonds[idx].x2 += 14.4;
+              c.extraBonds[idx].y2 += 8.0;
+            }
+          }
+        }
+        mock.dirty = true;
+        return editReceipt(c, 'Separated overlapping atoms · ⌘Z to undo');
+      }
+      mock.dirty = true;
+      return editReceipt(c, `Applied fix for ${code || warningId} · ⌘Z to undo`);
+    },
     clipboard_copy: (a) => {
       const c = activeCompound();
       if (compoundAtomBondCounts(c).atoms === 0) {
@@ -1240,6 +1562,8 @@
       } else if (p === 'ollama_local') {
         if (r.model) mock.aiSettings.ollama_model = r.model;
         if (r.base_url) mock.aiSettings.ollama_base_url = r.base_url;
+      } else if (p === 'claude_cli') {
+        mock.aiSettings.claude_cli_model = r.model || null;
       }
       return { ...mock.aiSettings };
     },
@@ -1287,8 +1611,8 @@
       return { enabled: mock.liveBridgeEnabled, port: mock.liveBridgePort };
     },
     app_check_update: () => ({
-      current_version: '0.2.0',
-      latest_version: '0.2.0',
+      current_version: '0.3.0',
+      latest_version: '0.3.0',
       update_available: false,
       release_url: 'https://github.com/jameshyojaelee/BondSmith/releases',
       download_url: null,
@@ -1298,6 +1622,7 @@
       status: 'up_to_date',
     }),
     app_open_releases_page: () => null,
+    app_open_guide_book: () => null,
     app_download_and_open_update: (a) => {
       const r = a.req || a || {};
       return {
@@ -1394,10 +1719,25 @@
       mock.spectra = spectraDto(a.folderPath);
       return { ...mock.spectra };
     },
+    spectra_import_path: (a) => {
+      const folderPath = String(a.path || 'tests/oracle/fixtures/bmrb/bmse000427_1H');
+      mock.spectra = spectraDto(folderPath);
+      return {
+        ...mock.spectra,
+        experiments: [
+          {
+            id: '1',
+            label: `1 · ${mock.spectra.nucleus} ${mock.spectra.name}`,
+            path: folderPath,
+            nucleus: mock.spectra.nucleus,
+          },
+        ],
+      };
+    },
     spectra_update_recipe: (a) => {
       if (!mock.spectra) throw new Error('No spectrum loaded');
       const r = a.req || {};
-      for (const k of ['ph0_deg', 'ph1_deg', 'pivot_ppm', 'arpls_enabled', 'arpls_log10_lambda']) {
+      for (const k of ['ph0_deg', 'ph1_deg', 'pivot_ppm', 'arpls_enabled', 'arpls_log10_lambda', 'lb_hz', 'zf_factor']) {
         if (k in r && r[k] !== undefined && r[k] !== null) mock.spectra[k] = r[k];
       }
       if (r.auto_reference) {
@@ -1406,9 +1746,17 @@
         mock.spectra.solvent_ref_matched = true;
       }
       if (typeof r.manual_shift_delta_ppm === 'number') {
-        mock.spectra.offset_ppm += r.manual_shift_delta_ppm;
-        mock.spectra.ppm_left += r.manual_shift_delta_ppm;
-        mock.spectra.ppm_right += r.manual_shift_delta_ppm;
+        const prevDelta = mock.spectra.manual_shift_delta_ppm || 0;
+        const diff = r.manual_shift_delta_ppm - prevDelta;
+        mock.spectra.manual_shift_delta_ppm = r.manual_shift_delta_ppm;
+        mock.spectra.offset_ppm += diff;
+        mock.spectra.ppm_left += diff;
+        mock.spectra.ppm_right += diff;
+        for (const m of mock.multiplets) {
+          m.ppm_center += diff;
+          m.ppm_high += diff;
+          m.ppm_low += diff;
+        }
       }
       return { ...mock.spectra };
     },
@@ -1420,8 +1768,217 @@
       }
       return { ph0_deg: 23.5, ph1_deg: -8.25, pivot_ppm: 7.26, method: 'high_pass_acme', elapsed_ms: 0.9 };
     },
-    document_save: (a) => receipt(`Saved ${a.path}`),
-    document_open: () => compoundProps(activeCompound()),
+    document_save: (a) => { mock.dirty = false; return receipt(`Saved ${a.path}`); },
+    document_open: () => { mock.dirty = false; return compoundProps(activeCompound()); },
+    document_is_dirty: () => mock.dirty,
+    document_mark_clean: () => { mock.dirty = false; return null; },
+    app_consume_pending_open_paths: () => [],
+    draw_insert_smiles: (a) => {
+      const c = activeCompound();
+      const res = applyStructuredEdit(c, { op: 'stamp_ring', ring: 'benzene', x: a.xPt ?? 60, y: a.yPt ?? 0 }, true);
+      return editReceipt(c, `Inserted SMILES ${a.smiles || ''}`, res.created);
+    },
+    draw_smart_paste: (a) => {
+      const c = activeCompound();
+      const res = applyStructuredEdit(c, { op: 'paste_fragment', dx: a.xPt ?? 18, dy: a.yPt ?? 14 }, true);
+      return editReceipt(c, 'Smart pasted fragment', res.created);
+    },
+    draw_import_file: (a) => {
+      const c = activeCompound();
+      const res = applyStructuredEdit(c, { op: 'stamp_ring', ring: 'benzene', x: 50, y: 0 }, true);
+      return editReceipt(c, `Imported ${a.path || 'file'}`, res.created);
+    },
+    export_structure_with_options: (a) =>
+      receipt(`Exported ${String(a.format || 'svg').toUpperCase()} (${a.transparentBg ? 'transparent' : 'white'}, ${a.outlineText ? 'outlined' : 'editable'}, ${a.dpi || 600} dpi)`),
+    export_open_in_figsmith: () => receipt('Sent editable SVG to FigSmith'),
+
+    // ---- v0.3 Spectra Multiplets & Experimental ----------------------------
+    spectra_analyze_multiplets: (a) => {
+      const scale = a.expectedTotalH ? Number(a.expectedTotalH) / 8.0 : 1.0;
+      mock.multiplets = [
+        { id: 'M1', label: 'M1', k_start: 100, k_end: 140, ppm_center: 11.35, ppm_high: 11.55, ppm_low: 11.15, raw_area: 1.0, normalized_h: 1.0 * scale, lines_hz: [5673.2], multiplicity: 's', j_hz: [] },
+        { id: 'M2', label: 'M2', k_start: 300, k_end: 340, ppm_center: 8.10, ppm_high: 8.18, ppm_low: 8.02, raw_area: 1.0, normalized_h: 1.0 * scale, lines_hz: [4052.1, 4044.3], multiplicity: 'dd', j_hz: [7.8, 1.6] },
+        { id: 'M3', label: 'M3', k_start: 400, k_end: 440, ppm_center: 7.61, ppm_high: 7.69, ppm_low: 7.53, raw_area: 1.0, normalized_h: 1.0 * scale, lines_hz: [3809.0, 3801.2, 3793.4], multiplicity: 'td', j_hz: [7.8, 1.6] },
+        { id: 'M4', label: 'M4', k_start: 500, k_end: 540, ppm_center: 7.13, ppm_high: 7.21, ppm_low: 7.05, raw_area: 2.0, normalized_h: 2.0 * scale, lines_hz: [3568.5, 3560.5], multiplicity: 'dd', j_hz: [8.0, 1.2] },
+        { id: 'M5', label: 'M5', k_start: 800, k_end: 840, ppm_center: 2.35, ppm_high: 2.43, ppm_low: 2.27, raw_area: 3.0, normalized_h: 3.0 * scale, lines_hz: [1174.6], multiplicity: 's', j_hz: [] },
+      ];
+      mock.nextMultipletNum = 6;
+      return mock.multiplets.map((m) => ({ ...m }));
+    },
+    spectra_get_multiplets: () => mock.multiplets.map((m) => ({ ...m })),
+    spectra_add_integral_region: (a) => {
+      const hi = Number(a.ppmHigh ?? 4.0);
+      const lo = Number(a.ppmLow ?? 3.5);
+      const id = `M${mock.nextMultipletNum++}`;
+      mock.multiplets.push({
+        id,
+        label: id,
+        k_start: 600,
+        k_end: 640,
+        ppm_center: (hi + lo) / 2,
+        ppm_high: Math.max(hi, lo),
+        ppm_low: Math.min(hi, lo),
+        raw_area: 1.0,
+        normalized_h: 1.0,
+        lines_hz: [((hi + lo) / 2) * 500],
+        multiplicity: 'm',
+        j_hz: [],
+      });
+      return mock.multiplets.map((m) => ({ ...m }));
+    },
+    spectra_delete_multiplet: (a) => {
+      mock.multiplets = mock.multiplets.filter((m) => m.id !== a.id);
+      return mock.multiplets.map((m) => ({ ...m }));
+    },
+    spectra_calibrate_integral: (a) => {
+      const target = mock.multiplets.find((m) => m.id === a.id);
+      const refH = Number(a.referenceH ?? 1.0);
+      if (target && target.raw_area > 0) {
+        const factor = refH / target.raw_area;
+        for (const m of mock.multiplets) m.normalized_h = Number((m.raw_area * factor).toFixed(2));
+      }
+      return mock.multiplets.map((m) => ({ ...m }));
+    },
+    spectra_draft_experimental: (a) => {
+      const st = String(a.style || 'acs');
+      const text =
+        st === 'rsc'
+          ? 'δH (500 MHz, D2O) 8.10 (1H, dd, J 7.8, 1.6 Hz), 7.61 (1H, td, J 7.8, 1.6 Hz), 2.35 (3H, s).'
+          : st === 'nature'
+            ? '1H NMR (500 MHz, D2O): δ 8.10 (dd, J = 7.8, 1.6 Hz, 1H), 7.61 (td, J = 7.8, 1.6 Hz, 1H), 2.35 (s, 3H).'
+            : '1H NMR (500 MHz, D2O) δ 8.10 (dd, J = 7.8, 1.6 Hz, 1H), 7.61 (td, J = 7.8, 1.6 Hz, 1H), 2.35 (s, 3H).';
+      if (a.copyToClipboard) {
+        mock.lastCopiedExperimental = text;
+      }
+      return text;
+    },
+    spectra_export_figure: (a) =>
+      receipt(`Exported spectrum ${String(a.format || 'svg').toUpperCase()}`),
+
+    // ---- v0.3 Assignment Links --------------------------------------------
+    assign_list_links: () => mock.assignLinks.map((l) => ({ ...l })),
+    assign_create_link: (a) => {
+      const id = `lnk_${mock.nextAssignNum++}`;
+      mock.assignLinks = mock.assignLinks.filter((l) => !(l.atom_id === a.atomId && l.multiplet_id === a.multipletId));
+      mock.assignLinks.push({
+        id,
+        atom_id: a.atomId,
+        multiplet_id: a.multipletId,
+        h_slot: a.hSlot || 'All',
+        compound_id: mock.activeId,
+        spectrum_id: 'spec_1',
+        provenance: 'manual',
+        confidence: 1.0,
+      });
+      mock.dirty = true;
+      return mock.assignLinks.map((l) => ({ ...l }));
+    },
+    assign_delete_link: (a) => {
+      mock.assignLinks = mock.assignLinks.filter((l) => l.id !== a.id);
+      return mock.assignLinks.map((l) => ({ ...l }));
+    },
+
+    // ---- v0.3 Streaming AI, Model Picker, Connection Test & Selection -----
+    ai_chat_stream: (a) => {
+      const reqId = a.requestId || 'req_mock';
+      const msgs = Array.isArray(a.messages) ? a.messages : [];
+      const lastUser = msgs.length > 0 ? String(msgs[msgs.length - 1]?.content || '') : '';
+      const isLintReview = /Structure Check|validate_structure|WEDGE_ON_SP2|VALENCE_EXCEEDED/i.test(lastUser);
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          if (mock.cancelledAiRequests.has(reqId)) {
+            resolve({
+              assistant_text: 'Stopped by user.',
+              tool_calls: [],
+              scene_changed: false,
+              provider_label: 'Claude Subscription CLI',
+              model: 'default',
+              scene_note: null,
+              cancelled: true,
+            });
+            return;
+          }
+          const toolName = isLintReview ? 'validate_structure' : 'build_reaction_scheme';
+          const toolSummary = isLintReview
+            ? 'Validated active structure and reviewed stereochemistry/valence warnings'
+            : 'Added product ring, catalytic arrow, and callout frame';
+          window.__mockEmit('bondsmith://ai-stream', { request_id: reqId, kind: 'tool_start', name: toolName });
+          setTimeout(() => {
+            if (mock.cancelledAiRequests.has(reqId)) {
+              resolve({
+                assistant_text: 'Stopped by user.',
+                tool_calls: [],
+                scene_changed: false,
+                provider_label: 'Claude Subscription CLI',
+                model: 'default',
+                scene_note: null,
+                cancelled: true,
+              });
+              return;
+            }
+            window.__mockEmit('bondsmith://ai-stream', { request_id: reqId, kind: 'tool_finish', name: toolName, summary: toolSummary });
+            const part1 = isLintReview ? 'Reviewed structure warnings: ' : 'Built the requested ';
+            const part2 = isLintReview
+              ? 'stereo wedges should only be placed on single bonds at sp3 stereocenters; click Fix to clear.'
+              : 'photoredox reaction scheme on the canvas.';
+            window.__mockEmit('bondsmith://ai-stream', { request_id: reqId, kind: 'delta', text: part1 });
+            setTimeout(() => {
+              if (mock.cancelledAiRequests.has(reqId)) {
+                resolve({
+                  assistant_text: `${part1}(stopped)`,
+                  tool_calls: [],
+                  scene_changed: false,
+                  provider_label: 'Claude Subscription CLI',
+                  model: 'default',
+                  scene_note: null,
+                  cancelled: true,
+                });
+                return;
+              }
+              window.__mockEmit('bondsmith://ai-stream', { request_id: reqId, kind: 'delta', text: part2 });
+              window.__mockEmit('bondsmith://ai-stream', { request_id: reqId, kind: 'done' });
+              if (!isLintReview) {
+                const c = activeCompound();
+                applyStructuredEdit(c, { op: 'stamp_ring', ring: 'benzene', x: 136, y: 2 }, true);
+                applyStructuredEdit(c, { op: 'add_stamp', kind: 'radical_dot', x: 136, y: -24 }, true);
+              }
+              resolve({
+                assistant_text: part1 + part2,
+                tool_calls: [{ name: toolName, summary: toolSummary, ok: true }],
+                scene_changed: !isLintReview,
+                provider_label: 'Claude Subscription CLI',
+                model: 'default',
+                scene_note: null,
+                cancelled: false,
+              });
+            }, 35);
+          }, 35);
+        }, 25);
+      });
+    },
+    ai_chat_cancel: (a) => {
+      if (a.requestId) mock.cancelledAiRequests.add(a.requestId);
+      return true;
+    },
+    ai_list_models: () => [
+      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', supports_vision: true, local: false },
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', supports_vision: true, local: false },
+      { id: 'llama3.2', label: 'Llama 3.2 (Ollama)', supports_vision: false, local: true },
+    ],
+    ai_test_connection: () => ({
+      ok: true,
+      latency_ms: 42.5,
+      summary: 'Connected to local provider',
+      detected_version: '1.2.0',
+      models: [
+        { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', supports_vision: true, local: false },
+        { id: 'llama3.2', label: 'Llama 3.2 (Ollama)', supports_vision: false, local: true },
+      ],
+    }),
+    ai_update_selection: (a) => {
+      mock.aiSelection = Array.isArray(a.selectionIds) ? a.selectionIds : [];
+      return null;
+    },
     'plugin:event|listen': (a) => {
       const id = mock.nextEventId++;
       mock.listeners.set(id, { event: a.event, handlerId: a.handler });

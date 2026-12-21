@@ -23,18 +23,20 @@ use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 use crate::ids::AssignmentLink;
 use crate::scene::{SceneError, SceneGraph};
 use crate::study::{
-    Compound, CompoundMetadata, DspRecipe, SpectrumMeta, SpectrumRecord, Study, StudyManifest,
-    StyleDocument,
+    ApodizationFunction, Compound, CompoundMetadata, DspRecipe, MultipletRecord, RawDataPolicy,
+    SpectrumMeta, SpectrumRecord, Study, StudyManifest, StyleDocument,
 };
 
 /// Hard size ceiling for cached `.chem/preview.svg` (`< 30 KB`).
 pub const MAX_PREVIEW_SVG_BYTES: usize = 30 * 1024;
 
-/// Maximum inflated size of a single `.chemz` entry (scene/meta JSON are KB-sized; 64 MiB is
-/// orders of magnitude of headroom while stopping ZIP decompression bombs).
+/// Maximum inflated size of a single `.chemz` / `.chem/` entry (scene/meta JSON are KB-sized;
+/// 64 MiB is orders of magnitude of headroom while stopping decompression/disk bombs).
 const MAX_CHEMZ_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum total inflated size of all `.chemz` entries.
+/// Maximum total inflated size of all `.chemz` / `.chem/` entries.
 const MAX_CHEMZ_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum number of file entries in a single `.chemz` or `.chem/` package.
+const MAX_PACKAGE_ENTRIES: usize = 10_000;
 
 /// Errors returned by `.chem/` and `.chemz` persistence routines.
 #[derive(Debug, Error)]
@@ -143,6 +145,102 @@ fn validate_safe_id(kind: &'static str, id: &str) -> Result<(), PackageError> {
     Ok(())
 }
 
+fn check_finite_f64(val: f64, field: &str) -> Result<(), PackageError> {
+    if !val.is_finite() {
+        return Err(PackageError::Validation(format!(
+            "non-finite float in `{field}`"
+        )));
+    }
+    Ok(())
+}
+
+fn check_opt_finite_f64(val: Option<f64>, field: &str) -> Result<(), PackageError> {
+    if let Some(v) = val {
+        check_finite_f64(v, field)?;
+    }
+    Ok(())
+}
+
+fn validate_compound_metadata_floats(cid: &str, meta: &CompoundMetadata) -> Result<(), PackageError> {
+    check_opt_finite_f64(meta.molecular_weight, &format!("compounds/{cid}/compound.json:molecular_weight"))?;
+    check_opt_finite_f64(meta.exact_mass, &format!("compounds/{cid}/compound.json:exact_mass"))?;
+    Ok(())
+}
+
+fn validate_assignments_floats(cid: &str, assignments: &[AssignmentLink]) -> Result<(), PackageError> {
+    for (idx, link) in assignments.iter().enumerate() {
+        if !link.confidence.is_finite() {
+            return Err(PackageError::Validation(format!(
+                "non-finite float in `compounds/{cid}/assignments.json[{idx}].confidence`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_spectrum_meta_floats(cid: &str, sid: &str, meta: &SpectrumMeta) -> Result<(), PackageError> {
+    check_finite_f64(
+        meta.spectrometer_mhz,
+        &format!("compounds/{cid}/spectra/{sid}/meta.json:spectrometer_mhz"),
+    )
+}
+
+fn validate_dsp_recipe_floats(cid: &str, sid: &str, recipe: &DspRecipe) -> Result<(), PackageError> {
+    let pfx = format!("compounds/{cid}/spectra/{sid}/recipe.json");
+    match recipe.apodization {
+        ApodizationFunction::None => {}
+        ApodizationFunction::Exponential { lb_hz } => {
+            check_finite_f64(lb_hz, &format!("{pfx}:apodization.lb_hz"))?;
+        }
+        ApodizationFunction::Gaussian { lb_hz, gb } => {
+            check_finite_f64(lb_hz, &format!("{pfx}:apodization.lb_hz"))?;
+            check_finite_f64(gb, &format!("{pfx}:apodization.gb"))?;
+        }
+        ApodizationFunction::SineBell { ssb }
+        | ApodizationFunction::SquaredSineBell { ssb } => {
+            check_finite_f64(ssb, &format!("{pfx}:apodization.ssb"))?;
+        }
+        ApodizationFunction::Traf { lb_hz } => {
+            check_finite_f64(lb_hz, &format!("{pfx}:apodization.lb_hz"))?;
+        }
+    }
+    check_finite_f64(recipe.phase.ph0_deg, &format!("{pfx}:phase.ph0_deg"))?;
+    check_finite_f64(recipe.phase.ph1_deg, &format!("{pfx}:phase.ph1_deg"))?;
+    check_finite_f64(recipe.phase.pivot_ppm, &format!("{pfx}:phase.pivot_ppm"))?;
+    check_finite_f64(recipe.baseline.lambda, &format!("{pfx}:baseline.lambda"))?;
+    check_finite_f64(recipe.baseline.ratio, &format!("{pfx}:baseline.ratio"))?;
+    check_opt_finite_f64(recipe.pivot_frac, &format!("{pfx}:pivot_frac"))?;
+    if let Some(ref sr) = recipe.solvent_ref {
+        check_finite_f64(sr.target_ppm, &format!("{pfx}:solvent_ref.target_ppm"))?;
+        check_opt_finite_f64(sr.detected_ppm, &format!("{pfx}:solvent_ref.detected_ppm"))?;
+        check_finite_f64(sr.delta_ppm, &format!("{pfx}:solvent_ref.delta_ppm"))?;
+    }
+    check_opt_finite_f64(recipe.manual_delta_ppm, &format!("{pfx}:manual_delta_ppm"))?;
+    Ok(())
+}
+
+fn validate_multiplets_floats(
+    cid: &str,
+    sid: &str,
+    multiplets: &[MultipletRecord],
+) -> Result<(), PackageError> {
+    let pfx = format!("compounds/{cid}/spectra/{sid}/multiplets.json");
+    for (idx, m) in multiplets.iter().enumerate() {
+        check_finite_f64(m.ppm_center, &format!("{pfx}[{idx}].ppm_center"))?;
+        check_finite_f64(m.ppm_high, &format!("{pfx}[{idx}].ppm_high"))?;
+        check_finite_f64(m.ppm_low, &format!("{pfx}[{idx}].ppm_low"))?;
+        check_finite_f64(m.raw_area, &format!("{pfx}[{idx}].raw_area"))?;
+        check_opt_finite_f64(m.n_h, &format!("{pfx}[{idx}].n_h"))?;
+        for (j, &v) in m.lines_hz.iter().enumerate() {
+            check_finite_f64(v, &format!("{pfx}[{idx}].lines_hz[{j}]"))?;
+        }
+        for (j, &v) in m.j_hz.iter().enumerate() {
+            check_finite_f64(v, &format!("{pfx}[{idx}].j_hz[{j}]"))?;
+        }
+    }
+    Ok(())
+}
+
 fn build_package_files(study: &Study) -> Result<BTreeMap<String, Vec<u8>>, PackageError> {
     if study.manifest.schema_version != 1 {
         return Err(PackageError::Validation(format!(
@@ -190,6 +288,8 @@ fn build_package_files(study: &Study) -> Result<BTreeMap<String, Vec<u8>>, Packa
                 compound_id: cid.clone(),
                 source,
             })?;
+        validate_compound_metadata_floats(cid, &compound.meta)?;
+        validate_assignments_floats(cid, &compound.assignments)?;
 
         insert_json(&mut files, &format!("compounds/{cid}/compound.json"), &compound.meta)?;
         insert_json(
@@ -217,6 +317,10 @@ fn build_package_files(study: &Study) -> Result<BTreeMap<String, Vec<u8>>, Packa
                     digest: spec.meta.raw_sha256.clone(),
                 });
             }
+            validate_spectrum_meta_floats(cid, sid, &spec.meta)?;
+            validate_dsp_recipe_floats(cid, sid, &spec.recipe)?;
+            validate_multiplets_floats(cid, sid, &spec.multiplets)?;
+
             insert_json(
                 &mut files,
                 &format!("compounds/{cid}/spectra/{sid}/meta.json"),
@@ -227,6 +331,48 @@ fn build_package_files(study: &Study) -> Result<BTreeMap<String, Vec<u8>>, Packa
                 &format!("compounds/{cid}/spectra/{sid}/recipe.json"),
                 &spec.recipe,
             )?;
+            insert_json(
+                &mut files,
+                &format!("compounds/{cid}/spectra/{sid}/multiplets.json"),
+                &spec.multiplets,
+            )?;
+
+            let embed_raw = match study.manifest.raw_data_policy {
+                RawDataPolicy::LinkedOnly => false,
+                RawDataPolicy::AlwaysEmbed => true,
+                RawDataPolicy::EmbedUnderThresholdMb(mb) => {
+                    let total_raw: u64 = spec
+                        .raw_files
+                        .values()
+                        .fold(0u64, |acc, b| acc.saturating_add(b.len() as u64));
+                    total_raw <= u64::from(mb).saturating_mul(1024 * 1024)
+                }
+            };
+            if embed_raw {
+                for (rel_name, raw_bytes) in &spec.raw_files {
+                    if !is_safe_archive_path(rel_name) {
+                        return Err(PackageError::UnsafeArchiveEntry(rel_name.clone()));
+                    }
+                    files.insert(
+                        format!("compounds/{cid}/spectra/{sid}/raw/{rel_name}"),
+                        raw_bytes.clone(),
+                    );
+                }
+            }
+        }
+    }
+
+    // Reject file/directory prefix collisions (e.g. `"a"` and `"a/b"`), which would fail on
+    // filesystem extraction or `.chem/` atomic saves.
+    for path in files.keys() {
+        let mut cursor = path.as_str();
+        while let Some((dir, _)) = cursor.rsplit_once('/') {
+            if files.contains_key(dir) {
+                return Err(PackageError::Validation(format!(
+                    "package path collision between file `{dir}` and `{path}`"
+                )));
+            }
+            cursor = dir;
         }
     }
 
@@ -313,6 +459,9 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
             }
             let text = String::from_utf8(bytes.clone())
                 .map_err(|_| PackageError::InvalidPreviewSvg)?;
+            if !text.contains("<svg") {
+                return Err(PackageError::InvalidPreviewSvg);
+            }
             Some(text)
         }
         None => None,
@@ -336,6 +485,12 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
     for cid in compound_ids {
         let meta: CompoundMetadata =
             parse_json_entry(files, &format!("compounds/{cid}/compound.json"))?;
+        if meta.id != cid {
+            return Err(PackageError::Validation(format!(
+                "compound directory `{cid}` does not match compound.json id `{}`",
+                meta.id
+            )));
+        }
         let structure: SceneGraph =
             parse_json_entry(files, &format!("compounds/{cid}/structure.scene.json"))?;
         structure
@@ -366,6 +521,12 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
         for sid in spectrum_ids {
             let spec_meta: SpectrumMeta =
                 parse_json_entry(files, &format!("compounds/{cid}/spectra/{sid}/meta.json"))?;
+            if spec_meta.id != sid {
+                return Err(PackageError::Validation(format!(
+                    "spectrum directory `{sid}` does not match meta.json id `{}`",
+                    spec_meta.id
+                )));
+            }
             if !spec_meta.raw_sha256.is_empty() && !is_valid_sha256_hex(&spec_meta.raw_sha256) {
                 return Err(PackageError::InvalidSha256 {
                     spectrum_id: sid.clone(),
@@ -378,11 +539,32 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
                 } else {
                     DspRecipe::default()
                 };
+            let multiplets: Vec<MultipletRecord> =
+                if files.contains_key(&format!("compounds/{cid}/spectra/{sid}/multiplets.json")) {
+                    parse_json_entry(
+                        files,
+                        &format!("compounds/{cid}/spectra/{sid}/multiplets.json"),
+                    )?
+                } else {
+                    Vec::new()
+                };
+            let raw_prefix = format!("compounds/{cid}/spectra/{sid}/raw/");
+            let mut raw_files = BTreeMap::new();
+            for (path, bytes) in files {
+                if let Some(rel) = path.strip_prefix(&raw_prefix) {
+                    if !is_safe_archive_path(rel) {
+                        return Err(PackageError::UnsafeArchiveEntry(path.clone()));
+                    }
+                    raw_files.insert(rel.to_owned(), bytes.clone());
+                }
+            }
             spectra.insert(
                 sid,
                 SpectrumRecord {
                     meta: spec_meta,
                     recipe,
+                    multiplets,
+                    raw_files,
                 },
             );
         }
@@ -496,7 +678,8 @@ pub fn save_chem_dir(study: &Study, dest_dir: &Path) -> Result<(), PackageError>
 /// Loads a [`Study`] from a `.chem/` directory package.
 pub fn load_chem_dir(src_dir: &Path) -> Result<Study, PackageError> {
     let mut files = BTreeMap::new();
-    collect_dir_files(src_dir, src_dir, &mut files)?;
+    let mut total_bytes = 0u64;
+    collect_dir_files(src_dir, src_dir, &mut files, &mut total_bytes)?;
     reconstruct_study(&files)
 }
 
@@ -504,6 +687,7 @@ fn collect_dir_files(
     root: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut u64,
 ) -> Result<(), PackageError> {
     let entries = fs::read_dir(dir).map_err(|source| PackageError::Io {
         path: dir.to_path_buf(),
@@ -527,8 +711,13 @@ fn collect_dir_files(
             if path.strip_prefix(root).ok().and_then(|p| p.to_str()) == Some("exports") {
                 continue;
             }
-            collect_dir_files(root, &path, out)?;
+            collect_dir_files(root, &path, out, total_bytes)?;
         } else if file_type.is_file() {
+            if out.len() >= MAX_PACKAGE_ENTRIES {
+                return Err(PackageError::Validation(format!(
+                    "package directory exceeds the {MAX_PACKAGE_ENTRIES}-entry limit"
+                )));
+            }
             let rel = path
                 .strip_prefix(root)
                 .map_err(|_| PackageError::UnsafeArchiveEntry(path.display().to_string()))?;
@@ -537,10 +726,32 @@ fn collect_dir_files(
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            let bytes = fs::read(&path).map_err(|source| PackageError::Io {
+            if !is_safe_archive_path(&rel_str) {
+                return Err(PackageError::UnsafeArchiveEntry(rel_str));
+            }
+            let mut file = File::open(&path).map_err(|source| PackageError::Io {
                 path: path.clone(),
                 source,
             })?;
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(MAX_CHEMZ_ENTRY_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|source| PackageError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            if bytes.len() as u64 > MAX_CHEMZ_ENTRY_BYTES {
+                return Err(PackageError::Validation(format!(
+                    "package file `{rel_str}` exceeds the {MAX_CHEMZ_ENTRY_BYTES}-byte limit"
+                )));
+            }
+            *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if *total_bytes > MAX_CHEMZ_TOTAL_BYTES {
+                return Err(PackageError::Validation(format!(
+                    "package directory exceeds the {MAX_CHEMZ_TOTAL_BYTES}-byte total limit"
+                )));
+            }
             out.insert(rel_str, bytes);
         }
     }
@@ -651,6 +862,11 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
         if entry.is_dir() {
             continue;
         }
+        if files.len() >= MAX_PACKAGE_ENTRIES {
+            return Err(PackageError::Validation(format!(
+                "archive exceeds the {MAX_PACKAGE_ENTRIES}-entry limit"
+            )));
+        }
         let name = entry
             .name()
             .map_err(|source| PackageError::Zip {
@@ -692,7 +908,12 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
 }
 
 fn is_safe_archive_path(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('/') || name.contains('\\') {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(|c| c == '\0' || c.is_control())
+    {
         return false;
     }
     name.split('/')

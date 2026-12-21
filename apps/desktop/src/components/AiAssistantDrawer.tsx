@@ -1,27 +1,106 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
-  aiChat,
+  aiChatCancel,
+  aiChatStream,
   aiDetectProviders,
+  aiListModels,
   aiSaveSettings,
+  aiTestConnection,
+  isTauriRuntime,
   mcpGetHubInfo,
   mcpInstallClientConfig,
   mcpToggleLiveBridge,
-  type AiChatMessage,
+  type AiConnectionTestDto,
+  type AiImageAttachment,
+  type AiModelInfoDto,
   type AiProviderKind,
   type AiProvidersInfo,
   type AiSettingsSummary,
+  type AiStreamEvent,
+  type AiStreamMessage,
   type AiToolCall,
   type McpClientKind,
   type McpHubInfo,
+  type StructureWarningDto,
 } from "../ipc/client";
 
 type DrawerTab = "assistant" | "providers" | "mcp";
+
+export interface PendingAiPrompt {
+  readonly id: number;
+  readonly prompt: string;
+  readonly focusProvidersIfUnready?: boolean;
+}
+
+export interface StructureReviewContext {
+  readonly label: string;
+  readonly smiles: string;
+  readonly formula: string;
+  readonly cipLabels: readonly string[];
+  readonly warnings: readonly StructureWarningDto[];
+}
+
+export function buildStructureReviewPrompt(
+  ctx: StructureReviewContext,
+  focusWarning?: StructureWarningDto,
+): string {
+  const headerLines = [
+    `Review the active BondSmith structure "${ctx.label || "Active Compound"}":`,
+    `- Formula: ${ctx.formula || "(empty)"}`,
+    `- SMILES: ${ctx.smiles || "(not yet computed)"}`,
+    ...(ctx.cipLabels.length > 0 ? [`- CIP Stereocenters: ${ctx.cipLabels.join(", ")}`] : []),
+  ];
+
+  const formatWarning = (w: StructureWarningDto): string =>
+    `  • [${w.severity.toUpperCase()} · ${w.code} · ${w.category}] ${w.title}: ${w.message}` +
+    (w.atom_ids.length > 0 ? ` (atoms: ${w.atom_ids.join(", ")})` : "") +
+    (w.bond_ids.length > 0 ? ` (bonds: ${w.bond_ids.join(", ")})` : "") +
+    (w.fix_hint ? ` [suggested fix: ${w.fix_hint}]` : "");
+
+  if (focusWarning) {
+    return [
+      ...headerLines,
+      "",
+      "Structure Check flagged this specific issue:",
+      formatWarning(focusWarning),
+      "",
+      "Please explain the chemical issue clearly and recommend (or apply via BondSmith tools) a verified correction.",
+    ].join("\n");
+  }
+
+  if (ctx.warnings.length > 0) {
+    return [
+      ...headerLines,
+      "",
+      `Structure Check reported ${ctx.warnings.length} diagnostic${ctx.warnings.length === 1 ? "" : "s"}:`,
+      ...ctx.warnings.map(formatWarning),
+      "",
+      "Please review each warning, explain the underlying chemistry (valence, stereochemistry, or 2D geometry), and recommend or apply verified fixes.",
+    ].join("\n");
+  }
+
+  return [
+    ...headerLines,
+    "",
+    "Live Structure Check found 0 valence or stereochemistry warnings. Please perform a deeper scientific sanity check using validate_structure / analyze_molecule: check tautomerism, stereochemical assignments, formal charges, synthetic feasibility, and publication clarity.",
+  ].join("\n");
+}
+
+interface RunningToolBadge {
+  readonly name: string;
+  readonly done: boolean;
+  readonly summary?: string;
+}
 
 interface ChatEntry {
   readonly id: number;
   readonly role: "user" | "assistant" | "error";
   readonly content: string;
+  readonly images?: readonly AiImageAttachment[];
   readonly toolCalls?: readonly AiToolCall[];
+  readonly runningTools?: readonly RunningToolBadge[];
+  readonly streaming?: boolean;
   readonly sceneChanged?: boolean;
   readonly meta?: string;
 }
@@ -32,12 +111,13 @@ export interface AiAssistantDrawerProps {
   readonly activeCompoundId: string | null;
   readonly appVersion: string;
   readonly updateAvailable: boolean;
-  /** Re-fetch the Draw canvas + study after the assistant edits the scene. */
   readonly onSceneChanged: () => Promise<void>;
-  /** One atomic undo of the last AI edit (`history.undo`), then refresh. */
   readonly onUndoAiEdit: () => Promise<void>;
   readonly onOpenUpdates: () => void;
   readonly onToast: (kind: "ok" | "info" | "error", text: string) => void;
+  readonly pendingAiPrompt?: PendingAiPrompt | null;
+  readonly onConsumePendingAiPrompt?: (id: number) => void;
+  readonly structureContext?: StructureReviewContext;
 }
 
 interface ProviderCard {
@@ -77,6 +157,10 @@ const QUICK_ACTIONS: readonly { readonly label: string; readonly prompt: string 
     prompt:
       "Write an Experimental Section entry for the active compound with draft_experimental_section, including calculated HRMS (ESI) [M+H]+ and [M+Na]+ values.",
   },
+  {
+    label: "Review Structure & Warnings",
+    prompt: "__REVIEW_STRUCTURE__",
+  },
 ];
 
 const MCP_CLIENTS: readonly { readonly id: McpClientKind; readonly label: string; readonly installable: boolean }[] = [
@@ -88,6 +172,8 @@ const MCP_CLIENTS: readonly { readonly id: McpClientKind; readonly label: string
   { id: "vs_code_windsurf", label: "VS Code", installable: false },
   { id: "windsurf", label: "Windsurf", installable: false },
 ];
+
+const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 function isCli(kind: AiProviderKind): boolean {
   return kind === "claude_cli" || kind === "codex_cli" || kind === "gemini_cli";
@@ -133,6 +219,8 @@ function savedModel(kind: AiProviderKind, s: AiSettingsSummary | null): string {
       return s.gemini_model ?? "";
     case "ollama_local":
       return s.ollama_model ?? "";
+    case "claude_cli":
+      return s.claude_cli_model ?? "";
     default:
       return "";
   }
@@ -145,9 +233,26 @@ function savedBaseUrl(kind: AiProviderKind, s: AiSettingsSummary | null): string
   return "";
 }
 
+function isProviderReady(info: AiProvidersInfo): boolean {
+  const active = info.settings.active_provider;
+  const detected = info.providers.find((p) => p.kind === active);
+  if (hasApiKey(active)) {
+    if (redactedKey(active, info.settings)) return true;
+    return Boolean(detected?.available && detected.mode === "local_server");
+  }
+  return Boolean(detected?.available);
+}
+
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
   return typeof err === "string" ? err : JSON.stringify(err);
+}
+
+function appendStoppedSuffix(text: string): string {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return "(stopped)";
+  if (/\(stopped\)$/i.test(trimmed)) return trimmed;
+  return `${trimmed} (stopped)`;
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -157,6 +262,31 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function fileToImageAttachment(file: Blob): Promise<AiImageAttachment | null> {
+  return new Promise((resolve) => {
+    const mime = file.type.toLowerCase();
+    if (!ALLOWED_MIMES.has(mime)) {
+      resolve(null);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      if (comma < 0) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        mime_type: mime as AiImageAttachment["mime_type"],
+        base64_data: result.slice(comma + 1),
+      });
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
 }
 
 export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
@@ -169,14 +299,24 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   onUndoAiEdit,
   onOpenUpdates,
   onToast,
+  pendingAiPrompt = null,
+  onConsumePendingAiPrompt,
+  structureContext,
 }) => {
   const [tab, setTab] = useState<DrawerTab>("assistant");
   const [providers, setProviders] = useState<AiProvidersInfo | null>(null);
   const [detecting, setDetecting] = useState(false);
+  const [liveModels, setLiveModels] = useState<readonly AiModelInfoDto[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [connTest, setConnTest] = useState<AiConnectionTestDto | null>(null);
+  const [testingConn, setTestingConn] = useState(false);
+
   const [hub, setHub] = useState<McpHubInfo | null>(null);
   const [messages, setMessages] = useState<readonly ChatEntry[]>([]);
   const [prompt, setPrompt] = useState("");
+  const [attachments, setAttachments] = useState<readonly AiImageAttachment[]>([]);
   const [busy, setBusy] = useState(false);
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [selectedKind, setSelectedKind] = useState<AiProviderKind | null>(null);
   const [modelDraft, setModelDraft] = useState("");
@@ -185,10 +325,18 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   const [saving, setSaving] = useState(false);
   const [mcpClient, setMcpClient] = useState<McpClientKind>("claude_desktop");
   const [bridgeBusy, setBridgeBusy] = useState(false);
+  const [connectBanner, setConnectBanner] = useState<string | null>(null);
+
   const busyRef = useRef(false);
+  const handledPendingIdRef = useRef<number | null>(null);
+  const activeReqRef = useRef<{ requestId: string; entryId: number } | null>(null);
+  const cancelledReqIdsRef = useRef<Set<string>>(new Set());
+  const listenerReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const modelDraftTouchedRef = useRef(false);
   const seqRef = useRef(0);
   const listRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const settings = providers?.settings ?? null;
   const activeKind: AiProviderKind = settings?.active_provider ?? "claude_cli";
@@ -207,6 +355,50 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
     }
   }, [onToast]);
 
+  const refreshModels = useCallback(async () => {
+    setLoadingModels(true);
+    try {
+      const list = await aiListModels();
+      setLiveModels(list);
+    } catch {
+      setLiveModels([]);
+    } finally {
+      setLoadingModels(false);
+    }
+  }, []);
+
+  const runTestConnection = useCallback(async () => {
+    setTestingConn(true);
+    setConnTest(null);
+    try {
+      const res = await aiTestConnection();
+      const normalizedModels: AiModelInfoDto[] = Array.isArray(res.models)
+        ? res.models
+            .map((entry: AiModelInfoDto | string) =>
+              typeof entry === "string"
+                ? { id: entry, label: entry, supports_vision: false, local: false }
+                : entry,
+            )
+            .filter((m): m is AiModelInfoDto => Boolean(m && typeof m.id === "string"))
+        : [];
+      setConnTest({ ...res, models: normalizedModels });
+      if (normalizedModels.length > 0) {
+        setLiveModels((prev) => (prev.length > 0 ? prev : normalizedModels));
+      }
+      if (res.ok) {
+        onToast("ok", `AI connection OK (${res.latency_ms.toFixed(0)} ms)`);
+      } else {
+        onToast("error", `Connection check: ${res.summary}`);
+      }
+    } catch (err) {
+      const msg = errorText(err);
+      setConnTest({ ok: false, latency_ms: 0, summary: msg, detected_version: null, models: [] });
+      onToast("error", `Connection test failed: ${msg}`);
+    } finally {
+      setTestingConn(false);
+    }
+  }, [onToast]);
+
   const loadHub = useCallback(async () => {
     try {
       const info = await mcpGetHubInfo();
@@ -216,10 +408,89 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
     }
   }, [onToast]);
 
-  // IPC only when the drawer is opened (never on app mount).
+  // Keep streaming AI listener mounted cleanly so open-and-send never races listener registration
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      listenerReadyRef.current = Promise.resolve();
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const readyPromise = listen<AiStreamEvent>("bondsmith://ai-stream", (event) => {
+      const ev = event.payload;
+      const cur = activeReqRef.current;
+      if (!cur || ev.request_id !== cur.requestId) return;
+      const entryId = cur.entryId;
+      const evKind = ev.kind ?? (ev as { type?: AiStreamEvent["kind"] }).type;
+      if (evKind === "delta" && ev.text) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === entryId ? { ...m, content: m.content + ev.text } : m)),
+        );
+      } else if (evKind === "tool_start" && ev.name) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === entryId
+              ? {
+                  ...m,
+                  runningTools: [
+                    ...(m.runningTools ?? []),
+                    { name: ev.name!, done: false },
+                  ],
+                }
+              : m,
+          ),
+        );
+      } else if (evKind === "tool_finish" && ev.name) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === entryId
+              ? {
+                  ...m,
+                  runningTools: (m.runningTools ?? []).map((rt) =>
+                    rt.name === ev.name && !rt.done
+                      ? { ...rt, done: true, summary: ev.summary }
+                      : rt,
+                  ),
+                }
+              : m,
+          ),
+        );
+      } else if (evKind === "error" && ev.message) {
+        const wasCancelled =
+          cancelledReqIdsRef.current.has(ev.request_id) || /cancel|abort|stopped/i.test(ev.message);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === entryId
+              ? wasCancelled
+                ? {
+                    ...m,
+                    role: "assistant",
+                    content: appendStoppedSuffix(m.content),
+                    streaming: false,
+                    runningTools: undefined,
+                  }
+                : { ...m, role: "error", content: ev.message!, streaming: false, runningTools: undefined }
+              : m,
+          ),
+        );
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    listenerReadyRef.current = readyPromise;
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     if (!providers) void detect();
+    if (tab === "providers") void refreshModels();
     if (tab === "mcp") void loadHub();
     window.setTimeout(() => inputRef.current?.focus(), 30);
   }, [open, tab]);
@@ -243,7 +514,9 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
 
   const selectProvider = useCallback(
     (kind: AiProviderKind) => {
+      const preserveModel = (modelDraftTouchedRef.current && modelDraft.trim().length > 0) || selectedKind === kind;
       setSelectedKind(kind);
+      setConnTest(null);
       const detected = providers?.providers.find((p) => p.kind === kind);
       const savedUrl = savedBaseUrl(kind, settings);
       const savedMod = savedModel(kind, settings);
@@ -254,21 +527,21 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         !redactedKey(kind, settings)
       ) {
         setBaseUrlDraft(isLoopbackUrl(savedUrl) ? savedUrl : "http://127.0.0.1:1234/v1");
-        setModelDraft(detected.models?.[0] || savedMod);
+        if (!preserveModel) setModelDraft(detected.models?.[0] || savedMod);
       } else if (
         kind === "ollama_local" &&
         detected?.models?.length &&
         (!savedMod || !detected.models.includes(savedMod))
       ) {
         setBaseUrlDraft(savedUrl);
-        setModelDraft(detected.models[0]!);
+        if (!preserveModel) setModelDraft(detected.models[0]!);
       } else {
-        setModelDraft(savedMod);
+        if (!preserveModel) setModelDraft(savedMod);
         setBaseUrlDraft(savedUrl);
       }
       setKeyDraft("");
     },
-    [providers, settings],
+    [modelDraft, providers, selectedKind, settings],
   );
 
   const save = useCallback(
@@ -283,26 +556,62 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
           api_key: keyDraft.trim() || null,
           clear_api_key: clearKey,
         });
+        modelDraftTouchedRef.current = false;
         setKeyDraft("");
         setProviders((prev) => (prev ? { ...prev, settings: summary } : prev));
+        setConnectBanner(null);
         const title = PROVIDER_CARDS.find((c) => c.kind === selectedKind)?.title ?? selectedKind;
         onToast("ok", clearKey ? `Cleared API key · ${title}` : `Active AI provider: ${title}`);
+        void refreshModels();
       } catch (err) {
         onToast("error", `Save failed: ${errorText(err)}`);
       } finally {
         setSaving(false);
       }
     },
-    [selectedKind, modelDraft, baseUrlDraft, keyDraft, onToast],
+    [selectedKind, modelDraft, baseUrlDraft, keyDraft, onToast, refreshModels],
+  );
+
+  const cancelStream = useCallback(
+    async (silent = false) => {
+      const cur = activeReqRef.current;
+      const reqId = cur?.requestId ?? activeRequestId;
+      if (!reqId) return;
+      cancelledReqIdsRef.current.add(reqId);
+      if (cur) {
+        const stoppedEntryId = cur.entryId;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === stoppedEntryId
+              ? {
+                  ...m,
+                  role: "assistant",
+                  content: appendStoppedSuffix(m.content),
+                  streaming: false,
+                  runningTools: undefined,
+                }
+              : m,
+          ),
+        );
+      }
+      activeReqRef.current = null;
+      setActiveRequestId(null);
+      busyRef.current = false;
+      setBusy(false);
+      await aiChatCancel(reqId);
+      if (!silent) onToast("info", "Stopped AI generation");
+    },
+    [activeRequestId, onToast],
   );
 
   const send = useCallback(
-    async (text: string) => {
+    async (text: string, opts?: { readonly includeAttachments?: boolean }) => {
       const trimmed = text.trim();
-      if (!trimmed || busyRef.current) return;
+      const includeAttachments = opts?.includeAttachments !== false;
+      const attached = includeAttachments ? attachments : [];
+      if ((!trimmed && attached.length === 0) || busyRef.current) return;
       busyRef.current = true;
-      // Omit failed prompts (user turns followed by an error entry) so Anthropic/Gemini
-      // never receive orphan consecutive user turns or leading assistant turns after slicing.
+
       const cleanEntries: ChatEntry[] = [];
       for (let i = 0; i < messages.length; i++) {
         const m = messages[i]!;
@@ -314,44 +623,200 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       while (sliced.length > 0 && sliced[0]!.role !== "user") {
         sliced.shift();
       }
-      const history: AiChatMessage[] = sliced.map((m) => ({
-        role: m.role as "user" | "assistant",
-        content: m.content,
-      }));
+
+      const streamMessages: AiStreamMessage[] = [
+        ...sliced.map((m) => ({
+          role: m.role as "user" | "assistant",
+          content: m.content,
+          ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+        })),
+        {
+          role: "user",
+          content: trimmed || "Transcribe this chemistry image into an editable BondSmith structure.",
+          ...(attached.length > 0 ? { images: attached } : {}),
+        },
+      ];
+
       seqRef.current += 1;
-      const userEntry: ChatEntry = { id: seqRef.current, role: "user", content: trimmed };
-      setMessages((prev) => [...prev, userEntry]);
+      const userId = seqRef.current;
+      seqRef.current += 1;
+      const assistantId = seqRef.current;
+      const requestId = `req_${Date.now()}_${assistantId}`;
+
+      activeReqRef.current = { requestId, entryId: assistantId };
+      setActiveRequestId(requestId);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: userId,
+          role: "user",
+          content: trimmed || "[Attached image]",
+          images: attached.length > 0 ? attached : undefined,
+        },
+        {
+          id: assistantId,
+          role: "assistant",
+          content: "",
+          runningTools: [],
+          streaming: true,
+        },
+      ]);
       setPrompt("");
+      if (includeAttachments && attached.length > 0) setAttachments([]);
       setBusy(true);
+
       try {
-        const res = await aiChat(trimmed, history, activeCompoundId);
-        seqRef.current += 1;
+        void activeCompoundId;
+        await listenerReadyRef.current;
+        const res = await aiChatStream(requestId, streamMessages);
+        const wasCancelled = cancelledReqIdsRef.current.has(requestId) || res.cancelled === true;
         const meta = [res.provider_label, res.model].filter(Boolean).join(" · ");
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: seqRef.current,
-            role: "assistant",
-            content: res.assistant_text || "(no text reply)",
-            toolCalls: Array.isArray(res.tool_calls) ? res.tool_calls : [],
-            sceneChanged: res.scene_changed === true,
-            meta: res.scene_note ? `${meta} · ${res.scene_note}` : meta,
-          },
-        ]);
-        if (res.scene_changed === true) {
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== assistantId) return m;
+            if (wasCancelled) {
+              const preserved =
+                m.content ||
+                (res.assistant_text && !/^stopped by user\.?$/i.test(res.assistant_text.trim())
+                  ? res.assistant_text
+                  : "");
+              return {
+                ...m,
+                role: "assistant",
+                content: appendStoppedSuffix(preserved),
+                toolCalls: Array.isArray(res.tool_calls) && res.tool_calls.length > 0 ? res.tool_calls : m.toolCalls,
+                runningTools: undefined,
+                streaming: false,
+                meta: meta || m.meta,
+              };
+            }
+            return {
+              ...m,
+              content: res.assistant_text || m.content || "(no text reply)",
+              toolCalls: Array.isArray(res.tool_calls) ? res.tool_calls : [],
+              runningTools: undefined,
+              streaming: false,
+              sceneChanged: res.scene_changed === true,
+              meta: res.scene_note ? `${meta} · ${res.scene_note}` : meta,
+            };
+          }),
+        );
+        if (!wasCancelled && res.scene_changed === true) {
           await onSceneChanged();
           onToast("ok", "AI edit applied · Undo with ⌘Z");
         }
       } catch (err) {
-        seqRef.current += 1;
-        setMessages((prev) => [...prev, { id: seqRef.current, role: "error", content: errorText(err) }]);
+        const msg = errorText(err);
+        const wasCancelled =
+          cancelledReqIdsRef.current.has(requestId) || /cancel|abort|stopped/i.test(msg);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? wasCancelled
+                ? {
+                    ...m,
+                    role: "assistant",
+                    content: appendStoppedSuffix(m.content),
+                    streaming: false,
+                    runningTools: undefined,
+                  }
+                : { ...m, role: "error", content: msg, streaming: false, runningTools: undefined }
+              : m,
+          ),
+        );
       } finally {
-        busyRef.current = false;
-        setBusy(false);
+        cancelledReqIdsRef.current.delete(requestId);
+        if (activeReqRef.current?.requestId === requestId) {
+          activeReqRef.current = null;
+          setActiveRequestId(null);
+          busyRef.current = false;
+          setBusy(false);
+        }
       }
     },
-    [messages, activeCompoundId, onSceneChanged, onToast],
+    [messages, attachments, activeCompoundId, onSceneChanged, onToast],
   );
+
+  const dispatchWithProviderCheck = useCallback(
+    async (text: string, focusProvidersIfUnready: boolean) => {
+      if (busyRef.current) {
+        await cancelStream(true);
+      }
+      setPrompt(text);
+      let info = providers;
+      if (!info) {
+        try {
+          const detected = await aiDetectProviders();
+          if (detected && Array.isArray(detected.providers) && detected.settings) {
+            info = detected;
+            setProviders(detected);
+          }
+        } catch {
+          info = null;
+        }
+      }
+      if (info && !isProviderReady(info) && focusProvidersIfUnready) {
+        setConnectBanner(
+          "Connect your own Claude, Codex, Gemini, Ollama, or API key below to ask your AI about these structure warnings — zero BondSmith cloud.",
+        );
+        setTab("providers");
+        return;
+      }
+      setConnectBanner(null);
+      setTab("assistant");
+      await send(text, { includeAttachments: false });
+    },
+    [cancelStream, providers, send],
+  );
+
+  // Handle external "Ask My AI" prompts from Inspector Structure Check or Command Palette
+  useEffect(() => {
+    if (!open || !pendingAiPrompt) return;
+    if (handledPendingIdRef.current === pendingAiPrompt.id) return;
+    handledPendingIdRef.current = pendingAiPrompt.id;
+    onConsumePendingAiPrompt?.(pendingAiPrompt.id);
+    void dispatchWithProviderCheck(
+      pendingAiPrompt.prompt,
+      pendingAiPrompt.focusProvidersIfUnready !== false,
+    );
+  }, [open, pendingAiPrompt, onConsumePendingAiPrompt, dispatchWithProviderCheck]);
+
+  const handlePasteImage = async (e: React.ClipboardEvent<HTMLTextAreaElement>): Promise<void> => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const found: AiImageAttachment[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i]!;
+      if (it.kind === "file" && ALLOWED_MIMES.has(it.type.toLowerCase())) {
+        const blob = it.getAsFile();
+        if (blob) {
+          const att = await fileToImageAttachment(blob);
+          if (att) found.push(att);
+        }
+      }
+    }
+    if (found.length > 0) {
+      e.preventDefault();
+      setAttachments((prev) => [...prev, ...found].slice(0, 4));
+      onToast("info", `Attached ${found.length} image${found.length > 1 ? "s" : ""} for vision analysis`);
+    }
+  };
+
+  const handleFileAttach = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const found: AiImageAttachment[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const att = await fileToImageAttachment(files[i]!);
+      if (att) found.push(att);
+    }
+    e.target.value = "";
+    if (found.length > 0) {
+      setAttachments((prev) => [...prev, ...found].slice(0, 4));
+    } else {
+      onToast("error", "Supported vision formats: PNG, JPEG, WebP");
+    }
+  };
 
   const undoAi = useCallback(
     async (id: number) => {
@@ -474,30 +939,66 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
           </div>
 
           <div className="ai-quick-actions">
-            {QUICK_ACTIONS.map((q) => (
-              <button
-                key={q.label}
-                type="button"
-                className="ai-chip"
-                disabled={busy}
-                onClick={() => void send(q.prompt)}
-                title={q.prompt}
-              >
-                {q.label}
-              </button>
-            ))}
+            {QUICK_ACTIONS.map((q) => {
+              const isReview = q.prompt === "__REVIEW_STRUCTURE__";
+              const resolvedPrompt = isReview
+                ? structureContext
+                  ? buildStructureReviewPrompt(structureContext)
+                  : "Run validate_structure and analyze_molecule on the active compound, explain any valence or stereochemistry warnings, and recommend or apply verified fixes."
+                : q.prompt;
+              return (
+                <button
+                  key={q.label}
+                  type="button"
+                  className="ai-chip"
+                  disabled={busy}
+                  onClick={() =>
+                    isReview
+                      ? void dispatchWithProviderCheck(resolvedPrompt, true)
+                      : void send(resolvedPrompt, { includeAttachments: false })
+                  }
+                  title={resolvedPrompt}
+                >
+                  {q.label}
+                </button>
+              );
+            })}
           </div>
 
           <div className="ai-messages" ref={listRef}>
             {messages.length === 0 && (
               <p className="ai-empty">
-                Ask about the active compound, draft a scheme, or check an NMR spectrum. Masses, InChIKeys and
-                peaks come from BondSmith's own tools, never from the model's memory.
+                Ask about the active compound, paste a whiteboard photo (⌘V), draft a scheme, or check an NMR
+                spectrum. Masses, InChIKeys and peaks come from BondSmith's own tools.
               </p>
             )}
             {messages.map((m) => (
               <div key={m.id} className={`ai-msg ai-msg-${m.role}`}>
-                <div className="ai-msg-body">{m.content}</div>
+                {m.images && m.images.length > 0 && (
+                  <div className="ai-msg-thumbs">
+                    {m.images.map((img, i) => (
+                      <img
+                        key={i}
+                        className="ai-msg-thumb"
+                        src={`data:${img.mime_type};base64,${img.base64_data}`}
+                        alt={`Attachment ${i + 1}`}
+                      />
+                    ))}
+                  </div>
+                )}
+                <div className="ai-msg-body">
+                  {m.content || (m.streaming ? "Thinking…" : "")}
+                  {m.streaming && <span className="ai-stream-cursor" aria-hidden="true" />}
+                </div>
+                {m.runningTools && m.runningTools.length > 0 && (
+                  <div className="ai-tool-pills">
+                    {m.runningTools.map((rt, i) => (
+                      <span key={i} className={`ai-tool-pill ${rt.done ? "is-ok" : "is-running"}`}>
+                        {rt.done ? `✓ ${rt.name}` : `Running ${rt.name}…`}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {m.toolCalls && m.toolCalls.length > 0 && (
                   <div className="ai-tool-pills">
                     {m.toolCalls.map((t, i) => {
@@ -527,8 +1028,28 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 {m.meta && <div className="ai-msg-meta">{m.meta}</div>}
               </div>
             ))}
-            {busy && <div className="ai-msg ai-msg-pending">Working…</div>}
           </div>
+
+          {attachments.length > 0 && (
+            <div className="ai-attach-preview" aria-label="Attached vision images">
+              {attachments.map((att, idx) => (
+                <div key={idx} className="ai-attach-chip">
+                  <img
+                    src={`data:${att.mime_type};base64,${att.base64_data}`}
+                    alt={`Attached image ${idx + 1}`}
+                  />
+                  <button
+                    type="button"
+                    className="ai-attach-remove"
+                    aria-label="Remove image"
+                    onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           <form
             className="ai-composer"
@@ -537,13 +1058,32 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
               void send(prompt);
             }}
           >
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              hidden
+              onChange={(e) => void handleFileAttach(e)}
+            />
+            <button
+              type="button"
+              className="chrome-icon-btn ai-attach-btn"
+              title="Attach PNG/JPG/WebP whiteboard or figure image (or paste ⌘V)"
+              aria-label="Attach image"
+              disabled={busy}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              Img
+            </button>
             <textarea
               ref={inputRef}
               className="ai-input"
               rows={2}
               value={prompt}
-              placeholder="Ask BondSmith AI…  (Enter to send · ⇧Enter for a new line)"
+              placeholder="Ask BondSmith AI or paste an image (⌘V)…"
               onChange={(e) => setPrompt(e.target.value)}
+              onPaste={(e) => void handlePasteImage(e)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
@@ -551,21 +1091,106 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 }
               }}
             />
-            <button type="submit" className="chrome-pill-btn is-primary" disabled={busy || !prompt.trim()}>
-              Send
-            </button>
+            {busy ? (
+              <button
+                type="button"
+                className="chrome-pill-btn ai-stop-btn"
+                onClick={() => void cancelStream()}
+              >
+                Stop
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="chrome-pill-btn is-primary"
+                disabled={!prompt.trim() && attachments.length === 0}
+              >
+                Send
+              </button>
+            )}
           </form>
         </section>
       )}
 
       {tab === "providers" && (
         <section className="ai-pane ai-providers">
+          {connectBanner && (
+            <div className="ai-connect-banner" role="status">
+              <span>{connectBanner}</span>
+              <div className="ai-connect-banner-actions">
+                <button
+                  type="button"
+                  className="chrome-pill-btn"
+                  onClick={() => {
+                    setTab("assistant");
+                    setConnectBanner(null);
+                  }}
+                >
+                  Back to Prompt
+                </button>
+              </div>
+            </div>
+          )}
           <div className="ai-pane-toolbar">
-            <span className="ai-muted">Bring your own subscription or key. Keys stay in a local 0600 file.</span>
-            <button type="button" className="chrome-pill-btn" onClick={() => void detect()} disabled={detecting}>
-              {detecting ? "Detecting…" : "Refresh Detection"}
+            <span className="ai-muted">Bring your own subscription or key. Keys stay local (0600).</span>
+            <div className="ai-toolbar-btns">
+              <button
+                type="button"
+                className="chrome-pill-btn"
+                onClick={() => void runTestConnection()}
+                disabled={testingConn}
+              >
+                {testingConn ? "Testing…" : "Test Connection"}
+              </button>
+              <button type="button" className="chrome-pill-btn" onClick={() => void detect()} disabled={detecting}>
+                {detecting ? "Detecting…" : "Refresh"}
+              </button>
+            </div>
+          </div>
+
+          {connTest && (
+            <div className={`ai-conn-pill ${connTest.ok ? "is-ok" : "is-warn"}`} role="status">
+              <strong>{connTest.ok ? "Connected" : "Check Failed"}</strong>
+              {connTest.latency_ms > 0 && <span className="mono">{connTest.latency_ms.toFixed(0)} ms</span>}
+              <span>{connTest.summary}</span>
+              {connTest.detected_version && <span className="mono muted">({connTest.detected_version})</span>}
+            </div>
+          )}
+
+          {/* Live Model Picker */}
+          <div className="ai-live-models-bar">
+            <label className="ai-field" style={{ flex: 1 }}>
+              <span>Live Model Picker ({liveModels.length})</span>
+              <select
+                className="solvent-select"
+                aria-label="Live AI model picker"
+                value={modelDraft}
+                onChange={(e) => {
+                  modelDraftTouchedRef.current = e.target.value.trim().length > 0;
+                  setModelDraft(e.target.value);
+                }}
+              >
+                <option value="">Default / custom override…</option>
+                {liveModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                    {m.supports_vision ? " · Vision" : ""}
+                    {m.local ? " · Local" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="chrome-pill-btn"
+              style={{ alignSelf: "flex-end" }}
+              disabled={loadingModels}
+              onClick={() => void refreshModels()}
+            >
+              {loadingModels ? "…" : "Models"}
             </button>
           </div>
+
           {providers?.settings_note && <p className="ai-warn">{providers.settings_note}</p>}
           <div className="ai-provider-list">
             {PROVIDER_CARDS.map((card) => {
@@ -585,25 +1210,51 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                   <div className="ai-provider-card-blurb">{detected?.detail || card.blurb}</div>
                   {isSelected && (
                     <div className="ai-provider-form">
-                      {isCli(card.kind) ? (
-                        <p className="ai-muted">Uses the CLI's own sign-in and default model. No key needed.</p>
-                      ) : (
-                        <label className="ai-field">
-                          <span>Model</span>
-                          <input
-                            type="text"
-                            value={modelDraft}
-                            onChange={(e) => setModelDraft(e.target.value)}
-                            list={`ai-models-${card.kind}`}
-                            spellCheck={false}
-                          />
-                          {(detected?.models ?? []).length > 0 && (
-                            <datalist id={`ai-models-${card.kind}`}>
-                              {(detected?.models ?? []).map((m) => (
+                      {card.kind === "claude_cli" ? (
+                        <>
+                          <p className="ai-muted">
+                            Uses your local Claude subscription sign-in (no API key). Leave blank for CLI default (auto-falls back to <code>sonnet</code> if unavailable).
+                          </p>
+                          <label className="ai-field">
+                            <span>Claude CLI Model (optional)</span>
+                            <input
+                              type="text"
+                              value={modelDraft}
+                              placeholder="sonnet, opus, haiku (or blank for CLI default)"
+                              onChange={(e) => {
+                                modelDraftTouchedRef.current = e.target.value.trim().length > 0;
+                                setModelDraft(e.target.value);
+                              }}
+                              list="ai-models-claude_cli"
+                              spellCheck={false}
+                            />
+                            <datalist id="ai-models-claude_cli">
+                              {["sonnet", "opus", "haiku", "claude-subscription"].map((m) => (
                                 <option key={m} value={m} />
                               ))}
                             </datalist>
-                          )}
+                          </label>
+                        </>
+                      ) : isCli(card.kind) ? (
+                        <p className="ai-muted">Uses the CLI's own sign-in and default model. No key needed.</p>
+                      ) : (
+                        <label className="ai-field">
+                          <span>Model (or custom override)</span>
+                          <input
+                            type="text"
+                            value={modelDraft}
+                            onChange={(e) => {
+                              modelDraftTouchedRef.current = e.target.value.trim().length > 0;
+                              setModelDraft(e.target.value);
+                            }}
+                            list={`ai-models-${card.kind}`}
+                            spellCheck={false}
+                          />
+                          <datalist id={`ai-models-${card.kind}`}>
+                            {[...new Set([...(detected?.models ?? []), ...liveModels.map((m) => m.id)])].map((m) => (
+                              <option key={m} value={m} />
+                            ))}
+                          </datalist>
                         </label>
                       )}
                       {hasBaseUrl(card.kind) && (

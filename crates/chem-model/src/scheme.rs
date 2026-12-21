@@ -522,6 +522,7 @@ pub enum ArrowKind {
     BlockWide,
     CurvedMechanism,
     CurvedByproduct,
+    CurvedFishhook,
 }
 
 /// Reaction or electron-pushing arrow with optional condition labels above and below.

@@ -184,22 +184,101 @@ fn read_type_on(pb: &NSPasteboard, uti: &str) -> Option<Vec<u8>> {
     Some(data.to_vec())
 }
 
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const PNG_SCENE_ITXT_KEYWORD: &[u8] = b"BioForHumanityChemScene";
+const PDF_SCENE_MARKER: &[u8] = b"BioForHumanityChemScene:";
+const SVG_SCENE_TAG_PREFIX: &[u8] = b"<bondsmith:scene";
+
+fn svg_has_bondsmith_metadata(bytes: &[u8]) -> bool {
+    let n = SVG_SCENE_TAG_PREFIX.len();
+    bytes.windows(n).enumerate().any(|(i, w)| {
+        w == SVG_SCENE_TAG_PREFIX
+            && matches!(
+                bytes.get(i + n).copied(),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+    })
+}
+
+fn pdf_has_bondsmith_metadata(bytes: &[u8]) -> bool {
+    bytes
+        .windows(PDF_SCENE_MARKER.len())
+        .any(|w| w == PDF_SCENE_MARKER)
+}
+
+fn png_has_bondsmith_metadata(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || &bytes[..8] != PNG_SIGNATURE {
+        return false;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let Some(data_end) = (pos + 8).checked_add(len) else {
+            return false;
+        };
+        let Some(crc_end) = data_end.checked_add(4) else {
+            return false;
+        };
+        if crc_end > bytes.len() {
+            return false;
+        }
+        if ctype == b"iTXt" {
+            let data = &bytes[pos + 8..data_end];
+            if data.starts_with(PNG_SCENE_ITXT_KEYWORD)
+                && data.get(PNG_SCENE_ITXT_KEYWORD.len()) == Some(&0)
+            {
+                return true;
+            }
+        }
+        pos = crc_end;
+        if ctype == b"IEND" {
+            break;
+        }
+    }
+    false
+}
+
 fn read_smart_paste_on(pb: &NSPasteboard) -> Result<ClipboardReadResult, ClipboardError> {
-    if let Some(bytes) = read_type_on(pb, UTI_SCENE) {
+    if let Some(bytes) = read_type_on(pb, UTI_SCENE)
+        && !bytes.is_empty()
+    {
         return Ok(ClipboardReadResult::SceneJson(bytes));
     }
+
+    // Track the highest-priority unannotated graphic only as a fallback when no BondSmith
+    // metadata and no usable plain text (SMILES / MOL / CDXML) exist on the pasteboard.
+    let mut fallback_graphic: Option<ClipboardReadResult> = None;
+
     if let Some(bytes) = read_type_on(pb, UTI_SVG) {
-        return Ok(ClipboardReadResult::Svg(bytes));
+        if svg_has_bondsmith_metadata(&bytes) {
+            return Ok(ClipboardReadResult::Svg(bytes));
+        }
+        fallback_graphic.get_or_insert(ClipboardReadResult::Svg(bytes));
     }
     if let Some(bytes) = read_type_on(pb, UTI_PDF) {
-        return Ok(ClipboardReadResult::Pdf(bytes));
+        if pdf_has_bondsmith_metadata(&bytes) {
+            return Ok(ClipboardReadResult::Pdf(bytes));
+        }
+        fallback_graphic.get_or_insert(ClipboardReadResult::Pdf(bytes));
     }
     if let Some(bytes) = read_type_on(pb, UTI_PNG) {
-        return Ok(ClipboardReadResult::Png(bytes));
+        if png_has_bondsmith_metadata(&bytes) {
+            return Ok(ClipboardReadResult::Png(bytes));
+        }
+        fallback_graphic.get_or_insert(ClipboardReadResult::Png(bytes));
     }
+
     let plain_uti = NSString::from_str(UTI_PLAIN_TEXT);
     if let Some(text) = pb.stringForType(&plain_uti) {
-        return Ok(ClipboardReadResult::PlainText(text.to_string()));
+        let s = text.to_string();
+        if !s.trim().is_empty() {
+            return Ok(ClipboardReadResult::PlainText(s));
+        }
+    }
+
+    if let Some(graphic) = fallback_graphic {
+        return Ok(graphic);
     }
     Ok(ClipboardReadResult::Empty)
 }
@@ -300,5 +379,108 @@ impl Drop for MacPasteboard {
         unsafe {
             let _: () = msg_send![&*self.pb, releaseGlobally];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_multi_types(pb: &MacPasteboard, entries: &[(&str, &[u8])], plain_text: Option<&str>) {
+        let item = NSPasteboardItem::new();
+        for &(uti, bytes) in entries {
+            let ns_uti = NSString::from_str(uti);
+            let ns_data = NSData::with_bytes(bytes);
+            assert!(item.setData_forType(&ns_data, &ns_uti));
+        }
+        if let Some(text) = plain_text {
+            let ns_uti = NSString::from_str(UTI_PLAIN_TEXT);
+            let ns_str = NSString::from_str(text);
+            assert!(item.setString_forType(&ns_str, &ns_uti));
+        }
+        pb.pb.clearContents();
+        let item_obj: Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> =
+            ProtocolObject::from_retained(item);
+        let items = NSArray::from_retained_slice(&[item_obj]);
+        assert!(pb.pb.writeObjects(&items));
+    }
+
+    fn make_png_with_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(PNG_SIGNATURE);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0u8; 4]); // placeholder CRC
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    }
+
+    #[test]
+    fn smart_paste_falls_through_unannotated_graphics_to_plain_text_and_prefers_annotated_graphics() {
+        let pb = MacPasteboard::new_unique();
+        let plain_png = make_png_with_chunk(b"IHDR", &[0u8; 13]);
+        let plain_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
+        let plain_pdf = b"%PDF-1.4\n% plain third-party pdf\n%%EOF\n";
+
+        // 1. Plain PNG + SMILES text -> falls through to PlainText.
+        write_multi_types(&pb, &[(UTI_PNG, &plain_png)], Some("CC(=O)Oc1ccccc1C(=O)O"));
+        assert_eq!(
+            pb.read_smart_paste().expect("fallthrough png->text"),
+            ClipboardReadResult::PlainText("CC(=O)Oc1ccccc1C(=O)O".to_owned())
+        );
+
+        // 2. Plain SVG + Plain PDF + Plain PNG + CDXML text -> falls through to PlainText.
+        let cdxml = "<CDXML><page/></CDXML>";
+        write_multi_types(
+            &pb,
+            &[(UTI_SVG, plain_svg), (UTI_PDF, plain_pdf), (UTI_PNG, &plain_png)],
+            Some(cdxml),
+        );
+        assert_eq!(
+            pb.read_smart_paste().expect("fallthrough svg/pdf/png->text"),
+            ClipboardReadResult::PlainText(cdxml.to_owned())
+        );
+
+        // 3. Plain SVG + BondSmith-annotated PNG + PlainText -> skips plain SVG, returns annotated PNG.
+        let mut itxt = Vec::new();
+        itxt.extend_from_slice(PNG_SCENE_ITXT_KEYWORD);
+        itxt.extend_from_slice(b"\0\0\0\0\0payload");
+        let annotated_png = make_png_with_chunk(b"iTXt", &itxt);
+        write_multi_types(
+            &pb,
+            &[(UTI_SVG, plain_svg), (UTI_PNG, &annotated_png)],
+            Some("c1ccccc1"),
+        );
+        assert_eq!(
+            pb.read_smart_paste().expect("prefer annotated png over plain svg/text"),
+            ClipboardReadResult::Png(annotated_png)
+        );
+
+        // 4. BondSmith-annotated SVG (single-quoted) + PlainText -> returns Svg.
+        let annotated_svg =
+            b"<svg><metadata><bondsmith:scene xmlns:bondsmith='https://bioforhumanity.org/bondsmith/scene/1'>{}</bondsmith:scene></metadata></svg>";
+        write_multi_types(&pb, &[(UTI_SVG, annotated_svg)], Some("c1ccccc1"));
+        assert_eq!(
+            pb.read_smart_paste().expect("prefer annotated svg"),
+            ClipboardReadResult::Svg(annotated_svg.to_vec())
+        );
+
+        // 5. BondSmith-annotated PDF + PlainText -> returns Pdf.
+        let annotated_pdf = b"%PDF-1.4\nBioForHumanityChemScene:AAAA\n%%EOF\n";
+        write_multi_types(&pb, &[(UTI_PDF, annotated_pdf)], Some("c1ccccc1"));
+        assert_eq!(
+            pb.read_smart_paste().expect("prefer annotated pdf"),
+            ClipboardReadResult::Pdf(annotated_pdf.to_vec())
+        );
+
+        // 6. Unannotated PNG with NO plain text -> returns fallback Png cleanly.
+        write_multi_types(&pb, &[(UTI_PNG, &plain_png)], None);
+        assert_eq!(
+            pb.read_smart_paste().expect("fallback png when no text"),
+            ClipboardReadResult::Png(plain_png)
+        );
     }
 }

@@ -21,7 +21,7 @@ export interface StudyTreeProps {
 }
 
 /** Compounds drawer: every compound in the open study (new / switch / rename / duplicate / delete). */
-export const StudyTree: React.FC<StudyTreeProps> = ({
+export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
   studyName,
   compounds,
   samples,
@@ -35,12 +35,15 @@ export const StudyTree: React.FC<StudyTreeProps> = ({
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<string>("");
+  const [infoId, setInfoId] = useState<SchemeTemplateInfo["id"] | null>(null);
 
   const commit = (id: string): void => {
     const clean = draft.trim();
     setEditingId(null);
     if (clean) onRenameCompound(id, clean);
   };
+
+  const infoTemplate = infoId ? SCHEME_TEMPLATES.find((t) => t.id === infoId) ?? null : null;
 
   return (
     <aside className="study-tree" aria-label="Compounds in this study">
@@ -119,27 +122,44 @@ export const StudyTree: React.FC<StudyTreeProps> = ({
           ))}
         </div>
         <div className="panel-section-title" style={{ marginTop: 8 }}>
-          Insert publication scheme
+          Publication Schemes
         </div>
-        <div className="sample-chips">
+        <div className="sample-chips scheme-chips-list">
           {SCHEME_TEMPLATES.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              className="sample-chip scheme-chip"
-              onClick={() => onInsertScheme(t.id)}
-              title={`${t.citation} · DOI: ${t.doi} (${t.license_note})`}
-            >
-              {t.label}
-            </button>
+            <div key={t.id} className="scheme-chip-wrap">
+              <button
+                type="button"
+                className="sample-chip scheme-chip"
+                onClick={() => onInsertScheme(t.id)}
+                title={`${t.citation} · DOI: ${t.doi} (${t.license_note})`}
+              >
+                {t.label}
+              </button>
+              <button
+                type="button"
+                className="scheme-info-btn"
+                title="View citation & provenance"
+                aria-label={`Citation for ${t.label}`}
+                onClick={() => setInfoId((prev) => (prev === t.id ? null : t.id))}
+              >
+                i
+              </button>
+            </div>
           ))}
         </div>
+        {infoTemplate && (
+          <div className="scheme-provenance-popover" role="note">
+            <strong>{infoTemplate.label}</strong>
+            <span>{infoTemplate.citation}</span>
+            <span className="mono">DOI: {infoTemplate.doi} · {infoTemplate.license_note}</span>
+          </div>
+        )}
       </div>
 
       <div className="tree-footer-note">
         <strong>{studyName}</strong>
-        <span>⌘N new compound · ⌘S save · ⌘O open · double-click to rename</span>
+        <span>⌘N new · ⌘S save · ⌘O open · double-click to rename</span>
       </div>
     </aside>
   );
-};
+});

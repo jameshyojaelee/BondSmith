@@ -545,6 +545,16 @@
         color: var(--ink);
       }
       @media (max-width: 700px) {
+        .topbar {
+          padding: 14px 14px 6px;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .nav-btn {
+          padding: 6px 9px;
+          font-size: 12px;
+          white-space: nowrap;
+        }
         .card {
           padding: 24px 18px;
         }
@@ -566,6 +576,7 @@
         <span>BondSmith</span>
       </a>
       <div class="top-actions">
+        <a class="nav-btn" href="../guide/">Guide Book</a>
         <button type="button" class="nav-btn" id="theme-toggle" aria-label="Toggle Light Paper and Dark Obsidian theme">
           Theme
         </button>
@@ -582,9 +593,9 @@
           </div>
           <h1>Download BondSmith<span class="dot">.</span></h1>
           <p class="lead">
-            Local-first, MIT-licensed native studio uniting publication chemical drawing, v0.2 reaction schemes,
-            and 120fps pure-Rust Bruker 1D NMR spectroscopy. Self-contained RDKit bridge &amp; bondsmith-mcp bundled,
-            zero accounts, zero telemetry.
+            Local-first, MIT-licensed native studio uniting publication chemical drawing, reaction schemes,
+            live structure validation, and 120fps pure-Rust Bruker 1D NMR spectroscopy. Self-contained RDKit bridge
+            &amp; bondsmith-mcp bundled, zero accounts, zero telemetry.
           </p>
 
           <div class="os-tabs" role="tablist" aria-label="Operating system and architecture">

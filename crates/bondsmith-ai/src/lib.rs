@@ -8,13 +8,14 @@ pub mod mcp_configs;
 pub mod mcp_server;
 pub mod nmr_assist;
 pub mod providers;
+pub mod reagents;
 pub mod scheme_builder;
 pub mod tools;
 
 pub use config::{
     AiSettings, AiSettingsSummary, LiveBridgeDiscovery, LiveBridgeInfo, ProviderKind, SecretString,
     default_config_dir, default_live_bridge_path, default_settings_path, discover_live_bridge,
-    is_process_alive, load_settings, redact_secret, save_settings,
+    is_process_alive, load_settings, redact_secret, save_settings, validate_loopback_bridge_url,
 };
 pub use error::AiError;
 pub use mcp_configs::{
@@ -24,14 +25,21 @@ pub use mcp_configs::{
 pub use mcp_server::{MAX_MCP_LINE_BYTES, McpServer, SUPPORTED_PROTOCOL_VERSIONS};
 pub use nmr_assist::{
     ConsistencyReport, ExperimentalDraft, ExperimentalDraftRequest, ExperimentalJournalStyle,
-    NmrPeak, ProcessedNmrSummary, SolventPeakMatch, StructureFeatureCounts, TentativeRegionMatch,
-    check_nmr_structure_consistency, check_nmr_structure_consistency_with_temp,
+    LiveNmrSnapshot, NmrPeak, ProcessedNmrSummary, SolventPeakMatch, StructureFeatureCounts,
+    TentativeRegionMatch, check_nmr_structure_consistency,
+    check_nmr_structure_consistency_with_temp, cluster_first_order_multiplets,
     draft_experimental_section, fulmer_solvents_json, process_bruker_1d,
+    process_live_nmr_snapshot,
 };
 pub use providers::{
-    AiClient, CLI_SUBPROCESS_TIMEOUT, ChatMessage, ChatResponse, ChatRole, DetectedProvider,
-    SYSTEM_PROMPT, ToolCallTrace, augmented_path_dirs, detect_available_providers, find_executable,
+    ALLOWED_IMAGE_MIME_TYPES, AiClient, CLI_SUBPROCESS_TIMEOUT, ChatMessage, ChatResponse,
+    ChatRole, ConnectionTestResult, DetectedProvider, ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_IMAGES_PER_REQUEST, MAX_RAW_BASE64_BYTES, MAX_TOTAL_IMAGE_DECODED_BYTES, ModelInfo,
+    MultimodalChatMessage, SYSTEM_PROMPT, StreamEvent, ToolCallTrace, VISION_SCENE_GUIDANCE,
+    augmented_path_dirs, chat_stream, detect_available_providers, find_executable, list_models,
+    test_connection,
 };
+pub use reagents::{REAGENTS, ReagentEntry, all_reagents, lookup_reagent};
 pub use scheme_builder::{
     AddArrowSpec, AddStampSpec, AddTextBoxSpec, AtomBadgeSpec, BuiltSchemeSummary, CalloutBoxSpec,
     NextIds, RadicalAtomSpec, ReactionSchemeSpec, RingFillSpec, SchemeItemSpec, SchemePanelSpec,
@@ -40,5 +48,7 @@ pub use scheme_builder::{
 };
 pub use tools::{
     ChemRenderExporter, ExportFormat, ExportedFigure, FigureExporter, MAX_INLINE_SVG_BYTES,
-    ToolContext, ToolEngine, ToolExecutionOutput, ToolSpec, load_embedded_canonical_styles,
+    ToolContext, ToolEngine, ToolExecutionOutput, ToolSpec, fetch_live_nmr, fetch_live_scene,
+    fetch_live_selection, fetch_live_study, format_atom_topology_table,
+    format_structure_warnings_summary, load_embedded_canonical_styles, parse_live_study_warnings,
 };

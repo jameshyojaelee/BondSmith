@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.2.0)'
+        description: 'Release tag name (e.g. v0.3.0)'
         required: false
         default: ''
 
@@ -177,6 +177,14 @@ jobs:
           mkdir -p "$RES_ROOT/styles" "$RES_ROOT/assets/fonts" "$RES_ROOT/samples/bmrb"
           cp styles/*.toml "$RES_ROOT/styles/"
           cp -R assets/fonts/* "$RES_ROOT/assets/fonts/"
+          # Remove TTFs already embedded via include_bytes! in chem-layout (keep PROVENANCE.md & licenses).
+          rm -f \
+            "$RES_ROOT/assets/fonts/arimo/Arimo-Regular.ttf" \
+            "$RES_ROOT/assets/fonts/arimo/Arimo-Bold.ttf" \
+            "$RES_ROOT/assets/fonts/arimo/Arimo-Italic.ttf" \
+            "$RES_ROOT/assets/fonts/arimo/Arimo-BoldItalic.ttf" \
+            "$RES_ROOT/assets/fonts/inter/Inter-Regular.ttf" \
+            "$RES_ROOT/assets/fonts/inter/Inter-Bold.ttf"
           for fx in bmse000427_1H bmse000001_13C bmse012583_1H_baseopt bmse000427_DEPT135; do
             cp -R "tests/oracle/fixtures/bmrb/${fx}" "$RES_ROOT/samples/bmrb/"
           done
@@ -187,14 +195,13 @@ jobs:
           pnpm --filter @bondsmith/desktop add @tauri-apps/api@~2.11.0
           pnpm --filter @bondsmith/desktop build
 
-      - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp & deterministic DMG
+      - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp wrapper & deterministic DMG
         if: runner.os == 'macOS'
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          cargo build --release -p bondsmith-ai --bin bondsmith-mcp
           (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles app)
           APP_PATH="apps/desktop/src-tauri/target/release/bundle/macos/BondSmith.app"
           test -d "$APP_PATH"
@@ -204,7 +211,12 @@ jobs:
           grep -q "UTExportedTypeDeclarations" <<< "$INFO_PLIST_DUMP"
           grep -q "org.bioforhumanity.bondsmith.package" <<< "$INFO_PLIST_DUMP"
           mkdir -p "$APP_PATH/Contents/Frameworks" "$APP_PATH/Contents/Resources"
-          cp target/release/bondsmith-mcp "$APP_PATH/Contents/MacOS/bondsmith-mcp"
+          MAIN_BIN_NAME="$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f ! -name 'bondsmith-mcp' | head -n 1)")"
+          cat > "$APP_PATH/Contents/MacOS/bondsmith-mcp" <<EOF
+          #!/bin/sh
+          SELF=\$(readlink -f "\$0" 2>/dev/null || perl -MCwd=abs_path -e 'print abs_path(shift)' "\$0" 2>/dev/null || printf '%s' "\$0")
+          exec "\$(dirname "\$SELF")/${MAIN_BIN_NAME}" --mcp "\$@"
+          EOF
           chmod +x "$APP_PATH/Contents/MacOS/bondsmith-mcp"
           cp apps/desktop/src-tauri/libchem_rdkit/libchem_rdkit.dylib "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
           cp -R apps/desktop/src-tauri/release-res/styles "$APP_PATH/Contents/Resources/"
@@ -215,14 +227,42 @@ jobs:
           # Verify standalone launch from /tmp with BONDSMITH_RDKIT_LIB unset
           ABS_BIN="$(cd "$APP_PATH/Contents/MacOS" && pwd)/$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f ! -name 'bondsmith-mcp' | head -n 1)")"
           (cd /tmp && env -u BONDSMITH_RDKIT_LIB "$ABS_BIN" --benchmark-startup)
-          # Verify bundled libchem_rdkit.dylib actually loads via bondsmith-mcp from /tmp with empty env
+          # Verify bundled libchem_rdkit.dylib loads via bondsmith-mcp (direct + symlink) from /tmp with empty env
           ABS_MCP="$(cd "$APP_PATH/Contents/MacOS" && pwd)/bondsmith-mcp"
-          MCP_OUT="$(cd /tmp && printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}\n' | env -i "$ABS_MCP")"
-          echo "$MCP_OUT"
-          grep -q "BSYNRYMUTXBXSQ-UHFFFAOYSA-N" <<< "$MCP_OUT"
-          grep -q '"isError":false' <<< "$MCP_OUT"
+          STAGE_DIR=""
+          trap 'rm -rf "${STAGE_DIR:-}" /tmp/bondsmith-mcp-symlink' EXIT
+          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}')"
+          assert_mcp_smoke() {
+            local out="$1"
+            echo "$out"
+            printf '%s\n' "$out" | node -e '
+              const fs = require("node:fs");
+              const raw = fs.readFileSync(0, "utf8").trim();
+              const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+              const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
+              const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
+              if (tools.length !== 11 || !tools.includes("validate_structure") || !tools.includes("lookup_reagent")) {
+                throw new Error("Expected 11 tools including validate_structure & lookup_reagent, got " + tools.length + ": " + tools.join(","));
+              }
+              const analyze = byId[2]?.result;
+              if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
+                throw new Error("analyze_molecule smoke failed: " + JSON.stringify(byId[2]));
+              }
+              const validate = byId[3]?.result;
+              if (!validate || validate.isError !== false) {
+                throw new Error("validate_structure smoke failed: " + JSON.stringify(byId[3]));
+              }
+            '
+          }
+          MCP_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i "$ABS_MCP")"
+          assert_mcp_smoke "$MCP_OUT"
+          ln -sf "$ABS_MCP" /tmp/bondsmith-mcp-symlink
+          MCP_SYM_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i /tmp/bondsmith-mcp-symlink)"
+          assert_mcp_smoke "$MCP_SYM_OUT"
           STAGE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$STAGE_DIR"' EXIT
           cp -R "$APP_PATH" "$STAGE_DIR/"
           ln -s /Applications "$STAGE_DIR/Applications"
           mkdir -p release-artifacts
@@ -267,25 +307,48 @@ jobs:
           trap 'rm -rf "$MCP_SMOKE_DIR"' EXIT
           cp apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp.exe "$MCP_SMOKE_DIR/"
           cp apps/desktop/src-tauri/libchem_rdkit/chem_rdkit.dll "$MCP_SMOKE_DIR/"
-          MCP_OUT="$(cd /tmp && printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}\n' | env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" "$MCP_SMOKE_DIR/bondsmith-mcp.exe")"
+          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}')"
+          MCP_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" "$MCP_SMOKE_DIR/bondsmith-mcp.exe")"
           echo "$MCP_OUT"
-          grep -q "BSYNRYMUTXBXSQ-UHFFFAOYSA-N" <<< "$MCP_OUT"
-          grep -q '"isError":false' <<< "$MCP_OUT"
+          printf '%s\n' "$MCP_OUT" | node -e '
+            const fs = require("node:fs");
+            const raw = fs.readFileSync(0, "utf8").trim();
+            const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+            const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
+            const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
+            if (tools.length !== 11 || !tools.includes("validate_structure") || !tools.includes("lookup_reagent")) {
+              throw new Error("Expected 11 tools including validate_structure & lookup_reagent, got " + tools.length + ": " + tools.join(","));
+            }
+            const analyze = byId[2]?.result;
+            if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
+              throw new Error("analyze_molecule smoke failed: " + JSON.stringify(byId[2]));
+            }
+            const validate = byId[3]?.result;
+            if (!validate || validate.isError !== false) {
+              throw new Error("validate_structure smoke failed: " + JSON.stringify(byId[3]));
+            }
+          '
           mkdir -p release-artifacts
           EXE=$(find apps/desktop/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*.exe' | head -n 1)
           test -f "$EXE"
           cp "$EXE" release-artifacts/BondSmith-Windows-x64-Setup.exe
           ls -lh release-artifacts/
 
-      - name: Build Linux x64 .deb & .AppImage with bundled libchem_rdkit.so & bondsmith-mcp
+      - name: Build Linux x64 .deb & .AppImage with bundled libchem_rdkit.so & bondsmith-mcp wrapper
         if: runner.os == 'Linux'
         shell: bash
         env:
           NO_STRIP: 'true'
         run: |
           set -euo pipefail
-          cargo build --release -p bondsmith-ai --bin bondsmith-mcp
-          cp target/release/bondsmith-mcp apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp
+          cat > apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp <<'EOF'
+          #!/bin/sh
+          SELF=$(readlink -f "$0" 2>/dev/null || perl -MCwd=abs_path -e 'print abs_path(shift)' "$0" 2>/dev/null || printf '%s' "$0")
+          exec "$(dirname "$SELF")/bondsmith-desktop" --mcp "$@"
+          EOF
           chmod +x apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp
           cat > apps/desktop/src-tauri/tauri.release.linux.json <<'EOF'
           {
@@ -321,14 +384,49 @@ jobs:
           DEB_CONTENTS=$(dpkg-deb -c "$DEB")
           grep -q "usr/lib/libchem_rdkit.so" <<< "$DEB_CONTENTS"
           grep -q "usr/bin/bondsmith-mcp" <<< "$DEB_CONTENTS"
-          # Verify bundled libchem_rdkit.so actually loads via extracted .deb usr/bin/bondsmith-mcp from /tmp
+          # Verify bundled libchem_rdkit.so loads via extracted .deb (direct + symlink) & extracted .AppImage from /tmp
           DEB_STAGE="$(mktemp -d)"
-          trap 'rm -rf "$DEB_STAGE"' EXIT
+          APPIMG_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$DEB_STAGE" "$APPIMG_STAGE" /tmp/bondsmith-mcp-symlink' EXIT
+          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}')"
+          assert_mcp_smoke() {
+            local out="$1"
+            echo "$out"
+            printf '%s\n' "$out" | node -e '
+              const fs = require("node:fs");
+              const raw = fs.readFileSync(0, "utf8").trim();
+              const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+              const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
+              const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
+              if (tools.length !== 11 || !tools.includes("validate_structure") || !tools.includes("lookup_reagent")) {
+                throw new Error("Expected 11 tools including validate_structure & lookup_reagent, got " + tools.length + ": " + tools.join(","));
+              }
+              const analyze = byId[2]?.result;
+              if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
+                throw new Error("analyze_molecule smoke failed: " + JSON.stringify(byId[2]));
+              }
+              const validate = byId[3]?.result;
+              if (!validate || validate.isError !== false) {
+                throw new Error("validate_structure smoke failed: " + JSON.stringify(byId[3]));
+              }
+            '
+          }
           dpkg-deb -x "$DEB" "$DEB_STAGE"
-          MCP_OUT="$(cd /tmp && printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}\n' | env -i "$DEB_STAGE/usr/bin/bondsmith-mcp")"
-          echo "$MCP_OUT"
-          grep -q "BSYNRYMUTXBXSQ-UHFFFAOYSA-N" <<< "$MCP_OUT"
-          grep -q '"isError":false' <<< "$MCP_OUT"
+          MCP_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i "$DEB_STAGE/usr/bin/bondsmith-mcp")"
+          assert_mcp_smoke "$MCP_OUT"
+          ln -sf "$DEB_STAGE/usr/bin/bondsmith-mcp" /tmp/bondsmith-mcp-symlink
+          MCP_SYM_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i /tmp/bondsmith-mcp-symlink)"
+          assert_mcp_smoke "$MCP_SYM_OUT"
+          ABS_APPIMG="$(cd "$(dirname "$APPIMG")" && pwd)/$(basename "$APPIMG")"
+          chmod +x "$ABS_APPIMG"
+          (cd "$APPIMG_STAGE" && "$ABS_APPIMG" --appimage-extract >/dev/null)
+          test -x "$APPIMG_STAGE/squashfs-root/usr/bin/bondsmith-mcp"
+          test -f "$APPIMG_STAGE/squashfs-root/usr/lib/libchem_rdkit.so"
+          APPIMG_MCP_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i "$APPIMG_STAGE/squashfs-root/usr/bin/bondsmith-mcp")"
+          assert_mcp_smoke "$APPIMG_MCP_OUT"
           cp "$DEB" release-artifacts/BondSmith-Linux-x64.deb
           cp "$APPIMG" release-artifacts/BondSmith-Linux-x64.AppImage
           ls -lh release-artifacts/
@@ -394,11 +492,11 @@ jobs:
           | **Linux Portable (x64)** | [BondSmith-Linux-x64.AppImage](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Linux-x64.AppImage) | `chmod +x BondSmith-Linux-x64.AppImage && ./BondSmith-Linux-x64.AppImage` (pass `--appimage-extract-and-run` if FUSE is unavailable) |
 
           ### Highlights in `__TAG__`
-          - **Publication Reaction-Scheme Artboard:** Multi-molecule reaction schemes, curved electron-pushing arrows, stoichiometry & reagent blocks, callout boxes, publication templates, and 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
-          - **Editable Vector SVG & PDF 1.4 Export:** Clean semantic vector output with embedded `SceneIR` metadata and bundled `OFL-1.1` fonts — ready for direct editing in FigSmith, Adobe Illustrator, or cross-platform Office documents.
-          - **BYO AI Subscriptions + Bundled `bondsmith-mcp`:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows alongside a bundled stdio `bondsmith-mcp` server exposing 9 chemistry/NMR tools and a loopback Live Canvas Bridge.
-          - **Pure-Rust `f64` Bruker 1D NMR Processing:** Zero vendor DLLs; reads `1H`/`13C`/`DEPT-135`, `DTYPA 0/1/2`, `DSPFVS 10–13`, and `baseopt` (`45 / 45` CC0 BMRB datasets, `L₂ ≤ 2.66e-13` vs `nmrglue`) alongside `6,589 / 6,589` verified PubChem layouts (`0` ink overlaps).
-          - **Self-Contained Bridge & SHA-256-Verified In-App Updater:** Pre-bundles `libchem_rdkit` (RDKit 2026.03.6 + Schrödinger CoordGen + IUPAC InChI 1.07) inside every installer, ships `SHA256SUMS.txt`, and verifies in-app updates with SHA-256.
+          - **Direct CAD & Publication Reaction Schemes:** Interactive rotation/mirroring, curved arrow bow editing, 2D CoordGen cleanup, stoichiometry & reagent blocks, callout boxes, publication templates, and 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
+          - **Smart Import, Smart Paste & Publication Export:** Import `.mol`, multi-record `.sdf`, `.cdxml`, and round-trip embedded `SceneIR` from SVG/PDF/PNG; configurable Export Options (transparent background, editable vs outlined text, custom DPI) and one-click semantic editable SVG handoff to FigSmith.
+          - **Pure-Rust `f64` 1D NMR Workbench & Assign Mode:** Zero vendor DLLs for Bruker `1H`/`13C`/`DEPT-135` (`DTYPA 0/1/2`, `DSPFVS 10–13`, `baseopt`); nucleus-aware multiplet analysis, integral calibration, journal experimental drafting (`ACS`/`Nature`/`RSC`), vector spectrum SVG/PDF export, bidirectional structure-to-multiplet assignment, and lossless `.chemz` persistence.
+          - **Streaming Multimodal BYO AI + Bundled `bondsmith-mcp`:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 11 chemistry/NMR tools and a hardened bidirectional Live Canvas Bridge.
+          - **Built-In Guide Book, Self-Contained Bridge & SHA-256 Updater:** Pre-bundles `libchem_rdkit` (RDKit 2026.03.6 + Schrödinger CoordGen + IUPAC InChI 1.07) inside every installer, ships `SHA256SUMS.txt`, and verifies in-app updates with SHA-256.
           EOF
 
           gh release upload "$TAG" final-release/* --clobber

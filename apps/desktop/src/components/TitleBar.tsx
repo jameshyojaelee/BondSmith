@@ -1,13 +1,12 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { CANONICAL_STYLES, getStyleSpec, type StyleSheetId } from "../data/styles";
+import type { CopyProfileId } from "../ipc/client";
 import type { ResolvedTheme, ThemePreference } from "../theme";
 import {
-  ClearIcon,
+  ExportIcon,
   InspectorIcon,
   MoonIcon,
-  OpenIcon,
-  PlusIcon,
   PrintLockIcon,
-  SaveIcon,
   SidebarIcon,
   SunIcon,
 } from "./Icons";
@@ -17,57 +16,94 @@ export type AppMode = "draw" | "spectra" | "assign";
 export interface TitleBarProps {
   readonly studyName: string;
   readonly compoundLabel: string;
+  readonly dirty: boolean;
   readonly activeMode: AppMode;
+  readonly activeStyleId: StyleSheetId;
   readonly printPreviewLock: boolean;
   readonly showStudyTree: boolean;
   readonly showInspector: boolean;
   readonly theme: ResolvedTheme;
   readonly themePreference: ThemePreference;
   readonly onChangeMode: (mode: AppMode) => void;
+  readonly onChangeStyle: (styleId: StyleSheetId) => void;
   readonly onTogglePrintPreview: () => void;
   readonly onToggleStudyTree: () => void;
   readonly onToggleInspector: () => void;
   readonly onOpenCommandPalette: () => void;
+  readonly onOpenExportOptions: () => void;
+  readonly onCopyProfile: (profile: CopyProfileId) => void;
+  readonly onOpenInFigsmith: () => void;
+  readonly onOpenGuideBook: () => void;
   readonly onToggleTheme: (followSystem: boolean) => void;
-  readonly onNewCompound: () => void;
-  readonly onOpen: () => void;
-  readonly onSave: () => void;
-  readonly onClearCanvas: () => void;
   readonly aiOpen: boolean;
   readonly onToggleAi: () => void;
-  /** Newer release version (e.g. `0.2.1`) when an update is available, else `null`. */
   readonly updateVersion: string | null;
   readonly onOpenUpdate: () => void;
 }
 
-export const TitleBar: React.FC<TitleBarProps> = ({
+const SHORT_STYLE_CHIP: Record<StyleSheetId, string> = {
+  acs_journal_14_4pt: "ACS",
+  rsc_journal_12_2pt: "RSC",
+  wiley_angewandte: "Wiley",
+  nature_research: "Nature",
+  slide_16_9_hd: "Slide 16:9",
+};
+
+export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   studyName,
   compoundLabel,
+  dirty,
   activeMode,
+  activeStyleId,
   printPreviewLock,
   showStudyTree,
   showInspector,
   theme,
   themePreference,
   onChangeMode,
+  onChangeStyle,
   onTogglePrintPreview,
   onToggleStudyTree,
   onToggleInspector,
   onOpenCommandPalette,
+  onOpenExportOptions,
+  onCopyProfile,
+  onOpenInFigsmith,
+  onOpenGuideBook,
   onToggleTheme,
-  onNewCompound,
-  onOpen,
-  onSave,
-  onClearCanvas,
   aiOpen,
   onToggleAi,
   updateVersion,
   onOpenUpdate,
 }) => {
+  const [openMenu, setOpenMenu] = useState<"none" | "style" | "export">("none");
+  const menuHostRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (openMenu === "none") return;
+    const onPointerDown = (e: PointerEvent): void => {
+      if (menuHostRef.current && !menuHostRef.current.contains(e.target as Node)) {
+        setOpenMenu("none");
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") setOpenMenu("none");
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenu]);
+
   const themeTitle =
     `Appearance: ${theme === "dark" ? "Dark" : "Light"}` +
     (themePreference === "system" ? " (following macOS)" : " (manual)") +
     ` · click for ${theme === "dark" ? "Light" : "Dark"} · ⌥-click: follow system (⇧⌘D)`;
+
+  const activeStyleSpec = getStyleSpec(activeStyleId);
+
   return (
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-left" data-tauri-drag-region>
@@ -82,8 +118,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         >
           <SidebarIcon />
         </button>
-        <div className="study-breadcrumb" data-tauri-drag-region title={studyName}>
-          <span className="brand-dot" />
+        <div className="study-breadcrumb" data-tauri-drag-region title={dirty ? `${studyName} (unsaved changes)` : studyName}>
+          {dirty && <span className="dirty-indicator" aria-label="Unsaved changes">●</span>}
           <span className="study-filename">{studyName}</span>
           <span className="study-sep">/</span>
           <span className="study-compound">{compoundLabel}</span>
@@ -109,37 +145,139 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         ))}
       </nav>
 
-      <div className="titlebar-right" data-tauri-drag-region>
-        <button
-          type="button"
-          className="chrome-pill-btn is-primary"
-          onClick={onNewCompound}
-          title="New Compound (⌘N)"
-          aria-label="New Compound"
-        >
-          <PlusIcon />
-          <span className="pill-label-always">New</span>
-        </button>
-        <button type="button" className="chrome-pill-btn" onClick={onOpen} title="Open study… (⌘O)">
-          <OpenIcon />
-          <span className="pill-label">Open</span>
-        </button>
-        <button type="button" className="chrome-pill-btn" onClick={onSave} title="Save study (⌘S) · Save As… (⇧⌘S)">
-          <SaveIcon />
-          <span className="pill-label">Save</span>
-        </button>
-        {activeMode === "draw" && (
+      <div className="titlebar-right" ref={menuHostRef} data-tauri-drag-region>
+        {/* Journal Style selector chip + Print Preview Lock inside popover */}
+        <div className="titlebar-popover-anchor">
           <button
             type="button"
-            className="chrome-pill-btn"
-            onClick={onClearCanvas}
-            title="Clear the board: remove every atom of this compound (⌥⌘⌫ · undo with ⌘Z)"
+            className={`chrome-pill-btn style-chip-btn ${printPreviewLock ? "is-accent" : ""} ${openMenu === "style" ? "is-open" : ""}`}
+            onClick={() => setOpenMenu((m) => (m === "style" ? "none" : "style"))}
+            title={`Journal Style: ${activeStyleSpec.name} · Print Preview Lock (⇧⌘P)`}
+            aria-label={`Journal Style: ${SHORT_STYLE_CHIP[activeStyleId]}`}
+            aria-expanded={openMenu === "style"}
           >
-            <ClearIcon />
-            <span className="pill-label">Clear</span>
+            <span>Style: {SHORT_STYLE_CHIP[activeStyleId]}</span>
+            {printPreviewLock && <PrintLockIcon size={12} />}
+            <span className="caret" aria-hidden="true">▾</span>
           </button>
-        )}
+          {openMenu === "style" && (
+            <div className="titlebar-popover style-popover" role="menu" aria-label="Journal style and print preview">
+              <div className="popover-section-title">Journal Style</div>
+              <div className="style-list">
+                {CANONICAL_STYLES.map((style) => {
+                  const active = style.id === activeStyleId;
+                  return (
+                    <button
+                      key={style.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      className={`style-option ${active ? "is-active" : ""}`}
+                      onClick={() => {
+                        onChangeStyle(style.id);
+                        setOpenMenu("none");
+                      }}
+                    >
+                      <span className="style-option-name">{style.name}</span>
+                      <span className="style-option-meta">
+                        L={style.fixedBondLengthPt}pt · w={style.plainLineWidthPt}pt · {style.atomFontFamily} {style.atomFontSizePt}pt
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="popover-divider" />
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={printPreviewLock}
+                className={`popover-action-row ${printPreviewLock ? "is-active" : ""}`}
+                onClick={() => {
+                  onTogglePrintPreview();
+                  setOpenMenu("none");
+                }}
+              >
+                <span className="popover-row-left">
+                  <PrintLockIcon size={13} />
+                  <span>Print Preview Lock</span>
+                </span>
+                <kbd>⇧⌘P</kbd>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Export / Share popover */}
+        <div className="titlebar-popover-anchor">
+          <button
+            type="button"
+            className={`chrome-pill-btn export-chip-btn ${openMenu === "export" ? "is-open" : ""}`}
+            onClick={() => setOpenMenu((m) => (m === "export" ? "none" : "export"))}
+            title="Export & Share (⇧⌘E)"
+            aria-label="Export and Share"
+            aria-expanded={openMenu === "export"}
+          >
+            <ExportIcon size={13} />
+            <span className="pill-label">Export</span>
+            <span className="caret" aria-hidden="true">▾</span>
+          </button>
+          {openMenu === "export" && (
+            <div className="titlebar-popover export-popover" role="menu" aria-label="Export and share options">
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-action-row"
+                onClick={() => {
+                  onOpenExportOptions();
+                  setOpenMenu("none");
+                }}
+              >
+                <span>Export Options (SVG / PDF / PNG)…</span>
+                <kbd>⇧⌘E</kbd>
+              </button>
+              <div className="popover-divider" />
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-action-row"
+                onClick={() => {
+                  onCopyProfile("universal_mac_pdf14");
+                  setOpenMenu("none");
+                }}
+              >
+                <span>Copy Universal (PDF 1.4)</span>
+                <kbd>⌘C</kbd>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-action-row"
+                onClick={() => {
+                  onCopyProfile("ms_office_svg_first");
+                  setOpenMenu("none");
+                }}
+              >
+                <span>Copy MS Office (SVG-first)</span>
+                <kbd>⇧⌥⌘C</kbd>
+              </button>
+              <div className="popover-divider" />
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-action-row"
+                onClick={() => {
+                  onOpenInFigsmith();
+                  setOpenMenu("none");
+                }}
+              >
+                <span>Open in FigSmith…</span>
+              </button>
+            </div>
+          )}
+        </div>
+
         <span className="titlebar-divider" />
+
         {updateVersion && (
           <button
             type="button"
@@ -150,6 +288,16 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             Update v{updateVersion}
           </button>
         )}
+
+        <button
+          type="button"
+          className="chrome-icon-btn guide-book-btn"
+          onClick={onOpenGuideBook}
+          title="BondSmith Guide Book (?)"
+          aria-label="Open BondSmith Guide Book"
+        >
+          ?
+        </button>
         <button
           type="button"
           className={`chrome-pill-btn ai-toggle-btn ${aiOpen ? "is-accent" : ""}`}
@@ -161,15 +309,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         </button>
         <button type="button" className="chrome-pill-btn" onClick={onOpenCommandPalette} title="Command Palette (⌘K)">
           ⌘K
-        </button>
-        <button
-          type="button"
-          className={`chrome-pill-btn ${printPreviewLock ? "is-accent" : ""}`}
-          onClick={onTogglePrintPreview}
-          title="Publication Print Preview Lock: white paper, black ink, journal columns (⇧⌘P)"
-        >
-          <PrintLockIcon size={13} />
-          <span className="pill-label">Print</span>
         </button>
         <button
           type="button"
@@ -192,4 +331,4 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </div>
     </header>
   );
-};
+});

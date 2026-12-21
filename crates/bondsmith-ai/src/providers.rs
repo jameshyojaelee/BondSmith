@@ -5,14 +5,16 @@
 //! Zero BondSmith cloud proxy — all traffic flows directly from the user's machine to their
 //! chosen local CLI, local Ollama/LM Studio server, or personal API endpoint.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::config::{AiSettings, ProviderKind, default_config_dir, non_empty_env, url_host_is};
 use crate::error::AiError;
-use crate::tools::{ToolContext, ToolEngine, ToolSpec};
+use crate::tools::{ToolContext, ToolEngine, ToolSpec, format_structure_warnings_summary};
 
 static NEXT_MCP_CFG_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -33,9 +35,161 @@ pub const CLI_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(120);
 /// Chemistry/NMR assistant system prompt shared across all direct API providers.
 pub const SYSTEM_PROMPT: &str = "You are BondSmith AI, a local-first chemistry and NMR spectroscopy assistant. \
 Always call the provided BondSmith tools for molecular masses, formulas, InChIKeys, 2D structure layout, \
-reaction scheme construction, Bruker 1D NMR processing, and Experimental Section HRMS calculations — NEVER fabricate \
-masses, InChIKeys, or NMR peaks. When discussing NMR chemical shifts against a structure, clearly state that \
-shift-window checks are heuristic literature checks, not DFT quantum-chemical shift predictions.";
+scientific structure validation (`validate_structure`), offline reagent/catalyst lookup (`lookup_reagent`), \
+reaction scheme construction, Bruker 1D NMR processing, and Experimental Section HRMS calculations — NEVER \
+fabricate masses, InChIKeys, or NMR peaks. Use `validate_structure` (or inspect active live canvas validation \
+warnings when provided) to give crisp, chemist-grade explanations of valence and formal-charge violations, \
+stereochemistry and wedge/hash orientation, tautomerism, aromaticity/kekulization, and 2D drawing geometry \
+issues — and repair structures directly on canvas via `build_reaction_scheme` or `style_and_annotate_scene` \
+when asked. When discussing NMR chemical shifts against a structure, clearly state that shift-window checks \
+are heuristic literature checks, not DFT quantum-chemical shift predictions. When the user supplies a whiteboard \
+photo or literature figure screenshot, transcribe every chemical structure to verified SMILES, look up \
+reagents/catalysts with `lookup_reagent`, and emit an editable BondSmith SceneGraph via `build_reaction_scheme` \
+or `add_molecule_to_canvas`.";
+
+/// Additional vision guidance appended automatically when a request contains image attachments.
+pub const VISION_SCENE_GUIDANCE: &str = "[Vision-to-SceneGraph Workflow]\n\
+The user attached one or more image(s) (e.g. whiteboard sketch, paper reaction scheme, or spectrum screenshot). \
+To turn chemical figures into editable BondSmith SceneGraph JSON:\n\
+1. Identify each drawn molecule and convert it to a valid SMILES string (verify with `analyze_molecule` if uncertain).\n\
+2. Look up catalysts, ligands, bases, and solvents with `lookup_reagent` to obtain canonical journal condition markup.\n\
+3. Call `build_reaction_scheme` (for multi-step/arrow schemes) or `add_molecule_to_canvas` (for single structures) so the \
+user receives a fully editable, auto-laid-out BondSmith SceneGraph.\n\
+4. Preserve stereochemistry wedges/hashes, charges, arrow types (straight, equilibrium, retrosynthetic, resonance), and labels.";
+
+/// Maximum allowed decoded payload size for a single vision image attachment (8 MiB).
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum raw (including whitespace) base64 string size accepted before scanning (~11.2 MiB).
+pub const MAX_RAW_BASE64_BYTES: usize = (MAX_IMAGE_ATTACHMENT_BYTES * 4 / 3) + 64 * 1024;
+
+/// Exact maximum non-whitespace base64 length for an 8 MiB decoded image (`ceil(8 MiB * 4 / 3)`).
+const MAX_CLEANED_BASE64_BYTES: usize = 11_184_812;
+
+/// Maximum number of vision image attachments allowed in a single chat request.
+pub const MAX_IMAGES_PER_REQUEST: usize = 8;
+
+/// Maximum combined decoded bytes across all vision image attachments in one request (24 MiB).
+pub const MAX_TOTAL_IMAGE_DECODED_BYTES: usize = 24 * 1024 * 1024;
+
+/// Maximum SSE / streaming CLI / NDJSON line size (4 MiB).
+pub(crate) const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum HTTP error response body retained in diagnostics (4 KiB).
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 4 * 1024;
+
+/// Strictly allowlisted MIME types for vision image attachments.
+pub const ALLOWED_IMAGE_MIME_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
+
+/// Validated base64-encoded image attachment for multimodal vision requests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
+impl ImageAttachment {
+    /// Validates `mime_type` against [`ALLOWED_IMAGE_MIME_TYPES`] and verifies that
+    /// `base64_data` is well-formed base64 whose raw length does not exceed
+    /// [`MAX_RAW_BASE64_BYTES`] and whose decoded size does not exceed
+    /// [`MAX_IMAGE_ATTACHMENT_BYTES`] (8 MiB). Returns `(normalized_mime, cleaned_b64, decoded_len)`.
+    pub fn validate(&self) -> Result<(String, String, usize), AiError> {
+        let mime = self.mime_type.trim().to_ascii_lowercase();
+        if !ALLOWED_IMAGE_MIME_TYPES.contains(&mime.as_str()) {
+            return Err(AiError::InvalidArgs {
+                tool: "image_attachment".to_owned(),
+                message: format!(
+                    "unsupported image mime_type `{}` (allowed: {})",
+                    self.mime_type,
+                    ALLOWED_IMAGE_MIME_TYPES.join(", ")
+                ),
+            });
+        }
+
+        // Reject excessively padded or oversized raw inputs BEFORE allocating `cleaned`.
+        if self.base64_data.len() > MAX_RAW_BASE64_BYTES {
+            return Err(AiError::InvalidArgs {
+                tool: "image_attachment".to_owned(),
+                message: format!(
+                    "image attachment raw base64 size ({} bytes) exceeds maximum raw size ({MAX_RAW_BASE64_BYTES} bytes)",
+                    self.base64_data.len()
+                ),
+            });
+        }
+
+        let mut non_ws: usize = 0;
+        for &b in self.base64_data.as_bytes() {
+            if !b.is_ascii_whitespace() {
+                non_ws += 1;
+                if non_ws > MAX_CLEANED_BASE64_BYTES {
+                    return Err(AiError::InvalidArgs {
+                        tool: "image_attachment".to_owned(),
+                        message: format!(
+                            "image attachment base64 payload exceeds 8 MiB decoded limit ({MAX_IMAGE_ATTACHMENT_BYTES} bytes)"
+                        ),
+                    });
+                }
+            }
+        }
+        if non_ws == 0 {
+            return Err(AiError::InvalidArgs {
+                tool: "image_attachment".to_owned(),
+                message: "image attachment `base64_data` is empty".to_owned(),
+            });
+        }
+        if !non_ws.is_multiple_of(4) {
+            return Err(AiError::InvalidArgs {
+                tool: "image_attachment".to_owned(),
+                message: "image attachment `base64_data` has invalid base64 length".to_owned(),
+            });
+        }
+
+        let mut cleaned = Vec::with_capacity(non_ws);
+        for &b in self.base64_data.as_bytes() {
+            if !b.is_ascii_whitespace() {
+                cleaned.push(b);
+            }
+        }
+        let padding = if cleaned.ends_with(b"==") {
+            2
+        } else if cleaned.ends_with(b"=") {
+            1
+        } else {
+            0
+        };
+        let payload_len = cleaned.len() - padding;
+        if !cleaned[..payload_len]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        {
+            return Err(AiError::InvalidArgs {
+                tool: "image_attachment".to_owned(),
+                message: "image attachment `base64_data` contains invalid base64 characters"
+                    .to_owned(),
+            });
+        }
+        let decoded_len = (cleaned.len() / 4) * 3 - padding;
+        if decoded_len == 0 {
+            return Err(AiError::InvalidArgs {
+                tool: "image_attachment".to_owned(),
+                message: "image attachment decodes to 0 bytes".to_owned(),
+            });
+        }
+        if decoded_len > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(AiError::InvalidArgs {
+                tool: "image_attachment".to_owned(),
+                message: format!(
+                    "image attachment decoded size ({decoded_len} bytes) exceeds 8 MiB limit ({MAX_IMAGE_ATTACHMENT_BYTES} bytes)"
+                ),
+            });
+        }
+        let cleaned = String::from_utf8(cleaned).map_err(|_| AiError::InvalidArgs {
+            tool: "image_attachment".to_owned(),
+            message: "image attachment `base64_data` contains invalid UTF-8".to_owned(),
+        })?;
+        Ok((mime, cleaned, decoded_len))
+    }
+}
 
 /// Discovery record for one BYO AI provider or local subscription CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +218,94 @@ pub enum ChatRole {
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
+}
+
+/// Multimodal conversation turn with optional validated [`ImageAttachment`]s.
+///
+/// Kept as a companion type alongside [`ChatMessage`] so existing two-field `ChatMessage { role, content }`
+/// struct literals remain 100% source-compatible across workspace crates while supporting full per-turn
+/// vision attachments in [`AiClient::chat_multimodal`] and [`AiClient::chat_stream_multimodal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultimodalChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+    #[serde(default)]
+    pub images: Vec<ImageAttachment>,
+}
+
+impl MultimodalChatMessage {
+    #[must_use]
+    pub fn new(role: ChatRole, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            images: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_images(
+        role: ChatRole,
+        content: impl Into<String>,
+        images: Vec<ImageAttachment>,
+    ) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            images,
+        }
+    }
+}
+
+impl From<ChatMessage> for MultimodalChatMessage {
+    fn from(m: ChatMessage) -> Self {
+        Self {
+            role: m.role,
+            content: m.content,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl From<&ChatMessage> for MultimodalChatMessage {
+    fn from(m: &ChatMessage) -> Self {
+        Self {
+            role: m.role,
+            content: m.content.clone(),
+            images: Vec::new(),
+        }
+    }
+}
+
+/// Incremental event emitted during [`AiClient::chat_stream`] / [`chat_stream`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum StreamEvent {
+    Delta { text: String },
+    ToolStart { name: String },
+    ToolFinish { name: String, summary: String },
+    Done { response: ChatResponse },
+    Error { message: String },
+}
+
+/// Metadata for a model discovered from a local server, direct API, or curated catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+    pub supports_vision: bool,
+    pub local: bool,
+}
+
+/// Structured outcome of [`test_connection`] / [`AiClient::test_connection`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub summary: String,
+    pub detected_version: Option<String>,
+    pub models: Vec<ModelInfo>,
 }
 
 /// Record of one tool call executed during a multi-turn assistant response.
@@ -132,23 +374,36 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
     }
 
     // 2. Local offline servers (strict 400 ms probe timeout)
-    let ollama_url = cfg.ollama_base_url.trim_end_matches('/');
-    let ollama_models = probe_ollama_models(ollama_url, Duration::from_millis(400));
-    let ollama_avail = ollama_models.as_ref().is_some_and(|m| !m.is_empty());
-    out.push(DetectedProvider {
-        kind: ProviderKind::OllamaLocal,
-        name: ProviderKind::OllamaLocal.display_name().to_owned(),
-        available: ollama_avail,
-        mode: "local_server".to_owned(),
-        detail: match &ollama_models {
-            Some(m) if m.is_empty() => {
-                format!("Ollama running at {ollama_url} (0 models pulled)")
-            }
-            Some(m) => format!("Ollama running at {ollama_url} ({} model(s))", m.len()),
-            None => format!("Ollama not reachable at {ollama_url}"),
-        },
-        models: ollama_models.unwrap_or_default(),
-    });
+    match resolve_ollama_base_url(cfg) {
+        Ok(ollama_url) => {
+            let ollama_models = probe_ollama_models(&ollama_url, Duration::from_millis(400));
+            let ollama_avail = ollama_models.as_ref().is_some_and(|m| !m.is_empty());
+            out.push(DetectedProvider {
+                kind: ProviderKind::OllamaLocal,
+                name: ProviderKind::OllamaLocal.display_name().to_owned(),
+                available: ollama_avail,
+                mode: "local_server".to_owned(),
+                detail: match &ollama_models {
+                    Some(m) if m.is_empty() => {
+                        format!("Ollama running at {ollama_url} (0 models pulled)")
+                    }
+                    Some(m) => format!("Ollama running at {ollama_url} ({} model(s))", m.len()),
+                    None => format!("Ollama not reachable at {ollama_url}"),
+                },
+                models: ollama_models.unwrap_or_default(),
+            });
+        }
+        Err(err) => {
+            out.push(DetectedProvider {
+                kind: ProviderKind::OllamaLocal,
+                name: ProviderKind::OllamaLocal.display_name().to_owned(),
+                available: false,
+                mode: "local_server".to_owned(),
+                detail: err.to_string(),
+                models: Vec::new(),
+            });
+        }
+    }
 
     let lm_studio_models = probe_openai_models("http://127.0.0.1:1234/v1", Duration::from_millis(400));
 
@@ -428,12 +683,29 @@ impl AiClient {
 
     /// Runs a chat turn (with automatic multi-turn tool execution up to `settings.max_tool_rounds`)
     /// using the active provider configured in `settings`.
+    ///
+    /// If `ctx.attached_images` is non-empty, those validated vision attachments are attached to
+    /// the last user message turn.
     pub fn chat(
         &self,
         settings: &AiSettings,
         messages: &[ChatMessage],
         ctx: &mut ToolContext,
     ) -> Result<ChatResponse, AiError> {
+        let mm = messages_with_ctx_images(messages, &ctx.attached_images);
+        self.chat_multimodal(settings, &mm, ctx)
+    }
+
+    /// Runs a multimodal chat turn supporting per-message [`ImageAttachment`]s across all
+    /// vision-capable providers (Anthropic, OpenAI/OpenRouter, Gemini, Ollama).
+    pub fn chat_multimodal(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+    ) -> Result<ChatResponse, AiError> {
+        let normalized = validate_all_message_images(messages)?;
+        let messages = normalized.as_slice();
         let max_rounds = settings.max_tool_rounds.clamp(1, 16);
         match settings.active_provider {
             ProviderKind::AnthropicApi => self.chat_anthropic(settings, messages, ctx, max_rounds),
@@ -448,24 +720,154 @@ impl AiClient {
         }
     }
 
+    /// Runs a streaming chat turn emitting incremental [`StreamEvent`]s (`Delta`, `ToolStart`,
+    /// `ToolFinish`, `Done`, `Error`) and honoring immediate cancellation via `cancel`.
+    pub fn chat_stream<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[ChatMessage],
+        ctx: &mut ToolContext,
+        cancel: Arc<AtomicBool>,
+        on_event: F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let mm = messages_with_ctx_images(messages, &ctx.attached_images);
+        self.chat_stream_multimodal(settings, &mm, ctx, cancel, on_event)
+    }
+
+    /// Multimodal streaming chat turn with incremental [`StreamEvent`]s and cancellation.
+    pub fn chat_stream_multimodal<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        cancel: Arc<AtomicBool>,
+        mut on_event: F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        if cancel.load(Ordering::Relaxed) {
+            let err = AiError::Cancelled;
+            on_event(StreamEvent::Error {
+                message: err.to_string(),
+            });
+            return Err(err);
+        }
+        let normalized = match validate_all_message_images(messages) {
+            Ok(norm) => norm,
+            Err(err) => {
+                on_event(StreamEvent::Error {
+                    message: err.to_string(),
+                });
+                return Err(err);
+            }
+        };
+        let messages = normalized.as_slice();
+
+        let max_rounds = settings.max_tool_rounds.clamp(1, 16);
+        let res = match settings.active_provider {
+            ProviderKind::AnthropicApi => self.chat_anthropic_stream(
+                settings,
+                messages,
+                ctx,
+                max_rounds,
+                &cancel,
+                &mut on_event,
+            ),
+            ProviderKind::OpenAiCompatibleApi => self.chat_openai_compatible_stream(
+                settings,
+                messages,
+                ctx,
+                max_rounds,
+                &cancel,
+                &mut on_event,
+            ),
+            ProviderKind::GeminiApi => self.chat_gemini_stream(
+                settings,
+                messages,
+                ctx,
+                max_rounds,
+                &cancel,
+                &mut on_event,
+            ),
+            ProviderKind::OllamaLocal => self.chat_ollama_stream(
+                settings,
+                messages,
+                ctx,
+                max_rounds,
+                &cancel,
+                &mut on_event,
+            ),
+            ProviderKind::ClaudeCli => self.chat_claude_cli_stream(
+                settings,
+                messages,
+                ctx,
+                max_rounds,
+                &cancel,
+                &mut on_event,
+            ),
+            ProviderKind::CodexCli => self.chat_codex_cli_stream(
+                settings,
+                messages,
+                ctx,
+                max_rounds,
+                &cancel,
+                &mut on_event,
+            ),
+            ProviderKind::GeminiCli => self.chat_gemini_cli_stream(
+                settings,
+                messages,
+                ctx,
+                max_rounds,
+                &cancel,
+                &mut on_event,
+            ),
+        };
+
+        match res {
+            Ok(resp) => {
+                on_event(StreamEvent::Done {
+                    response: resp.clone(),
+                });
+                Ok(resp)
+            }
+            Err(err) => {
+                on_event(StreamEvent::Error {
+                    message: err.to_string(),
+                });
+                Err(err)
+            }
+        }
+    }
+
+    /// Discovers live or curated models available for the active provider in `settings`.
+    pub fn list_models(&self, settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
+        list_models(settings)
+    }
+
+    /// Tests connectivity, authentication, or local CLI availability for the active provider.
+    #[must_use]
+    pub fn test_connection(&self, settings: &AiSettings) -> ConnectionTestResult {
+        test_connection(settings)
+    }
+
     // ------------------------------------------------------------------------
     // 1. Anthropic Messages API (`x-api-key`, `anthropic-version: 2023-06-01`)
     // ------------------------------------------------------------------------
     fn chat_anthropic(
         &self,
         settings: &AiSettings,
-        messages: &[ChatMessage],
+        messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
+        let base = resolve_anthropic_base_url(settings)?;
         let api_key = settings.resolve_anthropic_key().ok_or_else(|| {
             AiError::Config("Anthropic API key not configured (set in settings or ANTHROPIC_API_KEY)".to_owned())
         })?;
-        let base = settings
-            .anthropic_base_url
-            .as_deref()
-            .unwrap_or("https://api.anthropic.com")
-            .trim_end_matches('/');
         let url = format!("{base}/v1/messages");
 
         let tools: Vec<Value> = self
@@ -475,21 +877,21 @@ impl AiClient {
             .map(tool_to_anthropic)
             .collect();
 
-        let (extra_sys, turns) = sanitize_alternating_history(messages);
+        let (extra_sys, turns) = sanitize_alternating_history_mm(messages);
+        let has_images = turns.iter().any(|(_, _, imgs)| !imgs.is_empty());
         let mut system_parts = vec![SYSTEM_PROMPT.to_owned()];
         system_parts.extend(extra_sys);
-        if let Some(ref summary) = ctx.active_study_summary {
-            system_parts.push(format_active_study_context(summary));
-        }
+        append_live_context_prompts(&mut system_parts, ctx, has_images);
+
         let mut convo: Vec<Value> = turns
             .into_iter()
-            .map(|(role, content)| {
+            .map(|(role, content, images)| {
                 let role_str = match role {
                     ChatRole::User => "user",
                     ChatRole::Assistant => "assistant",
                     ChatRole::System => "user",
                 };
-                json!({ "role": role_str, "content": content })
+                json!({ "role": role_str, "content": format_anthropic_content(&content, &images) })
             })
             .collect();
         let system_prompt = system_parts.join("\n\n");
@@ -514,15 +916,16 @@ impl AiClient {
                 .send()
                 .map_err(|e| AiError::Http(e.without_url().to_string()))?;
             let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, Some(&api_key));
+                return Err(AiError::Provider {
+                    provider: "anthropic".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
             let payload: Value = resp.json().map_err(|e| {
                 AiError::Http(format!("Anthropic response parse failed: {}", e.without_url()))
             })?;
-            if !status.is_success() {
-                return Err(AiError::Provider {
-                    provider: "anthropic".to_owned(),
-                    message: format!("HTTP {status}: {payload}"),
-                });
-            }
 
             let content_blocks = payload
                 .get("content")
@@ -595,7 +998,7 @@ impl AiClient {
     fn chat_openai_compatible(
         &self,
         settings: &AiSettings,
-        messages: &[ChatMessage],
+        messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
@@ -622,19 +1025,17 @@ impl AiClient {
             .map(tool_to_openai)
             .collect();
 
-        let mut sys = SYSTEM_PROMPT.to_owned();
-        if let Some(ref summary) = ctx.active_study_summary {
-            sys.push_str("\n\n");
-            sys.push_str(&format_active_study_context(summary));
-        }
-        let mut convo = vec![json!({ "role": "system", "content": sys })];
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        let mut sys_parts = vec![SYSTEM_PROMPT.to_owned()];
+        append_live_context_prompts(&mut sys_parts, ctx, has_images);
+        let mut convo = vec![json!({ "role": "system", "content": sys_parts.join("\n\n") })];
         for m in messages {
             let role = match m.role {
                 ChatRole::System => "system",
                 ChatRole::User => "user",
                 ChatRole::Assistant => "assistant",
             };
-            convo.push(json!({ "role": role, "content": m.content }));
+            convo.push(json!({ "role": role, "content": format_openai_content(&m.content, &m.images) }));
         }
 
         let mut traces = Vec::new();
@@ -654,15 +1055,16 @@ impl AiClient {
                 .send()
                 .map_err(|e| AiError::Http(e.without_url().to_string()))?;
             let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, api_key.as_deref());
+                return Err(AiError::Provider {
+                    provider: "openai_compatible".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
             let payload: Value = resp.json().map_err(|e| {
                 AiError::Http(format!("OpenAI response parse failed: {}", e.without_url()))
             })?;
-            if !status.is_success() {
-                return Err(AiError::Provider {
-                    provider: "openai_compatible".to_owned(),
-                    message: format!("HTTP {status}: {payload}"),
-                });
-            }
 
             let msg = payload
                 .get("choices")
@@ -738,20 +1140,16 @@ impl AiClient {
     fn chat_gemini(
         &self,
         settings: &AiSettings,
-        messages: &[ChatMessage],
+        messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
+        let base = resolve_gemini_base_url(settings)?;
         let api_key = settings.resolve_gemini_key().ok_or_else(|| {
             AiError::Config(
                 "Gemini API key not configured (set in settings or GEMINI_API_KEY)".to_owned(),
             )
         })?;
-        let base = settings
-            .gemini_base_url
-            .as_deref()
-            .unwrap_or("https://generativelanguage.googleapis.com")
-            .trim_end_matches('/');
         let raw_model = settings.gemini_model.trim();
         let stripped_model = raw_model.strip_prefix("models/").unwrap_or(raw_model);
         let encoded_model = percent_encode_path_segment(stripped_model);
@@ -764,16 +1162,15 @@ impl AiClient {
             .map(tool_to_gemini)
             .collect();
 
-        let (extra_sys, turns) = sanitize_alternating_history(messages);
+        let (extra_sys, turns) = sanitize_alternating_history_mm(messages);
+        let has_images = turns.iter().any(|(_, _, imgs)| !imgs.is_empty());
         let mut system_parts = vec![SYSTEM_PROMPT.to_owned()];
         system_parts.extend(extra_sys);
-        if let Some(ref summary) = ctx.active_study_summary {
-            system_parts.push(format_active_study_context(summary));
-        }
+        append_live_context_prompts(&mut system_parts, ctx, has_images);
 
         let mut contents: Vec<Value> = turns
             .into_iter()
-            .map(|(role, content)| {
+            .map(|(role, content, images)| {
                 let role_str = match role {
                     ChatRole::User => "user",
                     ChatRole::Assistant => "model",
@@ -781,7 +1178,7 @@ impl AiClient {
                 };
                 json!({
                     "role": role_str,
-                    "parts": [{ "text": content }]
+                    "parts": format_gemini_parts(&content, &images)
                 })
             })
             .collect();
@@ -805,15 +1202,16 @@ impl AiClient {
                 .send()
                 .map_err(|e| AiError::Http(e.without_url().to_string()))?;
             let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, Some(&api_key));
+                return Err(AiError::Provider {
+                    provider: "gemini".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
             let payload: Value = resp.json().map_err(|e| {
                 AiError::Http(format!("Gemini response parse failed: {}", e.without_url()))
             })?;
-            if !status.is_success() {
-                return Err(AiError::Provider {
-                    provider: "gemini".to_owned(),
-                    message: format!("HTTP {status}: {payload}"),
-                });
-            }
 
             let parts = payload
                 .get("candidates")
@@ -882,11 +1280,12 @@ impl AiClient {
     fn chat_ollama(
         &self,
         settings: &AiSettings,
-        messages: &[ChatMessage],
+        messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
-        let url = format!("{}/api/chat", settings.ollama_base_url.trim_end_matches('/'));
+        let base = resolve_ollama_base_url(settings)?;
+        let url = format!("{base}/api/chat");
         let tools: Vec<Value> = self
             .engine
             .tool_specs()
@@ -894,19 +1293,12 @@ impl AiClient {
             .map(tool_to_openai)
             .collect();
 
-        let mut sys = SYSTEM_PROMPT.to_owned();
-        if let Some(ref summary) = ctx.active_study_summary {
-            sys.push_str("\n\n");
-            sys.push_str(&format_active_study_context(summary));
-        }
-        let mut convo = vec![json!({ "role": "system", "content": sys })];
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        let mut sys_parts = vec![SYSTEM_PROMPT.to_owned()];
+        append_live_context_prompts(&mut sys_parts, ctx, has_images);
+        let mut convo = vec![json!({ "role": "system", "content": sys_parts.join("\n\n") })];
         for m in messages {
-            let role = match m.role {
-                ChatRole::System => "system",
-                ChatRole::User => "user",
-                ChatRole::Assistant => "assistant",
-            };
-            convo.push(json!({ "role": role, "content": m.content }));
+            convo.push(format_ollama_message(m));
         }
 
         let mut traces = Vec::new();
@@ -926,11 +1318,8 @@ impl AiClient {
                 .send()
                 .map_err(|e| AiError::Http(e.without_url().to_string()))?;
             let status = resp.status();
-            let payload: Value = resp.json().map_err(|e| {
-                AiError::Http(format!("Ollama response parse failed: {}", e.without_url()))
-            })?;
             if !status.is_success() {
-                let err_text = payload.to_string();
+                let err_text = read_bounded_error_body(resp, None);
                 if status.as_u16() == 400
                     && err_text
                         .to_ascii_lowercase()
@@ -942,9 +1331,12 @@ impl AiClient {
                 }
                 return Err(AiError::Provider {
                     provider: "ollama".to_owned(),
-                    message: format!("HTTP {status}: {payload}"),
+                    message: format!("HTTP {status}: {err_text}"),
                 });
             }
+            let payload: Value = resp.json().map_err(|e| {
+                AiError::Http(format!("Ollama response parse failed: {}", e.without_url()))
+            })?;
 
             let msg = payload.get("message").cloned().unwrap_or_else(|| json!({}));
             let tool_calls = msg
@@ -1005,27 +1397,20 @@ impl AiClient {
         &self,
         url: &str,
         settings: &AiSettings,
-        messages: &[ChatMessage],
+        messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
-        let mut sys = format!(
-            "{SYSTEM_PROMPT}\n\n{}",
-            format_cli_tool_instructions(&self.engine)
-        );
-        if let Some(ref summary) = ctx.active_study_summary {
-            sys.push_str("\n\n");
-            sys.push_str(&format_active_study_context(summary));
-        }
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        let mut sys_parts = vec![
+            SYSTEM_PROMPT.to_owned(),
+            format_cli_tool_instructions(&self.engine),
+        ];
+        append_live_context_prompts(&mut sys_parts, ctx, has_images);
 
-        let mut convo = vec![json!({ "role": "system", "content": sys })];
+        let mut convo = vec![json!({ "role": "system", "content": sys_parts.join("\n\n") })];
         for m in messages {
-            let role = match m.role {
-                ChatRole::System => "system",
-                ChatRole::User => "user",
-                ChatRole::Assistant => "assistant",
-            };
-            convo.push(json!({ "role": role, "content": m.content }));
+            convo.push(format_ollama_message(m));
         }
 
         let mut all_traces = Vec::new();
@@ -1045,15 +1430,16 @@ impl AiClient {
                 .send()
                 .map_err(|e| AiError::Http(e.without_url().to_string()))?;
             let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, None);
+                return Err(AiError::Provider {
+                    provider: "ollama".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
             let payload: Value = resp.json().map_err(|e| {
                 AiError::Http(format!("Ollama response parse failed: {}", e.without_url()))
             })?;
-            if !status.is_success() {
-                return Err(AiError::Provider {
-                    provider: "ollama".to_owned(),
-                    message: format!("HTTP {status}: {payload}"),
-                });
-            }
 
             let raw_text = payload
                 .get("message")
@@ -1354,77 +1740,85 @@ impl AiClient {
     fn chat_claude_cli(
         &self,
         settings: &AiSettings,
-        messages: &[ChatMessage],
+        messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
+        reject_cli_vision_images("claude_cli", messages)?;
+        let plain: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: m.content.clone(),
+            })
+            .collect();
+        let messages = plain.as_slice();
         let bin_raw = settings.claude_cli_path.as_deref().unwrap_or("claude");
         let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
         let path_env = augmented_path_env();
+        let work_dir = ensure_cli_working_dir()?;
 
-        // Optionally wire `--mcp-config <temp_file>` pointing to `bondsmith-mcp` using a unique
-        // `O_CREAT | O_EXCL` `0600` file in BondSmith's private config dir with a RAII Drop guard.
-        let temp_mcp_guard = match settings
-            .mcp_binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(mcp_bin) => {
-                let cfg_json = json!({
-                    "mcpServers": {
-                        "bondsmith": {
-                            "command": mcp_bin,
-                            "args": []
-                        }
-                    }
-                });
-                let bytes = serde_json::to_vec(&cfg_json)?;
-                TempMcpConfigFile::create_private(&bytes).ok()
-            }
-            None => None,
-        };
+        // ALWAYS wire `--strict-mcp-config --mcp-config <temp_file>` (`0600` RAII file) even
+        // when `mcp_binary_path` is `None` (`{"mcpServers":{}}`) so ambient `.mcp.json` or
+        // `~/.claude.json` MCP servers can never be triggered.
+        let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
+
+        let configured_model = normalize_claude_cli_model(settings.claude_cli_model.as_deref());
+        let reported_model = configured_model.unwrap_or("claude-subscription").to_owned();
+        let mut effective_model: Option<String> = configured_model.map(ToOwned::to_owned);
 
         self.run_cli_multi_turn(
             ProviderKind::ClaudeCli,
-            "claude-subscription",
+            &reported_model,
             messages,
             ctx,
             max_rounds,
             |prompt| {
-                let mut cmd = Command::new(&bin);
-                cmd.env("PATH", &path_env).args([
-                    "-p",
+                let cmd = build_claude_cli_command(
+                    &bin,
+                    &path_env,
+                    &work_dir,
                     prompt,
-                    "--output-format",
-                    "json",
-                    "--no-session-persistence",
-                    "--tools",
-                    "",
-                ]);
-                if let Some(ref guard) = temp_mcp_guard {
-                    cmd.arg("--strict-mcp-config")
-                        .arg("--mcp-config")
-                        .arg(guard.path());
-                }
-                let output =
+                    effective_model.as_deref(),
+                    &temp_mcp_guard,
+                );
+                let mut output =
                     run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "claude_cli")?;
-                if !output.status.success() {
-                    return Err(AiError::Provider {
-                        provider: "claude_cli".to_owned(),
-                        message: format_cli_error(&output),
-                    });
+                if let Some((err_msg, is_model_404)) = parse_claude_cli_error(&output) {
+                    // If the user's `~/.claude` default model is unavailable (e.g. stale preview
+                    // model returning 404 not_found_error) and no explicit override was set,
+                    // retry once with the stable `sonnet` alias and remember it for subsequent
+                    // multi-turn rounds.
+                    if is_model_404 && effective_model.is_none() {
+                        let retry_cmd = build_claude_cli_command(
+                            &bin,
+                            &path_env,
+                            &work_dir,
+                            prompt,
+                            Some("sonnet"),
+                            &temp_mcp_guard,
+                        );
+                        output = run_command_with_timeout(
+                            retry_cmd,
+                            None,
+                            CLI_SUBPROCESS_TIMEOUT,
+                            "claude_cli",
+                        )?;
+                        if let Some((retry_err, _)) = parse_claude_cli_error(&output) {
+                            return Err(AiError::Provider {
+                                provider: "claude_cli".to_owned(),
+                                message: retry_err,
+                            });
+                        }
+                        effective_model = Some("sonnet".to_owned());
+                    } else {
+                        return Err(AiError::Provider {
+                            provider: "claude_cli".to_owned(),
+                            message: err_msg,
+                        });
+                    }
                 }
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                Ok(serde_json::from_str::<Value>(&stdout)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("result")
-                            .or_else(|| v.get("text"))
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                    })
-                    .unwrap_or_else(|| stdout.trim().to_owned()))
+                Ok(extract_claude_cli_result(&output.stdout))
             },
         )
     }
@@ -1432,13 +1826,23 @@ impl AiClient {
     fn chat_codex_cli(
         &self,
         settings: &AiSettings,
-        messages: &[ChatMessage],
+        messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
+        reject_cli_vision_images("codex_cli", messages)?;
+        let plain: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: m.content.clone(),
+            })
+            .collect();
+        let messages = plain.as_slice();
         let bin_raw = settings.codex_cli_path.as_deref().unwrap_or("codex");
         let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
         let path_env = augmented_path_env();
+        let work_dir = ensure_cli_working_dir()?;
 
         self.run_cli_multi_turn(
             ProviderKind::CodexCli,
@@ -1448,7 +1852,7 @@ impl AiClient {
             max_rounds,
             |prompt| {
                 let mut cmd = Command::new(&bin);
-                cmd.env("PATH", &path_env).args([
+                cmd.current_dir(&work_dir).env("PATH", &path_env).args([
                     "exec",
                     "--json",
                     "--skip-git-repo-check",
@@ -1479,13 +1883,23 @@ impl AiClient {
     fn chat_gemini_cli(
         &self,
         settings: &AiSettings,
-        messages: &[ChatMessage],
+        messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
+        reject_cli_vision_images("gemini_cli", messages)?;
+        let plain: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: m.content.clone(),
+            })
+            .collect();
+        let messages = plain.as_slice();
         let bin_raw = settings.gemini_cli_path.as_deref().unwrap_or("gemini");
         let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
         let path_env = augmented_path_env();
+        let work_dir = ensure_cli_working_dir()?;
 
         self.run_cli_multi_turn(
             ProviderKind::GeminiCli,
@@ -1495,10 +1909,1388 @@ impl AiClient {
             max_rounds,
             |prompt| {
                 let mut cmd = Command::new(&bin);
-                cmd.env("PATH", &path_env)
+                cmd.current_dir(&work_dir)
+                    .env("PATH", &path_env)
                     .args(["--approval-mode", "plan", "-p", prompt]);
                 let output =
                     run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "gemini_cli")?;
+                if !output.status.success() {
+                    return Err(AiError::Provider {
+                        provider: "gemini_cli".to_owned(),
+                        message: format_cli_error(&output),
+                    });
+                }
+                Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            },
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Streaming Chat Implementations + Cancellation (All 7 Providers)
+    // ------------------------------------------------------------------------
+
+    fn chat_anthropic_stream<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let base = resolve_anthropic_base_url(settings)?;
+        let api_key = settings.resolve_anthropic_key().ok_or_else(|| {
+            AiError::Config(
+                "Anthropic API key not configured (set in settings or ANTHROPIC_API_KEY)".to_owned(),
+            )
+        })?;
+        let url = format!("{base}/v1/messages");
+
+        let tools: Vec<Value> = self
+            .engine
+            .tool_specs()
+            .into_iter()
+            .map(tool_to_anthropic)
+            .collect();
+
+        let (extra_sys, turns) = sanitize_alternating_history_mm(messages);
+        let has_images = turns.iter().any(|(_, _, imgs)| !imgs.is_empty());
+        let mut system_parts = vec![SYSTEM_PROMPT.to_owned()];
+        system_parts.extend(extra_sys);
+        append_live_context_prompts(&mut system_parts, ctx, has_images);
+
+        let mut convo: Vec<Value> = turns
+            .into_iter()
+            .map(|(role, content, images)| {
+                let role_str = match role {
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                    ChatRole::System => "user",
+                };
+                json!({ "role": role_str, "content": format_anthropic_content(&content, &images) })
+            })
+            .collect();
+        let system_prompt = system_parts.join("\n\n");
+
+        let mut traces = Vec::new();
+        let mut last_scene: Option<SceneGraph> = None;
+
+        for round in 1..=max_rounds {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AiError::Cancelled);
+            }
+            let body = json!({
+                "model": settings.anthropic_model,
+                "max_tokens": 4096,
+                "stream": true,
+                "system": system_prompt,
+                "tools": tools,
+                "messages": convo,
+            });
+            let resp = self
+                .http
+                .post(&url)
+                .header("x-api-key", &api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, Some(&api_key));
+                return Err(AiError::Provider {
+                    provider: "anthropic".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
+
+            let is_sse = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+            let mut text_out = String::new();
+            let mut content_blocks: Vec<Value> = Vec::new();
+            let mut tool_uses: Vec<(String, String, Value)> = Vec::new();
+
+            if is_sse {
+                #[derive(Default)]
+                struct BlockAccum {
+                    kind: String,
+                    text: String,
+                    id: String,
+                    name: String,
+                    input_json: String,
+                    initial_input: Option<Value>,
+                }
+                let mut blocks: BTreeMap<usize, BlockAccum> = BTreeMap::new();
+                let mut reader = BufReader::new(resp);
+                while let Some(raw_data) = read_next_sse_event(&mut reader, cancel)? {
+                    let data = raw_data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
+                    match ev.get("type").and_then(Value::as_str) {
+                        Some("content_block_start") => {
+                            let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            if let Some(cb) = ev.get("content_block") {
+                                let kind = cb
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let mut acc = BlockAccum {
+                                    kind: kind.clone(),
+                                    ..Default::default()
+                                };
+                                if kind == "text" {
+                                    if let Some(t) = cb.get("text").and_then(Value::as_str)
+                                        && !t.is_empty()
+                                    {
+                                        acc.text.push_str(t);
+                                        text_out.push_str(t);
+                                        on_event(StreamEvent::Delta {
+                                            text: t.to_owned(),
+                                        });
+                                    }
+                                } else if kind == "tool_use" {
+                                    acc.id = cb
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool_call")
+                                        .to_owned();
+                                    acc.name = cb
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    if let Some(inp) = cb.get("input")
+                                        && inp.as_object().is_some_and(|m| !m.is_empty())
+                                    {
+                                        acc.initial_input = Some(inp.clone());
+                                    }
+                                }
+                                blocks.insert(idx, acc);
+                            }
+                        }
+                        Some("content_block_delta") => {
+                            let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let entry = blocks.entry(idx).or_default();
+                            if let Some(delta) = ev.get("delta") {
+                                match delta.get("type").and_then(Value::as_str) {
+                                    Some("text_delta") => {
+                                        if let Some(t) = delta.get("text").and_then(Value::as_str)
+                                            && !t.is_empty()
+                                        {
+                                            entry.kind = "text".to_owned();
+                                            entry.text.push_str(t);
+                                            text_out.push_str(t);
+                                            on_event(StreamEvent::Delta {
+                                                text: t.to_owned(),
+                                            });
+                                        }
+                                    }
+                                    Some("input_json_delta") => {
+                                        if let Some(pj) =
+                                            delta.get("partial_json").and_then(Value::as_str)
+                                        {
+                                            entry.input_json.push_str(pj);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some("message_stop") => break,
+                        _ => {}
+                    }
+                }
+
+                for (_, acc) in blocks {
+                    if acc.kind == "text" {
+                        content_blocks.push(json!({ "type": "text", "text": acc.text }));
+                    } else if acc.kind == "tool_use" {
+                        let input = if !acc.input_json.trim().is_empty() {
+                            serde_json::from_str::<Value>(&acc.input_json)
+                                .unwrap_or_else(|_| json!({}))
+                        } else {
+                            acc.initial_input.unwrap_or_else(|| json!({}))
+                        };
+                        content_blocks.push(json!({
+                            "type": "tool_use",
+                            "id": acc.id,
+                            "name": acc.name,
+                            "input": input,
+                        }));
+                        tool_uses.push((acc.id, acc.name, input));
+                    }
+                }
+            } else {
+                // Plain JSON fallback for proxies that ignore `stream: true`.
+                let payload: Value = resp.json().map_err(|e| {
+                    AiError::Http(format!("Anthropic response parse failed: {}", e.without_url()))
+                })?;
+                content_blocks = payload
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for block in &content_blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                if !text_out.is_empty() {
+                                    text_out.push('\n');
+                                }
+                                text_out.push_str(t);
+                                on_event(StreamEvent::Delta {
+                                    text: t.to_owned(),
+                                });
+                            }
+                        }
+                        Some("tool_use") => {
+                            let id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool_call")
+                                .to_owned();
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                            tool_uses.push((id, name, input));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if tool_uses.is_empty() {
+                return Ok(ChatResponse {
+                    text: text_out,
+                    provider: ProviderKind::AnthropicApi,
+                    model: settings.anthropic_model.clone(),
+                    rounds: round,
+                    tool_calls_made: traces,
+                    mutated_scene: last_scene,
+                });
+            }
+
+            convo.push(json!({ "role": "assistant", "content": content_blocks }));
+            let mut result_blocks = Vec::with_capacity(tool_uses.len());
+            for (id, name, input) in tool_uses {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AiError::Cancelled);
+                }
+                on_event(StreamEvent::ToolStart { name: name.clone() });
+                let (content_str, is_error) =
+                    self.run_tool_and_record(&name, input, ctx, &mut traces, &mut last_scene);
+                let summary = traces
+                    .last()
+                    .map(|t| t.summary.clone())
+                    .unwrap_or_default();
+                on_event(StreamEvent::ToolFinish {
+                    name: name.clone(),
+                    summary,
+                });
+                result_blocks.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": id,
+                    "content": content_str,
+                    "is_error": is_error,
+                }));
+            }
+            convo.push(json!({ "role": "user", "content": result_blocks }));
+        }
+
+        Err(AiError::MaxToolRoundsExceeded(max_rounds))
+    }
+
+    fn chat_openai_compatible_stream<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let (normalized_base, is_loopback) =
+            normalize_openai_base_url(&settings.openai_base_url)?;
+        let api_key = settings.resolve_openai_key();
+        if api_key.is_none() && !is_loopback {
+            return Err(AiError::Config(
+                "OpenAI-compatible API key not configured (set in settings or OPENAI_API_KEY)"
+                    .to_owned(),
+            ));
+        }
+        let url = format!("{normalized_base}/chat/completions");
+        let http_client = if is_loopback {
+            &self.http_local
+        } else {
+            &self.http
+        };
+
+        let tools: Vec<Value> = self
+            .engine
+            .tool_specs()
+            .into_iter()
+            .map(tool_to_openai)
+            .collect();
+
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        let mut sys_parts = vec![SYSTEM_PROMPT.to_owned()];
+        append_live_context_prompts(&mut sys_parts, ctx, has_images);
+        let mut convo = vec![json!({ "role": "system", "content": sys_parts.join("\n\n") })];
+        for m in messages {
+            let role = match m.role {
+                ChatRole::System => "system",
+                ChatRole::User => "user",
+                ChatRole::Assistant => "assistant",
+            };
+            convo.push(json!({ "role": role, "content": format_openai_content(&m.content, &m.images) }));
+        }
+
+        let mut traces = Vec::new();
+        let mut last_scene: Option<SceneGraph> = None;
+
+        for round in 1..=max_rounds {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AiError::Cancelled);
+            }
+            let body = json!({
+                "model": settings.openai_model,
+                "stream": true,
+                "messages": convo,
+                "tools": tools,
+            });
+            let mut req = http_client.post(&url).json(&body);
+            if let Some(ref key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, api_key.as_deref());
+                return Err(AiError::Provider {
+                    provider: "openai_compatible".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
+
+            #[derive(Default)]
+            struct AccToolCall {
+                id: String,
+                name: String,
+                arguments: String,
+            }
+
+            let is_non_sse_json = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| {
+                    let lower = ct.to_ascii_lowercase();
+                    lower.contains("application/json") && !lower.contains("text/event-stream")
+                });
+
+            let mut text_out = String::new();
+            let mut tool_map: BTreeMap<usize, AccToolCall> = BTreeMap::new();
+            if is_non_sse_json {
+                // Plain JSON fallback for OpenAI-compatible proxies that ignore `stream: true`.
+                let payload: Value = resp.json().map_err(|e| {
+                    AiError::Http(format!("OpenAI response parse failed: {}", e.without_url()))
+                })?;
+                if let Some(msg) = payload
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("message"))
+                {
+                    if let Some(t) = msg.get("content").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        text_out.push_str(t);
+                        on_event(StreamEvent::Delta {
+                            text: t.to_owned(),
+                        });
+                    }
+                    if let Some(tc_arr) = msg.get("tool_calls").and_then(Value::as_array) {
+                        for (idx, tc) in tc_arr.iter().enumerate() {
+                            let id = tc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let name = tc
+                                .get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let arguments = match tc.get("function").and_then(|f| f.get("arguments")) {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(other) => other.to_string(),
+                                None => "{}".to_owned(),
+                            };
+                            tool_map.insert(idx, AccToolCall { id, name, arguments });
+                        }
+                    }
+                }
+            } else {
+                let mut reader = BufReader::new(resp);
+                while let Some(raw_data) = read_next_sse_event(&mut reader, cancel)? {
+                    let data = raw_data.trim();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if data == "[DONE]" {
+                        break;
+                    }
+                    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
+                    let Some(delta) = chunk
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .and_then(|c| c.first())
+                        .and_then(|c| c.get("delta"))
+                    else {
+                        continue;
+                    };
+
+                    if let Some(t) = delta.get("content").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        text_out.push_str(t);
+                        on_event(StreamEvent::Delta {
+                            text: t.to_owned(),
+                        });
+                    }
+
+                    if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tc_arr {
+                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let acc = tool_map.entry(idx).or_default();
+                            if let Some(id) = tc.get("id").and_then(Value::as_str)
+                                && !id.is_empty()
+                            {
+                                acc.id = id.to_owned();
+                            }
+                            if let Some(func) = tc.get("function") {
+                                if let Some(name) = func.get("name").and_then(Value::as_str)
+                                    && !name.is_empty()
+                                    && name != acc.name
+                                {
+                                    acc.name.push_str(name);
+                                }
+                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                    acc.arguments.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if tool_map.is_empty() {
+                return Ok(ChatResponse {
+                    text: text_out,
+                    provider: ProviderKind::OpenAiCompatibleApi,
+                    model: settings.openai_model.clone(),
+                    rounds: round,
+                    tool_calls_made: traces,
+                    mutated_scene: last_scene,
+                });
+            }
+
+            let assembled_calls: Vec<Value> = tool_map
+                .iter()
+                .map(|(idx, acc)| {
+                    let id = if acc.id.is_empty() {
+                        format!("call_{idx}")
+                    } else {
+                        acc.id.clone()
+                    };
+                    json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": acc.name,
+                            "arguments": acc.arguments,
+                        }
+                    })
+                })
+                .collect();
+            convo.push(json!({
+                "role": "assistant",
+                "content": if text_out.is_empty() { Value::Null } else { Value::String(text_out) },
+                "tool_calls": assembled_calls,
+            }));
+
+            for (idx, acc) in tool_map {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AiError::Cancelled);
+                }
+                let id = if acc.id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    acc.id
+                };
+                let args: Value =
+                    serde_json::from_str(&acc.arguments).unwrap_or_else(|_| json!({}));
+                on_event(StreamEvent::ToolStart {
+                    name: acc.name.clone(),
+                });
+                let (content_str, _) =
+                    self.run_tool_and_record(&acc.name, args, ctx, &mut traces, &mut last_scene);
+                let summary = traces
+                    .last()
+                    .map(|t| t.summary.clone())
+                    .unwrap_or_default();
+                on_event(StreamEvent::ToolFinish {
+                    name: acc.name,
+                    summary,
+                });
+                convo.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": content_str,
+                }));
+            }
+        }
+
+        Err(AiError::MaxToolRoundsExceeded(max_rounds))
+    }
+
+    fn chat_gemini_stream<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let base = resolve_gemini_base_url(settings)?;
+        let api_key = settings.resolve_gemini_key().ok_or_else(|| {
+            AiError::Config(
+                "Gemini API key not configured (set in settings or GEMINI_API_KEY)".to_owned(),
+            )
+        })?;
+        let raw_model = settings.gemini_model.trim();
+        let stripped_model = raw_model.strip_prefix("models/").unwrap_or(raw_model);
+        let encoded_model = percent_encode_path_segment(stripped_model);
+        let url = format!("{base}/v1beta/models/{encoded_model}:streamGenerateContent?alt=sse");
+
+        let declarations: Vec<Value> = self
+            .engine
+            .tool_specs()
+            .into_iter()
+            .map(tool_to_gemini)
+            .collect();
+
+        let (extra_sys, turns) = sanitize_alternating_history_mm(messages);
+        let has_images = turns.iter().any(|(_, _, imgs)| !imgs.is_empty());
+        let mut system_parts = vec![SYSTEM_PROMPT.to_owned()];
+        system_parts.extend(extra_sys);
+        append_live_context_prompts(&mut system_parts, ctx, has_images);
+
+        let mut contents: Vec<Value> = turns
+            .into_iter()
+            .map(|(role, content, images)| {
+                let role_str = match role {
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "model",
+                    ChatRole::System => "user",
+                };
+                json!({
+                    "role": role_str,
+                    "parts": format_gemini_parts(&content, &images)
+                })
+            })
+            .collect();
+
+        let mut traces = Vec::new();
+        let mut last_scene: Option<SceneGraph> = None;
+
+        for round in 1..=max_rounds {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AiError::Cancelled);
+            }
+            let body = json!({
+                "systemInstruction": {
+                    "parts": [{ "text": system_parts.join("\n\n") }]
+                },
+                "tools": [{ "functionDeclarations": declarations }],
+                "contents": contents,
+            });
+            let resp = self
+                .http
+                .post(&url)
+                .header("x-goog-api-key", &api_key)
+                .json(&body)
+                .send()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, Some(&api_key));
+                return Err(AiError::Provider {
+                    provider: "gemini".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
+
+            let is_non_sse_json = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| {
+                    let lower = ct.to_ascii_lowercase();
+                    lower.contains("application/json") && !lower.contains("text/event-stream")
+                });
+
+            let mut text_out = String::new();
+            let mut model_parts: Vec<Value> = Vec::new();
+            let mut fn_calls: Vec<(String, Value)> = Vec::new();
+
+            let mut consume_gemini_chunk = |chunk: &Value| {
+                let parts = chunk
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("content"))
+                    .and_then(|c| c.get("parts"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for p in parts {
+                    if let Some(t) = p.get("text").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        text_out.push_str(t);
+                        on_event(StreamEvent::Delta {
+                            text: t.to_owned(),
+                        });
+                    }
+                    if let Some(fc) = p.get("functionCall") {
+                        let name = fc
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                        fn_calls.push((name, args));
+                    }
+                    model_parts.push(p);
+                }
+            };
+
+            if is_non_sse_json {
+                // Plain JSON fallback for proxies returning application/json (object or array).
+                let payload: Value = resp.json().map_err(|e| {
+                    AiError::Http(format!("Gemini response parse failed: {}", e.without_url()))
+                })?;
+                if let Some(arr) = payload.as_array() {
+                    for chunk in arr {
+                        consume_gemini_chunk(chunk);
+                    }
+                } else {
+                    consume_gemini_chunk(&payload);
+                }
+            } else {
+                let mut reader = BufReader::new(resp);
+                while let Some(raw_data) = read_next_sse_event(&mut reader, cancel)? {
+                    let data = raw_data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
+                    consume_gemini_chunk(&chunk);
+                }
+            }
+
+            if fn_calls.is_empty() {
+                return Ok(ChatResponse {
+                    text: text_out,
+                    provider: ProviderKind::GeminiApi,
+                    model: settings.gemini_model.clone(),
+                    rounds: round,
+                    tool_calls_made: traces,
+                    mutated_scene: last_scene,
+                });
+            }
+
+            contents.push(json!({ "role": "model", "parts": model_parts }));
+            let mut response_parts = Vec::with_capacity(fn_calls.len());
+            for (name, args) in fn_calls {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AiError::Cancelled);
+                }
+                on_event(StreamEvent::ToolStart { name: name.clone() });
+                let (content_str, _) =
+                    self.run_tool_and_record(&name, args, ctx, &mut traces, &mut last_scene);
+                let summary = traces
+                    .last()
+                    .map(|t| t.summary.clone())
+                    .unwrap_or_default();
+                on_event(StreamEvent::ToolFinish {
+                    name: name.clone(),
+                    summary,
+                });
+                let result_val: Value = serde_json::from_str(&content_str)
+                    .unwrap_or_else(|_| json!({ "output": content_str }));
+                response_parts.push(json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": { "result": result_val }
+                    }
+                }));
+            }
+            contents.push(json!({ "role": "user", "parts": response_parts }));
+        }
+
+        Err(AiError::MaxToolRoundsExceeded(max_rounds))
+    }
+
+    fn chat_ollama_stream<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let base = resolve_ollama_base_url(settings)?;
+        let url = format!("{base}/api/chat");
+        let tools: Vec<Value> = self
+            .engine
+            .tool_specs()
+            .into_iter()
+            .map(tool_to_openai)
+            .collect();
+
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        let mut sys_parts = vec![SYSTEM_PROMPT.to_owned()];
+        append_live_context_prompts(&mut sys_parts, ctx, has_images);
+        let mut convo = vec![json!({ "role": "system", "content": sys_parts.join("\n\n") })];
+        for m in messages {
+            convo.push(format_ollama_message(m));
+        }
+
+        let mut traces = Vec::new();
+        let mut last_scene: Option<SceneGraph> = None;
+
+        for round in 1..=max_rounds {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AiError::Cancelled);
+            }
+            let body = json!({
+                "model": settings.ollama_model,
+                "stream": true,
+                "messages": convo,
+                "tools": tools,
+            });
+            let resp = self
+                .http_local
+                .post(&url)
+                .json(&body)
+                .send()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, None);
+                if status.as_u16() == 400
+                    && err_body
+                        .to_ascii_lowercase()
+                        .contains("does not support tools")
+                {
+                    return self.chat_ollama_fenced_fallback_stream(
+                        &url, settings, messages, ctx, max_rounds, cancel, on_event,
+                    );
+                }
+                return Err(AiError::Provider {
+                    provider: "ollama".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
+
+            let mut text_out = String::new();
+            let mut tool_calls: Vec<Value> = Vec::new();
+            let mut reader = BufReader::new(resp);
+            let mut line_bytes = Vec::new();
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AiError::Cancelled);
+                }
+                let (n, oversized) =
+                    read_bounded_bytes_line(&mut reader, &mut line_bytes, MAX_SSE_LINE_BYTES)
+                        .map_err(|e| AiError::Http(format!("Ollama stream read failed: {e}")))?;
+                if oversized {
+                    return Err(AiError::Http(format!(
+                        "Ollama stream line exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+                    )));
+                }
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let Some(msg) = chunk.get("message") {
+                    if let Some(t) = msg.get("content").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        text_out.push_str(t);
+                        on_event(StreamEvent::Delta {
+                            text: t.to_owned(),
+                        });
+                    }
+                    if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                        tool_calls.extend(tcs.iter().cloned());
+                    }
+                }
+                if chunk.get("done").and_then(Value::as_bool) == Some(true) {
+                    break;
+                }
+            }
+
+            if tool_calls.is_empty() {
+                return Ok(ChatResponse {
+                    text: text_out,
+                    provider: ProviderKind::OllamaLocal,
+                    model: settings.ollama_model.clone(),
+                    rounds: round,
+                    tool_calls_made: traces,
+                    mutated_scene: last_scene,
+                });
+            }
+
+            convo.push(json!({
+                "role": "assistant",
+                "content": text_out,
+                "tool_calls": tool_calls,
+            }));
+            for tc in tool_calls {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AiError::Cancelled);
+                }
+                let name = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let raw_args = tc
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let args = match raw_args {
+                    Value::String(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+                    other => other,
+                };
+                on_event(StreamEvent::ToolStart { name: name.clone() });
+                let (content_str, _) =
+                    self.run_tool_and_record(&name, args, ctx, &mut traces, &mut last_scene);
+                let summary = traces
+                    .last()
+                    .map(|t| t.summary.clone())
+                    .unwrap_or_default();
+                on_event(StreamEvent::ToolFinish {
+                    name: name.clone(),
+                    summary,
+                });
+                convo.push(json!({
+                    "role": "tool",
+                    "tool_name": name,
+                    "content": content_str,
+                }));
+            }
+        }
+
+        Err(AiError::MaxToolRoundsExceeded(max_rounds))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chat_ollama_fenced_fallback_stream<F>(
+        &self,
+        url: &str,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        let mut sys_parts = vec![
+            SYSTEM_PROMPT.to_owned(),
+            format_cli_tool_instructions(&self.engine),
+        ];
+        append_live_context_prompts(&mut sys_parts, ctx, has_images);
+        let mut convo = vec![json!({ "role": "system", "content": sys_parts.join("\n\n") })];
+        for m in messages {
+            convo.push(format_ollama_message(m));
+        }
+
+        let mut all_traces = Vec::new();
+        let mut last_scene: Option<SceneGraph> = None;
+        let mut prev_call_sig: Option<String> = None;
+
+        for round in 1..=max_rounds {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AiError::Cancelled);
+            }
+            let body = json!({
+                "model": settings.ollama_model,
+                "stream": true,
+                "messages": convo,
+            });
+            let resp = self
+                .http_local
+                .post(url)
+                .json(&body)
+                .send()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bounded_error_body(resp, None);
+                return Err(AiError::Provider {
+                    provider: "ollama".to_owned(),
+                    message: format!("HTTP {status}: {err_body}"),
+                });
+            }
+
+            let mut raw_text = String::new();
+            let mut reader = BufReader::new(resp);
+            let mut line_bytes = Vec::new();
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AiError::Cancelled);
+                }
+                let (n, oversized) =
+                    read_bounded_bytes_line(&mut reader, &mut line_bytes, MAX_SSE_LINE_BYTES)
+                        .map_err(|e| AiError::Http(format!("Ollama stream read failed: {e}")))?;
+                if oversized {
+                    return Err(AiError::Http(format!(
+                        "Ollama stream line exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+                    )));
+                }
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(chunk) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(t) = chunk
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        raw_text.push_str(t);
+                        on_event(StreamEvent::Delta {
+                            text: t.to_owned(),
+                        });
+                    }
+                    if chunk.get("done").and_then(Value::as_bool) == Some(true) {
+                        break;
+                    }
+                }
+            }
+
+            let outcome = self.execute_cli_tool_blocks_with_results(&raw_text, ctx);
+            for t in &outcome.traces {
+                on_event(StreamEvent::ToolStart {
+                    name: t.name.clone(),
+                });
+                on_event(StreamEvent::ToolFinish {
+                    name: t.name.clone(),
+                    summary: t.summary.clone(),
+                });
+            }
+            if outcome.mutated_scene.is_some() {
+                last_scene = outcome.mutated_scene;
+            }
+            let call_sig = round_tool_signature(&outcome.traces);
+            all_traces.extend(outcome.traces);
+
+            let has_read_tools = outcome
+                .outputs
+                .iter()
+                .any(|(name, _, _)| is_read_or_analysis_tool(name));
+            if !has_read_tools {
+                return Ok(ChatResponse {
+                    text: outcome.text,
+                    provider: ProviderKind::OllamaLocal,
+                    model: settings.ollama_model.clone(),
+                    rounds: round,
+                    tool_calls_made: all_traces,
+                    mutated_scene: last_scene,
+                });
+            }
+            if round >= max_rounds || prev_call_sig.as_deref() == Some(call_sig.as_str()) {
+                return Ok(ChatResponse {
+                    text: append_tool_outputs_to_text(&outcome.text, &outcome.outputs),
+                    provider: ProviderKind::OllamaLocal,
+                    model: settings.ollama_model.clone(),
+                    rounds: round,
+                    tool_calls_made: all_traces,
+                    mutated_scene: last_scene,
+                });
+            }
+            prev_call_sig = Some(call_sig);
+            convo.push(json!({ "role": "assistant", "content": raw_text }));
+            convo.push(json!({
+                "role": "user",
+                "content": format_tool_results_followup(&outcome.outputs),
+            }));
+        }
+
+        Err(AiError::MaxToolRoundsExceeded(max_rounds))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cli_multi_turn_stream<F, E>(
+        &self,
+        provider: ProviderKind,
+        model_label: &str,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut E,
+        mut invoke_once: F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(&str, &mut E) -> Result<String, AiError>,
+        E: FnMut(StreamEvent) + Send,
+    {
+        let mut convo: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: m.content.clone(),
+            })
+            .collect();
+        let mut all_traces = Vec::new();
+        let mut last_scene: Option<SceneGraph> = None;
+        let mut prev_call_sig: Option<String> = None;
+
+        for round in 1..=max_rounds {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AiError::Cancelled);
+            }
+            let prompt = self.build_cli_prompt_with_context(&convo, ctx);
+            let raw_text = invoke_once(&prompt, on_event)?;
+
+            let outcome = self.execute_cli_tool_blocks_with_results(&raw_text, ctx);
+            for t in &outcome.traces {
+                on_event(StreamEvent::ToolStart {
+                    name: t.name.clone(),
+                });
+                on_event(StreamEvent::ToolFinish {
+                    name: t.name.clone(),
+                    summary: t.summary.clone(),
+                });
+            }
+            if outcome.mutated_scene.is_some() {
+                last_scene = outcome.mutated_scene;
+            }
+            let call_sig = round_tool_signature(&outcome.traces);
+            all_traces.extend(outcome.traces);
+
+            let has_read_tools = outcome
+                .outputs
+                .iter()
+                .any(|(name, _, _)| is_read_or_analysis_tool(name));
+
+            if !has_read_tools {
+                return Ok(ChatResponse {
+                    text: outcome.text,
+                    provider,
+                    model: model_label.to_owned(),
+                    rounds: round,
+                    tool_calls_made: all_traces,
+                    mutated_scene: last_scene,
+                });
+            }
+
+            if round >= max_rounds || prev_call_sig.as_deref() == Some(call_sig.as_str()) {
+                return Ok(ChatResponse {
+                    text: append_tool_outputs_to_text(&outcome.text, &outcome.outputs),
+                    provider,
+                    model: model_label.to_owned(),
+                    rounds: round,
+                    tool_calls_made: all_traces,
+                    mutated_scene: last_scene,
+                });
+            }
+
+            prev_call_sig = Some(call_sig);
+            convo.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: raw_text,
+            });
+            convo.push(ChatMessage {
+                role: ChatRole::User,
+                content: format_tool_results_followup(&outcome.outputs),
+            });
+        }
+
+        Err(AiError::MaxToolRoundsExceeded(max_rounds))
+    }
+
+    fn chat_claude_cli_stream<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        reject_cli_vision_images("claude_cli", messages)?;
+        let bin_raw = settings.claude_cli_path.as_deref().unwrap_or("claude");
+        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+        let path_env = augmented_path_env();
+        let work_dir = ensure_cli_working_dir()?;
+
+        let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
+
+        let configured_model = normalize_claude_cli_model(settings.claude_cli_model.as_deref());
+        let reported_model = configured_model.unwrap_or("claude-subscription").to_owned();
+        let mut effective_model: Option<String> = configured_model.map(ToOwned::to_owned);
+
+        self.run_cli_multi_turn_stream(
+            ProviderKind::ClaudeCli,
+            &reported_model,
+            messages,
+            ctx,
+            max_rounds,
+            cancel,
+            on_event,
+            |prompt, emit| {
+                // Buffer stdout until the process finishes (since `--output-format json` emits a
+                // single JSON document anyway) so pretty-printed multi-line JSON or raw
+                // ```bondsmith_tool blocks never leak into `StreamEvent::Delta`, while still
+                // honoring immediate cancellation via `run_command_streaming_with_cancel`.
+                let cmd = build_claude_cli_command(
+                    &bin,
+                    &path_env,
+                    &work_dir,
+                    prompt,
+                    effective_model.as_deref(),
+                    &temp_mcp_guard,
+                );
+                let mut output = run_command_streaming_with_cancel(
+                    cmd,
+                    None,
+                    CLI_SUBPROCESS_TIMEOUT,
+                    "claude_cli",
+                    cancel,
+                    |_| {},
+                )?;
+                if let Some((err_msg, is_model_404)) = parse_claude_cli_error(&output) {
+                    if is_model_404 && effective_model.is_none() {
+                        let retry_cmd = build_claude_cli_command(
+                            &bin,
+                            &path_env,
+                            &work_dir,
+                            prompt,
+                            Some("sonnet"),
+                            &temp_mcp_guard,
+                        );
+                        output = run_command_streaming_with_cancel(
+                            retry_cmd,
+                            None,
+                            CLI_SUBPROCESS_TIMEOUT,
+                            "claude_cli",
+                            cancel,
+                            |_| {},
+                        )?;
+                        if let Some((retry_err, _)) = parse_claude_cli_error(&output) {
+                            return Err(AiError::Provider {
+                                provider: "claude_cli".to_owned(),
+                                message: retry_err,
+                            });
+                        }
+                        effective_model = Some("sonnet".to_owned());
+                    } else {
+                        return Err(AiError::Provider {
+                            provider: "claude_cli".to_owned(),
+                            message: err_msg,
+                        });
+                    }
+                }
+                let raw_text = extract_claude_cli_result(&output.stdout);
+                let visible = strip_bondsmith_tool_blocks(&raw_text);
+                if !visible.is_empty() {
+                    emit(StreamEvent::Delta { text: visible });
+                }
+                Ok(raw_text)
+            },
+        )
+    }
+
+    fn chat_codex_cli_stream<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        reject_cli_vision_images("codex_cli", messages)?;
+        let bin_raw = settings.codex_cli_path.as_deref().unwrap_or("codex");
+        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+        let path_env = augmented_path_env();
+        let work_dir = ensure_cli_working_dir()?;
+
+        self.run_cli_multi_turn_stream(
+            ProviderKind::CodexCli,
+            "codex-subscription",
+            messages,
+            ctx,
+            max_rounds,
+            cancel,
+            on_event,
+            |prompt, emit| {
+                let mut cmd = Command::new(&bin);
+                cmd.current_dir(&work_dir).env("PATH", &path_env).args([
+                    "exec",
+                    "--json",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "-s",
+                    "read-only",
+                    "-",
+                ]);
+                let mut last_emitted = String::new();
+                let output = run_command_streaming_with_cancel(
+                    cmd,
+                    Some(prompt.as_bytes()),
+                    CLI_SUBPROCESS_TIMEOUT,
+                    "codex_cli",
+                    cancel,
+                    |line| {
+                        if let Some(t) = extract_codex_jsonl_text(line)
+                            && !t.is_empty()
+                        {
+                            if let Some(suffix) = t.strip_prefix(last_emitted.as_str()) {
+                                if !suffix.is_empty() {
+                                    emit(StreamEvent::Delta {
+                                        text: suffix.to_owned(),
+                                    });
+                                    last_emitted = t;
+                                }
+                            } else if !last_emitted.starts_with(t.as_str()) {
+                                emit(StreamEvent::Delta { text: t.clone() });
+                                last_emitted = t;
+                            }
+                        }
+                    },
+                )?;
+                if !output.status.success() {
+                    return Err(AiError::Provider {
+                        provider: "codex_cli".to_owned(),
+                        message: format_cli_error(&output),
+                    });
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                Ok(extract_codex_jsonl_text(&stdout)
+                    .unwrap_or_else(|| stdout.trim().to_owned()))
+            },
+        )
+    }
+
+    fn chat_gemini_cli_stream<F>(
+        &self,
+        settings: &AiSettings,
+        messages: &[MultimodalChatMessage],
+        ctx: &mut ToolContext,
+        max_rounds: usize,
+        cancel: &Arc<AtomicBool>,
+        on_event: &mut F,
+    ) -> Result<ChatResponse, AiError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        reject_cli_vision_images("gemini_cli", messages)?;
+        let bin_raw = settings.gemini_cli_path.as_deref().unwrap_or("gemini");
+        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+        let path_env = augmented_path_env();
+        let work_dir = ensure_cli_working_dir()?;
+
+        self.run_cli_multi_turn_stream(
+            ProviderKind::GeminiCli,
+            "gemini-subscription",
+            messages,
+            ctx,
+            max_rounds,
+            cancel,
+            on_event,
+            |prompt, emit| {
+                let mut cmd = Command::new(&bin);
+                cmd.current_dir(&work_dir)
+                    .env("PATH", &path_env)
+                    .args(["--approval-mode", "plan", "-p", prompt]);
+                let output = run_command_streaming_with_cancel(
+                    cmd,
+                    None,
+                    CLI_SUBPROCESS_TIMEOUT,
+                    "gemini_cli",
+                    cancel,
+                    |line| {
+                        if !line.is_empty() {
+                            emit(StreamEvent::Delta {
+                                text: line.to_owned(),
+                            });
+                        }
+                    },
+                )?;
                 if !output.status.success() {
                     return Err(AiError::Provider {
                         provider: "gemini_cli".to_owned(),
@@ -1627,7 +3419,9 @@ fn is_read_or_analysis_tool(name: &str) -> bool {
     matches!(
         name,
         "analyze_molecule"
+            | "lookup_reagent"
             | "inspect_study"
+            | "validate_structure"
             | "process_bruker_1d_nmr"
             | "check_nmr_structure_consistency"
             | "draft_experimental_section"
@@ -1683,6 +3477,166 @@ fn format_cli_error(output: &Output) -> String {
     format!("process exited with status {}", output.status)
 }
 
+fn normalize_claude_cli_model(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("claude-subscription")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn ensure_cli_working_dir() -> Result<PathBuf, AiError> {
+    let dir = default_config_dir();
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn create_claude_mcp_config_file(settings: &AiSettings) -> Result<TempMcpConfigFile, AiError> {
+    let cfg_json = match settings
+        .mcp_binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(mcp_bin) => json!({
+            "mcpServers": {
+                "bondsmith": {
+                    "command": mcp_bin,
+                    "args": []
+                }
+            }
+        }),
+        None => json!({ "mcpServers": {} }),
+    };
+    let bytes = serde_json::to_vec(&cfg_json)?;
+    TempMcpConfigFile::create_private(&bytes)
+}
+
+fn strip_bondsmith_tool_blocks(raw_text: &str) -> String {
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut in_tool_block = false;
+
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if !in_tool_block {
+            if let Some(rest) = trimmed.strip_prefix("```")
+                && rest.trim().eq_ignore_ascii_case("bondsmith_tool")
+            {
+                in_tool_block = true;
+                continue;
+            }
+            kept_lines.push(line);
+        } else if trimmed == "```" {
+            in_tool_block = false;
+        }
+    }
+
+    let mut cleaned = String::new();
+    let mut blank_run = 0usize;
+    for line in kept_lines {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !cleaned.is_empty() {
+                cleaned.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            if !cleaned.is_empty() {
+                cleaned.push('\n');
+            }
+            cleaned.push_str(line);
+        }
+    }
+    cleaned.trim().to_owned()
+}
+
+fn build_claude_cli_command(
+    bin: &Path,
+    path_env: &std::ffi::OsStr,
+    work_dir: &Path,
+    prompt: &str,
+    model_override: Option<&str>,
+    temp_mcp_guard: &TempMcpConfigFile,
+) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(work_dir).env("PATH", path_env).args([
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "--no-session-persistence",
+        "--tools",
+        "",
+    ]);
+    if let Some(model) = model_override {
+        cmd.arg("--model").arg(model);
+    }
+    cmd.arg("--strict-mcp-config")
+        .arg("--mcp-config")
+        .arg(temp_mcp_guard.path());
+    cmd
+}
+
+/// Parses a `claude --output-format json` result and detects both non-zero exit codes
+/// and JSON-level `"is_error": true` responses (returning `(clean_message, is_model_404)`).
+fn parse_claude_cli_error(output: &Output) -> Option<(String, bool)> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+        let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        if is_err || !output.status.success() {
+            let api_status = v.get("api_error_status").and_then(Value::as_u64);
+            let api_type = v.get("api_error_type").and_then(Value::as_str).unwrap_or("");
+            let raw_msg = v
+                .get("result")
+                .or_else(|| v.get("error").and_then(|e| e.get("message")))
+                .or_else(|| v.get("error"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format_cli_error(output));
+            let lower = raw_msg.to_ascii_lowercase();
+            let is_model_404 = api_status == Some(404)
+                || api_type == "not_found_error"
+                || (lower.contains("selected model")
+                    && (lower.contains("not exist") || lower.contains("not have access")));
+            let msg = if is_model_404 {
+                format!(
+                    "{raw_msg} Tip: pick 'sonnet', 'opus', or 'haiku' in AI & MCP → Providers."
+                )
+            } else {
+                raw_msg
+            };
+            return Some((msg, is_model_404));
+        }
+        return None;
+    }
+    if !output.status.success() {
+        let msg = format_cli_error(output);
+        let lower = msg.to_ascii_lowercase();
+        let is_model_404 = lower.contains("not_found_error")
+            || (lower.contains("selected model") && lower.contains("not exist"));
+        return Some((msg, is_model_404));
+    }
+    None
+}
+
+fn extract_claude_cli_result(stdout_bytes: &[u8]) -> String {
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("result")
+                .or_else(|| v.get("text"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| stdout.trim().to_owned())
+}
+
 /// Runs a CLI subprocess with a strict wall-clock timeout while draining stdout, stderr,
 /// and optional stdin on background threads to prevent pipe-buffer deadlocks.
 pub(crate) fn run_command_with_timeout(
@@ -1699,6 +3653,7 @@ pub(crate) fn run_command_with_timeout(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    configure_child_process_group(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| AiError::Provider {
         provider: provider.to_owned(),
@@ -1738,25 +3693,15 @@ pub(crate) fn run_command_with_timeout(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let timeout_label = if timeout.subsec_nanos() == 0 {
-                        format!("{}s", timeout.as_secs())
-                    } else {
-                        format!("{}ms", timeout.as_millis())
-                    };
-                    return Err(AiError::Provider {
-                        provider: provider.to_owned(),
-                        message: format!("CLI timed out after {timeout_label}"),
-                    });
+                    kill_child_process_group(&mut child);
+                    return Err(cli_timeout_error(provider, timeout));
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 thread::sleep(poll_interval.min(remaining));
                 poll_interval = (poll_interval * 2).min(Duration::from_millis(50));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group(&mut child);
                 return Err(AiError::Provider {
                     provider: provider.to_owned(),
                     message: format!("failed waiting for `{program}`: {e}"),
@@ -1788,11 +3733,196 @@ fn format_active_study_context(summary: &Value) -> String {
     format!("[Active Study Context]\n{pretty}")
 }
 
+fn append_live_context_prompts(
+    parts: &mut Vec<String>,
+    ctx: &ToolContext,
+    has_images: bool,
+) {
+    if has_images {
+        parts.push(VISION_SCENE_GUIDANCE.to_owned());
+    }
+    if let Some(ref summary) = ctx.active_study_summary {
+        parts.push(format_active_study_context(summary));
+    }
+    if let Some(topo) = ctx.resolved_atom_topology() {
+        parts.push(format!("[Live Canvas Atom Topology]\n{topo}"));
+    }
+    if !ctx.live_selection_ids.is_empty() {
+        parts.push(format!(
+            "[Live Canvas Selection IDs]\n{}",
+            ctx.live_selection_ids.join(", ")
+        ));
+    }
+    if !ctx.live_warnings.is_empty() {
+        parts.push(format!(
+            "[Live Canvas Structure Validation Warnings]\n{}\nGive crisp, chemist-grade explanations of flagged valence, formal-charge, stereochemistry/wedge orientation, tautomerism, aromaticity, or 2D geometry issues; call `validate_structure` to re-check, and repair on canvas via `build_reaction_scheme` or `style_and_annotate_scene` when asked.",
+            format_structure_warnings_summary(&ctx.live_warnings)
+        ));
+    }
+    if let Some(ref nmr) = ctx.live_nmr_snapshot {
+        parts.push(format!(
+            "[Live On-Screen 1D NMR Spectrum]\nNucleus: {} | {:.1} MHz | Solvent: {} | Points: {} | PH0: {:.1}° | PH1: {:.1}° | Manual Shift Delta: {:.4} ppm | Baseline Applied: {}{}\nCall `process_bruker_1d_nmr` (with no `bruker_path`), `check_nmr_structure_consistency`, or `draft_experimental_section` to analyze this exact user-phased spectrum.",
+            nmr.nucleus,
+            nmr.spectrometer_mhz,
+            nmr.solvent,
+            nmr.intensity.len(),
+            nmr.ph0_deg,
+            nmr.ph1_deg,
+            nmr.manual_shift_delta_ppm,
+            nmr.baseline_applied,
+            nmr.experiment_title
+                .as_deref()
+                .map(|t| format!(" | Title: {t}"))
+                .unwrap_or_default()
+        ));
+    }
+}
+
+fn messages_with_ctx_images(
+    messages: &[ChatMessage],
+    ctx_images: &[ImageAttachment],
+) -> Vec<MultimodalChatMessage> {
+    let mut out: Vec<MultimodalChatMessage> = messages.iter().map(Into::into).collect();
+    if !ctx_images.is_empty() {
+        if let Some(last_user) = out.iter_mut().rev().find(|m| m.role == ChatRole::User) {
+            last_user.images.extend(ctx_images.iter().cloned());
+        } else {
+            out.push(MultimodalChatMessage {
+                role: ChatRole::User,
+                content: String::new(),
+                images: ctx_images.to_vec(),
+            });
+        }
+    }
+    out
+}
+
+fn validate_all_message_images(
+    messages: &[MultimodalChatMessage],
+) -> Result<Vec<MultimodalChatMessage>, AiError> {
+    let mut total_images: usize = 0;
+    let mut total_decoded_bytes: usize = 0;
+    let mut normalized = Vec::with_capacity(messages.len());
+
+    for m in messages {
+        let mut clean_images = Vec::with_capacity(m.images.len());
+        for img in &m.images {
+            total_images += 1;
+            if total_images > MAX_IMAGES_PER_REQUEST {
+                return Err(AiError::InvalidArgs {
+                    tool: "image_attachment".to_owned(),
+                    message: format!(
+                        "too many image attachments in one request (max {MAX_IMAGES_PER_REQUEST})"
+                    ),
+                });
+            }
+            let (mime, cleaned, decoded_len) = img.validate()?;
+            total_decoded_bytes = total_decoded_bytes.saturating_add(decoded_len);
+            if total_decoded_bytes > MAX_TOTAL_IMAGE_DECODED_BYTES {
+                return Err(AiError::InvalidArgs {
+                    tool: "image_attachment".to_owned(),
+                    message: format!(
+                        "combined decoded image attachments ({total_decoded_bytes} bytes) exceed 24 MiB request limit ({MAX_TOTAL_IMAGE_DECODED_BYTES} bytes)"
+                    ),
+                });
+            }
+            clean_images.push(ImageAttachment {
+                mime_type: mime,
+                base64_data: cleaned,
+            });
+        }
+        normalized.push(MultimodalChatMessage {
+            role: m.role,
+            content: m.content.clone(),
+            images: clean_images,
+        });
+    }
+    Ok(normalized)
+}
+
+fn format_anthropic_content(text: &str, images: &[ImageAttachment]) -> Value {
+    if images.is_empty() {
+        return Value::String(text.to_owned());
+    }
+    let mut blocks = Vec::with_capacity(images.len() + 1);
+    for img in images {
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.mime_type,
+                "data": img.base64_data,
+            }
+        }));
+    }
+    if !text.is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    Value::Array(blocks)
+}
+
+fn format_openai_content(text: &str, images: &[ImageAttachment]) -> Value {
+    if images.is_empty() {
+        return Value::String(text.to_owned());
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    if !text.is_empty() {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
+    for img in images {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!("data:{};base64,{}", img.mime_type, img.base64_data)
+            }
+        }));
+    }
+    Value::Array(parts)
+}
+
+fn format_gemini_parts(text: &str, images: &[ImageAttachment]) -> Value {
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    if !text.is_empty() || images.is_empty() {
+        parts.push(json!({ "text": text }));
+    }
+    for img in images {
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": img.mime_type,
+                "data": img.base64_data,
+            }
+        }));
+    }
+    Value::Array(parts)
+}
+
+fn format_ollama_message(m: &MultimodalChatMessage) -> Value {
+    let role = match m.role {
+        ChatRole::System => "system",
+        ChatRole::User => "user",
+        ChatRole::Assistant => "assistant",
+    };
+    if m.images.is_empty() {
+        json!({ "role": role, "content": m.content })
+    } else {
+        let imgs: Vec<&str> = m.images.iter().map(|img| img.base64_data.as_str()).collect();
+        json!({
+            "role": role,
+            "content": m.content,
+            "images": imgs,
+        })
+    }
+}
+
+type AlternatingTurn = (ChatRole, String, Vec<ImageAttachment>);
+
 /// Drops leading `Assistant` turns and merges consecutive same-role turns so Anthropic and Gemini
 /// strict user/assistant alternation rules never fail with HTTP 400 after prior error turns.
-fn sanitize_alternating_history(messages: &[ChatMessage]) -> (Vec<String>, Vec<(ChatRole, String)>) {
+fn sanitize_alternating_history_mm(
+    messages: &[MultimodalChatMessage],
+) -> (Vec<String>, Vec<AlternatingTurn>) {
     let mut system_parts = Vec::new();
-    let mut turns: Vec<(ChatRole, String)> = Vec::new();
+    let mut turns: Vec<(ChatRole, String, Vec<ImageAttachment>)> = Vec::new();
     for m in messages {
         match m.role {
             ChatRole::System => {
@@ -1804,15 +3934,16 @@ fn sanitize_alternating_history(messages: &[ChatMessage]) -> (Vec<String>, Vec<(
                 if turns.is_empty() && m.role == ChatRole::Assistant {
                     continue;
                 }
-                if let Some((last_role, last_text)) = turns.last_mut()
+                if let Some((last_role, last_text, last_imgs)) = turns.last_mut()
                     && *last_role == m.role
                 {
                     if !last_text.is_empty() && !m.content.is_empty() {
                         last_text.push_str("\n\n");
                     }
                     last_text.push_str(&m.content);
+                    last_imgs.extend(m.images.iter().cloned());
                 } else {
-                    turns.push((m.role, m.content.clone()));
+                    turns.push((m.role, m.content.clone(), m.images.clone()));
                 }
             }
         }
@@ -1820,16 +3951,1038 @@ fn sanitize_alternating_history(messages: &[ChatMessage]) -> (Vec<String>, Vec<(
     (system_parts, turns)
 }
 
+/// Convenience free function running [`AiClient::chat_stream`] with a fresh client.
+pub fn chat_stream<F>(
+    settings: &AiSettings,
+    messages: &[ChatMessage],
+    ctx: &mut ToolContext,
+    cancel: Arc<AtomicBool>,
+    on_event: F,
+) -> Result<ChatResponse, AiError>
+where
+    F: FnMut(StreamEvent) + Send,
+{
+    AiClient::new().chat_stream(settings, messages, ctx, cancel, on_event)
+}
+
+/// Discovers live or curated models for the active provider configured in `settings`.
+///
+/// - `OllamaLocal`: queries `GET /api/tags`
+/// - `OpenAiCompatibleApi`: queries `GET /v1/models` (or normalized base + `/models`)
+/// - `AnthropicApi`: queries `GET /v1/models` when authenticated, falling back to curated Anthropic models
+/// - `GeminiApi`: queries `GET /v1beta/models` (using `x-goog-api-key` header) when authenticated, falling back to curated Gemini models
+/// - Subscription CLIs: returns curated subscription CLI model entries
+pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|e| AiError::Http(e.to_string()))?;
+
+    match settings.active_provider {
+        ProviderKind::OllamaLocal => {
+            let base = resolve_ollama_base_url(settings)?;
+            let url = format!("{base}/api/tags");
+            let resp = client
+                .get(&url)
+                .send()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(AiError::Provider {
+                    provider: "ollama".to_owned(),
+                    message: format!("HTTP {status} from /api/tags"),
+                });
+            }
+            let payload: Value = resp
+                .json()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("name").and_then(Value::as_str))
+                        .map(|id| ModelInfo {
+                            id: id.to_owned(),
+                            label: id.to_owned(),
+                            supports_vision: infer_vision_support(id),
+                            local: true,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(models)
+        }
+        ProviderKind::OpenAiCompatibleApi => {
+            let (normalized_base, is_loopback) =
+                normalize_openai_base_url(&settings.openai_base_url)?;
+            let api_key = settings.resolve_openai_key();
+            if api_key.is_none() && !is_loopback {
+                return Err(AiError::Config(
+                    "OpenAI-compatible API key not configured (set in settings or OPENAI_API_KEY)"
+                        .to_owned(),
+                ));
+            }
+            let url = format!("{normalized_base}/models");
+            let mut req = client.get(&url);
+            if let Some(ref key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(AiError::Provider {
+                    provider: "openai_compatible".to_owned(),
+                    message: format!("HTTP {status} from /models"),
+                });
+            }
+            let payload: Value = resp
+                .json()
+                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let mut models: Vec<ModelInfo> = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("id").and_then(Value::as_str))
+                        .map(|id| ModelInfo {
+                            id: id.to_owned(),
+                            label: id.to_owned(),
+                            supports_vision: infer_vision_support(id),
+                            local: is_loopback,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(models)
+        }
+        ProviderKind::AnthropicApi => {
+            let base = resolve_anthropic_base_url(settings)?;
+            if let Some(api_key) = settings.resolve_anthropic_key() {
+                let url = format!("{base}/v1/models");
+                if let Ok(resp) = client
+                    .get(&url)
+                    .header("x-api-key", &api_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .send()
+                    && resp.status().is_success()
+                    && let Ok(payload) = resp.json::<Value>()
+                    && let Some(arr) = payload.get("data").and_then(Value::as_array)
+                {
+                    let live: Vec<ModelInfo> = arr
+                        .iter()
+                        .filter_map(|m| {
+                            let id = m.get("id").and_then(Value::as_str)?;
+                            let label = m
+                                .get("display_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(id);
+                            Some(ModelInfo {
+                                id: id.to_owned(),
+                                label: label.to_owned(),
+                                supports_vision: true,
+                                local: false,
+                            })
+                        })
+                        .collect();
+                    if !live.is_empty() {
+                        return Ok(live);
+                    }
+                }
+            }
+            Ok(curated_anthropic_models())
+        }
+        ProviderKind::GeminiApi => {
+            let base = resolve_gemini_base_url(settings)?;
+            if let Some(api_key) = settings.resolve_gemini_key() {
+                let url = format!("{base}/v1beta/models");
+                if let Ok(resp) = client
+                    .get(&url)
+                    .header("x-goog-api-key", &api_key)
+                    .send()
+                    && resp.status().is_success()
+                    && let Ok(payload) = resp.json::<Value>()
+                {
+                    let live = parse_gemini_models_response(&payload);
+                    if !live.is_empty() {
+                        return Ok(live);
+                    }
+                }
+            }
+            Ok(curated_gemini_models())
+        }
+        ProviderKind::ClaudeCli => Ok(vec![
+            ModelInfo {
+                id: "sonnet".to_owned(),
+                label: "Claude Sonnet (Recommended)".to_owned(),
+                supports_vision: false,
+                local: false,
+            },
+            ModelInfo {
+                id: "opus".to_owned(),
+                label: "Claude Opus".to_owned(),
+                supports_vision: false,
+                local: false,
+            },
+            ModelInfo {
+                id: "haiku".to_owned(),
+                label: "Claude Haiku (Fast)".to_owned(),
+                supports_vision: false,
+                local: false,
+            },
+            ModelInfo {
+                id: "claude-subscription".to_owned(),
+                label: "Claude Code CLI Default (~/.claude)".to_owned(),
+                supports_vision: false,
+                local: false,
+            },
+        ]),
+        ProviderKind::CodexCli => Ok(vec![ModelInfo {
+            id: "codex-subscription".to_owned(),
+            label: "OpenAI Codex CLI (Subscription Default)".to_owned(),
+            supports_vision: false,
+            local: false,
+        }]),
+        ProviderKind::GeminiCli => Ok(vec![ModelInfo {
+            id: "gemini-subscription".to_owned(),
+            label: "Gemini CLI (Subscription Default)".to_owned(),
+            supports_vision: false,
+            local: false,
+        }]),
+    }
+}
+
+/// Tests connectivity and authentication for the active provider in `settings`.
+///
+/// - Subscription CLIs: runs `<cli> --version` with a 5s timeout
+/// - Ollama: probes `/api/tags` (and `/api/version` for detected version)
+/// - OpenAI-compatible / Anthropic / Gemini: lightweight authenticated models probe
+#[must_use]
+pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
+    let started = Instant::now();
+    let elapsed_ms = |t: Instant| t.elapsed().as_millis() as u64;
+
+    match settings.active_provider {
+        ProviderKind::ClaudeCli | ProviderKind::CodexCli | ProviderKind::GeminiCli => {
+            let (default_bin, override_bin, provider_tag) = match settings.active_provider {
+                ProviderKind::ClaudeCli => ("claude", settings.claude_cli_path.as_deref(), "claude_cli"),
+                ProviderKind::CodexCli => ("codex", settings.codex_cli_path.as_deref(), "codex_cli"),
+                ProviderKind::GeminiCli => ("gemini", settings.gemini_cli_path.as_deref(), "gemini_cli"),
+                _ => unreachable!(),
+            };
+            let bin_query = override_bin.unwrap_or(default_bin);
+            let Some(bin) = find_executable(bin_query) else {
+                return ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!("CLI executable `{bin_query}` not found on PATH"),
+                    detected_version: None,
+                    models: Vec::new(),
+                };
+            };
+            let mut cmd = Command::new(&bin);
+            if let Ok(work_dir) = ensure_cli_working_dir() {
+                cmd.current_dir(work_dir);
+            }
+            cmd.env("PATH", augmented_path_env()).arg("--version");
+            match run_command_with_timeout(cmd, None, Duration::from_secs(5), provider_tag) {
+                Ok(out) if out.status.success() => {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let ver = combined
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(ToOwned::to_owned);
+                    let models = list_models(settings).unwrap_or_default();
+                    ConnectionTestResult {
+                        ok: true,
+                        latency_ms: elapsed_ms(started),
+                        summary: format!(
+                            "{} reachable ({})",
+                            settings.active_provider.display_name(),
+                            ver.as_deref().unwrap_or("version unknown")
+                        ),
+                        detected_version: ver,
+                        models,
+                    }
+                }
+                Ok(out) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!("`{}` --version failed: {}", bin.display(), format_cli_error(&out)),
+                    detected_version: None,
+                    models: Vec::new(),
+                },
+                Err(e) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: e.to_string(),
+                    detected_version: None,
+                    models: Vec::new(),
+                },
+            }
+        }
+        ProviderKind::OllamaLocal => {
+            let base = match resolve_ollama_base_url(settings) {
+                Ok(b) => b,
+                Err(e) => {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: elapsed_ms(started),
+                        summary: e.to_string(),
+                        detected_version: None,
+                        models: Vec::new(),
+                    };
+                }
+            };
+            let client = match reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .redirect(Policy::none())
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: elapsed_ms(started),
+                        summary: e.to_string(),
+                        detected_version: None,
+                        models: Vec::new(),
+                    };
+                }
+            };
+            let version = client
+                .get(format!("{base}/api/version"))
+                .send()
+                .ok()
+                .filter(|r| r.status().is_success())
+                .and_then(|r| r.json::<Value>().ok())
+                .and_then(|v| v.get("version").and_then(Value::as_str).map(ToOwned::to_owned));
+
+            match list_models(settings) {
+                Ok(models) => ConnectionTestResult {
+                    ok: true,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!(
+                        "Ollama reachable at {base} ({} model(s))",
+                        models.len()
+                    ),
+                    detected_version: version,
+                    models,
+                },
+                Err(e) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!("Ollama unreachable at {base}: {e}"),
+                    detected_version: version,
+                    models: Vec::new(),
+                },
+            }
+        }
+        ProviderKind::OpenAiCompatibleApi => match list_models(settings) {
+            Ok(models) => ConnectionTestResult {
+                ok: true,
+                latency_ms: elapsed_ms(started),
+                summary: format!(
+                    "Connected to {} ({} model(s))",
+                    settings.openai_base_url,
+                    models.len()
+                ),
+                detected_version: None,
+                models,
+            },
+            Err(e) => ConnectionTestResult {
+                ok: false,
+                latency_ms: elapsed_ms(started),
+                summary: e.to_string(),
+                detected_version: None,
+                models: Vec::new(),
+            },
+        },
+        ProviderKind::AnthropicApi => {
+            let base = match resolve_anthropic_base_url(settings) {
+                Ok(b) => b,
+                Err(e) => {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: elapsed_ms(started),
+                        summary: e.to_string(),
+                        detected_version: None,
+                        models: curated_anthropic_models(),
+                    };
+                }
+            };
+            let Some(api_key) = settings.resolve_anthropic_key() else {
+                return ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: "Anthropic API key not configured".to_owned(),
+                    detected_version: None,
+                    models: curated_anthropic_models(),
+                };
+            };
+            let client = match reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .redirect(Policy::none())
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: elapsed_ms(started),
+                        summary: format!("failed to build HTTP client: {e}"),
+                        detected_version: None,
+                        models: curated_anthropic_models(),
+                    };
+                }
+            };
+            match client
+                .get(format!("{base}/v1/models"))
+                .header("x-api-key", &api_key)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let models = resp
+                        .json::<Value>()
+                        .ok()
+                        .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| {
+                                    let id = m.get("id").and_then(Value::as_str)?;
+                                    let label = m
+                                        .get("display_name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(id);
+                                    Some(ModelInfo {
+                                        id: id.to_owned(),
+                                        label: label.to_owned(),
+                                        supports_vision: true,
+                                        local: false,
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(curated_anthropic_models);
+                    ConnectionTestResult {
+                        ok: true,
+                        latency_ms: elapsed_ms(started),
+                        summary: format!("Anthropic API authenticated ({} model(s))", models.len()),
+                        detected_version: None,
+                        models,
+                    }
+                }
+                Ok(resp) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!("Anthropic API probe failed: HTTP {}", resp.status()),
+                    detected_version: None,
+                    models: curated_anthropic_models(),
+                },
+                Err(e) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!("Anthropic API probe error: {}", e.without_url()),
+                    detected_version: None,
+                    models: curated_anthropic_models(),
+                },
+            }
+        }
+        ProviderKind::GeminiApi => {
+            let base = match resolve_gemini_base_url(settings) {
+                Ok(b) => b,
+                Err(e) => {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: elapsed_ms(started),
+                        summary: e.to_string(),
+                        detected_version: None,
+                        models: curated_gemini_models(),
+                    };
+                }
+            };
+            let Some(api_key) = settings.resolve_gemini_key() else {
+                return ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: "Gemini API key not configured".to_owned(),
+                    detected_version: None,
+                    models: curated_gemini_models(),
+                };
+            };
+            let client = match reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .redirect(Policy::none())
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: elapsed_ms(started),
+                        summary: format!("failed to build HTTP client: {e}"),
+                        detected_version: None,
+                        models: curated_gemini_models(),
+                    };
+                }
+            };
+            match client
+                .get(format!("{base}/v1beta/models"))
+                .header("x-goog-api-key", &api_key)
+                .send()
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let models = resp
+                        .json::<Value>()
+                        .ok()
+                        .map(|payload| parse_gemini_models_response(&payload))
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(curated_gemini_models);
+                    ConnectionTestResult {
+                        ok: true,
+                        latency_ms: elapsed_ms(started),
+                        summary: format!("Gemini API authenticated ({} model(s))", models.len()),
+                        detected_version: None,
+                        models,
+                    }
+                }
+                Ok(resp) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!("Gemini API probe failed: HTTP {}", resp.status()),
+                    detected_version: None,
+                    models: curated_gemini_models(),
+                },
+                Err(e) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!("Gemini API probe error: {}", e.without_url()),
+                    detected_version: None,
+                    models: curated_gemini_models(),
+                },
+            }
+        }
+    }
+}
+
+fn curated_anthropic_models() -> Vec<ModelInfo> {
+    vec![
+        ModelInfo {
+            id: "claude-sonnet-4-6".to_owned(),
+            label: "Claude Sonnet 4.6".to_owned(),
+            supports_vision: true,
+            local: false,
+        },
+        ModelInfo {
+            id: "claude-opus-4-6".to_owned(),
+            label: "Claude Opus 4.6".to_owned(),
+            supports_vision: true,
+            local: false,
+        },
+        ModelInfo {
+            id: "claude-haiku-4-5".to_owned(),
+            label: "Claude Haiku 4.5".to_owned(),
+            supports_vision: true,
+            local: false,
+        },
+    ]
+}
+
+fn parse_gemini_models_response(payload: &Value) -> Vec<ModelInfo> {
+    let Some(arr) = payload.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter(|m| {
+            m.get("supportedGenerationMethods")
+                .and_then(Value::as_array)
+                .is_some_and(|methods| {
+                    methods
+                        .iter()
+                        .any(|v| v.as_str() == Some("generateContent"))
+                })
+        })
+        .filter_map(|m| {
+            let raw_name = m.get("name").and_then(Value::as_str)?;
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+            let label = m
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            Some(ModelInfo {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                supports_vision: true,
+                local: false,
+            })
+        })
+        .collect()
+}
+
+fn curated_gemini_models() -> Vec<ModelInfo> {
+    vec![
+        ModelInfo {
+            id: "gemini-2.5-flash".to_owned(),
+            label: "Gemini 2.5 Flash".to_owned(),
+            supports_vision: true,
+            local: false,
+        },
+        ModelInfo {
+            id: "gemini-2.5-pro".to_owned(),
+            label: "Gemini 2.5 Pro".to_owned(),
+            supports_vision: true,
+            local: false,
+        },
+        ModelInfo {
+            id: "gemini-2.0-flash".to_owned(),
+            label: "Gemini 2.0 Flash".to_owned(),
+            supports_vision: true,
+            local: false,
+        },
+    ]
+}
+
+fn infer_vision_support(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    [
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "o3",
+        "o4",
+        "claude-3",
+        "claude-4",
+        "claude-sonnet",
+        "claude-opus",
+        "claude-haiku",
+        "gemini",
+        "vision",
+        "llava",
+        "qwen2.5vl",
+        "qwen2-vl",
+        "qwen-vl",
+        "-vl",
+        "pixtral",
+        "gemma3",
+        "gemma-3",
+        "minicpm-v",
+        "moondream",
+        "bakllava",
+        "llama-4",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod unix_pgid {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Child, Command};
+
+    const SIGKILL: i32 = 9;
+
+    unsafe extern "C" {
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub(super) fn configure_process_group(cmd: &mut Command) {
+        // SAFETY: `setpgid(0, 0)` is POSIX async-signal-safe and isolates the spawned CLI
+        // (and any Node/MCP grandchildren it creates) in its own process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    pub(super) fn kill_process_group(child: &mut Child) {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: `pid` is the process group leader created by `setpgid(0, 0)` above;
+            // signaling `-pgid` kills the entire subprocess tree cleanly.
+            unsafe {
+                let _ = kill(-(pid as i32), SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn configure_child_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    unix_pgid::configure_process_group(cmd);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+fn kill_child_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unix_pgid::kill_process_group(child);
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn cli_timeout_error(provider: &str, timeout: Duration) -> AiError {
+    let timeout_label = if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    };
+    AiError::Provider {
+        provider: provider.to_owned(),
+        message: format!("CLI timed out after {timeout_label}"),
+    }
+}
+
+fn reject_cli_vision_images(
+    provider_label: &str,
+    messages: &[MultimodalChatMessage],
+) -> Result<(), AiError> {
+    if messages.iter().any(|m| !m.images.is_empty()) {
+        return Err(AiError::InvalidArgs {
+            tool: provider_label.to_owned(),
+            message: format!(
+                "{provider_label} does not support vision image attachments; use a vision-capable API or Ollama provider instead"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn read_bounded_bytes_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<(usize, bool)> {
+    buf.clear();
+    let mut limited = reader.by_ref().take((max_bytes as u64).saturating_add(1));
+    let n = limited.read_until(b'\n', buf)?;
+    if n > max_bytes {
+        // Drain the rest of the oversized line until '\n' or EOF without allocating.
+        if buf.last() != Some(&b'\n') {
+            loop {
+                let avail = reader.fill_buf()?;
+                if avail.is_empty() {
+                    break;
+                }
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = avail.len();
+                reader.consume(len);
+            }
+        }
+        buf.truncate(max_bytes);
+        return Ok((max_bytes, true));
+    }
+    Ok((n, false))
+}
+
+/// Reads the next Server-Sent Event payload, buffering multi-line `data:` fields (joined by
+/// `'\n'`) until a blank line or EOF, while enforcing a 4 MiB line/event cap and cancellation.
+pub(crate) fn read_next_sse_event<R: BufRead>(
+    reader: &mut R,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, AiError> {
+    let mut line_bytes = Vec::new();
+    let mut data_buf = String::new();
+    let mut has_data = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiError::Cancelled);
+        }
+        let (n, oversized) = read_bounded_bytes_line(reader, &mut line_bytes, MAX_SSE_LINE_BYTES)
+            .map_err(|e| AiError::Http(format!("SSE stream read failed: {e}")))?;
+        if oversized {
+            return Err(AiError::Http(format!(
+                "SSE stream line exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+            )));
+        }
+        if n == 0 {
+            if has_data {
+                return Ok(Some(data_buf));
+            }
+            return Ok(None);
+        }
+        let line = String::from_utf8_lossy(&line_bytes);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            if has_data {
+                return Ok(Some(data_buf));
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            if has_data {
+                if data_buf.len() + 1 + value.len() > MAX_SSE_LINE_BYTES {
+                    return Err(AiError::Http(format!(
+                        "SSE event payload exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+                    )));
+                }
+                data_buf.push('\n');
+            } else if value.len() > MAX_SSE_LINE_BYTES {
+                return Err(AiError::Http(format!(
+                    "SSE event payload exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+                )));
+            }
+            data_buf.push_str(value);
+            has_data = true;
+        }
+    }
+}
+
+fn read_bounded_error_body(
+    resp: reqwest::blocking::Response,
+    secret_key: Option<&str>,
+) -> String {
+    let mut buf = Vec::new();
+    let _ = resp
+        .take((MAX_HTTP_ERROR_BODY_BYTES as u64) + 1)
+        .read_to_end(&mut buf);
+    let truncated = buf.len() > MAX_HTTP_ERROR_BODY_BYTES;
+    if truncated {
+        buf.truncate(MAX_HTTP_ERROR_BODY_BYTES);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if let Some(key) = secret_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let redacted = crate::config::redact_secret(key);
+        text = text.replace(key, &redacted);
+    }
+    if truncated {
+        text.push_str("… [truncated]");
+    }
+    text
+}
+
+/// Runs a CLI subprocess streaming stdout lines incrementally to `on_line` while polling
+/// `cancel` every ~50 ms and enforcing `timeout`; kills the child process group immediately
+/// on cancel or timeout so Node/MCP grandchildren never leak.
+pub(crate) fn run_command_streaming_with_cancel<F>(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    provider: &str,
+    cancel: &Arc<AtomicBool>,
+    mut on_line: F,
+) -> Result<Output, AiError>
+where
+    F: FnMut(&str),
+{
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_child_process_group(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|e| AiError::Provider {
+        provider: provider.to_owned(),
+        message: format!("failed to launch `{program}`: {e}"),
+    })?;
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut reader = BufReader::new(pipe);
+            let mut full = Vec::new();
+            let mut line_bytes = Vec::new();
+            loop {
+                match read_bounded_bytes_line(&mut reader, &mut line_bytes, MAX_SSE_LINE_BYTES) {
+                    Ok((0, false)) | Err(_) => break,
+                    Ok(_) => {
+                        full.extend_from_slice(&line_bytes);
+                        let line_str = String::from_utf8_lossy(&line_bytes).into_owned();
+                        let _ = tx.send(line_str);
+                    }
+                }
+            }
+            full
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stdin_handle = match (stdin_bytes, child.stdin.take()) {
+        (Some(bytes), Some(mut pipe)) => {
+            let owned = bytes.to_vec();
+            Some(thread::spawn(move || {
+                let _ = pipe.write_all(&owned);
+            }))
+        }
+        _ => None,
+    };
+
+    let deadline = Instant::now() + timeout;
+    let poll_step = Duration::from_millis(50);
+
+    let status = loop {
+        while let Ok(line) = rx.try_recv() {
+            if cancel.load(Ordering::Relaxed) {
+                kill_child_process_group(&mut child);
+                return Err(AiError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                kill_child_process_group(&mut child);
+                return Err(cli_timeout_error(provider, timeout));
+            }
+            on_line(&line);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            kill_child_process_group(&mut child);
+            return Err(AiError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_child_process_group(&mut child);
+                    return Err(cli_timeout_error(provider, timeout));
+                }
+                let wait_dur = poll_step.min(deadline.saturating_duration_since(now));
+                match rx.recv_timeout(wait_dur) {
+                    Ok(line) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            kill_child_process_group(&mut child);
+                            return Err(AiError::Cancelled);
+                        }
+                        if Instant::now() >= deadline {
+                            kill_child_process_group(&mut child);
+                            return Err(cli_timeout_error(provider, timeout));
+                        }
+                        on_line(&line);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        // Stdout closed before child exited; sleep to avoid 100% CPU busy-spin.
+                        thread::sleep(wait_dur);
+                    }
+                }
+            }
+            Err(e) => {
+                kill_child_process_group(&mut child);
+                return Err(AiError::Provider {
+                    provider: provider.to_owned(),
+                    message: format!("failed waiting for `{program}`: {e}"),
+                });
+            }
+        }
+    };
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    while let Ok(line) = rx.try_recv() {
+        on_line(&line);
+    }
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn validate_provider_base_url(
+    raw: &str,
+    provider_label: &str,
+) -> Result<(reqwest::Url, bool), AiError> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed).map_err(|e| {
+        AiError::Config(format!("invalid {provider_label} base_url `{trimmed}`: {e}"))
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AiError::Config(format!(
+            "{provider_label} base_url must not contain embedded credentials"
+        )));
+    }
+    let is_loopback = is_loopback_url(&url);
+    match url.scheme() {
+        "https" => Ok((url, is_loopback)),
+        "http" if is_loopback => Ok((url, true)),
+        "http" => Err(AiError::Config(format!(
+            "refusing insecure non-loopback `http://` base_url for {provider_label}: `{trimmed}` (use `https://` for remote hosts)"
+        ))),
+        other => Err(AiError::Config(format!(
+            "unsupported scheme `{other}` in {provider_label} base_url `{trimmed}` (expected `https` or loopback `http`)"
+        ))),
+    }
+}
+
+fn resolve_anthropic_base_url(settings: &AiSettings) -> Result<String, AiError> {
+    let raw = settings
+        .anthropic_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://api.anthropic.com");
+    let (url, _) = validate_provider_base_url(raw, "Anthropic")?;
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn resolve_gemini_base_url(settings: &AiSettings) -> Result<String, AiError> {
+    let raw = settings
+        .gemini_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://generativelanguage.googleapis.com");
+    let (url, _) = validate_provider_base_url(raw, "Gemini")?;
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn resolve_ollama_base_url(settings: &AiSettings) -> Result<String, AiError> {
+    let (url, _) = validate_provider_base_url(&settings.ollama_base_url, "Ollama")?;
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 /// Normalizes an OpenAI-compatible `base_url` using `reqwest::Url::parse`:
+/// - Rejects non-loopback `http://`, embedded credentials, and non-HTTP(S) schemes.
 /// - Detects loopback hosts (`localhost`, `127.0.0.1`/127.x, `::1`), strictly rejecting spoofs
 ///   like `localhost.evil.com`.
 /// - Strips a pasted trailing `/chat/completions`.
 /// - Appends `/v1` when the URL path is empty or `/`.
 pub(crate) fn normalize_openai_base_url(raw: &str) -> Result<(String, bool), AiError> {
-    let mut url = reqwest::Url::parse(raw.trim()).map_err(|e| {
-        AiError::Config(format!("invalid OpenAI-compatible base_url `{raw}`: {e}"))
-    })?;
-    let is_loopback = is_loopback_url(&url);
+    let (mut url, is_loopback) = validate_provider_base_url(raw, "OpenAI-compatible")?;
 
     let mut path = url.path().trim_end_matches('/').to_owned();
     if let Some(stripped) = path.strip_suffix("/chat/completions") {
@@ -1899,8 +5052,9 @@ fn flatten_messages_for_cli_with_ctx(
         format!("[System]\n{SYSTEM_PROMPT}"),
         format_cli_tool_instructions(engine),
     ];
-    if let Some(summary) = ctx.and_then(|c| c.active_study_summary.as_ref()) {
-        parts.push(format_active_study_context(summary));
+    if let Some(c) = ctx {
+        // CLI providers do not transmit images, so never inject VISION_SCENE_GUIDANCE here.
+        append_live_context_prompts(&mut parts, c, false);
     }
     for m in messages {
         let tag = match m.role {
@@ -2019,5 +5173,93 @@ mod tests {
         .expect("cat should finish cleanly");
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), payload.len());
+    }
+
+    #[test]
+    fn read_next_sse_event_buffers_multiline_data_and_rejects_oversized_lines() {
+        let cancel = AtomicBool::new(false);
+        let raw = "event: delta\ndata: {\"a\":\ndata: 1}\n\n: keepalive\ndata: [DONE]\n\n";
+        let mut reader = std::io::Cursor::new(raw.as_bytes());
+        let ev1 = read_next_sse_event(&mut reader, &cancel)
+            .expect("first SSE event")
+            .expect("some");
+        assert_eq!(ev1, "{\"a\":\n1}");
+        let ev2 = read_next_sse_event(&mut reader, &cancel)
+            .expect("second SSE event")
+            .expect("some");
+        assert_eq!(ev2, "[DONE]");
+        assert!(read_next_sse_event(&mut reader, &cancel).unwrap().is_none());
+
+        // Oversized line (> 4 MiB) must be rejected cleanly
+        let mut huge = b"data: ".to_vec();
+        huge.resize(MAX_SSE_LINE_BYTES + 128, b'A');
+        huge.push(b'\n');
+        let mut huge_reader = std::io::Cursor::new(huge);
+        let err = read_next_sse_event(&mut huge_reader, &cancel)
+            .expect_err("oversized SSE line must error");
+        assert!(err.to_string().contains("exceeded maximum size"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_streaming_handles_invalid_utf8_and_kills_process_group_on_cancel() {
+        // 1. Invalid UTF-8 bytes in stdout must NOT abort reading subsequent lines
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'ok1\\n\\377\\376bad\\nok2\\n'"]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut lines = Vec::new();
+        let out = run_command_streaming_with_cancel(
+            cmd,
+            None,
+            Duration::from_secs(5),
+            "test_utf8",
+            &cancel,
+            |l| lines.push(l.to_owned()),
+        )
+        .expect("invalid UTF-8 must not abort stdout reading");
+        assert!(out.status.success());
+        assert!(lines.iter().any(|l| l.contains("ok1")));
+        assert!(lines.iter().any(|l| l.contains("ok2")));
+
+        // 2. Spawning a grandchild in shell and cancelling must terminate the entire process group
+        let tmp_pid_file = std::env::temp_dir().join(format!(
+            "bondsmith-pgid-test-{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_pid_file);
+        let script = format!(
+            "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'; echo ready; wait",
+            tmp_pid_file.display()
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let cancel_pg = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_pg);
+        let err = run_command_streaming_with_cancel(
+            cmd,
+            None,
+            Duration::from_secs(5),
+            "test_pgid",
+            &cancel_pg,
+            |line| {
+                if line.contains("ready") {
+                    cancel_trigger.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .expect_err("cancelled command must error");
+        assert!(matches!(err, AiError::Cancelled));
+
+        if let Ok(pid_str) = fs::read_to_string(&tmp_pid_file)
+            && let Ok(grandchild_pid) = pid_str.trim().parse::<u32>()
+        {
+            // Give the OS a brief moment to reap the SIGKILLed grandchild
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                !crate::config::is_process_alive(grandchild_pid),
+                "grandchild PID {grandchild_pid} must be terminated with its process group"
+            );
+        }
+        let _ = fs::remove_file(&tmp_pid_file);
     }
 }

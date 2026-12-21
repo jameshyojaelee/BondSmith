@@ -12,10 +12,14 @@ pub mod scheme;
 pub mod text;
 pub mod wire;
 
-pub use compiler::{COLOR_INK_BLACK, LayoutError, LayoutOptions, compile_scene};
+pub use compiler::{
+    COLOR_INK_BLACK, CompileOptions, LayoutError, LayoutOptions, compile_scene,
+    compile_scene_interactive, compile_scene_with_options,
+};
 pub use display::{
-    DisplayGlyphRun, DisplayLine, DisplayPolygon, DisplayScene, FontFamilyId, HitEntry, HitKind,
-    IndexedHit, LabelBox, LineCap, SpatialHitIndex,
+    DisplayGlyphRun, DisplayLine, DisplayPolygon, DisplayScene, DisplayVectorPath, FontFamilyId,
+    HitEntry, HitKind, IndexedHit, LabelBox, LineCap, SemanticGroup, SemanticGroupKind,
+    SpatialHitIndex, VectorPathLayer,
 };
 pub use fonts::{FONTS_DIR_ENV_VAR, FontFace, FontRegistry, discover_asset_fonts_dir};
 pub use geom::{
@@ -27,9 +31,10 @@ pub use rings::{RingCycle, find_small_rings};
 pub use color::{hex_or, luminance, parse_hex_rgba, with_opacity};
 pub use scheme::{arc_points, circle_points, display_dir_from_model_deg, to_display};
 pub use text::{
-    CAP_HEIGHT_EM, RichTextStyle, ShapedRichText, shape_rich_text,
-    GlyphOutline, PathVerb, ScriptKind, ShapedLabel, TextSpan, build_atom_label_spans,
-    font_face_to_wire_id, invert_formula_rtl, parse_formula_to_spans, shape_label,
+    CAP_HEIGHT_EM, GlyphOutline, PathVerb, RichTextStyle, ScriptKind, ShapedLabel, ShapedRichText,
+    TextShaper, TextSpan, build_atom_label_spans, font_face_to_wire_id, invert_formula_rtl,
+    parse_formula_to_spans, shape_label, shape_label_with_options, shape_rich_text,
+    shape_rich_text_with_options,
 };
 pub use wire::{
     BSDS_HEADER_BYTES, BSDS_LINE_BYTES, BSDS_MAGIC, BSDS_VERSION, BSDS_VERSION_V1, DecodedBsds, WireError, decode_bsds_binary,
@@ -333,6 +338,7 @@ mod scheme_tests {
             ArrowKind::BlockWide,
             ArrowKind::CurvedMechanism,
             ArrowKind::CurvedByproduct,
+            ArrowKind::CurvedFishhook,
         ];
         for (i, k) in kinds.into_iter().enumerate() {
             g.arrows.push(arrow(i as u64 + 1, k, 40.0, 90.0, -30.0 * i as f64));
@@ -424,7 +430,7 @@ mod scheme_tests {
 
         // Hit kinds and prefixed IDs for every scheme primitive.
         for (kind, n, prefix) in [
-            (HitKind::Arrow, 7, "arr_"),
+            (HitKind::Arrow, 8, "arr_"),
             (HitKind::TextBox, 1, "txt_"),
             (HitKind::Shape, 3, "shp_"),
             (HitKind::Stamp, 6, "stm_"),
@@ -850,5 +856,243 @@ mod scheme_tests {
         let scene = scene_from_molecule_2d(&mol, &style);
         assert_eq!(scene.atoms[0].radical_electrons, 1);
         assert_eq!(scene.atoms[1].radical_electrons, 2);
+    }
+
+    #[test]
+    fn curved_fishhook_arrow_emits_harpoon_head_and_continuous_bezier_path() {
+        let style = acs_style();
+        let mut fonts = FontRegistry::new();
+        let mut g = SceneGraph::new(&style.id);
+        g.arrows.push(SchemeArrow {
+            id: ArrowId(5),
+            kind: ArrowKind::CurvedFishhook,
+            start: Point2D::new(0.0, 0.0),
+            end: Point2D::new(30.0, 0.0),
+            control: Some(Point2D::new(15.0, 14.0)),
+            color: Some("#c81e32".to_owned()),
+            width_pt: Some(0.75),
+            fill_hex: None,
+            above_label: None,
+            below_label: None,
+            above_offset_pt: 0.0,
+            below_offset_pt: 0.0,
+        });
+        let d = compile_scene(&g, &style, &mut fonts, LayoutOptions::default()).unwrap();
+        assert_eq!(d.polygons.len(), 1, "fishhook emits 1 harpoon half-head");
+        assert_eq!(d.polygons[0].points.len(), 3, "harpoon head is a 3-vertex triangle");
+        assert_eq!(d.polygons[0].color_rgba, 0xC81E_32FF);
+        assert!(d.vector_paths.iter().any(|vp| vp.group_id == "arrow_5"));
+        assert!(
+            d.semantic_groups
+                .iter()
+                .any(|sg| sg.id == "arrow_5" && sg.kind == SemanticGroupKind::Arrow)
+        );
+    }
+
+    #[test]
+    fn interactive_compile_skips_glyph_outlines_while_preserving_runs_geometry_and_groups() {
+        let style = acs_style();
+        let mut fonts = FontRegistry::new();
+        let g = full_scheme();
+
+        let full = compile_scene(&g, &style, &mut fonts, LayoutOptions::default()).unwrap();
+        let full_explicit = compile_scene_with_options(
+            &g,
+            &style,
+            &mut fonts,
+            LayoutOptions::default(),
+            CompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            full, full_explicit,
+            "compile_scene must be 100% identical to compile_scene_with_options(default)"
+        );
+        assert!(!full.glyph_outlines.is_empty());
+
+        let fast =
+            compile_scene_interactive(&g, &style, &mut fonts, LayoutOptions::default()).unwrap();
+        assert!(
+            fast.glyph_outlines.is_empty(),
+            "interactive compile must skip swash glyph outline tessellation"
+        );
+        assert_eq!(fast.glyph_runs.len(), full.glyph_runs.len());
+        assert_eq!(fast.polygons.len(), full.polygons.len());
+        assert_eq!(fast.backdrop_polygons.len(), full.backdrop_polygons.len());
+        assert_eq!(fast.hit_entries.len(), full.hit_entries.len());
+        assert_eq!(fast.count_bond_label_overlaps(), 0);
+        assert_eq!(fast.semantic_groups.len(), full.semantic_groups.len());
+
+        // Verify semantic group IDs: two disconnected molecular fragments (`mol_1`, `mol_2`),
+        // shapes, arrows, stamps, and text boxes.
+        let ids: Vec<&str> = full.semantic_groups.iter().map(|sg| sg.id.as_str()).collect();
+        assert!(ids.contains(&"mol_1"), "expected mol_1 in {ids:?}");
+        assert!(ids.contains(&"mol_2"), "expected mol_2 in {ids:?}");
+        assert!(ids.contains(&"arrow_1"), "expected arrow_1 in {ids:?}");
+        assert!(ids.contains(&"shape_1"), "expected shape_1 in {ids:?}");
+        assert!(ids.contains(&"stamp_1"), "expected stamp_1 in {ids:?}");
+        assert!(ids.contains(&"text_1"), "expected text_1 in {ids:?}");
+    }
+
+    #[test]
+    fn p1_4_find_small_rings_ignores_two_membered_parallel_edges() {
+        let bonds = vec![
+            SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Single),
+            SceneBond::new(BondId(2), AtomId(2), AtomId(1), BondOrder::Single),
+        ];
+        assert!(
+            find_small_rings(&bonds).is_empty(),
+            "parallel edges must not form a 2-membered ring"
+        );
+    }
+
+    #[test]
+    fn p1_5_interactive_text_shaping_skips_whitespace_glyphs_for_ink_anchor() {
+        let mut fonts = FontRegistry::new();
+        let mut layout_cx = parley::LayoutContext::new();
+        let mut scale_cx = swash::scale::ScaleContext::new();
+
+        let plain_spans = vec![TextSpan {
+            text: "O".to_owned(),
+            script: ScriptKind::Normal,
+            bold: false,
+            italic: false,
+        }];
+        let padded_ltr_spans = vec![TextSpan {
+            text: "   O".to_owned(),
+            script: ScriptKind::Normal,
+            bold: false,
+            italic: false,
+        }];
+        let padded_rtl_spans = vec![TextSpan {
+            text: "O   ".to_owned(),
+            script: ScriptKind::Normal,
+            bold: false,
+            italic: false,
+        }];
+
+        let anchor = Vec2::new(50.0, 20.0);
+        let a_plain = shape_label_with_options(
+            &mut fonts,
+            &mut layout_cx,
+            &mut scale_cx,
+            &plain_spans,
+            anchor,
+            false,
+            FontFace::Arimo,
+            10.0,
+            COLOR_INK_BLACK,
+            false,
+        );
+        let a_ltr = shape_label_with_options(
+            &mut fonts,
+            &mut layout_cx,
+            &mut scale_cx,
+            &padded_ltr_spans,
+            anchor,
+            false,
+            FontFace::Arimo,
+            10.0,
+            COLOR_INK_BLACK,
+            false,
+        );
+        let a_rtl = shape_label_with_options(
+            &mut fonts,
+            &mut layout_cx,
+            &mut scale_cx,
+            &padded_rtl_spans,
+            anchor,
+            true,
+            FontFace::Arimo,
+            10.0,
+            COLOR_INK_BLACK,
+            false,
+        );
+
+        assert!(
+            (a_ltr.tight_ink_box.center().x - anchor.x).abs() < 1e-4,
+            "leading spaces shifted LTR anchor: {:?}",
+            a_ltr.tight_ink_box
+        );
+        assert!(
+            (a_rtl.tight_ink_box.center().x - anchor.x).abs() < 1e-4,
+            "trailing spaces shifted RTL anchor: {:?}",
+            a_rtl.tight_ink_box
+        );
+        assert!(
+            ((a_ltr.tight_ink_box.max_x - a_ltr.tight_ink_box.min_x)
+                - (a_plain.tight_ink_box.max_x - a_plain.tight_ink_box.min_x))
+                .abs()
+                < 1e-4,
+            "spaces must not inflate tight_ink_box width"
+        );
+
+        let ws_rich = shape_rich_text_with_options(
+            &mut fonts,
+            &mut layout_cx,
+            &mut scale_cx,
+            &RichText::plain("   "),
+            &RichTextStyle::arimo(10.0),
+            false,
+        );
+        assert!(
+            ws_rich.ink.is_empty(),
+            "whitespace-only rich text must have empty ink in interactive mode"
+        );
+    }
+
+    #[test]
+    fn p2_5_lightbulb_and_delta_heat_fills_live_on_backdrop_layer() {
+        let style = acs_style();
+        let mut fonts = FontRegistry::new();
+        let mut g = SceneGraph::new(&style.id);
+        g.stamps.push(ChemStamp {
+            id: StampId(1),
+            kind: ChemStampKind::LightbulbHv,
+            pos: Point2D::new(0.0, 0.0),
+            scale: 1.0,
+            color: Some("#2b2b2b".to_owned()),
+            fill_hex: Some("#fef3c7".to_owned()),
+            label: None,
+        });
+        g.stamps.push(ChemStamp {
+            id: StampId(2),
+            kind: ChemStampKind::DeltaHeat,
+            pos: Point2D::new(30.0, 0.0),
+            scale: 1.0,
+            color: Some("#2b2b2b".to_owned()),
+            fill_hex: Some("#fee2e2".to_owned()),
+            label: None,
+        });
+
+        let d = compile_scene(&g, &style, &mut fonts, LayoutOptions::default()).unwrap();
+        for gid in ["stamp_1", "stamp_2"] {
+            let paths: Vec<_> = d
+                .vector_paths
+                .iter()
+                .filter(|vp| vp.group_id == gid)
+                .collect();
+            let has_backdrop_fill = paths
+                .iter()
+                .any(|vp| vp.layer == VectorPathLayer::Backdrop && vp.fill_rgba.is_some());
+            assert!(has_backdrop_fill, "{gid} must emit fill on Backdrop layer");
+            let front_has_fill = paths
+                .iter()
+                .any(|vp| vp.layer == VectorPathLayer::Front && vp.fill_rgba.is_some());
+            assert!(!front_has_fill, "{gid} Front stroke path must not carry fill");
+        }
+        // LightbulbHv backdrop fill path must be closed while its front neck stroke stays open.
+        let bulb_fill = d
+            .vector_paths
+            .iter()
+            .find(|vp| vp.group_id == "stamp_1" && vp.layer == VectorPathLayer::Backdrop)
+            .expect("bulb fill");
+        assert!(matches!(bulb_fill.verbs.last(), Some(PathVerb::Close)));
+        let bulb_stroke = d
+            .vector_paths
+            .iter()
+            .find(|vp| vp.group_id == "stamp_1" && vp.layer == VectorPathLayer::Front)
+            .expect("bulb stroke");
+        assert!(!matches!(bulb_stroke.verbs.last(), Some(PathVerb::Close)));
     }
 }

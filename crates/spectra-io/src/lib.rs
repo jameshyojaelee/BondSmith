@@ -20,9 +20,10 @@ pub mod error;
 pub mod jcamp;
 
 pub use bruker::{
-    AcquisitionParams, Bruker1D, ByteOrder, GroupDelaySource, NmrglueUnitConversion,
-    ProcessedSpectrum, ProcessingParams, RawDigests, SampleType, decode_samples,
-    find_file_case_insensitive, resolve_group_delay, sha256_hex,
+    AcquisitionParams, Bruker1D, BrukerReadOptions, ByteOrder, GroupDelaySource,
+    NmrglueUnitConversion, ProcessedSpectrum, ProcessingParams, RawDigests, SampleType,
+    decode_samples, find_dir_case_insensitive, find_file_case_insensitive, resolve_group_delay,
+    resolve_pdata_dir, sha256_hex,
 };
 pub use dsp_table::{BRUKER_DSPFVS_TABLE, dspfvs_group_delay};
 pub use error::SpectraIoError;

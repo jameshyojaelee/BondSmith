@@ -302,6 +302,35 @@ pub fn shape_label(
     size_pt: f64,
     color_rgba: u32,
 ) -> ShapedLabel {
+    shape_label_with_options(
+        fonts,
+        layout_cx,
+        scale_cx,
+        spans,
+        anchor_atom_pos,
+        anchor_last_normal,
+        face,
+        size_pt,
+        color_rgba,
+        true,
+    )
+}
+
+/// Variant of [`shape_label`] that optionally skips `swash` vector glyph outline tessellation
+/// (`include_outlines = false`) for fast interactive desktop compilation.
+#[allow(clippy::too_many_arguments)]
+pub fn shape_label_with_options(
+    fonts: &mut FontRegistry,
+    layout_cx: &mut LayoutContext<()>,
+    scale_cx: &mut ScaleContext,
+    spans: &[TextSpan],
+    anchor_atom_pos: Vec2,
+    anchor_last_normal: bool,
+    face: FontFace,
+    size_pt: f64,
+    color_rgba: u32,
+    include_outlines: bool,
+) -> ShapedLabel {
     let resolved_face = fonts.resolve_face(face);
     let wire_family = font_face_to_wire_id(resolved_face);
     let family_name = resolved_face.family_name();
@@ -372,87 +401,128 @@ pub fn shape_label(
                     let font_data = run.font().data.as_ref();
                     let font_index = run.font().index as usize;
                     let font_size = run.font_size();
+                    let metrics = run.font_metrics();
+                    let approx_cap_h = metrics
+                        .cap_height
+                        .map_or(f64::from(font_size) * CAP_HEIGHT_EM, |ch| {
+                            f64::from(ch).max(f64::from(font_size) * CAP_HEIGHT_EM)
+                        });
+                    let approx_desc = f64::from(metrics.descent)
+                        .abs()
+                        .min(f64::from(font_size) * 0.25);
 
-                    let mut scaler = FontRef::from_index(font_data, font_index).map(|fref| {
-                        scale_cx.builder(fref).size(font_size).hint(false).build()
-                    });
+                    let mut scaler = if include_outlines {
+                        FontRef::from_index(font_data, font_index)
+                            .map(|fref| scale_cx.builder(fref).size(font_size).hint(false).build())
+                    } else {
+                        None
+                    };
 
                     let mut gx = span_start_x + f64::from(glyph_run.offset());
-                    for glyph in glyph_run.glyphs() {
-                        let origin_x = gx + f64::from(glyph.x);
-                        let origin_y = line_baseline_y + f64::from(glyph.y);
+                    if include_outlines {
+                        for glyph in glyph_run.glyphs() {
+                            let origin_x = gx + f64::from(glyph.x);
+                            let origin_y = line_baseline_y + f64::from(glyph.y);
+                            if let Some(ref mut sc) = scaler
+                                && let Some(outline) = sc.scale_outline(glyph.id as u16)
+                            {
+                                let mut glyph_rect = Rect::empty();
+                                let mut verbs = Vec::new();
+                                for cmd in outline.path().commands() {
+                                    match cmd {
+                                        Command::MoveTo(p) => {
+                                            let x = origin_x + f64::from(p.x);
+                                            let y = origin_y - f64::from(p.y);
+                                            glyph_rect = glyph_rect.include(Vec2::new(x, y));
+                                            verbs.push(PathVerb::MoveTo([x as f32, y as f32]));
+                                        }
+                                        Command::LineTo(p) => {
+                                            let x = origin_x + f64::from(p.x);
+                                            let y = origin_y - f64::from(p.y);
+                                            glyph_rect = glyph_rect.include(Vec2::new(x, y));
+                                            verbs.push(PathVerb::LineTo([x as f32, y as f32]));
+                                        }
+                                        Command::QuadTo(c, p) => {
+                                            let cx = origin_x + f64::from(c.x);
+                                            let cy = origin_y - f64::from(c.y);
+                                            let px = origin_x + f64::from(p.x);
+                                            let py = origin_y - f64::from(p.y);
+                                            glyph_rect = glyph_rect
+                                                .include(Vec2::new(cx, cy))
+                                                .include(Vec2::new(px, py));
+                                            verbs.push(PathVerb::QuadTo(
+                                                [cx as f32, cy as f32],
+                                                [px as f32, py as f32],
+                                            ));
+                                        }
+                                        Command::CurveTo(c1, c2, p) => {
+                                            let c1x = origin_x + f64::from(c1.x);
+                                            let c1y = origin_y - f64::from(c1.y);
+                                            let c2x = origin_x + f64::from(c2.x);
+                                            let c2y = origin_y - f64::from(c2.y);
+                                            let px = origin_x + f64::from(p.x);
+                                            let py = origin_y - f64::from(p.y);
+                                            glyph_rect = glyph_rect
+                                                .include(Vec2::new(c1x, c1y))
+                                                .include(Vec2::new(c2x, c2y))
+                                                .include(Vec2::new(px, py));
+                                            verbs.push(PathVerb::CurveTo(
+                                                [c1x as f32, c1y as f32],
+                                                [c2x as f32, c2y as f32],
+                                                [px as f32, py as f32],
+                                            ));
+                                        }
+                                        Command::Close => {
+                                            verbs.push(PathVerb::Close);
+                                        }
+                                    }
+                                }
 
-                        if let Some(ref mut sc) = scaler
-                            && let Some(outline) = sc.scale_outline(glyph.id as u16)
-                        {
-                            let mut glyph_rect = Rect::empty();
-                            let mut verbs = Vec::new();
-                            for cmd in outline.path().commands() {
-                                match cmd {
-                                    Command::MoveTo(p) => {
-                                        let x = origin_x + f64::from(p.x);
-                                        let y = origin_y - f64::from(p.y);
-                                        glyph_rect = glyph_rect.include(Vec2::new(x, y));
-                                        verbs.push(PathVerb::MoveTo([x as f32, y as f32]));
-                                    }
-                                    Command::LineTo(p) => {
-                                        let x = origin_x + f64::from(p.x);
-                                        let y = origin_y - f64::from(p.y);
-                                        glyph_rect = glyph_rect.include(Vec2::new(x, y));
-                                        verbs.push(PathVerb::LineTo([x as f32, y as f32]));
-                                    }
-                                    Command::QuadTo(c, p) => {
-                                        let cx = origin_x + f64::from(c.x);
-                                        let cy = origin_y - f64::from(c.y);
-                                        let px = origin_x + f64::from(p.x);
-                                        let py = origin_y - f64::from(p.y);
-                                        glyph_rect = glyph_rect
-                                            .include(Vec2::new(cx, cy))
-                                            .include(Vec2::new(px, py));
-                                        verbs.push(PathVerb::QuadTo(
-                                            [cx as f32, cy as f32],
-                                            [px as f32, py as f32],
-                                        ));
-                                    }
-                                    Command::CurveTo(c1, c2, p) => {
-                                        let c1x = origin_x + f64::from(c1.x);
-                                        let c1y = origin_y - f64::from(c1.y);
-                                        let c2x = origin_x + f64::from(c2.x);
-                                        let c2y = origin_y - f64::from(c2.y);
-                                        let px = origin_x + f64::from(p.x);
-                                        let py = origin_y - f64::from(p.y);
-                                        glyph_rect = glyph_rect
-                                            .include(Vec2::new(c1x, c1y))
-                                            .include(Vec2::new(c2x, c2y))
-                                            .include(Vec2::new(px, py));
-                                        verbs.push(PathVerb::CurveTo(
-                                            [c1x as f32, c1y as f32],
-                                            [c2x as f32, c2y as f32],
-                                            [px as f32, py as f32],
-                                        ));
-                                    }
-                                    Command::Close => {
-                                        verbs.push(PathVerb::Close);
+                                if !verbs.is_empty() {
+                                    raw_outlines.push(GlyphOutline { verbs, color_rgba });
+                                }
+                                if !glyph_rect.is_empty() {
+                                    span_ink = span_ink.union(glyph_rect);
+                                    total_ink = total_ink.union(glyph_rect);
+                                    if span.script == ScriptKind::Normal {
+                                        if first_normal_glyph_ink.is_none() {
+                                            first_normal_glyph_ink = Some(glyph_rect);
+                                        }
+                                        last_normal_glyph_ink = Some(glyph_rect);
                                     }
                                 }
                             }
-
-                            if !verbs.is_empty() {
-                                raw_outlines.push(GlyphOutline { verbs, color_rgba });
-                            }
-                            if !glyph_rect.is_empty() {
-                                span_ink = span_ink.union(glyph_rect);
-                                total_ink = total_ink.union(glyph_rect);
-                                if span.script == ScriptKind::Normal {
-                                    if first_normal_glyph_ink.is_none() {
-                                        first_normal_glyph_ink = Some(glyph_rect);
+                            gx += f64::from(glyph.advance);
+                        }
+                    } else {
+                        for cluster in run.visual_clusters() {
+                            let is_ws = cluster.is_space_or_nbsp()
+                                || line_text
+                                    .get(cluster.text_range())
+                                    .is_some_and(|s| s.chars().all(char::is_whitespace));
+                            for glyph in cluster.glyphs() {
+                                let origin_x = gx + f64::from(glyph.x);
+                                let origin_y = line_baseline_y + f64::from(glyph.y);
+                                let adv = f64::from(glyph.advance);
+                                if !is_ws && adv > 0.0 {
+                                    let glyph_rect = Rect::new(
+                                        origin_x,
+                                        origin_y - approx_cap_h,
+                                        origin_x + adv,
+                                        origin_y + approx_desc * 0.2,
+                                    );
+                                    span_ink = span_ink.union(glyph_rect);
+                                    total_ink = total_ink.union(glyph_rect);
+                                    if span.script == ScriptKind::Normal {
+                                        if first_normal_glyph_ink.is_none() {
+                                            first_normal_glyph_ink = Some(glyph_rect);
+                                        }
+                                        last_normal_glyph_ink = Some(glyph_rect);
                                     }
-                                    last_normal_glyph_ink = Some(glyph_rect);
                                 }
+                                gx += adv;
                             }
                         }
-
-                        gx += f64::from(glyph.advance);
                     }
                     span_advance = span_advance.max(gx - span_start_x);
                 }
@@ -659,6 +729,7 @@ fn shape_single_span(
     pen_x: f64,
     baseline_y: f64,
     color_rgba: u32,
+    include_outlines: bool,
 ) -> ShapedSpan {
     let resolved_face = fonts.resolve_face(face);
     let family_name = resolved_face.family_name();
@@ -693,53 +764,89 @@ fn shape_single_span(
             let font_data = run.font().data.as_ref();
             let font_index = run.font().index as usize;
             let font_size = run.font_size();
-            let mut scaler = FontRef::from_index(font_data, font_index)
-                .map(|fref| scale_cx.builder(fref).size(font_size).hint(false).build());
+            let metrics = run.font_metrics();
+            let approx_cap_h = metrics
+                .cap_height
+                .map_or(f64::from(font_size) * CAP_HEIGHT_EM, |ch| {
+                    f64::from(ch).max(f64::from(font_size) * CAP_HEIGHT_EM)
+                });
+            let approx_desc = f64::from(metrics.descent)
+                .abs()
+                .min(f64::from(font_size) * 0.25);
+            let mut scaler = if include_outlines {
+                FontRef::from_index(font_data, font_index)
+                    .map(|fref| scale_cx.builder(fref).size(font_size).hint(false).build())
+            } else {
+                None
+            };
             let mut gx = pen_x + f64::from(glyph_run.offset());
-            for glyph in glyph_run.glyphs() {
-                let ox = gx + f64::from(glyph.x);
-                let oy = baseline_y + f64::from(glyph.y);
-                if let Some(ref mut sc) = scaler
-                    && let Some(outline) = sc.scale_outline(glyph.id as u16)
-                {
-                    let mut verbs = Vec::new();
-                    let mut glyph_rect = Rect::empty();
-                    let map = |x: f32, y: f32, r: &mut Rect| -> [f32; 2] {
-                        let px = ox + f64::from(x);
-                        let py = oy - f64::from(y);
-                        *r = r.include(Vec2::new(px, py));
-                        [px as f32, py as f32]
-                    };
-                    for cmd in outline.path().commands() {
-                        match cmd {
-                            Command::MoveTo(p) => {
-                                verbs.push(PathVerb::MoveTo(map(p.x, p.y, &mut glyph_rect)));
+            if include_outlines {
+                for glyph in glyph_run.glyphs() {
+                    let ox = gx + f64::from(glyph.x);
+                    let oy = baseline_y + f64::from(glyph.y);
+                    if let Some(ref mut sc) = scaler
+                        && let Some(outline) = sc.scale_outline(glyph.id as u16)
+                    {
+                        let mut verbs = Vec::new();
+                        let mut glyph_rect = Rect::empty();
+                        let map = |x: f32, y: f32, r: &mut Rect| -> [f32; 2] {
+                            let px = ox + f64::from(x);
+                            let py = oy - f64::from(y);
+                            *r = r.include(Vec2::new(px, py));
+                            [px as f32, py as f32]
+                        };
+                        for cmd in outline.path().commands() {
+                            match cmd {
+                                Command::MoveTo(p) => {
+                                    verbs.push(PathVerb::MoveTo(map(p.x, p.y, &mut glyph_rect)));
+                                }
+                                Command::LineTo(p) => {
+                                    verbs.push(PathVerb::LineTo(map(p.x, p.y, &mut glyph_rect)));
+                                }
+                                Command::QuadTo(c, p) => {
+                                    let c = map(c.x, c.y, &mut glyph_rect);
+                                    let p = map(p.x, p.y, &mut glyph_rect);
+                                    verbs.push(PathVerb::QuadTo(c, p));
+                                }
+                                Command::CurveTo(c1, c2, p) => {
+                                    let c1 = map(c1.x, c1.y, &mut glyph_rect);
+                                    let c2 = map(c2.x, c2.y, &mut glyph_rect);
+                                    let p = map(p.x, p.y, &mut glyph_rect);
+                                    verbs.push(PathVerb::CurveTo(c1, c2, p));
+                                }
+                                Command::Close => verbs.push(PathVerb::Close),
                             }
-                            Command::LineTo(p) => {
-                                verbs.push(PathVerb::LineTo(map(p.x, p.y, &mut glyph_rect)));
-                            }
-                            Command::QuadTo(c, p) => {
-                                let c = map(c.x, c.y, &mut glyph_rect);
-                                let p = map(p.x, p.y, &mut glyph_rect);
-                                verbs.push(PathVerb::QuadTo(c, p));
-                            }
-                            Command::CurveTo(c1, c2, p) => {
-                                let c1 = map(c1.x, c1.y, &mut glyph_rect);
-                                let c2 = map(c2.x, c2.y, &mut glyph_rect);
-                                let p = map(p.x, p.y, &mut glyph_rect);
-                                verbs.push(PathVerb::CurveTo(c1, c2, p));
-                            }
-                            Command::Close => verbs.push(PathVerb::Close),
+                        }
+                        if !verbs.is_empty() {
+                            outlines.push(GlyphOutline { verbs, color_rgba });
+                        }
+                        if !glyph_rect.is_empty() {
+                            ink = ink.union(glyph_rect);
                         }
                     }
-                    if !verbs.is_empty() {
-                        outlines.push(GlyphOutline { verbs, color_rgba });
-                    }
-                    if !glyph_rect.is_empty() {
-                        ink = ink.union(glyph_rect);
+                    gx += f64::from(glyph.advance);
+                }
+            } else {
+                for cluster in run.visual_clusters() {
+                    let is_ws = cluster.is_space_or_nbsp()
+                        || text
+                            .get(cluster.text_range())
+                            .is_some_and(|s| s.chars().all(char::is_whitespace));
+                    for glyph in cluster.glyphs() {
+                        let ox = gx + f64::from(glyph.x);
+                        let oy = baseline_y + f64::from(glyph.y);
+                        let adv = f64::from(glyph.advance);
+                        if !is_ws && adv > 0.0 {
+                            ink = ink.union(Rect::new(
+                                ox,
+                                oy - approx_cap_h,
+                                ox + adv,
+                                oy + approx_desc * 0.2,
+                            ));
+                        }
+                        gx += adv;
                     }
                 }
-                gx += f64::from(glyph.advance);
             }
             advance = advance.max(gx - pen_x);
         }
@@ -777,6 +884,19 @@ pub fn shape_rich_text(
     scale_cx: &mut ScaleContext,
     text: &RichText,
     style: &RichTextStyle,
+) -> ShapedRichText {
+    shape_rich_text_with_options(fonts, layout_cx, scale_cx, text, style, true)
+}
+
+/// Variant of [`shape_rich_text`] that optionally skips `swash` outline tessellation
+/// (`include_outlines = false`) for fast interactive compilation.
+pub fn shape_rich_text_with_options(
+    fonts: &mut FontRegistry,
+    layout_cx: &mut LayoutContext<()>,
+    scale_cx: &mut ScaleContext,
+    text: &RichText,
+    style: &RichTextStyle,
+    include_outlines: bool,
 ) -> ShapedRichText {
     let size = style.size_pt.max(0.5);
     let line_step = size * style.line_height.max(0.5);
@@ -843,6 +963,7 @@ pub fn shape_rich_text(
                 pen_x,
                 baseline + dy,
                 color,
+                include_outlines,
             );
             pen_x += shaped.advance;
             line_ink = line_ink.union(shaped.ink);
@@ -876,4 +997,41 @@ pub fn shape_rich_text(
         out.outlines.extend(line_outlines);
     }
     out
+}
+
+/// Reusable bundled-font text shaper (`parley` + `fontique` + `swash`, `system_fonts: false`)
+/// for downstream vector renderers such as 1D NMR spectrum PDF export.
+pub struct TextShaper {
+    fonts: FontRegistry,
+    layout_cx: LayoutContext<()>,
+    scale_cx: ScaleContext,
+}
+
+impl std::fmt::Debug for TextShaper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextShaper").finish_non_exhaustive()
+    }
+}
+
+impl Default for TextShaper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextShaper {
+    /// Creates a new shaper backed exclusively by BondSmith's bundled permissive fonts.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            fonts: FontRegistry::new(),
+            layout_cx: LayoutContext::new(),
+            scale_cx: ScaleContext::new(),
+        }
+    }
+
+    /// Shapes `text` under `style` into exact vector glyph outlines and bounds.
+    pub fn shape(&mut self, text: &RichText, style: &RichTextStyle) -> ShapedRichText {
+        shape_rich_text(&mut self.fonts, &mut self.layout_cx, &mut self.scale_cx, text, style)
+    }
 }

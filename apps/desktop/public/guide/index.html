@@ -1,0 +1,1654 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BondSmith Guide Book — Chemical Drawing, 1D NMR &amp; AI Handbook</title>
+    <meta
+      name="description"
+      content="Complete offline handbook for BondSmith: speed-of-thought structure drawing, publication reaction schemes, vector export, 120fps Bruker 1D NMR processing, structure-spectrum assignment, BYO AI &amp; bondsmith-mcp setup, and a 1-page printable lab cheat sheet."
+    />
+    <link rel="icon" type="image/svg+xml" href="./assets/bondsmith-icon.svg" />
+    <script src="./assets/theme-init.js"></script>
+    <link rel="stylesheet" href="./assets/guide.css" />
+  </head>
+  <body id="top">
+    <!-- Sticky Top Header -->
+    <header class="bs-header" role="banner">
+      <div class="bs-header-inner">
+        <div class="bs-header-left">
+          <button
+            type="button"
+            id="mobile-nav-btn"
+            class="bs-btn bs-mobile-nav-btn"
+            aria-expanded="false"
+            aria-controls="guide-sidebar"
+          >
+            Chapters ▾
+          </button>
+          <a class="bs-brand" href="#top" aria-label="BondSmith Guide Book home">
+            <img src="./assets/bondsmith-icon.svg" alt="BondSmith" width="26" height="26" />
+            <span>BondSmith</span>
+            <span class="bs-brand-badge">Guide Book</span>
+          </a>
+        </div>
+
+        <div class="bs-search-wrap" id="guide-search-wrap">
+          <span class="bs-search-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+          </span>
+          <input
+            type="search"
+            id="guide-search"
+            class="bs-search"
+            aria-label="Search BondSmith Guide Book"
+            placeholder="Search shortcuts, markup, NMR, MCP tools…"
+            autocomplete="off"
+          />
+          <span class="bs-search-kbd" aria-hidden="true">/</span>
+          <button type="button" id="guide-search-clear" class="bs-search-clear" aria-label="Clear search">✕</button>
+        </div>
+
+        <div class="bs-header-actions">
+          <button
+            type="button"
+            class="bs-btn"
+            data-action="print-cheatsheet"
+            title="Print only the compact 1-page lab shortcut cheat sheet"
+          >
+            1-Page Sheet
+          </button>
+          <button
+            type="button"
+            class="bs-btn"
+            data-action="print-full"
+            title="Print or save the full 8-chapter handbook as PDF"
+          >
+            <span class="bs-btn-label-desktop">Print / PDF</span>
+            <span aria-hidden="true">⎙</span>
+          </button>
+          <button
+            type="button"
+            id="theme-toggle"
+            class="bs-btn"
+            aria-label="Toggle Light Paper and Obsidian Dark theme"
+          >
+            Obsidian Dark
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="bs-backdrop" id="guide-backdrop" aria-hidden="true"></div>
+
+    <!-- 3-Column Editorial Shell -->
+    <div class="bs-shell">
+      <!-- Left Sticky Sidebar TOC -->
+      <aside class="bs-sidebar" id="guide-sidebar" aria-label="Guide chapters">
+        <div class="bs-sidebar-label">Handbook Chapters</div>
+        <nav>
+          <ul class="bs-toc-list">
+            <li>
+              <a class="bs-toc-link active" href="#ch-quickstart">
+                <span class="bs-toc-num">01</span>
+                <span>Getting Started &amp; Workspace Tour</span>
+              </a>
+            </li>
+            <li>
+              <a class="bs-toc-link" href="#ch-drawing">
+                <span class="bs-toc-num">02</span>
+                <span>Speed-of-Thought Structure Drawing</span>
+              </a>
+            </li>
+            <li>
+              <a class="bs-toc-link" href="#ch-schemes">
+                <span class="bs-toc-num">03</span>
+                <span>Reaction Schemes &amp; Publication Styling</span>
+              </a>
+            </li>
+            <li>
+              <a class="bs-toc-link" href="#ch-export">
+                <span class="bs-toc-num">04</span>
+                <span>Vector Export &amp; FigSmith / Illustrator Handoff</span>
+              </a>
+            </li>
+            <li>
+              <a class="bs-toc-link" href="#ch-nmr">
+                <span class="bs-toc-num">05</span>
+                <span>1D Bruker NMR Processing</span>
+              </a>
+            </li>
+            <li>
+              <a class="bs-toc-link" href="#ch-assign">
+                <span class="bs-toc-num">06</span>
+                <span>Structure–Spectrum Assignment &amp; Experimental Drafting</span>
+              </a>
+            </li>
+            <li>
+              <a class="bs-toc-link" href="#ch-ai-mcp">
+                <span class="bs-toc-num">07</span>
+                <span>BYO AI Assistant &amp; bondsmith-mcp Setup</span>
+              </a>
+            </li>
+            <li>
+              <a class="bs-toc-link" href="#ch-reference">
+                <span class="bs-toc-num">08</span>
+                <span>Shortcuts, 1-Page Lab Cheat Sheet &amp; FAQ</span>
+              </a>
+            </li>
+          </ul>
+        </nav>
+
+        <div class="bs-sidebar-card">
+          <div class="bs-sidebar-card-title">Tape Above Your Hood</div>
+          <p>Print the single-page US Letter / A4 lab reference card with all hover hotkeys, NMR controls, and rich-text tokens.</p>
+          <button type="button" class="bs-btn primary" data-action="print-cheatsheet">
+            Print 1-Page Cheat Sheet
+          </button>
+        </div>
+
+        <div class="bs-sidebar-foot">
+          <span>BondSmith · MIT Open Source</span>
+          <span>100% Offline · Zero Telemetry</span>
+          <span>
+            <a href="https://jameshyojaelee.github.io/BondSmith/download/" target="_blank" rel="noopener noreferrer">Download Portal</a>
+            ·
+            <a href="https://github.com/jameshyojaelee/BondSmith" target="_blank" rel="noopener noreferrer">GitHub</a>
+          </span>
+        </div>
+      </aside>
+
+      <!-- Main Content Column -->
+      <main class="bs-main" id="guide-main">
+        <!-- Cover Hero -->
+        <section class="bs-hero" aria-label="Guide Book overview">
+          <div class="bs-eyebrow">Open Science Infra · Official Reference Handbook</div>
+          <h1>BondSmith Guide Book<span style="color: var(--accent)">.</span></h1>
+          <p class="bs-hero-lead">
+            A concise, bench-ready manual for modern synthetic and analytical chemists. Master hover-key structure drawing,
+            multi-panel reaction schemes, lossless PDF/SVG round-tripping, 120&nbsp;fps pure-Rust Bruker 1D NMR processing,
+            characterization drafting, and zero-API-key AI &amp; MCP workflows — all offline in one native studio.
+          </p>
+          <div class="bs-hero-meta">
+            <span class="bs-pill"><strong>8</strong> Practical Chapters</span>
+            <span class="bs-pill"><strong>5</strong> Journal Presets</span>
+            <span class="bs-pill"><strong>6,589 / 6,589</strong> PubChem Zero-Overlap</span>
+            <span class="bs-pill"><strong>45 / 45</strong> Real CC0 BMRB Bruker 1D</span>
+            <span class="bs-pill">Press <kbd>/</kbd> to Search</span>
+          </div>
+          <div class="bs-hero-actions">
+            <a class="bs-btn primary" href="#ch-quickstart">Start Chapter 01 →</a>
+            <a class="bs-btn" href="#sec-cheatsheet">Jump to 1-Page Cheat Sheet</a>
+            <button type="button" class="bs-btn" data-action="print-full">Save Full Guide as PDF</button>
+          </div>
+        </section>
+
+        <!-- Live Search Results Banner -->
+        <div class="bs-search-bar" id="guide-search-bar" role="status" aria-live="polite">
+          <div class="bs-search-bar-top">
+            <strong id="guide-search-summary"></strong>
+            <button type="button" id="guide-search-reset" class="bs-btn">Reset Filter</button>
+          </div>
+          <div class="bs-search-chips" id="guide-search-chips"></div>
+        </div>
+
+        <!-- ================================================================
+             CHAPTER 1: GETTING STARTED & WORKSPACE TOUR
+             ================================================================ -->
+        <article class="bs-chapter" id="ch-quickstart" data-chapter-num="01">
+          <header class="bs-chapter-head">
+            <div class="bs-chapter-eyebrow">
+              <span class="bs-chapter-num">Chapter 01 · Foundations</span>
+              <span class="bs-read-time">4 min read</span>
+            </div>
+            <h2>Getting Started &amp; Workspace Tour</h2>
+            <p class="bs-chapter-lead">
+              Install BondSmith on macOS, Windows, or Linux, understand the open <code>.chemz</code> study package format,
+              and navigate the three synchronized modes: Draw, Spectra, and Assign.
+            </p>
+          </header>
+
+          <section class="bs-section" id="sec-install">
+            <h3>Installing on macOS, Windows &amp; Linux</h3>
+            <p>
+              Every BondSmith installer is self-contained: it bundles <code>libchem_rdkit</code> (RDKit + CoordGen + InChI 1.07),
+              the <code>bondsmith-mcp</code> server, five permissive <code>OFL-1.1</code> font families, five publisher stylesheets,
+              and four CC0 Bruker 1D NMR sample datasets. Zero accounts, zero license servers, and zero telemetry.
+            </p>
+            <div class="bs-grid-3">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">macOS (Apple Silicon &amp; Intel)</span>
+                  <span class="bs-card-tag">.dmg</span>
+                </div>
+                <p>
+                  Open <code>BondSmith-macOS-arm64.dmg</code> (M1–M4) or <code>-x64.dmg</code> (Intel) and drag
+                  <strong>BondSmith.app</strong> to <strong>Applications</strong>. On unsigned MIT builds, clear quarantine once
+                  or use <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Windows 10 / 11 (x64)</span>
+                  <span class="bs-card-tag">.exe</span>
+                </div>
+                <p>
+                  Run <code>BondSmith-Windows-x64-Setup.exe</code> (NSIS installer). If SmartScreen prompts on an unsigned
+                  open-source release, click <strong>More info → Run anyway</strong>.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Linux x64</span>
+                  <span class="bs-card-tag">.deb / AppImage</span>
+                </div>
+                <p>
+                  Install with <code>sudo apt install ./BondSmith-Linux-x64.deb</code> on Debian/Ubuntu, or mark the portable
+                  AppImage executable with <code>chmod +x BondSmith-Linux-x64.AppImage</code>.
+                </p>
+              </div>
+            </div>
+
+            <div class="bs-code-box">
+              <div class="bs-code-head">
+                <span>macOS Gatekeeper One-Time Clear &amp; SHA-256 Installer Verification</span>
+                <button type="button" class="bs-copy-btn">Copy</button>
+              </div>
+              <pre class="bs-code-pre"><code># Clear macOS download quarantine after dragging to /Applications
+xattr -cr /Applications/BondSmith.app
+
+# Verify any release installer against SHA256SUMS.txt
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-study-packages">
+            <h3>Open <code>.chemz</code> &amp; <code>.chem/</code> Study Packages</h3>
+            <p>
+              Instead of opaque proprietary binary blobs, BondSmith stores your work in open, inspectable, Git-friendly
+              study packages that unite chemical structures, reaction schemes, 1D NMR processing recipes, and atom-to-peak
+              assignments in one file:
+            </p>
+            <ul>
+              <li><strong><code>.chemz</code> Study Archive (default):</strong> A single compressed ZIP container holding <code>structure.scene.json</code>, <code>assignments.json</code>, non-destructive NMR recipe metadata, SHA-256 FID provenance hashes, and a fast <code>&lt; 30 KB</code> preview.</li>
+              <li><strong><code>.chem/</code> Package Directory:</strong> Unpacked bundle folder ideal for Git version control and collaborative ELNs.</li>
+              <li><strong>Atomic Saves:</strong> <kbd>⌘</kbd><kbd>S</kbd> (<kbd>Ctrl</kbd>+<kbd>S</kbd>) writes safely via atomic rename so crashes or network mounts never corrupt a study. Use <kbd>⌘</kbd><kbd>N</kbd> for a new compound, <kbd>⌘</kbd><kbd>O</kbd> to open, and <kbd>⇧</kbd><kbd>⌘</kbd><kbd>S</kbd> for Save As.</li>
+            </ul>
+          </section>
+
+          <section class="bs-section" id="sec-modes">
+            <h3>Three Synchronized Modes: Draw, Spectra &amp; Assign</h3>
+            <div class="bs-grid-3">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Draw Mode</span>
+                  <span class="bs-card-tag"><kbd>⌘</kbd><kbd>1</kbd></span>
+                </div>
+                <p>
+                  Publication CAD canvas with hover-atom and hover-bond hotkeys, multi-molecule reaction schemes, live
+                  formula/MW/InChIKey inspector, and instant 5-journal style switching.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Spectra Mode</span>
+                  <span class="bs-card-tag"><kbd>⌘</kbd><kbd>2</kbd></span>
+                </div>
+                <p>
+                  120&nbsp;fps pure-Rust <code>f64</code> Bruker 1D NMR processor with non-destructive digital filter guard,
+                  drag phasing, <code>arPLS</code> baseline correction, and Fulmer (2010) solvent lock referencing.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Assign Mode</span>
+                  <span class="bs-card-tag"><kbd>⌘</kbd><kbd>3</kbd></span>
+                </div>
+                <p>
+                  Bidirectional structure–spectrum workspace linking heavy atoms, attached hydrogens, and superatom sub-atoms
+                  to chemical shifts, multiplets, and 1-click journal experimental paragraphs.
+                </p>
+              </div>
+            </div>
+
+            <figure class="bs-figure">
+              <img
+                src="./assets/paclitaxel-studio.png"
+                alt="BondSmith Obsidian Dark workspace showing Paclitaxel rendered in canonical ACS 14.4 pt publication geometry"
+                loading="lazy"
+              />
+              <figcaption>
+                <strong>Single Publication Geometry Engine:</strong> Paclitaxel rendered in canonical ACS <code>14.4 pt</code>
+                bond geometry at 600&nbsp;DPI parity. The same pure-Rust layout engine drives the interactive canvas, PDF 1.4,
+                SVG, and PNG exports with zero ink overlaps.
+              </figcaption>
+            </figure>
+          </section>
+
+          <section class="bs-section" id="sec-appearance">
+            <h3>Dark Mode, Print Preview Lock, Command Palette &amp; Updates</h3>
+            <ul>
+              <li><strong>Dark / Light Appearance (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd>):</strong> Switch instantly between Archival Warm Paper and Obsidian Dark for late-night NMR work. Dark mode never alters your exported white-paper publication figures.</li>
+              <li><strong>Publication Print Preview Lock (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>P</kbd>):</strong> Forces crisp <code>#000000</code> ink on <code>#FFFFFF</code> paper with exact single-column and double-column journal width rulers (e.g., <code>8.25 cm</code> / <code>17.78 cm</code> for ACS) and locks drawing edits so you can inspect alignment before export.</li>
+              <li><strong>Fuzzy Command Palette (<kbd>⌘</kbd><kbd>K</kbd>):</strong> Trigger any tool, journal preset, NMR step, clipboard profile, or update check from the keyboard.</li>
+              <li><strong>Panel Toggles:</strong> Show or hide the right Inspector with <kbd>⌘</kbd><kbd>\</kbd> and the left Study Tree with <kbd>⇧</kbd><kbd>⌘</kbd><kbd>B</kbd>.</li>
+              <li><strong>In-App SHA-256 Updates:</strong> Open <em>Check for Updates…</em> from the Command Palette (<kbd>⌘</kbd><kbd>K</kbd>) or menu bar. BondSmith verifies release checksums against published <code>SHA256SUMS.txt</code> before installing.</li>
+            </ul>
+          </section>
+        </article>
+
+        <!-- ================================================================
+             CHAPTER 2: SPEED-OF-THOUGHT STRUCTURE DRAWING
+             ================================================================ -->
+        <article class="bs-chapter" id="ch-drawing" data-chapter-num="02">
+          <header class="bs-chapter-head">
+            <div class="bs-chapter-eyebrow">
+              <span class="bs-chapter-num">Chapter 02 · Chemical CAD</span>
+              <span class="bs-read-time">6 min read</span>
+            </div>
+            <h2>Speed-of-Thought Structure Drawing</h2>
+            <p class="bs-chapter-lead">
+              Keep your left hand on the keyboard and your right hand on the cursor. BondSmith dispatches context-aware
+              hotkeys with zero collisions across three scopes: hovering an atom, hovering a bond, or open canvas space.
+            </p>
+          </header>
+
+          <section class="bs-section" id="sec-hover-atom">
+            <h3>Hover-Atom Hotkeys (No Clicking Required)</h3>
+            <p>
+              Point at any atom or superatom without clicking and press a single key. BondSmith automatically recalculates
+              implicit hydrogens and right-to-left label orientation (e.g., <code>HO–</code> on the left vs <code>–OH</code> on the right).
+            </p>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Category</th>
+                    <th>Keys &amp; Result</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Elements</td>
+                    <td>
+                      <kbd>C</kbd> Carbon · <kbd>N</kbd> Nitrogen · <kbd>O</kbd> Oxygen · <kbd>S</kbd> Sulfur ·
+                      <kbd>P</kbd> Phosphorus · <kbd>F</kbd> Fluorine · <kbd>l</kbd> <code>Cl</code> ·
+                      <kbd>b</kbd> <code>Br</code> · <kbd>I</kbd> Iodine · <kbd>H</kbd> Hydrogen ·
+                      <kbd>D</kbd> Deuterium · <kbd>K</kbd> Potassium
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Superatoms</td>
+                    <td>
+                      <kbd>m</kbd> <code>Me</code> · <kbd>e</kbd> <code>Et</code> · <kbd>a</kbd> <code>Ph</code> ·
+                      <kbd>t</kbd> <code>TMS</code> · <kbd>y</kbd> <code>Boc</code> ·
+                      <kbd>1</kbd> <code>n-Bu</code> · <kbd>2</kbd> <code>Ac</code> ·
+                      <kbd>7</kbd> <code>CH₂OH</code> · <kbd>8</kbd> <code>NH₂</code> · <kbd>9</kbd> <code>COOH</code>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Sprout Rings</td>
+                    <td>
+                      <kbd>3</kbd> cyclopropyl · <kbd>4</kbd> cyclobutyl · <kbd>5</kbd> cyclopentyl · <kbd>6</kbd> cyclohexyl
+                      (sprouts directly from the hovered vertex at ideal bisector angle)
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Generics &amp; Charge</td>
+                    <td>
+                      <kbd>r</kbd> <code>R</code> · <kbd>x</kbd> <code>X</code> · <kbd>q</kbd> <code>Q</code> ·
+                      <kbd>+</kbd> formal charge <code>+1</code> · <kbd>-</kbd> formal charge <code>−1</code>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Inline Label &amp; Delete</td>
+                    <td>
+                      <kbd>Enter</kbd> opens inline atom label editor (type <code>OH</code>, <code>NHBoc</code>, <code>CO2Me</code>,
+                      <code>OTBS</code>, <code>CF3</code>, <code>R1</code>…) · <kbd>Backspace</kbd> / <kbd>Delete</kbd> removes atom
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-hover-bond">
+            <h3>Hover-Bond Hotkeys</h3>
+            <p>
+              Point at any bond and press a single key to set bond order, stereochemistry, double-bond alignment, or fuse a ring directly onto that edge.
+            </p>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Category</th>
+                    <th>Keys &amp; Result</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Bond Order</td>
+                    <td>
+                      <kbd>1</kbd> Single · <kbd>2</kbd> Double · <kbd>3</kbd> Triple · <kbd>⇧</kbd><kbd>4</kbd> Quadruple
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Stereochemistry &amp; Style</td>
+                    <td>
+                      <kbd>w</kbd> Solid wedge (press again to flip direction) · <kbd>h</kbd> Hashed wedge (repeat flips) ·
+                      <kbd>b</kbd> Bold · <kbd>d</kbd> Dashed · <kbd>y</kbd> Wavy stereobond · <kbd>f</kbd> Front crossing undercut (3D bridges)
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Double-Bond Offset</td>
+                    <td>
+                      <kbd>l</kbd> Left offset · <kbd>c</kbd> Centered · <kbd>r</kbd> Right offset (matches ring interior automatically)
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Fuse Rings</td>
+                    <td>
+                      <kbd>a</kbd> Fuse benzene · <kbd>z</kbd> Fuse cyclopentadiene · <kbd>⇧</kbd><kbd>3</kbd> Fuse 3-ring ·
+                      <kbd>4</kbd>–<kbd>8</kbd> Fuse 4- through 8-membered ring along the hovered bond
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Delete Bond</td>
+                    <td><kbd>Backspace</kbd> / <kbd>Delete</kbd> removes the hovered bond</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-geometry-tools">
+            <h3>15° Snap Bonds, Magnetic Merge, Chains &amp; Rings</h3>
+            <ul>
+              <li><strong>Bond Tool (<kbd>X</kbd>):</strong> Click open canvas or an atom to sprout a canonical fixed-length bond (<code>14.4 pt</code> in ACS style) at the optimal 120° angle, or drag freely with crisp <strong>15° angular snap</strong>.</li>
+              <li><strong>Magnetic Merge:</strong> Dragging a bond endpoint close to an existing atom snaps and merges cleanly to close rings without duplicate overlapping vertices.</li>
+              <li><strong>Acyclic Chain Drag (<kbd>⇧</kbd><kbd>X</kbd>):</strong> Click and drag to lay down a zig-zag alkyl chain with a live carbon-count HUD right beside your cursor.</li>
+              <li><strong>Spiro, Fused &amp; Sprout Rings (<kbd>J</kbd> Benzene / <kbd>⇧</kbd><kbd>J</kbd> Cycloalkanes):</strong> Click an open canvas for a standalone ring, click a <em>bond</em> to fuse cleanly, or click a ring <em>atom</em> to sprout a spiro or pendant ring.</li>
+              <li><strong>Free R-Groups &amp; Med-Chem Abbreviations:</strong> Press <kbd>Enter</kbd> on any atom (or click with the Text tool <kbd>T</kbd>) to enter arbitrary protecting groups, reagents, or Markush labels (e.g., <code>NHBoc</code>, <code>CO₂Et</code>, <code>OTf</code>, <code>B(OH)₂</code>, <code>Ar</code>, <code>R¹</code>). BondSmith auto-formats formula subscripts and preserves exact molecular weight when recognized as a chemical superatom.</li>
+              <li><strong>Clean Up 2D (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>K</kbd>):</strong> Invokes the bundled RDKit CoordGen layout engine to untangle crowded rings, standardize bond lengths, and resolve overlaps in under a millisecond (<code>0.78 ms</code> median).</li>
+            </ul>
+
+            <div class="bs-callout tip">
+              <div class="bs-callout-title">Try Pasting a Complex SMILES Instantly</div>
+              <p>
+                Copy any SMILES below and press <kbd>⌘</kbd><kbd>V</kbd> (<kbd>Ctrl</kbd>+<kbd>V</kbd>) on the Draw canvas —
+                Smart Paste runs RDKit CoordGen automatically and centers the publication structure:
+              </p>
+              <p style="margin-top: 8px">
+                <strong>Aspirin:</strong> <code>CC(=O)Oc1ccccc1C(=O)O</code>
+                <button type="button" class="bs-copy-inline" data-copy-text="CC(=O)Oc1ccccc1C(=O)O">Copy SMILES</button>
+              </p>
+              <p style="margin-top: 4px">
+                <strong>Ibuprofen (S):</strong> <code>CC(C)Cc1ccc([C@H](C)C(=O)O)cc1</code>
+                <button type="button" class="bs-copy-inline" data-copy-text="CC(C)Cc1ccc([C@H](C)C(=O)O)cc1">Copy SMILES</button>
+              </p>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-structure-check">
+            <h3>Live Structure Check &amp; AI Chemistry Review</h3>
+            <p>
+              As you draw, BondSmith runs a deterministic, non-blocking chemical linter covering valence, formal charge,
+              stereochemical wedges (e.g., wedges placed on sp²/double bonds or inverted wedges), aromaticity, and overlapping
+              2D geometry. You can still draw transition states or teaching diagrams freely while catching accidental mistakes immediately:
+            </p>
+            <ul>
+              <li><strong>On-Canvas Warning Halos:</strong> Subtle dashed halos highlight offending atoms and bonds in crimson (errors), amber (warnings), or slate-blue (notes). Hover any flagged atom or bond to read the exact reason in the hover chip and StatusBar. Halos are <strong>never</strong> painted in Print Preview Lock (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>P</kbd>) or exported figures.</li>
+              <li><strong>StatusBar Pill &amp; Inspector Card:</strong> The StatusBar shows <code>✓ Valid</code> (click to toggle halos) or live error/warning counts (click to jump straight to the Inspector's <strong>Structure Check</strong> card, or <kbd>⌥</kbd>-click to toggle halos). Clicking any warning row pans the camera to the offending atoms/bonds.</li>
+              <li><strong>Deterministic 1-Click Fixes:</strong> Warnings with a safe deterministic repair show a <strong>Fix</strong> button (fully reversible with <kbd>⌘</kbd><kbd>Z</kbd>).</li>
+              <li><strong>Seamless "Ask My AI" Review:</strong> Click <strong>Ask My AI</strong> on any warning (or <strong>Ask My AI to Review All</strong> / <kbd>⌘</kbd><kbd>K</kbd> → <em>Ask My AI to Review Structure</em>) to open the BYO AI drawer (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd>) and send a grounded prompt with the compound's SMILES, formula, CIP labels, and exact warning codes to your own Claude, Codex, Gemini, Ollama, or API key — zero BondSmith cloud.</li>
+            </ul>
+          </section>
+        </article>
+
+        <!-- ================================================================
+             CHAPTER 3: REACTION SCHEMES & PUBLICATION STYLING
+             ================================================================ -->
+        <article class="bs-chapter" id="ch-schemes" data-chapter-num="03">
+          <header class="bs-chapter-head">
+            <div class="bs-chapter-eyebrow">
+              <span class="bs-chapter-num">Chapter 03 · Publication Schemes</span>
+              <span class="bs-read-time">6 min read</span>
+            </div>
+            <h2>Reaction Schemes &amp; Publication Styling</h2>
+            <p class="bs-chapter-lead">
+              Compose multi-panel <em>Nature Chemistry</em> and <em>JACS</em> reaction schemes directly on the BondSmith
+              artboard with smart alignment guides, rich inline markup, framing callouts, chemistry stamps, and 5 journal presets.
+            </p>
+          </header>
+
+          <section class="bs-section" id="sec-artboard">
+            <h3>Multi-Molecule Artboard, Alignment &amp; Duplication</h3>
+            <ul>
+              <li><strong>Double-Click Molecule Select:</strong> With Select (<kbd>Space</kbd>), double-click any atom or bond to select its entire connected molecule — no tedious marquee dragging around crowded schemes.</li>
+              <li><strong>Fast Duplication:</strong> Hold <kbd>⌥</kbd> (<kbd>Alt</kbd>) while dragging any selection, or press <kbd>⌘</kbd><kbd>D</kbd> (<kbd>Ctrl</kbd>+<kbd>D</kbd>), to clone molecules, arrows, or labels with fresh IDs.</li>
+              <li><strong>Smart 4&nbsp;pt Alignment Guides:</strong> Dragging a molecule or text block snaps its center horizontally or vertically to neighboring scheme units within <code>4 pt</code>, displaying crisp cobalt-blue alignment hairlines.</li>
+              <li><strong>Align &amp; Distribute Toolbar:</strong> Select two or more scheme units to align centers/edges or evenly distribute reactants, arrows, and products from the Scheme Style Inspector.</li>
+              <li><strong>Pan &amp; Lasso:</strong> Hold <kbd>Space</kbd> + drag to pan the canvas; press <kbd>⇧</kbd><kbd>Space</kbd> for freehand Lasso selection; <kbd>⇧</kbd><kbd>⌘</kbd><kbd>H</kbd> / <kbd>⇧</kbd><kbd>⌘</kbd><kbd>V</kbd> flips selections horizontally or vertically.</li>
+            </ul>
+          </section>
+
+          <section class="bs-section" id="sec-arrows-stamps">
+            <h3>Reaction Arrows, Frames &amp; Chemistry Stamps</h3>
+            <div class="bs-grid-3">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">8 Arrow Styles</span>
+                  <span class="bs-card-tag"><kbd>E</kbd></span>
+                </div>
+                <p>
+                  Drag start → end with 15° snap: <strong>Straight</strong>, <strong>Block Wide</strong>,
+                  <strong>Equilibrium</strong>, <strong>Resonance</strong>, <strong>Retrosynthetic</strong>,
+                  <strong>Curved Mechanism</strong>, <strong>Fishhook (1-electron radical)</strong>, and <strong>Curved Byproduct</strong>.
+                  Double-click any arrow to edit above/below conditions, or drag curved-arrow control handles directly.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">3 Frame Shapes</span>
+                  <span class="bs-card-tag"><kbd>⇧</kbd><kbd>T</kbd></span>
+                </div>
+                <p>
+                  Drag framing graphics around mechanistic panels: <strong>CalloutBox</strong> (rounded stroke, subtle fill,
+                  optional top badge), <strong>HeaderBar</strong> (colored panel banner), and <strong>ArcBracket</strong>
+                  (catalytic cycles &amp; transition-state groups).
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">6 Vector Stamps</span>
+                  <span class="bs-card-tag"><kbd>⇧</kbd><kbd>E</kbd></span>
+                </div>
+                <p>
+                  Stamp crisp vector icons onto the canvas or arrow conditions: photoredox <code>[PC]</code> cycle,
+                  <code>hν</code> lightbulb, radical dot <code>•</code>, plus <code>+</code>, minus <code>−</code>, and heat <code>Δ</code>.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-markup">
+            <h3>Rich-Text Scientific Markup</h3>
+            <p>
+              Every arrow condition label, caption text box (<kbd>T</kbd>), callout badge, and header bar parses BondSmith's
+              lightweight inline markup in linear time (nestable up to 16 levels; unmatched delimiters stay literal and never break layout).
+            </p>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Syntax</th>
+                    <th>Rendered Output</th>
+                    <th>Copyable Example</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Subscript: <code>_{sub}</code> or <code>_2</code></td>
+                    <td><span class="bs-markup-preview">Pd(OAc)<sub>2</sub> (5 mol%)</span></td>
+                    <td>
+                      <code>Pd(OAc)_{2} (5 mol%)</code>
+                      <button type="button" class="bs-copy-inline" data-copy-text="Pd(OAc)_{2} (5 mol%)">Copy</button>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Superscript: <code>^{sup}</code> or <code>^+</code></td>
+                    <td><span class="bs-markup-preview">Ir(ppy)<sub>3</sub><sup>*</sup> / Cu<sup>2+</sup></span></td>
+                    <td>
+                      <code>Ir(ppy)_3^* / Cu^{2+}</code>
+                      <button type="button" class="bs-copy-inline" data-copy-text="Ir(ppy)_3^* / Cu^{2+}">Copy</button>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Bold / Italic / Both</td>
+                    <td><span class="bs-markup-preview"><strong>1a</strong> (<em>94% yield</em>, <strong><em>98:2 er</em></strong>)</span></td>
+                    <td>
+                      <code>**1a** (*94% yield*, ***98:2 er***)</code>
+                      <button type="button" class="bs-copy-inline" data-copy-text="**1a** (*94% yield*, ***98:2 er***)">Copy</button>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>Colored Span: <code>{#hex|text}</code></td>
+                    <td><span class="bs-markup-preview"><span style="color:#c81e32;font-weight:700">C–H activation</span> · <span style="color:#2563eb">450 nm LED</span></span></td>
+                    <td>
+                      <code>{#c81e32|**C–H activation**} · {#2563eb|450 nm LED}</code>
+                      <button type="button" class="bs-copy-inline" data-copy-text="{#c81e32|**C–H activation**} · {#2563eb|450 nm LED}">Copy</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-swatches">
+            <h3>7 Publication Swatches, Atom Badges &amp; Translucent Ring Fills</h3>
+            <p>
+              Select any atoms, bonds, arrows, or captions to apply color-blind-conscious publication accents from the
+              Scheme Style Panel — ideal for tracking migrating bonds, protecting groups, and aromatic scaffolds:
+            </p>
+            <div class="bs-swatch-row" aria-label="7 publication swatches">
+              <span class="bs-swatch-chip"><span class="bs-swatch-dot" style="background:#0f1116"></span>Default Ink</span>
+              <span class="bs-swatch-chip"><span class="bs-swatch-dot" style="background:#c81e32"></span>Crimson <code>#c81e32</code></span>
+              <span class="bs-swatch-chip"><span class="bs-swatch-dot" style="background:#2563eb"></span>Cobalt <code>#2563eb</code></span>
+              <span class="bs-swatch-chip"><span class="bs-swatch-dot" style="background:#7c3aed"></span>Purple <code>#7c3aed</code></span>
+              <span class="bs-swatch-chip"><span class="bs-swatch-dot" style="background:#0f766e"></span>Teal <code>#0f766e</code></span>
+              <span class="bs-swatch-chip"><span class="bs-swatch-dot" style="background:#10b981"></span>Mint <code>#10b981</code></span>
+              <span class="bs-swatch-chip"><span class="bs-swatch-dot" style="background:#d97706"></span>Amber <code>#d97706</code></span>
+            </div>
+            <ul>
+              <li><strong>Circular Atom Badges:</strong> Attach clean spherical markers directly onto reactive atoms or protecting-group anchors (<strong>Mint Sphere</strong>, <strong>Blue <code>PG</code></strong>, <strong>Navy <code>R</code></strong>, or custom labels).</li>
+              <li><strong>Translucent Ring Fills:</strong> Shade aromatic or heterocyclic cores with pre-tinted pastel swatches at 90% opacity — <strong>Sky</strong> (<code>#dbeafe</code>), <strong>Mint</strong> (<code>#dcfce7</code>), or <strong>Lilac</strong> (<code>#ede9fe</code>) — painted cleanly underneath the bonds.</li>
+            </ul>
+          </section>
+
+          <section class="bs-section" id="sec-presets">
+            <h3>5 Canonical Journal Presets</h3>
+            <p>
+              Switch between publisher house styles at any time without redrawing. Bond lengths, stroke weights, hash spacing,
+              atom font sizes, and Print Preview column rulers update atomically across the entire scheme.
+            </p>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Preset</th>
+                    <th>Style ID</th>
+                    <th>Bond Length</th>
+                    <th>Line / Wedge</th>
+                    <th>Typography</th>
+                    <th>Column Widths</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>ACS Journal</td>
+                    <td><code>acs_journal_14_4pt</code></td>
+                    <td><code>14.4 pt</code></td>
+                    <td><code>0.60 / 2.00 pt</code></td>
+                    <td>Arimo <code>10.0 pt</code></td>
+                    <td><code>8.25 / 17.78 cm</code></td>
+                  </tr>
+                  <tr>
+                    <td>RSC Journal</td>
+                    <td><code>rsc_journal_12_2pt</code></td>
+                    <td><code>12.2 pt</code></td>
+                    <td><code>0.45 / 1.60 pt</code></td>
+                    <td>Arimo <code>7.5 pt</code></td>
+                    <td><code>8.3 / 17.1 cm</code></td>
+                  </tr>
+                  <tr>
+                    <td>Wiley / Angewandte</td>
+                    <td><code>wiley_angewandte</code></td>
+                    <td><code>14.4 pt</code> (Std <code>17.0</code>)</td>
+                    <td><code>0.60 / 2.00 pt</code></td>
+                    <td>Arimo <code>8.0 pt</code> (Std <code>12.0</code>)</td>
+                    <td><code>8.4 / 17.8 cm</code></td>
+                  </tr>
+                  <tr>
+                    <td>Nature Research</td>
+                    <td><code>nature_research</code></td>
+                    <td><code>12.0 pt</code></td>
+                    <td><code>0.50 / 1.60 pt</code></td>
+                    <td>Arimo <code>7.0 pt</code></td>
+                    <td><code>8.9 / 18.3 cm</code></td>
+                  </tr>
+                  <tr>
+                    <td>Slide Deck 16:9 HD</td>
+                    <td><code>slide_16_9_hd</code></td>
+                    <td><code>24.0 pt</code></td>
+                    <td><code>1.40 / 4.00 pt</code></td>
+                    <td>Inter Bold <code>16.0 pt</code></td>
+                    <td><code>1920 × 1080 px</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </article>
+
+        <!-- ================================================================
+             CHAPTER 4: VECTOR EXPORT & FIGSMITH / ILLUSTRATOR HANDOFF
+             ================================================================ -->
+        <article class="bs-chapter" id="ch-export" data-chapter-num="04">
+          <header class="bs-chapter-head">
+            <div class="bs-chapter-eyebrow">
+              <span class="bs-chapter-num">Chapter 04 · Publishing &amp; Interoperability</span>
+              <span class="bs-read-time">4 min read</span>
+            </div>
+            <h2>Vector Export &amp; FigSmith / Illustrator Handoff</h2>
+            <p class="bs-chapter-lead">
+              Export true vector PDF 1.4, cleanly grouped editable SVG, and crisp 600&nbsp;DPI PNG — every export embeds
+              lossless <code>SceneIR</code> metadata so any figure can be dropped back onto the canvas to re-edit later.
+            </p>
+          </header>
+
+          <section class="bs-section" id="sec-export-formats">
+            <h3>Publication PDF 1.4, Semantic SVG &amp; 600-DPI PNG</h3>
+            <div class="bs-grid-3">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">PDF 1.4 Vector</span>
+                  <span class="bs-card-tag"><kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd></span>
+                </div>
+                <p>
+                  Generated natively in Rust via <code>krilla</code> with subset-embedded <code>OFL-1.1</code> fonts
+                  (Arimo, Inter, STIX Two Math). Zero font-substitution drift on journal submission portals or LaTeX <code>\includegraphics</code>.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Semantic Grouped SVG</span>
+                  <span class="bs-card-tag">FigSmith / AI</span>
+                </div>
+                <p>
+                  Every molecule, reaction arrow, caption, stamp, and callout box is wrapped in clean semantic <code>&lt;g&gt;</code>
+                  layers with crisp strokes — ready for multi-panel layout in <strong>FigSmith</strong>, <strong>Adobe Illustrator</strong>, or Inkscape.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">600-DPI Raster PNG</span>
+                  <span class="bs-card-tag">Print / Slides</span>
+                </div>
+                <p>
+                  Supersampled 600&nbsp;DPI raster output for Word, PowerPoint, Keynote, and graphical abstracts with crisp
+                  hairline bonds and zero anti-aliasing halos.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-roundtrip">
+            <h3>Lossless Round-Trip Metadata (Drop Exported Figures Back to Re-Edit)</h3>
+            <div class="bs-callout">
+              <div class="bs-callout-title">Never Lose Your Source Chemical Drawing Again</div>
+              <p>
+                Every BondSmith PNG, SVG, and PDF 1.4 export embeds the canonical <code>SceneIR</code> JSON payload inside
+                standards-compliant metadata chunks (verified <code>550 / 550</code> across all 5 journal styles). Six months later,
+                drag that exact PNG, SVG, or PDF from your manuscript folder back onto the BondSmith canvas — or copy &amp; paste it
+                from a slide deck — to immediately edit every bond, stereocenter, and reagent label losslessly.
+              </p>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-clipboard-import">
+            <h3>Universal &amp; Office Clipboard Copy, File Import &amp; Smart Paste</h3>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Action</th>
+                    <th>macOS</th>
+                    <th>Windows / Linux</th>
+                    <th>When to Use</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Universal Vector Copy</td>
+                    <td><kbd>⌘</kbd><kbd>C</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>C</kbd></td>
+                    <td>Native lazy PDF 1.4 + SVG + 600-DPI PNG + embedded <code>SceneIR</code> (Keynote, Pages, Illustrator, FigSmith, LaTeX tools).</td>
+                  </tr>
+                  <tr>
+                    <td>MS Office Safe Copy</td>
+                    <td><kbd>⇧</kbd><kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd></td>
+                    <td>SVG-first clipboard profile tuned specifically for Microsoft Word &amp; PowerPoint cross-platform vector crispness.</td>
+                  </tr>
+                  <tr>
+                    <td>Copy Canonical SMILES</td>
+                    <td><kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd></td>
+                    <td>RDKit canonical isomeric SMILES for ELNs, SciFinder/PubChem queries, and Python scripts.</td>
+                  </tr>
+                  <tr>
+                    <td>Copy InChIKey / Text</td>
+                    <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>C</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd></td>
+                    <td>InChI 1.07 InChIKey and chemical context text for database registration.</td>
+                  </tr>
+                  <tr>
+                    <td>Smart Paste</td>
+                    <td><kbd>⌘</kbd><kbd>V</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>V</kbd></td>
+                    <td>Priority-ordered paste: BondSmith <code>SceneIR</code> → SVG / PDF / PNG (embedded <code>SceneIR</code>) → CDXML → V2000/V3000 MOL/SDF → SMILES.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p>
+              <strong>Importing Existing Files:</strong> Drag and drop <code>.mol</code> (V2000/V3000), <code>.sdf</code>,
+              standard XML chemical drawing files (<code>.cdxml</code>), <code>.chemz</code>, or previously exported BondSmith
+              <code>.svg</code> / <code>.pdf</code> / <code>.png</code> files directly onto the canvas to import or migrate existing libraries
+              from legacy proprietary chemical drawing suites without losing stereochemistry.
+            </p>
+          </section>
+        </article>
+
+        <!-- ================================================================
+             CHAPTER 5: 1D BRUKER NMR PROCESSING
+             ================================================================ -->
+        <article class="bs-chapter" id="ch-nmr" data-chapter-num="05">
+          <header class="bs-chapter-head">
+            <div class="bs-chapter-eyebrow">
+              <span class="bs-chapter-num">Chapter 05 · Pure-Rust 1D Spectroscopy</span>
+              <span class="bs-read-time">5 min read</span>
+            </div>
+            <h2>1D Bruker NMR Processing</h2>
+            <p class="bs-chapter-lead">
+              Zero vendor DLLs, 120&nbsp;fps interactive drag-phasing, and verified bit-exact parity across 45 real CC0 BMRB
+              experimental datasets — all driven by a non-destructive BLAKE3-cached <code>f64</code> DSP pipeline.
+            </p>
+          </header>
+
+          <section class="bs-section" id="sec-nmr-import">
+            <h3>Smart Drag-and-Drop Import</h3>
+            <p>
+              Switch to Spectra Mode (<kbd>⌘</kbd><kbd>2</kbd>) and drop almost anything from your spectrometer archive anywhere on the window:
+            </p>
+            <ul>
+              <li><strong>Single experiment folder</strong> (e.g., <code>10/</code> containing <code>fid</code> + <code>acqus</code>).</li>
+              <li><strong>Parent sample directory</strong> containing multiple numbered experiments (<code>10/</code>, <code>11/</code>, <code>12/</code>) — BondSmith discovers every experiment and lists them as 1-click tabs in the Spectra Inspector.</li>
+              <li><strong>Individual file</strong> (<code>fid</code>, <code>acqus</code>, or <code>pdata/1/1r</code>) — BondSmith automatically resolves the parent experiment folder.</li>
+              <li><strong><code>.zip</code> archive</strong> straight from a core-facility NMR server or ELN attachment — extracted and parsed safely without manual unzipping.</li>
+            </ul>
+            <p>
+              Under the hood, BondSmith reads <code>DTYPA 0/1/2</code> (32-bit int, 64-bit float, 64-bit int), mixed endianness,
+              <code>DSPFVS 10–13</code> digital filters, and modern Bruker <code>baseopt</code> (<code>DIGMOD=3</code>) acquisitions with an
+              automatic impulse-location guard so already-shifted FIDs are never double-shifted.
+            </p>
+          </section>
+
+          <section class="bs-section" id="sec-nmr-controls">
+            <h3>Interactive Phasing, Baseline, Referencing &amp; Navigation</h3>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Processing Step</th>
+                    <th>Key</th>
+                    <th>How It Works</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Interactive Phase HUD</td>
+                    <td><kbd>p</kbd></td>
+                    <td>Drag vertically for zero-order phase (<code>PH0</code>); right-drag or <kbd>⌥</kbd>/<kbd>Alt</kbd>-drag for first-order phase (<code>PH1</code>) around the pivot marker. Runs in <code>0.55 ms</code> on 256K points via fused <code>NMR1</code> binary envelopes.</td>
+                  </tr>
+                  <tr>
+                    <td>Automatic Phase Correction</td>
+                    <td><kbd>⇧</kbd><kbd>P</kbd></td>
+                    <td>Runs high-pass ACME entropy minimization for <code>1H</code>/<code>13C</code> or symmetric polarity-aware phasing for <code>DEPT-135</code> (preserving negative <code>CH₂</code> signals cleanly).</td>
+                  </tr>
+                  <tr>
+                    <td>Baseline Correction HUD</td>
+                    <td><kbd>b</kbd></td>
+                    <td>Toggles pentadiagonal <code>O(N)</code> <code>arPLS</code> baseline subtraction (<code>10.7 ms</code> on 64K points; tunable <code>log₁₀ λ</code>) with symmetric DEPT-135 mode so inverted peaks are never clipped.</td>
+                  </tr>
+                  <tr>
+                    <td>Solvent Lock-Referencing</td>
+                    <td><kbd>l</kbd></td>
+                    <td>Reads the deuterated solvent from <code>acqus</code> and locks the residual multiplet (e.g., 1:1:1 <code>CDCl₃</code> <code>13C</code> triplet, 1:2:3:2:1 <code>DMSO-d₆</code> quintet) against Fulmer (2010) tables to <code>≤ 0.00006 ppm</code>.</td>
+                  </tr>
+                  <tr>
+                    <td>Manual / Graphical Ref</td>
+                    <td><kbd>r</kbd></td>
+                    <td>Click any reference peak (TMS <code>0.00 ppm</code>, residual solvent, or internal standard) and type its exact chemical shift to re-reference the ppm axis.</td>
+                  </tr>
+                  <tr>
+                    <td>Auto-Pick Multiplets &amp; Integrate</td>
+                    <td><kbd>m</kbd> / <kbd>i</kbd></td>
+                    <td><kbd>m</kbd> auto-picks peaks, integrals, and first-order multiplets with <code>J</code> couplings; <kbd>i</kbd> arms drag-integration across any signal region.</td>
+                  </tr>
+                  <tr>
+                    <td>Zoom &amp; Vertical Scaling</td>
+                    <td><kbd>z</kbd> / <kbd>⇧</kbd><kbd>Z</kbd> / <kbd>f</kbd> / <kbd>h</kbd></td>
+                    <td><kbd>z</kbd> box zoom (drag across a ppm region), <kbd>⇧</kbd><kbd>Z</kbd> zoom out, <kbd>f</kbd> full spectrum, <kbd>h</kbd> fit height, <kbd>c</kbd> toggle crosshair, scroll wheel or <kbd>+</kbd>/<kbd>-</kbd> for vertical intensity scaling, <kbd>Esc</kbd> pointer tool.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-nmr-parity">
+            <h3>Verified Parity Against Real CC0 BMRB Experimental Datasets</h3>
+            <p>
+              BondSmith's DSP engine is continuously validated against <strong>45 real CC0 Biological Magnetic Resonance Data Bank (BMRB)</strong>
+              Bruker 1D datasets spanning <code>1H</code>, <code>13C</code>, and <code>DEPT</code> experiments (both <code>i32</code> and <code>f64</code>,
+              legacy DSP and <code>baseopt</code>): <code>45 / 45</code> bit-exact FID parsing, Pearson <code>r = 1.0000000</code> against processed
+              <code>1r</code> spectra, and relative <code>L₂ ≤ 2.66 × 10⁻¹³</code> against <code>nmrglue</code>. Four CC0 BMRB datasets ship right inside
+              the Spectra Inspector so you can test phasing, baseline, and solvent referencing offline in seconds.
+            </p>
+            <figure class="bs-figure">
+              <img
+                src="./assets/verification-benchmarks.png"
+                alt="BondSmith empirical verification benchmarks across 6,589 PubChem molecules, 45 real CC0 BMRB Bruker 1D NMR datasets, and sub-millisecond macOS arm64 release latencies"
+                loading="lazy"
+              />
+              <figcaption>
+                <strong>Empirical Verification Suite:</strong> (Left) <code>6,589 / 6,589</code> PubChem molecules exact chemistry &amp;
+                zero ink overlaps. (Center) <code>45 / 45</code> real CC0 BMRB Bruker 1D datasets (e.g., <code>bmse000427</code> 1H,
+                <code>r = 1.0000000</code> vs <code>1r</code>, relative <code>L₂ &lt; 10⁻¹²</code> vs <code>nmrglue</code>; BMRB CC0).
+                (Right) Median macOS arm64 release timings (<code>0.12 ms</code> ACS layout, <code>0.32 ms</code> 64K FFT, <code>0.55 ms</code> 256K drag-phase).
+              </figcaption>
+            </figure>
+          </section>
+        </article>
+
+        <!-- ================================================================
+             CHAPTER 6: STRUCTURE–SPECTRUM ASSIGNMENT & EXPERIMENTAL DRAFTING
+             ================================================================ -->
+        <article class="bs-chapter" id="ch-assign" data-chapter-num="06">
+          <header class="bs-chapter-head">
+            <div class="bs-chapter-eyebrow">
+              <span class="bs-chapter-num">Chapter 06 · Characterization &amp; SI</span>
+              <span class="bs-read-time">5 min read</span>
+            </div>
+            <h2>Structure–Spectrum Assignment &amp; Experimental Drafting</h2>
+            <p class="bs-chapter-lead">
+              Go from raw Bruker FID to publication-ready Supporting Information: pick peaks, integrate &amp; calibrate,
+              analyze first-order multiplets to <code>0.1 Hz</code>, link signals directly to atoms, and copy formatted ACS,
+              Nature, or RSC characterization paragraphs in one click.
+            </p>
+          </header>
+
+          <section class="bs-section" id="sec-peaks-integrals">
+            <h3>Peak Picking, Integration &amp; First-Order Multiplet Analysis</h3>
+            <ol class="bs-steps">
+              <li class="bs-step">
+                <span class="bs-step-num">1</span>
+                <div>
+                  <div class="bs-step-title">Auto-Pick Peaks &amp; Multiplets (<kbd>m</kbd>)</div>
+                  <div class="bs-step-body">
+                    Press <kbd>m</kbd> in Spectra Mode (or click <strong>Auto-Pick Multiplets</strong>) to threshold-pick signal
+                    apices, integrate clusters, and classify first-order multiplets automatically. Residual solvent and water
+                    peaks (Fulmer 2010) are flagged cleanly so they don't pollute your characterization list.
+                  </div>
+                </div>
+              </li>
+              <li class="bs-step">
+                <span class="bs-step-num">2</span>
+                <div>
+                  <div class="bs-step-title">Integration &amp; Proton Calibration (<kbd>i</kbd>)</div>
+                  <div class="bs-step-body">
+                    Press <kbd>i</kbd> and drag across any peak cluster to draw a baseline-corrected integral region. Click an
+                    integral badge (for example, a known <code>3H</code> methyl singlet) to calibrate all other relative integrals
+                    across the spectrum automatically.
+                  </div>
+                </div>
+              </li>
+              <li class="bs-step">
+                <span class="bs-step-num">3</span>
+                <div>
+                  <div class="bs-step-title">First-Order Splitting &amp; J-Coupling Analysis</div>
+                  <div class="bs-step-body">
+                    Auto-picked multiplets (<kbd>m</kbd>) classify first-order splitting patterns (<code>s</code>, <code>d</code>,
+                    <code>t</code>, <code>q</code>, <code>p</code>, <code>dd</code>, <code>dt</code>, <code>td</code>, <code>m</code>)
+                    with coupling constants reported to <code>0.1 Hz</code> (calculated directly from spectrometer frequency
+                    <code>SFO1</code> in <code>acqus</code>).
+                  </div>
+                </div>
+              </li>
+            </ol>
+          </section>
+
+          <section class="bs-section" id="sec-assign-split">
+            <h3>Bidirectional <code>⌘3 Assign</code> Split View</h3>
+            <p>
+              Press <kbd>⌘</kbd><kbd>3</kbd> (<kbd>Ctrl</kbd>+<kbd>3</kbd>) to open the unified structure–spectrum workspace.
+              Assignments are stored in <code>assignments.json</code> inside your <code>.chemz</code> package using stable,
+              JS-safe prefixed <code>ChemTargetId</code> identifiers:
+            </p>
+            <ul>
+              <li><strong><code>HeavyAtom(a_101)</code>:</strong> Direct <code>¹³C</code>, <code>¹⁹F</code>, or <code>³¹P</code> nucleus assignments.</li>
+              <li><strong><code>AttachedHydrogens(a_113, All)</code>:</strong> Chemically equivalent protons attached to a carbon or heteroatom (e.g., <code>OAc –CH₃</code>, <code>s, 3H</code>), plus prochiral/diastereotopic slots when resolved.</li>
+              <li><strong><code>SuperatomSubAtom</code>:</strong> Sub-sites inside contracted protecting groups (such as <code>Boc</code> <em>t</em>-Bu vs carbamate NH) that stay intact even if you expand or contract the superatom.</li>
+            </ul>
+            <p>
+              Click a multiplet chip or band on the right spectrum to arm it, then click its matching atom on the left structure
+              (<kbd>⌥</kbd>-click cycles <code>All</code> / <code>ProR</code> / <code>ProS</code>) to link them bidirectionally:
+              hovering an atom highlights its resonance on the spectrum, and hovering a multiplet highlights its atom on the structure.
+            </p>
+          </section>
+
+          <section class="bs-section" id="sec-exp-drafting">
+            <h3>1-Click ACS / Nature / RSC Experimental Paragraphs &amp; Spectrum Export</h3>
+            <p>
+              Once peaks, integrals, and multiplets are verified, generate a copy-ready Experimental Section paragraph combining
+              your NMR data with exact CODATA/AME2020 calculated HRMS adducts (<code>[M+H]⁺</code>, <code>[M+Na]⁺</code>,
+              <code>[M−H]⁻</code> to 4 decimal places) — formatted in <strong>ACS</strong>, <strong>Nature</strong>, or
+              <strong>RSC</strong> house style, alongside publication SVG or PDF 1.4 spectrum plots for your Supporting Information.
+            </p>
+            <div class="bs-code-box">
+              <div class="bs-code-head">
+                <span>Example ACS House-Style Characterization Output (1-Click Copyable)</span>
+                <button type="button" class="bs-copy-btn">Copy</button>
+              </div>
+              <pre class="bs-code-pre"><code>2-Acetoxybenzoic acid (1): 1H NMR (500 MHz, CDCl3) δ 8.10 (dd, J = 7.9, 1.7 Hz, 1H), 7.60 (ddd, J = 8.1, 7.4, 1.7 Hz, 1H), 7.34 (td, J = 7.6, 1.2 Hz, 1H), 7.13 (dd, J = 8.1, 1.2 Hz, 1H), 2.35 (s, 3H). HRMS (ESI-TOF) m/z: [M + Na]+ Calcd for C9H8NaO4 203.0315; Found 203.0318.</code></pre>
+            </div>
+            <div class="bs-callout warn">
+              <div class="bs-callout-title">Scientific Integrity Note on Shift-Window Checks</div>
+              <p>
+                Automated structure–spectrum consistency checks in BondSmith use transparent heuristic literature shift windows
+                (paired with Fulmer 2010 residual solvent tables) to flag gross mismatches and common solvent impurities.
+                They are <strong>not</strong> quantum-chemical DFT shift predictions — always verify stereochemistry and
+                closely spaced isomers with 2D NMR or authentic standards.
+              </p>
+            </div>
+          </section>
+        </article>
+
+        <!-- ================================================================
+             CHAPTER 7: BYO AI ASSISTANT & BONDSMITH-MCP SETUP
+             ================================================================ -->
+        <article class="bs-chapter" id="ch-ai-mcp" data-chapter-num="07">
+          <header class="bs-chapter-head">
+            <div class="bs-chapter-eyebrow">
+              <span class="bs-chapter-num">Chapter 07 · Local AI &amp; Model Context Protocol</span>
+              <span class="bs-read-time">6 min read</span>
+            </div>
+            <h2>BYO AI Assistant &amp; <code>bondsmith-mcp</code> Setup</h2>
+            <p class="bs-chapter-lead">
+              Open the optional AI Assistant &amp; MCP Hub with <kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd>. Use your existing
+              Claude, ChatGPT/Codex, or Gemini subscription with zero extra API billing, run 100% offline via Ollama/LM Studio,
+              or connect external coding &amp; chat clients straight to your live BondSmith canvas over MCP.
+            </p>
+          </header>
+
+          <section class="bs-section" id="sec-byo-providers">
+            <h3>Three Ways to Power the In-App AI Drawer (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd>)</h3>
+            <div class="bs-grid-3">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Subscription CLIs</span>
+                  <span class="bs-card-tag">$0 Extra API</span>
+                </div>
+                <p>
+                  Reuse an existing <strong>Claude Code CLI</strong> (<code>claude</code>), <strong>OpenAI Codex CLI</strong>
+                  (<code>codex</code>), or <strong>Gemini CLI</strong> (<code>gemini</code>) login directly — no separate API
+                  credit card required.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">100% Offline Local</span>
+                  <span class="bs-card-tag">Air-Gapped</span>
+                </div>
+                <p>
+                  Point to <strong>Ollama</strong> (<code>http://127.0.0.1:11434</code>, e.g., <code>qwen2.5:14b</code>) or
+                  <strong>LM Studio / vLLM</strong> via the OpenAI-compatible loopback URL. Zero bytes leave your workstation.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Direct HTTPS API Keys</span>
+                  <span class="bs-card-tag">0600 Local</span>
+                </div>
+                <p>
+                  Connect directly to <strong>Anthropic</strong>, <strong>OpenAI / OpenRouter / custom</strong>, or
+                  <strong>Google Gemini</strong>. Keys are stored only in your OS config folder with <code>0600</code> permissions,
+                  redacted in UI/logs, and never written to <code>.chemz</code> files.
+                </p>
+              </div>
+            </div>
+            <p>
+              Every AI mutation on your canvas pushes a single atomic entry onto BondSmith's undo stack — press
+              <kbd>⌘</kbd><kbd>Z</kbd> (or click <em>Undo AI Edit</em> in the drawer) to revert cleanly at any time.
+            </p>
+          </section>
+
+          <section class="bs-section" id="sec-mcp-clients">
+            <h3>1-Click <code>bondsmith-mcp</code> Setup for 7 External Clients</h3>
+            <p>
+              BondSmith bundles a standards-compliant stdio MCP server (<code>bondsmith-mcp</code>, protocol
+              <code>2025-03-26</code> &amp; <code>2024-11-05</code>). Open <kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd> → <strong>MCP</strong>
+              for 1-click atomic config installation (automatically backs up existing configs to <code>.bak</code> before merging
+              <code>mcpServers.bondsmith</code>) or copy the snippet for your client below:
+            </p>
+
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>MCP Client</th>
+                    <th>Config Path</th>
+                    <th>Format</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Claude Desktop</td>
+                    <td><code>~/Library/Application Support/Claude/claude_desktop_config.json</code> (macOS) · <code>%APPDATA%\Claude\claude_desktop_config.json</code> (Win)</td>
+                    <td>JSON (1-click merge)</td>
+                  </tr>
+                  <tr>
+                    <td>Claude Code CLI</td>
+                    <td><code>claude mcp add bondsmith -- /path/to/bondsmith-mcp</code></td>
+                    <td>Shell CLI</td>
+                  </tr>
+                  <tr>
+                    <td>Cursor</td>
+                    <td><code>~/.cursor/mcp.json</code></td>
+                    <td>JSON (1-click merge)</td>
+                  </tr>
+                  <tr>
+                    <td>OpenAI Codex CLI</td>
+                    <td><code>~/.codex/config.toml</code></td>
+                    <td>TOML</td>
+                  </tr>
+                  <tr>
+                    <td>Gemini CLI</td>
+                    <td><code>~/.gemini/settings.json</code></td>
+                    <td>JSON</td>
+                  </tr>
+                  <tr>
+                    <td>VS Code</td>
+                    <td><code>.vscode/mcp.json</code></td>
+                    <td>JSON (<code>servers</code>)</td>
+                  </tr>
+                  <tr>
+                    <td>Windsurf</td>
+                    <td><code>~/.codeium/windsurf/mcp_config.json</code></td>
+                    <td>JSON</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="bs-code-box">
+              <div class="bs-code-head">
+                <span>Standard MCP JSON (Claude Desktop · Cursor · Gemini CLI · Windsurf)</span>
+                <button type="button" class="bs-copy-btn">Copy</button>
+              </div>
+              <pre class="bs-code-pre"><code>{
+  "mcpServers": {
+    "bondsmith": {
+      "command": "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp",
+      "args": []
+    }
+  }
+}</code></pre>
+            </div>
+
+            <div class="bs-code-box">
+              <div class="bs-code-head">
+                <span>Claude Code CLI &amp; OpenAI Codex CLI (TOML)</span>
+                <button type="button" class="bs-copy-btn">Copy</button>
+              </div>
+              <pre class="bs-code-pre"><code># Claude Code CLI
+claude mcp add bondsmith -- /Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp
+
+# OpenAI Codex CLI (~/.codex/config.toml)
+[mcp_servers.bondsmith]
+command = "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp"
+args = []</code></pre>
+            </div>
+
+            <div class="bs-code-box">
+              <div class="bs-code-head">
+                <span>VS Code (.vscode/mcp.json)</span>
+                <button type="button" class="bs-copy-btn">Copy</button>
+              </div>
+              <pre class="bs-code-pre"><code>{
+  "servers": {
+    "bondsmith": {
+      "type": "stdio",
+      "command": "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp",
+      "args": []
+    }
+  }
+}</code></pre>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-live-bridge">
+            <h3>Live Canvas Sync &amp; Complete MCP Tool Reference (11 Tools)</h3>
+            <p>
+              Enable <strong>Live Canvas Sync</strong> in the MCP Hub (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd> → MCP). BondSmith
+              opens a strictly loopback-only HTTP bridge with a per-session bearer token and live-PID verification
+              (<code>live-bridge.json</code>), so when Claude Desktop, Codex, or Cursor calls <code>add_molecule_to_canvas</code>
+              or <code>build_reaction_scheme</code>, the reaction appears live in your open BondSmith window. All 11 built-in MCP tools:
+            </p>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>MCP Tool</th>
+                    <th>What It Does</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>analyze_molecule</code></td>
+                    <td>Parses SMILES or V2000/V3000 Molblock via RDKit + InChI 1.07 → canonical SMILES, InChI, InChIKey, Hill formula, exact &amp; average mass, ESI HRMS adducts (<code>[M+H]+</code>, <code>[M+Na]+</code>, <code>[M-H]-</code>), rings &amp; stereocenters.</td>
+                  </tr>
+                  <tr>
+                    <td><code>add_molecule_to_canvas</code></td>
+                    <td>Generates a clean RDKit CoordGen 2D layout from SMILES and places it onto the active canvas without overlapping existing structures.</td>
+                  </tr>
+                  <tr>
+                    <td><code>build_reaction_scheme</code></td>
+                    <td>Compiles a declarative multi-panel reaction scheme (SMILES, 8 arrow styles including fishhook radical arrows with rich-text conditions, stamps, badges, ring fills, callout boxes, header bars) into an auto-spaced, zero-overlap SceneGraph.</td>
+                  </tr>
+                  <tr>
+                    <td><code>style_and_annotate_scene</code></td>
+                    <td>Highlights atoms/bonds by index or element, attaches circular badges, shades rings, adds captions/arrows/stamps/callouts, switches journal preset, or aligns molecules.</td>
+                  </tr>
+                  <tr>
+                    <td><code>export_publication_figure</code></td>
+                    <td>Exports the active canvas or a <code>.chem</code>/<code>.chemz</code> file to publication SVG, PDF 1.4, or 600-DPI PNG with embedded round-trip metadata.</td>
+                  </tr>
+                  <tr>
+                    <td><code>process_bruker_1d_nmr</code></td>
+                    <td>Runs pure-Rust Bruker 1D processing (digital filter guard, FFT, auto-phase, <code>arPLS</code> baseline, Fulmer solvent referencing) and returns diagnostics, SNR, and picked peaks (with DEPT-135 sign).</td>
+                  </tr>
+                  <tr>
+                    <td><code>check_nmr_structure_consistency</code></td>
+                    <td>Runs a transparent heuristic shift-window consistency check between a proposed SMILES and observed <code>1H</code>/<code>13C</code> peaks or a Bruker folder, cross-checking Fulmer (2010) residual solvent/water signals.</td>
+                  </tr>
+                  <tr>
+                    <td><code>draft_experimental_section</code></td>
+                    <td>Generates a copy-ready ACS, RSC, or Nature Experimental Section NMR + calculated HRMS characterization paragraph.</td>
+                  </tr>
+                  <tr>
+                    <td><code>inspect_study</code></td>
+                    <td>Inspects a <code>.chemz</code> archive, <code>.chem/</code> directory, or the active session — listing compounds, formulas, InChIKeys, and attached NMR spectra.</td>
+                  </tr>
+                  <tr>
+                    <td><code>lookup_reagent</code></td>
+                    <td>Resolves common synthetic reagents, catalysts, ligands, and protecting-group abbreviations into canonical formulas, SMILES, and reaction metadata offline.</td>
+                  </tr>
+                  <tr>
+                    <td><code>validate_structure</code></td>
+                    <td>Runs deterministic chemical structure linting (valence, formal charge, stereochemical wedges, aromaticity, and 2D geometry) on the active canvas or a supplied SMILES/SceneIR and returns structured warnings with atom/bond anchors and auto-fix hints.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p>
+              <strong>Built-in MCP Resources &amp; Prompts:</strong> Clients can also read
+              <code>bondsmith://styles</code>, <code>bondsmith://solvents/fulmer</code>, and <code>bondsmith://active-study</code>,
+              or invoke guided prompts <code>draft_reaction_scheme</code>, <code>verify_nmr_against_structure</code>, and
+              <code>write_experimental_section</code>.
+            </p>
+          </section>
+        </article>
+
+        <!-- ================================================================
+             CHAPTER 8: COMPLETE SHORTCUTS, 1-PAGE CHEAT SHEET & FAQ
+             ================================================================ -->
+        <article class="bs-chapter" id="ch-reference" data-chapter-num="08">
+          <header class="bs-chapter-head">
+            <div class="bs-chapter-eyebrow">
+              <span class="bs-chapter-num">Chapter 08 · Quick Reference &amp; Security</span>
+              <span class="bs-read-time">5 min read</span>
+            </div>
+            <h2>Complete Shortcut Reference, 1-Page Lab Cheat Sheet &amp; FAQ</h2>
+            <p class="bs-chapter-lead">
+              Every macOS and Windows/Linux keyboard chord in one searchable reference, a compact 1-page printable lab sheet,
+              privacy guarantees, and quick fixes for common setup questions.
+            </p>
+          </header>
+
+          <section class="bs-section" id="sec-shortcuts-full">
+            <h3>Complete macOS &amp; Windows/Linux Shortcut Reference</h3>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Scope</th>
+                    <th>Action</th>
+                    <th>macOS</th>
+                    <th>Windows / Linux</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Global</td>
+                    <td>Switch Mode: Draw / Spectra / Assign</td>
+                    <td><kbd>⌘</kbd><kbd>1</kbd> / <kbd>⌘</kbd><kbd>2</kbd> / <kbd>⌘</kbd><kbd>3</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Fuzzy Command Palette</td>
+                    <td><kbd>⌘</kbd><kbd>K</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>K</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>AI Assistant &amp; MCP Hub</td>
+                    <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Publication Print Preview Lock</td>
+                    <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>P</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Toggle Dark / Light Appearance</td>
+                    <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>D</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Toggle Inspector / Study Tree</td>
+                    <td><kbd>⌘</kbd><kbd>\</kbd> · <kbd>⇧</kbd><kbd>⌘</kbd><kbd>B</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>\</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>New / Open / Save / Save As</td>
+                    <td><kbd>⌘</kbd><kbd>N</kbd> · <kbd>⌘</kbd><kbd>O</kbd> · <kbd>⌘</kbd><kbd>S</kbd> · <kbd>⇧</kbd><kbd>⌘</kbd><kbd>S</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>N</kbd> · <kbd>O</kbd> · <kbd>S</kbd> · <kbd>Shift</kbd>+<kbd>S</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Export Options (SVG / PDF / PNG)…</td>
+                    <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Zoom In / Zoom Out / Fit All / 100%</td>
+                    <td><kbd>⌘</kbd><kbd>=</kbd> · <kbd>⌘</kbd><kbd>−</kbd> · <kbd>⌘</kbd><kbd>0</kbd> · <kbd>⌥</kbd><kbd>⌘</kbd><kbd>0</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>=</kbd> · <kbd>−</kbd> · <kbd>0</kbd> · <kbd>Alt</kbd>+<kbd>0</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Open BondSmith Guide Book</td>
+                    <td><kbd>?</kbd></td>
+                    <td><kbd>?</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Universal Vector Copy / MS Office Copy</td>
+                    <td><kbd>⌘</kbd><kbd>C</kbd> · <kbd>⇧</kbd><kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>C</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Copy SMILES / Copy InChIKey</td>
+                    <td><kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd> · <kbd>⇧</kbd><kbd>⌘</kbd><kbd>C</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
+                    <td>Smart Paste / Undo / Redo</td>
+                    <td><kbd>⌘</kbd><kbd>V</kbd> · <kbd>⌘</kbd><kbd>Z</kbd> · <kbd>⇧</kbd><kbd>⌘</kbd><kbd>Z</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>V</kbd> · <kbd>Ctrl</kbd>+<kbd>Z</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Draw</td>
+                    <td>Select &amp; Pan / Lasso / Select All</td>
+                    <td><kbd>Space</kbd> · <kbd>⇧</kbd><kbd>Space</kbd> · <kbd>⌘</kbd><kbd>A</kbd></td>
+                    <td><kbd>Space</kbd> · <kbd>Shift</kbd>+<kbd>Space</kbd> · <kbd>Ctrl</kbd>+<kbd>A</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Draw</td>
+                    <td>Bond / Chain / Solid &amp; Hashed Wedge</td>
+                    <td><kbd>X</kbd> · <kbd>⇧</kbd><kbd>X</kbd> · <kbd>W</kbd> · <kbd>⇧</kbd><kbd>W</kbd></td>
+                    <td><kbd>X</kbd> · <kbd>Shift</kbd>+<kbd>X</kbd> · <kbd>W</kbd> · <kbd>Shift</kbd>+<kbd>W</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Draw</td>
+                    <td>Benzene / Cyclohexane / Text / Eraser</td>
+                    <td><kbd>J</kbd> · <kbd>⇧</kbd><kbd>J</kbd> · <kbd>T</kbd> · <kbd>G</kbd></td>
+                    <td><kbd>J</kbd> · <kbd>Shift</kbd>+<kbd>J</kbd> · <kbd>T</kbd> · <kbd>G</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Draw</td>
+                    <td>Reaction Arrows / Stamps / Frames</td>
+                    <td><kbd>E</kbd> · <kbd>⇧</kbd><kbd>E</kbd> · <kbd>⇧</kbd><kbd>T</kbd></td>
+                    <td><kbd>E</kbd> · <kbd>Shift</kbd>+<kbd>E</kbd> · <kbd>Shift</kbd>+<kbd>T</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Draw</td>
+                    <td>Clean Up 2D (CoordGen) / Duplicate</td>
+                    <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>K</kbd> · <kbd>⌘</kbd><kbd>D</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> · <kbd>Ctrl</kbd>+<kbd>D</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Draw</td>
+                    <td>Flip Horizontal / Flip Vertical / Clear</td>
+                    <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>H</kbd> · <kbd>⇧</kbd><kbd>⌘</kbd><kbd>V</kbd> · <kbd>⌥</kbd><kbd>⌘</kbd><kbd>⌫</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> · <kbd>V</kbd> · <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Bksp</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Draw</td>
+                    <td>Zoom to Fit Selection</td>
+                    <td><kbd>⇧</kbd><kbd>1</kbd></td>
+                    <td><kbd>Shift</kbd>+<kbd>1</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Spectra</td>
+                    <td>Box Zoom / Zoom Out / Full / Fit Height</td>
+                    <td><kbd>z</kbd> · <kbd>⇧</kbd><kbd>Z</kbd> · <kbd>f</kbd> · <kbd>h</kbd></td>
+                    <td><kbd>z</kbd> · <kbd>Shift</kbd>+<kbd>Z</kbd> · <kbd>f</kbd> · <kbd>h</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Spectra</td>
+                    <td>Phase HUD / Auto-Phase / Baseline HUD</td>
+                    <td><kbd>p</kbd> · <kbd>⇧</kbd><kbd>P</kbd> · <kbd>b</kbd></td>
+                    <td><kbd>p</kbd> · <kbd>Shift</kbd>+<kbd>P</kbd> · <kbd>b</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Spectra</td>
+                    <td>Solvent Lock-Ref / Manual Ref / Crosshair</td>
+                    <td><kbd>l</kbd> · <kbd>r</kbd> · <kbd>c</kbd></td>
+                    <td><kbd>l</kbd> · <kbd>r</kbd> · <kbd>c</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Spectra</td>
+                    <td>Auto-Pick Multiplets / Integrate Region</td>
+                    <td><kbd>m</kbd> · <kbd>i</kbd></td>
+                    <td><kbd>m</kbd> · <kbd>i</kbd></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- 1-PAGE PRINTABLE LAB CHEAT SHEET -->
+          <section class="bs-section" id="sec-cheatsheet">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px" class="no-print">
+              <h3 style="margin:0">1-Page Printable Lab Cheat Sheet</h3>
+              <button type="button" class="bs-btn primary" data-action="print-cheatsheet">
+                Print 1-Page Cheat Sheet ⎙
+              </button>
+            </div>
+            <p class="no-print">
+              Designed to print cleanly onto a single US Letter or A4 page for taping above a fume hood or NMR console.
+              Click <strong>Print 1-Page Cheat Sheet</strong> to print only the card below.
+            </p>
+
+            <div class="bs-cheatsheet" id="lab-cheat-sheet">
+              <div class="bs-cheatsheet-head">
+                <div class="bs-cheatsheet-title">
+                  <img src="./assets/bondsmith-icon.svg" alt="BondSmith" width="24" height="24" />
+                  <div>
+                    <h4>BondSmith Lab Cheat Sheet</h4>
+                    <div class="bs-cheatsheet-sub">Mod = ⌘ (macOS) / Ctrl (Win·Linux) · MIT Open Source · Offline Studio</div>
+                  </div>
+                </div>
+                <div class="bs-cheatsheet-sub">
+                  Draw <kbd>⌘1</kbd> · Spectra <kbd>⌘2</kbd> · Assign <kbd>⌘3</kbd> · Palette <kbd>⌘K</kbd> · Guide <kbd>?</kbd>
+                </div>
+              </div>
+
+              <div class="bs-cheat-grid">
+                <div class="bs-cheat-box">
+                  <h5>Hover Atom (Point &amp; Press)</h5>
+                  <ul class="bs-cheat-list">
+                    <li><span>Elements C N O S P F</span><span><kbd>C</kbd><kbd>N</kbd><kbd>O</kbd><kbd>S</kbd><kbd>P</kbd><kbd>F</kbd></span></li>
+                    <li><span>Cl / Br / I / H / D / K</span><span><kbd>l</kbd><kbd>b</kbd><kbd>I</kbd><kbd>H</kbd><kbd>D</kbd><kbd>K</kbd></span></li>
+                    <li><span>Me / Et / Ph / TMS / Boc</span><span><kbd>m</kbd><kbd>e</kbd><kbd>a</kbd><kbd>t</kbd><kbd>y</kbd></span></li>
+                    <li><span>n-Bu / Ac / CH₂OH / NH₂ / COOH</span><span><kbd>1</kbd><kbd>2</kbd><kbd>7</kbd><kbd>8</kbd><kbd>9</kbd></span></li>
+                    <li><span>Sprout 3–6 Membered Ring</span><span><kbd>3</kbd>–<kbd>6</kbd></span></li>
+                    <li><span>Generic R / X / Q</span><span><kbd>r</kbd><kbd>x</kbd><kbd>q</kbd></span></li>
+                    <li><span>Formal Charge +1 / −1</span><span><kbd>+</kbd> / <kbd>-</kbd></span></li>
+                    <li><span>Inline Label (OH, NHBoc…)</span><span><kbd>Enter</kbd></span></li>
+                  </ul>
+                </div>
+
+                <div class="bs-cheat-box">
+                  <h5>Hover Bond (Point &amp; Press)</h5>
+                  <ul class="bs-cheat-list">
+                    <li><span>Single / Double / Triple / Quad</span><span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>⇧4</kbd></span></li>
+                    <li><span>Solid / Hashed Wedge (flip)</span><span><kbd>w</kbd> / <kbd>h</kbd></span></li>
+                    <li><span>Bold / Dashed / Wavy / Front</span><span><kbd>b</kbd><kbd>d</kbd><kbd>y</kbd><kbd>f</kbd></span></li>
+                    <li><span>Double Offset Left / Ctr / Right</span><span><kbd>l</kbd><kbd>c</kbd><kbd>r</kbd></span></li>
+                    <li><span>Fuse Benzene / Cyclopentadiene</span><span><kbd>a</kbd> / <kbd>z</kbd></span></li>
+                    <li><span>Fuse 3-Ring / 4–8-Ring</span><span><kbd>⇧3</kbd> / <kbd>4</kbd>–<kbd>8</kbd></span></li>
+                    <li><span>Delete Hovered Atom / Bond</span><span><kbd>⌫</kbd></span></li>
+                  </ul>
+                </div>
+
+                <div class="bs-cheat-box">
+                  <h5>Draw Tools &amp; Schemes</h5>
+                  <ul class="bs-cheat-list">
+                    <li><span>Select / Hold+Drag Pan / Lasso</span><span><kbd>Space</kbd> / <kbd>⇧Space</kbd></span></li>
+                    <li><span>Bond / Chain / Solid &amp; Hash</span><span><kbd>X</kbd> / <kbd>⇧X</kbd> / <kbd>W</kbd> / <kbd>⇧W</kbd></span></li>
+                    <li><span>Benzene / Cyclohexane / Eraser</span><span><kbd>J</kbd> / <kbd>⇧J</kbd> / <kbd>G</kbd></span></li>
+                    <li><span>Text / Arrows / Stamps / Frames</span><span><kbd>T</kbd> / <kbd>E</kbd> / <kbd>⇧E</kbd> / <kbd>⇧T</kbd></span></li>
+                    <li><span>Clean Up 2D (CoordGen)</span><span><kbd>⇧⌘K</kbd></span></li>
+                    <li><span>Duplicate / Option-Drag</span><span><kbd>⌘D</kbd> / <kbd>⌥-drag</kbd></span></li>
+                    <li><span>Flip H / Flip V / Select All</span><span><kbd>⇧⌘H</kbd><kbd>⇧⌘V</kbd><kbd>⌘A</kbd></span></li>
+                    <li><span>Zoom In / Out / Fit / 100% / Sel.</span><span><kbd>⌘=</kbd><kbd>⌘−</kbd><kbd>⌘0</kbd><kbd>⌥⌘0</kbd><kbd>⇧1</kbd></span></li>
+                    <li><span>Print Preview Lock / Dark Mode</span><span><kbd>⇧⌘P</kbd> / <kbd>⇧⌘D</kbd></span></li>
+                  </ul>
+                </div>
+
+                <div class="bs-cheat-box">
+                  <h5>1D Bruker NMR (<kbd>⌘2</kbd>)</h5>
+                  <ul class="bs-cheat-list">
+                    <li><span>Box Zoom / Zoom Out</span><span><kbd>z</kbd> / <kbd>⇧Z</kbd></span></li>
+                    <li><span>Full Spectrum / Fit Height</span><span><kbd>f</kbd> / <kbd>h</kbd></span></li>
+                    <li><span>Phase HUD (drag PH0 / ⌥ PH1)</span><span><kbd>p</kbd></span></li>
+                    <li><span>Auto-Phase (ACME / DEPT-135)</span><span><kbd>⇧P</kbd></span></li>
+                    <li><span>Baseline HUD (arPLS)</span><span><kbd>b</kbd></span></li>
+                    <li><span>Solvent Lock-Ref (Fulmer)</span><span><kbd>l</kbd></span></li>
+                    <li><span>Manual Ref / Crosshair</span><span><kbd>r</kbd> / <kbd>c</kbd></span></li>
+                    <li><span>Auto-Pick Multiplets / Integrate</span><span><kbd>m</kbd> / <kbd>i</kbd></span></li>
+                  </ul>
+                </div>
+
+                <div class="bs-cheat-box">
+                  <h5>Clipboard &amp; Export</h5>
+                  <ul class="bs-cheat-list">
+                    <li><span>Universal Vector Copy</span><span><kbd>⌘C</kbd></span></li>
+                    <li><span>MS Office Safe SVG-First Copy</span><span><kbd>⇧⌥⌘C</kbd></span></li>
+                    <li><span>Copy Canonical SMILES</span><span><kbd>⌥⌘C</kbd></span></li>
+                    <li><span>Copy InChIKey / Text</span><span><kbd>⇧⌘C</kbd></span></li>
+                    <li><span>Smart Paste (SMILES/MOL/PNG)</span><span><kbd>⌘V</kbd></span></li>
+                    <li><span>Export Options (SVG/PDF/PNG)…</span><span><kbd>⇧⌘E</kbd></span></li>
+                    <li><span>AI Assistant / Guide Book</span><span><kbd>⇧⌘I</kbd> / <kbd>?</kbd></span></li>
+                    <li><span>Atomic Undo / Redo</span><span><kbd>⌘Z</kbd> / <kbd>⇧⌘Z</kbd></span></li>
+                  </ul>
+                </div>
+
+                <div class="bs-cheat-box">
+                  <h5>Rich-Text Markup &amp; Presets</h5>
+                  <ul class="bs-cheat-list">
+                    <li><span>Subscript / Superscript</span><span><code>_{2}</code> / <code>^{2+}</code></span></li>
+                    <li><span>Short Sub / Sup</span><span><code>_2</code> / <code>^+</code> <code>^•</code></span></li>
+                    <li><span>Bold / Italic / Both</span><span><code>**b**</code> <code>*i*</code> <code>***bi***</code></span></li>
+                    <li><span>Colored Text Span</span><span><code>{#c81e32|text}</code></span></li>
+                    <li><span>ACS 14.4 pt · RSC 12.2 pt</span><span>8.25 / 8.3 cm</span></li>
+                    <li><span>Wiley 14.4 pt · Nature 12 pt</span><span>8.4 / 8.9 cm</span></li>
+                    <li><span>Slide 16:9 HD (Inter Bold)</span><span>24 pt · 1080p</span></li>
+                    <li><span>Round-Trip Re-Edit</span><span>Drop PNG/PDF/SVG</span></li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-privacy-faq">
+            <h3>Local-First Privacy Guarantees &amp; Troubleshooting FAQ</h3>
+            <ul>
+              <li><strong>Zero Telemetry &amp; Zero Cloud Lock-In:</strong> BondSmith never phones home with your structures, spectra, or filenames. All chemistry (RDKit + CoordGen + InChI 1.07) and 1D NMR DSP run natively on your CPU.</li>
+              <li><strong>Scoped Secrets:</strong> Optional AI API keys are stored solely in your local OS config directory with <code>0600</code> permissions on Unix, redacted in UI and debug logs, and never bundled inside <code>.chem</code> or <code>.chemz</code> archives.</li>
+              <li><strong>Permissive MIT Core:</strong> Zero GPL/LGPL/ODbL dependencies — verified continuously by <code>cargo-deny</code>.</li>
+            </ul>
+
+            <div class="bs-faq">
+              <details>
+                <summary><span>macOS says “BondSmith.app is damaged” or blocks first launch</span><span>▾</span></summary>
+                <p>
+                  Unsigned MIT open-source builds receive a macOS quarantine attribute when downloaded from a browser. After dragging
+                  <code>BondSmith.app</code> to <code>/Applications</code>, run <code>xattr -cr /Applications/BondSmith.app</code> in Terminal,
+                  or open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>.
+                </p>
+              </details>
+              <details>
+                <summary><span>My Bruker 1D spectrum shows strong baseline roll or inverted phase</span><span>▾</span></summary>
+                <p>
+                  Press <kbd>⇧</kbd><kbd>P</kbd> for automatic phasing (which automatically detects <code>DEPT-135</code> polarity and
+                  guards modern <code>DIGMOD=3</code> <code>baseopt</code> FIDs against double-shifting), then press <kbd>b</kbd> to enable
+                  <code>arPLS</code> baseline correction. For fine tuning, press <kbd>p</kbd> and drag vertically for <code>PH0</code> or
+                  <kbd>⌥</kbd>-drag for <code>PH1</code>.
+                </p>
+              </details>
+              <details>
+                <summary><span>Pasting into Microsoft Word or PowerPoint looks blurry</span><span>▾</span></summary>
+                <p>
+                  Use <strong>MS Office Safe SVG-First Copy</strong> (<kbd>⇧</kbd><kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd> on macOS or
+                  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd> on Windows/Linux). That profile prioritizes crisp vector SVG
+                  alongside 600&nbsp;DPI PNG fallback and embedded <code>SceneIR</code> metadata.
+                </p>
+              </details>
+              <details>
+                <summary><span>AI Assistant doesn't detect my Claude, Codex, or Gemini CLI</span><span>▾</span></summary>
+                <p>
+                  BondSmith automatically probes common CLI locations (including <code>~/.local/bin</code>,
+                  <code>/opt/homebrew/bin</code>, <code>/usr/local/bin</code>, and npm global bin directories). Make sure
+                  <code>claude</code>, <code>codex</code>, or <code>gemini</code> is installed and signed in from Terminal,
+                  then open <kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd> → <strong>Providers</strong> and click <strong>Refresh</strong>
+                  (or select Ollama Local / an API-key provider directly).
+                </p>
+              </details>
+              <details>
+                <summary><span>Can I re-edit a figure I exported to PNG, SVG, or PDF months ago?</span><span>▾</span></summary>
+                <p>
+                  Yes! Every BondSmith PNG, SVG, and PDF 1.4 export embeds lossless <code>SceneIR</code> metadata. Drag that file straight
+                  back onto the BondSmith Draw canvas (or copy and <kbd>⌘</kbd><kbd>V</kbd> paste it) to recover the full editable molecules,
+                  arrows, and rich-text annotations.
+                </p>
+              </details>
+            </div>
+          </section>
+        </article>
+      </main>
+
+      <!-- Right Sticky "On This Page" Outline -->
+      <aside class="bs-outline" aria-label="On this page">
+        <div class="bs-outline-title">On This Page</div>
+        <nav id="guide-outline-links"></nav>
+      </aside>
+    </div>
+
+    <footer class="bs-footer">
+      <span>BondSmith Guide Book · MIT Open Source · Works 100% Offline</span>
+      <span>
+        <a href="https://jameshyojaelee.github.io/BondSmith/download/" target="_blank" rel="noopener noreferrer">Download Portal</a> ·
+        <a href="https://github.com/jameshyojaelee/BondSmith" target="_blank" rel="noopener noreferrer">GitHub</a> ·
+        <a href="https://openscienceinfra.com" target="_blank" rel="noopener noreferrer">Open Science Infra</a>
+      </span>
+    </footer>
+
+    <script defer src="./assets/guide.js"></script>
+  </body>
+</html>

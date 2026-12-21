@@ -23,10 +23,15 @@ use parley::LayoutContext;
 use swash::scale::ScaleContext;
 
 use crate::color::{hex_or, luminance, parse_hex_rgba, with_opacity};
-use crate::display::{DisplayGlyphRun, DisplayLine, DisplayPolygon, HitEntry, HitKind, LineCap};
+use crate::display::{
+    DisplayGlyphRun, DisplayLine, DisplayPolygon, DisplayVectorPath, HitEntry, HitKind, LineCap,
+    SemanticGroup, SemanticGroupKind, VectorPathLayer,
+};
 use crate::fonts::{FontFace, FontRegistry};
 use crate::geom::{Rect, Vec2};
-use crate::text::{GlyphOutline, RichTextStyle, ShapedRichText, shape_rich_text};
+use crate::text::{
+    GlyphOutline, PathVerb, RichTextStyle, ShapedRichText, shape_rich_text_with_options,
+};
 
 /// Default publication ink (`#000000`).
 const INK: u32 = 0x0000_00FF;
@@ -65,6 +70,15 @@ pub(crate) struct SchemeLayer {
     pub glyph_runs: Vec<DisplayGlyphRun>,
     pub glyph_outlines: Vec<GlyphOutline>,
     pub hit_entries: Vec<HitEntry>,
+    pub vector_paths: Vec<DisplayVectorPath>,
+    pub shape_groups: Vec<SemanticGroup>,
+    pub arrow_groups: Vec<SemanticGroup>,
+    pub stamp_groups: Vec<SemanticGroup>,
+    pub text_groups: Vec<SemanticGroup>,
+    pub line_base: usize,
+    pub poly_base: usize,
+    pub run_base: usize,
+    pub outline_base: usize,
 }
 
 /// Shared shaping context and style metrics for scheme layout.
@@ -74,16 +88,48 @@ pub(crate) struct SchemeCtx<'a> {
     pub scale_cx: &'a mut ScaleContext,
     pub plain_w: f64,
     pub bond_len: f64,
+    pub include_glyph_outlines: bool,
 }
 
 impl SchemeCtx<'_> {
     fn shape(&mut self, text: &RichText, style: &RichTextStyle) -> ShapedRichText {
-        shape_rich_text(self.fonts, self.layout_cx, self.scale_cx, text, style)
+        shape_rich_text_with_options(
+            self.fonts,
+            self.layout_cx,
+            self.scale_cx,
+            text,
+            style,
+            self.include_glyph_outlines,
+        )
     }
 }
 
 impl SchemeLayer {
-    fn seg(
+    pub(crate) fn with_bases(
+        line_base: usize,
+        poly_base: usize,
+        run_base: usize,
+        outline_base: usize,
+    ) -> Self {
+        Self {
+            line_base,
+            poly_base,
+            run_base,
+            outline_base,
+            ..Self::default()
+        }
+    }
+
+    fn vpath(&mut self, vp: DisplayVectorPath, group: &mut SemanticGroup) {
+        if vp.verbs.is_empty() {
+            return;
+        }
+        let idx = self.vector_paths.len();
+        self.vector_paths.push(vp);
+        group.vector_path_indices.push(idx);
+    }
+
+    fn seg_idx(
         &mut self,
         layer: Layer,
         a: Vec2,
@@ -91,7 +137,7 @@ impl SchemeLayer {
         width: f64,
         color: u32,
         cap: LineCap,
-    ) -> Rect {
+    ) -> (Rect, usize) {
         let line = DisplayLine {
             x1: a.x as f32,
             y1: a.y as f32,
@@ -102,11 +148,31 @@ impl SchemeLayer {
             cap,
             dashed: false,
         };
-        match layer {
-            Layer::Backdrop => self.backdrop_lines.push(line),
-            Layer::Front => self.lines.push(line),
-        }
-        Rect::from_point(a).include(b).inflate(width * 0.5)
+        let idx = match layer {
+            Layer::Backdrop => {
+                let i = self.backdrop_lines.len();
+                self.backdrop_lines.push(line);
+                i
+            }
+            Layer::Front => {
+                let i = self.line_base + self.lines.len();
+                self.lines.push(line);
+                i
+            }
+        };
+        (Rect::from_point(a).include(b).inflate(width * 0.5), idx)
+    }
+
+    fn seg(
+        &mut self,
+        layer: Layer,
+        a: Vec2,
+        b: Vec2,
+        width: f64,
+        color: u32,
+        cap: LineCap,
+    ) -> Rect {
+        self.seg_idx(layer, a, b, width, color, cap).0
     }
 
     /// Emits a polyline as round-capped segments (round caps give clean round joins).
@@ -134,9 +200,9 @@ impl SchemeLayer {
         r
     }
 
-    fn fill(&mut self, layer: Layer, pts: &[Vec2], color: u32) -> Rect {
+    fn fill_idx(&mut self, layer: Layer, pts: &[Vec2], color: u32) -> (Rect, Option<usize>) {
         if pts.len() < 3 {
-            return Rect::empty();
+            return (Rect::empty(), None);
         }
         let mut r = Rect::empty();
         let points = pts
@@ -150,17 +216,37 @@ impl SchemeLayer {
             color_rgba: color,
             points,
         };
-        match layer {
-            Layer::Backdrop => self.backdrop_polygons.push(poly),
-            Layer::Front => self.polygons.push(poly),
-        }
-        r
+        let idx = match layer {
+            Layer::Backdrop => {
+                let i = self.backdrop_polygons.len();
+                self.backdrop_polygons.push(poly);
+                i
+            }
+            Layer::Front => {
+                let i = self.poly_base + self.polygons.len();
+                self.polygons.push(poly);
+                i
+            }
+        };
+        (r, Some(idx))
     }
 
-    fn text(&mut self, shaped: ShapedRichText) -> Rect {
+    fn fill(&mut self, layer: Layer, pts: &[Vec2], color: u32) -> Rect {
+        self.fill_idx(layer, pts, color).0
+    }
+
+    fn text_in(&mut self, shaped: ShapedRichText, group: &mut SemanticGroup) -> Rect {
         let r = shaped.extent();
+        let run_start = self.run_base + self.glyph_runs.len();
+        let out_start = self.outline_base + self.glyph_outlines.len();
+        let n_runs = shaped.glyph_runs.len();
+        let n_out = shaped.outlines.len();
         self.glyph_runs.extend(shaped.glyph_runs);
         self.glyph_outlines.extend(shaped.outlines);
+        group.glyph_run_indices.extend(run_start..run_start + n_runs);
+        group
+            .glyph_outline_indices
+            .extend(out_start..out_start + n_out);
         r
     }
 
@@ -182,6 +268,194 @@ impl SchemeLayer {
             aux_y: aux.y as f32,
         });
     }
+}
+
+fn pt32(v: Vec2) -> [f32; 2] {
+    [v.x as f32, v.y as f32]
+}
+
+fn push_cubic_arc(verbs: &mut Vec<PathVerb>, c: Vec2, r: f64, a0: f64, a1: f64, move_first: bool) {
+    if !r.is_finite()
+        || r <= 1e-6
+        || !a0.is_finite()
+        || !a1.is_finite()
+        || (a1 - a0).abs() <= 1e-9
+    {
+        return;
+    }
+    let total = (a1 - a0).clamp(-TAU, TAU);
+    let segs = ((total.abs() / FRAC_PI_2).ceil().clamp(1.0, 4.0)) as usize;
+    let da = total / (segs as f64);
+    let k = (4.0 / 3.0) * (da * 0.25).tan();
+    for i in 0..segs {
+        let t0 = a0 + da * (i as f64);
+        let t1 = t0 + da;
+        let (s0, c0) = t0.sin_cos();
+        let (s1, c1) = t1.sin_cos();
+        let p0 = Vec2::new(c.x + r * c0, c.y + r * s0);
+        let p3 = Vec2::new(c.x + r * c1, c.y + r * s1);
+        let cp1 = Vec2::new(p0.x - k * r * s0, p0.y + k * r * c0);
+        let cp2 = Vec2::new(p3.x + k * r * s1, p3.y - k * r * c1);
+        if i == 0 {
+            let p0_32 = pt32(p0);
+            if move_first {
+                verbs.push(PathVerb::MoveTo(p0_32));
+            } else {
+                let already_at_p0 = verbs.last().is_some_and(|v| match *v {
+                    PathVerb::MoveTo(q)
+                    | PathVerb::LineTo(q)
+                    | PathVerb::QuadTo(_, q)
+                    | PathVerb::CurveTo(_, _, q) => {
+                        (q[0] - p0_32[0]).abs() < 1e-4 && (q[1] - p0_32[1]).abs() < 1e-4
+                    }
+                    PathVerb::Close => false,
+                });
+                if !already_at_p0 {
+                    verbs.push(PathVerb::LineTo(p0_32));
+                }
+            }
+        }
+        verbs.push(PathVerb::CurveTo(pt32(cp1), pt32(cp2), pt32(p3)));
+    }
+}
+
+fn push_circle_verbs(verbs: &mut Vec<PathVerb>, c: Vec2, r: f64) {
+    push_cubic_arc(verbs, c, r, 0.0, TAU, true);
+    verbs.push(PathVerb::Close);
+}
+
+fn polyline_verbs(pts: &[Vec2], closed: bool) -> Vec<PathVerb> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let mut verbs = Vec::with_capacity(pts.len() + usize::from(closed));
+    verbs.push(PathVerb::MoveTo(pt32(pts[0])));
+    for &p in &pts[1..] {
+        verbs.push(PathVerb::LineTo(pt32(p)));
+    }
+    if closed {
+        verbs.push(PathVerb::Close);
+    }
+    verbs
+}
+
+fn rounded_rect_fill_verbs(r: Rect, rad: f64) -> Vec<PathVerb> {
+    let mut verbs = Vec::with_capacity(14);
+    if rad <= 1e-6 {
+        return polyline_verbs(&rect_points(r), true);
+    }
+    verbs.push(PathVerb::MoveTo(pt32(Vec2::new(r.min_x + rad, r.min_y))));
+    verbs.push(PathVerb::LineTo(pt32(Vec2::new(r.max_x - rad, r.min_y))));
+    push_cubic_arc(
+        &mut verbs,
+        Vec2::new(r.max_x - rad, r.min_y + rad),
+        rad,
+        -FRAC_PI_2,
+        0.0,
+        false,
+    );
+    verbs.push(PathVerb::LineTo(pt32(Vec2::new(r.max_x, r.max_y - rad))));
+    push_cubic_arc(
+        &mut verbs,
+        Vec2::new(r.max_x - rad, r.max_y - rad),
+        rad,
+        0.0,
+        FRAC_PI_2,
+        false,
+    );
+    verbs.push(PathVerb::LineTo(pt32(Vec2::new(r.min_x + rad, r.max_y))));
+    push_cubic_arc(
+        &mut verbs,
+        Vec2::new(r.min_x + rad, r.max_y - rad),
+        rad,
+        FRAC_PI_2,
+        PI,
+        false,
+    );
+    verbs.push(PathVerb::LineTo(pt32(Vec2::new(r.min_x, r.min_y + rad))));
+    push_cubic_arc(
+        &mut verbs,
+        Vec2::new(r.min_x + rad, r.min_y + rad),
+        rad,
+        PI,
+        PI + FRAC_PI_2,
+        false,
+    );
+    verbs.push(PathVerb::Close);
+    verbs
+}
+
+fn rounded_rect_stroke_verbs(r: Rect, rad: f64, gap: Option<(f64, f64)>) -> Vec<PathVerb> {
+    let Some((g0, g1)) = gap else {
+        return rounded_rect_fill_verbs(r, rad);
+    };
+    let top_l = Vec2::new(r.min_x + rad, r.min_y);
+    let top_r = Vec2::new(r.max_x - rad, r.min_y);
+    let mut verbs = Vec::with_capacity(16);
+    if g1 < top_r.x - 1e-3 {
+        verbs.push(PathVerb::MoveTo(pt32(Vec2::new(g1.max(top_l.x), top_r.y))));
+        verbs.push(PathVerb::LineTo(pt32(top_r)));
+    } else {
+        verbs.push(PathVerb::MoveTo(pt32(top_r)));
+    }
+    if rad > 1e-6 {
+        push_cubic_arc(
+            &mut verbs,
+            Vec2::new(r.max_x - rad, r.min_y + rad),
+            rad,
+            -FRAC_PI_2,
+            0.0,
+            false,
+        );
+    }
+    verbs.push(PathVerb::LineTo(pt32(Vec2::new(r.max_x, r.max_y - rad))));
+    if rad > 1e-6 {
+        push_cubic_arc(
+            &mut verbs,
+            Vec2::new(r.max_x - rad, r.max_y - rad),
+            rad,
+            0.0,
+            FRAC_PI_2,
+            false,
+        );
+    }
+    verbs.push(PathVerb::LineTo(pt32(Vec2::new(r.min_x + rad, r.max_y))));
+    if rad > 1e-6 {
+        push_cubic_arc(
+            &mut verbs,
+            Vec2::new(r.min_x + rad, r.max_y - rad),
+            rad,
+            FRAC_PI_2,
+            PI,
+            false,
+        );
+    }
+    verbs.push(PathVerb::LineTo(pt32(Vec2::new(r.min_x, r.min_y + rad))));
+    if rad > 1e-6 {
+        push_cubic_arc(
+            &mut verbs,
+            Vec2::new(r.min_x + rad, r.min_y + rad),
+            rad,
+            PI,
+            PI + FRAC_PI_2,
+            false,
+        );
+    }
+    if g0 > top_l.x + 1e-3 {
+        verbs.push(PathVerb::LineTo(pt32(Vec2::new(g0.min(top_r.x), top_l.y))));
+    }
+    verbs
+}
+
+fn quad_bezier_trimmed_verbs(s: Vec2, ctrl: Vec2, e: Vec2, t: f64) -> Vec<PathVerb> {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 1e-4 {
+        return Vec::new();
+    }
+    let q0 = s.lerp(ctrl, t);
+    let q1 = ctrl.lerp(e, t);
+    let p_end = q0.lerp(q1, t);
+    vec![PathVerb::MoveTo(pt32(s)), PathVerb::QuadTo(pt32(q0), pt32(p_end))]
 }
 
 /// Smooth circle approximation (`n` vertices, display space).
@@ -259,6 +533,8 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
         .unwrap_or(ctx.plain_w.max(0.6));
     let (hl, hw) = head_dims(w);
     let mut bounds = Rect::empty();
+    let group_id = format!("arrow_{}", arrow.id.raw());
+    let mut group = SemanticGroup::new(group_id.clone(), SemanticGroupKind::Arrow);
     // Label anchor point and half-thickness of the drawn arrow around it.
     let mut label_mid = s.lerp(e, 0.5);
     let mut half_thick = hw;
@@ -266,31 +542,50 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
     match arrow.kind {
         ArrowKind::Straight => {
             if len > hl * 0.6 {
-                bounds = bounds.union(out.seg(
+                let (r, idx) = out.seg_idx(
                     Layer::Front,
                     s,
                     e.sub(u.scale(hl * 0.6)),
                     w,
                     color,
                     LineCap::Butt,
-                ));
+                );
+                bounds = bounds.union(r);
+                group.line_indices.push(idx);
             }
-            bounds = bounds.union(out.fill(Layer::Front, &barbed_head(e, u, hl, hw), color));
+            let (r, pidx) = out.fill_idx(Layer::Front, &barbed_head(e, u, hl, hw), color);
+            bounds = bounds.union(r);
+            if let Some(i) = pidx {
+                group.polygon_indices.push(i);
+            }
         }
         ArrowKind::Resonance => {
             if len > hl * 1.2 {
-                bounds = bounds.union(out.seg(
+                let (r, idx) = out.seg_idx(
                     Layer::Front,
                     s.add(u.scale(hl * 0.6)),
                     e.sub(u.scale(hl * 0.6)),
                     w,
                     color,
                     LineCap::Butt,
-                ));
+                );
+                bounds = bounds.union(r);
+                group.line_indices.push(idx);
             }
-            bounds = bounds.union(out.fill(Layer::Front, &barbed_head(e, u, hl, hw), color));
-            bounds =
-                bounds.union(out.fill(Layer::Front, &barbed_head(s, u.scale(-1.0), hl, hw), color));
+            let (r1, p1) = out.fill_idx(Layer::Front, &barbed_head(e, u, hl, hw), color);
+            bounds = bounds.union(r1);
+            if let Some(i) = p1 {
+                group.polygon_indices.push(i);
+            }
+            let (r2, p2) = out.fill_idx(
+                Layer::Front,
+                &barbed_head(s, u.scale(-1.0), hl, hw),
+                color,
+            );
+            bounds = bounds.union(r2);
+            if let Some(i) = p2 {
+                group.polygon_indices.push(i);
+            }
         }
         ArrowKind::Equilibrium => {
             let off = (w * 1.2 + 1.0).max(1.6);
@@ -298,14 +593,26 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
             let a1 = e.add(n.scale(off));
             let b0 = e.sub(n.scale(off));
             let b1 = s.sub(n.scale(off));
-            bounds = bounds.union(out.seg(Layer::Front, a0, a1, w, color, LineCap::Butt));
-            bounds = bounds.union(out.fill(Layer::Front, &harpoon_head(a1, u, hl, hw, 1.0), color));
-            bounds = bounds.union(out.seg(Layer::Front, b0, b1, w, color, LineCap::Butt));
-            bounds = bounds.union(out.fill(
+            let (r1, l1) = out.seg_idx(Layer::Front, a0, a1, w, color, LineCap::Butt);
+            bounds = bounds.union(r1);
+            group.line_indices.push(l1);
+            let (r2, p1) = out.fill_idx(Layer::Front, &harpoon_head(a1, u, hl, hw, 1.0), color);
+            bounds = bounds.union(r2);
+            if let Some(i) = p1 {
+                group.polygon_indices.push(i);
+            }
+            let (r3, l2) = out.seg_idx(Layer::Front, b0, b1, w, color, LineCap::Butt);
+            bounds = bounds.union(r3);
+            group.line_indices.push(l2);
+            let (r4, p2) = out.fill_idx(
                 Layer::Front,
                 &harpoon_head(b1, u.scale(-1.0), hl, hw, 1.0),
                 color,
-            ));
+            );
+            bounds = bounds.union(r4);
+            if let Some(i) = p2 {
+                group.polygon_indices.push(i);
+            }
             half_thick = off + hw * 1.15;
         }
         ArrowKind::Retrosynthetic => {
@@ -317,10 +624,14 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
                 if len > along {
                     let a = s.add(n.scale(sign * s_off));
                     let b = e.sub(u.scale(along)).add(n.scale(sign * s_off));
-                    bounds = bounds.union(out.seg(Layer::Front, a, b, w, color, LineCap::Butt));
+                    let (r, idx) = out.seg_idx(Layer::Front, a, b, w, color, LineCap::Butt);
+                    bounds = bounds.union(r);
+                    group.line_indices.push(idx);
                 }
                 let barb = e.sub(u.scale(c_hl)).add(n.scale(sign * c_hw));
-                bounds = bounds.union(out.seg(Layer::Front, e, barb, w, color, LineCap::Round));
+                let (r, idx) = out.seg_idx(Layer::Front, e, barb, w, color, LineCap::Round);
+                bounds = bounds.union(r);
+                group.line_indices.push(idx);
             }
             half_thick = c_hw;
         }
@@ -347,14 +658,28 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
             let stroke = hex_or(arrow.color.as_deref(), 0x6B72_80FF);
             let sw = 0.6_f64.max(ctx.plain_w * 0.9);
             bounds = bounds.union(out.polyline(Layer::Backdrop, &pts, sw, stroke, true));
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Backdrop,
+                    group_id: group_id.clone(),
+                    verbs: polyline_verbs(&pts, true),
+                    fill_rgba: Some(fill),
+                    stroke_rgba: Some(stroke),
+                    stroke_width_pt: sw as f32,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
             half_thick = head_hw;
         }
-        ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct => {
+        ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct | ArrowKind::CurvedFishhook => {
             let ctrl = arrow
                 .control
                 .map(to_display)
                 .unwrap_or_else(|| s.lerp(e, 0.5).add(n.scale(len * 0.32)));
             let byproduct = arrow.kind == ArrowKind::CurvedByproduct;
+            let fishhook = arrow.kind == ArrowKind::CurvedFishhook;
             let (hl, hw) = if byproduct {
                 (hl * 0.9, hw * 0.9)
             } else {
@@ -370,26 +695,56 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
             let mut shaft = vec![samples[0]];
             let mut remaining: f64 = samples.windows(2).map(|w| w[1].sub(w[0]).length()).sum();
             let mut head_base = e;
-            for w in samples.windows(2) {
-                let seg_len = w[1].sub(w[0]).length();
+            let mut t_cut = 1.0_f64;
+            for (seg_idx, w_pair) in samples.windows(2).enumerate() {
+                let seg_len = w_pair[1].sub(w_pair[0]).length();
                 if remaining - seg_len <= cut {
                     let keep = (remaining - cut).max(0.0);
-                    let p = if seg_len > 1e-9 {
-                        w[0].lerp(w[1], keep / seg_len)
+                    let frac = if seg_len > 1e-9 {
+                        (keep / seg_len).clamp(0.0, 1.0)
                     } else {
-                        w[0]
+                        0.0
                     };
+                    let p = w_pair[0].lerp(w_pair[1], frac);
                     shaft.push(p);
                     head_base = p;
+                    t_cut = (seg_idx as f64 + frac) / (SEGS as f64);
                     break;
                 }
-                shaft.push(w[1]);
+                shaft.push(w_pair[1]);
                 remaining -= seg_len;
             }
             bounds = bounds.union(out.polyline(Layer::Front, &shaft, w, color, false));
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Front,
+                    group_id: group_id.clone(),
+                    verbs: quad_bezier_trimmed_verbs(s, ctrl, e, t_cut),
+                    fill_rgba: None,
+                    stroke_rgba: Some(color),
+                    stroke_width_pt: w as f32,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
             let hu = e.sub(head_base).normalized();
             let hu = if hu.length() > 0.5 { hu } else { u };
-            bounds = bounds.union(out.fill(Layer::Front, &barbed_head(e, hu, hl, hw), color));
+            let (hr, pidx) = if fishhook {
+                // Place the single radical half-barb on the convex outside of the arc.
+                let side = if ctrl.sub(s.lerp(e, 0.5)).dot(hu.left_normal()) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                out.fill_idx(Layer::Front, &harpoon_head(e, hu, hl, hw, side), color)
+            } else {
+                out.fill_idx(Layer::Front, &barbed_head(e, hu, hl, hw), color)
+            };
+            bounds = bounds.union(hr);
+            if let Some(i) = pidx {
+                group.polygon_indices.push(i);
+            }
             label_mid = quad_bezier(s, ctrl, e, 0.5);
             half_thick = w;
         }
@@ -432,7 +787,7 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
                     pb.center().y
                 };
                 shaped.translate(Vec2::new(dx, label_mid.y - cy));
-                bounds = bounds.union(out.text(shaped));
+                bounds = bounds.union(out.text_in(shaped, &mut group));
             }
         } else {
             style.align = TextAlign::Center;
@@ -444,7 +799,7 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
             };
             let target = label_mid.y - half_thick - gap - arrow.above_offset_pt.max(0.0);
             shaped.translate(Vec2::new(label_mid.x, target - bottom));
-            bounds = bounds.union(out.text(shaped));
+            bounds = bounds.union(out.text_in(shaped, &mut group));
         }
     }
     if let Some(label) = arrow.below_label.as_ref().filter(|t| !t.is_empty()) {
@@ -474,7 +829,7 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
                     pb.center().y
                 };
                 shaped.translate(Vec2::new(dx, label_mid.y - cy));
-                bounds = bounds.union(out.text(shaped));
+                bounds = bounds.union(out.text_in(shaped, &mut group));
             }
         } else {
             style.align = TextAlign::Center;
@@ -486,10 +841,13 @@ pub(crate) fn layout_arrow(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, arrow
             };
             let target = label_mid.y + half_thick + gap + arrow.below_offset_pt.max(0.0);
             shaped.translate(Vec2::new(label_mid.x, target - top));
-            bounds = bounds.union(out.text(shaped));
+            bounds = bounds.union(out.text_in(shaped, &mut group));
         }
     }
 
+    if !group.is_empty() {
+        out.arrow_groups.push(group);
+    }
     out.hit(HitKind::Arrow, arrow.id.to_string(), bounds, s, e);
 }
 
@@ -504,13 +862,32 @@ pub(crate) fn layout_text_box(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, tb
     shaped.translate(Vec2::new(p.x, p.y - cy));
     let extent = shaped.extent();
     let mut bounds = extent;
+    let group_id = format!("text_{}", tb.id.raw());
+    let mut group = SemanticGroup::new(group_id.clone(), SemanticGroupKind::TextBox);
     if let Some(bg) = tb.bg_fill_hex.as_deref().and_then(parse_hex_rgba)
         && !extent.is_empty()
     {
         let r = extent.inflate(tb.padding_pt.max(0.0));
-        bounds = bounds.union(out.fill(Layer::Backdrop, &rect_points(r), bg));
+        let pts = rect_points(r);
+        bounds = bounds.union(out.fill(Layer::Backdrop, &pts, bg));
+        out.vpath(
+            DisplayVectorPath {
+                layer: VectorPathLayer::Backdrop,
+                group_id,
+                verbs: polyline_verbs(&pts, true),
+                fill_rgba: Some(bg),
+                stroke_rgba: None,
+                stroke_width_pt: 0.0,
+                stroke_cap: LineCap::Round,
+                dashed: false,
+            },
+            &mut group,
+        );
     }
-    out.text(shaped);
+    out.text_in(shaped, &mut group);
+    if !group.is_empty() {
+        out.text_groups.push(group);
+    }
     out.hit(
         HitKind::TextBox,
         tb.id.to_string(),
@@ -571,6 +948,8 @@ fn rounded_rect_parts(r: Rect, rad: f64) -> (Vec2, Vec2, Vec<Vec2>) {
 pub(crate) fn layout_shape(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, shape: &SchemeShape) {
     let mut bounds = Rect::empty();
     let anchor;
+    let group_id = format!("shape_{}", shape.id.raw());
+    let mut group = SemanticGroup::new(group_id.clone(), SemanticGroupKind::Shape);
     match &shape.kind {
         SchemeShapeKind::CalloutBox {
             min,
@@ -593,7 +972,8 @@ pub(crate) fn layout_shape(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, shape
             if rest.len() < 2 {
                 return;
             }
-            if let Some(fill) = fill_hex.as_deref().and_then(parse_hex_rgba) {
+            let fill_opt = fill_hex.as_deref().and_then(parse_hex_rgba);
+            if let Some(fill) = fill_opt {
                 let mut fill_pts = rest.clone();
                 if fill_pts.len() > 3
                     && let (Some(&first), Some(&last)) = (fill_pts.first(), fill_pts.last())
@@ -615,10 +995,11 @@ pub(crate) fn layout_shape(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, shape
                     shaped.translate(Vec2::new(x0 - pb.min_x, r.min_y - pb.center().y));
                     let ext = shaped.extent();
                     gap = Some((ext.min_x - 3.0, ext.max_x + 3.0));
-                    bounds = bounds.union(out.text(shaped));
+                    bounds = bounds.union(out.text_in(shaped, &mut group));
                 }
             }
-            if stroke_width_pt.is_finite() && *stroke_width_pt > 0.0 {
+            let has_stroke = stroke_width_pt.is_finite() && *stroke_width_pt > 0.0;
+            if has_stroke {
                 let sw = *stroke_width_pt;
                 bounds = bounds.union(out.polyline(Layer::Backdrop, &rest, sw, stroke, false));
                 if top_r.x - top_l.x > 1e-3 {
@@ -660,6 +1041,54 @@ pub(crate) fn layout_shape(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, shape
                     }
                 }
             }
+            // Emit compact continuous vector path(s): 1 combined path when no top-badge gap,
+            // or 1 fill path + 1 gapped stroke path when a badge breaks the top edge.
+            if gap.is_none() && (fill_opt.is_some() || has_stroke) {
+                out.vpath(
+                    DisplayVectorPath {
+                        layer: VectorPathLayer::Backdrop,
+                        group_id: group_id.clone(),
+                        verbs: rounded_rect_fill_verbs(r, rad),
+                        fill_rgba: fill_opt,
+                        stroke_rgba: has_stroke.then_some(stroke),
+                        stroke_width_pt: if has_stroke { *stroke_width_pt as f32 } else { 0.0 },
+                        stroke_cap: LineCap::Round,
+                        dashed: false,
+                    },
+                    &mut group,
+                );
+            } else {
+                if let Some(fill) = fill_opt {
+                    out.vpath(
+                        DisplayVectorPath {
+                            layer: VectorPathLayer::Backdrop,
+                            group_id: group_id.clone(),
+                            verbs: rounded_rect_fill_verbs(r, rad),
+                            fill_rgba: Some(fill),
+                            stroke_rgba: None,
+                            stroke_width_pt: 0.0,
+                            stroke_cap: LineCap::Round,
+                            dashed: false,
+                        },
+                        &mut group,
+                    );
+                }
+                if has_stroke {
+                    out.vpath(
+                        DisplayVectorPath {
+                            layer: VectorPathLayer::Backdrop,
+                            group_id: group_id.clone(),
+                            verbs: rounded_rect_stroke_verbs(r, rad, gap),
+                            fill_rgba: None,
+                            stroke_rgba: Some(stroke),
+                            stroke_width_pt: *stroke_width_pt as f32,
+                            stroke_cap: LineCap::Round,
+                            dashed: false,
+                        },
+                        &mut group,
+                    );
+                }
+            }
         }
         SchemeShapeKind::HeaderBar {
             min,
@@ -670,7 +1099,21 @@ pub(crate) fn layout_shape(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, shape
             let r = display_rect(*min, *max);
             anchor = Vec2::new(r.min_x, r.min_y);
             let fill = hex_or(Some(fill_hex), 0xEEF0_F3FF);
-            bounds = bounds.union(out.fill(Layer::Backdrop, &rect_points(r), fill));
+            let pts = rect_points(r);
+            bounds = bounds.union(out.fill(Layer::Backdrop, &pts, fill));
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Backdrop,
+                    group_id: group_id.clone(),
+                    verbs: polyline_verbs(&pts, true),
+                    fill_rgba: Some(fill),
+                    stroke_rgba: None,
+                    stroke_width_pt: 0.0,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
             if !text.is_empty() {
                 let h = r.max_y - r.min_y;
                 let mut style = RichTextStyle::arimo((h * 0.58).clamp(6.0, 9.0));
@@ -684,7 +1127,7 @@ pub(crate) fn layout_shape(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, shape
                 if !pb.is_empty() {
                     let cy = (r.min_y + r.max_y) * 0.5;
                     shaped.translate(Vec2::new(r.min_x + 4.5 - pb.min_x, cy - pb.center().y));
-                    bounds = bounds.union(out.text(shaped));
+                    bounds = bounds.union(out.text_in(shaped, &mut group));
                 }
             }
         }
@@ -698,23 +1141,33 @@ pub(crate) fn layout_shape(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, shape
         } => {
             let c = to_display(*center);
             anchor = c;
+            let rad = radius_pt.max(0.0);
+            let a0 = -start_deg.to_radians();
+            let a1 = -end_deg.to_radians();
             // Model CCW degrees -> display radians (y-down flips the sense of rotation).
-            let pts = arc_points(
-                c,
-                radius_pt.max(0.0),
-                -start_deg.to_radians(),
-                -end_deg.to_radians(),
-                32,
-            );
+            let pts = arc_points(c, rad, a0, a1, 32);
             let stroke = hex_or(Some(stroke_hex), INK);
-            bounds = bounds.union(out.polyline(
-                Layer::Backdrop,
-                &pts,
-                stroke_width_pt.max(0.1),
-                stroke,
-                false,
-            ));
+            let sw = stroke_width_pt.max(0.1);
+            bounds = bounds.union(out.polyline(Layer::Backdrop, &pts, sw, stroke, false));
+            let mut verbs = Vec::new();
+            push_cubic_arc(&mut verbs, c, rad, a0, a1, true);
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Backdrop,
+                    group_id: group_id.clone(),
+                    verbs,
+                    fill_rgba: None,
+                    stroke_rgba: Some(stroke),
+                    stroke_width_pt: sw as f32,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
         }
+    }
+    if !group.is_empty() {
+        out.shape_groups.push(group);
     }
     out.hit(
         HitKind::Shape,
@@ -734,33 +1187,57 @@ pub(crate) fn layout_stamp(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, stamp
         1.0
     };
     let mut bounds = Rect::empty();
+    let group_id = format!("stamp_{}", stamp.id.raw());
+    let mut group = SemanticGroup::new(group_id.clone(), SemanticGroupKind::Stamp);
     match stamp.kind {
         ChemStampKind::RadicalDot => {
             let color = hex_or(stamp.color.as_deref(), INK);
-            bounds = out.fill(Layer::Front, &circle_points(c, 1.1 * k, 20), color);
+            let r = 1.1 * k;
+            bounds = out.fill(Layer::Front, &circle_points(c, r, 20), color);
+            let mut verbs = Vec::new();
+            push_circle_verbs(&mut verbs, c, r);
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Front,
+                    group_id: group_id.clone(),
+                    verbs,
+                    fill_rgba: Some(color),
+                    stroke_rgba: None,
+                    stroke_width_pt: 0.0,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
         }
         ChemStampKind::PlusSign | ChemStampKind::MinusSign => {
             let color = hex_or(stamp.color.as_deref(), INK);
             let h = 3.6 * k;
             let w = 0.85 * k;
-            bounds = bounds.union(out.seg(
-                Layer::Front,
-                c.sub(Vec2::new(h, 0.0)),
-                c.add(Vec2::new(h, 0.0)),
-                w,
-                color,
-                LineCap::Butt,
-            ));
+            let a = c.sub(Vec2::new(h, 0.0));
+            let b = c.add(Vec2::new(h, 0.0));
+            bounds = bounds.union(out.seg(Layer::Front, a, b, w, color, LineCap::Butt));
+            let mut verbs = vec![PathVerb::MoveTo(pt32(a)), PathVerb::LineTo(pt32(b))];
             if stamp.kind == ChemStampKind::PlusSign {
-                bounds = bounds.union(out.seg(
-                    Layer::Front,
-                    c.sub(Vec2::new(0.0, h)),
-                    c.add(Vec2::new(0.0, h)),
-                    w,
-                    color,
-                    LineCap::Butt,
-                ));
+                let va = c.sub(Vec2::new(0.0, h));
+                let vb = c.add(Vec2::new(0.0, h));
+                bounds = bounds.union(out.seg(Layer::Front, va, vb, w, color, LineCap::Butt));
+                verbs.push(PathVerb::MoveTo(pt32(va)));
+                verbs.push(PathVerb::LineTo(pt32(vb)));
             }
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Front,
+                    group_id: group_id.clone(),
+                    verbs,
+                    fill_rgba: None,
+                    stroke_rgba: Some(color),
+                    stroke_width_pt: w as f32,
+                    stroke_cap: LineCap::Butt,
+                    dashed: false,
+                },
+                &mut group,
+            );
         }
         ChemStampKind::DeltaHeat => {
             let color = hex_or(stamp.color.as_deref(), INK);
@@ -772,10 +1249,38 @@ pub(crate) fn layout_stamp(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, stamp
                 Vec2::new(c.x + side * 0.5, c.y + h / 3.0),
                 Vec2::new(c.x - side * 0.5, c.y + h / 3.0),
             ];
-            if let Some(fill) = stamp.fill_hex.as_deref().and_then(parse_hex_rgba) {
+            let fill_opt = stamp.fill_hex.as_deref().and_then(parse_hex_rgba);
+            if let Some(fill) = fill_opt {
                 out.fill(Layer::Backdrop, &pts, fill);
+                out.vpath(
+                    DisplayVectorPath {
+                        layer: VectorPathLayer::Backdrop,
+                        group_id: group_id.clone(),
+                        verbs: polyline_verbs(&pts, true),
+                        fill_rgba: Some(fill),
+                        stroke_rgba: None,
+                        stroke_width_pt: 0.0,
+                        stroke_cap: LineCap::Round,
+                        dashed: false,
+                    },
+                    &mut group,
+                );
             }
-            bounds = bounds.union(out.polyline(Layer::Front, &pts, 0.8 * k, color, true));
+            let sw = 0.8 * k;
+            bounds = bounds.union(out.polyline(Layer::Front, &pts, sw, color, true));
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Front,
+                    group_id: group_id.clone(),
+                    verbs: polyline_verbs(&pts, true),
+                    fill_rgba: None,
+                    stroke_rgba: Some(color),
+                    stroke_width_pt: sw as f32,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
         }
         ChemStampKind::PhotoCatCycle => {
             let color = hex_or(stamp.color.as_deref(), 0x2F7B_D3FF);
@@ -786,19 +1291,53 @@ pub(crate) fn layout_stamp(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, stamp
                 .and_then(parse_hex_rgba)
                 .unwrap_or_else(|| with_opacity(color, 0.12));
             bounds = bounds.union(out.fill(Layer::Backdrop, &circle_points(c, r, 48), fill));
+            let mut disc_verbs = Vec::new();
+            push_circle_verbs(&mut disc_verbs, c, r);
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Backdrop,
+                    group_id: group_id.clone(),
+                    verbs: disc_verbs,
+                    fill_rgba: Some(fill),
+                    stroke_rgba: None,
+                    stroke_width_pt: 0.0,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
             // Clockwise (display) circular arrow from 115 deg to 425 deg leaving a gap at top-left.
             let a0 = (-60.0_f64).to_radians();
             let a1 = (235.0_f64).to_radians();
             let arc = arc_points(c, r, a0, a1, 40);
             let w = 0.9 * k;
             bounds = bounds.union(out.polyline(Layer::Front, &arc, w, color, false));
+            let mut arc_v = Vec::new();
+            push_cubic_arc(&mut arc_v, c, r, a0, a1, true);
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Front,
+                    group_id: group_id.clone(),
+                    verbs: arc_v,
+                    fill_rgba: None,
+                    stroke_rgba: Some(color),
+                    stroke_width_pt: w as f32,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
             let tip = arc[arc.len() - 1];
             let tangent = Vec2::new(-a1.sin(), a1.cos());
             let (hl, hw) = (3.0 * k, 1.35 * k);
             // Pull the tip slightly forward along the tangent so the head sits on the arc end.
             let tip = tip.add(tangent.scale(hl * 0.55));
-            bounds =
-                bounds.union(out.fill(Layer::Front, &barbed_head(tip, tangent, hl, hw), color));
+            let (hr, pidx) =
+                out.fill_idx(Layer::Front, &barbed_head(tip, tangent, hl, hw), color);
+            bounds = bounds.union(hr);
+            if let Some(i) = pidx {
+                group.polygon_indices.push(i);
+            }
             let label = stamp.label.as_deref().unwrap_or("PC");
             let mut style = RichTextStyle::arimo(5.8 * k);
             style.force_bold = true;
@@ -815,7 +1354,7 @@ pub(crate) fn layout_stamp(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, stamp
                 }
                 let pb = shaped.placement_box();
                 shaped.translate(c.sub(pb.center()));
-                bounds = bounds.union(out.text(shaped));
+                bounds = bounds.union(out.text_in(shaped, &mut group));
             }
         }
         ChemStampKind::LightbulbHv => {
@@ -833,22 +1372,53 @@ pub(crate) fn layout_stamp(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, stamp
             let neck_r = Vec2::new(c.x + 1.55 * k, neck_y);
             bulb.insert(0, neck_l);
             bulb.push(neck_r);
-            if let Some(fill) = stamp.fill_hex.as_deref().and_then(parse_hex_rgba) {
+            let mut bulb_stroke_verbs = vec![PathVerb::MoveTo(pt32(neck_l))];
+            push_cubic_arc(&mut bulb_stroke_verbs, bc, br, start, end, false);
+            bulb_stroke_verbs.push(PathVerb::LineTo(pt32(neck_r)));
+            let fill_opt = stamp.fill_hex.as_deref().and_then(parse_hex_rgba);
+            if let Some(fill) = fill_opt {
                 out.fill(Layer::Backdrop, &bulb, fill);
+                let mut bulb_fill_verbs = bulb_stroke_verbs.clone();
+                bulb_fill_verbs.push(PathVerb::Close);
+                out.vpath(
+                    DisplayVectorPath {
+                        layer: VectorPathLayer::Backdrop,
+                        group_id: group_id.clone(),
+                        verbs: bulb_fill_verbs,
+                        fill_rgba: Some(fill),
+                        stroke_rgba: None,
+                        stroke_width_pt: 0.0,
+                        stroke_cap: LineCap::Round,
+                        dashed: false,
+                    },
+                    &mut group,
+                );
             }
             bounds = bounds.union(out.polyline(Layer::Front, &bulb, w, color, false));
-            // Screw base: two threads + rounded cap.
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Front,
+                    group_id: group_id.clone(),
+                    verbs: bulb_stroke_verbs,
+                    fill_rgba: None,
+                    stroke_rgba: Some(color),
+                    stroke_width_pt: w as f32,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
+            // Screw base + rounded cap + light rays share width `w` & `color` -> combine into
+            // a single multi-subpath continuous `<path>`!
+            let mut detail_verbs = Vec::new();
             for (i, dy) in [0.85_f64, 1.75].iter().enumerate() {
                 let inset = 0.12 * k * i as f64;
                 let y = neck_y + dy * k;
-                bounds = bounds.union(out.seg(
-                    Layer::Front,
-                    Vec2::new(neck_l.x + inset, y),
-                    Vec2::new(neck_r.x - inset, y),
-                    w,
-                    color,
-                    LineCap::Round,
-                ));
+                let a = Vec2::new(neck_l.x + inset, y);
+                let b = Vec2::new(neck_r.x - inset, y);
+                bounds = bounds.union(out.seg(Layer::Front, a, b, w, color, LineCap::Round));
+                detail_verbs.push(PathVerb::MoveTo(pt32(a)));
+                detail_verbs.push(PathVerb::LineTo(pt32(b)));
             }
             let cap_c = Vec2::new(c.x, neck_y + 2.45 * k);
             bounds = bounds.union(out.polyline(
@@ -858,7 +1428,30 @@ pub(crate) fn layout_stamp(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, stamp
                 color,
                 false,
             ));
-            // Filament zig-zag inside the bulb.
+            push_cubic_arc(&mut detail_verbs, cap_c, 0.75 * k, 0.0, PI, true);
+            // Light rays.
+            for deg in [-90.0_f64, -45.0, -135.0, 0.0, 180.0] {
+                let d = Vec2::new(deg.to_radians().cos(), deg.to_radians().sin());
+                let a = bc.add(d.scale(br + 1.2 * k));
+                let b = bc.add(d.scale(br + 2.7 * k));
+                bounds = bounds.union(out.seg(Layer::Front, a, b, w, color, LineCap::Round));
+                detail_verbs.push(PathVerb::MoveTo(pt32(a)));
+                detail_verbs.push(PathVerb::LineTo(pt32(b)));
+            }
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Front,
+                    group_id: group_id.clone(),
+                    verbs: detail_verbs,
+                    fill_rgba: None,
+                    stroke_rgba: Some(color),
+                    stroke_width_pt: w as f32,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
+            // Filament zig-zag inside the bulb (narrower stroke).
             let fz = [
                 Vec2::new(c.x - 1.1 * k, neck_y - 0.2 * k),
                 Vec2::new(c.x - 0.9 * k, bc.y + 0.2 * k),
@@ -868,14 +1461,19 @@ pub(crate) fn layout_stamp(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, stamp
                 Vec2::new(c.x + 1.1 * k, neck_y - 0.2 * k),
             ];
             bounds = bounds.union(out.polyline(Layer::Front, &fz, w * 0.7, color, false));
-            // Light rays.
-            let ray_color = color;
-            for deg in [-90.0_f64, -45.0, -135.0, 0.0, 180.0] {
-                let d = Vec2::new(deg.to_radians().cos(), deg.to_radians().sin());
-                let a = bc.add(d.scale(br + 1.2 * k));
-                let b = bc.add(d.scale(br + 2.7 * k));
-                bounds = bounds.union(out.seg(Layer::Front, a, b, w, ray_color, LineCap::Round));
-            }
+            out.vpath(
+                DisplayVectorPath {
+                    layer: VectorPathLayer::Front,
+                    group_id: group_id.clone(),
+                    verbs: polyline_verbs(&fz, false),
+                    fill_rgba: None,
+                    stroke_rgba: Some(color),
+                    stroke_width_pt: (w * 0.7) as f32,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                },
+                &mut group,
+            );
             if let Some(label) = stamp.label.as_deref().filter(|l| !l.is_empty()) {
                 let mut style = RichTextStyle::arimo(5.5 * k.max(0.8));
                 style.align = TextAlign::Center;
@@ -884,10 +1482,13 @@ pub(crate) fn layout_stamp(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, stamp
                 let pb = shaped.placement_box();
                 if !pb.is_empty() {
                     shaped.translate(Vec2::new(c.x, cap_c.y + 1.8 * k - pb.min_y));
-                    bounds = bounds.union(out.text(shaped));
+                    bounds = bounds.union(out.text_in(shaped, &mut group));
                 }
             }
         }
+    }
+    if !group.is_empty() {
+        out.stamp_groups.push(group);
     }
     out.hit(
         HitKind::Stamp,
@@ -925,6 +1526,7 @@ pub(crate) fn layout_ring_fill(
     out: &mut SchemeLayer,
     rf: &RingFill,
     atom_pos: &BTreeMap<AtomId, Vec2>,
+    mol_group: Option<&mut SemanticGroup>,
 ) {
     let pts: Vec<Vec2> = rf
         .atom_ids
@@ -939,7 +1541,10 @@ pub(crate) fn layout_ring_fill(
         hex_or(Some(&rf.fill_hex), 0x9CA3_AFFF),
         f64::from(rf.opacity),
     );
-    out.fill(Layer::Backdrop, &ordered, color);
+    let (_, pidx) = out.fill_idx(Layer::Backdrop, &ordered, color);
+    if let (Some(g), Some(i)) = (mol_group, pidx) {
+        g.backdrop_polygon_indices.push(i);
+    }
 }
 
 /// Lays out one Markush ring-crossing bond from `external_atom` into the ring interior.
@@ -952,6 +1557,7 @@ pub(crate) fn layout_ring_crossing_bond(
     ext_badge_r: Option<f64>,
     plain_w: f64,
     dbl_sep: f64,
+    mol_group: Option<&mut SemanticGroup>,
 ) {
     let Some(&ext) = atom_pos.get(&rcb.external_atom) else {
         return;
@@ -1011,6 +1617,11 @@ pub(crate) fn layout_ring_crossing_bond(
         clip_lines_outside_circle(&mut tail, ext, r);
         out.lines.extend(tail);
     }
+    if let Some(g) = mol_group {
+        for idx in lines_start..out.lines.len() {
+            g.line_indices.push(out.line_base + idx);
+        }
+    }
     let mut bounds = Rect::empty();
     for line in &out.lines[lines_start..] {
         let half = f64::from(line.width_pt) * 0.5;
@@ -1036,9 +1647,10 @@ pub(crate) fn layout_atom_decorations(
     pos: Vec2,
     neighbor_dirs: &[Vec2],
     label_tight: Option<Rect>,
+    mol_group: &mut SemanticGroup,
 ) {
     if let Some(badge) = atom.badge.as_ref() {
-        layout_badge(ctx, out, badge, pos);
+        layout_badge(ctx, out, badge, pos, mol_group);
     }
 
     let electrons = atom.radical_electrons.min(2);
@@ -1060,12 +1672,26 @@ pub(crate) fn layout_atom_decorations(
         }
         let color = hex_or(Some(&lobe.color_hex), 0x2F7B_D3FF);
         let opaque = color | 0xFF;
-        out.fill(Layer::Backdrop, &pts, with_opacity(opaque, 0.22));
+        let fill = with_opacity(opaque, 0.22);
+        out.fill(Layer::Backdrop, &pts, fill);
         out.polyline(Layer::Backdrop, &pts, 0.6, opaque, true);
+        out.vpath(
+            DisplayVectorPath {
+                layer: VectorPathLayer::Backdrop,
+                group_id: mol_group.id.clone(),
+                verbs: polyline_verbs(&pts, true),
+                fill_rgba: Some(fill),
+                stroke_rgba: Some(opaque),
+                stroke_width_pt: 0.6,
+                stroke_cap: LineCap::Round,
+                dashed: false,
+            },
+            mol_group,
+        );
         if lobe.show_electron {
             let center = base.add(d.scale(len * 0.66));
             let count = electrons.max(1);
-            emit_electron_dots(out, center, n, count);
+            emit_electron_dots(out, center, n, count, mol_group);
         }
     } else if electrons > 0 {
         // Place dot(s) opposite the mean bond direction (or straight up for isolated atoms).
@@ -1077,23 +1703,48 @@ pub(crate) fn layout_atom_decorations(
         } else {
             Vec2::new(0.0, -1.0)
         };
-        let dist = label_tight.map_or(3.2, |r| ray_exit_distance(pos, d, &r) + 1.9);
-        emit_electron_dots(out, pos.add(d.scale(dist)), d.left_normal(), electrons);
+        let dist = label_tight.map_or(3.2, |r| ray_exit_distance(pos, d, &r.inflate(1.35)) + 0.85);
+        emit_electron_dots(
+            out,
+            pos.add(d.scale(dist)),
+            d.left_normal(),
+            electrons,
+            mol_group,
+        );
     }
 }
 
-fn emit_electron_dots(out: &mut SchemeLayer, center: Vec2, n: Vec2, count: u8) {
+fn emit_electron_dots(
+    out: &mut SchemeLayer,
+    center: Vec2,
+    n: Vec2,
+    count: u8,
+    mol_group: &mut SemanticGroup,
+) {
+    let mut verbs = Vec::new();
     if count >= 2 {
         for s in [-1.0_f64, 1.0] {
-            out.fill(
-                Layer::Front,
-                &circle_points(center.add(n.scale(s * 1.35)), 0.95, 20),
-                INK,
-            );
+            let dc = center.add(n.scale(s * 1.35));
+            out.fill(Layer::Front, &circle_points(dc, 0.95, 20), INK);
+            push_circle_verbs(&mut verbs, dc, 0.95);
         }
     } else {
         out.fill(Layer::Front, &circle_points(center, 1.05, 20), INK);
+        push_circle_verbs(&mut verbs, center, 1.05);
     }
+    out.vpath(
+        DisplayVectorPath {
+            layer: VectorPathLayer::Front,
+            group_id: mol_group.id.clone(),
+            verbs,
+            fill_rgba: Some(INK),
+            stroke_rgba: None,
+            stroke_width_pt: 0.0,
+            stroke_cap: LineCap::Round,
+            dashed: false,
+        },
+        mol_group,
+    );
 }
 
 /// Distance from `p` (inside `r`) along unit `d` to the boundary of `r`.
@@ -1102,7 +1753,13 @@ fn ray_exit_distance(p: Vec2, d: Vec2, r: &Rect) -> f64 {
     r.segment_overlap(p, far).map_or(0.0, |(_, t1)| t1 * 1000.0)
 }
 
-fn layout_badge(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, badge: &AtomBadge, pos: Vec2) {
+fn layout_badge(
+    ctx: &mut SchemeCtx<'_>,
+    out: &mut SchemeLayer,
+    badge: &AtomBadge,
+    pos: Vec2,
+    mol_group: &mut SemanticGroup,
+) {
     let r = badge.radius_pt;
     if !(r.is_finite() && r > 0.0) {
         return;
@@ -1110,9 +1767,25 @@ fn layout_badge(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, badge: &AtomBadg
     let fill = hex_or(Some(&badge.fill_hex), 0x9CA3_AFFF);
     let disc = circle_points(pos, r, 32);
     out.fill(Layer::Backdrop, &disc, fill);
-    if let Some(stroke) = badge.stroke_hex.as_deref().and_then(parse_hex_rgba) {
+    let stroke_opt = badge.stroke_hex.as_deref().and_then(parse_hex_rgba);
+    if let Some(stroke) = stroke_opt {
         out.polyline(Layer::Backdrop, &disc, 0.6, stroke, true);
     }
+    let mut verbs = Vec::new();
+    push_circle_verbs(&mut verbs, pos, r);
+    out.vpath(
+        DisplayVectorPath {
+            layer: VectorPathLayer::Backdrop,
+            group_id: mol_group.id.clone(),
+            verbs,
+            fill_rgba: Some(fill),
+            stroke_rgba: stroke_opt,
+            stroke_width_pt: if stroke_opt.is_some() { 0.6 } else { 0.0 },
+            stroke_cap: LineCap::Round,
+            dashed: false,
+        },
+        mol_group,
+    );
     if let Some(label) = badge.label.as_deref().filter(|l| !l.is_empty()) {
         let default_ink = if luminance(fill) < 0.5 {
             0xFFFF_FFFF
@@ -1135,7 +1808,7 @@ fn layout_badge(ctx: &mut SchemeCtx<'_>, out: &mut SchemeLayer, badge: &AtomBadg
         let pb = shaped.placement_box();
         if !pb.is_empty() {
             shaped.translate(pos.sub(pb.center()));
-            out.text(shaped);
+            out.text_in(shaped, mol_group);
         }
     }
 }
@@ -1201,4 +1874,32 @@ pub(crate) fn neighbor_dirs(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_2_push_cubic_arc_clamps_sweep_to_at_most_four_segments() {
+        for (a0, a1) in [
+            (0.0, 1e9),
+            (0.0, -1e9),
+            (-1e12, 1e12),
+            (0.0, f64::MAX),
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let mut verbs = Vec::new();
+            push_cubic_arc(&mut verbs, Vec2::new(0.0, 0.0), 10.0, a0, a1, true);
+            let curve_count = verbs
+                .iter()
+                .filter(|v| matches!(v, PathVerb::CurveTo(_, _, _)))
+                .count();
+            assert!(
+                curve_count <= 4,
+                "arc ({a0}, {a1}) produced {curve_count} cubic segments (expected <= 4)"
+            );
+        }
+    }
 }

@@ -47,6 +47,12 @@ pub enum SceneError {
     },
     #[error("bond `{bond}` connects atom `{atom}` to itself")]
     SelfLoopBond { bond: BondId, atom: AtomId },
+    #[error("duplicate bond `{bond}` between atoms `{a}` and `{b}`")]
+    DuplicateBondPair {
+        bond: BondId,
+        a: AtomId,
+        b: AtomId,
+    },
     #[error("atom `{0}` has non-finite or out-of-range 2D coordinates")]
     NonFiniteCoordinate(AtomId),
     #[error("atom `{0}` has an empty element symbol")]
@@ -636,6 +642,9 @@ impl SceneGraph {
                         && *radius_pt <= MAX_COORD_PT
                         && start_deg.is_finite()
                         && end_deg.is_finite()
+                        && start_deg.abs() <= 3600.0
+                        && end_deg.abs() <= 3600.0
+                        && (end_deg - start_deg).abs() <= 360.0
                         && stroke_width_pt.is_finite()
                         && *stroke_width_pt > 0.0
                         && *stroke_width_pt <= MAX_COORD_PT
@@ -915,6 +924,7 @@ fn validate_atoms_and_bonds(
     }
 
     let mut bond_ids = BTreeSet::new();
+    let mut bond_pairs: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
     for bond in bonds {
         if !bond_ids.insert(bond.id) {
             return Err(SceneError::DuplicateBondId(bond.id));
@@ -943,6 +953,18 @@ fn validate_atoms_and_bonds(
             return Err(SceneError::SelfLoopBond {
                 bond: bond.id,
                 atom: bond.begin,
+            });
+        }
+        let pair = if bond.begin < bond.end {
+            (bond.begin, bond.end)
+        } else {
+            (bond.end, bond.begin)
+        };
+        if !bond_pairs.insert(pair) {
+            return Err(SceneError::DuplicateBondPair {
+                bond: bond.id,
+                a: pair.0,
+                b: pair.1,
             });
         }
     }

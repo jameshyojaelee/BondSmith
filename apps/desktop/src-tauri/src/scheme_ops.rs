@@ -1006,7 +1006,7 @@ pub fn add_arrow(
     let id = next_arrow_id(g);
     let control = matches!(
         kind,
-        ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct
+        ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct | ArrowKind::CurvedFishhook
     )
     .then(|| curved_control(start, end));
     g.arrows.push(SchemeArrow {
@@ -1315,7 +1315,10 @@ pub fn apply_style(g: &mut SceneGraph, r: &Resolved, patch: &StylePatch) -> Resu
         }
         if let Some(k) = patch.arrow_kind {
             a.kind = k;
-            let curved = matches!(k, ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct);
+            let curved = matches!(
+                k,
+                ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct | ArrowKind::CurvedFishhook
+            );
             a.control = if curved {
                 Some(a.control.unwrap_or_else(|| curved_control(a.start, a.end)))
             } else {
@@ -1513,4 +1516,386 @@ pub fn shade_ring(
         opacity: RING_FILL_OPACITY,
     });
     Ok(format!("Shaded {n}-ring"))
+}
+
+// ---------------------------------------------------------------------------
+// Direct-manipulation transforms (v0.3: rotate, flip selection, arrow/shape/stamp handles)
+// ---------------------------------------------------------------------------
+
+fn rotate_pt(p: Point2D, pivot: Point2D, cos_a: f64, sin_a: f64) -> Point2D {
+    let dx = p.x - pivot.x;
+    let dy = p.y - pivot.y;
+    Point2D::new(
+        pivot.x + dx * cos_a - dy * sin_a,
+        pivot.y + dx * sin_a + dy * cos_a,
+    )
+}
+
+/// Rotates ONLY the selected atoms, arrows, text boxes, shapes, and stamps around
+/// `(pivot_x, pivot_y)` (display space, clockwise `angle_deg` -> scene space `-angle_deg`).
+pub fn rotate_resolved(
+    g: &mut SceneGraph,
+    r: &Resolved,
+    angle_display_deg: f64,
+    pivot_display: (f64, f64),
+) -> Result<usize, String> {
+    if r.is_empty() {
+        return Err("nothing selected to rotate".into());
+    }
+    if !(angle_display_deg.is_finite()
+        && pivot_display.0.is_finite()
+        && pivot_display.1.is_finite())
+    {
+        return Err("rotation angle and pivot must be finite".into());
+    }
+    let pivot = display_to_scene(pivot_display.0, pivot_display.1);
+    let scene_deg = -angle_display_deg;
+    let rad = scene_deg.to_radians();
+    let (sin_a, cos_a) = rad.sin_cos();
+
+    let atoms = r.atoms_with_bond_ends(g);
+    let mut count = 0usize;
+    for a in &mut g.atoms {
+        if atoms.contains(&a.id) {
+            a.position = rotate_pt(a.position, pivot, cos_a, sin_a);
+            if let Some(lobe) = a.radical_lobe.as_mut() {
+                lobe.angle_deg += scene_deg;
+            }
+            count += 1;
+        }
+    }
+    for a in &mut g.arrows {
+        if r.arrows.contains(&a.id) {
+            a.start = rotate_pt(a.start, pivot, cos_a, sin_a);
+            a.end = rotate_pt(a.end, pivot, cos_a, sin_a);
+            a.control = a.control.map(|c| rotate_pt(c, pivot, cos_a, sin_a));
+            count += 1;
+        }
+    }
+    for t in &mut g.text_boxes {
+        if r.texts.contains(&t.id) {
+            t.pos = rotate_pt(t.pos, pivot, cos_a, sin_a);
+            count += 1;
+        }
+    }
+    for sh in &mut g.shapes {
+        if r.shapes.contains(&sh.id) {
+            match &mut sh.kind {
+                SchemeShapeKind::CalloutBox { min, max, .. }
+                | SchemeShapeKind::HeaderBar { min, max, .. } => {
+                    let old_c = Point2D::new(0.5 * (min.x + max.x), 0.5 * (min.y + max.y));
+                    let new_c = rotate_pt(old_c, pivot, cos_a, sin_a);
+                    let dx = new_c.x - old_c.x;
+                    let dy = new_c.y - old_c.y;
+                    *min = tp(*min, dx, dy);
+                    *max = tp(*max, dx, dy);
+                }
+                SchemeShapeKind::ArcBracket {
+                    center,
+                    start_deg,
+                    end_deg,
+                    ..
+                } => {
+                    *center = rotate_pt(*center, pivot, cos_a, sin_a);
+                    *start_deg += scene_deg;
+                    *end_deg += scene_deg;
+                }
+            }
+            count += 1;
+        }
+    }
+    for st in &mut g.stamps {
+        if r.stamps.contains(&st.id) {
+            st.pos = rotate_pt(st.pos, pivot, cos_a, sin_a);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Computes the scene-space bounding box of the resolved selection.
+fn selection_bbox(g: &SceneGraph, r: &Resolved) -> Option<BBox> {
+    let mut pts = Vec::new();
+    let atoms = r.atoms_with_bond_ends(g);
+    for a in &g.atoms {
+        if atoms.contains(&a.id) {
+            pts.push(a.position);
+        }
+    }
+    for a in &g.arrows {
+        if r.arrows.contains(&a.id) {
+            pts.push(a.start);
+            pts.push(a.end);
+            if let Some(c) = a.control {
+                pts.push(c);
+            }
+        }
+    }
+    for t in &g.text_boxes {
+        if r.texts.contains(&t.id) {
+            pts.push(t.pos);
+        }
+    }
+    for sh in &g.shapes {
+        if r.shapes.contains(&sh.id) {
+            let bb = shape_bbox(sh);
+            pts.push(Point2D::new(bb.min_x, bb.min_y));
+            pts.push(Point2D::new(bb.max_x, bb.max_y));
+        }
+    }
+    for st in &g.stamps {
+        if r.stamps.contains(&st.id) {
+            pts.push(st.pos);
+        }
+    }
+    BBox::of_points(pts)
+}
+
+/// Mirrors ONLY the selected objects about the selection's bounding-box center.
+pub fn flip_resolved(g: &mut SceneGraph, r: &Resolved, horizontal: bool) -> Result<usize, String> {
+    let bb = selection_bbox(g, r).ok_or_else(|| "nothing selected to flip".to_owned())?;
+    let cx = bb.cx();
+    let cy = bb.cy();
+    let mirror = |p: Point2D| {
+        if horizontal {
+            Point2D::new(2.0 * cx - p.x, p.y)
+        } else {
+            Point2D::new(p.x, 2.0 * cy - p.y)
+        }
+    };
+    let atoms = r.atoms_with_bond_ends(g);
+    let mut count = 0usize;
+    for a in &mut g.atoms {
+        if atoms.contains(&a.id) {
+            a.position = mirror(a.position);
+            if let Some(lobe) = a.radical_lobe.as_mut() {
+                lobe.angle_deg = if horizontal {
+                    180.0 - lobe.angle_deg
+                } else {
+                    -lobe.angle_deg
+                };
+            }
+            count += 1;
+        }
+    }
+    for b in &mut g.bonds {
+        if atoms.contains(&b.begin) && atoms.contains(&b.end) {
+            b.double_bond_offset = match b.double_bond_offset {
+                chem_model::DoubleBondOffset::Left => chem_model::DoubleBondOffset::Right,
+                chem_model::DoubleBondOffset::Right => chem_model::DoubleBondOffset::Left,
+                other => other,
+            };
+        }
+    }
+    for a in &mut g.arrows {
+        if r.arrows.contains(&a.id) {
+            a.start = mirror(a.start);
+            a.end = mirror(a.end);
+            a.control = a.control.map(mirror);
+            count += 1;
+        }
+    }
+    for t in &mut g.text_boxes {
+        if r.texts.contains(&t.id) {
+            t.pos = mirror(t.pos);
+            count += 1;
+        }
+    }
+    for sh in &mut g.shapes {
+        if r.shapes.contains(&sh.id) {
+            match &mut sh.kind {
+                SchemeShapeKind::CalloutBox { min, max, .. }
+                | SchemeShapeKind::HeaderBar { min, max, .. } => {
+                    let (a, b) = (mirror(*min), mirror(*max));
+                    *min = Point2D::new(a.x.min(b.x), a.y.min(b.y));
+                    *max = Point2D::new(a.x.max(b.x), a.y.max(b.y));
+                }
+                SchemeShapeKind::ArcBracket {
+                    center,
+                    start_deg,
+                    end_deg,
+                    ..
+                } => {
+                    *center = mirror(*center);
+                    let (s0, e0) = (*start_deg, *end_deg);
+                    if horizontal {
+                        *start_deg = 180.0 - e0;
+                        *end_deg = 180.0 - s0;
+                    } else {
+                        *start_deg = -e0;
+                        *end_deg = -s0;
+                    }
+                }
+            }
+            count += 1;
+        }
+    }
+    for st in &mut g.stamps {
+        if r.stamps.contains(&st.id) {
+            st.pos = mirror(st.pos);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Updates an existing arrow's endpoints and optional quadratic control point (display `pt`).
+pub fn set_arrow_geometry(
+    g: &mut SceneGraph,
+    id: &str,
+    start_d: (f64, f64),
+    end_d: (f64, f64),
+    control_d: Option<(f64, f64)>,
+) -> Result<String, String> {
+    let aid: ArrowId = parse_id(id, "arrow")?;
+    let start = display_to_scene(start_d.0, start_d.1);
+    let end = display_to_scene(end_d.0, end_d.1);
+    if !start.is_finite() || !end.is_finite() {
+        return Err("arrow coordinates must be finite".into());
+    }
+    if (end.x - start.x).hypot(end.y - start.y) < 2.0 {
+        return Err("arrow length must be at least 2 pt".into());
+    }
+    let ctrl = match control_d {
+        Some((cx, cy)) => {
+            let p = display_to_scene(cx, cy);
+            if !p.is_finite() {
+                return Err("arrow control point must be finite".into());
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    let arrow = g
+        .arrows
+        .iter_mut()
+        .find(|a| a.id == aid)
+        .ok_or_else(|| format!("arrow {aid} not found"))?;
+    let is_curved = matches!(
+        arrow.kind,
+        ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct | ArrowKind::CurvedFishhook
+    );
+    if !is_curved && ctrl.is_some() {
+        return Err(format!(
+            "control point only applies to curved arrows (arrow {aid} is {:?})",
+            arrow.kind
+        ));
+    }
+    arrow.start = start;
+    arrow.end = end;
+    arrow.control = match ctrl {
+        Some(c) => Some(c),
+        None if is_curved => Some(curved_control(start, end)),
+        None => None,
+    };
+    Ok(format!("Updated geometry of arrow {aid}"))
+}
+
+/// Reflects a curved arrow's control point across its start->end chord.
+pub fn flip_arrow_bow(g: &mut SceneGraph, id: &str) -> Result<String, String> {
+    let aid: ArrowId = parse_id(id, "arrow")?;
+    let arrow = g
+        .arrows
+        .iter_mut()
+        .find(|a| a.id == aid)
+        .ok_or_else(|| format!("arrow {aid} not found"))?;
+    if !matches!(
+        arrow.kind,
+        ArrowKind::CurvedMechanism | ArrowKind::CurvedByproduct | ArrowKind::CurvedFishhook
+    ) {
+        return Err(format!(
+            "flip_arrow_bow only applies to curved arrows (arrow {aid} is {:?})",
+            arrow.kind
+        ));
+    }
+    let s = arrow.start;
+    let e = arrow.end;
+    let vx = e.x - s.x;
+    let vy = e.y - s.y;
+    let len2 = vx * vx + vy * vy;
+    if len2 < 1e-12 {
+        return Err("arrow chord is degenerate".into());
+    }
+    let c = arrow.control.unwrap_or_else(|| curved_control(s, e));
+    let t = ((c.x - s.x) * vx + (c.y - s.y) * vy) / len2;
+    let fx = s.x + t * vx;
+    let fy = s.y + t * vy;
+    arrow.control = Some(Point2D::new(2.0 * fx - c.x, 2.0 * fy - c.y));
+    Ok(format!("Flipped bow of arrow {aid}"))
+}
+
+/// Resizes / repositions a framing shape (display-space top-left `(x, y)` + `width` x `height`).
+#[allow(clippy::too_many_arguments)]
+pub fn set_shape_geometry(
+    g: &mut SceneGraph,
+    id: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    arc_start_deg: Option<f64>,
+    arc_end_deg: Option<f64>,
+) -> Result<String, String> {
+    let sid: ShapeId = parse_id(id, "shape")?;
+    if !(x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite()) {
+        return Err("shape geometry must be finite".into());
+    }
+    if width < 2.0 || height < 2.0 {
+        return Err("shape width and height must be at least 2 pt".into());
+    }
+    let a = display_to_scene(x, y);
+    let b = display_to_scene(x + width, y + height);
+    let new_min = Point2D::new(a.x.min(b.x), a.y.min(b.y));
+    let new_max = Point2D::new(a.x.max(b.x), a.y.max(b.y));
+    let shape = g
+        .shapes
+        .iter_mut()
+        .find(|s| s.id == sid)
+        .ok_or_else(|| format!("shape {sid} not found"))?;
+    match &mut shape.kind {
+        SchemeShapeKind::CalloutBox { min, max, .. }
+        | SchemeShapeKind::HeaderBar { min, max, .. } => {
+            *min = new_min;
+            *max = new_max;
+        }
+        SchemeShapeKind::ArcBracket {
+            center,
+            radius_pt,
+            start_deg,
+            end_deg,
+            ..
+        } => {
+            *center = Point2D::new(0.5 * (new_min.x + new_max.x), 0.5 * (new_min.y + new_max.y));
+            *radius_pt = 0.5 * width.max(height);
+            if let Some(sd) = arc_start_deg {
+                if !sd.is_finite() {
+                    return Err("arc_start_deg must be finite".into());
+                }
+                *start_deg = sd;
+            }
+            if let Some(ed) = arc_end_deg {
+                if !ed.is_finite() {
+                    return Err("arc_end_deg must be finite".into());
+                }
+                *end_deg = ed;
+            }
+        }
+    }
+    Ok(format!("Updated geometry of shape {sid}"))
+}
+
+/// Scales a chemistry stamp (safely clamped to `0.4..=3.0`).
+pub fn set_stamp_scale(g: &mut SceneGraph, id: &str, scale: f64) -> Result<String, String> {
+    let sid: StampId = parse_id(id, "stamp")?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("stamp scale must be finite and positive".into());
+    }
+    let clamped = scale.clamp(0.4, 3.0);
+    let stamp = g
+        .stamps
+        .iter_mut()
+        .find(|s| s.id == sid)
+        .ok_or_else(|| format!("stamp {sid} not found"))?;
+    stamp.scale = clamped;
+    Ok(format!("Scaled stamp {sid} to {clamped:.2}x"))
 }

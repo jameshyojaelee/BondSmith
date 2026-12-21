@@ -8,10 +8,16 @@ use chem_model::SceneGraph;
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 
-use crate::config::{LiveBridgeInfo, discover_live_bridge, is_process_alive};
+use crate::config::{
+    LiveBridgeInfo, discover_live_bridge, is_process_alive, validate_loopback_bridge_url,
+};
 use crate::error::AiError;
-use crate::nmr_assist::fulmer_solvents_json;
-use crate::tools::{ToolContext, ToolEngine};
+use crate::nmr_assist::{LiveNmrSnapshot, fulmer_solvents_json};
+use crate::tools::{
+    ToolContext, ToolEngine, fetch_live_nmr, fetch_live_scene, fetch_live_selection,
+    fetch_live_study, format_atom_topology_table, parse_live_study_warnings,
+    resolve_live_bridge_info,
+};
 
 /// Supported MCP protocol revisions (newest preferred).
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -69,6 +75,37 @@ impl McpServer {
     #[must_use]
     pub fn context_mut(&mut self) -> &mut ToolContext {
         &mut self.ctx
+    }
+
+    /// Fetches `GET /api/study` from the discovered live desktop instance (1.5s timeout, PID-verified)
+    /// and hydrates any optional `"warnings"` array into `self.ctx.live_warnings`.
+    #[must_use]
+    pub fn fetch_live_study(&mut self) -> Option<Value> {
+        let bridge = resolve_live_bridge_info(&mut self.ctx)?;
+        let study = fetch_live_study(&bridge)?;
+        self.ctx.live_warnings = parse_live_study_warnings(&study);
+        Some(study)
+    }
+
+    /// Fetches `GET /api/scene` from the discovered live desktop instance.
+    #[must_use]
+    pub fn fetch_live_scene(&mut self) -> Option<SceneGraph> {
+        let bridge = resolve_live_bridge_info(&mut self.ctx)?;
+        fetch_live_scene(&bridge)
+    }
+
+    /// Fetches `GET /api/selection` from the discovered live desktop instance.
+    #[must_use]
+    pub fn fetch_live_selection(&mut self) -> Option<Vec<String>> {
+        let bridge = resolve_live_bridge_info(&mut self.ctx)?;
+        fetch_live_selection(&bridge)
+    }
+
+    /// Fetches `GET /api/nmr` from the discovered live desktop instance.
+    #[must_use]
+    pub fn fetch_live_nmr(&mut self) -> Option<LiveNmrSnapshot> {
+        let bridge = resolve_live_bridge_info(&mut self.ctx)?;
+        fetch_live_nmr(&bridge)
     }
 
     /// Runs the newline-delimited JSON-RPC 2.0 loop over `reader` and `writer` until EOF,
@@ -239,7 +276,7 @@ impl McpServer {
                     "name": "bondsmith-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "BondSmith local chemistry & 1D NMR MCP server. Use tools for RDKit/InChI molecular properties, publication reaction schemes, pure-Rust Bruker 1D NMR processing, heuristic shift-window checks, and Experimental Section HRMS drafting."
+                "instructions": "BondSmith local chemistry & 1D NMR MCP server. Use tools for RDKit/InChI molecular properties, scientific structure validation (`validate_structure`), publication reaction schemes, pure-Rust Bruker 1D NMR processing, heuristic shift-window checks, and Experimental Section HRMS drafting."
             }),
         )
     }
@@ -399,17 +436,45 @@ impl McpServer {
         )
     }
 
-    fn handle_resources_read(&self, id: Value, params: &Value) -> Value {
+    fn handle_resources_read(&mut self, id: Value, params: &Value) -> Value {
         let Some(uri) = params.get("uri").and_then(Value::as_str) else {
             return json_rpc_error(id, -32602, "resources/read missing `uri`".to_owned());
         };
         let payload = match uri {
-            "bondsmith://styles" => serde_json::to_value(&self.ctx.styles).unwrap_or_else(|_| json!({})),
+            "bondsmith://styles" => {
+                serde_json::to_value(&self.ctx.styles).unwrap_or_else(|_| json!({}))
+            }
             "bondsmith://solvents/fulmer" => fulmer_solvents_json(),
-            "bondsmith://active-study" => json!({
-                "active_study": self.ctx.active_study_summary,
-                "active_scene": self.ctx.active_scene,
-            }),
+            "bondsmith://active-study" => {
+                let mut live_study: Option<Value> = None;
+                if let Some(bridge) = resolve_live_bridge_info(&mut self.ctx) {
+                    live_study = fetch_live_study(&bridge);
+                    if let Some(ref st) = live_study {
+                        self.ctx.live_warnings = parse_live_study_warnings(st);
+                    }
+                    if let Some(sc) = fetch_live_scene(&bridge) {
+                        self.ctx.live_atom_topology = Some(format_atom_topology_table(&sc));
+                        self.ctx.active_scene = Some(sc);
+                    }
+                    if let Some(sel) = fetch_live_selection(&bridge) {
+                        self.ctx.live_selection_ids = sel;
+                    }
+                }
+                let has_live_nmr = live_study
+                    .as_ref()
+                    .and_then(|v| v.get("nmr_experiment"))
+                    .is_some_and(|v| !v.is_null())
+                    || self.ctx.live_nmr_snapshot.is_some();
+                let active_study = live_study.or_else(|| self.ctx.active_study_summary.clone());
+                json!({
+                    "active_study": active_study,
+                    "active_scene": self.ctx.active_scene,
+                    "selection_ids": self.ctx.live_selection_ids,
+                    "atom_topology": self.ctx.resolved_atom_topology(),
+                    "warnings": self.ctx.live_warnings,
+                    "has_live_nmr": has_live_nmr,
+                })
+            }
             other => {
                 return json_rpc_error(id, -32602, format!("Unknown resource URI: `{other}`"));
             }
@@ -541,10 +606,14 @@ for `{cname}` (SMILES: `{smiles}`), preserving exact CODATA/AME2020 calculated H
         bridge: &LiveBridgeInfo,
         scene: &SceneGraph,
     ) -> Result<(), LiveBridgePushError> {
-        let url = format!("{}/api/scene", bridge.url.trim_end_matches('/'));
+        let base_url = validate_loopback_bridge_url(&bridge.url)
+            .map_err(|e| LiveBridgePushError::Fatal(e.to_string()))?;
+        let url = format!("{}/api/scene", base_url.as_str().trim_end_matches('/'));
         let mut req = self.http.post(&url).json(&json!({ "scene": scene }));
         if !bridge.token.is_empty() {
-            req = req.bearer_auth(bridge.token.expose());
+            req = req
+                .header("X-BondSmith-Token", bridge.token.expose())
+                .bearer_auth(bridge.token.expose());
         }
         let resp = req
             .send()

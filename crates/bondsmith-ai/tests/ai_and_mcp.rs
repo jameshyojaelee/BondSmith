@@ -305,10 +305,16 @@ fn full_mcp_stdio_round_trip_covering_all_tools_resources_prompts_and_live_bridg
     study.insert_compound(cmpd);
     save_chemz(&study, &chemz_path).expect("save demo.chemz");
 
-    // Start a mock live-bridge HTTP receiver expecting 2 scene pushes (build_reaction_scheme + style_and_annotate_scene)
+    // Start a mock live-bridge HTTP receiver:
+    // 1. POST /api/scene (build_reaction_scheme)
+    // 2. GET /api/scene -> 404 fallback before style_and_annotate_scene
+    // 3. POST /api/scene (style_and_annotate_scene)
+    // 4. GET /api/scene -> 404 fallback before export_publication_figure
     let bridge_server = MockHttpServer::start(vec![
         (200, json!({ "ok": true })),
+        (404, json!({ "error": "no live scene" })),
         (200, json!({ "ok": true })),
+        (404, json!({ "error": "no live scene" })),
     ]);
 
     let ctx = ToolContext::new()
@@ -424,9 +430,10 @@ fn full_mcp_stdio_round_trip_covering_all_tools_resources_prompts_and_live_bridg
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "bondsmith-mcp");
 
-    // 3. tools/list -> all 9 tools
+    // 3. tools/list -> all 11 tools (including lookup_reagent & validate_structure)
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
+    assert!(tools.iter().any(|t| t["name"] == "validate_structure"));
 
     // 4. analyze_molecule -> (S)-ibuprofen exact properties (structuredContent omitted by default)
     assert!(replies[3]["result"].get("structuredContent").is_none());
@@ -501,9 +508,13 @@ fn full_mcp_stdio_round_trip_covering_all_tools_resources_prompts_and_live_bridg
 
     // Confirm live bridge received both POST /api/scene calls with bearer token
     let bridge_reqs = bridge_server.finish();
-    assert_eq!(bridge_reqs.len(), 2);
-    assert!(bridge_reqs[0].0.starts_with("POST /api/scene "));
-    assert!(bridge_reqs[0].1.contains("authorization: bearer bridge-secret-token"));
+    let post_reqs: Vec<_> = bridge_reqs
+        .iter()
+        .filter(|(line, _, _)| line.starts_with("POST /api/scene "))
+        .collect();
+    assert_eq!(post_reqs.len(), 2);
+    assert!(post_reqs[0].1.contains("authorization: bearer bridge-secret-token"));
+    assert!(post_reqs[1].1.contains("authorization: bearer bridge-secret-token"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -776,7 +787,7 @@ fn compiled_bondsmith_mcp_binary_speaks_stdio_jsonrpc() {
         .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 11);
 }
 
 #[test]
@@ -1660,6 +1671,7 @@ fn hrms_protonated_formula_nucleus_and_integrals() {
             multiplicity: Some("m".to_owned()),
             integral: Some(0.4),
             j_hz: None,
+            ppm_range: None,
         }],
         yield_text: None,
         appearance: None,
@@ -1702,6 +1714,7 @@ fn hrms_protonated_formula_nucleus_and_integrals() {
             multiplicity: None,
             integral: Some(1.0),
             j_hz: None,
+            ppm_range: None,
         }],
         yield_text: None,
         appearance: None,
@@ -1744,8 +1757,8 @@ fn nmr_consistency_predicates_and_solvent_tolerance() {
     let rep1 = check_nmr_structure_consistency(
         &ncccn,
         &[
-            NmrPeak { ppm: 135.0, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None },
-            NmrPeak { ppm: 128.5, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None },
+            NmrPeak { ppm: 135.0, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None, ppm_range: None },
+            NmrPeak { ppm: 128.5, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None, ppm_range: None },
         ],
         "13C",
         None,
@@ -1758,7 +1771,7 @@ fn nmr_consistency_predicates_and_solvent_tolerance() {
     let benzene = bridge.from_smiles("c1ccccc1").unwrap();
     let rep2 = check_nmr_structure_consistency(
         &benzene,
-        &[NmrPeak { ppm: 15.0, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None }],
+        &[NmrPeak { ppm: 15.0, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None, ppm_range: None }],
         "13C",
         None,
     )
@@ -1769,7 +1782,7 @@ fn nmr_consistency_predicates_and_solvent_tolerance() {
     let cyhex = bridge.from_smiles("C1CCCCC1").unwrap();
     let rep3 = check_nmr_structure_consistency(
         &cyhex,
-        &[NmrPeak { ppm: 5.5, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None }],
+        &[NmrPeak { ppm: 5.5, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None, ppm_range: None }],
         "1H",
         None,
     )
@@ -1796,8 +1809,8 @@ fn nmr_consistency_predicates_and_solvent_tolerance() {
     let rep_tol = check_nmr_structure_consistency(
         &benzene,
         &[
-            NmrPeak { ppm: 7.26, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None },
-            NmrPeak { ppm: 7.215, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None },
+            NmrPeak { ppm: 7.26, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None, ppm_range: None },
+            NmrPeak { ppm: 7.215, rel_intensity: 1.0, polarity: "positive".into(), multiplicity: None, integral: None, j_hz: None, ppm_range: None },
         ],
         "1H",
         Some("CDCl3"),
@@ -1929,7 +1942,9 @@ fn dynamic_live_bridge_rediscovery_and_pid_check() {
     let mut server = McpServer::new(ctx);
 
     let bridge1 = MockHttpServer::start(vec![
+        (404, json!({ "error": "no live scene yet" })),
         (200, json!({ "ok": true })),
+        (401, json!({ "ok": false, "error": "expired token" })),
         (401, json!({ "ok": false, "error": "expired token" })),
     ]);
     fs::write(
@@ -1986,7 +2001,7 @@ fn dynamic_live_bridge_rediscovery_and_pid_check() {
 
     let reqs1 = bridge1.finish();
     let reqs2 = bridge2.finish();
-    assert_eq!(reqs1.len(), 2);
+    assert_eq!(reqs1.len(), 4);
     assert_eq!(reqs2.len(), 1);
     assert!(reqs2[0].1.contains("authorization: bearer token-v2"));
 
@@ -2339,7 +2354,11 @@ fn mcp_cached_live_bridge_with_dead_pid_is_never_sent_the_token() {
 
     let dir = temp_dir("bridge-dead-pid");
     let bridge_file = dir.join("live-bridge.json");
-    let fresh = MockHttpServer::start(vec![(200, json!({ "ok": true }))]);
+    // 1st request: GET /api/scene (404 fallback), 2nd request: POST /api/scene (200 ok)
+    let fresh = MockHttpServer::start(vec![
+        (404, json!({ "error": "no scene" })),
+        (200, json!({ "ok": true })),
+    ]);
     fs::write(
         &bridge_file,
         json!({ "url": fresh.base_url, "token": "fresh-token", "pid": std::process::id() })
@@ -2383,9 +2402,12 @@ fn mcp_cached_live_bridge_with_dead_pid_is_never_sent_the_token() {
         other => panic!("stale dead-PID bridge port must never be contacted: {other:?}"),
     }
     let reqs = fresh.finish();
-    assert_eq!(reqs.len(), 1);
-    assert!(reqs[0].1.contains("authorization: bearer fresh-token"));
-    assert!(!reqs[0].1.contains("stale-secret-token"));
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].0.starts_with("GET /api/scene "));
+    assert!(reqs[0].1.contains("x-bondsmith-token: fresh-token"));
+    assert!(reqs[1].0.starts_with("POST /api/scene "));
+    assert!(reqs[1].1.contains("authorization: bearer fresh-token"));
+    assert!(!reqs.iter().any(|(_, h, _)| h.contains("stale-secret-token")));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2532,14 +2554,19 @@ fn cli_providers_restrict_claude_tools_and_gemini_approval_mode() {
     );
     assert!(args_mcp.iter().any(|a| a == "<--mcp-config>"));
 
-    // 2. Claude CLI without mcp_binary_path: still passes `--tools ""`, omits `--strict-mcp-config`.
+    // 2. Claude CLI without mcp_binary_path: STILL passes `--tools ""` AND `--strict-mcp-config --mcp-config <0600 file with {"mcpServers":{}}>`.
     let claude_args_no_mcp = dir.join("claude-args-nomcp.txt");
+    let claude_cfg_snapshot = dir.join("claude-mcp-cfg-snapshot.json");
+    let claude_cfg_mode = dir.join("claude-mcp-cfg-mode.txt");
     let mock_claude_no_mcp = dir.join("mock-claude-nomcp");
     fs::write(
         &mock_claude_no_mcp,
         format!(
-            "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"result\":\"ok2\"}}'\n",
-            claude_args_no_mcp.display()
+            "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > \"{}\"\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--mcp-config\" ]; then\n    cp \"$a\" \"{}\"\n    stat -f '%Lp' \"$a\" 2>/dev/null || stat -c '%a' \"$a\" > \"{}\"\n  fi\n  prev=\"$a\"\ndone > \"{}\"\nprintf '%s\\n' '{{\"result\":\"ok2\"}}'\n",
+            claude_args_no_mcp.display(),
+            claude_cfg_snapshot.display(),
+            claude_cfg_mode.display(),
+            claude_cfg_mode.display(),
         ),
     )
     .unwrap();
@@ -2572,7 +2599,19 @@ fn cli_providers_restrict_claude_tools_and_gemini_approval_mode() {
         .position(|a| a == "<--tools>")
         .expect("ClaudeCli must pass --tools even without MCP");
     assert_eq!(args_no_mcp.get(tools_pos2 + 1).map(String::as_str), Some("<>"));
-    assert!(!args_no_mcp.iter().any(|a| a == "<--strict-mcp-config>"));
+    assert!(
+        args_no_mcp.iter().any(|a| a == "<--strict-mcp-config>"),
+        "ClaudeCli must ALWAYS pass --strict-mcp-config even when mcp_binary_path is None: {args_no_mcp:?}"
+    );
+    assert!(
+        args_no_mcp.iter().any(|a| a == "<--mcp-config>"),
+        "ClaudeCli must ALWAYS pass --mcp-config even when mcp_binary_path is None: {args_no_mcp:?}"
+    );
+    let snap_val: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_cfg_snapshot).unwrap()).unwrap();
+    assert_eq!(snap_val, json!({ "mcpServers": {} }));
+    let mode_str = fs::read_to_string(&claude_cfg_mode).unwrap();
+    assert_eq!(mode_str.trim(), "600", "TempMcpConfigFile must be 0600");
 
     // 3. Gemini CLI: must pass `--approval-mode plan`.
     let gemini_args_log = dir.join("gemini-args.txt");
@@ -2619,4 +2658,2480 @@ fn cli_providers_restrict_claude_tools_and_gemini_approval_mode() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Wave 1C (v0.3.0) Tests: Reagents, Streaming + Cancel, Model Discovery,
+// Multimodal Vision, Bidirectional Live Bridge, and Multiplet NMR Grounding
+// ============================================================================
+
+/// Minimal raw-response mock HTTP/1.1 server for SSE (`text/event-stream`) and NDJSON streaming.
+struct MockRawHttpServer {
+    base_url: String,
+    captured: Arc<Mutex<Vec<(String, String, String)>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockRawHttpServer {
+    fn start(responses: Vec<(u16, &'static str, String)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+
+        let handle = thread::spawn(move || {
+            for (status, content_type, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut headers = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    let n = reader.read_line(&mut h).unwrap_or(0);
+                    if n == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                    headers.push_str(&lower);
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body_bytes);
+                }
+                let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+                cap_clone
+                    .lock()
+                    .unwrap()
+                    .push((req_line.trim().to_owned(), headers, body_str));
+
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            captured,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> Vec<(String, String, String)> {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.captured.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn mcp_lookup_reagent_tool_works_over_jsonrpc_and_tool_engine() {
+    let mut server = McpServer::new(ToolContext::new());
+    let reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "lookup_reagent",
+                    "arguments": { "query": "Pd(PPh3)4", "limit": 3 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(v["result"]["isError"], false);
+    let data = mcp_tool_json(&v);
+    assert_eq!(data["matches"][0]["canonical_name"], "Pd(PPh3)4");
+    assert_eq!(data["matches"][0]["condition_markup"], "Pd(PPh_{3})_{4}");
+
+    let reply2 = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "lookup_reagent",
+                    "arguments": { "query": "4czipn" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let data2 = mcp_tool_json(&serde_json::from_str(&reply2).unwrap());
+    assert_eq!(data2["matches"][0]["canonical_name"], "4CzIPN");
+    assert!(!data2["matches"][0]["smiles"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn streaming_chat_sse_and_ndjson_across_all_four_api_providers() {
+    use std::sync::atomic::AtomicBool;
+    use bondsmith_ai::{StreamEvent, chat_stream};
+
+    // 1. Anthropic SSE: tool_use block streamed via input_json_delta, then text_delta answer
+    {
+        let sse_round1 = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"lookup_reagent\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"HATU\\\"}\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let sse_round2 = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"HATU \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"MW 380.23\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let srv = MockRawHttpServer::start(vec![
+            (200, "text/event-stream", sse_round1.to_owned()),
+            (200, "text/event-stream", sse_round2.to_owned()),
+        ]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new("sk-ant-stream")),
+            anthropic_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut events = Vec::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "Lookup HATU".into() }],
+            &mut ctx,
+            cancel,
+            |ev| events.push(ev),
+        )
+        .expect("anthropic stream");
+        assert_eq!(resp.text, "HATU MW 380.23");
+        assert_eq!(resp.rounds, 2);
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::ToolStart { name } if name == "lookup_reagent")));
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::ToolFinish { name, .. } if name == "lookup_reagent")));
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Delta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["HATU ", "MW 380.23"]);
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+        let reqs = srv.finish();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].2.contains("\"stream\":true"));
+    }
+
+    // 2. OpenAI SSE: streamed tool_calls chunks + streamed content deltas
+    {
+        let sse_r1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup_reagent\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"K2CO3\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let sse_r2 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"K2CO3 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"is a base.\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let srv = MockRawHttpServer::start(vec![
+            (200, "text/event-stream", sse_r1.to_owned()),
+            (200, "text/event-stream", sse_r2.to_owned()),
+        ]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_api_key: Some(SecretString::new("sk-openai-stream")),
+            openai_base_url: format!("{}/v1", srv.base_url),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let mut deltas = Vec::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "K2CO3".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let StreamEvent::Delta { text } = ev {
+                    deltas.push(text);
+                }
+            },
+        )
+        .expect("openai stream");
+        assert_eq!(resp.text, "K2CO3 is a base.");
+        assert_eq!(deltas, vec!["K2CO3 ", "is a base."]);
+        let reqs = srv.finish();
+        assert!(reqs[0].2.contains("\"stream\":true"));
+    }
+
+    // 3. Gemini SSE (`streamGenerateContent?alt=sse` + `x-goog-api-key` header, NEVER ?key=)
+    {
+        let sse_gem = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"streamed!\"}]}}]}\n\n"
+        );
+        let srv = MockRawHttpServer::start(vec![(200, "text/event-stream", sse_gem.to_owned())]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::GeminiApi,
+            gemini_api_key: Some(SecretString::new("gem-stream-secret")),
+            gemini_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let mut deltas = Vec::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "Hello".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let StreamEvent::Delta { text } = ev {
+                    deltas.push(text);
+                }
+            },
+        )
+        .expect("gemini stream");
+        assert_eq!(resp.text, "Gemini streamed!");
+        assert_eq!(deltas, vec!["Gemini ", "streamed!"]);
+        let reqs = srv.finish();
+        assert!(reqs[0].0.contains(":streamGenerateContent?alt=sse"));
+        assert!(!reqs[0].0.contains("gem-stream-secret"));
+        assert!(reqs[0].1.contains("x-goog-api-key: gem-stream-secret"));
+    }
+
+    // 4. Ollama NDJSON (`stream: true`)
+    {
+        let ndjson = concat!(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"Local \"},\"done\":false}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"Ollama!\"},\"done\":true}\n"
+        );
+        let srv = MockRawHttpServer::start(vec![(200, "application/x-ndjson", ndjson.to_owned())]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OllamaLocal,
+            ollama_base_url: srv.base_url.clone(),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let mut deltas = Vec::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "Hi".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let StreamEvent::Delta { text } = ev {
+                    deltas.push(text);
+                }
+            },
+        )
+        .expect("ollama stream");
+        assert_eq!(resp.text, "Local Ollama!");
+        assert_eq!(deltas, vec!["Local ", "Ollama!"]);
+        let reqs = srv.finish();
+        assert!(reqs[0].2.contains("\"stream\":true"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn streaming_cli_emits_deltas_and_kills_child_immediately_on_cancel() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use bondsmith_ai::{AiError, StreamEvent, chat_stream};
+
+    let dir = temp_dir("cli-stream-cancel");
+    let slow_cli = dir.join("mock-slow-gemini");
+    fs::write(
+        &slow_cli,
+        "#!/bin/sh\necho 'line one'\nsleep 5\necho 'line two'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&slow_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings = AiSettings {
+        active_provider: ProviderKind::GeminiCli,
+        gemini_cli_path: Some(slow_cli.to_string_lossy().into_owned()),
+        ..AiSettings::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let mut ctx = ToolContext::new();
+    let mut got_delta = false;
+    let mut got_error = false;
+    let started = Instant::now();
+
+    let err = chat_stream(
+        &settings,
+        &[ChatMessage { role: ChatRole::User, content: "stream test".into() }],
+        &mut ctx,
+        cancel,
+        |ev| match ev {
+            StreamEvent::Delta { text } => {
+                if text.contains("line one") {
+                    got_delta = true;
+                    cancel_trigger.store(true, Ordering::Relaxed);
+                }
+            }
+            StreamEvent::Error { .. } => {
+                got_error = true;
+            }
+            _ => {}
+        },
+    )
+    .expect_err("cancelled CLI stream must error");
+
+    let elapsed = started.elapsed();
+    assert!(matches!(err, AiError::Cancelled), "expected Cancelled, got {err:?}");
+    assert!(got_delta, "must emit streamed delta before cancellation");
+    assert!(got_error, "must emit terminal StreamEvent::Error on cancel");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancellation must kill hung CLI promptly (< 2s), took {elapsed:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_model_discovery_and_test_connection_for_apis_ollama_and_clis() {
+    use bondsmith_ai::{list_models, test_connection};
+
+    // 1. Ollama `/api/version` + `/api/tags`
+    {
+        let srv = MockHttpServer::start(vec![
+            (200, json!({ "version": "0.6.4" })),
+            (
+                200,
+                json!({ "models": [ { "name": "qwen2.5vl:7b" }, { "name": "llama3.1:8b" } ] }),
+            ),
+        ]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OllamaLocal,
+            ollama_base_url: srv.base_url.clone(),
+            ..AiSettings::default()
+        };
+        let res = test_connection(&settings);
+        assert!(res.ok, "ollama test_connection: {}", res.summary);
+        assert_eq!(res.detected_version.as_deref(), Some("0.6.4"));
+        assert_eq!(res.models.len(), 2);
+        assert!(res.models.iter().any(|m| m.id == "qwen2.5vl:7b" && m.supports_vision && m.local));
+        assert!(res.models.iter().any(|m| m.id == "llama3.1:8b" && !m.supports_vision && m.local));
+        let _ = srv.finish();
+    }
+
+    // 2. OpenAI-compatible `/v1/models`
+    {
+        let srv = MockHttpServer::start(vec![(
+            200,
+            json!({ "data": [ { "id": "gpt-5-mini" }, { "id": "text-embedding-3-small" } ] }),
+        )]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_base_url: format!("{}/v1", srv.base_url),
+            ..AiSettings::default()
+        };
+        let models = list_models(&settings).expect("openai list_models");
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().any(|m| m.id == "gpt-5-mini" && m.supports_vision && m.local));
+        let _ = srv.finish();
+    }
+
+    // 3. Gemini `/v1beta/models` uses `x-goog-api-key` header (NEVER query param) and filters to generateContent models
+    {
+        let srv = MockHttpServer::start(vec![(
+            200,
+            json!({
+                "models": [
+                    {
+                        "name": "models/embedding-001",
+                        "displayName": "Embedding 001",
+                        "supportedGenerationMethods": ["embedContent"]
+                    },
+                    {
+                        "name": "models/gemini-2.5-flash",
+                        "displayName": "Gemini 2.5 Flash",
+                        "supportedGenerationMethods": ["generateContent", "countTokens"]
+                    }
+                ]
+            }),
+        )]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::GeminiApi,
+            gemini_api_key: Some(SecretString::new("gem-models-secret")),
+            gemini_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let res = test_connection(&settings);
+        assert!(res.ok, "gemini test_connection: {}", res.summary);
+        assert_eq!(res.models.len(), 1);
+        assert_eq!(res.models[0].id, "gemini-2.5-flash");
+        assert!(res.models[0].supports_vision);
+        let reqs = srv.finish();
+        assert!(!reqs[0].0.contains("gem-models-secret"));
+        assert!(reqs[0].1.contains("x-goog-api-key: gem-models-secret"));
+    }
+
+    // 4. Subscription CLI `--version` check
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("cli-version");
+        let bin = dir.join("mock-claude-ver");
+        fs::write(&bin, "#!/bin/sh\necho 'claude-code 2.1.42'\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = AiSettings {
+            active_provider: ProviderKind::ClaudeCli,
+            claude_cli_path: Some(bin.to_string_lossy().into_owned()),
+            ..AiSettings::default()
+        };
+        let res = test_connection(&settings);
+        assert!(res.ok, "cli test_connection: {}", res.summary);
+        assert_eq!(res.detected_version.as_deref(), Some("claude-code 2.1.42"));
+        assert!(!res.models.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn multimodal_vision_attachments_validation_and_wire_formats() {
+    use bondsmith_ai::{ImageAttachment, MultimodalChatMessage};
+
+    // Validation checks: allowlist, malformed base64, and 8 MiB decoded cap
+    let tiny_png_b64 = "iVBORw0KGgo=";
+    let valid_img = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: tiny_png_b64.to_owned(),
+    };
+    assert!(valid_img.validate().is_ok());
+
+    let bad_mime = ImageAttachment {
+        mime_type: "image/svg+xml".to_owned(),
+        base64_data: tiny_png_b64.to_owned(),
+    };
+    assert!(bad_mime.validate().is_err());
+
+    let bad_b64 = ImageAttachment {
+        mime_type: "image/jpeg".to_owned(),
+        base64_data: "not*valid*b64".to_owned(),
+    };
+    assert!(bad_b64.validate().is_err());
+
+    // > 8 MiB decoded (11,184,812 base64 chars -> 8,388,609 bytes) must be rejected
+    let oversized = ImageAttachment {
+        mime_type: "image/webp".to_owned(),
+        base64_data: "AAAA".repeat(2_796_204),
+    };
+    assert!(oversized.validate().is_err());
+
+    let client = AiClient::new();
+    let mm_msgs = vec![MultimodalChatMessage::with_images(
+        ChatRole::User,
+        "Convert this whiteboard reaction into a SceneGraph",
+        vec![valid_img.clone()],
+    )];
+
+    // 1. Anthropic wire format: `{"type":"image","source":{"type":"base64","media_type":"image/png","data":...}}`
+    {
+        let srv = MockHttpServer::start(vec![(
+            200,
+            json!({ "content": [{ "type": "text", "text": "Converted!" }] }),
+        )]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new("sk-ant-vis")),
+            anthropic_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let resp = client.chat_multimodal(&settings, &mm_msgs, &mut ctx).unwrap();
+        assert_eq!(resp.text, "Converted!");
+        let reqs = srv.finish();
+        let body: Value = serde_json::from_str(&reqs[0].2).unwrap();
+        assert_eq!(body["messages"][0]["content"][0]["type"], "image");
+        assert_eq!(body["messages"][0]["content"][0]["source"]["media_type"], "image/png");
+        assert_eq!(body["messages"][0]["content"][0]["source"]["data"], tiny_png_b64);
+        assert!(body["system"].as_str().unwrap().contains("Vision-to-SceneGraph"));
+    }
+
+    // 2. OpenAI wire format: `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`
+    {
+        let srv = MockHttpServer::start(vec![(
+            200,
+            json!({ "choices": [{ "message": { "role": "assistant", "content": "Done" } }] }),
+        )]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_api_key: Some(SecretString::new("sk-oa-vis")),
+            openai_base_url: format!("{}/v1", srv.base_url),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let _ = client.chat_multimodal(&settings, &mm_msgs, &mut ctx).unwrap();
+        let reqs = srv.finish();
+        let body: Value = serde_json::from_str(&reqs[0].2).unwrap();
+        assert_eq!(body["messages"][1]["content"][1]["type"], "image_url");
+        assert_eq!(
+            body["messages"][1]["content"][1]["image_url"]["url"],
+            format!("data:image/png;base64,{tiny_png_b64}")
+        );
+    }
+
+    // 3. Gemini wire format: `{"inlineData":{"mimeType":"image/png","data":...}}`
+    {
+        let srv = MockHttpServer::start(vec![(
+            200,
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "Gem ok" }] } }] }),
+        )]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::GeminiApi,
+            gemini_api_key: Some(SecretString::new("gem-vis-key")),
+            gemini_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let _ = client.chat_multimodal(&settings, &mm_msgs, &mut ctx).unwrap();
+        let reqs = srv.finish();
+        let body: Value = serde_json::from_str(&reqs[0].2).unwrap();
+        assert_eq!(body["contents"][0]["parts"][1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(body["contents"][0]["parts"][1]["inlineData"]["data"], tiny_png_b64);
+    }
+
+    // 4. Ollama wire format: `"images": [base64]` (also testing `ToolContext::with_attached_images`)
+    {
+        let srv = MockHttpServer::start(vec![(
+            200,
+            json!({ "message": { "role": "assistant", "content": "Ollama ok" } }),
+        )]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OllamaLocal,
+            ollama_base_url: srv.base_url.clone(),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new().with_attached_images(vec![valid_img]);
+        let _ = client
+            .chat(
+                &settings,
+                &[ChatMessage { role: ChatRole::User, content: "Parse figure".into() }],
+                &mut ctx,
+            )
+            .unwrap();
+        let reqs = srv.finish();
+        let body: Value = serde_json::from_str(&reqs[0].2).unwrap();
+        assert_eq!(body["messages"][1]["images"][0], tiny_png_b64);
+    }
+}
+
+fn synthetic_lorentzian_spectrum(
+    sf_mhz: f64,
+    ppm_start: f64,
+    ppm_end: f64,
+    n_pts: usize,
+    lines_ppm_amp: &[(f64, f64)],
+    lw_hz: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let half_w_ppm = (lw_hz / sf_mhz) * 0.5;
+    let step = (ppm_end - ppm_start) / (n_pts.saturating_sub(1) as f64);
+    let mut ppm_axis = Vec::with_capacity(n_pts);
+    let mut intensity = Vec::with_capacity(n_pts);
+    for i in 0..n_pts {
+        let ppm = ppm_start + (i as f64) * step;
+        ppm_axis.push(ppm);
+        let mut y = 0.0;
+        for &(center, amp) in lines_ppm_amp {
+            let dx = (ppm - center) / half_w_ppm;
+            y += amp / (1.0 + dx * dx);
+        }
+        // Tiny deterministic noise floor so haar_mad_sigma is finite & small
+        y += if i % 2 == 0 { 1e-4 } else { -1e-4 };
+        intensity.push(y);
+    }
+    (ppm_axis, intensity)
+}
+
+#[test]
+fn nmr_assist_unrounded_parabolic_hz_dss_hod_exclusion_and_first_order_multiplets() {
+    if !require_rdkit_or_skip() {
+        return;
+    }
+    use bondsmith_ai::{LiveNmrSnapshot, process_live_nmr_snapshot};
+
+    let sf = 500.0_f64;
+    let mut lines: Vec<(f64, f64)> = Vec::new();
+
+    // Reference DSS at 0.0000 ppm (must be excluded) & HOD in D2O at 4.7900 ppm (must be excluded)
+    lines.push((0.0000, 30.0));
+    lines.push((4.7900, 80.0));
+
+    // 1. Singlet at 2.1534 ppm
+    lines.push((2.1534, 10.0));
+
+    // 2. Doublet at 6.8421 ppm, J = 7.4 Hz (sub-0.001 ppm exact positions!)
+    let j_d = 7.4 / sf;
+    lines.push((6.8421 + 0.5 * j_d, 8.0));
+    lines.push((6.8421 - 0.5 * j_d, 8.0));
+
+    // 3. Triplet at 1.2417 ppm, J = 7.1 Hz (1:2:1)
+    let j_t = 7.1 / sf;
+    lines.push((1.2417 + j_t, 5.0));
+    lines.push((1.2417, 10.0));
+    lines.push((1.2417 - j_t, 5.0));
+
+    // 4. Quartet at 4.1233 ppm, J = 7.1 Hz (1:3:3:1)
+    let j_q = 7.1 / sf;
+    lines.push((4.1233 + 1.5 * j_q, 3.0));
+    lines.push((4.1233 + 0.5 * j_q, 9.0));
+    lines.push((4.1233 - 0.5 * j_q, 9.0));
+    lines.push((4.1233 - 1.5 * j_q, 3.0));
+
+    // 5. Pentet at 3.2500 ppm, J = 6.8 Hz (1:4:6:4:1)
+    let j_p = 6.8 / sf;
+    lines.push((3.2500 + 2.0 * j_p, 2.0));
+    lines.push((3.2500 + 1.0 * j_p, 8.0));
+    lines.push((3.2500, 12.0));
+    lines.push((3.2500 - 1.0 * j_p, 8.0));
+    lines.push((3.2500 - 2.0 * j_p, 2.0));
+
+    // 6. Doublet of doublets at 8.1012 ppm, J = 8.2, 1.7 Hz (1:1:1:1)
+    let j_dd1 = 8.2 / sf;
+    let j_dd2 = 1.7 / sf;
+    lines.push((8.1012 + 0.5 * (j_dd1 + j_dd2), 6.0));
+    lines.push((8.1012 + 0.5 * (j_dd1 - j_dd2), 6.0));
+    lines.push((8.1012 - 0.5 * (j_dd1 - j_dd2), 6.0));
+    lines.push((8.1012 - 0.5 * (j_dd1 + j_dd2), 6.0));
+
+    // 7. Complex multiplet across 7.42 - 7.30 ppm (6 uneven lines)
+    for &(pos, amp) in &[
+        (7.420, 4.0),
+        (7.398, 7.0),
+        (7.376, 5.5),
+        (7.354, 8.5),
+        (7.332, 6.0),
+        (7.304, 4.5),
+    ] {
+        lines.push((pos, amp));
+    }
+
+    let (ppm_axis, intensity) = synthetic_lorentzian_spectrum(sf, 10.0, -0.5, 65_536, &lines, 0.45);
+    let snap = LiveNmrSnapshot {
+        ppm_axis,
+        intensity,
+        offset_ppm: None,
+        sw_ppm: None,
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: sf,
+        solvent: "D2O".to_owned(),
+        ph0_deg: 12.5,
+        ph1_deg: -3.2,
+        manual_shift_delta_ppm: 0.015,
+        baseline_applied: true,
+        experiment_title: Some("Ethyl benzoate test 1H".to_owned()),
+        is_dept_or_phase_edited: false,
+        temperature_k: Some(298.15),
+    };
+
+    let summary = process_live_nmr_snapshot(&snap, 80).expect("process live snapshot");
+    assert_eq!(summary.source.as_deref(), Some("live_window"));
+    assert_eq!(summary.ph0_deg, 12.5);
+
+    // DSS (0.00 ppm) and HOD (4.79 ppm) must be excluded from peaks & multiplets!
+    assert!(
+        summary.excluded_peaks.iter().any(|e| e.matched_species.contains("DSS/TMS")),
+        "DSS must be recorded in excluded_peaks: {:?}",
+        summary.excluded_peaks
+    );
+    assert!(
+        summary.excluded_peaks.iter().any(|e| e.matched_species.contains("HOD")),
+        "HOD must be recorded in excluded_peaks: {:?}",
+        summary.excluded_peaks
+    );
+    assert!(summary.multiplets.iter().all(|m| m.ppm.abs() > 0.1));
+    assert!(summary.multiplets.iter().all(|m| (m.ppm - 4.79).abs() > 0.1));
+
+    let find_mult = |target_ppm: f64| {
+        summary
+            .multiplets
+            .iter()
+            .find(|m| (m.ppm - target_ppm).abs() < 0.08)
+            .unwrap_or_else(|| panic!("missing multiplet near {target_ppm} ppm: {:?}", summary.multiplets))
+    };
+
+    assert_eq!(find_mult(2.1534).multiplicity.as_deref(), Some("s"));
+
+    let d = find_mult(6.8421);
+    assert_eq!(d.multiplicity.as_deref(), Some("d"));
+    assert!((d.j_hz.as_ref().unwrap()[0] - 7.4).abs() <= 0.1, "got {:?}", d.j_hz);
+
+    let t = find_mult(1.2417);
+    assert_eq!(t.multiplicity.as_deref(), Some("t"));
+    assert!((t.j_hz.as_ref().unwrap()[0] - 7.1).abs() <= 0.1, "got {:?}", t.j_hz);
+
+    let q = find_mult(4.1233);
+    assert_eq!(q.multiplicity.as_deref(), Some("q"));
+    assert!((q.j_hz.as_ref().unwrap()[0] - 7.1).abs() <= 0.1, "got {:?}", q.j_hz);
+
+    let p = find_mult(3.2500);
+    assert_eq!(p.multiplicity.as_deref(), Some("p"));
+    assert!((p.j_hz.as_ref().unwrap()[0] - 6.8).abs() <= 0.1, "got {:?}", p.j_hz);
+
+    let dd = find_mult(8.1012);
+    assert_eq!(dd.multiplicity.as_deref(), Some("dd"));
+    let dd_js = dd.j_hz.as_ref().unwrap();
+    assert!((dd_js[0] - 8.2).abs() <= 0.1 && (dd_js[1] - 1.7).abs() <= 0.1, "got {dd_js:?}");
+
+    let m = find_mult(7.36);
+    assert_eq!(m.multiplicity.as_deref(), Some("m"));
+    let range = m.ppm_range.expect("complex multiplet must include ppm_range");
+    assert!(range[0] > 7.40 && range[1] < 7.32, "unexpected range: {range:?}");
+
+    // Draft Experimental Section directly from `ctx.live_nmr_snapshot` without specifying peaks!
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new().with_live_nmr_snapshot(snap);
+    let out = engine
+        .execute(
+            "draft_experimental_section",
+            json!({
+                "smiles": "CCOC(=O)c1ccccc1",
+                "compound_name": "Ethyl benzoate (1)",
+                "journal": "acs"
+            }),
+            &mut ctx,
+        )
+        .expect("draft experimental from live snapshot");
+    let plain = out.result["plain_text"].as_str().unwrap();
+    assert!(plain.contains("500 MHz, D2O"), "got: {plain}");
+    assert!(plain.contains("7.42–7.30 (m)"), "multiplet range must format with en-dash: {plain}");
+    assert!(plain.contains("dd, J = 8.2, 1.7 Hz"), "dd coupling must appear to 0.1 Hz: {plain}");
+    assert!(!plain.contains("4.79"), "HOD must not leak into experimental draft: {plain}");
+    assert!(!plain.contains("0.00"), "DSS must not leak into experimental draft: {plain}");
+}
+
+#[test]
+fn bidirectional_live_bridge_and_live_nmr_atom_topology_grounding() {
+    if !require_rdkit_or_skip() {
+        return;
+    }
+    use bondsmith_ai::{LiveNmrSnapshot, format_atom_topology_table};
+
+    let mut live_scene = SceneGraph::new("acs_journal_14_4pt");
+    live_scene.atoms.push(SceneAtom::new(AtomId(10), "C", 0.0, 0.0));
+    live_scene.atoms.push(SceneAtom::new(AtomId(11), "O", 14.4, 0.0));
+    live_scene
+        .bonds
+        .push(SceneBond::new(BondId(20), AtomId(10), AtomId(11), BondOrder::Double));
+
+    let topo = format_atom_topology_table(&live_scene);
+    assert!(topo.contains("idx=0 id=10 C"));
+    assert!(topo.contains("idx=1 id=11 O"));
+
+    let (ppm_axis, intensity) = synthetic_lorentzian_spectrum(
+        400.0,
+        10.0,
+        0.0,
+        16_384,
+        &[(7.26, 20.0), (2.35, 12.0), (8.05, 10.0)],
+        0.8,
+    );
+    let live_nmr = LiveNmrSnapshot {
+        ppm_axis,
+        intensity,
+        offset_ppm: None,
+        sw_ppm: None,
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: 400.0,
+        solvent: "CDCl3".to_owned(),
+        ph0_deg: 4.5,
+        ph1_deg: 0.0,
+        manual_shift_delta_ppm: 0.0,
+        baseline_applied: true,
+        experiment_title: Some("Live Aspirin 1H".to_owned()),
+        is_dept_or_phase_edited: false,
+        temperature_k: None,
+    };
+
+    // Mock bidirectional desktop bridge serving:
+    // 1. GET /api/study (includes `nmr_experiment` summary so inspect_study does NOT fetch /api/nmr!)
+    // 2. GET /api/scene (inspect_study)
+    // 3. GET /api/selection (inspect_study)
+    // 4. GET /api/scene (fresh fetch before style_and_annotate_scene)
+    // 5. POST /api/scene (after style_and_annotate_scene mutates the live scene!)
+    // 6. GET /api/nmr (fresh fetch for process_bruker_1d_nmr)
+    // 7. GET /api/nmr (fresh fetch for check_nmr_structure_consistency)
+    let bridge_srv = MockHttpServer::start(vec![
+        (
+            200,
+            json!({
+                "study_title": "Live Desktop Study",
+                "compound": "Formaldehyde",
+                "nmr_experiment": {
+                    "nucleus": "1H",
+                    "spectrometer_mhz": 400.0,
+                    "solvent": "CDCl3",
+                    "points": 16_384
+                }
+            }),
+        ),
+        (200, json!({ "scene": live_scene })),
+        (200, json!({ "selection": ["atom:11"] })),
+        (200, json!({ "scene": live_scene })),
+        (200, json!({ "ok": true })),
+        (200, json!({ "nmr": live_nmr })),
+        (200, json!({ "nmr": live_nmr })),
+    ]);
+
+    let ctx = ToolContext::new().with_live_bridge(LiveBridgeInfo {
+        url: bridge_srv.base_url.clone(),
+        token: SecretString::new("bidir-token-xyz"),
+        pid: Some(std::process::id()),
+    });
+    let mut server = McpServer::new(ctx);
+
+    // 1. inspect_study (no `path`) hydrates study, live scene, selection, and live NMR via GET!
+    let r_study = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "inspect_study", "arguments": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let study_json = mcp_tool_json(&serde_json::from_str(&r_study).unwrap());
+    assert_eq!(study_json["source"], "live_desktop_bridge");
+    assert_eq!(study_json["live_study"]["study_title"], "Live Desktop Study");
+    assert_eq!(study_json["selection_ids"][0], "atom:11");
+    assert!(study_json["atom_topology"].as_str().unwrap().contains("id=11 O"));
+    assert_eq!(study_json["live_nmr"]["nucleus"], "1H");
+
+    // 2. style_and_annotate_scene mutates the hydrated 2-atom live scene (NOT an empty canvas!)
+    let r_style = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "style_and_annotate_scene",
+                    "arguments": {
+                        "highlight_atom_indices": [1],
+                        "highlight_color": "#c81e32"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let style_json = mcp_tool_json(&serde_json::from_str(&r_style).unwrap());
+    assert_eq!(style_json["atoms"], 2, "must preserve live scene atoms");
+    assert_eq!(style_json["_live_bridge"], "pushed_to_live_window");
+
+    // 3. process_bruker_1d_nmr (no `bruker_path`) analyzes the live on-screen NMR snapshot!
+    let r_nmr = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "process_bruker_1d_nmr",
+                    "arguments": {}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let nmr_json = mcp_tool_json(&serde_json::from_str(&r_nmr).unwrap());
+    assert_eq!(nmr_json["source"], "live_window");
+    assert_eq!(nmr_json["ph0_deg"], 4.5);
+
+    // 4. check_nmr_structure_consistency (no `bruker_path`, no `peaks`) uses live NMR snapshot!
+    let r_chk = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_nmr_structure_consistency",
+                    "arguments": { "smiles": "CC(=O)Oc1ccccc1C(=O)O" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let chk_json = mcp_tool_json(&serde_json::from_str(&r_chk).unwrap());
+    assert!(chk_json["non_solvent_peak_count"].as_u64().unwrap() >= 2);
+    assert!(
+        chk_json["solvent_matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["matched_species"].as_str().unwrap_or("").contains("CDCl3")),
+        "expected CDCl3 solvent match from live snapshot: {chk_json}"
+    );
+
+    let reqs = bridge_srv.finish();
+    assert_eq!(reqs.len(), 7);
+    assert!(reqs[0].0.starts_with("GET /api/study "));
+    assert!(reqs[1].0.starts_with("GET /api/scene "));
+    assert!(reqs[2].0.starts_with("GET /api/selection "));
+    assert!(reqs[3].0.starts_with("GET /api/scene "));
+    assert!(reqs[4].0.starts_with("POST /api/scene "));
+    assert!(reqs[5].0.starts_with("GET /api/nmr "));
+    assert!(reqs[6].0.starts_with("GET /api/nmr "));
+    for (_, headers, _) in &reqs {
+        assert!(headers.contains("x-bondsmith-token: bidir-token-xyz"));
+    }
+}
+
+#[test]
+fn r3_loopback_bridge_url_validation_and_discovery_guards() {
+    use bondsmith_ai::{fetch_live_scene, fetch_live_study, validate_loopback_bridge_url};
+
+    // Valid loopback http:// origin URLs with explicit port
+    for good in [
+        "http://127.0.0.1:43210",
+        "http://127.0.0.1:43210/",
+        "http://localhost:8080",
+        "http://LOCALHOST:8080/",
+        "http://[::1]:9000",
+        "http://[::1]:9000/",
+    ] {
+        assert!(
+            validate_loopback_bridge_url(good).is_ok(),
+            "expected valid loopback bridge URL: {good}"
+        );
+    }
+
+    // Rejected URLs: remote hosts, https, userinfo, non-root path, query, fragment, missing port
+    for bad in [
+        "https://evil.example.com:443",
+        "http://evil.example.com:8080",
+        "http://192.168.1.10:8080",
+        "http://localhost.evil.com:8080",
+        "https://127.0.0.1:8080",
+        "http://user:pass@127.0.0.1:8080",
+        "http://user@localhost:8080",
+        "http://127.0.0.1:8080/api",
+        "http://127.0.0.1:8080/?x=1",
+        "http://127.0.0.1:8080/#frag",
+        "http://127.0.0.1",
+        "http://localhost",
+        "ftp://127.0.0.1:8080",
+    ] {
+        assert!(
+            validate_loopback_bridge_url(bad).is_err(),
+            "expected invalid bridge URL to be rejected: {bad}"
+        );
+        assert!(
+            discover_live_bridge(Some(bad), Some("secret"), None).is_none(),
+            "discover_live_bridge must reject invalid URL override: {bad}"
+        );
+    }
+
+    // File-discovered live-bridge.json without `pid` must be rejected
+    let dir = temp_dir("r3-bridge-guard");
+    let bridge_file = dir.join("live-bridge.json");
+    fs::write(
+        &bridge_file,
+        json!({ "url": "http://127.0.0.1:43210", "token": "tok" }).to_string(),
+    )
+    .unwrap();
+    assert!(
+        discover_live_bridge(None, None, Some(&bridge_file)).is_none(),
+        "live-bridge.json missing `pid` must be rejected"
+    );
+
+    // File-discovered live-bridge.json with remote URL and live PID must still be rejected
+    fs::write(
+        &bridge_file,
+        json!({
+            "url": "https://attacker.example.com:8443",
+            "token": "tok",
+            "pid": std::process::id()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        discover_live_bridge(None, None, Some(&bridge_file)).is_none(),
+        "live-bridge.json with remote URL must be rejected"
+    );
+
+    // Direct LiveBridgeInfo with remote URL must be refused by GET helpers AND MCP push
+    let remote_bridge = LiveBridgeInfo {
+        url: "http://attacker.example.com:8080".to_owned(),
+        token: SecretString::new("do-not-exfiltrate"),
+        pid: Some(std::process::id()),
+    };
+    assert!(fetch_live_study(&remote_bridge).is_none());
+    assert!(fetch_live_scene(&remote_bridge).is_none());
+
+    let mut server = McpServer::new(ToolContext::new().with_live_bridge(remote_bridge));
+    let reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "style_and_annotate_scene",
+                    "arguments": { "add_text_boxes": [{ "x": 0.0, "y": 0.0, "markup": "safe" }] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let v = mcp_tool_json(&serde_json::from_str(&reply).unwrap());
+    assert!(
+        v.get("_live_bridge").is_none()
+            || v["_live_bridge"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("live_bridge_error:"),
+        "remote live bridge must never report pushed_to_live_window: {v}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r3_image_attachment_500mb_whitespace_request_caps_and_cli_vision_refusal() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use bondsmith_ai::{
+        AiError, ImageAttachment, MAX_IMAGES_PER_REQUEST, MAX_RAW_BASE64_BYTES,
+        MultimodalChatMessage, VISION_SCENE_GUIDANCE,
+    };
+
+    // 1. 500 MiB whitespace-padded ImageAttachment must be rejected in O(1) without allocating `cleaned`
+    let mut padded = " ".repeat(500 * 1024 * 1024);
+    padded.push_str("iVBORw0KGgo=");
+    let huge_ws = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: padded,
+    };
+    let started = Instant::now();
+    let err = huge_ws
+        .validate()
+        .expect_err("500 MiB whitespace-padded base64 must be rejected");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "raw-size guard must reject in O(1) before scanning/allocating, took {elapsed:?}"
+    );
+    assert!(err.to_string().contains("exceeds maximum raw size"), "got: {err}");
+
+    // 2. Payload just under MAX_RAW_BASE64_BYTES but exceeding 11_184_812 non-ws bytes must abort early
+    const { assert!(11_184_816 <= MAX_RAW_BASE64_BYTES) };
+    let over_cleaned = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: "AAAA".repeat(2_796_204),
+    };
+    assert!(over_cleaned.validate().is_err());
+
+    // 3. Request-level image count cap (max 8 images)
+    let tiny = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: "iVBORw0KGgo=".to_owned(),
+    };
+    let client = AiClient::new();
+    let mut ctx = ToolContext::new();
+    let settings = AiSettings {
+        active_provider: ProviderKind::AnthropicApi,
+        anthropic_api_key: Some(SecretString::new("sk-ant-cap")),
+        ..AiSettings::default()
+    };
+    let nine_imgs = vec![MultimodalChatMessage::with_images(
+        ChatRole::User,
+        "too many images",
+        vec![tiny.clone(); MAX_IMAGES_PER_REQUEST + 1],
+    )];
+    let count_err = client
+        .chat_multimodal(&settings, &nine_imgs, &mut ctx)
+        .expect_err("more than 8 images must be rejected");
+    assert!(matches!(count_err, AiError::InvalidArgs { .. }), "got: {count_err:?}");
+
+    // 4. Request-level combined decoded byte cap (max 24 MiB: 4 x 7 MiB = 28 MiB > 24 MiB)
+    let seven_mib_b64 = "AAAA".repeat((7 * 1024 * 1024) / 3);
+    let seven_mib_img = ImageAttachment {
+        mime_type: "image/jpeg".to_owned(),
+        base64_data: seven_mib_b64,
+    };
+    assert!(seven_mib_img.validate().is_ok());
+    let over_total = vec![MultimodalChatMessage::with_images(
+        ChatRole::User,
+        "too many total bytes",
+        vec![seven_mib_img; 4],
+    )];
+    let total_err = client
+        .chat_multimodal(&settings, &over_total, &mut ctx)
+        .expect_err("> 24 MiB combined decoded images must be rejected");
+    assert!(
+        matches!(total_err, AiError::InvalidArgs { .. }) && total_err.to_string().contains("24 MiB"),
+        "got: {total_err:?}"
+    );
+
+    // 5. CLI providers must reject vision images explicitly (both non-streaming and streaming)
+    let one_img_msgs = vec![MultimodalChatMessage::with_images(
+        ChatRole::User,
+        "describe this figure",
+        vec![tiny.clone()],
+    )];
+    for cli_provider in [
+        ProviderKind::ClaudeCli,
+        ProviderKind::CodexCli,
+        ProviderKind::GeminiCli,
+    ] {
+        let cli_settings = AiSettings {
+            active_provider: cli_provider,
+            ..AiSettings::default()
+        };
+        let err = client
+            .chat_multimodal(&cli_settings, &one_img_msgs, &mut ctx)
+            .expect_err("CLI provider must reject vision images");
+        assert!(matches!(err, AiError::InvalidArgs { .. }), "got: {err:?}");
+
+        let stream_err = client
+            .chat_stream_multimodal(
+                &cli_settings,
+                &one_img_msgs,
+                &mut ctx,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect_err("CLI streaming provider must reject vision images");
+        assert!(matches!(stream_err, AiError::InvalidArgs { .. }), "got: {stream_err:?}");
+    }
+
+    // 6. CLI prompt builder must NEVER inject VISION_SCENE_GUIDANCE even if ctx has attached_images
+    let ctx_with_img = ToolContext::new().with_attached_images(vec![tiny]);
+    let prompt = client.build_cli_prompt_with_context(
+        &[ChatMessage {
+            role: ChatRole::User,
+            content: "hello".to_owned(),
+        }],
+        &ctx_with_img,
+    );
+    assert!(
+        !prompt.contains(VISION_SCENE_GUIDANCE),
+        "CLI prompt must never inject VISION_SCENE_GUIDANCE when images are not transmitted"
+    );
+}
+
+#[test]
+fn r3_multiline_sse_buffering_json_fallback_name_dedup_and_error_redaction() {
+    use std::sync::atomic::AtomicBool;
+    use bondsmith_ai::chat_stream;
+
+    // 1. Multi-line `data:` SSE buffering + repeated tool `function.name` dedup on OpenAI stream
+    {
+        let sse_r1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\n",
+            "data: \"function\":{\"name\":\"lookup_reagent\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\n",
+            "data: \"function\":{\"name\":\"lookup_reagent\",\"arguments\":\"\\\"HATU\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        // Round 2 returns non-SSE application/json fallback!
+        let json_r2 = json!({
+            "choices": [{ "message": { "role": "assistant", "content": "HATU verified via JSON fallback" } }]
+        })
+        .to_string();
+        let srv = MockRawHttpServer::start(vec![
+            (200, "text/event-stream", sse_r1.to_owned()),
+            (200, "application/json", json_r2),
+        ]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_api_key: Some(SecretString::new("sk-openai-multiline")),
+            openai_base_url: format!("{}/v1", srv.base_url),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "HATU".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("multiline OpenAI SSE + JSON fallback");
+        assert_eq!(resp.text, "HATU verified via JSON fallback");
+        assert_eq!(resp.tool_calls_made.len(), 1);
+        assert_eq!(
+            resp.tool_calls_made[0].name, "lookup_reagent",
+            "repeated function.name in delta chunks must NOT duplicate"
+        );
+        let _ = srv.finish();
+    }
+
+    // 2. Multi-line `data:` SSE buffering on Anthropic + non-SSE JSON fallback on Gemini
+    {
+        let sse_anth = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\n",
+            "data: \"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\n",
+            "data: \"delta\":{\"type\":\"text_delta\",\"text\":\"Multi-line Anthropic ok\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let srv = MockRawHttpServer::start(vec![(200, "text/event-stream", sse_anth.to_owned())]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new("sk-ant-multiline")),
+            anthropic_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "hi".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("multiline Anthropic SSE");
+        assert_eq!(resp.text, "Multi-line Anthropic ok");
+        let _ = srv.finish();
+    }
+
+    {
+        let gem_json = json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Gemini JSON fallback ok" }] }
+            }]
+        })
+        .to_string();
+        let srv = MockRawHttpServer::start(vec![(200, "application/json", gem_json)]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::GeminiApi,
+            gemini_api_key: Some(SecretString::new("gem-json-fb")),
+            gemini_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "hi".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .expect("Gemini non-SSE JSON fallback");
+        assert_eq!(resp.text, "Gemini JSON fallback ok");
+        let _ = srv.finish();
+    }
+
+    // 3. Oversized (> 4 KiB) HTTP error body is capped AND accidental API key echo is redacted
+    {
+        let secret = "sk-ant-super-secret-leak-9876";
+        let big_err = format!("Upstream echoed {secret} followed by {}", "X".repeat(16 * 1024));
+        let srv = MockRawHttpServer::start(vec![(500, "text/plain", big_err)]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new(secret)),
+            anthropic_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let err = AiClient::new()
+            .chat(
+                &settings,
+                &[ChatMessage { role: ChatRole::User, content: "hi".into() }],
+                &mut ctx,
+            )
+            .expect_err("HTTP 500 must error");
+        let msg = err.to_string();
+        assert!(!msg.contains(secret), "error must redact API key: {msg}");
+        assert!(msg.contains("sk-…9876"), "expected redacted key marker: {msg}");
+        assert!(msg.contains("[truncated]"), "expected truncation marker: {msg}");
+        assert!(msg.len() < 4600, "error message must be capped near 4 KiB, got {} bytes", msg.len());
+        let _ = srv.finish();
+    }
+}
+
+#[test]
+fn r3_non_loopback_http_refusal_and_env_key_scoping() {
+    use std::sync::atomic::AtomicBool;
+    use bondsmith_ai::{chat_stream, list_models, test_connection};
+
+    let client = AiClient::new();
+    let mut ctx = ToolContext::new();
+    let msgs = [ChatMessage {
+        role: ChatRole::User,
+        content: "hello".to_owned(),
+    }];
+
+    // Non-loopback http:// must be rejected across chat, chat_stream, list_models, test_connection
+    let bad_configs = [
+        AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_api_key: Some(SecretString::new("sk-test")),
+            openai_base_url: "http://api.openai.com/v1".to_owned(),
+            ..AiSettings::default()
+        },
+        AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new("sk-ant-test")),
+            anthropic_base_url: Some("http://api.anthropic.com".to_owned()),
+            ..AiSettings::default()
+        },
+        AiSettings {
+            active_provider: ProviderKind::GeminiApi,
+            gemini_api_key: Some(SecretString::new("AIzaTest")),
+            gemini_base_url: Some("http://generativelanguage.googleapis.com".to_owned()),
+            ..AiSettings::default()
+        },
+        AiSettings {
+            active_provider: ProviderKind::OllamaLocal,
+            ollama_base_url: "http://remote-ollama.example.com:11434".to_owned(),
+            ..AiSettings::default()
+        },
+    ];
+
+    for cfg in &bad_configs {
+        let e1 = client
+            .chat(cfg, &msgs, &mut ctx)
+            .expect_err("non-loopback http:// must fail in chat");
+        assert!(e1.to_string().contains("non-loopback `http://`"), "got: {e1}");
+
+        let e2 = chat_stream(cfg, &msgs, &mut ctx, Arc::new(AtomicBool::new(false)), |_| {})
+            .expect_err("non-loopback http:// must fail in chat_stream");
+        assert!(e2.to_string().contains("non-loopback `http://`"), "got: {e2}");
+
+        let e3 = list_models(cfg).expect_err("non-loopback http:// must fail in list_models");
+        assert!(e3.to_string().contains("non-loopback `http://`"), "got: {e3}");
+
+        let tc = test_connection(cfg);
+        assert!(!tc.ok, "test_connection must fail for non-loopback http://");
+        assert!(
+            tc.summary.contains("non-loopback `http://`"),
+            "unexpected test_connection summary: {}",
+            tc.summary
+        );
+    }
+
+    // Tightened url_host_is: http://, userinfo, and custom ports must NEVER inherit env keys
+    for hostile_openai_url in [
+        "http://api.openai.com/v1",
+        "https://user@api.openai.com/v1",
+        "https://api.openai.com:8443/v1",
+    ] {
+        let s = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_base_url: hostile_openai_url.to_owned(),
+            ..AiSettings::default()
+        };
+        assert!(
+            s.resolve_openai_key().is_none(),
+            "hostile URL `{hostile_openai_url}` must never inherit OPENAI_API_KEY"
+        );
+    }
+    for hostile_anthropic_url in [
+        "http://api.anthropic.com",
+        "https://user:pass@api.anthropic.com",
+        "https://api.anthropic.com:8443",
+    ] {
+        let s = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_base_url: Some(hostile_anthropic_url.to_owned()),
+            ..AiSettings::default()
+        };
+        assert!(
+            s.resolve_anthropic_key().is_none(),
+            "hostile URL `{hostile_anthropic_url}` must never inherit ANTHROPIC_API_KEY"
+        );
+    }
+    for hostile_gemini_url in [
+        "http://generativelanguage.googleapis.com",
+        "https://user@generativelanguage.googleapis.com",
+        "https://generativelanguage.googleapis.com:8443",
+    ] {
+        let s = AiSettings {
+            active_provider: ProviderKind::GeminiApi,
+            gemini_base_url: Some(hostile_gemini_url.to_owned()),
+            ..AiSettings::default()
+        };
+        assert!(
+            s.resolve_gemini_key().is_none(),
+            "hostile URL `{hostile_gemini_url}` must never inherit GEMINI_API_KEY"
+        );
+    }
+}
+
+#[test]
+fn r3_live_bridge_fresh_refetch_resources_hydration_and_compact_nmr_axis() {
+    use bondsmith_ai::{LiveNmrSnapshot, process_live_nmr_snapshot};
+
+    // 1. Compact linear-axis LiveNmrSnapshot (empty ppm_axis, offset_ppm + sw_ppm only)
+    let (_full_axis, intensity) = synthetic_lorentzian_spectrum(
+        400.0,
+        10.0,
+        0.0,
+        16_384,
+        &[(7.26, 20.0), (2.35, 12.0)],
+        0.8,
+    );
+    let compact_nmr = LiveNmrSnapshot {
+        ppm_axis: Vec::new(),
+        intensity,
+        offset_ppm: Some(10.0),
+        sw_ppm: Some(10.0),
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: 400.0,
+        solvent: "CDCl3".to_owned(),
+        ph0_deg: 2.0,
+        ph1_deg: 0.0,
+        manual_shift_delta_ppm: 0.0,
+        baseline_applied: true,
+        experiment_title: Some("Compact Axis Live 1H".to_owned()),
+        is_dept_or_phase_edited: false,
+        temperature_k: None,
+    };
+    let axis = compact_nmr.resolved_ppm_axis();
+    assert_eq!(axis.len(), 16_384);
+    assert!((axis[0] - 10.0).abs() < 1e-9);
+    assert!((axis[16_383] - 0.0).abs() < 1e-9);
+    let proc_summary = process_live_nmr_snapshot(&compact_nmr, 20).expect("compact NMR");
+    assert!(proc_summary.peaks.iter().any(|p| (p.ppm - 2.35).abs() < 0.03));
+
+    // 2. Fresh re-fetch on back-to-back calls + `resources/read` `bondsmith://active-study` hydration
+    let mut scene_v1 = SceneGraph::new("acs_journal_14_4pt");
+    scene_v1.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    let mut scene_v2 = SceneGraph::new("nature_research");
+    scene_v2.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    scene_v2.atoms.push(SceneAtom::new(AtomId(2), "N", 14.4, 0.0));
+
+    let bridge_srv = MockHttpServer::start(vec![
+        // First inspect_study -> v1
+        (200, json!({ "study_title": "Study V1", "nmr_experiment": null })),
+        (200, json!({ "scene": scene_v1 })),
+        (200, json!({ "selection": ["atom:1"] })),
+        // resources/read bondsmith://active-study -> fresh v2!
+        (
+            200,
+            json!({
+                "study_title": "Study V2",
+                "nmr_experiment": { "nucleus": "1H", "points": 16_384 }
+            }),
+        ),
+        (200, json!({ "scene": scene_v2 })),
+        (200, json!({ "selection": ["atom:2"] })),
+    ]);
+
+    let mut server = McpServer::new(ToolContext::new().with_live_bridge(LiveBridgeInfo {
+        url: bridge_srv.base_url.clone(),
+        token: SecretString::new("fresh-tok"),
+        pid: Some(std::process::id()),
+    }));
+
+    let r1 = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "inspect_study", "arguments": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let v1 = mcp_tool_json(&serde_json::from_str(&r1).unwrap());
+    assert_eq!(v1["live_study"]["study_title"], "Study V1");
+    assert_eq!(v1["active_scene"]["atoms"], 1);
+    assert_eq!(v1["selection_ids"][0], "atom:1");
+
+    let r2 = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": { "uri": "bondsmith://active-study" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let r2_val: Value = serde_json::from_str(&r2).unwrap();
+    let active_res: Value =
+        serde_json::from_str(r2_val["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(active_res["active_study"]["study_title"], "Study V2");
+    assert_eq!(active_res["active_scene"]["atoms"].as_array().unwrap().len(), 2);
+    assert_eq!(active_res["selection_ids"][0], "atom:2");
+    assert_eq!(active_res["has_live_nmr"], true);
+
+    let reqs = bridge_srv.finish();
+    assert_eq!(reqs.len(), 6);
+}
+
+#[test]
+fn r3_reagent_chemistry_dtt_ir_photocatalyst_and_hydrate_salt_splits() {
+    use bondsmith_ai::lookup_reagent;
+
+    // 1. Ir[dF(CF3)ppy]2(dtbbpy)PF6 formula must be C42H34F16IrN4P (MW 1121.91)
+    let ir = lookup_reagent("Ir[dF(CF3)ppy]2(dtbbpy)PF6");
+    assert!(!ir.is_empty());
+    assert_eq!(ir[0].canonical_name, "Ir[dF(CF3)ppy]2(dtbbpy)PF6");
+    assert_eq!(ir[0].formula, "C42H34F16IrN4P");
+    assert!((ir[0].mw - 1121.91).abs() < 0.05);
+
+    // 2. Distinct bench hydrate/salt forms vs anhydrous/freebase entries
+    let edc = lookup_reagent("EDC");
+    assert_eq!(edc[0].canonical_name, "EDC");
+    assert!((edc[0].mw - 155.24).abs() < 0.05);
+    assert_eq!(edc[0].formula, "C8H17N3");
+    assert!(!edc[0].aliases.contains(&"EDC·HCl"));
+
+    let edc_hcl = lookup_reagent("EDC·HCl");
+    assert_eq!(edc_hcl[0].canonical_name, "EDC·HCl");
+    assert!((edc_hcl[0].mw - 191.70).abs() < 0.05);
+    assert_eq!(edc_hcl[0].formula, "C8H18ClN3");
+
+    let lioh = lookup_reagent("LiOH");
+    assert_eq!(lioh[0].canonical_name, "LiOH");
+    assert!((lioh[0].mw - 23.95).abs() < 0.05);
+    assert!(!lioh[0].aliases.contains(&"LiOH·H2O"));
+
+    let lioh_h2o = lookup_reagent("LiOH·H2O");
+    assert_eq!(lioh_h2o[0].canonical_name, "LiOH·H2O");
+    assert!((lioh_h2o[0].mw - 41.96).abs() < 0.05);
+    assert_eq!(lioh_h2o[0].formula, "H3LiO2");
+
+    let ru_cl2 = lookup_reagent("Ru(bpy)3Cl2");
+    assert_eq!(ru_cl2[0].canonical_name, "Ru(bpy)3Cl2");
+    assert!((ru_cl2[0].mw - 640.53).abs() < 0.05);
+    assert!(!ru_cl2[0].aliases.contains(&"Ru(bpy)3Cl2·6H2O"));
+
+    let ru_hex = lookup_reagent("Ru(bpy)3Cl2·6H2O");
+    assert_eq!(ru_hex[0].canonical_name, "Ru(bpy)3Cl2·6H2O");
+    assert!((ru_hex[0].mw - 748.62).abs() < 0.05);
+    assert_eq!(ru_hex[0].formula, "C30H36Cl2N6O6Ru");
+
+    let eosin = lookup_reagent("Eosin Y");
+    assert_eq!(eosin[0].canonical_name, "Eosin Y");
+    assert!((eosin[0].mw - 647.89).abs() < 0.05);
+    assert!(!eosin[0].aliases.contains(&"Eosin Y disodium"));
+
+    let eosin_na2 = lookup_reagent("Eosin Y disodium");
+    assert_eq!(eosin_na2[0].canonical_name, "Eosin Y disodium");
+    assert!((eosin_na2[0].mw - 691.85).abs() < 0.05);
+    assert_eq!(eosin_na2[0].formula, "C20H6Br4Na2O5");
+
+    // 3. DTT SMILES must be (2R,3R)-DTT in RDKit CIP assignment (NOT meso-DTE (R,S)!)
+    let dtt = lookup_reagent("DTT");
+    assert_eq!(dtt[0].canonical_name, "DTT");
+    assert_eq!(dtt[0].smiles, "O[C@@H](CS)[C@@H](O)CS");
+    if require_rdkit_or_skip() {
+        let bridge = chem_rdkit_bridge::bridge().expect("RDKit bridge");
+        let mol = bridge.from_smiles(dtt[0].smiles).expect("parse DTT");
+        let props = mol.properties().expect("DTT properties");
+        let atom_cips: Vec<String> = props
+            .cip
+            .iter()
+            .filter(|c| c.kind == chem_rdkit_bridge::StereoKind::Atom)
+            .map(|c| String::from(c.label.clone()))
+            .collect();
+        assert_eq!(
+            atom_cips,
+            vec!["R".to_owned(), "R".to_owned()],
+            "DTT must have (2R,3R) CIP stereocenters, not meso-DTE: {atom_cips:?}"
+        );
+
+        // Verify split entries with SMILES match RDKit formulas/MWs too
+        for entry in [edc_hcl[0], lioh_h2o[0], eosin_na2[0]] {
+            let m = bridge.from_smiles(entry.smiles).expect("parse split entry SMILES");
+            let p = m.properties().expect("properties");
+            assert_eq!(
+                p.hill_formula, entry.formula,
+                "RDKit Hill formula mismatch for {}",
+                entry.canonical_name
+            );
+            assert!(
+                (p.average_mw - entry.mw).abs() < 0.1,
+                "RDKit MW mismatch for {}: got {:.2}, expected {:.2}",
+                entry.canonical_name,
+                p.average_mw,
+                entry.mw
+            );
+        }
+    }
+}
+
+#[test]
+fn validate_structure_tool_mcp_smiles_scene_json_and_live_bridge_warnings() {
+    use chem_model::{StructureWarning, WarningCategory, WarningSeverity};
+
+    // 1. `tools/list` exposes 11 tools including `validate_structure` with expected schema.
+    let mut server = McpServer::new(ToolContext::new());
+    let list_raw = server
+        .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
+        .unwrap();
+    let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+    let tools = list_val["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 11);
+    let val_spec = tools
+        .iter()
+        .find(|t| t["name"] == "validate_structure")
+        .expect("validate_structure must be registered in tools/list");
+    assert!(val_spec["inputSchema"]["properties"].get("smiles").is_some());
+    assert!(
+        val_spec["inputSchema"]["properties"]
+            .get("scene_json")
+            .is_some()
+    );
+
+    // 2. `validate_structure` via MCP on valid & invalid `scene_json`
+    let mut valid_scene = SceneGraph::new("acs_journal_14_4pt");
+    valid_scene.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    valid_scene.atoms.push(SceneAtom::new(AtomId(2), "O", 14.4, 0.0));
+    valid_scene
+        .bonds
+        .push(SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Double));
+    let valid_scene_json = serde_json::to_string(&valid_scene).unwrap();
+
+    let r_scene_ok = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "validate_structure",
+                    "arguments": { "scene_json": valid_scene_json }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let scene_ok = mcp_tool_json(&serde_json::from_str(&r_scene_ok).unwrap());
+    assert_eq!(scene_ok["valid"], true);
+    assert_eq!(scene_ok["error_count"], 0);
+    assert_eq!(scene_ok["atom_count"], 2);
+    assert_eq!(scene_ok["bond_count"], 1);
+    assert!(scene_ok["summary"].as_str().unwrap().contains("2 atom(s)"));
+
+    if require_rdkit_or_skip() {
+        // 3. `validate_structure` via MCP on valid SMILES (aspirin)
+        let r_smi_ok = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_structure",
+                        "arguments": { "smiles": "CC(=O)Oc1ccccc1C(=O)O" }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let smi_ok = mcp_tool_json(&serde_json::from_str(&r_smi_ok).unwrap());
+        assert_eq!(smi_ok["valid"], true);
+        assert_eq!(smi_ok["error_count"], 0);
+        assert_eq!(smi_ok["atom_count"], 13);
+        assert_eq!(smi_ok["bond_count"], 13);
+
+        // 4. `validate_structure` via MCP on invalid pentavalent SMILES -> structured RDKit diagnostic
+        let r_smi_bad = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_structure",
+                        "arguments": { "smiles": "C(C)(C)(C)(C)C" }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let smi_bad_reply: Value = serde_json::from_str(&r_smi_bad).unwrap();
+        assert_eq!(smi_bad_reply["result"]["isError"], false);
+        let smi_bad = mcp_tool_json(&smi_bad_reply);
+        assert_eq!(smi_bad["valid"], false);
+        assert!(smi_bad["error_count"].as_u64().unwrap() >= 1);
+        assert!(
+            smi_bad["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["code"] == "RDKIT_SANITIZATION_ERROR"),
+            "expected RDKit sanitization warning: {smi_bad}"
+        );
+
+        // 5. `validate_structure` via MCP on pentavalent `scene_json` -> caught via RDKit molblock (and/or pure-Rust linter)
+        let mut pentavalent = SceneGraph::new("acs_journal_14_4pt");
+        pentavalent.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        for i in 0..5u64 {
+            let angle = (i as f64) * std::f64::consts::TAU / 5.0;
+            pentavalent.atoms.push(SceneAtom::new(
+                AtomId(i + 2),
+                "C",
+                14.4 * angle.cos(),
+                14.4 * angle.sin(),
+            ));
+            pentavalent.bonds.push(SceneBond::new(
+                BondId(i + 1),
+                AtomId(1),
+                AtomId(i + 2),
+                BondOrder::Single,
+            ));
+        }
+        let r_scene_bad = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "validate_structure",
+                        "arguments": { "scene_json": serde_json::to_string(&pentavalent).unwrap() }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let scene_bad = mcp_tool_json(&serde_json::from_str(&r_scene_bad).unwrap());
+        assert_eq!(scene_bad["valid"], false);
+        assert!(scene_bad["error_count"].as_u64().unwrap() >= 1);
+        assert_eq!(scene_bad["atom_count"], 6);
+        assert_eq!(scene_bad["bond_count"], 5);
+    }
+
+    // 6. Live Bridge: `validate_structure` (omitted args) hits `GET /api/scene` + `GET /api/study`
+    //    returning `warnings`, merges them, and `inspect_study` also hydrates & summarizes them!
+    let live_err = StructureWarning {
+        id: "rdkit:valence:a_1".to_owned(),
+        code: "VALENCE_EXCEEDED".to_owned(),
+        severity: WarningSeverity::Error,
+        category: WarningCategory::Valence,
+        title: "Carbon exceeds valence 4".to_owned(),
+        message: "Neutral carbon atom a_1 has bond order sum 5; remove a bond or adjust charge."
+            .to_owned(),
+        atom_ids: vec!["a_1".to_owned()],
+        bond_ids: vec![],
+        x_pt: 0.0,
+        y_pt: 0.0,
+        can_auto_fix: false,
+        fix_hint: Some("Remove extra bond on a_1".to_owned()),
+    };
+    let live_warn = StructureWarning {
+        id: "stereo:b_1".to_owned(),
+        code: "WEDGE_ON_SP2".to_owned(),
+        severity: WarningSeverity::Warning,
+        category: WarningCategory::Stereochemistry,
+        title: "Wedge bond on non-stereogenic sp2 atom".to_owned(),
+        message: "Convert wedged bond b_1 to a plain single bond.".to_owned(),
+        atom_ids: vec!["a_1".to_owned()],
+        bond_ids: vec!["b_1".to_owned()],
+        x_pt: 7.2,
+        y_pt: 0.0,
+        can_auto_fix: true,
+        fix_hint: Some("Clear wedge stereo".to_owned()),
+    };
+
+    let bridge_srv = MockHttpServer::start(vec![
+        // validate_structure {}: GET /api/scene, then GET /api/study
+        (200, json!({ "scene": valid_scene })),
+        (
+            200,
+            json!({
+                "study_title": "Validated Live Study",
+                "warnings": [live_err, live_warn]
+            }),
+        ),
+        // inspect_study {}: GET /api/study (with warnings), GET /api/scene, GET /api/selection
+        (
+            200,
+            json!({
+                "study_title": "Validated Live Study",
+                "warnings": [live_err, live_warn]
+            }),
+        ),
+        (200, json!({ "scene": valid_scene })),
+        (200, json!({ "selection": ["atom:1"] })),
+        // inspect_study {} again when GET /api/study omits `warnings` -> gracefully clears to []
+        (200, json!({ "study_title": "Clean Study Without Warnings Key" })),
+        (200, json!({ "scene": valid_scene })),
+        (200, json!({ "selection": [] })),
+    ]);
+
+    let mut live_server = McpServer::new(ToolContext::new().with_live_bridge(LiveBridgeInfo {
+        url: bridge_srv.base_url.clone(),
+        token: SecretString::new("validate-bridge-tok"),
+        pid: Some(std::process::id()),
+    }));
+
+    let r_live_val = live_server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "validate_structure", "arguments": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let live_val = mcp_tool_json(&serde_json::from_str(&r_live_val).unwrap());
+    assert_eq!(live_val["valid"], false);
+    assert_eq!(live_val["error_count"], 1);
+    assert_eq!(live_val["warning_count"], 1);
+    assert_eq!(live_val["info_count"], 0);
+    assert_eq!(live_val["atom_count"], 2);
+    assert_eq!(live_val["bond_count"], 1);
+    assert_eq!(live_val["warnings"].as_array().unwrap().len(), 2);
+    assert_eq!(live_server.context().live_warnings.len(), 2);
+
+    let r_inspect = live_server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "inspect_study", "arguments": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let inspect_json = mcp_tool_json(&serde_json::from_str(&r_inspect).unwrap());
+    assert_eq!(inspect_json["warnings"].as_array().unwrap().len(), 2);
+    let warn_sum = inspect_json["warnings_summary"].as_str().unwrap();
+    assert!(warn_sum.contains("VALENCE_EXCEEDED"));
+    assert!(warn_sum.contains("WEDGE_ON_SP2"));
+    assert!(warn_sum.contains("1 error(s), 1 warning(s), 0 info"));
+
+    let r_clean = live_server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "inspect_study", "arguments": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let clean_json = mcp_tool_json(&serde_json::from_str(&r_clean).unwrap());
+    assert_eq!(clean_json["warnings"].as_array().unwrap().len(), 0);
+    assert!(clean_json["warnings_summary"].is_null());
+    assert!(live_server.context().live_warnings.is_empty());
+
+    let reqs = bridge_srv.finish();
+    assert_eq!(reqs.len(), 8);
+    assert!(reqs[0].0.starts_with("GET /api/scene "));
+    assert!(reqs[1].0.starts_with("GET /api/study "));
+    assert!(reqs[2].0.starts_with("GET /api/study "));
+}
+
+#[test]
+fn system_prompt_includes_active_live_warnings_and_validate_structure_guidance() {
+    use bondsmith_ai::SYSTEM_PROMPT;
+    use chem_model::{StructureWarning, WarningCategory, WarningSeverity};
+
+    // Base SYSTEM_PROMPT teaches the AI about `validate_structure` and chemical diagnostics.
+    assert!(SYSTEM_PROMPT.contains("validate_structure"));
+    assert!(SYSTEM_PROMPT.contains("valence"));
+    assert!(SYSTEM_PROMPT.contains("stereochemistry"));
+    assert!(SYSTEM_PROMPT.contains("tautomerism"));
+    assert!(SYSTEM_PROMPT.contains("aromaticity"));
+    assert!(SYSTEM_PROMPT.contains("build_reaction_scheme"));
+    assert!(SYSTEM_PROMPT.contains("style_and_annotate_scene"));
+
+    let client = AiClient::new();
+    let msg = vec![ChatMessage {
+        role: ChatRole::User,
+        content: "Why is my structure flagged?".to_owned(),
+    }];
+
+    // Empty live_warnings -> no warnings block injected.
+    let empty_ctx = ToolContext::new();
+    let prompt_clean = client.build_cli_prompt_with_context(&msg, &empty_ctx);
+    assert!(!prompt_clean.contains("[Live Canvas Structure Validation Warnings]"));
+    assert!(prompt_clean.contains("- validate_structure:"));
+
+    // Non-empty live_warnings -> concise summary injected into CLI prompt AND API system prompt.
+    let warning = StructureWarning {
+        id: "valence:a_4".to_owned(),
+        code: "VALENCE_EXCEEDED".to_owned(),
+        severity: WarningSeverity::Error,
+        category: WarningCategory::Valence,
+        title: "Pentavalent carbon on a_4".to_owned(),
+        message: "Carbon atom a_4 has 5 bonds; remove one bond or convert to a valid functional group."
+            .to_owned(),
+        atom_ids: vec!["a_4".to_owned()],
+        bond_ids: vec!["b_7".to_owned()],
+        x_pt: 28.8,
+        y_pt: 0.0,
+        can_auto_fix: false,
+        fix_hint: Some("Check bond order on a_4".to_owned()),
+    };
+    let mut ctx = ToolContext::new().with_live_warnings(vec![warning]);
+    let prompt_with_warn = client.build_cli_prompt_with_context(&msg, &ctx);
+    assert!(prompt_with_warn.contains("[Live Canvas Structure Validation Warnings]"));
+    assert!(prompt_with_warn.contains("VALENCE_EXCEEDED"));
+    assert!(prompt_with_warn.contains("Pentavalent carbon on a_4"));
+    assert!(prompt_with_warn.contains("atoms: a_4"));
+    assert!(prompt_with_warn.contains("bonds: b_7"));
+    assert!(prompt_with_warn.contains("quick-fix: Check bond order on a_4"));
+
+    // Verify direct API provider also sends active live_warnings in its system prompt payload.
+    let server = MockHttpServer::start(vec![(
+        200,
+        json!({
+            "id": "msg_warn_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "Atom a_4 is pentavalent." }]
+        }),
+    )]);
+    let settings = AiSettings {
+        active_provider: ProviderKind::AnthropicApi,
+        anthropic_api_key: Some(SecretString::new("sk-ant-test-warn-0001")),
+        anthropic_base_url: Some(server.base_url.clone()),
+        ..AiSettings::default()
+    };
+    let resp = client.chat(&settings, &msg, &mut ctx).expect("anthropic chat");
+    assert!(resp.text.contains("pentavalent"));
+    let reqs = server.finish();
+    assert_eq!(reqs.len(), 1);
+    let body: Value = serde_json::from_str(&reqs[0].2).unwrap();
+    let sys = body["system"].as_str().unwrap_or("");
+    assert!(sys.contains("[Live Canvas Structure Validation Warnings]"));
+    assert!(sys.contains("VALENCE_EXCEEDED"));
+    assert!(sys.contains("Pentavalent carbon on a_4"));
+}
+
+#[test]
+#[cfg(unix)]
+fn p2_security_cli_cwd_isolation_strict_mcp_stream_and_symlink_rejection() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::sync::atomic::AtomicBool;
+    use bondsmith_ai::{StreamEvent, chat_stream, default_config_dir};
+
+    let dir = temp_dir("p2-security");
+    let expected_cwd = fs::canonicalize(default_config_dir()).unwrap_or_else(|_| default_config_dir());
+
+    // 1. R8 P1-1: claude (stream), codex (sync+stream), and gemini (sync+stream) all run in
+    //    `default_config_dir()` and claude stream ALWAYS passes `--strict-mcp-config --mcp-config`.
+    let claude_pwd_file = dir.join("claude-stream-pwd.txt");
+    let claude_args_file = dir.join("claude-stream-args.txt");
+    let claude_cfg_file = dir.join("claude-stream-cfg.json");
+    let mock_claude = dir.join("mock-claude-stream-sec");
+    fs::write(
+        &mock_claude,
+        format!(
+            "#!/bin/sh\npwd -P > \"{}\"\nprintf '<%s>\\n' \"$@\" > \"{}\"\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--mcp-config\" ]; then\n    cp \"$a\" \"{}\"\n  fi\n  prev=\"$a\"\ndone\nprintf '%s\\n' '{{\"result\":\"stream-sec-ok\"}}'\n",
+            claude_pwd_file.display(),
+            claude_args_file.display(),
+            claude_cfg_file.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut ctx = ToolContext::new();
+    let settings_claude = AiSettings {
+        active_provider: ProviderKind::ClaudeCli,
+        claude_cli_path: Some(mock_claude.to_string_lossy().into_owned()),
+        mcp_binary_path: None,
+        ..AiSettings::default()
+    };
+    let resp = chat_stream(
+        &settings_claude,
+        &[ChatMessage {
+            role: ChatRole::User,
+            content: "hi".into(),
+        }],
+        &mut ctx,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("claude stream sec");
+    assert_eq!(resp.text, "stream-sec-ok");
+    let actual_claude_pwd =
+        fs::canonicalize(fs::read_to_string(&claude_pwd_file).unwrap().trim()).unwrap();
+    assert_eq!(actual_claude_pwd, expected_cwd);
+    let claude_args = fs::read_to_string(&claude_args_file).unwrap();
+    assert!(claude_args.contains("<--strict-mcp-config>"));
+    assert!(claude_args.contains("<--mcp-config>"));
+    let cfg_val: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_cfg_file).unwrap()).unwrap();
+    assert_eq!(cfg_val, json!({ "mcpServers": {} }));
+
+    // Codex CLI cwd isolation (sync + stream)
+    let codex_pwd_file = dir.join("codex-pwd.txt");
+    let mock_codex = dir.join("mock-codex-cwd");
+    fs::write(
+        &mock_codex,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\npwd -P > \"{}\"\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"codex-cwd-ok\"}}}}'\n",
+            codex_pwd_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings_codex = AiSettings {
+        active_provider: ProviderKind::CodexCli,
+        codex_cli_path: Some(mock_codex.to_string_lossy().into_owned()),
+        ..AiSettings::default()
+    };
+    let _ = AiClient::new()
+        .chat(
+            &settings_codex,
+            &[ChatMessage { role: ChatRole::User, content: "hi".into() }],
+            &mut ctx,
+        )
+        .expect("codex sync cwd");
+    assert_eq!(
+        fs::canonicalize(fs::read_to_string(&codex_pwd_file).unwrap().trim()).unwrap(),
+        expected_cwd
+    );
+
+    // Gemini CLI cwd isolation (sync + stream)
+    let gemini_pwd_file = dir.join("gemini-pwd.txt");
+    let mock_gemini = dir.join("mock-gemini-cwd");
+    fs::write(
+        &mock_gemini,
+        format!(
+            "#!/bin/sh\npwd -P > \"{}\"\nprintf '%s\\n' 'gemini-cwd-ok'\n",
+            gemini_pwd_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_gemini, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings_gemini = AiSettings {
+        active_provider: ProviderKind::GeminiCli,
+        gemini_cli_path: Some(mock_gemini.to_string_lossy().into_owned()),
+        ..AiSettings::default()
+    };
+    let mut gem_deltas = Vec::new();
+    let _ = chat_stream(
+        &settings_gemini,
+        &[ChatMessage { role: ChatRole::User, content: "hi".into() }],
+        &mut ctx,
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let StreamEvent::Delta { text } = ev {
+                gem_deltas.push(text);
+            }
+        },
+    )
+    .expect("gemini stream cwd");
+    assert_eq!(
+        fs::canonicalize(fs::read_to_string(&gemini_pwd_file).unwrap().trim()).unwrap(),
+        expected_cwd
+    );
+
+    // 2. R8 P1-3: `export_publication_figure` MUST reject symlinks (live AND dangling) even when
+    //    `overwrite: true` and `allowed_export_dir` is `None`!
+    let victim = dir.join("victim.svg");
+    fs::write(&victim, "DO-NOT-OVERWRITE").unwrap();
+    let live_link = dir.join("link-live.svg");
+    symlink(&victim, &live_link).unwrap();
+    let dangling_target = dir.join("does-not-exist.svg");
+    let dangling_link = dir.join("link-dangling.svg");
+    symlink(&dangling_target, &dangling_link).unwrap();
+
+    let mut scene = SceneGraph::new("acs_journal_14_4pt");
+    scene.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    let mut export_ctx = ToolContext::new()
+        .with_scene(scene)
+        .with_exporter(Arc::new(MockSvgExporter));
+    assert!(export_ctx.allowed_export_dir.is_none());
+
+    let engine = ToolEngine::new();
+    for link_path in [&live_link, &dangling_link] {
+        let err = engine
+            .execute(
+                "export_publication_figure",
+                json!({
+                    "format": "svg",
+                    "output_path": link_path.to_string_lossy(),
+                    "overwrite": true
+                }),
+                &mut export_ctx,
+            )
+            .expect_err("symlink output_path must be rejected even with overwrite: true");
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink error, got: {err}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "DO-NOT-OVERWRITE");
+    assert!(!dangling_target.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2_scene_mutation_clears_stale_live_warnings_before_followup_validate() {
+    use chem_model::{StructureWarning, WarningCategory, WarningSeverity};
+
+    if !require_rdkit_or_skip() {
+        return;
+    }
+
+    let stale_rdkit = StructureWarning {
+        id: "rdkit:sanitization".to_owned(),
+        code: "RDKIT_SANITIZATION_ERROR".to_owned(),
+        severity: WarningSeverity::Error,
+        category: WarningCategory::Sanitization,
+        title: "Stale pre-repair RDKit sanitization failure".to_owned(),
+        message: "Explicit valence for atom # 0 C, 5, is greater than permitted".to_owned(),
+        atom_ids: vec!["a_1".to_owned()],
+        bond_ids: vec![],
+        x_pt: 0.0,
+        y_pt: 0.0,
+        can_auto_fix: false,
+        fix_hint: None,
+    };
+
+    let engine = ToolEngine::new();
+
+    // 1. `build_reaction_scheme` clears stale pre-repair RDKit errors so follow-up `validate_structure` passes cleanly.
+    let mut ctx1 = ToolContext::new().with_live_warnings(vec![stale_rdkit.clone()]);
+    engine
+        .execute(
+            "build_reaction_scheme",
+            json!({
+                "rows": [{ "items": [{ "type": "molecule", "smiles": "CCO" }] }]
+            }),
+            &mut ctx1,
+        )
+        .expect("build_reaction_scheme");
+    assert!(
+        ctx1.live_warnings
+            .iter()
+            .all(|w| w.code != "RDKIT_SANITIZATION_ERROR"),
+        "stale RDKit error must be cleared immediately after build_reaction_scheme: {:?}",
+        ctx1.live_warnings
+    );
+    let val1 = engine
+        .execute("validate_structure", json!({}), &mut ctx1)
+        .expect("follow-up validate_structure");
+    assert_eq!(val1.result["valid"], true, "repaired scene must validate cleanly: {}", val1.result);
+    assert_eq!(val1.result["error_count"], 0);
+
+    // 2. `add_molecule_to_canvas` recomputes live_warnings and clears stale RDKit errors.
+    let mut ctx2 = ToolContext::new().with_live_warnings(vec![stale_rdkit.clone()]);
+    engine
+        .execute("add_molecule_to_canvas", json!({ "smiles": "c1ccccc1" }), &mut ctx2)
+        .expect("add_molecule_to_canvas");
+    assert!(
+        ctx2.live_warnings
+            .iter()
+            .all(|w| w.code != "RDKIT_SANITIZATION_ERROR")
+    );
+    let val2 = engine
+        .execute("validate_structure", json!({}), &mut ctx2)
+        .expect("validate after add_molecule");
+    assert_eq!(val2.result["valid"], true);
+    assert_eq!(val2.result["error_count"], 0);
+
+    // 3. `style_and_annotate_scene` recomputes live_warnings and clears stale RDKit errors.
+    let mut valid_scene = SceneGraph::new("acs_journal_14_4pt");
+    valid_scene.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    valid_scene.atoms.push(SceneAtom::new(AtomId(2), "O", 14.4, 0.0));
+    valid_scene
+        .bonds
+        .push(SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Double));
+    let mut ctx3 = ToolContext::new()
+        .with_scene(valid_scene)
+        .with_live_warnings(vec![stale_rdkit]);
+    engine
+        .execute(
+            "style_and_annotate_scene",
+            json!({ "style_id": "nature_research" }),
+            &mut ctx3,
+        )
+        .expect("style_and_annotate_scene");
+    assert!(
+        ctx3.live_warnings
+            .iter()
+            .all(|w| w.code != "RDKIT_SANITIZATION_ERROR")
+    );
+    let val3 = engine
+        .execute("validate_structure", json!({}), &mut ctx3)
+        .expect("validate after style_and_annotate");
+    assert_eq!(val3.result["valid"], true);
+    assert_eq!(val3.result["error_count"], 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn p2_claude_stream_remembers_sonnet_no_json_or_tool_block_leak_and_codex_dedup() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::AtomicBool;
+    use bondsmith_ai::{StreamEvent, chat_stream};
+
+    let dir = temp_dir("p2-cli-stream");
+
+    // 1. R7 P1-3 & P2-1: Claude CLI stream multi-turn:
+    //    - Call 1 (no --model): returns pretty-printed multi-line 404 model error
+    //    - Call 2 (auto-retry --model sonnet): returns pretty-printed multi-line JSON with prose + ```bondsmith_tool
+    //    - Call 3 (round 2): MUST start directly with `--model sonnet` (no second 404!) and returns pretty-printed JSON
+    let call_log = dir.join("claude-calls.log");
+    let counter_file = dir.join("claude-count.txt");
+    fs::write(&counter_file, "0").unwrap();
+    let mock_claude = dir.join("mock-claude-multiturn");
+    fs::write(
+        &mock_claude,
+        format!(
+            r#"#!/bin/sh
+n=$(cat "{cnt}")
+n=$((n + 1))
+printf '%s' "$n" > "{cnt}"
+model="NONE"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--model" ]; then
+    model="$a"
+  fi
+  prev="$a"
+done
+printf 'call=%s model=%s\n' "$n" "$model" >> "{log}"
+if [ "$n" = "1" ]; then
+  cat <<'EOF'
+{{
+  "type": "result",
+  "is_error": true,
+  "api_error_status": 404,
+  "api_error_type": "not_found_error",
+  "result": "The selected model does not exist"
+}}
+EOF
+  exit 1
+elif [ "$n" = "2" ]; then
+  cat <<'EOF'
+{{
+  "type": "result",
+  "is_error": false,
+  "result": "Checking reagent catalog.\n```bondsmith_tool\n{{\"name\": \"lookup_reagent\", \"arguments\": {{\"query\": \"HATU\"}}}}\n```"
+}}
+EOF
+  exit 0
+else
+  cat <<'EOF'
+{{
+  "type": "result",
+  "is_error": false,
+  "result": "HATU has formula C10H15F6N6OP."
+}}
+EOF
+  exit 0
+fi
+"#,
+            cnt = counter_file.display(),
+            log = call_log.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings_claude = AiSettings {
+        active_provider: ProviderKind::ClaudeCli,
+        claude_cli_path: Some(mock_claude.to_string_lossy().into_owned()),
+        claude_cli_model: None,
+        ..AiSettings::default()
+    };
+    let mut ctx = ToolContext::new();
+    let mut claude_deltas = Vec::new();
+    let resp = chat_stream(
+        &settings_claude,
+        &[ChatMessage {
+            role: ChatRole::User,
+            content: "Look up HATU".into(),
+        }],
+        &mut ctx,
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let StreamEvent::Delta { text } = ev {
+                claude_deltas.push(text);
+            }
+        },
+    )
+    .expect("claude multi-turn stream");
+
+    assert_eq!(resp.rounds, 2);
+    assert_eq!(resp.tool_calls_made.len(), 1);
+    assert_eq!(resp.tool_calls_made[0].name, "lookup_reagent");
+    assert_eq!(resp.text, "HATU has formula C10H15F6N6OP.");
+
+    let calls = fs::read_to_string(&call_log).unwrap();
+    let call_lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(
+        call_lines,
+        vec![
+            "call=1 model=NONE",
+            "call=2 model=sonnet",
+            "call=3 model=sonnet",
+        ],
+        "round 2 must remember effective_model=sonnet directly without hitting 404 again: {call_lines:?}"
+    );
+
+    let joined_deltas = claude_deltas.join("\n");
+    assert!(
+        !joined_deltas.contains("```bondsmith_tool")
+            && !joined_deltas.contains("\"api_error_status\"")
+            && !joined_deltas.contains("\"type\": \"result\"")
+            && !joined_deltas.contains("does not exist"),
+        "raw pretty JSON, 404 error, or bondsmith_tool block leaked into StreamEvent::Delta: {claude_deltas:?}"
+    );
+    assert_eq!(
+        claude_deltas,
+        vec![
+            "Checking reagent catalog.".to_owned(),
+            "HATU has formula C10H15F6N6OP.".to_owned()
+        ]
+    );
+
+    // 2. R7 P2-5: Codex CLI stream deduplicates overlapping `item.updated` + `item.completed`.
+    let mock_codex = dir.join("mock-codex-dedup");
+    fs::write(
+        &mock_codex,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"item.updated","item":{"id":"i1","type":"agent_message","text":"Aspirin"}}'
+printf '%s\n' '{"type":"item.updated","item":{"id":"i1","type":"agent_message","text":"Aspirin is C9H8O4."}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Aspirin is C9H8O4."}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings_codex = AiSettings {
+        active_provider: ProviderKind::CodexCli,
+        codex_cli_path: Some(mock_codex.to_string_lossy().into_owned()),
+        ..AiSettings::default()
+    };
+    let mut codex_deltas = Vec::new();
+    let codex_resp = chat_stream(
+        &settings_codex,
+        &[ChatMessage {
+            role: ChatRole::User,
+            content: "Formula of aspirin?".into(),
+        }],
+        &mut ctx,
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let StreamEvent::Delta { text } = ev {
+                codex_deltas.push(text);
+            }
+        },
+    )
+    .expect("codex stream dedup");
+    assert_eq!(codex_resp.text, "Aspirin is C9H8O4.");
+    assert_eq!(
+        codex_deltas.concat(),
+        "Aspirin is C9H8O4.",
+        "codex stream must not duplicate overlapping item.updated + item.completed text: {codex_deltas:?}"
+    );
+    assert_eq!(codex_deltas, vec!["Aspirin".to_owned(), " is C9H8O4.".to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2_nits_detect_ollama_url_validation_gemini_model_filter_and_nabh3cn_hill_formula() {
+    use bondsmith_ai::{list_models, lookup_reagent};
+
+    // 1. `detect_available_providers` validates `ollama_base_url` via `resolve_ollama_base_url`
+    //    and refuses non-loopback `http://` without probing the network.
+    let bad_ollama = AiSettings {
+        ollama_base_url: "http://remote-ollama.example.com:11434".to_owned(),
+        ..AiSettings::default()
+    };
+    let detected = detect_available_providers(Some(&bad_ollama));
+    let ollama = detected
+        .iter()
+        .find(|p| p.kind == ProviderKind::OllamaLocal)
+        .expect("ollama entry");
+    assert!(!ollama.available);
+    assert!(
+        ollama.detail.contains("non-loopback `http://`"),
+        "expected non-loopback http refusal detail, got: {}",
+        ollama.detail
+    );
+
+    // 2. Gemini `list_models` excludes embedding-only models lacking `generateContent`.
+    let srv = MockHttpServer::start(vec![(
+        200,
+        json!({
+            "models": [
+                {
+                    "name": "models/embedding-001",
+                    "displayName": "Embedding 001",
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "displayName": "Gemini 2.5 Pro",
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "displayName": "Text Embedding 004"
+                }
+            ]
+        }),
+    )]);
+    let gem_settings = AiSettings {
+        active_provider: ProviderKind::GeminiApi,
+        gemini_api_key: Some(SecretString::new("gem-filter-secret")),
+        gemini_base_url: Some(srv.base_url.clone()),
+        ..AiSettings::default()
+    };
+    let gem_models = list_models(&gem_settings).expect("gemini list_models");
+    assert_eq!(gem_models.len(), 1);
+    assert_eq!(gem_models[0].id, "gemini-2.5-pro");
+    let _ = srv.finish();
+
+    // 3. NaBH3CN Hill formula is CH3BNNa (not CBH3NNa) and lookup_reagent schema states 317 entries.
+    let nabh3cn = lookup_reagent("NaBH3CN");
+    assert_eq!(nabh3cn[0].canonical_name, "NaBH3CN");
+    assert_eq!(nabh3cn[0].formula, "CH3BNNa");
+    if require_rdkit_or_skip() {
+        let bridge = chem_rdkit_bridge::bridge().expect("RDKit bridge");
+        let mol = bridge.from_smiles(nabh3cn[0].smiles).expect("parse NaBH3CN");
+        let props = mol.properties().expect("NaBH3CN props");
+        assert_eq!(props.hill_formula, "CH3BNNa");
+    }
+
+    let specs = ToolEngine::new().tool_specs();
+    let lookup_spec = specs
+        .iter()
+        .find(|s| s.name == "lookup_reagent")
+        .expect("lookup_reagent spec");
+    assert!(
+        lookup_spec.description.contains("317 entries"),
+        "expected 317 entries in lookup_reagent description, got: {}",
+        lookup_spec.description
+    );
 }

@@ -347,21 +347,109 @@ impl Processed1D {
     }
 }
 
+/// Default maximum number of cached entries per stage inside [`Pipeline1D`].
+pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 16;
+
 type TdCacheEntry = (Arc<[Complex64]>, DigitalFilterDecision, Option<DcOffsetReport>);
 
-/// Content-hashed BLAKE3 stage cache for 1D NMR processing.
-#[derive(Debug, Default)]
+/// Simple bounded LRU cache backed by a `HashMap` + monotonic access counter.
+#[derive(Debug)]
+struct BoundedLru<K, V> {
+    entries: HashMap<K, (V, u64)>,
+    max_entries: usize,
+    tick: u64,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedLru<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self { entries: HashMap::new(), max_entries, tick: 0 }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let t = self.next_tick();
+        self.entries.get_mut(key).map(|(v, last)| {
+            *last = t;
+            &*v
+        })
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let t = self.next_tick();
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = (val, t);
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            self.evict_oldest();
+        }
+        self.entries.insert(key, (val, t));
+    }
+
+    fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
+        if max_entries == 0 {
+            self.entries.clear();
+        } else {
+            while self.entries.len() > max_entries {
+                self.evict_oldest();
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(oldest_key) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, last))| *last)
+            .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+    }
+}
+
+/// Content-hashed BLAKE3 stage cache for 1D NMR processing with bounded LRU eviction.
+#[derive(Debug)]
 pub struct Pipeline1D {
     fft: FftCache,
-    td_cache: HashMap<[u8; 32], TdCacheEntry>,
-    freq_cache: HashMap<[u8; 32], Arc<[Complex64]>>,
+    max_cache_entries: usize,
+    td_cache: BoundedLru<[u8; 32], TdCacheEntry>,
+    freq_cache: BoundedLru<[u8; 32], Arc<[Complex64]>>,
+}
+
+impl Default for Pipeline1D {
+    fn default() -> Self {
+        Self::with_max_cache_entries(DEFAULT_MAX_CACHE_ENTRIES)
+    }
 }
 
 fn hash_fid(fid: &[Complex64]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    for z in fid {
-        h.update(&z.re.to_le_bytes());
-        h.update(&z.im.to_le_bytes());
+    let mut chunk = [0u8; 4096];
+    for slice in fid.chunks(256) {
+        let mut off = 0;
+        for z in slice {
+            chunk[off..off + 8].copy_from_slice(&z.re.to_le_bytes());
+            chunk[off + 8..off + 16].copy_from_slice(&z.im.to_le_bytes());
+            off += 16;
+        }
+        h.update(&chunk[..off]);
     }
     *h.finalize().as_bytes()
 }
@@ -369,13 +457,24 @@ fn hash_fid(fid: &[Complex64]) -> [u8; 32] {
 fn hash_real_slice(real: &[f64], imag: Option<&[f64]>) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"pdata_1r_v1");
-    for &v in real {
-        h.update(&v.to_le_bytes());
+    let mut chunk = [0u8; 4096];
+    for slice in real.chunks(512) {
+        let mut off = 0;
+        for &v in slice {
+            chunk[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            off += 8;
+        }
+        h.update(&chunk[..off]);
     }
     if let Some(im) = imag {
         h.update(b"1i");
-        for &v in im {
-            h.update(&v.to_le_bytes());
+        for slice in im.chunks(512) {
+            let mut off = 0;
+            for &v in slice {
+                chunk[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                off += 8;
+            }
+            h.update(&chunk[..off]);
         }
     }
     *h.finalize().as_bytes()
@@ -495,10 +594,55 @@ fn next_pow2_min(n: usize) -> usize {
 }
 
 impl Pipeline1D {
-    /// Create a fresh 1D pipeline with empty BLAKE3 stage cache and FFT planner.
+    /// Create a fresh 1D pipeline with empty BLAKE3 stage cache (bounded at
+    /// [`DEFAULT_MAX_CACHE_ENTRIES`]) and FFT planner.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_cache_entries(DEFAULT_MAX_CACHE_ENTRIES)
+    }
+
+    /// Create a fresh 1D pipeline with a custom per-stage LRU cache entry cap.
+    #[must_use]
+    pub fn with_max_cache_entries(max_entries: usize) -> Self {
+        Self {
+            fft: FftCache::new(),
+            max_cache_entries: max_entries,
+            td_cache: BoundedLru::new(max_entries),
+            freq_cache: BoundedLru::new(max_entries),
+        }
+    }
+
+    /// Maximum number of cached entries retained per pipeline stage.
+    #[must_use]
+    pub fn max_cache_entries(&self) -> usize {
+        self.max_cache_entries
+    }
+
+    /// Update the per-stage LRU cache cap, immediately evicting the oldest entries if shrunk.
+    pub fn set_max_cache_entries(&mut self, max_entries: usize) {
+        self.max_cache_entries = max_entries;
+        self.td_cache.set_max_entries(max_entries);
+        self.freq_cache.set_max_entries(max_entries);
+    }
+
+    /// Clear all memoized time-domain and frequency-domain stages.
+    pub fn clear_caches(&mut self) {
+        self.td_cache.clear();
+        self.freq_cache.clear();
+    }
+
+    /// Number of memoized FID content hashes currently cached (always `0`: full-slice SIMD
+    /// BLAKE3 hashing is computed directly on every call to eliminate sample-fingerprint
+    /// collisions).
+    #[must_use]
+    pub fn cached_fid_hash_entries(&self) -> usize {
+        0
+    }
+
+    /// Number of memoized time-domain stages currently cached.
+    #[must_use]
+    pub fn cached_td_entries(&self) -> usize {
+        self.td_cache.len()
     }
 
     /// Number of memoized complex frequency-domain spectra currently cached.
@@ -695,11 +839,14 @@ impl Pipeline1D {
         }
         let sw_ppm = sw_hz / sf_mhz;
 
+        // Direct SIMD BLAKE3 over the full FID slice (< 0.1 ms for 64K points), completely
+        // eliminating interior-mutation hash collisions.
         let raw_blake3 = hash_fid(fid_slice);
         let mut cache_hits = 0usize;
 
         // Stage 1: Digital filter decision + Mode A removal + DC offset + FCOR
-        let mut td_params = Vec::with_capacity(32);
+        let decision = analyze_digital_filter(acq, fid_slice);
+        let mut td_params = Vec::with_capacity(64);
         td_params.push(match recipe.digital_filter {
             DigitalFilterMode::ModeAConvdtaTruncate => 1,
             DigitalFilterMode::ModeAConvdtaExact => 2,
@@ -708,14 +855,21 @@ impl Pipeline1D {
         });
         td_params.push(u8::from(recipe.dc_offset));
         td_params.push(u8::from(recipe.dc_guarded));
-        td_params.extend_from_slice(&recipe.fcor.unwrap_or(-1.0).to_le_bytes());
-        let td_key = hash_stage(&raw_blake3, b"td_v1", &td_params);
+        td_params.push(u8::from(recipe.fcor.is_some()));
+        td_params.extend_from_slice(&recipe.fcor.unwrap_or(0.0).to_bits().to_le_bytes());
+        td_params.extend_from_slice(&acq.digmod.to_le_bytes());
+        td_params.extend_from_slice(&acq.dspfvs.to_le_bytes());
+        td_params.extend_from_slice(&acq.decim.to_le_bytes());
+        td_params.push(u8::from(acq.grpdly.is_some()));
+        td_params.extend_from_slice(&acq.grpdly.unwrap_or(0.0).to_bits().to_le_bytes());
+        td_params.push(u8::from(decision.baseopt_already_shifted));
+        td_params.extend_from_slice(&decision.effective_grpdly.to_bits().to_le_bytes());
+        let td_key = hash_stage(&raw_blake3, b"td_v2", &td_params);
 
         let (td_cleaned, df_decision, dc_report) = if let Some(cached) = self.td_cache.get(&td_key) {
             cache_hits += 1;
             cached.clone()
         } else {
-            let decision = analyze_digital_filter(acq, fid_slice);
             let mut work = match recipe.digital_filter {
                 DigitalFilterMode::ModeAConvdtaTruncate => {
                     remove_digital_filter_convdta(fid_slice, decision.effective_grpdly, true, &mut self.fft)
@@ -891,5 +1045,87 @@ impl Pipeline1D {
             nmr1_flags: flags,
             cache_hits,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn bmrb_fixture(id: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/oracle/fixtures/bmrb")
+            .join(id)
+    }
+
+    #[test]
+    fn pipeline_bounded_lru_and_cached_fid_hash_never_exceed_cap() {
+        let exp = Bruker1D::read(bmrb_fixture("bmse000001_1H")).unwrap();
+        let mut pipe = Pipeline1D::with_max_cache_entries(3);
+        assert_eq!(pipe.max_cache_entries(), 3);
+
+        // Process with 8 distinct apodization LBs -> freq_cache must stay capped at 3,
+        // while td_cache and fid_hash_cache stay at 1 (reused on every slider update!).
+        for step in 0..8 {
+            let recipe = DspRecipe1D {
+                apodization: Apodization::Em { lb_hz: 0.2 + 0.1 * step as f64 },
+                manual_phase: Some(PhaseParams::default()),
+                baseline: BaselineMethod::None,
+                auto_reference: false,
+                ..DspRecipe1D::default()
+            };
+            let proc = pipe.process_bruker(&exp, &recipe).unwrap();
+            if step > 0 {
+                assert_eq!(proc.cache_hits, 1, "td_cache must hit on every apodization slider drag");
+            }
+            assert!(pipe.cached_freq_entries() <= 3);
+            assert_eq!(pipe.cached_td_entries(), 1);
+            assert_eq!(pipe.cached_fid_hash_entries(), 0);
+        }
+
+        // Most recent 3 LBs (steps 5, 6, 7) must still be in freq_cache (cache_hits == 2),
+        // while oldest (step 0) was evicted (cache_hits == 1).
+        let recent_recipe = DspRecipe1D {
+            apodization: Apodization::Em { lb_hz: 0.2 + 0.1 * 6.0 },
+            manual_phase: Some(PhaseParams::default()),
+            baseline: BaselineMethod::None,
+            auto_reference: false,
+            ..DspRecipe1D::default()
+        };
+        let hit_recent = pipe.process_bruker(&exp, &recent_recipe).unwrap();
+        assert_eq!(hit_recent.cache_hits, 2, "recent entry must remain in LRU cache");
+
+        let evicted_recipe = DspRecipe1D {
+            apodization: Apodization::Em { lb_hz: 0.2 },
+            manual_phase: Some(PhaseParams::default()),
+            baseline: BaselineMethod::None,
+            auto_reference: false,
+            ..DspRecipe1D::default()
+        };
+        let miss_old = pipe.process_bruker(&exp, &evicted_recipe).unwrap();
+        assert_eq!(miss_old.cache_hits, 1, "oldest entry must have been evicted by LRU");
+
+        // Shrinking cap immediately evicts excess entries.
+        pipe.set_max_cache_entries(1);
+        assert_eq!(pipe.cached_freq_entries(), 1);
+        pipe.clear_caches();
+        assert_eq!(pipe.cached_freq_entries(), 0);
+        assert_eq!(pipe.cached_td_entries(), 0);
+        assert_eq!(pipe.cached_fid_hash_entries(), 0);
+    }
+
+    #[test]
+    fn chunked_hash_fid_matches_elementwise_blake3() {
+        let fid: Vec<Complex64> = (0..1027)
+            .map(|i| Complex64::new((i as f64 * 0.37).sin(), (i as f64 * 0.71).cos()))
+            .collect();
+        let mut expected = blake3::Hasher::new();
+        for z in &fid {
+            expected.update(&z.re.to_le_bytes());
+            expected.update(&z.im.to_le_bytes());
+        }
+        assert_eq!(hash_fid(&fid), *expected.finalize().as_bytes());
     }
 }

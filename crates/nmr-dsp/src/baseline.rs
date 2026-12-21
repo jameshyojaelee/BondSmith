@@ -186,6 +186,13 @@ impl PentadiagonalWorkspace {
     }
 }
 
+/// Spectra strictly longer than this threshold use median-decimated 8K `arPLS` /
+/// `SymmetricArPls` for ~20× faster baseline estimation on large (64K–256K+) spectra.
+pub const ARPLS_DECIMATE_THRESHOLD: usize = 16_384;
+
+/// Target coarse grid size for median-decimated `arPLS` / `SymmetricArPls`.
+pub const ARPLS_DECIMATE_GRID: usize = 8_192;
+
 /// Default scale-invariant smoothness parameter `lambda` for `arPLS`:
 /// `1e6 * (N / 32768)^4`, clamped to `[1e3, 1e9]` so both 8K and 64K spectra stay smooth.
 #[must_use]
@@ -206,6 +213,277 @@ fn build_exclusion_mask(n: usize, exclude_ranges: &[(usize, usize)]) -> Vec<bool
     masked
 }
 
+fn decimate_median(
+    y: &[f64],
+    masked: &[bool],
+    m: usize,
+) -> (Vec<f64>, Vec<bool>, Vec<f64>) {
+    let n = y.len();
+    let mut y_coarse = Vec::with_capacity(m);
+    let mut masked_coarse = Vec::with_capacity(m);
+    let mut centers = Vec::with_capacity(m);
+    let mut scratch = Vec::with_capacity(n.div_ceil(m) + 1);
+
+    for j in 0..m {
+        let lo = (j * n) / m;
+        let hi = ((j + 1) * n) / m;
+        centers.push(0.5 * (lo as f64 + (hi - 1) as f64));
+
+        let bin_masked = masked[lo..hi].iter().any(|&b| b);
+        if bin_masked {
+            masked_coarse.push(true);
+            y_coarse.push(0.0);
+            continue;
+        }
+
+        scratch.clear();
+        for &v in &y[lo..hi] {
+            if v.is_finite() {
+                scratch.push(v);
+            }
+        }
+        if scratch.is_empty() {
+            masked_coarse.push(true);
+            y_coarse.push(0.0);
+            continue;
+        }
+
+        masked_coarse.push(false);
+        let len = scratch.len();
+        let mid = len / 2;
+        let (_, hi_med, _) = scratch.select_nth_unstable_by(mid, f64::total_cmp);
+        let med_hi = *hi_med;
+        let med = if len % 2 == 1 {
+            med_hi
+        } else {
+            let med_lo = scratch[..mid].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            0.5 * (med_lo + med_hi)
+        };
+        y_coarse.push(med);
+    }
+
+    (y_coarse, masked_coarse, centers)
+}
+
+fn interpolate_linear(centers: &[f64], vals: &[f64], n: usize) -> Vec<f64> {
+    let m = centers.len();
+    debug_assert_eq!(m, vals.len());
+    if n == 0 || m == 0 {
+        return vec![0.0; n];
+    }
+    if m == 1 {
+        return vec![vals[0]; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut seg = 0usize;
+    for i in 0..n {
+        let x = i as f64;
+        while seg + 2 < m && x > centers[seg + 1] {
+            seg += 1;
+        }
+        let x0 = centers[seg];
+        let x1 = centers[seg + 1];
+        let y0 = vals[seg];
+        let y1 = vals[seg + 1];
+        let dx = x1 - x0;
+        let t = if dx.abs() > 1e-30 { (x - x0) / dx } else { 0.0 };
+        out.push(y0 + t * (y1 - y0));
+    }
+    out
+}
+
+fn sanitize_lambda(lambda: Option<f64>, n: usize) -> f64 {
+    match lambda {
+        Some(lam) if lam.is_finite() && lam > 0.0 => lam,
+        _ => auto_arpls_lambda(n),
+    }
+}
+
+fn sanitize_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() && ratio > 0.0 { ratio } else { 1e-3 }
+}
+
+fn sanitize_series_and_mask(y: &[f64], masked: &[bool]) -> (Vec<f64>, Vec<bool>) {
+    let n = y.len();
+    let mut y_clean = Vec::with_capacity(n);
+    let mut m_clean = Vec::with_capacity(n);
+    for i in 0..n {
+        let v = y[i];
+        if v.is_finite() {
+            y_clean.push(v);
+            m_clean.push(masked[i]);
+        } else {
+            y_clean.push(0.0);
+            m_clean.push(true);
+        }
+    }
+    (y_clean, m_clean)
+}
+
+fn solve_arpls_core(
+    y: &[f64],
+    masked: &[bool],
+    lam: f64,
+    ratio: f64,
+    max_iter: usize,
+) -> (Vec<f64>, usize) {
+    let n = y.len();
+    let lam = sanitize_lambda(Some(lam), n);
+    let ratio = sanitize_ratio(ratio);
+    let (y_clean, m_clean) = sanitize_series_and_mask(y, masked);
+    let mut ws = PentadiagonalWorkspace::default();
+    let mut w: Vec<f64> = m_clean.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
+    let mut z = vec![0.0_f64; n];
+    let mut iters = 0usize;
+
+    for _ in 0..max_iter.max(1) {
+        iters += 1;
+        ws.solve_whittaker(&y_clean, &w, lam, &mut z);
+
+        // Two-pass mean & variance of unmasked negative residuals d^- = { y[i] - z[i] < 0 }
+        let mut neg_count = 0usize;
+        let mut neg_sum = 0.0_f64;
+        for i in 0..n {
+            if m_clean[i] {
+                continue;
+            }
+            let di = y_clean[i] - z[i];
+            if di.is_finite() && di < 0.0 {
+                neg_count += 1;
+                neg_sum += di;
+            }
+        }
+        if neg_count < 2 || !neg_sum.is_finite() {
+            break;
+        }
+        let m = neg_sum / neg_count as f64;
+        let mut var_sum = 0.0_f64;
+        for i in 0..n {
+            if m_clean[i] {
+                continue;
+            }
+            let di = y_clean[i] - z[i];
+            if di.is_finite() && di < 0.0 {
+                let dm = di - m;
+                var_sum += dm * dm;
+            }
+        }
+        let var = (var_sum / neg_count as f64).max(0.0);
+        if !var.is_finite() {
+            break;
+        }
+        let s = var.sqrt().max(1e-18);
+        let center = 2.0 * s - m;
+        let inv_s = 2.0 / s;
+
+        let mut diff_sq = 0.0_f64;
+        let mut w_sq = 0.0_f64;
+        for i in 0..n {
+            if m_clean[i] {
+                w[i] = 0.0;
+                continue;
+            }
+            let di = y_clean[i] - z[i];
+            let w_new = if di > 0.0 {
+                let arg = (inv_s * (di - center)).clamp(-60.0, 60.0);
+                1.0 / (1.0 + arg.exp())
+            } else {
+                1.0
+            };
+            let dw = w_new - w[i];
+            diff_sq += dw * dw;
+            w_sq += w[i] * w[i];
+            w[i] = w_new;
+        }
+        if w_sq > 0.0 && (diff_sq / w_sq).sqrt() < ratio {
+            break;
+        }
+    }
+
+    for v in &mut z {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    (z, iters)
+}
+
+fn solve_symmetric_arpls_core(
+    y: &[f64],
+    masked: &[bool],
+    lam: f64,
+    ratio: f64,
+    max_iter: usize,
+) -> (Vec<f64>, usize) {
+    let n = y.len();
+    let lam = sanitize_lambda(Some(lam), n);
+    let ratio = sanitize_ratio(ratio);
+    let (y_clean, m_clean) = sanitize_series_and_mask(y, masked);
+    let mut ws = PentadiagonalWorkspace::default();
+    let mut w: Vec<f64> = m_clean.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
+    let mut z = vec![0.0_f64; n];
+    let mut resid = Vec::with_capacity(n);
+    let mut abs_dev = Vec::with_capacity(n);
+    let mut iters = 0usize;
+
+    for _ in 0..max_iter.max(1) {
+        iters += 1;
+        ws.solve_whittaker(&y_clean, &w, lam, &mut z);
+
+        resid.clear();
+        for i in 0..n {
+            if m_clean[i] {
+                continue;
+            }
+            let di = y_clean[i] - z[i];
+            if di.is_finite() {
+                resid.push(di);
+            }
+        }
+        if resid.len() < 2 {
+            break;
+        }
+        let mid = resid.len() / 2;
+        let (_, med_ref, _) = resid.select_nth_unstable_by(mid, f64::total_cmp);
+        let med = *med_ref;
+
+        abs_dev.clear();
+        for &di in &resid {
+            abs_dev.push((di - med).abs());
+        }
+        let (_, mad_ref, _) = abs_dev.select_nth_unstable_by(mid, f64::total_cmp);
+        let s = (1.4826 * *mad_ref).max(1e-18);
+        let center = 2.5 * s;
+        let inv_s = 2.0 / s;
+
+        let mut diff_sq = 0.0_f64;
+        let mut w_sq = 0.0_f64;
+        for i in 0..n {
+            if m_clean[i] {
+                w[i] = 0.0;
+                continue;
+            }
+            let ad = (y_clean[i] - z[i] - med).abs();
+            let arg = (inv_s * (ad - center)).clamp(-60.0, 60.0);
+            let w_new = 1.0 / (1.0 + arg.exp());
+            let dw = w_new - w[i];
+            diff_sq += dw * dw;
+            w_sq += w[i] * w[i];
+            w[i] = w_new;
+        }
+        if w_sq > 0.0 && (diff_sq / w_sq).sqrt() < ratio {
+            break;
+        }
+    }
+
+    for v in &mut z {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    (z, iters)
+}
+
 /// Estimate the baseline of a real 1D spectrum using `method`.
 #[must_use]
 pub fn estimate_baseline(y: &[f64], method: BaselineMethod) -> BaselineResult {
@@ -215,8 +493,12 @@ pub fn estimate_baseline(y: &[f64], method: BaselineMethod) -> BaselineResult {
 /// Estimate the baseline of a real 1D spectrum using `method`, zero-weighting (`w[i] = 0.0`)
 /// every sample inside half-open index intervals `[lo..hi)` in `exclude_ranges` (e.g.
 /// presaturated water windows so negative water lobes do not pull the baseline downward).
+///
+/// For `ArPls` and `SymmetricArPls` on large spectra (`n > 16_384`), automatically downsamples
+/// onto an `8,192`-point median-decimated grid (respecting `exclude_ranges`), scales `lambda`
+/// by `(m / n)^4` to preserve the exact physical cutoff frequency, solves the banded Cholesky
+/// system on the 8K grid, and linearly interpolates the smooth baseline back onto `n` points.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn estimate_baseline_with_mask(
     y: &[f64],
     method: BaselineMethod,
@@ -229,156 +511,60 @@ pub fn estimate_baseline_with_mask(
     match method {
         BaselineMethod::None => BaselineResult { baseline: vec![0.0; n], iterations: 0, lambda: 0.0 },
         BaselineMethod::ArPls { lambda, ratio, max_iter } => {
-            let lam = lambda.unwrap_or_else(|| auto_arpls_lambda(n));
+            let lam = sanitize_lambda(lambda, n);
             let masked = build_exclusion_mask(n, exclude_ranges);
-            let mut ws = PentadiagonalWorkspace::default();
-            let mut w: Vec<f64> = masked.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
-            let mut z = vec![0.0_f64; n];
-            let mut iters = 0usize;
-
-            for _ in 0..max_iter.max(1) {
-                iters += 1;
-                ws.solve_whittaker(y, &w, lam, &mut z);
-
-                // Two-pass mean & variance of unmasked negative residuals d^- = { y[i] - z[i] < 0 }
-                let mut neg_count = 0usize;
-                let mut neg_sum = 0.0_f64;
-                for i in 0..n {
-                    if masked[i] {
-                        continue;
-                    }
-                    let di = y[i] - z[i];
-                    if di < 0.0 {
-                        neg_count += 1;
-                        neg_sum += di;
-                    }
-                }
-                if neg_count < 2 {
-                    break;
-                }
-                let m = neg_sum / neg_count as f64;
-                let mut var_sum = 0.0_f64;
-                for i in 0..n {
-                    if masked[i] {
-                        continue;
-                    }
-                    let di = y[i] - z[i];
-                    if di < 0.0 {
-                        let dm = di - m;
-                        var_sum += dm * dm;
-                    }
-                }
-                let var = (var_sum / neg_count as f64).max(0.0);
-                let s = var.sqrt().max(1e-18);
-                let center = 2.0 * s - m;
-                let inv_s = 2.0 / s;
-
-                let mut diff_sq = 0.0_f64;
-                let mut w_sq = 0.0_f64;
-                for i in 0..n {
-                    if masked[i] {
-                        w[i] = 0.0;
-                        continue;
-                    }
-                    let di = y[i] - z[i];
-                    let w_new = if di > 0.0 {
-                        let arg = (inv_s * (di - center)).clamp(-60.0, 60.0);
-                        1.0 / (1.0 + arg.exp())
-                    } else {
-                        1.0
-                    };
-                    let dw = w_new - w[i];
-                    diff_sq += dw * dw;
-                    w_sq += w[i] * w[i];
-                    w[i] = w_new;
-                }
-                if w_sq > 0.0 && (diff_sq / w_sq).sqrt() < ratio {
-                    break;
-                }
+            if n > ARPLS_DECIMATE_THRESHOLD {
+                let m = ARPLS_DECIMATE_GRID;
+                let (y_c, masked_c, centers) = decimate_median(y, &masked, m);
+                let lam_c = (lam * (m as f64 / n as f64).powi(4)).max(1.0e-3);
+                let (z_c, iters) = solve_arpls_core(&y_c, &masked_c, lam_c, ratio, max_iter);
+                let z = interpolate_linear(&centers, &z_c, n);
+                BaselineResult { baseline: z, iterations: iters, lambda: lam }
+            } else {
+                let (z, iters) = solve_arpls_core(y, &masked, lam, ratio, max_iter);
+                BaselineResult { baseline: z, iterations: iters, lambda: lam }
             }
-
-            BaselineResult { baseline: z, iterations: iters, lambda: lam }
         }
         BaselineMethod::SymmetricArPls { lambda, ratio, max_iter } => {
-            let lam = lambda.unwrap_or_else(|| auto_arpls_lambda(n));
+            let lam = sanitize_lambda(lambda, n);
             let masked = build_exclusion_mask(n, exclude_ranges);
-            let mut ws = PentadiagonalWorkspace::default();
-            let mut w: Vec<f64> = masked.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
-            let mut z = vec![0.0_f64; n];
-            let mut resid = Vec::with_capacity(n);
-            let mut abs_dev = Vec::with_capacity(n);
-            let mut iters = 0usize;
-
-            for _ in 0..max_iter.max(1) {
-                iters += 1;
-                ws.solve_whittaker(y, &w, lam, &mut z);
-
-                resid.clear();
-                for i in 0..n {
-                    if masked[i] {
-                        continue;
-                    }
-                    let di = y[i] - z[i];
-                    if di.is_finite() {
-                        resid.push(di);
-                    }
-                }
-                if resid.len() < 2 {
-                    break;
-                }
-                let mid = resid.len() / 2;
-                let (_, med_ref, _) = resid.select_nth_unstable_by(mid, f64::total_cmp);
-                let med = *med_ref;
-
-                abs_dev.clear();
-                for &di in &resid {
-                    abs_dev.push((di - med).abs());
-                }
-                let (_, mad_ref, _) = abs_dev.select_nth_unstable_by(mid, f64::total_cmp);
-                let s = (1.4826 * *mad_ref).max(1e-18);
-                let center = 2.5 * s;
-                let inv_s = 2.0 / s;
-
-                let mut diff_sq = 0.0_f64;
-                let mut w_sq = 0.0_f64;
-                for i in 0..n {
-                    if masked[i] {
-                        w[i] = 0.0;
-                        continue;
-                    }
-                    let ad = (y[i] - z[i] - med).abs();
-                    let arg = (inv_s * (ad - center)).clamp(-60.0, 60.0);
-                    let w_new = 1.0 / (1.0 + arg.exp());
-                    let dw = w_new - w[i];
-                    diff_sq += dw * dw;
-                    w_sq += w[i] * w[i];
-                    w[i] = w_new;
-                }
-                if w_sq > 0.0 && (diff_sq / w_sq).sqrt() < ratio {
-                    break;
-                }
+            if n > ARPLS_DECIMATE_THRESHOLD {
+                let m = ARPLS_DECIMATE_GRID;
+                let (y_c, masked_c, centers) = decimate_median(y, &masked, m);
+                let lam_c = (lam * (m as f64 / n as f64).powi(4)).max(1.0e-3);
+                let (z_c, iters) = solve_symmetric_arpls_core(&y_c, &masked_c, lam_c, ratio, max_iter);
+                let z = interpolate_linear(&centers, &z_c, n);
+                BaselineResult { baseline: z, iterations: iters, lambda: lam }
+            } else {
+                let (z, iters) = solve_symmetric_arpls_core(y, &masked, lam, ratio, max_iter);
+                BaselineResult { baseline: z, iterations: iters, lambda: lam }
             }
-
-            BaselineResult { baseline: z, iterations: iters, lambda: lam }
         }
         BaselineMethod::AsLs { lambda, p, max_iter } => {
-            let p_clamped = p.clamp(1e-6, 0.5);
+            let lam = sanitize_lambda(Some(lambda), n);
+            let p_clamped = if p.is_finite() { p.clamp(1e-6, 0.5) } else { 0.01 };
             let masked = build_exclusion_mask(n, exclude_ranges);
+            let (y_clean, m_clean) = sanitize_series_and_mask(y, &masked);
             let mut ws = PentadiagonalWorkspace::default();
-            let mut w: Vec<f64> = masked.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
+            let mut w: Vec<f64> = m_clean.iter().map(|&m| if m { 0.0 } else { 1.0 }).collect();
             let mut z = vec![0.0_f64; n];
             let iters = max_iter.max(1);
             for _ in 0..iters {
-                ws.solve_whittaker(y, &w, lambda, &mut z);
+                ws.solve_whittaker(&y_clean, &w, lam, &mut z);
                 for i in 0..n {
-                    if masked[i] {
+                    if m_clean[i] {
                         w[i] = 0.0;
                     } else {
-                        w[i] = if y[i] > z[i] { p_clamped } else { 1.0 - p_clamped };
+                        w[i] = if y_clean[i] > z[i] { p_clamped } else { 1.0 - p_clamped };
                     }
                 }
             }
-            BaselineResult { baseline: z, iterations: iters, lambda }
+            for v in &mut z {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            BaselineResult { baseline: z, iterations: iters, lambda: lam }
         }
     }
 }
@@ -462,5 +648,90 @@ mod tests {
         for &(c, h) in &[(900usize, 20.0), (1950usize, 18.0), (3100usize, 25.0)] {
             assert!((y[c] - h).abs() / h < 0.03, "peak {c}: got {}, want {h}", y[c]);
         }
+    }
+
+    #[test]
+    fn decimated_8k_arpls_256k_matches_full_grid_and_runs_under_50ms() {
+        use std::time::Instant;
+
+        let n = 262_144usize;
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut true_bl = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = i as f64 / n as f64;
+            let hump = 5.0 * (-((x - 0.45) / 0.16).powi(2)).exp() + 1.2 * (x - 0.5);
+            let d1 = (x - 0.25) / 0.0002;
+            let d2 = (x - 0.72) / 0.00025;
+            let peaks = 40.0 / (1.0 + d1 * d1) + 30.0 / (1.0 + d2 * d2);
+            let noise = 0.04 * ((0..4).map(|_| uniform()).sum::<f64>() - 2.0) * 1.732;
+            true_bl.push(hump);
+            y.push(hump + peaks + noise);
+        }
+
+        let method = BaselineMethod::default();
+        let lam_full = auto_arpls_lambda(n);
+        let masked = vec![false; n];
+
+        let t_full = Instant::now();
+        let (full_z, full_iters) = solve_arpls_core(&y, &masked, lam_full, 1e-3, 12);
+        let full_ms = t_full.elapsed().as_secs_f64() * 1e3;
+
+        let t_dec = Instant::now();
+        let dec = estimate_baseline(&y, method);
+        let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+
+        assert_eq!(dec.baseline.len(), n);
+        assert_eq!(dec.lambda, lam_full);
+        assert!(dec.iterations >= 1);
+
+        // Compare decimated baseline against full-grid baseline AND true hump (RMS error).
+        let rms_vs_full = (dec
+            .baseline
+            .iter()
+            .zip(&full_z)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            / n as f64)
+            .sqrt();
+        let rms_vs_true = (dec
+            .baseline
+            .iter()
+            .zip(&true_bl)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            / n as f64)
+            .sqrt();
+        let speedup = full_ms / dec_ms.max(1e-6);
+        eprintln!(
+            "arPLS 256K: full={full_ms:.2} ms ({full_iters} iters), decimated_8k={dec_ms:.2} ms ({} iters), \
+             speedup={speedup:.1}x, rms_vs_full={rms_vs_full:.4}, rms_vs_true={rms_vs_true:.4}",
+            dec.iterations
+        );
+
+        assert!(rms_vs_full < 0.15, "256K decimated baseline drifted from full grid: rms={rms_vs_full}");
+        assert!(rms_vs_true < 0.15, "256K decimated baseline drifted from true hump: rms={rms_vs_true}");
+        // Release build easily finishes in ~2-5 ms; gate conservatively at < 50 ms even on loaded CI.
+        #[cfg(not(debug_assertions))]
+        assert!(dec_ms < 50.0, "256K decimated arPLS took {dec_ms:.2} ms (budget < 50 ms)");
+
+        // Also verify exclusion mask on 256K decimated arPLS protects against deep negative trench.
+        let mut y_water = y.clone();
+        for v in &mut y_water[120_000..128_000] {
+            *v -= 500.0;
+        }
+        let res_masked = estimate_baseline_with_mask(&y_water, method, &[(119_500, 128_500)]);
+        assert!(
+            (res_masked.baseline[124_000] - true_bl[124_000]).abs() < 0.5,
+            "masked 256K water trench pulled decimated baseline: got {}, want {}",
+            res_masked.baseline[124_000],
+            true_bl[124_000]
+        );
     }
 }

@@ -38,7 +38,7 @@ export interface DrawToolRailProps {
 const SATURATED: readonly RingKind[] = ["cyclohexane", "cyclopentane", "cyclobutane", "cyclopropane"];
 
 /** 13 real tools (molecule + scheme authoring), zero dead buttons. */
-export const DrawToolRail: React.FC<DrawToolRailProps> = ({
+export const DrawToolRail: React.FC<DrawToolRailProps> = React.memo(({
   activeTool,
   bondPreset,
   ringKind,
@@ -179,7 +179,7 @@ export const DrawToolRail: React.FC<DrawToolRailProps> = ({
       </button>
     </aside>
   );
-};
+});
 
 export interface ToolOptionsBarProps {
   readonly activeTool: DrawToolId;
@@ -195,8 +195,10 @@ const ARROW_OPTIONS: ReadonlyArray<{ id: ArrowKind; label: string }> = [
   { id: "straight", label: "Straight" },
   { id: "block_wide", label: "Block" },
   { id: "equilibrium", label: "Equilibrium" },
+  { id: "resonance", label: "Resonance" },
   { id: "retrosynthetic", label: "Retro" },
   { id: "curved_mechanism", label: "Curved" },
+  { id: "curved_fishhook", label: "Fishhook" },
   { id: "curved_byproduct", label: "Byproduct" },
 ];
 
@@ -211,6 +213,7 @@ const STAMP_OPTIONS: ReadonlyArray<{ id: StampKind; label: string; title: string
   { id: "lightbulb_hv", label: "hν", title: "Light / lightbulb" },
   { id: "radical_dot", label: "•", title: "Radical dot" },
   { id: "plus_sign", label: "+", title: "Plus" },
+  { id: "minus_sign", label: "−", title: "Minus" },
   { id: "delta_heat", label: "Δ", title: "Heat" },
 ];
 

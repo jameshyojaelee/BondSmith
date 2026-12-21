@@ -404,9 +404,17 @@ fn inline_labels_elements_and_nhboc_superatom() {
     let nhboc = e.scene.superatoms.iter().all(|s| s.auto_rtl);
     assert!(nhboc);
 
-    // Unknown text is an explicit error, never a silent no-op.
+    // Free-text custom atom label (e.g., R¹, Ar, Het, PG, Xyzzy) stores as a generic label.
     let op: DrawOp = serde_json::from_str(&format!(r#"{{"op":"set_label","atom_id":"{tail}","text":"Xyzzy"}}"#)).unwrap();
-    assert!(e.apply_edit(&op).is_err());
+    let custom_r = e.apply_edit(&op).expect("free-text label should succeed");
+    assert!(custom_r.ok);
+    let tail_atom = e.scene.atoms.iter().find(|a| a.id.to_string() == tail).unwrap();
+    assert_eq!(tail_atom.element, "*");
+    assert_eq!(tail_atom.label_override.as_deref(), Some("Xyzzy"));
+
+    // Empty / whitespace-only text is still an explicit error.
+    let empty_op: DrawOp = serde_json::from_str(&format!(r#"{{"op":"set_label","atom_id":"{tail}","text":"   "}}"#)).unwrap();
+    assert!(e.apply_edit(&empty_op).is_err());
 }
 
 #[test]
@@ -494,7 +502,18 @@ fn keymap_contract_every_bound_draw_action_is_implemented() {
     }
     assert!(actions.len() > 40, "parsed {} actions", actions.len());
 
-    let frontend_prefixes = ["mode.", "ui.", "view.", "clipboard.", "tool.", "draw.", "spectra.", "study."];
+    let frontend_prefixes = [
+        "mode.",
+        "ui.",
+        "view.",
+        "clipboard.",
+        "tool.",
+        "draw.",
+        "spectra.",
+        "study.",
+        "export.",
+        "ai.",
+    ];
     let frontend_exact = ["atom.inline_label_edit"];
     let mut checked = 0;
     for action in &actions {
@@ -602,6 +621,7 @@ fn all_bmrb_samples_open_autophase_baseline_reference_and_drag_phase() {
                 arpls_log10_lambda: None,
                 auto_reference: None,
                 manual_shift_delta_ppm: None,
+                ..UpdateRecipeRequest::default()
             })
             .expect("baseline off");
         assert!(!off.arpls_enabled);
@@ -615,6 +635,7 @@ fn all_bmrb_samples_open_autophase_baseline_reference_and_drag_phase() {
                 arpls_log10_lambda: Some(4.0),
                 auto_reference: None,
                 manual_shift_delta_ppm: None,
+                ..UpdateRecipeRequest::default()
             })
             .expect("baseline on");
         assert!(on.arpls_enabled);
@@ -631,6 +652,7 @@ fn all_bmrb_samples_open_autophase_baseline_reference_and_drag_phase() {
                 arpls_log10_lambda: None,
                 auto_reference: Some(true),
                 manual_shift_delta_ppm: None,
+                ..UpdateRecipeRequest::default()
             })
             .expect("solvent lock-ref");
         assert!(refd.solvent_ref_ppm.is_none_or(f64::is_finite));
@@ -1031,4 +1053,640 @@ fn cad_ring_crossing_preview_valence_undo_and_wire_safety() {
     assert!(std::fs::read(&png_path).unwrap().starts_with(b"\x89PNG"));
     assert!(e.export_structure("bmp", &tmp.join("bad.bmp")).is_err());
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v03_free_text_atom_labels_and_expanded_medchem_abbreviations() {
+    let mut e = blank_engine();
+    edit(&mut e, r#"{"op":"stamp_ring","ring":"benzene","x":0.0,"y":0.0}"#);
+    edit(
+        &mut e,
+        r#"{"op":"bond_from_atom","atom_id":"a_1","preset":"single"}"#,
+    );
+    let tail = e.scene.atoms.last().unwrap().id.to_string();
+
+    // 1. Free-text generic / organic labels store cleanly and compile to BSDS.
+    for lbl in ["R\u{00B9}", "R\u{00B2}", "Ar", "Het", "PG", "Nu", "E\u{207A}", "LG", "X\u{00B9}", "FG"] {
+        let json = format!(r#"{{"op":"set_label","atom_id":"{tail}","text":"{lbl}"}}"#);
+        let r = edit(&mut e, &json);
+        assert!(r.ok, "free label {lbl}");
+        let atom = e.scene.atoms.iter().find(|a| a.id.to_string() == tail).unwrap();
+        assert_eq!(atom.element, "*", "free label {lbl} must be generic");
+        assert_eq!(atom.label_override.as_deref(), Some(lbl));
+        let d = compile_checked(&e);
+        assert!(!d.glyph_runs.is_empty(), "free label {lbl} must compile");
+    }
+
+    // 2. All 25 expanded med-chem abbreviations create valid non-destructive superatoms.
+    let medchem = [
+        "Bpin", "B(OH)2", "Fmoc", "PMB", "OPMB", "MOM", "SEM", "THP", "TBDPS", "TES", "Piv",
+        "Alloc", "Troc", "Tr", "Ns", "Tf", "N3", "SO2Me", "NHTs", "NHCbz", "Cy", "iBu", "sBu",
+        "Mes", "SnBu3",
+    ];
+    for abbr in medchem {
+        let json = format!(r#"{{"op":"set_label","atom_id":"{tail}","text":"{abbr}"}}"#);
+        let r = edit(&mut e, &json);
+        assert!(r.ok, "abbreviation {abbr}");
+        assert!(
+            e.scene
+                .superatoms
+                .iter()
+                .any(|s| s.attachment_atom.to_string() == tail && s.display_formula == abbr),
+            "expected collapsed superatom {abbr}"
+        );
+        let flat = crate::draw_ops::flatten_superatoms(&e.scene);
+        assert!(
+            flat.atoms.len() > 6,
+            "flattened {abbr} should expand internal atoms"
+        );
+        let d = compile_checked(&e);
+        assert!(!d.lines.is_empty(), "abbreviation {abbr} must compile");
+    }
+}
+
+#[test]
+fn validate_active_structure_maps_rdkit_pentavalent_carbon_and_kekulize_errors() {
+    use chem_model::{AtomId, BondId, SceneAtom, SceneBond, WarningCategory, WarningSeverity};
+
+    let mut e = blank_engine();
+    // Place the pentavalent carbon at index 2 (AtomId(42)) with distinctive coordinates
+    // to prove 0-indexed RDKit `atom # 2` maps to `scene.atoms[2]` (`a_42`), not `a_2` or `a_3`.
+    let mut g = SceneGraph::new("acs_journal_14_4pt");
+    let c_a = SceneAtom::new(AtomId(10), "C", 11.1, 22.2);
+    let c_b = SceneAtom::new(AtomId(11), "C", 39.9, 22.2);
+    let c_pent = SceneAtom::new(AtomId(42), "C", 25.5, -12.25);
+    let c_c = SceneAtom::new(AtomId(12), "C", 25.5, 2.15);
+    let c_d = SceneAtom::new(AtomId(13), "C", 25.5, -26.65);
+    let c_e = SceneAtom::new(AtomId(14), "C", 11.1, -12.25);
+    g.atoms.extend([c_a, c_b, c_pent, c_c, c_d, c_e]);
+    g.bonds.extend([
+        SceneBond::new(BondId(1), AtomId(42), AtomId(10), BondOrder::Single),
+        SceneBond::new(BondId(2), AtomId(42), AtomId(11), BondOrder::Single),
+        SceneBond::new(BondId(3), AtomId(42), AtomId(12), BondOrder::Single),
+        SceneBond::new(BondId(4), AtomId(42), AtomId(13), BondOrder::Single),
+        SceneBond::new(BondId(5), AtomId(42), AtomId(14), BondOrder::Single),
+    ]);
+
+    // 1. Direct parser unit test on RDKit valence and kekulization error strings.
+    let parsed_val = crate::backend::parse_rdkit_sanitization_warnings(
+        &g,
+        "molblock: Explicit valence for atom # 2 C, 5, is greater than permitted",
+    );
+    assert_eq!(parsed_val.len(), 1);
+    assert_eq!(parsed_val[0].code, "RDKIT_SANITIZATION");
+    assert_eq!(parsed_val[0].category, WarningCategory::Sanitization);
+    assert_eq!(parsed_val[0].severity, WarningSeverity::Error);
+    assert_eq!(parsed_val[0].atom_ids, vec!["a_42".to_owned()]);
+    assert!((parsed_val[0].x_pt - 25.5).abs() < 1e-6);
+    assert!((parsed_val[0].y_pt - (-12.25)).abs() < 1e-6);
+
+    let parsed_kek = crate::backend::parse_rdkit_sanitization_warnings(
+        &g,
+        "molblock: Can't kekulize mol.  Unkekulized atoms: 0 1 2",
+    );
+    assert_eq!(parsed_kek.len(), 1);
+    assert_eq!(parsed_kek[0].title, "Kekulization error");
+    assert_eq!(
+        parsed_kek[0].atom_ids,
+        vec!["a_10".to_owned(), "a_11".to_owned(), "a_42".to_owned()]
+    );
+    assert!((parsed_kek[0].x_pt - (11.1 + 39.9 + 25.5) / 3.0).abs() < 1e-6);
+    assert!((parsed_kek[0].y_pt - (22.2 + 22.2 - 12.25) / 3.0).abs() < 1e-6);
+
+    // 2. End-to-end live RDKit sanitization through `validate_active_structure()`.
+    if !rdkit_available() {
+        return;
+    }
+    e.commit_external_scene(g, "seed pentavalent carbon")
+        .expect("commit pentavalent carbon scene");
+    let report = e.validate_active_structure();
+    assert!(
+        report.error_count >= 1,
+        "expected >= 1 error for pentavalent carbon, got {report:?}"
+    );
+    let atom42_errors: Vec<_> = report
+        .warnings
+        .iter()
+        .filter(|w| {
+            w.severity == WarningSeverity::Error && w.atom_ids.iter().any(|id| id == "a_42")
+        })
+        .collect();
+    assert_eq!(
+        atom42_errors.len(),
+        1,
+        "must emit exactly 1 deduplicated error on a_42, got {atom42_errors:?}"
+    );
+    assert!((atom42_errors[0].x_pt - 25.5).abs() < 1e-6);
+    assert!((atom42_errors[0].y_pt - (-12.25)).abs() < 1e-6);
+    assert!(
+        atom42_errors[0].message.to_ascii_lowercase().contains("valence"),
+        "error message should describe valence failure: {}",
+        atom42_errors[0].message
+    );
+    assert_eq!(e.properties.warnings, report.warnings);
+
+    // 3. Unkekulizable 5-carbon aromatic ring through live RDKit sanitization.
+    let mut bad_ring = SceneGraph::new("acs_journal_14_4pt");
+    for i in 0..5u64 {
+        let ang = (i as f64) * std::f64::consts::TAU / 5.0;
+        bad_ring.atoms.push(SceneAtom::new(
+            AtomId(100 + i),
+            "C",
+            14.4 * ang.cos(),
+            14.4 * ang.sin(),
+        ));
+    }
+    for i in 0..5u64 {
+        bad_ring.bonds.push(SceneBond::new(
+            BondId(1 + i),
+            AtomId(100 + i),
+            AtomId(100 + ((i + 1) % 5)),
+            BondOrder::Aromatic,
+        ));
+    }
+    e.commit_external_scene(bad_ring, "seed unkekulizable ring")
+        .expect("commit unkekulizable ring");
+    let kek_report = e.validate_active_structure();
+    let kek_warn = kek_report
+        .warnings
+        .iter()
+        .find(|w| w.code == "RDKIT_SANITIZATION")
+        .expect("expected RDKIT_SANITIZATION warning for unkekulizable 5-carbon aromatic ring");
+    assert_eq!(kek_warn.category, WarningCategory::Sanitization);
+    assert_eq!(kek_warn.severity, WarningSeverity::Error);
+    assert_eq!(kek_warn.atom_ids.len(), 5);
+    assert!(kek_warn.atom_ids.contains(&"a_100".to_owned()));
+    assert!(kek_warn.atom_ids.contains(&"a_104".to_owned()));
+}
+
+#[test]
+fn apply_lint_fix_deterministic_quick_fixes_and_one_step_undo() {
+    use chem_model::{AtomId, BondId, SceneAtom, SceneBond};
+
+    // 1. REVERSED_WEDGE_DIRECTION: swaps begin <-> end in 1 atomic undo step.
+    let mut e = blank_engine();
+    let mut g = SceneGraph::new("acs_journal_14_4pt");
+    g.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    g.atoms.push(SceneAtom::new(AtomId(2), "F", 14.4, 0.0));
+    let mut wb = SceneBond::new(BondId(1), AtomId(2), AtomId(1), BondOrder::Single);
+    wb.stereo = BondStereo::SolidWedge;
+    g.bonds.push(wb);
+    e.commit_external_scene(g, "seed reversed wedge").unwrap();
+    e.mark_clean();
+    let undo_before = e.undo_stack.len();
+
+    let r = e
+        .apply_lint_fix(
+            "stereo:b_1",
+            "REVERSED_WEDGE_DIRECTION",
+            &[],
+            &["b_1".to_owned()],
+        )
+        .expect("REVERSED_WEDGE_DIRECTION fix");
+    assert!(r.ok);
+    assert!(e.is_dirty());
+    assert_eq!(e.undo_stack.len(), undo_before + 1);
+    assert_eq!(e.scene.bond(BondId(1)).unwrap().begin, AtomId(1));
+    assert_eq!(e.scene.bond(BondId(1)).unwrap().end, AtomId(2));
+    assert_eq!(e.scene.bond(BondId(1)).unwrap().stereo, BondStereo::SolidWedge);
+    assert!(e.scene.validate().is_ok());
+
+    e.apply_draw_action("history.undo", None).unwrap();
+    assert_eq!(e.scene.bond(BondId(1)).unwrap().begin, AtomId(2));
+    assert_eq!(e.scene.bond(BondId(1)).unwrap().end, AtomId(1));
+
+    // 2. WEDGE_ON_SP2 / WEDGE_ON_NON_STEREOGENIC / WEDGE_ON_DOUBLE_BOND: clears stereo wedge.
+    for code in [
+        "WEDGE_ON_SP2",
+        "WEDGE_ON_NON_STEREOGENIC",
+        "WEDGE_ON_DOUBLE_BOND",
+    ] {
+        e.mark_clean();
+        let u_before = e.undo_stack.len();
+        let r = e
+            .apply_lint_fix("stereo:b_1", code, &[], &["b_1".to_owned()])
+            .unwrap_or_else(|err| panic!("{code} fix failed: {err}"));
+        assert!(r.ok);
+        assert!(e.is_dirty());
+        assert_eq!(e.undo_stack.len(), u_before + 1);
+        assert_eq!(e.scene.bond(BondId(1)).unwrap().stereo, BondStereo::None);
+        assert!(e.scene.validate().is_ok());
+
+        e.apply_draw_action("history.undo", None).unwrap();
+        assert_eq!(
+            e.scene.bond(BondId(1)).unwrap().stereo,
+            BondStereo::SolidWedge,
+            "1-step undo must restore wedge after {code}"
+        );
+    }
+
+    // 3. HYPERVALENT_NITROGEN: sets formal_charge = +1 and recomputes implicit_h = 0.
+    let mut n_scene = SceneGraph::new("acs_journal_14_4pt");
+    n_scene.atoms.push(SceneAtom::new(AtomId(1), "N", 0.0, 0.0));
+    n_scene.atoms.push(SceneAtom::new(AtomId(2), "C", 14.4, 0.0));
+    n_scene.atoms.push(SceneAtom::new(AtomId(3), "C", -14.4, 0.0));
+    n_scene.atoms.push(SceneAtom::new(AtomId(4), "C", 0.0, 14.4));
+    n_scene.atoms.push(SceneAtom::new(AtomId(5), "C", 0.0, -14.4));
+    for i in 2..=5u64 {
+        n_scene
+            .bonds
+            .push(SceneBond::new(BondId(i - 1), AtomId(1), AtomId(i), BondOrder::Single));
+    }
+    e.commit_external_scene(n_scene, "seed 4-bond neutral N").unwrap();
+    e.mark_clean();
+    let u_before = e.undo_stack.len();
+
+    let r = e
+        .apply_lint_fix(
+            "valence:a_1",
+            "HYPERVALENT_NITROGEN",
+            &["a_1".to_owned()],
+            &[],
+        )
+        .expect("HYPERVALENT_NITROGEN fix");
+    assert!(r.ok);
+    assert!(e.is_dirty());
+    assert_eq!(e.undo_stack.len(), u_before + 1);
+    let n_atom = e.scene.atom(AtomId(1)).unwrap();
+    assert_eq!(n_atom.formal_charge, 1);
+    assert_eq!(n_atom.implicit_h, 0);
+    assert!(e.scene.validate().is_ok());
+
+    e.apply_draw_action("history.undo", None).unwrap();
+    assert_eq!(e.scene.atom(AtomId(1)).unwrap().formal_charge, 0);
+
+    // 4. OVERLAPPING_ATOMS: merges drop_id into keep_id, drops self-loop & duplicate bond,
+    //    re-points unique neighbor, validates scene, and undoes in 1 step.
+    let mut ov = SceneGraph::new("acs_journal_14_4pt");
+    ov.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    ov.atoms.push(SceneAtom::new(AtomId(2), "C", 0.2, 0.1));
+    ov.atoms.push(SceneAtom::new(AtomId(3), "C", -14.4, 0.0));
+    ov.atoms.push(SceneAtom::new(AtomId(4), "O", 14.4, 0.0));
+    ov.bonds.extend([
+        // Direct bond between overlapping atoms -> becomes self-loop, must be dropped.
+        SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Single),
+        // Existing bond keep -> a_3.
+        SceneBond::new(BondId(2), AtomId(1), AtomId(3), BondOrder::Single),
+        // Bond drop -> a_3 -> would duplicate (a_1, a_3), must be dropped.
+        SceneBond::new(BondId(3), AtomId(2), AtomId(3), BondOrder::Single),
+        // Unique bond drop -> a_4 -> must be re-pointed to (a_1, a_4).
+        SceneBond::new(BondId(4), AtomId(2), AtomId(4), BondOrder::Single),
+    ]);
+    e.commit_external_scene(ov, "seed overlapping atoms").unwrap();
+    e.mark_clean();
+    let u_before = e.undo_stack.len();
+
+    let r = e
+        .apply_lint_fix(
+            "geom:overlap:a_1:a_2",
+            "OVERLAPPING_ATOMS",
+            &["a_1".to_owned(), "a_2".to_owned()],
+            &[],
+        )
+        .expect("OVERLAPPING_ATOMS fix");
+    assert!(r.ok);
+    assert!(e.is_dirty());
+    assert_eq!(e.undo_stack.len(), u_before + 1);
+    assert_eq!(e.scene.atoms.len(), 3);
+    assert!(e.scene.atom(AtomId(2)).is_none(), "drop_id a_2 must be removed");
+    assert_eq!(e.scene.bonds.len(), 2, "must have exactly 2 deduplicated bonds");
+    assert!(e.scene.validate().is_ok());
+    let keep_nbrs: BTreeSet<_> = draw_ops::neighbors(&e.scene, AtomId(1)).into_iter().collect();
+    assert_eq!(keep_nbrs, BTreeSet::from([AtomId(3), AtomId(4)]));
+    assert_eq!(e.scene.atom(AtomId(1)).unwrap().implicit_h, 2);
+
+    e.apply_draw_action("history.undo", None).unwrap();
+    assert_eq!(e.scene.atoms.len(), 4);
+    assert_eq!(e.scene.bonds.len(), 4);
+
+    // 5. Unknown code returns descriptive error without mutating scene.
+    let err = e
+        .apply_lint_fix("unknown:1", "SOME_UNSUPPORTED_CODE", &[], &[])
+        .expect_err("unknown lint fix must return Err");
+    assert!(err.contains("No automatic fix available"));
+}
+
+#[test]
+fn p3_merge_atoms_guards_richer_atom_migration_and_lint_fix_hardening() {
+    use chem_model::{
+        AssignmentLink, AssignmentProvenance, AtomBadge, AtomId, BondId, ChemTargetId, HSlot,
+        RadicalLobe, RingCrossingBond, RingFill, RingFillId, SceneAtom, SceneBond,
+        SpectralTargetId,
+    };
+
+    // 1. Superatom guard: refuses merging if either atom is a superatom attachment atom.
+    let mut e = blank_engine();
+    edit(&mut e, r#"{"op":"stamp_ring","ring":"benzene","x":0.0,"y":0.0}"#);
+    edit(
+        &mut e,
+        r#"{"op":"set_label","atom_id":"a_1","text":"Boc"}"#,
+    );
+    let err = e
+        .apply_lint_fix(
+            "geom:overlap:a_1:a_2",
+            "OVERLAPPING_ATOMS",
+            &["a_1".to_owned(), "a_2".to_owned()],
+            &[],
+        )
+        .expect_err("must refuse merging superatom attachment atom");
+    assert!(err.contains("superatom"), "unexpected err: {err}");
+
+    // 2. Valence guard: refuses merging two 3-bond carbons (would form pentavalent C!).
+    let mut g = SceneGraph::new("acs_journal_14_4pt");
+    g.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    g.atoms.push(SceneAtom::new(AtomId(2), "C", 0.2, 0.1));
+    for i in 3..=8u64 {
+        let ang = ((i - 3) as f64) * std::f64::consts::TAU / 6.0;
+        g.atoms.push(SceneAtom::new(
+            AtomId(i),
+            "C",
+            14.4 * ang.cos(),
+            14.4 * ang.sin(),
+        ));
+    }
+    // a_1 bonded to a_3, a_4, a_5; a_2 bonded to a_6, a_7, a_8 (6 total unique bonds > 4!).
+    for (bid, u, v) in [
+        (1, 1, 3),
+        (2, 1, 4),
+        (3, 1, 5),
+        (4, 2, 6),
+        (5, 2, 7),
+        (6, 2, 8),
+    ] {
+        g.bonds
+            .push(SceneBond::new(BondId(bid), AtomId(u), AtomId(v), BondOrder::Single));
+    }
+    e.commit_external_scene(g, "seed pentavalent merge risk")
+        .unwrap();
+    let err = e
+        .apply_lint_fix(
+            "geom:overlap:a_1:a_2",
+            "OVERLAPPING_ATOMS",
+            &["a_1".to_owned(), "a_2".to_owned()],
+            &[],
+        )
+        .expect_err("must refuse valence-exceeding merge");
+    assert!(err.contains("valence"), "unexpected err: {err}");
+    assert_eq!(e.scene.atoms.len(), 8, "failed merge must not mutate scene");
+
+    // 3. Richer atom kept (bare C + heteroatom O with badge/lobe/charge/color/atom_number)
+    //    AND ring_fills, ring_crossing_bonds, and assignments migrate cleanly!
+    let mut rich = SceneGraph::new("acs_journal_14_4pt");
+    // 6-membered ring a_1..a_6 where a_1 is bare C and a_7 is overlapping O with metadata.
+    let r = 14.4;
+    for i in 1..=6u64 {
+        let ang = ((i - 1) as f64) * std::f64::consts::TAU / 6.0;
+        rich.atoms.push(SceneAtom::new(
+            AtomId(i),
+            "C",
+            r * ang.cos(),
+            r * ang.sin(),
+        ));
+    }
+    let mut o_atom = SceneAtom::new(AtomId(7), "O", r + 0.1, 0.1);
+    o_atom.badge = Some(AtomBadge {
+        radius_pt: 5.0,
+        fill_hex: "#2563EB".to_owned(),
+        stroke_hex: None,
+        label: Some("1".to_owned()),
+        label_color_hex: None,
+    });
+    o_atom.radical_lobe = Some(RadicalLobe {
+        angle_deg: 45.0,
+        color_hex: "#DC2626".to_owned(),
+        show_electron: true,
+    });
+    o_atom.atom_number = Some("O1".to_owned());
+    o_atom.color = Some("#DC2626".to_owned());
+    rich.atoms.push(o_atom);
+    rich.atoms.push(SceneAtom::new(AtomId(8), "C", 2.0 * r, 0.0));
+    for i in 1..=6u64 {
+        let next = if i == 6 { 1 } else { i + 1 };
+        rich.bonds.push(SceneBond::new(
+            BondId(i),
+            AtomId(i),
+            AtomId(next),
+            BondOrder::Single,
+        ));
+    }
+    rich.ring_fills.push(RingFill {
+        id: RingFillId(1),
+        atom_ids: (1..=6).map(AtomId).collect(),
+        fill_hex: "#DBEAFE".to_owned(),
+        opacity: 0.3,
+    });
+    rich.ring_crossing_bonds.push(RingCrossingBond {
+        id: BondId(20),
+        ring_atom_ids: (1..=6).map(AtomId).collect(),
+        external_atom: AtomId(8),
+        order: BondOrder::Single,
+        color: None,
+    });
+    e.commit_external_scene(rich, "seed ring + overlapping O")
+        .unwrap();
+    // Seed an assignment pointing to dropped atom a_1 (the bare C).
+    let mp_id = uuid::Uuid::now_v7();
+    e.multiplets.push(chem_model::MultipletRecord {
+        id: mp_id,
+        k_start: 10,
+        k_end: 20,
+        ppm_center: 7.2,
+        ppm_high: 7.3,
+        ppm_low: 7.1,
+        raw_area: 100.0,
+        n_h: Some(1.0),
+        lines_hz: vec![3600.0],
+        multiplicity: "s".to_owned(),
+        j_hz: Vec::new(),
+        label: Some("M1".to_owned()),
+    });
+    e.assignments.push(AssignmentLink {
+        id: uuid::Uuid::now_v7(),
+        compound_id: e.active_compound_id().to_owned(),
+        targets: vec![ChemTargetId::AttachedHydrogens {
+            parent: AtomId(1),
+            slot: HSlot::All,
+        }],
+        spectrum_id: "spec_01_1H".to_owned(),
+        spectral_target: SpectralTargetId::Multiplet {
+            multiplet_id: mp_id.to_string(),
+        },
+        provenance: AssignmentProvenance::Manual,
+        confidence: 1.0,
+        interchangeable_group: None,
+    });
+
+    // Pass bare C (a_1) first and O (a_7) second -> richer O (a_7) MUST be kept!
+    e.apply_lint_fix(
+        "geom:overlap:a_1:a_7",
+        "OVERLAPPING_ATOMS",
+        &["a_1".to_owned(), "a_7".to_owned()],
+        &[],
+    )
+    .expect("merge bare C into O");
+    assert!(e.scene.atom(AtomId(1)).is_none(), "bare C a_1 must be dropped");
+    let kept = e.scene.atom(AtomId(7)).expect("heteroatom O a_7 must be kept");
+    assert_eq!(kept.element, "O");
+    assert!(kept.badge.is_some());
+    assert!(kept.radical_lobe.is_some());
+    assert_eq!(kept.atom_number.as_deref(), Some("O1"));
+    assert_eq!(kept.color.as_deref(), Some("#DC2626"));
+    // RingFill & RingCrossingBond must survive with a_7 instead of a_1!
+    assert_eq!(e.scene.ring_fills.len(), 1);
+    assert!(e.scene.ring_fills[0].atom_ids.contains(&AtomId(7)));
+    assert!(!e.scene.ring_fills[0].atom_ids.contains(&AtomId(1)));
+    assert_eq!(e.scene.ring_crossing_bonds.len(), 1);
+    assert!(e.scene.ring_crossing_bonds[0].ring_atom_ids.contains(&AtomId(7)));
+    // Assignment must migrate from a_1 to a_7 instead of being pruned!
+    let links = e.list_assignment_links();
+    assert_eq!(links.len(), 1, "assignment must survive merge via migration");
+    assert_eq!(links[0].atom_id, "a_7");
+
+    // 4. apply_lint_fix hardening:
+    //    - REVERSED_WEDGE_DIRECTION rejects non-wedge bonds.
+    let err = e
+        .apply_lint_fix(
+            "stereo:b_1",
+            "REVERSED_WEDGE_DIRECTION",
+            &[],
+            &["b_1".to_owned()],
+        )
+        .expect_err("non-wedge bond must be rejected by REVERSED_WEDGE_DIRECTION");
+    assert!(err.contains("not a stereochemical wedge"), "unexpected err: {err}");
+
+    //    - HYPERVALENT_NITROGEN rejects 3-bond neutral N, accepts trimmed 4-bond neutral N.
+    let mut ng = SceneGraph::new("acs_journal_14_4pt");
+    ng.atoms.push(SceneAtom::new(AtomId(1), " N ", 0.0, 0.0));
+    for i in 2..=4u64 {
+        ng.atoms.push(SceneAtom::new(AtomId(i), "C", (i as f64) * 14.4, 0.0));
+        ng.bonds.push(SceneBond::new(
+            BondId(i - 1),
+            AtomId(1),
+            AtomId(i),
+            BondOrder::Single,
+        ));
+    }
+    e.commit_external_scene(ng, "seed 3-bond N").unwrap();
+    let err = e
+        .apply_lint_fix(
+            "valence:a_1",
+            "HYPERVALENT_NITROGEN",
+            &["a_1".to_owned()],
+            &[],
+        )
+        .expect_err("3-bond neutral N must be rejected by HYPERVALENT_NITROGEN");
+    assert!(err.contains("valence 4"), "unexpected err: {err}");
+    // Add 4th bond -> now trimmed " N " with valence 4 succeeds!
+    e.scene.atoms.push(SceneAtom::new(AtomId(5), "C", 0.0, 14.4));
+    e.scene
+        .bonds
+        .push(SceneBond::new(BondId(4), AtomId(1), AtomId(5), BondOrder::Single));
+    e.apply_lint_fix(
+        "valence:a_1",
+        "HYPERVALENT_NITROGEN",
+        &["a_1".to_owned()],
+        &[],
+    )
+    .expect("trimmed 4-bond neutral N must succeed");
+    assert_eq!(e.scene.atom(AtomId(1)).unwrap().formal_charge, 1);
+    assert_eq!(e.scene.atom(AtomId(1)).unwrap().implicit_h, 0);
+}
+
+#[test]
+fn p3_nitrogen_target_valence_and_v3000_explicit_h_markush_wavy_double() {
+    use chem_model::{AtomId, BondId, SceneAtom, SceneBond};
+
+    // 1. Neutral 4-bond N must NEVER receive phantom implicit_h = 1.
+    let mut g = SceneGraph::new("acs_journal_14_4pt");
+    g.atoms.push(SceneAtom::new(AtomId(1), "N", 0.0, 0.0));
+    for i in 2..=5u64 {
+        let ang = ((i - 2) as f64) * std::f64::consts::FRAC_PI_2;
+        g.atoms.push(SceneAtom::new(
+            AtomId(i),
+            "C",
+            14.4 * ang.cos(),
+            14.4 * ang.sin(),
+        ));
+        g.bonds.push(SceneBond::new(
+            BondId(i - 1),
+            AtomId(1),
+            AtomId(i),
+            BondOrder::Single,
+        ));
+    }
+    crate::draw_ops::recompute_implicit_h(&mut g);
+    assert_eq!(
+        g.atom(AtomId(1)).unwrap().implicit_h,
+        0,
+        "neutral 4-bond N must have implicit_h == 0 (not phantom 1)"
+    );
+    g.atoms[0].formal_charge = 1;
+    crate::draw_ops::recompute_implicit_h(&mut g);
+    assert_eq!(g.atom(AtomId(1)).unwrap().implicit_h, 0);
+    // Drop 1 bond on N+ (3 bonds) -> implicit_h == 1 (NH+).
+    g.bonds.pop();
+    g.atoms.pop();
+    crate::draw_ops::recompute_implicit_h(&mut g);
+    assert_eq!(g.atom(AtomId(1)).unwrap().implicit_h, 1);
+    // Neutral 3-bond N -> implicit_h == 0; N- with 1 bond -> implicit_h == 1.
+    g.atoms[0].formal_charge = 0;
+    crate::draw_ops::recompute_implicit_h(&mut g);
+    assert_eq!(g.atom(AtomId(1)).unwrap().implicit_h, 0);
+    g.bonds.truncate(1);
+    g.atoms.truncate(2);
+    g.atoms[0].formal_charge = -1;
+    crate::draw_ops::recompute_implicit_h(&mut g);
+    assert_eq!(g.atom(AtomId(1)).unwrap().implicit_h, 1);
+
+    // 2. write_molblock_v3000: HCOUNT=<n> for explicit_h > 0, generic symbols -> *,
+    //    and BondOrder::Double + BondStereo::Wavy -> CFG=2.
+    let mut mg = SceneGraph::new("acs_journal_14_4pt");
+    let mut c1 = SceneAtom::new(AtomId(1), "C", 0.0, 0.0);
+    c1.explicit_h = 1;
+    let c2 = SceneAtom::new(AtomId(2), "C", 14.4, 0.0);
+    mg.atoms.push(c1);
+    mg.atoms.push(c2);
+    let mut db = SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Double);
+    db.stereo = BondStereo::Wavy;
+    mg.bonds.push(db);
+
+    let generics = ["R\u{00B9}", "Ar", "PG", "Het", "Nu", "LG"];
+    for (idx, sym) in generics.iter().enumerate() {
+        let aid = AtomId(3 + idx as u64);
+        mg.atoms
+            .push(SceneAtom::new(aid, *sym, 28.8 + (idx as f64) * 14.4, 0.0));
+        if idx == 0 {
+            mg.bonds.push(SceneBond::new(
+                BondId(2),
+                AtomId(2),
+                aid,
+                BondOrder::Single,
+            ));
+        }
+    }
+    let mb = crate::draw_ops::write_molblock_v3000(&mg);
+    assert!(
+        mb.contains("M  V30 1 C ") && mb.contains(" HCOUNT=1"),
+        "expected HCOUNT=1 on atom 1:\n{mb}"
+    );
+    assert!(
+        mb.contains("M  V30 1 2 1 2 CFG=2"),
+        "expected CFG=2 for Double + Wavy bond:\n{mb}"
+    );
+    for (idx, sym) in generics.iter().enumerate() {
+        let line_prefix = format!("M  V30 {} * ", 3 + idx);
+        assert!(
+            mb.contains(&line_prefix),
+            "generic symbol `{sym}` must map to `*` in V3000:\n{mb}"
+        );
+    }
+    if let Ok(bridge) = chem_rdkit_bridge::bridge() {
+        let props = bridge
+            .properties_from_molblock(&mb)
+            .expect("RDKit must accept V3000 with Markush *, HCOUNT, and CFG=2 double wavy bond");
+        assert!(
+            !props.canonical_smiles.is_empty(),
+            "RDKit must produce canonical SMILES for Markush V3000"
+        );
+    }
 }

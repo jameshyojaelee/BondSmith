@@ -55,6 +55,9 @@ export interface CanvasPalette {
   readonly accent: string;
   readonly accentSoft: string;
   readonly accentFaint: string;
+  readonly selection: string;
+  readonly selectionSoft: string;
+  readonly selectionFaint: string;
   readonly danger: string;
   readonly dangerSoft: string;
   readonly ghost: string;
@@ -72,6 +75,9 @@ export const DARK_PALETTE: CanvasPalette = {
   accent: "#d92d3a",
   accentSoft: "rgba(217, 45, 58, 0.22)",
   accentFaint: "rgba(217, 45, 58, 0.12)",
+  selection: "#60a5fa",
+  selectionSoft: "rgba(96, 165, 250, 0.22)",
+  selectionFaint: "rgba(96, 165, 250, 0.10)",
   danger: "#f43f5e",
   dangerSoft: "rgba(244, 63, 94, 0.26)",
   ghost: "#f43f5e",
@@ -89,6 +95,9 @@ export const LIGHT_PALETTE: CanvasPalette = {
   accent: "#c81e32",
   accentSoft: "rgba(200, 30, 50, 0.16)",
   accentFaint: "rgba(200, 30, 50, 0.08)",
+  selection: "#2563eb",
+  selectionSoft: "rgba(37, 99, 235, 0.16)",
+  selectionFaint: "rgba(37, 99, 235, 0.08)",
   danger: "#c81e32",
   dangerSoft: "rgba(200, 30, 50, 0.2)",
   ghost: "#c81e32",
