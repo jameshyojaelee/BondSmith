@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Download BondSmith — Publication Chemical Drawing &amp; 120fps NMR Studio</title>
+    <title>Download BondSmith v0.4.0 — Publication Chemical Drawing &amp; Multi-Vendor 1D NMR Studio</title>
     <meta
       name="description"
-      content="Download BondSmith Desktop for macOS (Apple Silicon &amp; Intel), Windows x64, and Linux (.deb &amp; .AppImage). Local-first, MIT-licensed, zero telemetry."
+      content="Download BondSmith v0.4.0 Desktop for macOS (Apple Silicon &amp; Intel), Windows x64, and Linux (.deb &amp; .AppImage). Bidirectional CDX/CDXML/MOL/SDF/XYZ interop, offline Name/CAS-to-Structure, multi-vendor 120fps 1D NMR with shift prediction &amp; auto-assign, med-chem &amp; stoichiometry tools, and 16 local MCP tools."
     />
     <link rel="icon" type="image/svg+xml" href="../bondsmith-icon.svg" />
     <style>
@@ -84,6 +84,10 @@
         margin: 0;
         padding: 0;
         font-variant-numeric: lining-nums tabular-nums;
+      }
+      html,
+      body {
+        overflow-x: clip;
       }
       body {
         font-family: var(--font-sans);
@@ -452,6 +456,59 @@
         border-color: var(--ok);
         color: var(--ok);
       }
+      .whats-new {
+        margin-bottom: 18px;
+      }
+      .whats-new-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+      }
+      .wn-card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 12px 13px;
+      }
+      .wn-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 4px;
+      }
+      .wn-card h3 {
+        font-size: 13px;
+        font-weight: 650;
+        color: var(--ink);
+      }
+      .wn-tag {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 650;
+        color: var(--accent);
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-line);
+        border-radius: 4px;
+        padding: 1px 6px;
+        white-space: nowrap;
+      }
+      .wn-card p {
+        font-size: 12px;
+        color: var(--mute);
+        line-height: 1.46;
+      }
+      .wn-card code {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--ink);
+      }
+      .table-scroll {
+        width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+      }
       .all-files {
         margin-bottom: 18px;
         border: 1px solid var(--line);
@@ -558,8 +615,9 @@
         .card {
           padding: 24px 18px;
         }
-        .steps {
-          grid-template-columns: 1fr;
+        .steps,
+        .whats-new-grid {
+          grid-template-columns: minmax(0, 1fr);
         }
       }
       @media (prefers-reduced-motion: reduce) {
@@ -591,11 +649,12 @@
             <i aria-hidden="true"></i>
             <span id="detected-text">Detecting your platform…</span>
           </div>
-          <h1>Download BondSmith<span class="dot">.</span></h1>
+          <h1>Download BondSmith v0.4.0<span class="dot">.</span></h1>
           <p class="lead">
-            Local-first, MIT-licensed native studio uniting publication chemical drawing, reaction schemes,
-            live structure validation, and 120fps pure-Rust Bruker 1D NMR spectroscopy. Self-contained RDKit bridge
-            &amp; bondsmith-mcp bundled, zero accounts, zero telemetry.
+            Local-first, MIT-licensed bench-to-manuscript studio uniting publication chemical drawing, bidirectional
+            <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code>/<code>.xyz</code> interop,
+            offline Name/CAS-to-Structure, multi-vendor 120&nbsp;fps 1D NMR with ¹H/¹³C shift prediction &amp;
+            Hungarian auto-assign, med-chem &amp; stoichiometry tools, and 16 local <code>bondsmith-mcp</code> tools.
           </p>
 
           <div class="os-tabs" role="tablist" aria-label="Operating system and architecture">
@@ -655,11 +714,78 @@
           </p>
         </div>
 
+        <section class="whats-new" aria-label="BondSmith v0.4.0 highlights">
+          <div class="steps-title">Included in BondSmith v0.4.0</div>
+          <div class="whats-new-grid">
+            <div class="wn-card">
+              <div class="wn-head">
+                <h3>Bidirectional Chemical Interop</h3>
+                <span class="wn-tag">.cdx · .mol · .xyz</span>
+              </div>
+              <p>
+                Full read &amp; write for binary <code>.cdx</code>, <code>.cdxml</code>, CTfile <code>.mol</code> (V2000/V3000),
+                multi-record <code>.sdf</code>, and 3D <code>.xyz</code>, plus Illustrator/FigSmith SVG, PDF 1.4, and 600-DPI PNG.
+              </p>
+            </div>
+            <div class="wn-card">
+              <div class="wn-head">
+                <h3>Offline Name/CAS &amp; 64 Templates</h3>
+                <span class="wn-tag">⇧⌘N · 1,000+</span>
+              </div>
+              <p>
+                Pure-Rust IUPAC parser, 1,000+ curated drugs, amino acids, heterocycles, reagents, solvents &amp; verified CAS numbers,
+                Structure-to-Name, 64 templates, and a 1-click Lab Examples Gallery.
+              </p>
+            </div>
+            <div class="wn-card">
+              <div class="wn-head">
+                <h3>Multi-Vendor 1D NMR &amp; Stacking</h3>
+                <span class="wn-tag">120 fps · 4 Formats</span>
+              </div>
+              <p>
+                Native Bruker (<code>fid</code>/<code>acqus</code>/<code>.zip</code>), JCAMP-DX (<code>.jdx</code>/<code>.dx</code>),
+                Varian/Agilent (<code>fid</code>+<code>procpar</code>), and CSV/TSV with Overlay &amp; Vertical Stacked modes.
+              </p>
+            </div>
+            <div class="wn-card">
+              <div class="wn-head">
+                <h3>¹H/¹³C Predictor &amp; Auto-Assign</h3>
+                <span class="wn-tag">⌘3 Assign</span>
+              </div>
+              <p>
+                Local pure-Rust ¹H/¹³C shift prediction paired with 1-click optimal Hungarian matching directly against
+                real Bruker, JCAMP-DX, or Varian multiplets and DEPT-135.
+              </p>
+            </div>
+            <div class="wn-card">
+              <div class="wn-head">
+                <h3>Med-Chem, Isotopes, Stoich &amp; 3D</h3>
+                <span class="wn-tag">Bench Suite</span>
+              </div>
+              <p>
+                Live cLogP, TPSA, QED, Lipinski/Veber, pKa &amp; structural alerts; ESI <code>[M+H]⁺</code>/<code>[M+Na]⁺</code>/<code>[M−H]⁻</code>/<code>[M+Cl]⁻</code>
+                high-res isotope envelopes; stoichiometry table (Markdown/CSV/TSV); and zero-idle-power 3D conformers.
+              </p>
+            </div>
+            <div class="wn-card">
+              <div class="wn-head">
+                <h3>16 Local MCP Tools &amp; BYO AI</h3>
+                <span class="wn-tag">bondsmith-mcp</span>
+              </div>
+              <p>
+                Bundled stdio MCP server with 16 local chemistry, NMR prediction, auto-assign, med-chem &amp; stoichiometry tools,
+                plus Live Canvas Sync for Claude, Codex, Gemini, Ollama, and Cursor.
+              </p>
+            </div>
+          </div>
+        </section>
+
         <details class="all-files">
           <summary>
             <span>All Direct Installers &amp; SHA-256 Verification (macOS, Windows, Linux)</span>
             <span aria-hidden="true">▾</span>
           </summary>
+          <div class="table-scroll">
           <table class="file-table">
             <thead>
               <tr>
@@ -725,6 +851,7 @@
               </tr>
             </tbody>
           </table>
+          </div>
           <div class="verify-block">
             <p id="verify-caption">Verify your downloaded installer against <strong>SHA256SUMS.txt</strong>:</p>
             <div class="cmd-row">
@@ -750,17 +877,19 @@
             <path d="M8 11V7a4 4 0 0 1 8 0v4" />
           </svg>
           <span>
-            <strong>100% Local-First &amp; Self-Contained:</strong> Every installer bundles <code>libchem_rdkit</code>
-            (RDKit + CoordGen + InChI), <code>bondsmith-mcp</code>, 5 permissive <code>OFL-1.1</code> font families, 5 publisher styles, and 4 CC0
-            Bruker 1D NMR samples. Open <code>.chem</code>, <code>.chemz</code>, and Bruker FID folders completely
-            offline — your structures and spectra never leave your workstation.
+            <strong>100% Local-First &amp; Self-Contained (v0.4.0):</strong> Every installer bundles <code>libchem_rdkit</code>
+            (RDKit + CoordGen + InChI), <code>bondsmith-mcp</code> (16 local MCP tools), offline IUPAC + 1,000+ curated
+            compound/CAS lookup, 64 templates, 5 permissive <code>OFL-1.1</code> font families, 5 publisher styles, and 4 CC0
+            Bruker 1D NMR samples. Open <code>.chem</code>, <code>.chemz</code>, <code>.cdx</code>, <code>.cdxml</code>,
+            <code>.mol</code>/<code>.sdf</code>, <code>.xyz</code>, Bruker, JCAMP-DX, Varian/Agilent, and CSV/TSV spectra
+            completely offline — your structures and spectra never leave your workstation.
           </span>
         </div>
       </section>
     </main>
 
     <footer>
-      <span id="release-status">Latest release on GitHub · MIT Open Source</span>
+      <span id="release-status">BondSmith v0.4.0 · Latest release on GitHub · MIT Open Source</span>
       <span>
         <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> ·
         <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest">Release Notes</a> ·
@@ -851,7 +980,7 @@
             },
             {
               title: 'Launch BondSmith',
-              body: 'Open from the Start Menu. Includes bundled <code>chem_rdkit.dll</code>, 5 journal styles, and 4 sample Bruker 1D spectra.',
+              body: 'Open from the Start Menu. Includes bundled <code>chem_rdkit.dll</code>, 16 local MCP tools, 64 templates, 5 journal styles, and 4 sample Bruker 1D spectra.',
             },
           ],
           cmdLabel: 'Verify SHA-256 Checksum in PowerShell (Optional)',
@@ -999,7 +1128,7 @@
         const detectedCfg = CONFIGS[detectedOS] || CONFIGS['macos-arm64'];
 
         document.getElementById('detected-text').textContent =
-          detectedCfg.detectedLabel + (releaseData ? ` · ${releaseData.tag_name}` : '');
+          detectedCfg.detectedLabel + (releaseData ? ` · ${releaseData.tag_name}` : ' · v0.4.0');
 
         document.querySelectorAll('.os-tab').forEach((btn) => {
           const isActive = btn.dataset.os === activeOS;

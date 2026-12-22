@@ -88,7 +88,7 @@ console.log(`chrome: ${chrome.version.product}`);
 const allErrors = [];
 const allUnmocked = new Set();
 // Commands that only read state; anything else logged during a canvas gesture counts as a mutation.
-const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|draw_validate_structure|scheme_list_templates|drag_phase_frame|ai_detect_providers|ai_list_models|ai_update_selection|mcp_get_hub_info|app_check_update|document_is_dirty|app_consume_pending_open_paths|spectra_get_multiplets|assign_list_links|plugin:event\|.*)$/;
+const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|draw_validate_structure|scheme_list_templates|drag_phase_frame|ai_detect_providers|ai_list_models|ai_update_selection|mcp_get_hub_info|app_check_update|document_is_dirty|app_consume_pending_open_paths|spectra_get_multiplets|assign_list_links|chem_structure_to_name|chem_compute_descriptors|chem_simulate_isotope|chem_compute_stoichiometry|chem_search_names|chem_resolve_name|chem_list_templates|chem_generate_conformer_3d|nmr_predict_shifts|nmr_auto_assign|plugin:event\|.*)$/;
 let page;
 
 async function freshPage({ clearStorage = true } = {}) {
@@ -1042,6 +1042,244 @@ try {
   }
 
   // =============================================================================
+  // 4b-4. PR #1 Hardening regressions: in-flight Save lock, focus trap + z-index 70,
+  //       ⌘N draft flush, and Lab Example unsaved guard
+  // =============================================================================
+  {
+    const G = 'PR #1 Hardening';
+    const dirtyCanvas = async () => {
+      page = await freshPage();
+      page.phase = 'pr1-hardening';
+      await blur();
+      await page.key('T', { modifiers: Shift });
+      await settle(140);
+      const r = await page.eval(`window.__e2e.rect('.viewport-stage')`);
+      await page.drag(r.x + r.w * 0.65, r.y + r.h * 0.2, r.x + r.w * 0.65 + 140, r.y + r.h * 0.2 + 90, 10);
+      await settle(280);
+      return page.eval(`!!document.querySelector('.dirty-indicator')`);
+    };
+    const sendTab = async (shift = false) => {
+      const modifiers = shift ? Shift : 0;
+      await page.send('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        key: 'Tab',
+        code: 'Tab',
+        windowsVirtualKeyCode: 9,
+        nativeVirtualKeyCode: 9,
+        modifiers,
+      });
+      await page.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: 'Tab',
+        code: 'Tab',
+        windowsVirtualKeyCode: 9,
+        nativeVirtualKeyCode: 9,
+        modifiers,
+      });
+      await settle(50);
+    };
+
+    // 1. In-flight Save lock: double-click Save & Open + mid-save Esc/Cancel/re-entry blocked
+    {
+      const dirty = await dirtyCanvas();
+      await page.eval(`window.__mockEmit('bondsmith://menu-action', 'file.open'), true`);
+      await settle(280);
+      // Delay study_save_dialog deterministically via invoke hook
+      await page.eval(`(() => {
+        const t = window.__TAURI_INTERNALS__, real = t.invoke;
+        window.__saveResolvers = [];
+        t.invoke = (cmd, args, opts) => {
+          if (cmd === 'study_save_dialog') {
+            return new Promise((resolve, reject) => {
+              window.__saveResolvers.push(() => real(cmd, args, opts).then(resolve, reject));
+            });
+          }
+          return real(cmd, args, opts);
+        };
+        return true;
+      })()`);
+      const n0 = await ipcLen();
+      // Rapid double-click on "Save & Open"
+      await page.eval(`(() => {
+        const btn = Array.from(document.querySelectorAll('.close-confirm-dialog button')).find(b => b.textContent.trim() === 'Save & Open');
+        if (!btn) return false;
+        btn.click();
+        btn.click();
+        return true;
+      })()`);
+      await settle(140);
+      const midState = await page.eval(`(() => {
+        const d = document.querySelector('.close-confirm-dialog');
+        if (!d) return null;
+        const btns = Array.from(d.querySelectorAll('button'));
+        return {
+          open: true,
+          allAriaDisabled: btns.length >= 4 && btns.every(b => b.getAttribute('aria-disabled') === 'true'),
+          savingText: btns.some(b => /Saving…/.test(b.textContent || '')),
+          queuedSaves: window.__saveResolvers.length,
+        };
+      })()`);
+      // Try cancelling or re-entering mid-save via Esc, Cancel click, backdrop click, Discard click, and Saving click
+      await page.key('Escape');
+      await settle(80);
+      await page.eval(`(() => {
+        Array.from(document.querySelectorAll('.close-confirm-dialog button')).forEach(b => b.click());
+        document.querySelector('.leave-confirm-backdrop')?.click();
+        return true;
+      })()`);
+      await settle(120);
+      const midLog = await ipcSince(n0);
+      const stillOpenMid = await page.eval(`!!document.querySelector('.close-confirm-dialog')`);
+      const midSaves = midLog.filter((e) => e.cmd === 'study_save_dialog').length;
+      const midOpens = midLog.filter((e) => e.cmd === 'study_open_dialog').length;
+
+      // Release the single delayed save
+      await page.eval(`window.__saveResolvers.forEach(fn => fn()), true`);
+      await settle(360);
+      const finalLog = await ipcSince(n0);
+      const closedAfter = !(await page.eval(`!!document.querySelector('.close-confirm-dialog')`));
+      const totalSaves = finalLog.filter((e) => e.cmd === 'study_save_dialog').length;
+      const totalOpens = finalLog.filter((e) => e.cmd === 'study_open_dialog').length;
+      R.record(
+        G,
+        'In-flight Save lock: double-click runs save once & open once; Esc/Cancel blocked mid-save with aria-disabled="true"',
+        dirty &&
+          !!midState?.allAriaDisabled &&
+          midState.savingText &&
+          midState.queuedSaves === 1 &&
+          stillOpenMid &&
+          midSaves === 0 && // queued promise invokes real() on release, so __ipcLog records on real() or before
+          midOpens === 0 &&
+          closedAfter &&
+          totalSaves === 1 &&
+          totalOpens === 1,
+        `mid=${JSON.stringify(midState)} stillOpenMid=${stillOpenMid} totalSaves=${totalSaves} totalOpens=${totalOpens}`,
+      );
+    }
+
+    // 2. Focus trap & z-index >= 70 on .leave-confirm-backdrop / .close-confirm-dialog
+    {
+      await dirtyCanvas();
+      await page.eval(`window.__mockEmit('bondsmith://menu-action', 'file.open'), true`);
+      await settle(260);
+      const zIndex = await page.eval(`Number(getComputedStyle(document.querySelector('.leave-confirm-backdrop')).zIndex)`);
+      const visited = new Set();
+      let allInside = true;
+      for (let i = 0; i < 6; i++) {
+        await sendTab(false);
+        const st = await page.eval(`(() => {
+          const d = document.querySelector('.close-confirm-dialog');
+          const a = document.activeElement;
+          return { inside: !!d && d.contains(a), label: (a?.getAttribute('aria-label') || a?.textContent || '').trim() };
+        })()`);
+        if (!st.inside) allInside = false;
+        if (st.label) visited.add(st.label);
+      }
+      for (let i = 0; i < 2; i++) {
+        await sendTab(true);
+        const st = await page.eval(`(() => {
+          const d = document.querySelector('.close-confirm-dialog');
+          const a = document.activeElement;
+          return { inside: !!d && d.contains(a), label: (a?.getAttribute('aria-label') || a?.textContent || '').trim() };
+        })()`);
+        if (!st.inside) allInside = false;
+        if (st.label) visited.add(st.label);
+      }
+      await page.key('Escape');
+      await settle(160);
+      R.record(
+        G,
+        'Focus trap cycles Tab/⇧Tab inside .close-confirm-dialog & backdrop z-index >= 70',
+        zIndex >= 70 && allInside && visited.size >= 3,
+        `zIndex=${zIndex} allInside=${allInside} visited=[${[...visited].join(', ')}]`,
+      );
+    }
+
+    // 3. ⌘N while typing inline caption flushes draft via settleDrafts() before compound_new
+    {
+      page = await freshPage();
+      page.phase = 'pr1-hardening';
+      await blur();
+      const r = await page.eval(`window.__e2e.rect('.viewport-stage')`);
+      await page.key('t');
+      await settle(120);
+      await page.click(r.x + r.w * 0.75, r.y + r.h * 0.22);
+      await settle(200);
+      const editorFocused = await page.eval(`document.activeElement?.getAttribute('aria-label') === 'Rich caption text'`);
+      await page.send('Input.insertText', { text: 'Caption before CmdN' });
+      await settle(80);
+      const n = await ipcLen();
+      // In Tauri macOS, ⌘N is the native File > New Compound menu accelerator (file.new_compound),
+      // matching how file.save (⌘S) and file.open (⌘O) are delivered while editing inline captions.
+      await page.eval(`window.__mockEmit('bondsmith://menu-action', 'file.new_compound'), true`);
+      await settle(380);
+      const log = await ipcSince(n);
+      const editIdx = log.findIndex((e) => e.cmd === 'draw_apply_edit' && e.args?.op?.markup === 'Caption before CmdN');
+      const newIdx = log.findIndex((e) => e.cmd === 'compound_new');
+      R.record(
+        G,
+        '⌘N while typing inline caption flushes draft via settleDrafts() before compound_new',
+        editorFocused && editIdx !== -1 && newIdx !== -1 && editIdx < newIdx,
+        `editor=${editorFocused} editIdx=${editIdx} newIdx=${newIdx} · ${fmtIpc(log.filter((e) => e.cmd === 'draw_apply_edit' || e.cmd === 'compound_new'))}`,
+      );
+    }
+
+    // 4. Lab Example unsaved guard: dirty document -> click Lab Example -> unsaved prompt before replacing
+    {
+      const dirty = await dirtyCanvas();
+      await page.clickSelector('button[aria-label="Examples"]');
+      await settle(220);
+      const n0 = await ipcLen();
+      const clickedEx = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.bs-eg-dialog .bs-eg-cta')).find(el => /Open Suzuki Scheme/i.test(el.textContent || ''));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(300);
+      const promptInfo = await page.eval(`(() => {
+        const d = document.querySelector('.close-confirm-dialog');
+        return d ? { open: true, body: d.querySelector('.close-confirm-body')?.textContent || '' } : null;
+      })()`);
+      const logBeforeConfirm = await ipcSince(n0);
+      const noEarlyReplace = !logBeforeConfirm.some((e) => e.cmd === 'study_open_lab_example');
+
+      // Esc keeps current dirty document AND keeps ExamplesGalleryModal open (P1-1 focus/place preservation)
+      await page.key('Escape');
+      await settle(200);
+      const keptDirty = !(await page.eval(`!!document.querySelector('.close-confirm-dialog')`)) &&
+        (await page.eval(`!!document.querySelector('.dirty-indicator')`));
+      const keptGalleryOpen = await page.eval(`!!document.querySelector('.bs-eg-dialog')`);
+
+      // Trigger again (gallery stays open!) and confirm Save & Open -> saves first, then opens example
+      if (!keptGalleryOpen) {
+        await page.clickSelector('button[aria-label="Examples"]');
+        await settle(220);
+      }
+      const n1 = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-eg-dialog .bs-eg-cta')).find(el => /Open Suzuki Scheme/i.test(el.textContent || ''))?.click(), true`);
+      await settle(280);
+      await page.eval(`Array.from(document.querySelectorAll('.close-confirm-dialog button')).find(b => b.textContent.trim() === 'Save & Open')?.click(), true`);
+      await settle(380);
+      const order = (await ipcSince(n1))
+        .map((e) => e.cmd)
+        .filter((c) => c === 'study_save_dialog' || c === 'study_open_lab_example');
+      R.record(
+        G,
+        'Lab Example with unsaved work prompts before replacing study (Esc keeps dirty; Save & Open saves then opens)',
+        dirty &&
+          clickedEx &&
+          !!promptInfo?.open &&
+          /Suzuki/i.test(promptInfo.body) &&
+          noEarlyReplace &&
+          keptDirty &&
+          order.join(',') === 'study_save_dialog,study_open_lab_example',
+        `body="${(promptInfo?.body || '').slice(0, 90)}" noEarly=${noEarlyReplace} keptDirty=${keptDirty} order=${order.join(' → ')}`,
+      );
+    }
+  }
+
+  // =============================================================================
   // 4c. v0.2 Scheme tools, templates, styles, badges, ring fills, align & dark mode
   // =============================================================================
   {
@@ -1920,7 +2158,7 @@ try {
     await settle(220);
     const expOpen = await page.eval(`!!document.querySelector('.export-dialog')`);
     const nExp = await ipcLen();
-    await page.eval(`Array.from(document.querySelectorAll('.export-dialog button')).find(b => /Export SVG/.test(b.textContent || ''))?.click()`);
+    await page.eval(`Array.from(document.querySelectorAll('.export-dialog button')).find(b => /Export Editable SVG/.test(b.textContent || ''))?.click()`);
     await settle(240);
     const expLog = await ipcSince(nExp);
     R.record('v0.3 Export', '⇧⌘E opens Export Options modal & dispatches export_structure_with_options',
@@ -2367,6 +2605,516 @@ try {
   }
 
   // =============================================================================
+  // 6e. BondSmith v0.4.0 Superpowers
+  // =============================================================================
+  {
+    const G = 'v0.4 Superpowers';
+    page = await freshPage();
+    page.phase = 'v0.4-superpowers';
+    await parkMouse();
+    await blur();
+
+    // 1. Export Options Modal v0.4.0: Publication Presets (SVG/PDF/PNG) + 6 Chemical Interchange + 3 Clipboard Copy
+    {
+      await page.key('E', { modifiers: Shift | Meta });
+      await settle(220);
+      const modalReady = await page.eval(`({
+        open: !!document.querySelector('.export-dialog'),
+        presets: Array.from(document.querySelectorAll('.bs-exp-preset-card .bs-exp-preset-name')).map(e => e.textContent.trim()),
+        chemExts: Array.from(document.querySelectorAll('.bs-exp-chem-btn')).map(b => b.textContent.trim().replace(/\\s+/g, ' ')),
+        clipLabels: Array.from(document.querySelectorAll('.bs-exp-clip-btn')).map(b => b.textContent.trim().replace(/\\s+/g, ' ')),
+      })`);
+
+      // Test all 6 Chemical Interchange buttons (.cdx, .cdxml, CTfile V2000, CTfile V3000, .sdf, .xyz)
+      const chemFormats = [
+        ['Binary CDX', 'cdx'],
+        ['CDXML', 'cdxml'],
+        ['CTfile V2000', 'mol_v2000'],
+        ['CTfile V3000', 'mol_v3000'],
+        ['Multi-record SDF', 'sdf'],
+        ['3D XYZ Coordinates', 'xyz'],
+      ];
+      const chemDispatched = [];
+      for (const [title, expectedFmt] of chemFormats) {
+        const n = await ipcLen();
+        await page.eval(`(() => {
+          const b = Array.from(document.querySelectorAll('.bs-exp-chem-btn')).find(el => (el.textContent || '').includes(${JSON.stringify(title)}));
+          if (b) b.click();
+        })()`);
+        await settle(160);
+        const hit = (await ipcSince(n)).find((e) => e.cmd === 'chem_export_format_dialog' && e.args?.format === expectedFmt);
+        if (hit) chemDispatched.push(expectedFmt);
+      }
+
+      // Test all 3 Quick Clipboard Copy buttons (Copy SMILES, Copy MOL V2000, Copy CDXML)
+      const clipFormats = [
+        ['Copy SMILES', 'smiles'],
+        ['Copy MOL V2000', 'mol_v2000'],
+        ['Copy CDXML', 'cdxml'],
+      ];
+      const clipDispatched = [];
+      for (const [label, expectedFmt] of clipFormats) {
+        const n = await ipcLen();
+        await page.eval(`(() => {
+          const b = Array.from(document.querySelectorAll('.bs-exp-clip-btn')).find(el => (el.textContent || '').includes(${JSON.stringify(label)}));
+          if (b) b.click();
+        })()`);
+        await settle(160);
+        const hit = (await ipcSince(n)).find((e) => e.cmd === 'chem_copy_format_text' && e.args?.format === expectedFmt);
+        if (hit) clipDispatched.push(expectedFmt);
+      }
+
+      // Test Publication Figure primary export buttons: Strict PDF 1.4, 600-DPI PNG, Editable Semantic SVG
+      const pubResults = [];
+      for (const [presetName, btnRe, expectedFmt] of [
+        ['Strict PDF 1.4', /Export PDF 1\.4/, 'pdf'],
+        ['600-DPI PNG', /Export 600-DPI PNG/, 'png'],
+        ['Editable Semantic SVG', /Export Editable SVG/, 'svg'],
+      ]) {
+        if (!(await page.eval(`!!document.querySelector('.export-dialog')`))) {
+          await page.key('E', { modifiers: Shift | Meta });
+          await settle(200);
+        }
+        await page.eval(`(() => {
+          const card = Array.from(document.querySelectorAll('.bs-exp-preset-card')).find(el => (el.textContent || '').includes(${JSON.stringify(presetName)}));
+          if (card) card.click();
+        })()`);
+        await settle(100);
+        const btnText = await page.eval(`document.querySelector('.export-dialog .primary-btn')?.textContent?.trim() || ''`);
+        const n = await ipcLen();
+        await page.eval(`document.querySelector('.export-dialog .primary-btn')?.click(), true`);
+        await settle(220);
+        const hit = (await ipcSince(n)).find((e) => e.cmd === 'export_structure_with_options' && e.args?.format === expectedFmt);
+        if (btnRe.test(btnText) && hit) pubResults.push(expectedFmt);
+      }
+
+      R.record(
+        G,
+        'Export modal: SVG/PDF/PNG presets + 6 Chemical Interchange formats + 3 Clipboard Copy formats',
+        modalReady.open &&
+          modalReady.presets.length === 4 &&
+          pubResults.join(',') === 'pdf,png,svg' &&
+          chemDispatched.length === 6 &&
+          clipDispatched.length === 3,
+        `pub=[${pubResults.join(',')}] chem=[${chemDispatched.join(',')}] clip=[${clipDispatched.join(',')}]`,
+      );
+    }
+
+    // 2. Quick-Insert Omnibar (⇧⌘N & TitleBar Insert): search "aspirin" & "50-78-2", Templates tab, Insert
+    {
+      await parkMouse();
+      await blur();
+      const nOpen = await ipcLen();
+      await page.key('N', { modifiers: Shift | Meta, code: 'KeyN' });
+      await settle(220);
+      const openedByShortcut = await page.eval(`!!document.querySelector('.bs-qi-dialog')`);
+      await page.key('Escape');
+      await settle(160);
+      const closedByEsc = !(await page.eval(`!!document.querySelector('.bs-qi-dialog')`));
+
+      const clickedInsertBtn = await page.clickSelector('button[aria-label="Quick Insert"]');
+      await settle(240);
+      const openedByBtn = await page.eval(`!!document.querySelector('.bs-qi-dialog')`);
+
+      // Search "aspirin"
+      const nAsp = await ipcLen();
+      await page.eval(`(() => {
+        const inp = document.querySelector('.bs-qi-input');
+        if (!inp) return false;
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        set.call(inp, 'aspirin');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(340);
+      const aspLog = await ipcSince(nAsp);
+      const aspRows = await page.eval(`Array.from(document.querySelectorAll('.bs-qi-row')).map(r => r.textContent.trim())`);
+      const aspMatched = aspLog.some((e) => e.cmd === 'chem_search_names' && /aspirin/i.test(e.args?.query || '')) &&
+        aspRows.some((t) => /Aspirin/i.test(t) && /50-78-2/.test(t));
+
+      // Search CAS "50-78-2"
+      const nCas = await ipcLen();
+      await page.eval(`(() => {
+        const inp = document.querySelector('.bs-qi-input');
+        if (!inp) return false;
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        set.call(inp, '50-78-2');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(340);
+      const casLog = await ipcSince(nCas);
+      const casRows = await page.eval(`Array.from(document.querySelectorAll('.bs-qi-row')).map(r => r.textContent.trim())`);
+      const casMatched = casLog.some((e) => e.cmd === 'chem_search_names' && e.args?.query === '50-78-2') &&
+        casRows.some((t) => /Aspirin/i.test(t) && /50-78-2/.test(t));
+
+      // Switch to Templates tab
+      await page.eval(`(() => {
+        const tab = Array.from(document.querySelectorAll('.bs-qi-tab')).find(b => /Templates/i.test(b.textContent || ''));
+        if (tab) tab.click();
+      })()`);
+      await settle(220);
+      const tplInfo = await page.eval(`({
+        count: document.querySelectorAll('.bs-qi-tpl-card').length,
+        hasBoc: Array.from(document.querySelectorAll('.bs-qi-tpl-abbr')).some(e => e.textContent.trim() === 'Boc'),
+        hasBinap: Array.from(document.querySelectorAll('.bs-qi-tpl-abbr')).some(e => e.textContent.trim() === 'BINAP'),
+      })`);
+      const listedTemplates = (await ipcSince(nOpen)).some((e) => e.cmd === 'chem_list_templates');
+
+      // Click a template card to insert -> fires chem_insert_quick & closes modal cleanly
+      const nIns = await ipcLen();
+      await page.eval(`document.querySelector('.bs-qi-tpl-card')?.click(), true`);
+      await settle(320);
+      const insLog = await ipcSince(nIns);
+      const insHit = insLog.find((e) => e.cmd === 'chem_insert_quick');
+      const modalClosed = !(await page.eval(`!!document.querySelector('.bs-qi-dialog')`));
+
+      R.record(
+        G,
+        'Quick-Insert Omnibar (⇧⌘N & TitleBar): search "aspirin" & "50-78-2", Templates tab, insert fires chem_insert_quick & closes',
+        openedByShortcut &&
+          closedByEsc &&
+          clickedInsertBtn &&
+          openedByBtn &&
+          aspMatched &&
+          casMatched &&
+          listedTemplates &&
+          tplInfo.count >= 10 &&
+          tplInfo.hasBoc &&
+          tplInfo.hasBinap &&
+          !!insHit &&
+          modalClosed,
+        `shortcut=${openedByShortcut} asp=${aspMatched} cas=${casMatched} templates=${tplInfo.count} inserted=${!!insHit} closed=${modalClosed}`,
+      );
+    }
+
+    // 3. Lab Examples Gallery: all 4 real lab examples + open Suzuki scheme refreshes canvas
+    {
+      page = await freshPage();
+      page.phase = 'v0.4-superpowers';
+      await parkMouse();
+      await blur();
+      const clickedExBtn = await page.clickSelector('button[aria-label="Examples"]');
+      await settle(240);
+      const exTitles = await page.eval(`Array.from(document.querySelectorAll('.bs-eg-card .bs-eg-card-title')).map(e => e.textContent.trim())`);
+      const allFourPresent =
+        exTitles.length === 4 &&
+        exTitles.some((t) => /Suzuki–Miyaura/.test(t)) &&
+        exTitles.some((t) => /Paclitaxel/.test(t)) &&
+        exTitles.some((t) => /Phenylacetaldehyde/.test(t)) &&
+        exTitles.some((t) => /\(S\)-Ibuprofen/.test(t));
+
+      const beforeExCanvas = await stats();
+      const nEx = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-eg-dialog .bs-eg-cta')).find(b => /Open Suzuki Scheme/i.test(b.textContent || ''))?.click(), true`);
+      await settle(420);
+      const exLog = await ipcSince(nEx);
+      const exClosed = !(await page.eval(`!!document.querySelector('.bs-eg-dialog')`));
+      const afterExCanvas = await stats();
+      const exHit = exLog.find((e) => e.cmd === 'study_open_lab_example' && e.args?.exampleId === 'suzuki_scheme');
+      const exRefreshed = exLog.some((e) => e.cmd === 'draw_get_scene_binary');
+      R.record(
+        G,
+        'Lab Examples Gallery lists all 4 lab examples & opens Suzuki–Miyaura scheme',
+        clickedExBtn && allFourPresent && !!exHit && exRefreshed && exClosed && afterExCanvas.hash !== beforeExCanvas.hash,
+        `cards=[${exTitles.map((t) => t.split(' ')[0]).join(', ')}] hit=${!!exHit} refreshed=${exRefreshed} closed=${exClosed}`,
+      );
+    }
+
+    // 4. Draw Inspector: Structure-to-Name, Med-Chem Scorecard, High-Res Isotope Sparkline (M+H -> M+Na) & Stoichiometry modal
+    {
+      await settle(320); // allow 180ms debounced med-chem / isotope / stoichiometry fetch
+      // Suzuki–Miyaura auto-opens the Stoichiometry modal (res.open_stoichiometry); close it first before inspecting DrawInspector
+      if (await page.eval(`!!document.querySelector('.bs-st-dialog')`)) {
+        await page.clickSelector('button[aria-label="Close stoichiometry table"]');
+        await settle(180);
+      }
+      const structNameText = await page.eval(`document.querySelector('.prop-name-dd')?.textContent?.trim() || ''`);
+      // Expand Med-Chem & Isotope section
+      const expandedMed = await page.clickSelector('section[aria-label="Med-Chem scorecard and ESI isotope pattern"] .inspector-collapse-toggle');
+      await settle(240);
+      const medInfo = await page.eval(`(() => {
+        const root = document.querySelector('.bs-iso-root');
+        if (!root) return null;
+        const text = root.textContent || '';
+        const svg = root.querySelector('svg.bs-iso-svg');
+        const svgRect = svg?.getBoundingClientRect();
+        return {
+          hasRo5: /Ro5/.test(text),
+          hasQed: /QED/.test(text),
+          hasClogp: /cLogP/.test(text),
+          hasTpsa: /TPSA/.test(text),
+          iupac: root.querySelector('.bs-iso-iupac-text')?.textContent?.trim() || '',
+          svgRendered: !!svg && svgRect.width > 50 && svgRect.height > 20 && svg.querySelectorAll('line, path').length >= 4,
+        };
+      })()`);
+
+      // Toggle ESI adduct M+H -> M+Na
+      const nAdd = await ipcLen();
+      const clickedMNa = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.bs-iso-adduct-btn')).find(el => /M\\+Na/.test(el.textContent || ''));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(260);
+      const addLog = await ipcSince(nAdd);
+      const mNaCall = addLog.find((e) => e.cmd === 'chem_simulate_isotope' && e.args?.adduct === 'M+Na');
+      const mNaChecked = await page.eval(`Array.from(document.querySelectorAll('.bs-iso-adduct-btn')).find(el => /M\\+Na/.test(el.textContent || ''))?.getAttribute('aria-checked') === 'true'`);
+
+      R.record(
+        G,
+        'Draw Inspector Med-Chem Scorecard (Lipinski/QED/cLogP/TPSA), Structure-to-Name & Isotope Sparkline (M+H → M+Na)',
+        expandedMed &&
+          structNameText.length > 0 &&
+          !!medInfo?.hasRo5 &&
+          medInfo.hasQed &&
+          medInfo.hasClogp &&
+          medInfo.hasTpsa &&
+          medInfo.iupac.length > 0 &&
+          medInfo.svgRendered &&
+          clickedMNa &&
+          !!mNaCall &&
+          mNaChecked,
+        `name="${structNameText}" svg=${medInfo?.svgRendered} M+Na=${!!mNaCall}`,
+      );
+
+      // Stoichiometry section & modal + Copy Markdown & Copy CSV
+      const stoichSection = await page.eval(`(() => {
+        const sec = document.querySelector('section[aria-label="Reaction stoichiometry"]');
+        if (!sec) return null;
+        return {
+          miniRows: sec.querySelectorAll('.stoich-mini-row').length,
+          hasTableBtn: Array.from(sec.querySelectorAll('button')).some(b => /Table/.test(b.textContent || '')),
+        };
+      })()`);
+      await page.eval(`(() => {
+        const sec = document.querySelector('section[aria-label="Reaction stoichiometry"]');
+        const b = Array.from(sec?.querySelectorAll('button') || []).find(el => /Open Stoichiometry Table|Table/.test(el.textContent || ''));
+        if (b) b.click();
+      })()`);
+      await settle(240);
+      const stoichModalRows = await page.eval(`document.querySelectorAll('.bs-st-dialog .bs-st-table tbody tr').length`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-st-dialog .bs-st-copy-btn')).find(b => /Copy Markdown/.test(b.textContent || ''))?.click(), true`);
+      await settle(160);
+      const copiedMd = await page.eval(`Array.from(document.querySelectorAll('.bs-st-dialog .bs-st-copy-btn')).some(b => /Copied MD/.test(b.textContent || ''))`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-st-dialog .bs-st-copy-btn')).find(b => /Copy CSV/.test(b.textContent || ''))?.click(), true`);
+      await settle(160);
+      const copiedCsv = await page.eval(`Array.from(document.querySelectorAll('.bs-st-dialog .bs-st-copy-btn')).some(b => /Copied CSV/.test(b.textContent || ''))`);
+      await page.clickSelector('button[aria-label="Close stoichiometry table"]');
+      await settle(180);
+      const stoichClosed = !(await page.eval(`!!document.querySelector('.bs-st-dialog')`));
+
+      R.record(
+        G,
+        'Stoichiometry section & modal open with reaction rows and copy Markdown/CSV cleanly',
+        !!stoichSection && stoichSection.miniRows >= 4 && stoichModalRows >= 4 && copiedMd && copiedCsv && stoichClosed,
+        `miniRows=${stoichSection?.miniRows} modalRows=${stoichModalRows} md=${copiedMd} csv=${copiedCsv} closed=${stoichClosed}`,
+      );
+    }
+
+    // 5. Instant 3D Conformer Modal: open, canvas render, switch 3 styles, toggle H, export .xyz, close
+    {
+      const n3d = await ipcLen();
+      const clicked3d = await page.clickSelector('button[aria-label="3D Conformer Viewer"]');
+      await settle(340);
+      const log3d = await ipcSince(n3d);
+      const modal3dSel = '[role="dialog"][aria-label^="3D Conformer Viewer"]';
+      const c3d0 = await stats(`${modal3dSel} canvas`);
+
+      // Switch styles: Stick -> Space-Fill -> Ball & Stick
+      const styleHashes = new Set([c3d0?.hash]);
+      const stylesChecked = [];
+      for (const label of ['Stick', 'Space-Fill', 'Ball & Stick']) {
+        await page.eval(`(() => {
+          const b = Array.from(document.querySelectorAll('${modal3dSel} [role="radiogroup"] [role="radio"]'))
+            .find(el => el.textContent.trim() === ${JSON.stringify(label)});
+          if (b) b.click();
+        })()`);
+        await settle(180);
+        const checked = await page.eval(`Array.from(document.querySelectorAll('${modal3dSel} [role="radiogroup"] [role="radio"]')).find(el => el.textContent.trim() === ${JSON.stringify(label)})?.getAttribute('aria-checked') === 'true'`);
+        const st = await stats(`${modal3dSel} canvas`);
+        if (checked && st?.nonBg > 100) {
+          stylesChecked.push(label);
+          styleHashes.add(st.hash);
+        }
+      }
+
+      // Toggle Hydrogens -> chem_generate_conformer_3d(includeHydrogens: false)
+      const nH = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('${modal3dSel} button[role="switch"]')).find(b => /Show H/.test(b.textContent || ''))?.click(), true`);
+      await settle(280);
+      const hLog = await ipcSince(nH);
+      const hToggled = hLog.some((e) => e.cmd === 'chem_generate_conformer_3d' && e.args?.includeHydrogens === false);
+
+      // Click Export / Copy .XYZ -> chem_export_xyz_dialog
+      const nXyz = await ipcLen();
+      await page.eval(`document.querySelector('${modal3dSel} .primary-btn')?.click(), true`);
+      await settle(240);
+      const xyzLog = await ipcSince(nXyz);
+      const xyzExported = xyzLog.some((e) => e.cmd === 'chem_export_xyz_dialog');
+
+      // Close modal
+      await page.clickSelector('button[aria-label="Close 3D conformer viewer"]');
+      await settle(180);
+      const closed3d = !(await page.eval(`!!document.querySelector('${modal3dSel}')`));
+
+      R.record(
+        G,
+        'Instant 3D Conformer Modal: <canvas> renders, Ball & Stick/Stick/Space-Fill switch, Show H & .xyz export fire IPC',
+        clicked3d &&
+          log3d.some((e) => e.cmd === 'chem_generate_conformer_3d') &&
+          !!c3d0 &&
+          c3d0.nonBg > 200 &&
+          stylesChecked.length === 3 &&
+          styleHashes.size >= 2 &&
+          hToggled &&
+          xyzExported &&
+          closed3d,
+        `ink=${c3d0?.nonBg} styles=[${stylesChecked.join('/')}] hashes=${styleHashes.size} hToggled=${hToggled} xyz=${xyzExported} closed=${closed3d}`,
+      );
+    }
+
+    // 6. Spectra Multi-Vendor & Overlay/Stack Bar + Predicted Shifts
+    {
+      await page.key('2', { modifiers: Meta });
+      await settle(380);
+      const nMv = await ipcLen();
+      const clickedMv = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.inspector button')).find(el => (el.textContent || '').includes('Open JCAMP / Varian / CSV'));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(340);
+      const mvLog = await ipcSince(nMv);
+      const mvHit = mvLog.some((e) => e.cmd === 'spectra_open_multi_vendor_dialog');
+
+      // Add an overlay trace
+      const nOv = await ipcLen();
+      await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('[aria-label="Multi-spectrum stack and overlay controls"] button')).find(el => /Add Trace/.test(el.textContent || ''));
+        if (b) b.click();
+      })()`);
+      await settle(260);
+      const ovHit = (await ipcSince(nOv)).some((e) => e.cmd === 'spectra_load_overlay_dialog');
+
+      // Toggle Overlay & Stacked modes
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Spectrum display mode"] [role="radio"]')).find(b => b.textContent.trim() === 'Overlay')?.click(), true`);
+      await settle(160);
+      const overlayChecked = await page.eval(`Array.from(document.querySelectorAll('[aria-label="Spectrum display mode"] [role="radio"]')).find(b => b.textContent.trim() === 'Overlay')?.getAttribute('aria-checked') === 'true'`);
+
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Spectrum display mode"] [role="radio"]')).find(b => b.textContent.trim() === 'Stacked')?.click(), true`);
+      await settle(160);
+      const stackedChecked = await page.eval(`Array.from(document.querySelectorAll('[aria-label="Spectrum display mode"] [role="radio"]')).find(b => b.textContent.trim() === 'Stacked')?.getAttribute('aria-checked') === 'true'`);
+      const hasOffsetSlider = await page.eval(`!!document.querySelector('input[aria-label="Stacked vertical spacing"]')`);
+
+      // Toggle Predicted Shifts switch -> nmr_predict_shifts
+      const nPred = await ipcLen();
+      await page.eval(`document.querySelector('[aria-label="Multi-spectrum stack and overlay controls"] [role="switch"]')?.click(), true`);
+      await settle(340);
+      const predLog = await ipcSince(nPred);
+      const predHit = predLog.some((e) => e.cmd === 'nmr_predict_shifts');
+      const predChecked = await page.eval(`document.querySelector('[aria-label="Multi-spectrum stack and overlay controls"] [role="switch"]')?.getAttribute('aria-checked') === 'true'`);
+
+      R.record(
+        G,
+        'Spectra Multi-Vendor (JCAMP/Varian/CSV), Overlay/Stacked bar & Predicted Shifts overlay',
+        clickedMv && mvHit && ovHit && overlayChecked && stackedChecked && hasOffsetSlider && predHit && predChecked,
+        `mv=${mvHit} overlayTrace=${ovHit} overlay=${overlayChecked} stacked=${stackedChecked} slider=${hasOffsetSlider} pred=${predHit}`,
+      );
+    }
+
+    // 7. Assign Workbench: Predicted δ toggle + 1-Click Hungarian Auto-Assign + Accept All
+    {
+      await page.key('3', { modifiers: Meta });
+      await settle(380);
+      // Toggle Predicted δ off and back on to verify Assign's own toggle button & predicted strip
+      const predBtnSel = '.assign-workbench .bs-aa-toggle-btn';
+      const wasPressed = await page.eval(`document.querySelector('${predBtnSel}')?.getAttribute('aria-pressed') === 'true'`);
+      if (wasPressed) {
+        await page.clickSelector(predBtnSel);
+        await settle(140);
+      }
+      const nPredAssign = await ipcLen();
+      await page.clickSelector(predBtnSel);
+      await settle(320);
+      const predAssignOn = await page.eval(`document.querySelector('${predBtnSel}')?.getAttribute('aria-pressed') === 'true'`);
+      const predChips = await page.eval(`document.querySelectorAll('.assign-workbench .bs-aa-pred-chip').length`);
+      const predAssignFired = (await ipcSince(nPredAssign)).some((e) => e.cmd === 'nmr_predict_shifts');
+
+      // Auto-pick multiplets so Assign has experimental multiplets ready
+      if ((await page.eval(`document.querySelectorAll('.assign-m-chip').length`)) === 0) {
+        await page.eval(`Array.from(document.querySelectorAll('.assign-toolbar button')).find(b => /Auto-Pick Multiplets/.test(b.textContent || ''))?.click(), true`);
+        await settle(280);
+      }
+
+      // Run 1-Click Hungarian Auto-Assign
+      const nAuto = await ipcLen();
+      await page.eval(`document.querySelector('.assign-workbench .bs-aa-run-btn')?.click(), true`);
+      await settle(380);
+      const autoLog = await ipcSince(nAuto);
+      const autoFired = autoLog.some((e) => e.cmd === 'nmr_auto_assign');
+      const reviewInfo = await page.eval(`(() => {
+        const rows = Array.from(document.querySelectorAll('.bs-aa-review .bs-aa-row'));
+        const deltas = rows.filter(r => /Δδ/.test(r.querySelector('.bs-aa-delta')?.textContent || '')).length;
+        const pills = rows.filter(r => /^(High|Good|Check)$/.test(r.querySelector('.bs-aa-pill')?.textContent?.trim() || '')).length;
+        return { count: rows.length, deltas, pills };
+      })()`);
+
+      // Click Accept All -> assign_create_link fires and links appear in table
+      const nAcc = await ipcLen();
+      await page.eval(`document.querySelector('.bs-aa-review-head .primary-btn')?.click(), true`);
+      await settle(400);
+      const accLog = await ipcSince(nAcc);
+      const createdLinks = accLog.filter((e) => e.cmd === 'assign_create_link').length;
+      const tableLinks = await page.eval(`document.querySelectorAll('.assign-table tbody button[aria-label^="Delete assignment"]').length`);
+      const linkedTags = await page.eval(`document.querySelectorAll('.bs-aa-review .bs-aa-linked-tag').length`);
+
+      R.record(
+        G,
+        'Assign Workbench: Predicted δ + 1-Click Hungarian Auto-Assign (Δδ & confidence pills) + Accept All creates links',
+        predAssignOn &&
+          predAssignFired &&
+          predChips >= 1 &&
+          autoFired &&
+          reviewInfo.count >= 1 &&
+          reviewInfo.deltas === reviewInfo.count &&
+          reviewInfo.pills === reviewInfo.count &&
+          createdLinks >= 1 &&
+          tableLinks >= 1 &&
+          linkedTags === reviewInfo.count,
+        `predChips=${predChips} auto=${autoFired} matches=${reviewInfo.count} created=${createdLinks} tableLinks=${tableLinks} linkedTags=${linkedTags}`,
+      );
+    }
+
+    // 8. Responsive 0px horizontal overflow across Draw, Spectra & Assign at 1440×900 and 960×640
+    {
+      const overflowFailures = [];
+      for (const [w, h] of [[1440, 900], [960, 640]]) {
+        await page.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false });
+        await settle(200);
+        for (const [k, name] of [['1', 'Draw'], ['2', 'Spectra'], ['3', 'Assign']]) {
+          await page.key(k, { modifiers: Meta });
+          await settle(240);
+          const ov = await page.eval(`({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })`);
+          if (ov.sw > ov.cw) {
+            overflowFailures.push(`${w}x${h} ${name}: ${ov.sw - ov.cw}px (${ov.sw}>${ov.cw})`);
+          }
+        }
+      }
+      await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await settle(160);
+      R.record(
+        G,
+        '0px horizontal overflow across Draw, Spectra & Assign at 1440×900 and 960×640',
+        overflowFailures.length === 0,
+        overflowFailures.length ? overflowFailures.join(' ; ') : '0px overflow across all 6 viewport/mode combinations',
+      );
+    }
+  }
+
+  // =============================================================================
   // 7. Dead-button sweep (each visible button on a fresh page)
   // =============================================================================
   if (!QUICK) {
@@ -2389,7 +3137,8 @@ try {
         await settle(600);
         const target = await page.eval(`(() => { const bs = Array.from(document.querySelectorAll('button')).filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
           const b = bs[${i}]; if (!b) return null;
-          if (b.matches('.mode-tab.is-active, .rail-btn.is-active, .style-option.is-active, .choice-btn.is-active, [aria-pressed="true"], [aria-checked="true"]')) return { skip: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48) };
+          if (b.matches('.mode-tab.is-active, .rail-btn.is-active, .style-option.is-active, .choice-btn.is-active, [aria-pressed="true"], [aria-checked="true"]') ||
+              (b.closest('.inspector-stack-bar') && b.nextElementSibling?.matches('button[aria-label^="Hide "][aria-pressed="true"]') && !b.parentElement?.querySelector(':scope > button[aria-label^="Remove "]'))) return { skip: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48) };
           b.id ||= 'e2e-btn-${i}';
           window.__mut = 0; new MutationObserver(m => { window.__mut += m.filter(x => !(x.target.closest && x.target.closest('.hz-telemetry'))).length; }).observe(document.body, {subtree: true, childList: true, attributes: true, characterData: true});
           window.__ipc0 = window.__ipcLog.length; window.__cv0 = window.__e2e.canvasStats()?.hash;

@@ -97,7 +97,7 @@ pub fn study_save_dialog(
     })
 }
 
-/// `⌘O`: native Open panel for `.chemz` archives / `.chem` packages.
+/// `⌘O`: native Open panel for `.chemz` archives, `.chem` packages, or binary `.cdx` files.
 #[tauri::command(async)]
 pub fn study_open_dialog(
     app: AppHandle,
@@ -106,8 +106,12 @@ pub fn study_open_dialog(
     let start_dir = documents_dir();
     let picked = run_on_main(&app, move || {
         let mut d = rfd::FileDialog::new()
-            .set_title("Open BondSmith Study")
-            .add_filter("BondSmith Study (.chemz, .chem)", &["chemz", "chem"]);
+            .set_title("Open BondSmith Study or CDX File")
+            .add_filter(
+                "BondSmith Study & CDX (.chemz, .chem, .cdx)",
+                &["chemz", "chem", "cdx"],
+            )
+            .add_filter("Binary CDX (.cdx)", &["cdx"]);
         if let Some(dir) = start_dir {
             d = d.set_directory(dir);
         }
@@ -225,4 +229,258 @@ pub fn spectra_pick_bruker_folder(
         ),
         result: Some(imported),
     })
+}
+
+fn sanitize_export_stem(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Native Save dialog for exporting the active 3D conformer as `.xyz` (symlink-safe atomic write).
+#[tauri::command(async)]
+pub fn chem_export_xyz_dialog(
+    include_hydrogens: bool,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<crate::v04_dto::ChemicalExportDialogResult, String> {
+    let (xyz_bytes, default_name) = {
+        let engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        if engine.scene.atoms.is_empty() {
+            return Ok(crate::v04_dto::ChemicalExportDialogResult {
+                ok: false,
+                path: None,
+                cancelled: Some(false),
+                error: Some("Canvas is empty: nothing to export".to_owned()),
+            });
+        }
+        let conf = chem_model::conformer::generate_conformer_3d(&engine.scene, include_hydrogens);
+        let xyz = chem_model::conformer::export_xyz(&conf, &engine.properties.label);
+        let stem = sanitize_export_stem(&engine.properties.label, "conformer");
+        (xyz.into_bytes(), format!("{stem}.xyz"))
+    };
+
+    let start_dir = documents_dir();
+    let picked = run_on_main(&app, move || {
+        let mut d = rfd::FileDialog::new()
+            .set_title("Export 3D Conformer (.xyz)")
+            .add_filter("XYZ 3D Coordinates (.xyz)", &["xyz"])
+            .set_file_name(default_name);
+        if let Some(dir) = start_dir {
+            d = d.set_directory(dir);
+        }
+        d.save_file()
+    })?;
+    let Some(mut path) = picked else {
+        return Ok(crate::v04_dto::ChemicalExportDialogResult {
+            ok: false,
+            path: None,
+            cancelled: Some(true),
+            error: None,
+        });
+    };
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+        != Some("xyz")
+    {
+        path.set_extension("xyz");
+    }
+
+    match crate::v04_dto::symlink_safe_atomic_write(&path, &xyz_bytes) {
+        Ok(()) => Ok(crate::v04_dto::ChemicalExportDialogResult {
+            ok: true,
+            path: Some(path.to_string_lossy().into_owned()),
+            cancelled: Some(false),
+            error: None,
+        }),
+        Err(err) => Ok(crate::v04_dto::ChemicalExportDialogResult {
+            ok: false,
+            path: None,
+            cancelled: Some(false),
+            error: Some(err),
+        }),
+    }
+}
+
+/// Native Save dialog for chemical interchange formats:
+/// `"cdx"`, `"cdxml"`, `"mol_v2000"`, `"mol_v3000"`, `"sdf"`, `"xyz"` (symlink-safe atomic write).
+#[tauri::command(async)]
+pub fn chem_export_format_dialog(
+    format: String,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<crate::v04_dto::ChemicalExportDialogResult, String> {
+    let (bytes, ext, filter_label, default_name) = {
+        let engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        let (bytes, ext, filter_label) = match engine.export_chemical_format_bytes(&format) {
+            Ok(v) => v,
+            Err(err) => {
+                return Ok(crate::v04_dto::ChemicalExportDialogResult {
+                    ok: false,
+                    path: None,
+                    cancelled: Some(false),
+                    error: Some(err),
+                });
+            }
+        };
+        let stem = sanitize_export_stem(&engine.properties.label, "structure");
+        (bytes, ext, filter_label, format!("{stem}.{ext}"))
+    };
+
+    let start_dir = documents_dir();
+    let title = format!("Export Chemical Structure ({filter_label})");
+    let picked = run_on_main(&app, move || {
+        let mut d = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter(filter_label, &[ext])
+            .set_file_name(default_name);
+        if let Some(dir) = start_dir {
+            d = d.set_directory(dir);
+        }
+        d.save_file()
+    })?;
+    let Some(mut path) = picked else {
+        return Ok(crate::v04_dto::ChemicalExportDialogResult {
+            ok: false,
+            path: None,
+            cancelled: Some(true),
+            error: None,
+        });
+    };
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+        != Some(ext)
+    {
+        path.set_extension(ext);
+    }
+
+    match crate::v04_dto::symlink_safe_atomic_write(&path, &bytes) {
+        Ok(()) => Ok(crate::v04_dto::ChemicalExportDialogResult {
+            ok: true,
+            path: Some(path.to_string_lossy().into_owned()),
+            cancelled: Some(false),
+            error: None,
+        }),
+        Err(err) => Ok(crate::v04_dto::ChemicalExportDialogResult {
+            ok: false,
+            path: None,
+            cancelled: Some(false),
+            error: Some(err),
+        }),
+    }
+}
+
+/// Native Open dialog for multi-vendor 1D NMR spectra (`.jdx`, `.dx`, `.jcamp`, `.fid`,
+/// `.csv`, `.tsv`, `.zip`) loaded via `multi_spectra_import::load_multi_vendor_1d`.
+#[tauri::command(async)]
+pub fn spectra_open_multi_vendor_dialog(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Option<crate::v04_dto::SpectraLoadResultDto>, String> {
+    let start_dir = documents_dir();
+    let picked = run_on_main(&app, move || {
+        // Do not set an extension filter: macOS NSOpenPanel filters strictly by extension
+        // and would grey out extensionless Varian (`procpar`/`fid`) and Bruker files.
+        let mut d = rfd::FileDialog::new()
+            .set_title("Open 1D NMR Spectrum (JCAMP-DX, Varian, Bruker ZIP, CSV/TSV)");
+        if let Some(dir) = start_dir {
+            d = d.set_directory(dir);
+        }
+        d.pick_file()
+    })?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+
+    // Perform vendor detection, ZIP extraction, and disk reads outside the engine mutex.
+    let vendor = crate::multi_spectra_import::detect_vendor_format(&path);
+    if vendor == Some(crate::multi_spectra_import::DetectedVendorFormat::Bruker) {
+        let prepared = crate::backend::prepare_bruker_import(&path.to_string_lossy())?;
+        let imported = {
+            let mut engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            engine.finish_bruker_import(prepared)?
+        };
+        let name = imported.loaded.name.clone();
+        return Ok(Some(crate::v04_dto::SpectraLoadResultDto {
+            loaded: imported.loaded,
+            vendor: crate::multi_spectra_import::DetectedVendorFormat::Bruker,
+            vendor_label: Some(
+                crate::multi_spectra_import::DetectedVendorFormat::Bruker
+                    .label()
+                    .to_owned(),
+            ),
+            experiments: Some(imported.experiments),
+            cancelled: Some(false),
+            message: Some(format!("Loaded {name} (Bruker 1D)")),
+        }));
+    }
+
+    let spec = crate::multi_spectra_import::load_multi_vendor_1d(&path)?;
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    let res = engine.install_imported_spectrum_1d(&spec, &path, None, true)?;
+    Ok(Some(res))
+}
+
+/// Native Open dialog for loading a secondary comparison 1D NMR trace (Bruker ZIP, JCAMP-DX,
+/// Varian/Agilent, or CSV/TSV) as a `SpectraOverlayTrace` JSON payload.
+#[tauri::command(async)]
+pub fn spectra_load_overlay_dialog(
+    app: AppHandle,
+) -> Result<Option<crate::v04_dto::SpectraOverlayTraceDto>, String> {
+    static OVERLAY_COLOR_SEQ: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    let start_dir = documents_dir();
+    let picked = run_on_main(&app, move || {
+        // Do not set an extension filter: macOS NSOpenPanel filters strictly by extension
+        // and would grey out extensionless Varian (`procpar`/`fid`) and Bruker files.
+        let mut d = rfd::FileDialog::new()
+            .set_title("Add Overlay 1D NMR Spectrum (JCAMP-DX, Varian, Bruker ZIP, CSV/TSV)");
+        if let Some(dir) = start_dir {
+            d = d.set_directory(dir);
+        }
+        d.pick_file()
+    })?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+
+    let spec = crate::multi_spectra_import::load_multi_vendor_1d(&path)?;
+    let palette = &crate::v04_dto::OVERLAY_TRACE_PALETTE;
+    let color = palette[OVERLAY_COLOR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        % palette.len()];
+    let trace = crate::v04_dto::imported_spectrum_to_overlay_trace(&spec, color)?;
+    Ok(Some(trace))
 }

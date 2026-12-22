@@ -15,6 +15,63 @@ const SCOPE_LABEL: Record<KeyBinding["scope"], string> = {
   Spectra: "Spectra",
 };
 
+const V04_PALETTE_BINDINGS: readonly KeyBinding[] = [
+  {
+    scope: "Global",
+    chord: "Shift+Mod+N",
+    action: "ui.quick_insert",
+    description: "Quick Insert Name / CAS / Template (⇧⌘N)",
+    keywords: "quick insert name cas smiles iupac template boc binap omnibar",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "ui.examples_gallery",
+    description: "Lab Examples Gallery",
+    keywords: "examples gallery suzuki paclitaxel ibuprofen phenylacetaldehyde demo",
+  },
+  {
+    scope: "DrawOpenSpace",
+    chord: "Menu",
+    action: "chem.conformer_3d",
+    description: "3D Conformer Viewer",
+    keywords: "3d conformer xyz view ball stick spacefill geometry",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.predict_shifts",
+    description: "Predict ¹H/¹³C NMR Shifts",
+    keywords: "predict nmr shifts 1h 13c chemical shift overlay ghost",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.auto_assign",
+    description: "Auto-Assign NMR (Hungarian)",
+    keywords: "auto assign hungarian nmr peaks match multiplet",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.open_multi_vendor",
+    description: "Open JCAMP-DX / Varian / CSV Spectrum",
+    keywords: "open jcamp dx jdx varian agilent csv tsv spectrum nmr",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "ui.export_chemical_formats",
+    description: "Export CDX / CDXML / MOL / SDF / XYZ",
+    keywords: "export cdx cdxml mol sdf xyz v2000 v3000 interchange",
+  },
+];
+
+const PALETTE_ITEMS: readonly KeyBinding[] = [
+  ...ALL_PALETTE_BINDINGS,
+  ...V04_PALETTE_BINDINGS,
+];
+
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
@@ -26,9 +83,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const matches = useMemo<readonly KeyBinding[]>(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return ALL_PALETTE_BINDINGS.slice(0, 14);
+    if (!q) return PALETTE_ITEMS.slice(0, 14);
     const scored: Array<{ item: KeyBinding; score: number }> = [];
-    for (const b of ALL_PALETTE_BINDINGS) {
+    for (const b of PALETTE_ITEMS) {
       const desc = b.description.toLowerCase();
       const act = b.action.toLowerCase();
       const chord = b.chord.toLowerCase();
@@ -70,6 +127,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       <div
         className="palette-dialog"
         role="dialog"
+        aria-modal="true"
         aria-label="BondSmith Command Palette"
         onClick={(e) => e.stopPropagation()}
       >
@@ -82,6 +140,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               e.preventDefault();
+              e.stopPropagation();
               onClose();
             } else if (e.key === "ArrowDown") {
               e.preventDefault();

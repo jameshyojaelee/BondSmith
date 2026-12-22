@@ -276,7 +276,7 @@ impl McpServer {
                     "name": "bondsmith-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "BondSmith local chemistry & 1D NMR MCP server. Use tools for RDKit/InChI molecular properties, scientific structure validation (`validate_structure`), publication reaction schemes, pure-Rust Bruker 1D NMR processing, heuristic shift-window checks, and Experimental Section HRMS drafting."
+                "instructions": "BondSmith local chemistry & 1D NMR MCP server (16 deterministic offline tools). Use tools for RDKit/InChI molecular properties, offline name/CAS resolution (`resolve_name_or_cas`), scientific structure validation (`validate_structure`), medicinal chemistry descriptors & ESI isotope patterns (`compute_medchem_descriptors`), reaction stoichiometry (`calculate_stoichiometry`), publication reaction schemes & chemical interchange exports (SVG/PDF/PNG/CDX/CDXML/MOL/SDF/XYZ), pure-Rust Bruker 1D NMR processing, offline 1H/13C NMR shift prediction (`predict_nmr_shifts`), Hungarian NMR auto-assignment (`auto_assign_nmr`), heuristic shift-window checks, and Experimental Section HRMS drafting."
             }),
         )
     }

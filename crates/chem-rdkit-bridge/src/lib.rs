@@ -17,8 +17,10 @@
 //! # Ok::<(), chem_rdkit_bridge::BridgeError>(())
 //! ```
 
+pub mod descriptors;
 mod error;
 mod ffi;
+pub mod isotope;
 pub mod mass;
 mod types;
 

@@ -11,6 +11,11 @@ import {
   type SpectraExportFigureRequest,
 } from "../ipc/client";
 import { useEphemeralIpcTiming } from "../state/ephemeral";
+import {
+  SpectraStackBar,
+  type SpectraOverlayItem,
+  type SpectraStackMode,
+} from "./SpectraStackBar";
 
 export interface SpectraInspectorProps {
   readonly state: SpectraState;
@@ -30,6 +35,19 @@ export interface SpectraInspectorProps {
   readonly onPickBrukerFile: () => void;
   readonly experiments: readonly BrukerExperiment[];
   readonly onSelectExperiment: (exp: BrukerExperiment) => void;
+  readonly stackMode?: SpectraStackMode;
+  readonly onChangeStackMode?: (mode: SpectraStackMode) => void;
+  readonly overlayItems?: readonly SpectraOverlayItem[];
+  readonly onToggleOverlayVisible?: (id: string) => void;
+  readonly onRemoveOverlay?: (id: string) => void;
+  readonly onAddOverlaySpectrum?: () => void;
+  readonly showPredictedShifts?: boolean;
+  readonly onTogglePredictedShifts?: (show: boolean) => void;
+  readonly predictedShiftCount?: number;
+  readonly onOpenMultiVendorFile?: () => void;
+  readonly stackSpacingPct?: number;
+  readonly onStackSpacingChange?: (pct: number) => void;
+  readonly onFocusMultipletRegion?: (ppmHigh: number, ppmLow: number) => void;
 }
 
 export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
@@ -49,6 +67,19 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onPickBrukerFile,
   experiments,
   onSelectExperiment,
+  stackMode,
+  onChangeStackMode,
+  overlayItems,
+  onToggleOverlayVisible,
+  onRemoveOverlay,
+  onAddOverlaySpectrum,
+  showPredictedShifts,
+  onTogglePredictedShifts,
+  predictedShiftCount,
+  onOpenMultiVendorFile,
+  stackSpacingPct,
+  onStackSpacingChange,
+  onFocusMultipletRegion,
 }) => {
   const { rustIpcMs, spectraBytes } = useEphemeralIpcTiming();
   const isProton = isProtonSpectrum(state.nucleus);
@@ -62,6 +93,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   const [exportTransparent, setExportTransparent] = useState<boolean>(true);
   const [calId, setCalId] = useState<string | null>(null);
   const [calVal, setCalVal] = useState<string>("1.0");
+  const [localStackSpacing, setLocalStackSpacing] = useState<number>(35);
 
   React.useEffect(() => {
     if (state.loadedFolder) {
@@ -81,14 +113,30 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   return (
     <aside className="inspector" aria-label="1D NMR recipe stack inspector">
       <section className="inspector-section">
-        <div className="panel-section-title">Bruker 1D FID Input</div>
+        <div className="panel-section-title">
+          {onOpenMultiVendorFile ? "1D NMR Input" : "Bruker 1D FID Input"}
+        </div>
         <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
           Open Bruker Folder…
         </button>
         <button type="button" className="secondary-btn wide" onClick={onPickBrukerFile}>
           Open ZIP / File…
         </button>
-        <p className="panel-hint">Or drop a folder, .zip, fid or 1r anywhere in the window.</p>
+        {onOpenMultiVendorFile && (
+          <button
+            type="button"
+            className="secondary-btn wide"
+            onClick={onOpenMultiVendorFile}
+            title="Open JCAMP-DX (.jdx / .dx / .jcamp), Varian (.fid), CSV/TSV, or Bruker spectrum"
+          >
+            Open JCAMP / Varian / CSV
+          </button>
+        )}
+        <p className="panel-hint">
+          {onOpenMultiVendorFile
+            ? "Or drop a Bruker folder, .zip, .jdx/.dx, Varian .fid, .csv/.tsv, or 1r anywhere in the window."
+            : "Or drop a folder, .zip, fid or 1r anywhere in the window."}
+        </p>
         {experiments.length > 1 && (
           <div className="fixture-list" role="list" aria-label="Experiments found in this import">
             <div className="panel-subtitle">Experiments found ({experiments.length})</div>
@@ -157,6 +205,29 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
         </form>
       </section>
 
+      {onChangeStackMode && (
+        <section className="inspector-section" aria-label="Spectrum stack and overlay">
+          <div className="panel-section-title">Stack &amp; Overlay</div>
+          <div className="inspector-stack-bar-wrap">
+            <SpectraStackBar
+              traces={overlayItems ?? []}
+              mode={stackMode ?? "single"}
+              onModeChange={onChangeStackMode}
+              onToggleTrace={onToggleOverlayVisible ?? (() => {})}
+              onRemoveTrace={onRemoveOverlay ?? (() => {})}
+              onAddTrace={onAddOverlaySpectrum ?? onOpenMultiVendorFile ?? onPickBrukerFile}
+              stackSpacingPct={stackSpacingPct ?? localStackSpacing}
+              onStackSpacingChange={onStackSpacingChange ?? setLocalStackSpacing}
+              showPredicted={showPredictedShifts ?? false}
+              onTogglePredicted={onTogglePredictedShifts ?? (() => {})}
+              predictedCount={predictedShiftCount}
+              predictedDisabled={!onTogglePredictedShifts}
+              className="inspector-stack-bar"
+            />
+          </div>
+        </section>
+      )}
+
       <section className="inspector-section">
         <div className="panel-section-title">Peaks &amp; Multiplets ({multiplets.length})</div>
         <div className="multiplet-action-row">
@@ -190,8 +261,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             {multiplets.map((m) => {
               const displayLabel = multipletDisplayLabel(m);
               const normH = multipletNormalizedH(m);
+              const canFocus = Boolean(onFocusMultipletRegion);
               return (
-              <div key={m.id} className="multiplet-row" role="listitem">
+              <div
+                key={m.id}
+                className="multiplet-row"
+                role="listitem"
+                style={canFocus ? { cursor: "pointer" } : undefined}
+                title={canFocus ? "Click to zoom to multiplet" : undefined}
+                onClick={
+                  canFocus
+                    ? () => onFocusMultipletRegion?.(m.ppm_high, m.ppm_low)
+                    : undefined
+                }
+              >
                 <div className="multiplet-main">
                   <span className="mono multiplet-id">{displayLabel}</span>
                   <span className="mono">
@@ -199,7 +282,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                     {m.j_hz.length > 0 ? `, J=${m.j_hz.map((j) => j.toFixed(1)).join(",")}` : ""})
                   </span>
                 </div>
-                <div className="multiplet-controls">
+                <div className="multiplet-controls" onClick={(e) => e.stopPropagation()}>
                   {isProton &&
                     (calId === m.id ? (
                       <form

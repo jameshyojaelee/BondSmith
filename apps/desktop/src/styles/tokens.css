@@ -90,6 +90,7 @@
   --ink-secondary: #45474d;
   --ink-muted: #595c64;
   --ink-on-accent: #ffffff;
+  --ink-on-selection: #ffffff;
 
   --accent: #c81e32;
   --accent-strong: #a3172a;
@@ -145,6 +146,7 @@
   --ink-secondary: #b6bbc6;
   --ink-muted: #878d9a;
   --ink-on-accent: #ffffff;
+  --ink-on-selection: #0c0d10;
 
   --accent: #d92d3a;
   --accent-strong: #f25562;

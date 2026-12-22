@@ -23,9 +23,9 @@ use chem_model::{
     ChemTargetId, Compound, DigitalFilterMode as ModelDigitalFilterMode, DoubleBondOffset,
     DspRecipe, HSlot, JournalStyle, LintReport, MultipletRecord, PhaseParams as ModelPhaseParams,
     Point2D, SceneAtom, SceneBond, SceneGraph, SolventReference, SpectralTargetId, SpectrumMeta,
-    SpectrumRecord, StructureWarning, Study, WarningCategory, WarningSeverity, import_cdxml,
-    import_mol, import_sdf, is_valid_sha256_hex, lint_scene, load_chem_dir, load_chemz,
-    load_styles_dir, save_chem_dir, save_chemz,
+    SpectrumRecord, StructureWarning, Study, WarningCategory, WarningSeverity, cdx::import_cdx,
+    import_cdxml, import_mol, import_sdf, is_valid_sha256_hex, lint_scene, load_chem_dir,
+    load_chemz, load_styles_dir, save_chem_dir, save_chemz,
 };
 use chem_render::{
     ExportOptions, SpectrumExportSpec, SpectrumInsetSpec, SpectrumIntegralMark, SpectrumPeakMark,
@@ -2801,14 +2801,65 @@ impl EngineCore {
         })
     }
 
-    /// Loads every compound of a `.chem/` package or `.chemz` archive (including per-compound
-    /// spectra, DSP recipes, multiplets, embedded raw FIDs, and assignments).
+    /// Loads every compound of a `.chem/` package, `.chemz` archive (including per-compound
+    /// spectra, DSP recipes, multiplets, embedded raw FIDs, and assignments), or native binary
+    /// `.cdx` file (`VjCD0100`).
     pub fn open_document(&mut self, path: &Path) -> Result<CompoundPropertiesDto, String> {
-        let is_zip = path
+        let ext_lower = path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("chemz"))
-            .unwrap_or(false);
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        let is_cdx = ext_lower == "cdx" || (path.is_file() && has_cdx_magic(path));
+
+        if is_cdx {
+            let bytes = read_file_bounded(path, MAX_CDX_IMPORT_BYTES)?;
+            let mut scene =
+                import_cdx(&bytes).map_err(|e| format!("CDX import failed: {e}"))?;
+            self.normalize_fragment_to_active_style(&mut scene);
+            draw_ops::prune_dangling(&mut scene);
+            draw_ops::recompute_implicit_h(&mut scene);
+            let label = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Imported CDX")
+                .to_owned();
+            self.slots = vec![CompoundSlot {
+                id: "cmpd_001".to_owned(),
+                label,
+                scene,
+                undo: Vec::new(),
+                redo: Vec::new(),
+                bruker: None,
+                multiplets: Vec::new(),
+                assignments: Vec::new(),
+                cached_rdkit_props: None,
+                persisted_spectrum: None,
+                extra_spectra: BTreeMap::new(),
+            }];
+            self.scene = SceneGraph::new(&self.active_style_id);
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.bruker = None;
+            self.multiplets.clear();
+            self.assignments.clear();
+            self.cached_rdkit_props = None;
+            self.persisted_spectrum = None;
+            self.extra_spectra.clear();
+            self.activate(0);
+            self.refresh_properties(chem_rdkit_bridge::is_loaded());
+            self.properties.active_style_id = self.active_style_id.clone();
+            // Do not bind `document_path` to a `.cdx` file so Cmd+S saves as `.chemz` instead of
+            // overwriting the original binary CDX file with a ZIP archive.
+            self.document_path = None;
+            self.dirty = false;
+            return Ok(self.properties.clone());
+        }
+
+        let is_zip = ext_lower == "chemz";
 
         let mut study = if is_zip {
             load_chemz(path).map_err(|e| format!("load_chemz failed: {e}"))?
@@ -3164,8 +3215,7 @@ impl EngineCore {
             .unwrap_or_default();
 
         if ext == "sdf" {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let text = read_text_bounded(path, MAX_DOCUMENT_IMPORT_BYTES)?;
             let records = import_sdf(&text).map_err(|e| format!("SDF import failed: {e}"))?;
             let total = records.len();
             let mut iter = records.into_iter();
@@ -3221,8 +3271,7 @@ impl EngineCore {
         let (mut imported, kind_label, preserve_embedded_style): (SceneGraph, &str, bool) =
             match ext.as_str() {
                 "png" => {
-                    let bytes = std::fs::read(path)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    let bytes = read_file_bounded(path, MAX_DOCUMENT_IMPORT_BYTES)?;
                     let s = extract_scene_from_png(&bytes)
                         .map_err(|e| {
                             format!("PNG embedded BondSmith structure data decode failed: {e}")
@@ -3233,8 +3282,7 @@ impl EngineCore {
                     (s, "PNG", true)
                 }
                 "pdf" => {
-                    let bytes = std::fs::read(path)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    let bytes = read_file_bounded(path, MAX_DOCUMENT_IMPORT_BYTES)?;
                     let s = extract_scene_from_pdf(&bytes)
                         .map_err(|e| {
                             format!("PDF embedded BondSmith structure data decode failed: {e}")
@@ -3245,8 +3293,7 @@ impl EngineCore {
                     (s, "PDF", true)
                 }
                 "svg" => {
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    let text = read_text_bounded(path, MAX_DOCUMENT_IMPORT_BYTES)?;
                     let s = extract_scene_from_svg(&text)
                         .map_err(|e| {
                             format!("SVG embedded BondSmith structure data decode failed: {e}")
@@ -3257,28 +3304,30 @@ impl EngineCore {
                     (s, "SVG", true)
                 }
                 "mol" => {
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    let text = read_text_bounded(path, MAX_DOCUMENT_IMPORT_BYTES)?;
                     let s = import_mol(&text).map_err(|e| format!("MOL import failed: {e}"))?;
                     (s, "MOL", false)
                 }
+                "cdx" => {
+                    let bytes = read_file_bounded(path, MAX_CDX_IMPORT_BYTES)?;
+                    let s = import_cdx(&bytes).map_err(|e| format!("CDX import failed: {e}"))?;
+                    (s, "CDX", false)
+                }
                 "cdxml" => {
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    let text = read_text_bounded(path, MAX_DOCUMENT_IMPORT_BYTES)?;
                     let s =
                         import_cdxml(&text).map_err(|e| format!("CDXML import failed: {e}"))?;
                     (s, "CDXML", false)
                 }
                 "json" => {
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    let text = read_text_bounded(path, MAX_DOCUMENT_IMPORT_BYTES)?;
                     let s: SceneGraph = serde_json::from_str(&text)
                         .map_err(|e| format!("SceneGraph JSON import failed: {e}"))?;
                     (s, "SceneGraph JSON", true)
                 }
                 other => {
                     return Err(format!(
-                        "Unsupported import extension `.{other}` (supported: .mol, .sdf, .cdxml, .svg, .pdf, .png, .json)"
+                        "Unsupported import extension `.{other}` (supported: .cdx, .cdxml, .mol, .sdf, .svg, .pdf, .png, .json)"
                     ));
                 }
             };
@@ -3548,6 +3597,7 @@ impl EngineCore {
         exp: Bruker1D,
         temp_dir: Option<PathBuf>,
         started: Instant,
+        mark_dirty: bool,
     ) -> Result<SpectraLoadedDto, String> {
         let recipe = DspRecipe1D::for_experiment(&exp);
         let processed = self
@@ -3608,16 +3658,29 @@ impl EngineCore {
         self.persisted_spectrum = None;
         self.multiplets.clear();
         self.assignments.clear();
-        self.dirty = true;
+        if mark_dirty {
+            self.dirty = true;
+        }
         Ok(dto)
     }
 
     pub fn open_bruker_1d(&mut self, folder_path: &str) -> Result<SpectraLoadedDto, String> {
+        self.open_bruker_1d_with_dirty(folder_path, true)
+    }
+
+    /// Opens a Bruker 1D experiment folder with explicit control over whether `self.dirty` is set.
+    /// Auto-loading bundled demo fixtures passes `mark_dirty = false` so the unsaved-changes guard
+    /// does not fire on an unedited study.
+    pub fn open_bruker_1d_with_dirty(
+        &mut self,
+        folder_path: &str,
+        mark_dirty: bool,
+    ) -> Result<SpectraLoadedDto, String> {
         let started = Instant::now();
         let resolved = resolve_bruker_path(folder_path);
         let exp = Bruker1D::read_fast(&resolved)
             .map_err(|e| format!("Bruker 1D read failed ({}): {e}", resolved.display()))?;
-        self.install_bruker_exp(resolved, exp, None, started)
+        self.install_bruker_exp(resolved, exp, None, started, mark_dirty)
     }
 
     /// Completes a Bruker import prepared outside the engine mutex, scoping any extracted temp
@@ -3630,6 +3693,7 @@ impl EngineCore {
             prepared.exp,
             prepared.temp_dir,
             started,
+            true,
         )?;
         Ok(BrukerImportDto {
             loaded,
@@ -3870,6 +3934,14 @@ impl EngineCore {
         &mut self,
         expected_total_h: Option<f64>,
     ) -> Result<Vec<MultipletDto>, String> {
+        self.analyze_multiplets_internal(expected_total_h, true)
+    }
+
+    fn analyze_multiplets_internal(
+        &mut self,
+        expected_total_h: Option<f64>,
+        mark_dirty: bool,
+    ) -> Result<Vec<MultipletDto>, String> {
         let session = self
             .bruker
             .as_ref()
@@ -3934,7 +4006,9 @@ impl EngineCore {
 
         self.multiplets = records;
         self.assignments.clear();
-        self.dirty = true;
+        if mark_dirty {
+            self.dirty = true;
+        }
         Ok(self.get_multiplets())
     }
 
@@ -4440,6 +4514,607 @@ impl EngineCore {
             experiment_title: Some(session.name.clone()),
             is_dept_or_phase_edited: is_phase_edited_pulprog(&acq.pulprog),
             temperature_k: acq.te_kelvin.filter(|t| t.is_finite() && *t > 0.0),
+        })
+    }
+
+    // =========================================================================
+    // BondSmith v0.4.0 Backend Methods (Naming, Templates, Med-Chem, Isotope,
+    // Stoichiometry, 3D Conformers, Chemical Interchange, NMR Predict/Assign,
+    // Multi-Vendor Spectra & 1-Click Curated Lab Examples)
+    // =========================================================================
+
+    #[must_use]
+    pub fn search_names(&self, query: &str, limit: Option<usize>) -> Vec<crate::v04_dto::QuickInsertHitDto> {
+        let lim = limit.unwrap_or(20).clamp(1, 100);
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            let mut out = Vec::with_capacity(lim.min(crate::v04_dto::DEFAULT_QUICK_SEARCH_QUERIES.len()));
+            for &starter in &crate::v04_dto::DEFAULT_QUICK_SEARCH_QUERIES {
+                if out.len() >= lim {
+                    break;
+                }
+                if let Some(hit) = chem_model::naming::search_chemicals(starter, 1).into_iter().next() {
+                    out.push(crate::v04_dto::adapt_name_hit(hit));
+                }
+            }
+            return out;
+        }
+        let mut hits: Vec<crate::v04_dto::QuickInsertHitDto> = chem_model::naming::search_chemicals(trimmed, lim)
+            .into_iter()
+            .map(crate::v04_dto::adapt_name_hit)
+            .collect();
+        if hits.is_empty()
+            && let Some(smiles) = chem_model::naming::parse_iupac_to_smiles(trimmed)
+        {
+            hits.push(crate::v04_dto::QuickInsertHitDto {
+                id: format!("iupac-{}", crate::v04_dto::slugify(trimmed)),
+                name: trimmed.to_owned(),
+                smiles,
+                cas: None,
+                category: "IUPAC".to_owned(),
+                formula: None,
+                mw: None,
+                aliases: Vec::new(),
+            });
+        }
+        hits
+    }
+
+    #[must_use]
+    pub fn resolve_name(&self, query: &str) -> Option<crate::v04_dto::NameResolutionDto> {
+        chem_model::naming::resolve_name_or_cas(query).map(crate::v04_dto::adapt_name_resolution)
+    }
+
+    #[must_use]
+    pub fn structure_to_name(&self) -> Option<String> {
+        if self.scene.atoms.is_empty() {
+            return None;
+        }
+        let smiles_opt = crate::v04_dto::clean_live_smiles(&self.properties.smiles);
+        let ik_opt = {
+            let ik = self.properties.inchi_key.trim();
+            crate::commands::is_valid_inchikey(ik).then_some(ik)
+        };
+        chem_model::naming::structure_to_name(&self.scene, smiles_opt, ik_opt)
+    }
+
+    #[must_use]
+    pub fn list_templates(&self, category: Option<&str>) -> Vec<crate::v04_dto::ChemTemplateDto> {
+        let filter = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let mapped_filter = filter.map(crate::v04_dto::map_template_category);
+        chem_model::templates::all_templates()
+            .iter()
+            .map(crate::v04_dto::adapt_template)
+            .filter(|t| match (filter, mapped_filter) {
+                (Some(raw), Some(mapped)) => {
+                    t.category.eq_ignore_ascii_case(raw) || t.category.eq_ignore_ascii_case(mapped)
+                }
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// Resolves `template_id` / `smiles` / `name`, lays out 2D coordinates (RDKit CoordGen when
+    /// loaded, deterministic pure-Rust layout fallback offline), inserts or replaces the active
+    /// scene as a single undo step, and marks the study dirty.
+    pub fn insert_quick(
+        &mut self,
+        payload: &crate::v04_dto::QuickInsertPayloadDto,
+    ) -> Result<crate::v04_dto::SceneRefreshDto, String> {
+        let started = Instant::now();
+        let replace = payload.mode.trim().eq_ignore_ascii_case("replace");
+
+        let mut resolved_smiles: Option<String> = payload
+            .smiles
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut resolved_label: Option<String> = payload
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if let Some(tid) = payload.template_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let alt = tid.replace('-', "_");
+            if let Some(tpl) = chem_model::templates::get_template(tid)
+                .or_else(|| chem_model::templates::get_template(&alt))
+            {
+                if resolved_smiles.is_none() {
+                    resolved_smiles = Some(tpl.smiles.to_owned());
+                }
+                if resolved_label.is_none() {
+                    resolved_label = Some(tpl.name.to_owned());
+                }
+            }
+        }
+
+        if resolved_smiles.is_none()
+            && let Some(ref name_q) = resolved_label
+        {
+            if let Some(res) = chem_model::naming::resolve_name_or_cas(name_q) {
+                resolved_smiles = Some(res.smiles);
+                resolved_label = Some(res.canonical_name);
+            } else {
+                // Allow direct SMILES passed in the `name` field.
+                resolved_smiles = Some(name_q.clone());
+            }
+        }
+
+        let smiles = resolved_smiles
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Quick Insert requires a valid template, chemical name, CAS, or SMILES".to_owned())?;
+        let display_label = resolved_label
+            .clone()
+            .unwrap_or_else(|| smiles.clone());
+
+        let style = self.active_style();
+        let mut frag = if let Ok(bridge) = chem_rdkit_bridge::bridge()
+            && let Ok(mol) = bridge.from_smiles(&smiles)
+        {
+            scene_from_molecule_2d(&mol, &style)
+        } else {
+            crate::v04_dto::fallback_scene_from_smiles(&smiles, &self.active_style_id, self.bond_len())?
+        };
+        if scheme_ops::fragment_is_empty(&frag) {
+            return Err(format!("Could not lay out structure for `{display_label}`"));
+        }
+        self.normalize_fragment_to_active_style(&mut frag);
+
+        let receipt = if replace {
+            let msg = format!("Replaced with {display_label}");
+            let r = self.commit_scene(frag, msg, started)?;
+            if !display_label.is_empty() {
+                self.slots[self.active_slot].label = display_label.clone();
+                self.properties.label = display_label.clone();
+            }
+            r
+        } else {
+            let (dx, dy) = self.compute_insert_offset(&frag, None, None);
+            let mut next = self.scene.clone();
+            let created = scheme_ops::merge_fragment(&mut next, &frag, dx, dy);
+            let mut r = self.commit_scene(
+                next,
+                format!("Inserted {display_label} ({} atoms)", created.atom_ids.len()),
+                started,
+            )?;
+            r.created = created;
+            r
+        };
+
+        let out_smiles = crate::v04_dto::clean_live_smiles(&self.properties.smiles)
+            .map(str::to_owned)
+            .unwrap_or(smiles);
+
+        Ok(crate::v04_dto::SceneRefreshDto {
+            ok: receipt.ok,
+            message: receipt.message,
+            atoms: receipt.atoms,
+            bonds: receipt.bonds,
+            properties: self.properties.clone(),
+            label: Some(display_label),
+            smiles: Some(out_smiles),
+            elapsed_ms: Some(receipt.elapsed_ms),
+        })
+    }
+
+    #[must_use]
+    pub fn compute_descriptors(&self) -> Option<crate::v04_dto::PhyschemDescriptorsDto> {
+        if self.scene.atoms.is_empty() {
+            return None;
+        }
+        let (graph, idx_to_id) = crate::v04_dto::scene_to_descriptor_graph(&self.scene);
+        let desc = chem_rdkit_bridge::descriptors::compute_descriptors_from_graph(&graph);
+        let iupac_name = self.structure_to_name();
+        Some(crate::v04_dto::adapt_descriptors(desc, &idx_to_id, iupac_name))
+    }
+
+    #[must_use]
+    pub fn simulate_isotope(
+        &self,
+        adduct: &str,
+        resolution: Option<f64>,
+    ) -> Option<crate::v04_dto::IsotopePatternDto> {
+        if self.scene.atoms.is_empty() {
+            return None;
+        }
+        let (comp, _) = draw_ops::composition_of(&self.scene);
+        let (iso_adduct, ui_adduct) = crate::v04_dto::parse_esi_adduct(adduct);
+        let eff_res = resolution
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(10_000.0);
+        let pat = chem_rdkit_bridge::isotope::simulate_isotope_pattern(&comp, iso_adduct, eff_res);
+        Some(crate::v04_dto::adapt_isotope_pattern(pat, ui_adduct, eff_res))
+    }
+
+    #[must_use]
+    pub fn compute_stoichiometry(
+        &self,
+        overrides: Option<&[crate::v04_dto::StoichRowInputDto]>,
+        scale_mmol: Option<f64>,
+        isolated_mg: Option<f64>,
+    ) -> Option<crate::v04_dto::StoichTableDto> {
+        let scale = scale_mmol
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
+        let iso = isolated_mg.filter(|v| v.is_finite() && *v >= 0.0);
+        let has_arrow = !self.scene.arrows.is_empty();
+
+        if let Some(ov) = overrides.filter(|slice| !slice.is_empty()) {
+            let core_rows = crate::v04_dto::prepare_stoich_inputs_from_overrides(ov);
+            let table = chem_model::stoich::compute_stoichiometry(&core_rows, scale, iso);
+            return Some(crate::v04_dto::adapt_stoich_table(table, Some(ov), iso, has_arrow));
+        }
+
+        let extracted = chem_model::stoich::extract_reaction_components(&self.scene);
+        if extracted.is_empty() {
+            return None;
+        }
+        let table = chem_model::stoich::compute_stoichiometry(&extracted, scale, iso);
+        Some(crate::v04_dto::adapt_stoich_table(table, None, iso, has_arrow))
+    }
+
+    #[must_use]
+    pub fn generate_conformer_3d(
+        &self,
+        include_hydrogens: bool,
+    ) -> Option<crate::v04_dto::Conformer3DDto> {
+        if self.scene.atoms.is_empty() {
+            return None;
+        }
+        let conf = chem_model::conformer::generate_conformer_3d(&self.scene, include_hydrogens);
+        Some(crate::v04_dto::adapt_conformer_3d(&conf, &self.scene, &self.properties.label))
+    }
+
+    /// Serializes the active structure (or entire study for `"sdf"`) into bytes for chemical
+    /// interchange formats: `"cdx"`, `"cdxml"`, `"mol_v2000"`, `"mol_v3000"`, `"sdf"`, `"xyz"`.
+    pub fn export_chemical_format_bytes(
+        &self,
+        format: &str,
+    ) -> Result<(Vec<u8>, &'static str, &'static str), String> {
+        if self.scene.atoms.is_empty() {
+            return Err("Canvas is empty: nothing to export".into());
+        }
+        match format.trim().to_ascii_lowercase().as_str() {
+            "cdx" => {
+                let bytes = chem_model::cdx::export_cdx(&self.scene)
+                    .map_err(|e| format!("CDX export failed: {e}"))?;
+                Ok((bytes, "cdx", "Binary CDX (.cdx)"))
+            }
+            "cdxml" => {
+                let xml = chem_model::export::export_cdxml(&self.scene)
+                    .map_err(|e| format!("CDXML export failed: {e}"))?;
+                Ok((xml.into_bytes(), "cdxml", "CDXML (.cdxml)"))
+            }
+            "mol_v2000" | "mol" => {
+                let mol = chem_model::export::export_mol_v2000(&self.scene)
+                    .map_err(|e| format!("MOL V2000 export failed: {e}"))?;
+                Ok((mol.into_bytes(), "mol", "CTfile MOL V2000 (.mol)"))
+            }
+            "mol_v3000" => {
+                let mol = chem_model::export::export_mol_v3000(&self.scene)
+                    .map_err(|e| format!("MOL V3000 export failed: {e}"))?;
+                Ok((mol.into_bytes(), "mol", "CTfile MOL V3000 (.mol)"))
+            }
+            "sdf" => {
+                type OwnedSdfRecord = (SceneGraph, String, Vec<(String, String)>);
+                let mut owned: Vec<OwnedSdfRecord> = Vec::new();
+                for (idx, slot) in self.slots.iter().enumerate() {
+                    let (sc, label, smiles, ik) = if idx == self.active_slot {
+                        (
+                            &self.scene,
+                            self.properties.label.as_str(),
+                            Some(self.properties.smiles.as_str()),
+                            Some(self.properties.inchi_key.as_str()),
+                        )
+                    } else {
+                        (
+                            &slot.scene,
+                            slot.label.as_str(),
+                            slot.cached_rdkit_props.as_ref().map(|p| p.smiles.as_str()),
+                            slot.cached_rdkit_props.as_ref().map(|p| p.inchi_key.as_str()),
+                        )
+                    };
+                    if sc.atoms.is_empty() {
+                        continue;
+                    }
+                    let props = crate::v04_dto::scene_sdf_properties(sc, smiles, ik);
+                    owned.push((sc.clone(), label.to_owned(), props));
+                }
+                let records: Vec<chem_model::export::SdfRecord<'_>> = owned
+                    .iter()
+                    .map(|(sc, name, props)| (sc, name.as_str(), props.as_slice()))
+                    .collect();
+                let sdf = chem_model::export::export_sdf(&records)
+                    .map_err(|e| format!("SDF export failed: {e}"))?;
+                Ok((sdf.into_bytes(), "sdf", "Multi-record SDF (.sdf)"))
+            }
+            "xyz" => {
+                let conf = chem_model::conformer::generate_conformer_3d(&self.scene, true);
+                let xyz = chem_model::conformer::export_xyz(&conf, &self.properties.label);
+                Ok((xyz.into_bytes(), "xyz", "3D XYZ Coordinates (.xyz)"))
+            }
+            other => Err(format!(
+                "unsupported chemical export format `{other}` (expected cdx, cdxml, mol_v2000, mol_v3000, sdf, xyz)"
+            )),
+        }
+    }
+
+    pub fn export_chemical_format_to_path(
+        &self,
+        format: &str,
+        path: &Path,
+    ) -> Result<String, String> {
+        let (bytes, _, _) = self.export_chemical_format_bytes(format)?;
+        crate::v04_dto::symlink_safe_atomic_write(path, &bytes)?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    pub fn export_conformer_xyz_to_path(
+        &self,
+        include_hydrogens: bool,
+        path: &Path,
+    ) -> Result<String, String> {
+        if self.scene.atoms.is_empty() {
+            return Err("Canvas is empty: nothing to export".into());
+        }
+        let conf = chem_model::conformer::generate_conformer_3d(&self.scene, include_hydrogens);
+        let xyz = chem_model::conformer::export_xyz(&conf, &self.properties.label);
+        crate::v04_dto::symlink_safe_atomic_write(path, xyz.as_bytes())?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    pub fn generate_chemical_copy_text(&mut self, format: &str) -> Result<String, String> {
+        if self.scene.atoms.is_empty() {
+            return Err("Canvas is empty: nothing to copy".into());
+        }
+        match format.trim().to_ascii_lowercase().as_str() {
+            "smiles" => {
+                self.refresh_properties(true);
+                crate::v04_dto::clean_live_smiles(&self.properties.smiles)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        format!(
+                            "Could not derive canonical SMILES: {}",
+                            self.properties.smiles
+                        )
+                    })
+            }
+            "mol_v2000" | "mol" => chem_model::export::export_mol_v2000(&self.scene)
+                .map_err(|e| format!("MOL V2000 export failed: {e}")),
+            "cdxml" => chem_model::export::export_cdxml(&self.scene)
+                .map_err(|e| format!("CDXML export failed: {e}")),
+            other => Err(format!(
+                "unsupported chemical clipboard format `{other}` (expected smiles, mol_v2000, cdxml)"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub fn predict_nmr_shifts(&self) -> Option<crate::v04_dto::NmrPredictionReportDto> {
+        if self.scene.atoms.is_empty() {
+            return None;
+        }
+        let started = Instant::now();
+        let mol = crate::v04_dto::scene_to_predict_molecule(&self.scene);
+        let report = nmr_dsp::predict::predict_nmr_1d(&mol);
+        Some(crate::v04_dto::adapt_nmr_prediction(
+            &report,
+            started.elapsed().as_secs_f64() * 1000.0,
+        ))
+    }
+
+    pub fn auto_assign_nmr(&mut self) -> Vec<crate::v04_dto::AutoAssignSuggestionDto> {
+        if self.scene.atoms.is_empty() || self.bruker.is_none() {
+            return Vec::new();
+        }
+        if self.multiplets.is_empty() {
+            let _ = self.analyze_multiplets_internal(None, false);
+        }
+        if self.multiplets.is_empty() {
+            return Vec::new();
+        }
+        let Some(session) = self.bruker.as_ref() else {
+            return Vec::new();
+        };
+        let nucleus = session.exp.acqus.nuc1.clone();
+        let is_dept135 = is_phase_edited_pulprog(&session.exp.acqus.pulprog);
+
+        let mol = crate::v04_dto::scene_to_predict_molecule(&self.scene);
+        let report = nmr_dsp::predict::predict_nmr_1d(&mol);
+        let mults_1d = records_to_multiplets_1d(&self.multiplets);
+        let matches =
+            nmr_dsp::predict::auto_assign_multiplets(&report, &mults_1d, &nucleus, is_dept135);
+
+        let dto_pred = crate::v04_dto::adapt_nmr_prediction(&report, 0.0);
+        let mut labels_by_atom: BTreeMap<String, String> = BTreeMap::new();
+        for s in dto_pred.proton_shifts.iter().chain(dto_pred.carbon_shifts.iter()) {
+            labels_by_atom
+                .entry(s.atom_id.clone())
+                .or_insert_with(|| s.atom_label.clone());
+        }
+
+        let mut out = Vec::with_capacity(matches.len());
+        for sug in matches {
+            let Some(m_rec) = self.multiplets.get(sug.multiplet_index) else {
+                continue;
+            };
+            let Some(&first_atom) = sug.atom_ids.first() else {
+                continue;
+            };
+            let atom_id = format!("a_{first_atom}");
+            let atom_label = labels_by_atom
+                .get(&atom_id)
+                .cloned()
+                .unwrap_or_else(|| atom_id.clone());
+            out.push(crate::v04_dto::AutoAssignSuggestionDto {
+                atom_id,
+                atom_label,
+                multiplet_id: m_rec.id.to_string(),
+                predicted_ppm: (sug.predicted_ppm * 100.0).round() / 100.0,
+                experimental_ppm: (sug.multiplet_center_ppm * 100.0).round() / 100.0,
+                delta_ppm: (sug.delta_ppm * 1000.0).round() / 1000.0,
+                score: (sug.confidence * 100.0).round() / 100.0,
+            });
+        }
+        out
+    }
+
+    /// Installs any normalized multi-vendor [`ImportedSpectrum1D`] (Bruker, JCAMP-DX,
+    /// Varian/Agilent, CSV/TSV, or offline synthetic reference) into the active spectrum session,
+    /// supporting processed-only spectra cleanly.
+    pub fn install_imported_spectrum_1d(
+        &mut self,
+        spec: &crate::multi_spectra_import::ImportedSpectrum1D,
+        source_path: &Path,
+        experiments: Option<Vec<crate::bruker_import::BrukerExperimentDto>>,
+        mark_dirty: bool,
+    ) -> Result<crate::v04_dto::SpectraLoadResultDto, String> {
+        let started = Instant::now();
+        let (exp, is_processed_only) =
+            crate::v04_dto::imported_spectrum_to_bruker_compat(spec, source_path)?;
+        let mut recipe = DspRecipe1D::for_experiment(&exp);
+        if is_processed_only {
+            recipe.baseline = BaselineMethod::None;
+            recipe.auto_reference = false;
+        }
+        let processed = self
+            .pipeline
+            .process_bruker(&exp, &recipe)
+            .map_err(|e| format!("nmr-dsp processing failed: {e}"))?;
+
+        let last_arpls_log10_lambda = if processed.baseline.lambda > 0.0 {
+            processed.baseline.lambda.log10().clamp(3.0, 9.0)
+        } else {
+            6.0
+        };
+        let spectrum_id = make_spectrum_id(&exp.acqus.nuc1);
+        let zf_factor = if is_processed_only {
+            1
+        } else {
+            infer_zf_factor(&exp, &recipe, processed.real.len())
+        };
+        let name = if spec.title.trim().is_empty() {
+            source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Imported 1D")
+                .to_owned()
+        } else {
+            spec.title.trim().to_owned()
+        };
+
+        let session = LoadedBrukerSession {
+            path: source_path.to_path_buf(),
+            name: name.clone(),
+            spectrum_id,
+            exp,
+            recipe,
+            processed,
+            last_arpls_log10_lambda,
+            zf_factor,
+            raw_files: BTreeMap::new(),
+            temp_dir: None,
+        };
+        let loaded = build_spectra_dto(&session, started.elapsed().as_secs_f64() * 1000.0);
+        self.bruker = Some(session);
+        self.persisted_spectrum = None;
+        self.multiplets.clear();
+        self.assignments.clear();
+        if mark_dirty {
+            self.dirty = true;
+        }
+
+        Ok(crate::v04_dto::SpectraLoadResultDto {
+            loaded,
+            vendor: spec.vendor,
+            vendor_label: Some(spec.vendor.label().to_owned()),
+            experiments,
+            cancelled: Some(false),
+            message: Some(format!("Loaded {name} ({})", spec.vendor.label())),
+        })
+    }
+
+    /// Loads one of the four curated BondSmith v0.4.0 lab examples cleanly into the study,
+    /// resetting `dirty = false`.
+    pub fn open_lab_example(
+        &mut self,
+        example_id: &str,
+    ) -> Result<crate::v04_dto::LabExampleLoadResultDto, String> {
+        let ex = crate::examples::load_lab_example(example_id)?;
+        let style_id = if self.styles.contains_key(&ex.scene.style_id) {
+            ex.scene.style_id.clone()
+        } else {
+            self.active_style_id.clone()
+        };
+        self.active_style_id = style_id;
+
+        self.slots = vec![CompoundSlot {
+            id: "cmpd_001".to_owned(),
+            label: ex.title.clone(),
+            scene: ex.scene,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            bruker: None,
+            multiplets: Vec::new(),
+            assignments: Vec::new(),
+            cached_rdkit_props: None,
+            persisted_spectrum: None,
+            extra_spectra: BTreeMap::new(),
+        }];
+        self.scene = SceneGraph::new(&self.active_style_id);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.bruker = None;
+        self.multiplets.clear();
+        self.assignments.clear();
+        self.cached_rdkit_props = None;
+        self.persisted_spectrum = None;
+        self.extra_spectra.clear();
+        self.activate(0);
+        self.document_path = None;
+        self.refresh_properties(chem_rdkit_bridge::is_loaded());
+        self.properties.active_style_id = self.active_style_id.clone();
+
+        let mut loaded_spectra: Option<SpectraLoadedDto> = None;
+        if let Some(ref bpath) = ex.bruker_path {
+            match self.open_bruker_1d_with_dirty(&bpath.to_string_lossy(), false) {
+                Ok(dto) => {
+                    loaded_spectra = Some(dto);
+                }
+                Err(_) => {
+                    if let Some(ref spec) = ex.spectrum {
+                        let fallback_path = PathBuf::from(format!("{}.jdx", ex.id));
+                        let res = self.install_imported_spectrum_1d(spec, &fallback_path, None, false)?;
+                        loaded_spectra = Some(res.loaded);
+                    }
+                }
+            }
+        } else if let Some(ref spec) = ex.spectrum {
+            let fallback_path = PathBuf::from(format!("{}.jdx", ex.id));
+            let res = self.install_imported_spectrum_1d(spec, &fallback_path, None, false)?;
+            loaded_spectra = Some(res.loaded);
+        }
+
+        if loaded_spectra.is_some() {
+            let _ = self.analyze_multiplets_internal(None, false);
+        }
+
+        self.dirty = false;
+        let study = self.study_state(ex.toast_message.clone());
+
+        Ok(crate::v04_dto::LabExampleLoadResultDto {
+            id: ex.id.clone(),
+            title: ex.title,
+            mode: ex.mode,
+            study,
+            spectra: loaded_spectra,
+            open_stoichiometry: Some(ex.id == "suzuki_scheme"),
+            toast_message: ex.toast_message,
         })
     }
 }
@@ -5173,26 +5848,44 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+const MAX_CDX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DOCUMENT_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+
+fn has_cdx_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).is_ok() && &magic == b"VjCD0100"
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "file `{}` exceeds maximum supported size ({} MiB)",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_text_bounded(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let bytes = read_file_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("read {}: invalid UTF-8 ({e})", path.display()))
+}
+
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("export");
-    let tmp = path.with_file_name(format!(".{file_name}.{}.bondsmith-tmp", Uuid::now_v7()));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write {}: {e}", tmp.display()));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("finalize {}: {e}", path.display()));
-    }
-    Ok(())
+    crate::v04_dto::symlink_safe_atomic_write(path, bytes)
 }
 
 fn path_inside_guard(resolved: &Path, guard: &TempDirGuard) -> bool {

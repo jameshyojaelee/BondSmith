@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.3.0)'
+        description: 'Release tag name (e.g. v0.4.0)'
         required: false
         default: ''
 
@@ -57,6 +57,20 @@ jobs:
             TAG="v${VER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release tag matches tauri.conf.json version
+        shell: bash
+        env:
+          TAG: ${{ steps.release_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          MANIFEST_VER="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          EXPECTED_TAG="v${MANIFEST_VER}"
+          if [ "${TAG}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Release tag '${TAG}' does not match apps/desktop/src-tauri/tauri.conf.json version '${MANIFEST_VER}' (expected '${EXPECTED_TAG}')."
+            exit 1
+          fi
+          echo "Verified release tag ${TAG} matches tauri.conf.json version ${MANIFEST_VER}."
 
       - name: Ensure draft release exists
         env:
@@ -231,10 +245,12 @@ jobs:
           ABS_MCP="$(cd "$APP_PATH/Contents/MacOS" && pwd)/bondsmith-mcp"
           STAGE_DIR=""
           trap 'rm -rf "${STAGE_DIR:-}" /tmp/bondsmith-mcp-symlink' EXIT
-          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n' \
+          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
-            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}')"
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"resolve_name_or_cas","arguments":{"query":"50-78-2"}}}' \
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"predict_nmr_shifts","arguments":{"smiles":"CCO","nucleus":"both"}}}')"
           assert_mcp_smoke() {
             local out="$1"
             echo "$out"
@@ -244,8 +260,9 @@ jobs:
               const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
               const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
               const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-              if (tools.length !== 11 || !tools.includes("validate_structure") || !tools.includes("lookup_reagent")) {
-                throw new Error("Expected 11 tools including validate_structure & lookup_reagent, got " + tools.length + ": " + tools.join(","));
+              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry"];
+              if (tools.length !== 16 || required.some((t) => !tools.includes(t))) {
+                throw new Error("Expected 16 tools including v0.4.0 additions, got " + tools.length + ": " + tools.join(","));
               }
               const analyze = byId[2]?.result;
               if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -254,6 +271,16 @@ jobs:
               const validate = byId[3]?.result;
               if (!validate || validate.isError !== false) {
                 throw new Error("validate_structure smoke failed: " + JSON.stringify(byId[3]));
+              }
+              const resolve = byId[4]?.result;
+              const resolveData = resolve?.content?.[0]?.text ? JSON.parse(resolve.content[0].text) : null;
+              if (!resolve || resolve.isError !== false || !resolveData || resolveData.found !== true || String(resolveData.canonical_name || "").toLowerCase() !== "aspirin" || resolveData.cas !== "50-78-2") {
+                throw new Error("resolve_name_or_cas smoke failed: " + JSON.stringify(byId[4]));
+              }
+              const nmr = byId[5]?.result;
+              const nmrData = nmr?.content?.[0]?.text ? JSON.parse(nmr.content[0].text) : null;
+              if (!nmr || nmr.isError !== false || !nmrData || !Array.isArray(nmrData.grouped_proton_signals) || nmrData.grouped_proton_signals.length < 2 || !Array.isArray(nmrData.carbon_shifts) || nmrData.carbon_shifts.length !== 2) {
+                throw new Error("predict_nmr_shifts smoke failed: " + JSON.stringify(byId[5]));
               }
             '
           }
@@ -307,10 +334,12 @@ jobs:
           trap 'rm -rf "$MCP_SMOKE_DIR"' EXIT
           cp apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp.exe "$MCP_SMOKE_DIR/"
           cp apps/desktop/src-tauri/libchem_rdkit/chem_rdkit.dll "$MCP_SMOKE_DIR/"
-          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n' \
+          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
-            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}')"
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"resolve_name_or_cas","arguments":{"query":"50-78-2"}}}' \
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"predict_nmr_shifts","arguments":{"smiles":"CCO","nucleus":"both"}}}')"
           MCP_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" WINDIR="${WINDIR:-C:\\Windows}" "$MCP_SMOKE_DIR/bondsmith-mcp.exe")"
           echo "$MCP_OUT"
           printf '%s\n' "$MCP_OUT" | node -e '
@@ -319,8 +348,9 @@ jobs:
             const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
             const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
             const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-            if (tools.length !== 11 || !tools.includes("validate_structure") || !tools.includes("lookup_reagent")) {
-              throw new Error("Expected 11 tools including validate_structure & lookup_reagent, got " + tools.length + ": " + tools.join(","));
+            const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry"];
+            if (tools.length !== 16 || required.some((t) => !tools.includes(t))) {
+              throw new Error("Expected 16 tools including v0.4.0 additions, got " + tools.length + ": " + tools.join(","));
             }
             const analyze = byId[2]?.result;
             if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -329,6 +359,16 @@ jobs:
             const validate = byId[3]?.result;
             if (!validate || validate.isError !== false) {
               throw new Error("validate_structure smoke failed: " + JSON.stringify(byId[3]));
+            }
+            const resolve = byId[4]?.result;
+            const resolveData = resolve?.content?.[0]?.text ? JSON.parse(resolve.content[0].text) : null;
+            if (!resolve || resolve.isError !== false || !resolveData || resolveData.found !== true || String(resolveData.canonical_name || "").toLowerCase() !== "aspirin" || resolveData.cas !== "50-78-2") {
+              throw new Error("resolve_name_or_cas smoke failed: " + JSON.stringify(byId[4]));
+            }
+            const nmr = byId[5]?.result;
+            const nmrData = nmr?.content?.[0]?.text ? JSON.parse(nmr.content[0].text) : null;
+            if (!nmr || nmr.isError !== false || !nmrData || !Array.isArray(nmrData.grouped_proton_signals) || nmrData.grouped_proton_signals.length < 2 || !Array.isArray(nmrData.carbon_shifts) || nmrData.carbon_shifts.length !== 2) {
+              throw new Error("predict_nmr_shifts smoke failed: " + JSON.stringify(byId[5]));
             }
           '
           mkdir -p release-artifacts
@@ -388,10 +428,12 @@ jobs:
           DEB_STAGE="$(mktemp -d)"
           APPIMG_STAGE="$(mktemp -d)"
           trap 'rm -rf "$DEB_STAGE" "$APPIMG_STAGE" /tmp/bondsmith-mcp-symlink' EXIT
-          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n' \
+          MCP_PAYLOAD="$(printf '%s\n%s\n%s\n%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
-            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}')"
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_structure","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"resolve_name_or_cas","arguments":{"query":"50-78-2"}}}' \
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"predict_nmr_shifts","arguments":{"smiles":"CCO","nucleus":"both"}}}')"
           assert_mcp_smoke() {
             local out="$1"
             echo "$out"
@@ -401,8 +443,9 @@ jobs:
               const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
               const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
               const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-              if (tools.length !== 11 || !tools.includes("validate_structure") || !tools.includes("lookup_reagent")) {
-                throw new Error("Expected 11 tools including validate_structure & lookup_reagent, got " + tools.length + ": " + tools.join(","));
+              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry"];
+              if (tools.length !== 16 || required.some((t) => !tools.includes(t))) {
+                throw new Error("Expected 16 tools including v0.4.0 additions, got " + tools.length + ": " + tools.join(","));
               }
               const analyze = byId[2]?.result;
               if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -411,6 +454,16 @@ jobs:
               const validate = byId[3]?.result;
               if (!validate || validate.isError !== false) {
                 throw new Error("validate_structure smoke failed: " + JSON.stringify(byId[3]));
+              }
+              const resolve = byId[4]?.result;
+              const resolveData = resolve?.content?.[0]?.text ? JSON.parse(resolve.content[0].text) : null;
+              if (!resolve || resolve.isError !== false || !resolveData || resolveData.found !== true || String(resolveData.canonical_name || "").toLowerCase() !== "aspirin" || resolveData.cas !== "50-78-2") {
+                throw new Error("resolve_name_or_cas smoke failed: " + JSON.stringify(byId[4]));
+              }
+              const nmr = byId[5]?.result;
+              const nmrData = nmr?.content?.[0]?.text ? JSON.parse(nmr.content[0].text) : null;
+              if (!nmr || nmr.isError !== false || !nmrData || !Array.isArray(nmrData.grouped_proton_signals) || nmrData.grouped_proton_signals.length < 2 || !Array.isArray(nmrData.carbon_shifts) || nmrData.carbon_shifts.length !== 2) {
+                throw new Error("predict_nmr_shifts smoke failed: " + JSON.stringify(byId[5]));
               }
             '
           }
@@ -492,11 +545,11 @@ jobs:
           | **Linux Portable (x64)** | [BondSmith-Linux-x64.AppImage](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Linux-x64.AppImage) | `chmod +x BondSmith-Linux-x64.AppImage && ./BondSmith-Linux-x64.AppImage` (pass `--appimage-extract-and-run` if FUSE is unavailable) |
 
           ### Highlights in `__TAG__`
-          - **Direct CAD & Publication Reaction Schemes:** Interactive rotation/mirroring, curved arrow bow editing, 2D CoordGen cleanup, stoichiometry & reagent blocks, callout boxes, publication templates, and 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
-          - **Smart Import, Smart Paste & Publication Export:** Import `.mol`, multi-record `.sdf`, `.cdxml`, and round-trip embedded `SceneIR` from SVG/PDF/PNG; configurable Export Options (transparent background, editable vs outlined text, custom DPI) and one-click semantic editable SVG handoff to FigSmith.
-          - **Pure-Rust `f64` 1D NMR Workbench & Assign Mode:** Zero vendor DLLs for Bruker `1H`/`13C`/`DEPT-135` (`DTYPA 0/1/2`, `DSPFVS 10–13`, `baseopt`); nucleus-aware multiplet analysis, integral calibration, journal experimental drafting (`ACS`/`Nature`/`RSC`), vector spectrum SVG/PDF export, bidirectional structure-to-multiplet assignment, and lossless `.chemz` persistence.
-          - **Streaming Multimodal BYO AI + Bundled `bondsmith-mcp`:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 11 chemistry/NMR tools and a hardened bidirectional Live Canvas Bridge.
-          - **Built-In Guide Book, Self-Contained Bridge & SHA-256 Updater:** Pre-bundles `libchem_rdkit` (RDKit 2026.03.6 + Schrödinger CoordGen + IUPAC InChI 1.07) inside every installer, ships `SHA256SUMS.txt`, and verifies in-app updates with SHA-256.
+          - **Bidirectional Chemical File Interop & Offline Name/CAS Engine:** Native read & write for binary `.cdx`, `.cdxml`, CTfile `.mol` (V2000/V3000), and multi-record `.sdf` — plus 3D Conformer `.xyz` export, lossless embedded `SceneIR` round-trip in SVG/PDF/PNG, an offline 1,085-compound Name/CAS library, systematic IUPAC parser, and 64 curated structure templates (`⇧⌘N`).
+          - **Multi-Vendor 1D NMR Processing & 120fps Stacking:** Zero vendor DLLs for Bruker (`1H`/`13C`/`DEPT-135`, `DTYPA 0/1/2`, `DSPFVS 10–13`, `baseopt`), JCAMP-DX (`.jdx`/`.dx`), Varian / Agilent (`.fid` + `procpar`), and `.csv`/`.tsv`, with 120fps Overlay & Vertical Stacked comparison, nucleus-aware multiplet analysis, journal experimental drafting (`ACS`/`Nature`/`RSC`), and vector SVG/PDF spectrum export.
+          - **Offline ¹H/¹³C Shift Prediction & Hungarian Auto-Assign:** Deterministic offline ¹H and ¹³C chemical shift prediction paired with exact `O(N³)` Hungarian optimal multiplet-to-atom assignment, bidirectional canvas/spectrum highlighting, and lossless `.chemz` persistence.
+          - **Med-Chem Scorecard, Isotope Simulator, Live Stoichiometry & Instant 3D Viewer:** Real-time Lipinski/Veber/QED/TPSA/LogP/pKₐ scorecard, ESI adduct isotope pattern simulator, live reaction stoichiometry table (Markdown/CSV/TSV copy), event-driven 3D conformer viewer (Ball-and-Stick / Stick / Space-Fill + `.xyz` export), unsaved-changes close protection, and 5 publisher styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
+          - **Streaming Multimodal BYO AI + 16 Local `bondsmith-mcp` Tools:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 16 deterministic chemistry/NMR tools, a hardened Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), and SHA-256 verified installers & updates.
           EOF
 
           gh release upload "$TAG" final-release/* --clobber

@@ -15,9 +15,11 @@
 //! ```
 
 pub mod bruker;
+pub mod csv_spectrum;
 pub mod dsp_table;
 pub mod error;
 pub mod jcamp;
+pub mod varian;
 
 pub use bruker::{
     AcquisitionParams, Bruker1D, BrukerReadOptions, ByteOrder, GroupDelaySource,

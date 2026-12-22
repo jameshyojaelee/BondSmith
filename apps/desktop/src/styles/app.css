@@ -1119,14 +1119,23 @@ button:disabled {
   .tool-options-hint {
     display: none;
   }
+  .titlebar-right {
+    gap: 3px;
+  }
+  .titlebar-right .chrome-pill-btn {
+    padding: 0 6px;
+  }
 }
 
-@media (max-width: 1020px) {
+@media (max-width: 1080px) {
   .mode-shortcut {
     display: none;
   }
   .titlebar {
     gap: 6px;
+  }
+  .mode-tab {
+    padding: 4px 8px;
   }
 }
 
@@ -1270,7 +1279,7 @@ button:disabled {
   top: 52px;
   right: 16px;
   bottom: auto;
-  z-index: 38;
+  z-index: 80;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -3010,7 +3019,7 @@ select {
 
 .flip-bow-badge:hover {
   background: var(--selection);
-  color: #ffffff;
+  color: var(--ink-on-selection);
 }
 
 /* Delayed subtle hover chip */
@@ -3134,6 +3143,10 @@ select {
   z-index: 50;
 }
 
+.leave-confirm-backdrop {
+  z-index: 70;
+}
+
 .export-dialog {
   width: 420px;
   max-width: 92vw;
@@ -3214,6 +3227,18 @@ select {
   color: var(--ink-secondary);
 }
 
+.close-confirm-alert {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--lint-warning) 34%, transparent);
+  border-left: 3px solid var(--lint-warning);
+  background: var(--lint-warning-bg);
+  color: var(--ink-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .close-confirm-actions {
   display: flex;
   align-items: center;
@@ -3221,6 +3246,17 @@ select {
   gap: 6px;
   padding-top: 6px;
   border-top: 1px solid var(--border-subtle);
+}
+
+.close-confirm-actions .danger {
+  order: -1;
+  margin-right: auto;
+}
+
+.close-confirm-dialog [aria-disabled="true"],
+.close-confirm-actions [aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: wait;
 }
 
 .export-actions {
@@ -3494,7 +3530,7 @@ select {
 .assign-m-chip.is-armed {
   background: var(--selection);
   border-color: var(--selection);
-  color: #ffffff;
+  color: var(--ink-on-selection);
 }
 
 .assign-armed-banner {
@@ -3506,7 +3542,7 @@ select {
   padding: 4px 10px;
   border-radius: 999px;
   background: var(--selection);
-  color: #ffffff;
+  color: var(--ink-on-selection);
   font-size: 11px;
   font-weight: 500;
   pointer-events: none;
@@ -3921,4 +3957,202 @@ select {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+}
+
+/* ===================================================================================
+ * v0.4 · TitleBar Quick Triggers, DrawInspector Med-Chem / Stoich, Spectra Stack Wrap
+ * =================================================================================== */
+
+.titlebar-quick-btn {
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  border-color: var(--border-subtle);
+}
+
+.titlebar-quick-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.inspector-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mini-link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.prop-structure-name {
+  font-family: var(--font-chem);
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+  margin: -2px 0 6px;
+  padding: 0 2px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.prop-name-dd {
+  font-family: var(--font-chem);
+  font-size: 11px;
+  line-height: 1.35;
+  user-select: text;
+}
+
+.inspector-collapse-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.inspector-collapse-toggle:hover .panel-section-title {
+  color: var(--ink-primary);
+}
+
+.inspector-collapse-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.inspector-status-chip {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.inspector-status-chip.is-ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+}
+
+.inspector-status-chip.is-warn {
+  color: var(--lint-warning);
+  border-color: color-mix(in srgb, var(--lint-warning) 35%, transparent);
+  background: var(--lint-warning-bg);
+}
+
+.inspector-collapse-body {
+  margin-top: 8px;
+}
+
+.stoich-mini-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.stoich-mini-stats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+
+.stoich-mini-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.stoich-mini-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  min-width: 0;
+}
+
+.stoich-mini-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.stoich-role-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ink-muted);
+}
+
+.stoich-role-dot.is-reactant {
+  background: var(--selection);
+}
+
+.stoich-role-dot.is-product {
+  background: var(--ok);
+}
+
+.stoich-role-dot.is-limiting {
+  background: var(--accent);
+}
+
+.stoich-mini-name {
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stoich-mini-val {
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.inspector-stack-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.inspector-stack-bar {
+  width: 100%;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--bg-elevated) !important;
+  border-color: var(--border-subtle) !important;
+}
+
+.inspector-stack-bar .bs-stack-divider {
+  display: none;
 }

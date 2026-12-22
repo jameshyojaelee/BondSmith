@@ -1,15 +1,21 @@
 //! `chem-model`: Canonical BondSmith data model, journal style sheets, collision-tested keymaps,
 //! and isomorphic `.chem/` + `.chemz` package persistence.
 
+pub mod cdx;
+pub mod conformer;
+pub mod export;
 pub mod ids;
 pub mod import;
 pub mod keymap;
 pub mod lint;
+pub mod naming;
 pub mod package;
 pub mod scene;
 pub mod scheme;
+pub mod stoich;
 pub mod style;
 pub mod study;
+pub mod templates;
 
 pub use ids::{
     ArrowId, AssignmentLink, AssignmentProvenance, AtomId, BondId, ChemTargetId, HSlot,

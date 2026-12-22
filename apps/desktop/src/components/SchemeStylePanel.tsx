@@ -57,32 +57,87 @@ const ARROW_KINDS: ReadonlyArray<{ readonly id: ArrowKind; readonly name: string
 export interface SchemeStylePanelProps {
   readonly selection: DrawSelection;
   readonly scene: SceneJson | null;
-  readonly onStyle: (patch: StylePatch) => void;
+  readonly onStyle: (patch: StylePatch) => void | boolean | Promise<void | boolean>;
   readonly onShadeRing: (fillHex: string) => void;
   readonly onAlign: (mode: AlignMode) => void;
   readonly onDuplicate: () => void;
 }
 
-/** Inline markup field that commits on ↩ / ⌘↩ / blur (⇧↩ inserts newline). */
+/** Inline markup field that commits on ↩ / ⌘↩ / blur (⇧↩ inserts newline, Esc reverts). */
 const MarkupField: React.FC<{
   readonly label: string;
   readonly value: string;
   readonly placeholder: string;
   readonly multiline?: boolean;
-  readonly onCommit: (v: string) => void;
+  readonly onCommit: (value: string) => void | boolean | Promise<void | boolean>;
 }> = ({ label, value, placeholder, multiline = false, onCommit }) => {
   const [draft, setDraft] = useState(value);
   const lastCommittedRef = useRef(value);
+  const inFlightRef = useRef<string | null>(null);
+  const generationRef = useRef(0);
+  const skipBlurCommitRef = useRef(false);
+
   useEffect(() => {
+    generationRef.current += 1;
+    inFlightRef.current = null;
+    skipBlurCommitRef.current = false;
     setDraft(value);
     lastCommittedRef.current = value;
   }, [value]);
+
   const commitOnce = () => {
-    if (draft !== lastCommittedRef.current) {
-      lastCommittedRef.current = draft;
-      onCommit(draft);
+    const candidate = draft;
+    if (candidate === lastCommittedRef.current || candidate === inFlightRef.current) {
+      return;
+    }
+    const gen = generationRef.current;
+    let result: void | boolean | Promise<void | boolean>;
+    try {
+      result = onCommit(candidate);
+    } catch {
+      // Refused synchronously: keep lastCommittedRef unchanged so a subsequent ⌘Q/⌘S retries.
+      return;
+    }
+    if (
+      result !== null &&
+      typeof result === "object" &&
+      "then" in result &&
+      typeof result.then === "function"
+    ) {
+      inFlightRef.current = candidate;
+      result.then(
+        (outcome) => {
+          if (inFlightRef.current === candidate) inFlightRef.current = null;
+          if (generationRef.current === gen && outcome !== false) {
+            lastCommittedRef.current = candidate;
+          }
+        },
+        () => {
+          if (inFlightRef.current === candidate) inFlightRef.current = null;
+          // Rejected: keep lastCommittedRef unchanged so refused text is not silently dropped.
+        },
+      );
+    } else if (result !== false) {
+      lastCommittedRef.current = candidate;
     }
   };
+
+  const revertAndBlur = (el: HTMLInputElement | HTMLTextAreaElement) => {
+    generationRef.current += 1;
+    inFlightRef.current = null;
+    skipBlurCommitRef.current = true;
+    setDraft(lastCommittedRef.current);
+    el.blur();
+  };
+
+  const handleBlur = () => {
+    if (skipBlurCommitRef.current) {
+      skipBlurCommitRef.current = false;
+      return;
+    }
+    commitOnce();
+  };
+
   return (
     <label className="style-field">
       <span>{label}</span>
@@ -93,15 +148,23 @@ const MarkupField: React.FC<{
           value={draft}
           placeholder={placeholder}
           spellCheck={false}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            skipBlurCommitRef.current = false;
+            setDraft(e.target.value);
+          }}
           onKeyDown={(e) => {
             e.stopPropagation();
+            if (e.key === "Escape") {
+              e.preventDefault();
+              revertAndBlur(e.currentTarget);
+              return;
+            }
             if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
               e.preventDefault();
               commitOnce();
             }
           }}
-          onBlur={commitOnce}
+          onBlur={handleBlur}
         />
       ) : (
         <input
@@ -109,12 +172,23 @@ const MarkupField: React.FC<{
           value={draft}
           placeholder={placeholder}
           spellCheck={false}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            skipBlurCommitRef.current = false;
+            setDraft(e.target.value);
+          }}
           onKeyDown={(e) => {
             e.stopPropagation();
-            if (e.key === "Enter") commitOnce();
+            if (e.key === "Escape") {
+              e.preventDefault();
+              revertAndBlur(e.currentTarget);
+              return;
+            }
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitOnce();
+            }
           }}
-          onBlur={commitOnce}
+          onBlur={handleBlur}
         />
       )}
     </label>

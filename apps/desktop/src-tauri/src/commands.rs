@@ -575,22 +575,44 @@ pub fn list_dev_bmrb_fixtures() -> Vec<DevBmrbFixture> {
 #[tauri::command]
 pub fn open_bruker_1d(
     folder_path: String,
+    mark_dirty: Option<bool>,
     state: State<'_, DesktopState>,
 ) -> Result<SpectraLoadedDto, String> {
     let mut engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    engine.open_bruker_1d(&folder_path)
+    engine.open_bruker_1d_with_dirty(&folder_path, mark_dirty.unwrap_or(true))
 }
 
-/// Smart Bruker import for Finder drag-and-drop paths (off the main thread; ZIP extraction
-/// and disk reads happen outside the engine mutex).
+/// Smart multi-vendor & Bruker 1D NMR import for Finder drag-and-drop paths (off the main thread;
+/// vendor detection, ZIP extraction, and disk reads happen outside the engine mutex).
 #[tauri::command(async)]
 pub fn spectra_import_path(
     path: String,
     state: State<'_, DesktopState>,
 ) -> Result<crate::backend::BrukerImportDto, String> {
+    let p = PathBuf::from(&path);
+    if matches!(
+        crate::multi_spectra_import::detect_vendor_format(&p),
+        Some(
+            crate::multi_spectra_import::DetectedVendorFormat::JcampDx
+                | crate::multi_spectra_import::DetectedVendorFormat::VarianAgilent
+                | crate::multi_spectra_import::DetectedVendorFormat::CsvTsv
+        )
+    ) {
+        let spec = crate::multi_spectra_import::load_multi_vendor_1d(&p)?;
+        let mut engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        let res = engine.install_imported_spectrum_1d(&spec, &p, None, true)?;
+        return Ok(crate::backend::BrukerImportDto {
+            loaded: res.loaded,
+            experiments: Vec::new(),
+        });
+    }
+
     let prepared = crate::backend::prepare_bruker_import(&path)?;
     let mut engine = state
         .engine
@@ -992,4 +1014,203 @@ pub fn compound_duplicate(id: String, state: State<'_, DesktopState>) -> Result<
 #[tauri::command]
 pub fn compound_delete(id: String, state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
     with_engine(&state, |e| e.delete_compound(&id))
+}
+
+// =============================================================================
+// BondSmith v0.4.0 Commands (Naming, Templates, Quick Insert, Med-Chem, Isotope,
+// Stoichiometry, 3D Conformer, Chemical Clipboard Copy, NMR Predict & Auto-Assign,
+// and 1-Click Curated Lab Examples)
+// =============================================================================
+
+#[tauri::command]
+pub fn chem_search_names(
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<crate::v04_dto::QuickInsertHitDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.search_names(&query, limit))
+}
+
+#[tauri::command]
+pub fn chem_resolve_name(
+    query: String,
+    state: State<'_, DesktopState>,
+) -> Result<Option<crate::v04_dto::NameResolutionDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.resolve_name(&query))
+}
+
+#[tauri::command]
+pub fn chem_structure_to_name(
+    state: State<'_, DesktopState>,
+) -> Result<Option<String>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.structure_to_name())
+}
+
+#[tauri::command]
+pub fn chem_list_templates(
+    category: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<crate::v04_dto::ChemTemplateDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.list_templates(category.as_deref()))
+}
+
+#[tauri::command(async)]
+pub fn chem_insert_quick(
+    payload: crate::v04_dto::QuickInsertPayloadDto,
+    state: State<'_, DesktopState>,
+) -> Result<crate::v04_dto::SceneRefreshDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.insert_quick(&payload)
+}
+
+#[tauri::command]
+pub fn chem_compute_descriptors(
+    state: State<'_, DesktopState>,
+) -> Result<Option<crate::v04_dto::PhyschemDescriptorsDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.compute_descriptors())
+}
+
+#[tauri::command]
+pub fn chem_simulate_isotope(
+    adduct: String,
+    resolution: Option<f64>,
+    state: State<'_, DesktopState>,
+) -> Result<Option<crate::v04_dto::IsotopePatternDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.simulate_isotope(&adduct, resolution))
+}
+
+#[tauri::command]
+pub fn chem_compute_stoichiometry(
+    overrides: Option<Vec<crate::v04_dto::StoichRowInputDto>>,
+    scale_mmol: Option<f64>,
+    isolated_mg: Option<f64>,
+    state: State<'_, DesktopState>,
+) -> Result<Option<crate::v04_dto::StoichTableDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.compute_stoichiometry(overrides.as_deref(), scale_mmol, isolated_mg))
+}
+
+#[tauri::command(async)]
+pub fn chem_generate_conformer_3d(
+    include_hydrogens: bool,
+    state: State<'_, DesktopState>,
+) -> Result<Option<crate::v04_dto::Conformer3DDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.generate_conformer_3d(include_hydrogens))
+}
+
+/// Copies `"smiles"`, `"mol_v2000"`, or `"cdxml"` text to the system clipboard when available
+/// and returns `{ ok, text }`.
+#[tauri::command(async)]
+pub fn chem_copy_format_text(
+    format: String,
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<crate::v04_dto::ChemicalCopyTextResult, String> {
+    let text = {
+        let mut engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        match engine.generate_chemical_copy_text(&format) {
+            Ok(t) => t,
+            Err(err) => {
+                return Ok(crate::v04_dto::ChemicalCopyTextResult {
+                    ok: false,
+                    text: None,
+                    error: Some(err),
+                });
+            }
+        }
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let text_clone = text.clone();
+    let clip_ok = match app.run_on_main_thread(move || {
+        let res = chem_clipboard::copy_smiles_text(&text_clone)
+            .map_err(|e| format!("clipboard copy failed: {e}"));
+        let _ = tx.send(res);
+    }) {
+        Ok(()) => rx.recv().ok().is_some_and(|r| r.is_ok()),
+        Err(_) => false,
+    };
+
+    if clip_ok
+        && let Ok(mut engine) = state.engine.lock()
+    {
+        engine.record_os_text_copy();
+    }
+
+    Ok(crate::v04_dto::ChemicalCopyTextResult {
+        ok: true,
+        text: Some(text),
+        error: None,
+    })
+}
+
+#[tauri::command]
+pub fn nmr_predict_shifts(
+    state: State<'_, DesktopState>,
+) -> Result<Option<crate::v04_dto::NmrPredictionReportDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.predict_nmr_shifts())
+}
+
+#[tauri::command]
+pub fn nmr_auto_assign(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<crate::v04_dto::AutoAssignSuggestionDto>, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.auto_assign_nmr())
+}
+
+#[tauri::command(async)]
+pub fn study_open_lab_example(
+    example_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<crate::v04_dto::LabExampleLoadResultDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.open_lab_example(&example_id)
 }

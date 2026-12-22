@@ -1073,12 +1073,6 @@ fn translate_scene(scene: &mut SceneGraph, dx: f64, dy: f64) {
         a.position.x += dx;
         a.position.y += dy;
     }
-    for sup in &mut scene.superatoms {
-        for a in &mut sup.internal_subgraph.atoms {
-            a.position.x += dx;
-            a.position.y += dy;
-        }
-    }
     for tb in &mut scene.text_boxes {
         tb.pos.x += dx;
         tb.pos.y += dy;
@@ -1239,8 +1233,9 @@ fn collect_cdxml_atoms(
         }
         scene.atoms.push(atom);
 
-        if let (Some(formula), Some(frag_el)) = (superatom_formula, nested_frag) {
-            let internal_subgraph = parse_cdxml_superatom_subgraph(frag_el, pos);
+        if let (Some(formula), Some(frag_el)) = (superatom_formula, nested_frag)
+            && let Some(internal_subgraph) = parse_cdxml_superatom_subgraph(frag_el, pos)
+        {
             let sup_id = SuperatomId(*next_superatom);
             *next_superatom += 1;
             scene.superatoms.push(SuperatomGroup {
@@ -1374,10 +1369,14 @@ fn parse_simple_element_h_label(base: &str, element: &str) -> Option<u8> {
     None
 }
 
-/// Parses a nested CDXML `<fragment>` inside a Nickname/Fragment `<n>` into a valid
-/// [`SuperatomSubgraph`], falling back to a single attachment atom when internal coordinates are
-/// absent or empty.
-fn parse_cdxml_superatom_subgraph(frag: &XmlElement, fallback_pos: Point2D) -> SuperatomSubgraph {
+/// Parses a nested CDXML `<fragment>` inside a Nickname/Fragment `<n>` into an anchor-relative
+/// [`SuperatomSubgraph`], returning `None` for multi-attachment linkers (which connect to the
+/// parent graph through more than one distinct internal atom) so the caller keeps them as `*`
+/// with their `label_override` intact.
+fn parse_cdxml_superatom_subgraph(
+    frag: &XmlElement,
+    anchor: Point2D,
+) -> Option<SuperatomSubgraph> {
     let mut atoms: Vec<SceneAtom> = Vec::new();
     let mut id_map: BTreeMap<String, AtomId> = BTreeMap::new();
     let mut ext_conn_ids: BTreeSet<String> = BTreeSet::new();
@@ -1400,7 +1399,9 @@ fn parse_cdxml_superatom_subgraph(frag: &XmlElement, fallback_pos: Point2D) -> S
         let pos = child
             .attr("p")
             .and_then(|p| parse_xy(p).ok())
-            .map_or(fallback_pos, |(x, y_down)| Point2D::new(x, -y_down));
+            .map_or(Point2D::default(), |(x, y_down)| {
+                Point2D::new(x - anchor.x, -y_down - anchor.y)
+            });
         let element = child
             .attr("Element")
             .and_then(|s| s.trim().parse::<u8>().ok())
@@ -1421,16 +1422,16 @@ fn parse_cdxml_superatom_subgraph(frag: &XmlElement, fallback_pos: Point2D) -> S
 
     if atoms.is_empty() {
         let aid = AtomId(1);
-        return SuperatomSubgraph {
-            atoms: vec![SceneAtom::new(aid, "*", fallback_pos.x, fallback_pos.y)],
+        return Some(SuperatomSubgraph {
+            atoms: vec![SceneAtom::new(aid, "*", 0.0, 0.0)],
             bonds: Vec::new(),
             internal_attachment_atom: aid,
-        };
+        });
     }
 
     let mut bonds: Vec<SceneBond> = Vec::new();
     let mut seen_pairs: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
-    let mut internal_attachment: Option<AtomId> = None;
+    let mut attachments: BTreeSet<AtomId> = BTreeSet::new();
     let mut next_bid = 1u64;
 
     for child in &frag.children {
@@ -1442,13 +1443,13 @@ fn parse_cdxml_superatom_subgraph(frag: &XmlElement, fallback_pos: Point2D) -> S
         };
         if ext_conn_ids.contains(b_ref) {
             if let Some(&aid) = id_map.get(e_ref) {
-                internal_attachment.get_or_insert(aid);
+                attachments.insert(aid);
             }
             continue;
         }
         if ext_conn_ids.contains(e_ref) {
             if let Some(&aid) = id_map.get(b_ref) {
-                internal_attachment.get_or_insert(aid);
+                attachments.insert(aid);
             }
             continue;
         }
@@ -1474,12 +1475,15 @@ fn parse_cdxml_superatom_subgraph(frag: &XmlElement, fallback_pos: Point2D) -> S
         next_bid += 1;
     }
 
-    let internal_attachment_atom = internal_attachment.unwrap_or(atoms[0].id);
-    SuperatomSubgraph {
+    if attachments.len() > 1 {
+        return None;
+    }
+    let internal_attachment_atom = attachments.first().copied().unwrap_or(atoms[0].id);
+    Some(SuperatomSubgraph {
         atoms,
         bonds,
         internal_attachment_atom,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

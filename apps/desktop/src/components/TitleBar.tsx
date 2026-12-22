@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CANONICAL_STYLES, getStyleSpec, type StyleSheetId } from "../data/styles";
 import type { CopyProfileId } from "../ipc/client";
 import type { ResolvedTheme, ThemePreference } from "../theme";
@@ -39,6 +39,9 @@ export interface TitleBarProps {
   readonly onToggleAi: () => void;
   readonly updateVersion: string | null;
   readonly onOpenUpdate: () => void;
+  readonly onOpenQuickInsert?: () => void;
+  readonly onOpenExamples?: () => void;
+  readonly onOpenConformer3D?: () => void;
 }
 
 const SHORT_STYLE_CHIP: Record<StyleSheetId, string> = {
@@ -48,6 +51,69 @@ const SHORT_STYLE_CHIP: Record<StyleSheetId, string> = {
   nature_research: "Nature",
   slide_16_9_hd: "Slide 16:9",
 };
+
+const TITLEBAR_RESPONSIVE_STYLE_ID = "bondsmith-titlebar-responsive-styles";
+
+const TITLEBAR_RESPONSIVE_CSS = `
+.titlebar-quick-btn {
+  flex-shrink: 0;
+}
+
+.titlebar-quick-icon {
+  display: none;
+  flex-shrink: 0;
+}
+
+.titlebar-quick-label-short {
+  display: none;
+}
+
+@media (max-width: 1240px) {
+  .titlebar-quick-btn {
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+  .titlebar-quick-label-full {
+    display: none;
+  }
+  .titlebar-quick-label-short {
+    display: inline;
+  }
+  .titlebar-style-prefix {
+    display: none;
+  }
+}
+
+@media (max-width: 1160px) {
+  .titlebar-quick-btn.is-iconify {
+    width: 26px;
+    min-width: 26px;
+    padding: 0;
+    justify-content: center;
+  }
+  .titlebar-quick-btn.is-iconify .titlebar-quick-label,
+  .titlebar-quick-btn.is-iconify .titlebar-quick-label-full,
+  .titlebar-quick-btn.is-iconify .titlebar-quick-label-short {
+    display: none;
+  }
+  .titlebar-quick-btn.is-iconify .titlebar-quick-icon {
+    display: inline-flex;
+  }
+  .titlebar-quick-btn.is-compact-3d {
+    padding: 0 5px;
+    min-width: 26px;
+  }
+}
+`;
+
+function ensureTitleBarResponsiveStyles(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById(TITLEBAR_RESPONSIVE_STYLE_ID)) return;
+  const style = document.createElement("style");
+  style.id = TITLEBAR_RESPONSIVE_STYLE_ID;
+  style.textContent = TITLEBAR_RESPONSIVE_CSS;
+  document.head.appendChild(style);
+}
 
 export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   studyName,
@@ -75,9 +141,16 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   onToggleAi,
   updateVersion,
   onOpenUpdate,
+  onOpenQuickInsert,
+  onOpenExamples,
+  onOpenConformer3D,
 }) => {
   const [openMenu, setOpenMenu] = useState<"none" | "style" | "export">("none");
   const menuHostRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    ensureTitleBarResponsiveStyles();
+  }, []);
 
   useEffect(() => {
     if (openMenu === "none") return;
@@ -146,6 +219,73 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
       </nav>
 
       <div className="titlebar-right" ref={menuHostRef} data-tauri-drag-region>
+        {onOpenQuickInsert && (
+          <button
+            type="button"
+            className="chrome-pill-btn titlebar-quick-btn is-iconify"
+            onClick={onOpenQuickInsert}
+            title="Quick Insert by Name, SMILES, or CAS (⇧⌘N)"
+            aria-label="Quick Insert"
+          >
+            <svg
+              className="titlebar-quick-icon"
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.7"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="8" y1="3" x2="8" y2="13" />
+              <line x1="3" y1="8" x2="13" y2="8" />
+            </svg>
+            <span className="titlebar-quick-label">Insert</span>
+          </button>
+        )}
+        {onOpenExamples && (
+          <button
+            type="button"
+            className="chrome-pill-btn titlebar-quick-btn is-iconify"
+            onClick={onOpenExamples}
+            title="Browse Curated Chemistry Examples"
+            aria-label="Examples"
+          >
+            <svg
+              className="titlebar-quick-icon"
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="2.2" y="2.2" width="4.6" height="4.6" rx="1" />
+              <rect x="9.2" y="2.2" width="4.6" height="4.6" rx="1" />
+              <rect x="2.2" y="9.2" width="4.6" height="4.6" rx="1" />
+              <rect x="9.2" y="9.2" width="4.6" height="4.6" rx="1" />
+            </svg>
+            <span className="titlebar-quick-label-full">Examples</span>
+            <span className="titlebar-quick-label-short">Lab</span>
+          </button>
+        )}
+        {onOpenConformer3D && (activeMode === "draw" || activeMode === "assign") && (
+          <button
+            type="button"
+            className="chrome-pill-btn titlebar-quick-btn is-compact-3d"
+            onClick={onOpenConformer3D}
+            title="Open 3D Conformer Viewer"
+            aria-label="3D Conformer Viewer"
+          >
+            3D
+          </button>
+        )}
+
         {/* Journal Style selector chip + Print Preview Lock inside popover */}
         <div className="titlebar-popover-anchor">
           <button
@@ -156,7 +296,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
             aria-label={`Journal Style: ${SHORT_STYLE_CHIP[activeStyleId]}`}
             aria-expanded={openMenu === "style"}
           >
-            <span>Style: {SHORT_STYLE_CHIP[activeStyleId]}</span>
+            <span>
+              <span className="titlebar-style-prefix">Style: </span>
+              {SHORT_STYLE_CHIP[activeStyleId]}
+            </span>
             {printPreviewLock && <PrintLockIcon size={12} />}
             <span className="caret" aria-hidden="true">▾</span>
           </button>

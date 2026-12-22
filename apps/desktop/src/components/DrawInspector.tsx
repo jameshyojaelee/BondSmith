@@ -9,7 +9,19 @@ import type {
 } from "../ipc/client";
 import { selectionCount, type DrawSelection } from "../canvas/DrawCanvas";
 import { ClearIcon, ExportIcon } from "./Icons";
+import {
+  IsotopeSparkline,
+  type EsiAdduct,
+  type IsotopePatternDto,
+  type PhyschemDescriptorsDto,
+} from "./IsotopeSparkline";
 import { SchemeStylePanel } from "./SchemeStylePanel";
+import {
+  StoichiometryPanel,
+  formatFormulaSubscripts,
+  type StoichRowInputDto,
+  type StoichTableDto,
+} from "./StoichiometryPanel";
 
 export interface DrawInspectorProps {
   readonly properties: CompoundPropertiesDto;
@@ -24,7 +36,7 @@ export interface DrawInspectorProps {
   readonly onClearCanvas: () => void;
   readonly onDeleteSelection: () => void;
   readonly sceneJson: SceneJson | null;
-  readonly onStyle: (patch: StylePatch) => void;
+  readonly onStyle: (patch: StylePatch) => void | boolean | Promise<void | boolean>;
   readonly onShadeRing: (fillHex: string) => void;
   readonly onAlign: (mode: AlignMode) => void;
   readonly onDuplicate: () => void;
@@ -36,6 +48,22 @@ export interface DrawInspectorProps {
   readonly onFocusWarning: (warning: StructureWarningDto) => void;
   readonly onApplyLintFix: (warning: StructureWarningDto) => void;
   readonly onAskAiAboutWarning: (warning?: StructureWarningDto) => void;
+  readonly structureName?: string | null;
+  readonly descriptors?: PhyschemDescriptorsDto | null;
+  readonly isotopePattern?: IsotopePatternDto | null;
+  readonly isotopeAdduct?: EsiAdduct;
+  readonly onChangeIsotopeAdduct?: (adduct: EsiAdduct) => void;
+  readonly onFocusAtoms?: (atomIds: readonly string[]) => void;
+  readonly stoichTable?: StoichTableDto | null;
+  readonly onStoichChange?: (
+    rows: StoichRowInputDto[],
+    scaleMmol: number,
+    isolatedMg: number | null,
+  ) => void;
+  readonly stoichModalOpen?: boolean;
+  readonly onStoichModalOpenChange?: (open: boolean) => void;
+  readonly onOpenConformer3D?: () => void;
+  readonly onOpenQuickInsert?: () => void;
 }
 
 /** Human-readable selection count: shows atoms (without double-counting bonds) or scheme object count. */
@@ -78,11 +106,35 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
   onFocusWarning,
   onApplyLintFix,
   onAskAiAboutWarning,
+  structureName,
+  descriptors,
+  isotopePattern,
+  isotopeAdduct,
+  onChangeIsotopeAdduct,
+  onFocusAtoms,
+  stoichTable,
+  onStoichChange,
+  stoichModalOpen,
+  onStoichModalOpenChange,
+  onOpenConformer3D,
+  onOpenQuickInsert,
 }) => {
   const [smilesDraft, setSmilesDraft] = useState<string>("");
   const [replaceOnSmiles, setReplaceOnSmiles] = useState<boolean>(false);
   const [propsExpanded, setPropsExpanded] = useState<boolean>(false);
   const [copyMenuOpen, setCopyMenuOpen] = useState<boolean>(false);
+  const [medChemExpanded, setMedChemExpanded] = useState<boolean>(false);
+  const [localAdduct, setLocalAdduct] = useState<EsiAdduct>("M+H");
+  const [stoichExpandedOverride, setStoichExpandedOverride] = useState<boolean | null>(null);
+  const [localStoichModalOpen, setLocalStoichModalOpen] = useState<boolean>(false);
+
+  const effectiveStoichModalOpen = stoichModalOpen ?? localStoichModalOpen;
+  const setEffectiveStoichModalOpen = (nextOpen: boolean): void => {
+    if (stoichModalOpen === undefined) {
+      setLocalStoichModalOpen(nextOpen);
+    }
+    onStoichModalOpenChange?.(nextOpen);
+  };
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>): void => {
     e.preventDefault();
@@ -99,6 +151,20 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
   const selCount = selectionCount(selection);
   const hasSelection = selCount > 0;
   const rdkitPending = !properties.rdkit_ready && !noAtoms;
+  const resolvedStructureName = (structureName ?? descriptors?.iupac_name ?? null)?.trim() || null;
+  const showMedChemSection =
+    descriptors !== undefined || isotopePattern !== undefined || onChangeIsotopeAdduct !== undefined;
+  const activeAdduct: EsiAdduct = isotopeAdduct ?? localAdduct;
+  const handleChangeAdduct = (next: EsiAdduct): void => {
+    setLocalAdduct(next);
+    onChangeIsotopeAdduct?.(next);
+  };
+  const stoichRows = stoichTable?.rows ?? [];
+  const hasMultiComponentReaction = Boolean(
+    stoichTable && (stoichTable.has_reaction_arrow || stoichRows.length >= 2),
+  );
+  const showStoichSection = stoichTable !== undefined || onStoichChange !== undefined;
+  const stoichExpanded = stoichExpandedOverride ?? hasMultiComponentReaction;
 
   const activeCopyLabel =
     activeCopyProfile === "ms_office_svg_first"
@@ -125,15 +191,28 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
       <section className="inspector-section">
         <div className="inspector-section-head">
           <div className="panel-section-title">Properties · {properties.label}</div>
-          {hasSelection && !noAtoms && (
-            <button
-              type="button"
-              className="mini-link-btn"
-              onClick={() => setPropsExpanded((v) => !v)}
-            >
-              {propsExpanded ? "Collapse" : "Details"}
-            </button>
-          )}
+          <div className="inspector-head-actions">
+            {onOpenConformer3D && (
+              <button
+                type="button"
+                className="mini-link-btn"
+                onClick={onOpenConformer3D}
+                disabled={noAtoms}
+                title="Open 3D Conformer Viewer"
+              >
+                3D View
+              </button>
+            )}
+            {hasSelection && !noAtoms && (
+              <button
+                type="button"
+                className="mini-link-btn"
+                onClick={() => setPropsExpanded((v) => !v)}
+              >
+                {propsExpanded ? "Collapse" : "Details"}
+              </button>
+            )}
+          </div>
         </div>
         {noAtoms ? (
           <p className="inspector-caption">
@@ -142,15 +221,30 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
               : <>Empty canvas. Pick <strong>Benzene</strong> (J) and click anywhere, or drag with <strong>Bond</strong> (X).</>}
           </p>
         ) : hasSelection && !propsExpanded ? (
-          <div className="prop-summary-line mono">
-            <strong>{properties.formula}</strong> · MW {properties.ciaaw_mw.toFixed(2)} · [M+H]⁺ {properties.esi_m_plus_h.toFixed(4)}
-          </div>
+          <>
+            <div className="prop-summary-line mono">
+              <strong>{properties.formula}</strong> · MW {properties.ciaaw_mw.toFixed(2)} · [M+H]⁺ {properties.esi_m_plus_h.toFixed(4)}
+            </div>
+            {resolvedStructureName && (
+              <div className="prop-structure-name" title={resolvedStructureName}>
+                {resolvedStructureName}
+              </div>
+            )}
+          </>
         ) : (
           <dl className="prop-grid">
             <dt>Formula</dt>
             <dd className="mono emphasis">{properties.formula}</dd>
             <dt>CIAAW 2021 MW</dt>
             <dd className="mono">{properties.ciaaw_mw.toFixed(3)}</dd>
+            {resolvedStructureName && (
+              <>
+                <dt>Name</dt>
+                <dd className="prop-name-dd" title={resolvedStructureName}>
+                  {resolvedStructureName}
+                </dd>
+              </>
+            )}
             <dt>CODATA Exact Mass</dt>
             <dd className="mono">{properties.codata_exact_mass.toFixed(6)}</dd>
             <dt>[M + H]⁺</dt>
@@ -188,6 +282,153 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
           </button>
         </div>
       </section>
+
+      {showMedChemSection && (
+        <section className="inspector-section" aria-label="Med-Chem scorecard and ESI isotope pattern">
+          <button
+            type="button"
+            className="inspector-collapse-toggle"
+            aria-expanded={medChemExpanded}
+            onClick={() => setMedChemExpanded((v) => !v)}
+          >
+            <span className="panel-section-title" style={{ marginBottom: 0 }}>
+              Med-Chem &amp; Isotope
+            </span>
+            <span className="inspector-collapse-meta">
+              {!medChemExpanded && descriptors && !noAtoms && (
+                <>
+                  <span className={`inspector-status-chip ${descriptors.lipinski_pass ? "is-ok" : "is-warn"}`}>
+                    {descriptors.lipinski_pass ? "Ro5 ✓" : `Ro5 · ${descriptors.lipinski_violations}`}
+                  </span>
+                  <span className="inspector-status-chip">QED {descriptors.qed.toFixed(2)}</span>
+                </>
+              )}
+              <span className="mini-link-btn">{medChemExpanded ? "Hide" : "Show"}</span>
+            </span>
+          </button>
+          {medChemExpanded && (
+            <div className="inspector-collapse-body">
+              <IsotopeSparkline
+                descriptors={descriptors ?? null}
+                isotopePattern={isotopePattern ?? null}
+                activeAdduct={activeAdduct}
+                onChangeAdduct={handleChangeAdduct}
+                onFocusAtoms={onFocusAtoms}
+                iupacName={resolvedStructureName}
+                empty={noAtoms}
+                embedded
+              />
+            </div>
+          )}
+        </section>
+      )}
+
+      {showStoichSection && (
+        <section className="inspector-section" aria-label="Reaction stoichiometry">
+          <div className="inspector-section-head" style={{ marginBottom: 0 }}>
+            <button
+              type="button"
+              className="inspector-collapse-toggle"
+              style={{ flex: 1, minWidth: 0 }}
+              aria-expanded={stoichExpanded}
+              onClick={() => setStoichExpandedOverride(!stoichExpanded)}
+            >
+              <span className="panel-section-title" style={{ marginBottom: 0 }}>
+                Stoichiometry{stoichRows.length > 0 ? ` (${stoichRows.length})` : ""}
+              </span>
+            </button>
+            <div className="inspector-head-actions">
+              <button
+                type="button"
+                className="mini-link-btn"
+                onClick={() => setEffectiveStoichModalOpen(true)}
+                title="Open interactive Reaction Stoichiometry table"
+              >
+                Table
+              </button>
+              <button
+                type="button"
+                className="mini-link-btn"
+                aria-expanded={stoichExpanded}
+                onClick={() => setStoichExpandedOverride(!stoichExpanded)}
+              >
+                {stoichExpanded ? "Hide" : "Show"}
+              </button>
+            </div>
+          </div>
+          {stoichExpanded && (
+            <div className="stoich-mini-body">
+              {stoichTable && stoichRows.length > 0 ? (
+                <>
+                  <div className="stoich-mini-stats mono">
+                    <span>Scale {stoichTable.scale_mmol.toFixed(2)} mmol</span>
+                    {stoichTable.yield_pct !== null ? (
+                      <span>Yield {stoichTable.yield_pct.toFixed(1)}%</span>
+                    ) : stoichTable.theoretical_yield_mg !== null ? (
+                      <span>Theo {stoichTable.theoretical_yield_mg.toFixed(1)} mg</span>
+                    ) : null}
+                  </div>
+                  <div className="stoich-mini-rows">
+                    {stoichRows.slice(0, 4).map((row) => (
+                      <div key={row.id} className="stoich-mini-row">
+                        <span className="stoich-mini-row-left">
+                          <span
+                            className={`stoich-role-dot ${
+                              row.is_limiting
+                                ? "is-limiting"
+                                : row.role === "product"
+                                  ? "is-product"
+                                  : row.role === "reactant"
+                                    ? "is-reactant"
+                                    : ""
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="stoich-mini-name" title={row.name || row.formula}>
+                            {row.name || formatFormulaSubscripts(row.formula) || row.role}
+                          </span>
+                        </span>
+                        <span className="stoich-mini-val mono">
+                          {row.equivalents.toFixed(2)} eq ·{" "}
+                          {row.mass_mg > 0 ? `${row.mass_mg.toFixed(1)} mg` : `${row.mmol.toFixed(2)} mmol`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  {stoichRows.length > 4 && (
+                    <span className="inspector-caption" style={{ marginTop: 0 }}>
+                      +{stoichRows.length - 4} more component{stoichRows.length - 4 === 1 ? "" : "s"}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <p className="inspector-caption" style={{ marginTop: 0 }}>
+                  Draw reactants and a reaction arrow, or open the table to add reagents and compute equivalents.
+                </p>
+              )}
+              <button
+                type="button"
+                className="secondary-btn wide"
+                onClick={() => setEffectiveStoichModalOpen(true)}
+              >
+                Open Stoichiometry Table…
+              </button>
+            </div>
+          )}
+          {effectiveStoichModalOpen && (
+            <StoichiometryPanel
+              open={effectiveStoichModalOpen}
+              onClose={() => setEffectiveStoichModalOpen(false)}
+              table={stoichTable ?? null}
+              onRecompute={(rows, scaleMmol, isolatedMg) =>
+                onStoichChange?.([...rows], scaleMmol, isolatedMg)
+              }
+              subtitle={properties.label}
+              variant="modal"
+            />
+          )}
+        </section>
+      )}
 
       <section
         ref={structureCheckRef}
@@ -359,7 +600,19 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
       </section>
 
       <section className="inspector-section">
-        <div className="panel-section-title">Insert SMILES → CoordGen 2D</div>
+        <div className="inspector-section-head">
+          <div className="panel-section-title">Insert SMILES → CoordGen 2D</div>
+          {onOpenQuickInsert && (
+            <button
+              type="button"
+              className="mini-link-btn"
+              onClick={onOpenQuickInsert}
+              title="Quick Insert by Name, SMILES, or CAS (⇧⌘N)"
+            >
+              Quick Insert…
+            </button>
+          )}
+        </div>
         <form onSubmit={handleSubmit} className="smiles-form">
           <input
             ref={smilesInputRef}

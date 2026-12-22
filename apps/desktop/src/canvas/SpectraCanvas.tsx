@@ -19,6 +19,28 @@ import { attachSpectraTrackpadNormalizer } from "./trackpad";
 
 export type ActiveSpectraHud = "none" | "phase" | "baseline";
 
+export type SpectraStackMode = "single" | "overlay" | "stacked";
+
+export interface SpectraOverlayTrace {
+  readonly id: string;
+  readonly label: string;
+  readonly color: string;
+  readonly visible: boolean;
+  readonly ppmPoints: readonly number[];
+  readonly intensities: readonly number[];
+  readonly offsetY?: number;
+}
+
+export interface PredictedShiftMarker {
+  readonly atomId: string;
+  readonly label: string;
+  readonly shiftPpm: number;
+  readonly nucleus: "1H" | "13C";
+  readonly multiplicity?: string;
+  readonly confidence?: number;
+  readonly assignedMultipletId?: string | null;
+}
+
 export interface SpectraState {
   readonly ppmLeft: number;
   readonly ppmRight: number;
@@ -70,6 +92,7 @@ export interface SpectraCanvasProps {
   readonly onFullSpectrum: () => void;
   readonly onPickBrukerFolder: () => void;
   readonly onPickBrukerFile: () => void;
+  readonly onOpenMultiVendorFile?: () => void;
   readonly onTelemetry?: (telemetry: SchedulerTelemetry) => void;
   readonly onRustFrameTiming?: (ipcMs: number, byteLength: number) => void;
   readonly onCursorPpm?: (ppm: number | null) => void;
@@ -80,6 +103,24 @@ export interface SpectraCanvasProps {
   readonly assignedMultipletIds?: ReadonlySet<string>;
   readonly onSelectMultiplet?: (multipletId: string) => void;
   readonly onHoverMultiplet?: (multipletId: string | null) => void;
+  /** Multi-spectrum display mode (`"single"` default). */
+  readonly stackMode?: "single" | "overlay" | "stacked";
+  /** Visibility toggle for the primary spectrum in `"overlay"` / `"stacked"` modes (default `true`). */
+  readonly primaryVisible?: boolean;
+  /** Inter-trace vertical lane spacing percentage (0–100, default `35`) in `"stacked"` mode. */
+  readonly stackSpacingPct?: number;
+  /** Additional comparison traces rendered in `"overlay"` or `"stacked"` mode. */
+  readonly overlayTraces?: readonly SpectraOverlayTrace[];
+  /** Toggle for the archival predicted shift stick + Lorentzian ghost track. */
+  readonly showPredictedShifts?: boolean;
+  /** Predicted ¹H / ¹³C chemical shift markers for the active structure. */
+  readonly predictedShifts?: readonly PredictedShiftMarker[];
+  /** Atom currently highlighted on the companion structure canvas. */
+  readonly highlightedAtomId?: string | null;
+  /** Fires when the pointer hovers or leaves a predicted shift stick. */
+  readonly onHoverPredictedAtom?: (atomId: string | null) => void;
+  /** Fires when the user clicks a predicted shift stick. */
+  readonly onClickPredictedShift?: (atomId: string, shiftPpm: number) => void;
 }
 
 const PAD_LEFT = 18;
@@ -121,6 +162,167 @@ interface IntegralBadgeBox {
   readonly currentH: number;
 }
 
+interface PredictedStickHit {
+  readonly atomId: string;
+  readonly label: string;
+  readonly shiftPpm: number;
+  readonly nucleus: "1H" | "13C";
+  readonly multiplicity?: string;
+  readonly confidence?: number;
+  readonly assignedMultipletId?: string | null;
+  readonly x: number;
+  readonly yTop: number;
+  readonly yBase: number;
+}
+
+interface TraceAmplitudeStats {
+  readonly maxAbs: number;
+  readonly hasNegative: boolean;
+}
+
+const traceStatsCache = new WeakMap<readonly number[], TraceAmplitudeStats>();
+
+function computeTraceAmplitudeStats(intensities: readonly number[]): TraceAmplitudeStats {
+  const cached = traceStatsCache.get(intensities);
+  if (cached) return cached;
+  let maxPos = 0;
+  let minNeg = 0;
+  for (let i = 0; i < intensities.length; i++) {
+    const v = intensities[i];
+    if (v === undefined || !Number.isFinite(v)) continue;
+    if (v > maxPos) maxPos = v;
+    if (v < minNeg) minNeg = v;
+  }
+  const maxAbs = Math.max(1e-6, maxPos, Math.abs(minNeg));
+  const hasNegative = minNeg < -0.25 * Math.max(1e-6, maxPos);
+  const stats: TraceAmplitudeStats = { maxAbs, hasNegative };
+  traceStatsCache.set(intensities, stats);
+  return stats;
+}
+
+function resolveSpectrumNucleus(nucleus?: string | null): "1H" | "13C" | null {
+  if (isProtonSpectrum(nucleus)) return "1H";
+  if (!nucleus) return null;
+  const norm = nucleus
+    .replace(/¹/g, "1")
+    .replace(/²/g, "2")
+    .replace(/³/g, "3")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+  if (norm === "13C" || norm === "C13" || norm === "C" || norm.includes("13C") || norm.includes("DEPT")) {
+    return "13C";
+  }
+  return null;
+}
+
+function truncateLabel(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function activeSpectrumLabel(state: SpectraState): string {
+  if (state.loadedFolder) {
+    const parts = state.loadedFolder.split(/[\\/]+/).filter(Boolean);
+    const leaf = parts[parts.length - 1];
+    if (leaf) return truncateLabel(leaf, 20);
+  }
+  return truncateLabel(`${state.nucleus || "1H"} Active`, 20);
+}
+
+function traceRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r = Math.min(radius, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function detectMonotonicOrder(arr: readonly number[], len: number): "desc" | "asc" | "none" {
+  if (len < 2) return "none";
+  const first = arr[0]!;
+  const last = arr[len - 1]!;
+  if (!Number.isFinite(first) || !Number.isFinite(last) || first === last) return "none";
+  const desc = first > last;
+  const step = Math.max(1, Math.floor(len / 8));
+  let prev = first;
+  for (let i = step; i < len; i += step) {
+    const cur = arr[i]!;
+    if (!Number.isFinite(cur)) return "none";
+    if (desc ? cur > prev : cur < prev) return "none";
+    prev = cur;
+  }
+  return desc ? "desc" : "asc";
+}
+
+function binarySearchDescendingRange(
+  ppmPoints: readonly number[],
+  len: number,
+  ppmL: number,
+  ppmR: number,
+): { start: number; end: number } {
+  let lo = 0;
+  let hi = len - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ppmPoints[mid]! > ppmL) lo = mid + 1;
+    else hi = mid;
+  }
+  const start = Math.max(0, lo - 1);
+
+  lo = start;
+  hi = len - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (ppmPoints[mid]! >= ppmR) lo = mid;
+    else hi = mid - 1;
+  }
+  const end = Math.min(len - 1, lo + 1);
+  return { start, end };
+}
+
+function binarySearchAscendingRange(
+  ppmPoints: readonly number[],
+  len: number,
+  ppmL: number,
+  ppmR: number,
+): { start: number; end: number } {
+  let lo = 0;
+  let hi = len - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ppmPoints[mid]! < ppmR) lo = mid + 1;
+    else hi = mid;
+  }
+  const start = Math.max(0, lo - 1);
+
+  lo = start;
+  hi = len - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (ppmPoints[mid]! <= ppmL) lo = mid;
+    else hi = mid - 1;
+  }
+  const end = Math.min(len - 1, lo + 1);
+  return { start, end };
+}
+
+function resolveTraceOffsetPx(offsetY: number | undefined, refHeight: number): number {
+  if (offsetY === undefined || !Number.isFinite(offsetY) || offsetY === 0) return 0;
+  return Math.abs(offsetY) <= 2 ? offsetY * refHeight : offsetY;
+}
+
 export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   state,
   multiplets,
@@ -139,6 +341,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onFullSpectrum,
   onPickBrukerFolder,
   onPickBrukerFile,
+  onOpenMultiVendorFile,
   onTelemetry,
   onRustFrameTiming,
   onCursorPpm,
@@ -148,6 +351,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   assignedMultipletIds,
   onSelectMultiplet,
   onHoverMultiplet,
+  stackMode = "single",
+  primaryVisible = true,
+  stackSpacingPct = 35,
+  overlayTraces,
+  showPredictedShifts = false,
+  predictedShifts,
+  highlightedAtomId = null,
+  onHoverPredictedAtom,
+  onClickPredictedShift,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -166,6 +378,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const layer0CanvasRef = useRef<HTMLCanvasElement | null>(null);
   const layer0DirtyRef = useRef<boolean>(true);
   const integralBoxesRef = useRef<IntegralBadgeBox[]>([]);
+  const predictedStickHitsRef = useRef<PredictedStickHit[]>([]);
+  const ghostBoundsRef = useRef<{ top: number; bottom: number; active: boolean }>({
+    top: 0,
+    bottom: 0,
+    active: false,
+  });
+  const hoveredPredictedAtomRef = useRef<string | null>(null);
 
   const schedulerRef = useRef<DemandScheduler | null>(null);
 
@@ -185,6 +404,20 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   highlightedMultipletsRef.current = highlightedMultipletIds;
   const assignedMultipletsRef = useRef<ReadonlySet<string> | undefined>(assignedMultipletIds);
   assignedMultipletsRef.current = assignedMultipletIds;
+  const stackModeRef = useRef<SpectraStackMode>(stackMode);
+  stackModeRef.current = stackMode;
+  const primaryVisibleRef = useRef<boolean>(primaryVisible);
+  primaryVisibleRef.current = primaryVisible;
+  const stackSpacingPctRef = useRef<number>(stackSpacingPct);
+  stackSpacingPctRef.current = stackSpacingPct;
+  const overlayTracesRef = useRef<readonly SpectraOverlayTrace[] | undefined>(overlayTraces);
+  overlayTracesRef.current = overlayTraces;
+  const showPredictedShiftsRef = useRef<boolean>(showPredictedShifts);
+  showPredictedShiftsRef.current = showPredictedShifts;
+  const predictedShiftsRef = useRef<readonly PredictedShiftMarker[] | undefined>(predictedShifts);
+  predictedShiftsRef.current = predictedShifts;
+  const highlightedAtomIdRef = useRef<string | null>(highlightedAtomId);
+  highlightedAtomIdRef.current = highlightedAtomId;
 
   const envelopeRef = useRef<DecodedNmrEnvelope | null>(null);
   const cursorPxRef = useRef<{ x: number; y: number } | null>(null);
@@ -221,6 +454,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onCursorPpm,
     onSelectMultiplet,
     onHoverMultiplet,
+    onHoverPredictedAtom,
+    onClickPredictedShift,
   });
   callbacksRef.current = {
     onUpdateState,
@@ -234,6 +469,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onCursorPpm,
     onSelectMultiplet,
     onHoverMultiplet,
+    onHoverPredictedAtom,
+    onClickPredictedShift,
   };
 
   const requestBinaryFrame = useRef<() => void>(() => {});
@@ -337,13 +574,25 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     state.integrateActive,
     state.activeHud,
     state.nucleus,
+    state.loadedFolder,
     printPreviewLock,
     theme,
     multiplets,
     armedMultipletId,
     highlightedMultipletIds,
     assignedMultipletIds,
+    stackMode,
+    primaryVisible,
+    stackSpacingPct,
+    overlayTraces,
+    showPredictedShifts,
+    predictedShifts,
   ]);
+
+  // Structure-to-spectrum predicted shift highlighting renders in Layer 1 without re-rasterizing Layer 0.
+  useEffect(() => {
+    schedulerRef.current?.markDirty();
+  }, [highlightedAtomId]);
 
   useEffect(() => {
     const finishSliders = (): void => {
@@ -394,8 +643,154 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       return PAD_LEFT + frac * plotW;
     };
 
+    // Reusable scratch buffers for zero-GC pixel-column min-max overlay decimation
+    let bucketMin = new Float32Array(0);
+    let bucketMax = new Float32Array(0);
+    let bucketHas = new Uint8Array(0);
+
+    const drawOverlayTrace = (
+      ctx: CanvasRenderingContext2D,
+      trace: SpectraOverlayTrace,
+      ppmL: number,
+      ppmR: number,
+      plotW: number,
+      baseY: number,
+      yRangePx: number,
+      alpha: number,
+      lineWidth: number,
+    ): void => {
+      const len = Math.min(trace.ppmPoints.length, trace.intensities.length);
+      if (len === 0) return;
+      const span = Math.max(MIN_BOX_ZOOM_SPAN_PPM, ppmL - ppmR);
+      const stats = computeTraceAmplitudeStats(trace.intensities);
+      const yPxPerUnit = yRangePx / stats.maxAbs;
+
+      const order = detectMonotonicOrder(trace.ppmPoints, len);
+      let startIdx = 0;
+      let endIdx = len - 1;
+      if (order === "desc") {
+        const range = binarySearchDescendingRange(trace.ppmPoints, len, ppmL, ppmR);
+        startIdx = range.start;
+        endIdx = range.end;
+      } else if (order === "asc") {
+        const range = binarySearchAscendingRange(trace.ppmPoints, len, ppmL, ppmR);
+        startIdx = range.start;
+        endIdx = range.end;
+      }
+
+      const visibleCount = endIdx - startIdx + 1;
+      if (visibleCount <= 0) return;
+
+      ctx.save();
+      ctx.strokeStyle = trace.color;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = lineWidth;
+      ctx.lineJoin = "bevel";
+      ctx.beginPath();
+
+      const nCols = Math.max(1, Math.ceil(plotW));
+      if (order !== "none" && visibleCount > nCols * 2.5) {
+        if (bucketMin.length < nCols) {
+          bucketMin = new Float32Array(nCols);
+          bucketMax = new Float32Array(nCols);
+          bucketHas = new Uint8Array(nCols);
+        }
+        bucketHas.fill(0, 0, nCols);
+
+        for (let i = startIdx; i <= endIdx; i++) {
+          const ppm = trace.ppmPoints[i]!;
+          const val = trace.intensities[i]!;
+          if (!Number.isFinite(ppm) || !Number.isFinite(val)) continue;
+          const col = Math.floor(((ppmL - ppm) / span) * nCols);
+          if (col < 0 || col >= nCols) continue;
+          if (bucketHas[col] === 0) {
+            bucketHas[col] = 1;
+            bucketMin[col] = val;
+            bucketMax[col] = val;
+          } else {
+            if (val < bucketMin[col]!) bucketMin[col] = val;
+            if (val > bucketMax[col]!) bucketMax[col] = val;
+          }
+        }
+
+        let started = false;
+        for (let col = 0; col < nCols; col++) {
+          if (bucketHas[col] === 0) continue;
+          const x = PAD_LEFT + col + 0.5;
+          const yLow = baseY - bucketMin[col]! * yPxPerUnit;
+          const yHigh = baseY - bucketMax[col]! * yPxPerUnit;
+          if (!started) {
+            ctx.moveTo(x, yLow);
+            ctx.lineTo(x, yHigh);
+            started = true;
+          } else {
+            ctx.lineTo(x, yLow);
+            ctx.lineTo(x, yHigh);
+          }
+        }
+      } else {
+        let started = false;
+        for (let i = startIdx; i <= endIdx; i++) {
+          const ppm = trace.ppmPoints[i]!;
+          const val = trace.intensities[i]!;
+          if (!Number.isFinite(ppm) || !Number.isFinite(val)) {
+            started = false;
+            continue;
+          }
+          const x = PAD_LEFT + ((ppmL - ppm) / span) * plotW;
+          const y = baseY - val * yPxPerUnit;
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+      }
+
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    const drawActiveEnvelope = (
+      ctx: CanvasRenderingContext2D,
+      env: DecodedNmrEnvelope,
+      plotW: number,
+      baseY: number,
+      yRangePx: number,
+      isPrint: boolean,
+      traceColor: string,
+    ): void => {
+      const bins = env.minMaxBins;
+      const n = env.numBins;
+      if (n <= 0) return;
+      const maxAbs = Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin));
+      const yPxPerUnit = yRangePx / maxAbs;
+
+      ctx.strokeStyle = isPrint ? "#000000" : traceColor;
+      ctx.lineWidth = isPrint ? 0.9 : 1.15;
+      ctx.lineJoin = "bevel";
+      ctx.beginPath();
+
+      for (let i = 0; i < n; i++) {
+        const x = PAD_LEFT + (i / Math.max(1, n - 1)) * plotW;
+        const vMin = bins[i * 2]!;
+        const vMax = bins[i * 2 + 1]!;
+        const yLow = baseY - vMin * yPxPerUnit;
+        const yHigh = baseY - vMax * yPxPerUnit;
+        if (i === 0) {
+          ctx.moveTo(x, yLow);
+          ctx.lineTo(x, yHigh);
+        } else {
+          ctx.lineTo(x, yLow);
+          ctx.lineTo(x, yHigh);
+        }
+      }
+      ctx.stroke();
+    };
+
     // ---------------------------------------------------------------------------------------
-    // Layer 0: Offscreen NMR grid + trace + multiplet bands + peak ticks + integral curves
+    // Layer 0: Offscreen NMR grid + trace(s) + multiplet bands + integral curves + ghost track
     // ---------------------------------------------------------------------------------------
     const rasterizeLayer0 = (cssW: number, cssH: number, dpr: number, padTop: number, padBottom: number): void => {
       const targetW = Math.max(1, Math.round(cssW * dpr));
@@ -409,12 +804,59 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       const s = stateRef.current;
       const isPrint = printLockRef.current;
-      const pal = canvasPalette(themeRef.current);
+      const resolvedTheme = themeRef.current;
+      const pal = canvasPalette(resolvedTheme);
       const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
-      const plotH = Math.max(1, cssH - padTop - padBottom);
+      const axisY = cssH - padBottom;
+      const plotH = Math.max(1, axisY - padTop);
       const env = envelopeRef.current;
       const hasNegativePeaks = env ? env.yMin < -0.25 * Math.max(1e-6, env.yMax) : false;
-      const baselineY = padTop + plotH * (hasNegativePeaks ? 0.56 : 0.84);
+
+      const currentNucleus = resolveSpectrumNucleus(s.nucleus);
+      const matchingPredicted =
+        showPredictedShiftsRef.current && currentNucleus && predictedShiftsRef.current
+          ? predictedShiftsRef.current.filter(
+              (m) => m.nucleus === currentNucleus && Number.isFinite(m.shiftPpm),
+            )
+          : [];
+      const hasPredictedTrack = matchingPredicted.length > 0;
+      const ghostTrackH = hasPredictedTrack
+        ? Math.max(36, Math.min(116, Math.round(plotH * 0.22)))
+        : 0;
+      const ghostTopY = axisY - ghostTrackH;
+      const ghostBaseY = axisY - 4;
+      ghostBoundsRef.current = { top: ghostTopY, bottom: axisY, active: hasPredictedTrack };
+      if (!hasPredictedTrack && hoveredPredictedAtomRef.current !== null) {
+        hoveredPredictedAtomRef.current = null;
+      }
+
+      const expPlotBottom = hasPredictedTrack ? ghostTopY - 4 : axisY;
+      const expPlotH = Math.max(40, expPlotBottom - padTop);
+
+      const mode = stackModeRef.current;
+      const showPrimary = mode === "single" ? true : primaryVisibleRef.current;
+      const rawOverlays = overlayTracesRef.current ?? [];
+      const visibleOverlays =
+        mode === "single"
+          ? []
+          : rawOverlays.filter(
+              (t) => t.visible && t.ppmPoints.length > 0 && t.intensities.length > 0,
+            );
+      const isStacked = mode === "stacked" && visibleOverlays.length > 0;
+      const isOverlay = mode === "overlay" && visibleOverlays.length > 0;
+
+      const mults = multipletsRef.current;
+      const laneCount = isStacked ? Math.max(1, (showPrimary ? 1 : 0) + visibleOverlays.length) : 1;
+      const spacingNorm = Math.max(0, Math.min(100, stackSpacingPctRef.current)) / 100;
+      const lanesTop = isStacked ? padTop + (mults.length > 0 && !isPrint ? 28 : 6) : padTop;
+      const lanesAreaH = isStacked ? Math.max(1, expPlotBottom - lanesTop) : expPlotH;
+      const stackStepPx = isStacked && laneCount > 1 ? spacingNorm * (lanesAreaH / laneCount) : 0;
+      const laneH = isStacked
+        ? Math.max(24, lanesAreaH - (laneCount - 1) * stackStepPx)
+        : expPlotH;
+      const activeBaselineY = isStacked
+        ? expPlotBottom - laneH * (hasNegativePeaks ? 0.44 : 0.14)
+        : padTop + expPlotH * (hasNegativePeaks ? 0.56 : 0.84);
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -444,35 +886,34 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(x, padTop);
-          ctx.lineTo(x, cssH - padBottom);
+          ctx.lineTo(x, axisY);
           ctx.stroke();
         }
 
         ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(x, cssH - padBottom);
-        ctx.lineTo(x, cssH - padBottom + 5);
+        ctx.moveTo(x, axisY);
+        ctx.lineTo(x, axisY + 5);
         ctx.stroke();
 
         ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
         const decimals = niceStep < 0.001 ? 4 : niceStep < 0.01 ? 3 : niceStep < 0.1 ? 2 : niceStep < 1 ? 1 : 0;
-        ctx.fillText(tick.toFixed(decimals), x, cssH - padBottom + 8);
+        ctx.fillText(tick.toFixed(decimals), x, axisY + 8);
       }
 
       ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(PAD_LEFT, cssH - padBottom);
-      ctx.lineTo(cssW - PAD_RIGHT, cssH - padBottom);
+      ctx.moveTo(PAD_LEFT, axisY);
+      ctx.lineTo(cssW - PAD_RIGHT, axisY);
       ctx.stroke();
 
       ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
       ctx.textAlign = "right";
-      ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, cssH - padBottom + 22);
+      ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, axisY + 22);
 
       // Draw multiplet bands, peak ticks, brackets & integral step curves with greedy horizontal de-overlapping
-      const mults = multipletsRef.current;
       const isProton = isProtonSpectrum(s.nucleus);
       const boxes: IntegralBadgeBox[] = [];
       if (mults.length > 0 && !isPrint) {
@@ -509,7 +950,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             : isAssigned
               ? "rgba(16, 185, 129, 0.14)"
               : pal.selectionFaint;
-          ctx.fillRect(xMin, padTop, bandW, plotH);
+          ctx.fillRect(xMin, padTop, bandW, expPlotH);
 
           // Greedy horizontal de-overlapping for top δ shift labels (up to 3 staggered rows)
           const ppmText = `${m.ppm_center.toFixed(2)}`;
@@ -554,8 +995,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
           // Sigmoid-like integral step curve over the multiplet region (1H only)
           const stepHVal = rawNormH ?? 1.0;
-          const stepBaseY = Math.min(cssH - padBottom - 10, baselineY + 8);
-          const stepH = Math.min(28, Math.max(8, stepHVal * 7));
+          const stepBaseY = Math.min(expPlotBottom - 10, activeBaselineY + 8);
+          const stepMaxH = isStacked ? Math.min(22, Math.max(8, laneH * 0.34)) : 28;
+          const stepH = Math.min(stepMaxH, Math.max(8, stepHVal * 7));
           ctx.strokeStyle = isArmed || isHl ? pal.selection : "#0f766e";
           ctx.lineWidth = 1.25;
           ctx.beginPath();
@@ -570,8 +1012,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           );
           ctx.stroke();
 
-          // Multiplet bracket & clickable H-count badge just above the ppm axis (2-row greedy de-overlap)
-          const bracketY = cssH - padBottom - 16;
+          // Multiplet bracket & clickable H-count badge just above the experimental bottom edge (2-row greedy de-overlap)
+          const bracketY = expPlotBottom - 16;
           ctx.strokeStyle = isArmed || isHl ? pal.selection : "#0f766e";
           ctx.lineWidth = 1.2;
           ctx.beginPath();
@@ -619,52 +1061,416 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.lineWidth = 1.25;
           ctx.beginPath();
           ctx.moveTo(pivotX, padTop);
-          ctx.lineTo(pivotX, cssH - padBottom);
+          ctx.lineTo(pivotX, expPlotBottom);
           ctx.stroke();
           ctx.restore();
         }
       }
 
-      if (env && env.numBins > 0) {
-        const bins = env.minMaxBins;
-        const n = env.numBins;
-        const maxAbs = Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin));
-        const yPxPerUnit = ((plotH * (hasNegativePeaks ? 0.42 : 0.72)) / maxAbs) * s.yScale;
+      // Render experimental spectrum trace(s): single, overlay, or vertically stacked lanes
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(PAD_LEFT, padTop, plotW, expPlotH);
+      ctx.clip();
+
+      if (isStacked) {
+        const guideStroke = isPrint
+          ? "rgba(0, 0, 0, 0.2)"
+          : resolvedTheme === "dark"
+            ? "rgba(236, 238, 242, 0.14)"
+            : "rgba(17, 18, 20, 0.12)";
+        const labelBackdrop = isPrint
+          ? "rgba(255, 255, 255, 0.88)"
+          : resolvedTheme === "dark"
+            ? "rgba(12, 13, 16, 0.82)"
+            : "rgba(255, 255, 255, 0.88)";
+
+        const drawLaneBaselineAndLabel = (
+          laneTopY: number,
+          laneBaseY: number,
+          label: string,
+          swatchColor: string,
+        ): void => {
+          ctx.save();
+          ctx.strokeStyle = guideStroke;
+          ctx.lineWidth = 0.85;
+          ctx.beginPath();
+          ctx.moveTo(PAD_LEFT, laneBaseY);
+          ctx.lineTo(cssW - PAD_RIGHT, laneBaseY);
+          ctx.stroke();
+
+          const text = truncateLabel(label, 24);
+          const pillW = Math.min(Math.floor(plotW * 0.45), Math.ceil(text.length * 5.8 + 18));
+          const pillH = 14;
+          const pillX = cssW - PAD_RIGHT - pillW - 2;
+          const pillY = Math.max(laneTopY + 2, Math.min(expPlotBottom - pillH - 2, laneBaseY - pillH - 3));
+
+          traceRoundedRectPath(ctx, pillX, pillY, pillW, pillH, 3);
+          ctx.fillStyle = labelBackdrop;
+          ctx.fill();
+
+          ctx.fillStyle = swatchColor;
+          ctx.fillRect(pillX + 4, pillY + 5.5, 7, 3);
+
+          ctx.fillStyle = isPrint ? "#111111" : pal.axisLabel;
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.fillText(text, pillX + pillW - 4, pillY + pillH * 0.5);
+          ctx.restore();
+        };
+
+        // Lane 0 (bottom): Active spectrum (when visible)
+        if (showPrimary) {
+          const activeLaneTop = Math.max(lanesTop, expPlotBottom - laneH);
+          const activeYRange = laneH * (hasNegativePeaks ? 0.40 : 0.78) * s.yScale;
+          drawLaneBaselineAndLabel(
+            activeLaneTop,
+            activeBaselineY,
+            activeSpectrumLabel(s),
+            isPrint ? "#000000" : pal.trace,
+          );
+          if (env && env.numBins > 0) {
+            drawActiveEnvelope(ctx, env, plotW, activeBaselineY, activeYRange, isPrint, pal.trace);
+          }
+        }
+
+        // Subsequent lanes (stacked upward): Visible overlay traces driven smoothly by stackSpacingPct
+        for (let idx = 0; idx < visibleOverlays.length; idx++) {
+          const trace = visibleOverlays[idx]!;
+          const laneIdx = showPrimary ? idx + 1 : idx;
+          const laneBottom = expPlotBottom - laneIdx * stackStepPx;
+          const laneTop = Math.max(lanesTop, laneBottom - laneH);
+          const stats = computeTraceAmplitudeStats(trace.intensities);
+          const laneBaseY =
+            laneBottom -
+            laneH * (stats.hasNegative ? 0.44 : 0.14) -
+            resolveTraceOffsetPx(trace.offsetY, laneH);
+          const laneYRange = laneH * (stats.hasNegative ? 0.40 : 0.78) * s.yScale;
+          const traceColor = trace.color || pal.selection;
+
+          drawLaneBaselineAndLabel(laneTop, laneBaseY, trace.label, traceColor);
+          drawOverlayTrace(
+            ctx,
+            trace,
+            ppmL,
+            ppmR,
+            plotW,
+            laneBaseY,
+            laneYRange,
+            isPrint ? 0.88 : 0.88,
+            isPrint ? 1.0 : 1.25,
+          );
+        }
+      } else {
+        // Single or Overlay mode
+        if (isOverlay) {
+          for (let idx = 0; idx < visibleOverlays.length; idx++) {
+            const trace = visibleOverlays[idx]!;
+            const stats = computeTraceAmplitudeStats(trace.intensities);
+            const traceBaseY = activeBaselineY - resolveTraceOffsetPx(trace.offsetY, expPlotH);
+            const traceYRange =
+              expPlotH * (hasNegativePeaks || stats.hasNegative ? 0.42 : 0.72) * s.yScale;
+            drawOverlayTrace(
+              ctx,
+              trace,
+              ppmL,
+              ppmR,
+              plotW,
+              traceBaseY,
+              traceYRange,
+              isPrint ? 0.85 : 0.78,
+              isPrint ? 1.0 : 1.25,
+            );
+          }
+        }
+
+        if (showPrimary && env && env.numBins > 0) {
+          const activeYRange = expPlotH * (hasNegativePeaks ? 0.42 : 0.72) * s.yScale;
+          drawActiveEnvelope(ctx, env, plotW, activeBaselineY, activeYRange, isPrint, pal.trace);
+        }
+      }
+
+      ctx.restore();
+
+      // Overlay mode: sleek subtle color legend chip in upper-right corner
+      if (isOverlay) {
+        const legendEntries: Array<{ label: string; color: string }> = [
+          ...(showPrimary
+            ? [{ label: activeSpectrumLabel(s), color: isPrint ? "#000000" : pal.trace }]
+            : []),
+          ...visibleOverlays.map((t) => ({
+            label: truncateLabel(t.label, 22),
+            color: t.color || pal.selection,
+          })),
+        ];
+        const rowH = 14;
+        const padY = 5;
+        const maxRows = Math.max(2, Math.floor((expPlotH - 20) / rowH));
+        const shownEntries =
+          legendEntries.length > maxRows
+            ? [
+                ...legendEntries.slice(0, maxRows - 1),
+                { label: `+${legendEntries.length - (maxRows - 1)} more`, color: pal.axisLabel },
+              ]
+            : legendEntries;
+
+        let maxChars = 6;
+        for (let i = 0; i < shownEntries.length; i++) {
+          const len = shownEntries[i]!.label.length;
+          if (len > maxChars) maxChars = len;
+        }
+        const chipW = Math.min(Math.floor(plotW * 0.44), Math.max(88, Math.ceil(maxChars * 5.8 + 26)));
+        const chipH = padY * 2 + shownEntries.length * rowH;
+        const chipX = cssW - PAD_RIGHT - chipW - 6;
+        const chipY = padTop + (mults.length > 0 && !isPrint ? 36 : 6);
+
+        ctx.save();
+        traceRoundedRectPath(ctx, chipX, chipY, chipW, chipH, 5);
+        ctx.fillStyle = isPrint
+          ? "rgba(255, 255, 255, 0.94)"
+          : resolvedTheme === "dark"
+            ? "rgba(16, 18, 24, 0.84)"
+            : "rgba(255, 255, 255, 0.88)";
+        ctx.fill();
+        ctx.strokeStyle = isPrint
+          ? "rgba(0, 0, 0, 0.18)"
+          : resolvedTheme === "dark"
+            ? "rgba(236, 238, 242, 0.14)"
+            : "rgba(17, 18, 20, 0.12)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.font = '600 9.5px "JetBrains Mono", monospace';
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        for (let i = 0; i < shownEntries.length; i++) {
+          const item = shownEntries[i]!;
+          const rowCenterY = chipY + padY + i * rowH + rowH * 0.5;
+          ctx.fillStyle = item.color;
+          ctx.fillRect(chipX + 7, rowCenterY - 1.5, 9, 3);
+          ctx.fillStyle = isPrint ? "#111111" : pal.ink;
+          ctx.fillText(item.label, chipX + 21, rowCenterY);
+        }
+        ctx.restore();
+      }
+
+      // Predicted ¹H / ¹³C Shift Stick + Lorentzian Ghost Track along bottom edge of plot
+      const stickHits: PredictedStickHit[] = [];
+      if (hasPredictedTrack && currentNucleus) {
+        const isCarbon = currentNucleus === "13C";
+        const isDark = resolvedTheme === "dark";
+
+        const stripTint = isPrint
+          ? "rgba(0, 0, 0, 0.025)"
+          : isCarbon
+            ? isDark
+              ? "rgba(251, 191, 36, 0.035)"
+              : "rgba(217, 119, 6, 0.035)"
+            : isDark
+              ? "rgba(129, 140, 248, 0.045)"
+              : "rgba(79, 70, 229, 0.035)";
+        const lorentzFill = isPrint
+          ? "rgba(0, 0, 0, 0.08)"
+          : isCarbon
+            ? isDark
+              ? "rgba(251, 191, 36, 0.15)"
+              : "rgba(217, 119, 6, 0.14)"
+            : isDark
+              ? "rgba(129, 140, 248, 0.16)"
+              : "rgba(79, 70, 229, 0.13)";
+        const lorentzStroke = isPrint
+          ? "rgba(0, 0, 0, 0.42)"
+          : isCarbon
+            ? isDark
+              ? "rgba(251, 191, 36, 0.56)"
+              : "rgba(180, 83, 9, 0.52)"
+            : isDark
+              ? "rgba(129, 140, 248, 0.58)"
+              : "rgba(67, 56, 202, 0.50)";
+        const stickInk = isPrint
+          ? "rgba(0, 0, 0, 0.78)"
+          : isCarbon
+            ? isDark
+              ? "rgba(252, 211, 77, 0.80)"
+              : "rgba(180, 83, 9, 0.78)"
+            : isDark
+              ? "rgba(165, 180, 252, 0.82)"
+              : "rgba(67, 56, 202, 0.76)";
+        const assignedStickInk = isPrint ? "rgba(0, 0, 0, 0.9)" : isDark ? "#34d399" : "#059669";
 
         ctx.save();
         ctx.beginPath();
-        ctx.rect(PAD_LEFT, padTop, plotW, plotH);
+        ctx.rect(PAD_LEFT, ghostTopY, plotW, ghostTrackH);
         ctx.clip();
 
-        ctx.strokeStyle = isPrint ? "#000000" : pal.trace;
-        ctx.lineWidth = isPrint ? 0.9 : 1.15;
-        ctx.lineJoin = "bevel";
-        ctx.beginPath();
+        ctx.fillStyle = stripTint;
+        ctx.fillRect(PAD_LEFT, ghostTopY, plotW, ghostTrackH);
 
-        for (let i = 0; i < n; i++) {
-          const x = PAD_LEFT + (i / Math.max(1, n - 1)) * plotW;
-          const vMin = bins[i * 2]!;
-          const vMax = bins[i * 2 + 1]!;
-          const yLow = baselineY - vMin * yPxPerUnit;
-          const yHigh = baselineY - vMax * yPxPerUnit;
-          if (i === 0) {
-            ctx.moveTo(x, yLow);
-            ctx.lineTo(x, yHigh);
-          } else {
-            ctx.lineTo(x, yLow);
-            ctx.lineTo(x, yHigh);
-          }
-        }
+        // Archival top hairline separator
+        ctx.save();
+        ctx.strokeStyle = isPrint
+          ? "rgba(0, 0, 0, 0.22)"
+          : isDark
+            ? "rgba(236, 238, 242, 0.15)"
+            : "rgba(17, 18, 20, 0.13)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(PAD_LEFT, ghostTopY + 0.5);
+        ctx.lineTo(cssW - PAD_RIGHT, ghostTopY + 0.5);
         ctx.stroke();
         ctx.restore();
+
+        // Compact left micro-tag
+        const tagText = isCarbon ? "Pred ¹³C" : "Pred ¹H";
+        ctx.fillStyle = lorentzStroke;
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(tagText, PAD_LEFT + 5, ghostTopY + 3);
+
+        // Lorentzian ghost envelope
+        const gamma = isCarbon
+          ? Math.max(0.06, Math.min(0.6, span * 0.0022))
+          : Math.max(0.006, Math.min(0.045, span * 0.0022));
+        const lorentzPad = gamma * 10;
+        const nearMarkers = matchingPredicted.filter(
+          (m) => m.shiftPpm >= ppmR - lorentzPad && m.shiftPpm <= ppmL + lorentzPad,
+        );
+
+        const usableH = Math.max(12, ghostBaseY - ghostTopY - 14);
+        if (nearMarkers.length > 0) {
+          const stepPx = 2;
+          const nSamples = Math.max(2, Math.ceil(plotW / stepPx) + 1);
+          const samples = new Float32Array(nSamples);
+          let maxVal = 0;
+
+          for (let si = 0; si < nSamples; si++) {
+            const xOff = Math.min(plotW, si * stepPx);
+            const ppm = ppmL - (xOff / plotW) * span;
+            let acc = 0;
+            for (let mi = 0; mi < nearMarkers.length; mi++) {
+              const m = nearMarkers[mi]!;
+              const d = (ppm - m.shiftPpm) / gamma;
+              if (d > 9 || d < -9) continue;
+              const conf =
+                m.confidence != null && Number.isFinite(m.confidence)
+                  ? Math.max(0, Math.min(1, m.confidence))
+                  : 1;
+              acc += (0.55 + 0.45 * conf) / (1 + d * d);
+            }
+            samples[si] = acc;
+            if (acc > maxVal) maxVal = acc;
+          }
+
+          if (maxVal > 1e-6) {
+            const lorentzMaxH = usableH * 0.84;
+            ctx.beginPath();
+            ctx.moveTo(PAD_LEFT, ghostBaseY);
+            for (let si = 0; si < nSamples; si++) {
+              const x = PAD_LEFT + Math.min(plotW, si * stepPx);
+              const y = ghostBaseY - (samples[si]! / maxVal) * lorentzMaxH;
+              ctx.lineTo(x, y);
+            }
+            ctx.lineTo(PAD_LEFT + plotW, ghostBaseY);
+            ctx.closePath();
+            ctx.fillStyle = lorentzFill;
+            ctx.fill();
+
+            ctx.beginPath();
+            for (let si = 0; si < nSamples; si++) {
+              const x = PAD_LEFT + Math.min(plotW, si * stepPx);
+              const y = ghostBaseY - (samples[si]! / maxVal) * lorentzMaxH;
+              if (si === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.strokeStyle = lorentzStroke;
+            ctx.lineWidth = 1.05;
+            ctx.stroke();
+          }
+        }
+
+        // Crisp ppm stick stems & non-overlapping compact labels (H2, C4, etc.)
+        const visibleMarkers = matchingPredicted
+          .map((m) => ({ m, x: ppmToX(m.shiftPpm, cssW, ppmL, ppmR) }))
+          .filter((item) => item.x >= PAD_LEFT && item.x <= cssW - PAD_RIGHT)
+          .sort((a, b) => a.x - b.x);
+
+        const stickMaxH = Math.max(12, usableH * 0.92);
+        const allowTwoRows = ghostTrackH >= 50;
+        const labelRowEndX = allowTwoRows ? [PAD_LEFT + 56, PAD_LEFT + 4] : [PAD_LEFT + 56];
+
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+
+        for (let i = 0; i < visibleMarkers.length; i++) {
+          const { m, x } = visibleMarkers[i]!;
+          const conf =
+            m.confidence != null && Number.isFinite(m.confidence)
+              ? Math.max(0, Math.min(1, m.confidence))
+              : 1;
+          const stickH = stickMaxH * (0.60 + 0.40 * conf);
+          const yTop = ghostBaseY - stickH;
+          const isAssigned = Boolean(m.assignedMultipletId);
+
+          ctx.strokeStyle = isAssigned ? assignedStickInk : stickInk;
+          ctx.lineWidth = isAssigned ? 1.35 : 1.1;
+          ctx.beginPath();
+          ctx.moveTo(x, ghostBaseY);
+          ctx.lineTo(x, yTop);
+          ctx.stroke();
+
+          ctx.fillStyle = isAssigned ? assignedStickInk : stickInk;
+          ctx.beginPath();
+          ctx.arc(x, yTop, isAssigned ? 2.1 : 1.65, 0, Math.PI * 2);
+          ctx.fill();
+
+          stickHits.push({
+            atomId: m.atomId,
+            label: m.label,
+            shiftPpm: m.shiftPpm,
+            nucleus: m.nucleus,
+            multiplicity: m.multiplicity,
+            confidence: m.confidence,
+            assignedMultipletId: m.assignedMultipletId,
+            x,
+            yTop,
+            yBase: ghostBaseY,
+          });
+
+          const compact = truncateLabel(m.label, 8);
+          const labelW = Math.ceil(compact.length * 5.6 + 4);
+          const lx = Math.max(
+            PAD_LEFT + 2,
+            Math.min(cssW - PAD_RIGHT - labelW - 2, x - labelW * 0.5),
+          );
+          let chosenRow = -1;
+          for (let r = 0; r < labelRowEndX.length; r++) {
+            if (lx >= labelRowEndX[r]! + 3) {
+              chosenRow = r;
+              break;
+            }
+          }
+          if (chosenRow !== -1) {
+            labelRowEndX[chosenRow] = lx + labelW;
+            const ly = ghostTopY + 2 + chosenRow * 10;
+            ctx.fillStyle = isAssigned ? assignedStickInk : stickInk;
+            ctx.fillText(compact, lx + labelW * 0.5, ly);
+          }
+        }
+
+        ctx.restore();
       }
+      predictedStickHitsRef.current = stickHits;
 
       ctx.restore();
       layer0DirtyRef.current = false;
     };
 
     // ---------------------------------------------------------------------------------------
-    // Layer 1: Blit Layer-0 + draw crosshair & active zoom/integrate drag box (< 0.15 ms!)
+    // Layer 1: Blit Layer-0 + draw predicted stick highlight, crosshair & zoom/integrate box
     // ---------------------------------------------------------------------------------------
     const drawFrame = (): void => {
       const rect = cachedRectRef.current;
@@ -682,7 +1488,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       const s = stateRef.current;
       const isPrint = printLockRef.current;
-      const pal = canvasPalette(themeRef.current);
+      const resolvedTheme = themeRef.current;
+      const pal = canvasPalette(resolvedTheme);
       const padTop = padTopFor(topHudHeightRef.current, assignModeRef.current);
       const padBottom = padBottomFor(s.activeHud, dockHeightRef.current, assignModeRef.current);
       const axisY = cssH - padBottom;
@@ -703,13 +1510,104 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       ctx.restore();
 
       const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
-      const plotH = Math.max(1, cssH - padTop - padBottom);
+      const plotH = Math.max(1, axisY - padTop);
       const env = envelopeRef.current;
       const ppmL = env?.ppmLeft ?? s.ppmLeft;
       const ppmR = env?.ppmRight ?? s.ppmRight;
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Highlight active/hovered predicted shift stick cleanly in Layer 1
+      const ghostBounds = ghostBoundsRef.current;
+      const extHlAtom = highlightedAtomIdRef.current;
+      const hovHlAtom = hoveredPredictedAtomRef.current;
+      if (
+        ghostBounds.active &&
+        !isPrint &&
+        (extHlAtom !== null || hovHlAtom !== null) &&
+        predictedStickHitsRef.current.length > 0
+      ) {
+        const isDark = resolvedTheme === "dark";
+        const hits = predictedStickHitsRef.current;
+        for (let i = 0; i < hits.length; i++) {
+          const hit = hits[i]!;
+          if (hit.atomId !== extHlAtom && hit.atomId !== hovHlAtom) continue;
+
+          const isCarbon = hit.nucleus === "13C";
+          const vividColor = isCarbon
+            ? isDark
+              ? "#fbbf24"
+              : "#d97706"
+            : isDark
+              ? "#818cf8"
+              : "#4f46e5";
+          const haloFill = isCarbon
+            ? isDark
+              ? "rgba(251, 191, 36, 0.24)"
+              : "rgba(217, 119, 6, 0.20)"
+            : isDark
+              ? "rgba(129, 140, 248, 0.26)"
+              : "rgba(79, 70, 229, 0.20)";
+          const pillTextColor = isCarbon && isDark ? "#0c0d10" : "#ffffff";
+
+          // Soft highlight column inside ghost strip
+          ctx.fillStyle = haloFill;
+          ctx.fillRect(hit.x - 6, ghostBounds.top, 12, ghostBounds.bottom - ghostBounds.top);
+
+          // Vertical dashed comparison guide extending up across the experimental spectrum
+          ctx.save();
+          ctx.strokeStyle = vividColor;
+          ctx.globalAlpha = 0.45;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(hit.x, padTop);
+          ctx.lineTo(hit.x, ghostBounds.top);
+          ctx.stroke();
+          ctx.restore();
+
+          // Bright highlighted stick + cap halo
+          ctx.strokeStyle = vividColor;
+          ctx.lineWidth = 2.25;
+          ctx.beginPath();
+          ctx.moveTo(hit.x, hit.yBase);
+          ctx.lineTo(hit.x, hit.yTop);
+          ctx.stroke();
+
+          ctx.fillStyle = haloFill;
+          ctx.beginPath();
+          ctx.arc(hit.x, hit.yTop, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = vividColor;
+          ctx.beginPath();
+          ctx.arc(hit.x, hit.yTop, 2.8, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Compact callout pill above ghost strip divider
+          const ppmFormatted = hit.shiftPpm.toFixed(isCarbon ? 1 : 2);
+          const multSuffix = hit.multiplicity ? ` (${hit.multiplicity})` : "";
+          const callout = `${hit.label}${multSuffix} · ${ppmFormatted} ppm`;
+          const pillW = Math.ceil(callout.length * 5.9 + 12);
+          const pillH = 16;
+          const px = Math.max(
+            PAD_LEFT + 2,
+            Math.min(cssW - PAD_RIGHT - pillW - 2, hit.x - pillW * 0.5),
+          );
+          const py = Math.max(padTop + 4, ghostBounds.top - pillH - 3);
+
+          traceRoundedRectPath(ctx, px, py, pillW, pillH, 4);
+          ctx.fillStyle = vividColor;
+          ctx.fill();
+
+          ctx.fillStyle = pillTextColor;
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(callout, px + pillW * 0.5, py + pillH * 0.5);
+        }
+      }
 
       if (boxZoomDragRef.current) {
         const drag = boxZoomDragRef.current;
@@ -724,7 +1622,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       if (s.crosshairEnabled && cursorPxRef.current && !isPrint) {
         const { x, y } = cursorPxRef.current;
-        if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= padTop && y <= cssH - padBottom) {
+        if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= padTop && y <= axisY) {
           const isManualRef = !assignModeRef.current && s.manualRefActive;
           ctx.save();
           ctx.strokeStyle = isManualRef ? pal.accent : pal.axis;
@@ -732,7 +1630,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(x, padTop);
-          ctx.lineTo(x, cssH - padBottom);
+          ctx.lineTo(x, axisY);
           ctx.moveTo(PAD_LEFT, y);
           ctx.lineTo(cssW - PAD_RIGHT, y);
           ctx.stroke();
@@ -858,6 +1756,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       return best;
     };
 
+    const findPredictedStickAt = (xCss: number, yCss: number): PredictedStickHit | null => {
+      const bounds = ghostBoundsRef.current;
+      if (!bounds.active) return null;
+      if (yCss < bounds.top - 4 || yCss > bounds.bottom + 4) return null;
+      const hits = predictedStickHitsRef.current;
+      let best: PredictedStickHit | null = null;
+      let bestDist = 11;
+      for (let i = 0; i < hits.length; i++) {
+        const hit = hits[i]!;
+        const dist = Math.abs(hit.x - xCss);
+        if (dist < bestDist) {
+          best = hit;
+          bestDist = dist;
+        }
+      }
+      return best;
+    };
+
     const onContextMenu = (e: MouseEvent): void => {
       if (!assignModeRef.current && stateRef.current.activeHud === "phase") {
         e.preventDefault();
@@ -871,6 +1787,19 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const xCss = e.clientX - rect.left;
       const yCss = e.clientY - rect.top;
       const s = stateRef.current;
+
+      // Predicted shift stick click (works in both Spectra and Assign modes when not in a drag/ref tool)
+      if (
+        e.button === 0 &&
+        (assignModeRef.current ||
+          (s.activeHud === "none" && !s.manualRefActive && !s.boxZoomActive && !s.integrateActive))
+      ) {
+        const hitStick = findPredictedStickAt(xCss, yCss);
+        if (hitStick) {
+          callbacksRef.current.onClickPredictedShift?.(hitStick.atomId, hitStick.shiftPpm);
+          return;
+        }
+      }
 
       // Check clickable integral calibration badge first (1H spectra only, when not in assign/phase/zoom mode)
       if (
@@ -964,9 +1893,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (!assignModeRef.current) setEphemeralCursorPpm(ppm);
       callbacksRef.current.onCursorPpm?.(ppm);
 
-      if (assignModeRef.current) {
-        const m = findMultipletAtPpm(ppm, rect.width);
-        callbacksRef.current.onHoverMultiplet?.(m?.id ?? null);
+      const isDragging = Boolean(phaseDragRef.current || boxZoomDragRef.current || panDragRef.current);
+      let hoverChanged = false;
+      if (!isDragging) {
+        const hitStick = findPredictedStickAt(xCss, yCss);
+        const nextAtomId = hitStick?.atomId ?? null;
+        if (hoveredPredictedAtomRef.current !== nextAtomId) {
+          hoveredPredictedAtomRef.current = nextAtomId;
+          callbacksRef.current.onHoverPredictedAtom?.(nextAtomId);
+          hoverChanged = true;
+        }
+        if (assignModeRef.current) {
+          if (hitStick) {
+            callbacksRef.current.onHoverMultiplet?.(hitStick.assignedMultipletId ?? null);
+          } else {
+            const m = findMultipletAtPpm(ppm, rect.width);
+            callbacksRef.current.onHoverMultiplet?.(m?.id ?? null);
+          }
+        }
       }
 
       if (phaseDragRef.current) {
@@ -1009,7 +1953,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         return;
       }
 
-      if (stateRef.current.crosshairEnabled) {
+      if (hoverChanged || stateRef.current.crosshairEnabled) {
         scheduler.markDirty();
       }
     };
@@ -1063,7 +2007,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (!assignModeRef.current) setEphemeralCursorPpm(null);
       callbacksRef.current.onCursorPpm?.(null);
       if (assignModeRef.current) callbacksRef.current.onHoverMultiplet?.(null);
-      if (stateRef.current.crosshairEnabled) {
+      let hoverCleared = false;
+      if (hoveredPredictedAtomRef.current !== null) {
+        hoveredPredictedAtomRef.current = null;
+        callbacksRef.current.onHoverPredictedAtom?.(null);
+        hoverCleared = true;
+      }
+      if (hoverCleared || stateRef.current.crosshairEnabled) {
         scheduler.markDirty();
       }
     };
@@ -1453,8 +2403,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         <div className="spectra-empty-card" role="region" aria-label="Import NMR data">
           <strong>Import a 1D NMR spectrum</strong>
           <span>
-            Drop a Bruker experiment folder, a sample folder with several experiments, a zipped folder, or the
-            fid / acqus / pdata/1/1r file anywhere in the window.
+            Drop a Bruker experiment folder, a sample folder with several experiments, a zipped folder, a JCAMP-DX
+            (.jdx/.dx/.jcamp), Varian (.fid), CSV/TSV, or the fid / acqus / pdata/1/1r file anywhere in the window.
           </span>
           <div className="spectra-empty-actions">
             <button type="button" className="primary-btn" onClick={onPickBrukerFolder}>
@@ -1463,6 +2413,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             <button type="button" className="secondary-btn" onClick={onPickBrukerFile}>
               Open ZIP / File…
             </button>
+            {onOpenMultiVendorFile && (
+              <button type="button" className="secondary-btn" onClick={onOpenMultiVendorFile}>
+                Open JCAMP / Varian / CSV…
+              </button>
+            )}
           </div>
         </div>
       )}

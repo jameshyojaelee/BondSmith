@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BondSmith Guide Book — Chemical Drawing, 1D NMR &amp; AI Handbook</title>
+    <title>BondSmith v0.4.0 Guide Book — Chemical Drawing, Multi-Vendor 1D NMR &amp; AI Handbook</title>
     <meta
       name="description"
-      content="Complete offline handbook for BondSmith: speed-of-thought structure drawing, publication reaction schemes, vector export, 120fps Bruker 1D NMR processing, structure-spectrum assignment, BYO AI &amp; bondsmith-mcp setup, and a 1-page printable lab cheat sheet."
+      content="Complete offline handbook for BondSmith v0.4.0: speed-of-thought structure drawing, offline Name/CAS-to-Structure &amp; 64 templates, bidirectional CDX/CDXML/MOL/SDF interop &amp; 3D XYZ export, publication reaction schemes &amp; stoichiometry, multi-vendor 120fps 1D NMR &amp; stacking, offline 1H/13C shift prediction + Hungarian auto-assign, med-chem &amp; 3D conformers, 16 local bondsmith-mcp tools, and a 1-page printable lab cheat sheet."
     />
     <link rel="icon" type="image/svg+xml" href="./assets/bondsmith-icon.svg" />
     <script src="./assets/theme-init.js"></script>
@@ -29,7 +29,7 @@
           <a class="bs-brand" href="#top" aria-label="BondSmith Guide Book home">
             <img src="./assets/bondsmith-icon.svg" alt="BondSmith" width="26" height="26" />
             <span>BondSmith</span>
-            <span class="bs-brand-badge">Guide Book</span>
+            <span class="bs-brand-badge">Guide · v0.4.0</span>
           </a>
         </div>
 
@@ -112,19 +112,19 @@
             <li>
               <a class="bs-toc-link" href="#ch-export">
                 <span class="bs-toc-num">04</span>
-                <span>Vector Export &amp; FigSmith / Illustrator Handoff</span>
+                <span>File Interop, Vector Export &amp; FigSmith Handoff</span>
               </a>
             </li>
             <li>
               <a class="bs-toc-link" href="#ch-nmr">
                 <span class="bs-toc-num">05</span>
-                <span>1D Bruker NMR Processing</span>
+                <span>Multi-Vendor 1D NMR &amp; Stacking</span>
               </a>
             </li>
             <li>
               <a class="bs-toc-link" href="#ch-assign">
                 <span class="bs-toc-num">06</span>
-                <span>Structure–Spectrum Assignment &amp; Experimental Drafting</span>
+                <span>Shift Prediction, Auto-Assign &amp; SI Drafting</span>
               </a>
             </li>
             <li>
@@ -151,7 +151,7 @@
         </div>
 
         <div class="bs-sidebar-foot">
-          <span>BondSmith · MIT Open Source</span>
+          <span>BondSmith v0.4.0 · MIT Open Source</span>
           <span>100% Offline · Zero Telemetry</span>
           <span>
             <a href="https://jameshyojaelee.github.io/BondSmith/download/" target="_blank" rel="noopener noreferrer">Download Portal</a>
@@ -165,16 +165,21 @@
       <main class="bs-main" id="guide-main">
         <!-- Cover Hero -->
         <section class="bs-hero" aria-label="Guide Book overview">
-          <div class="bs-eyebrow">Open Science Infra · Official Reference Handbook</div>
+          <div class="bs-eyebrow">Open Science Infra · Official Reference Handbook · v0.4.0</div>
           <h1>BondSmith Guide Book<span style="color: var(--accent)">.</span></h1>
           <p class="bs-hero-lead">
             A concise, bench-ready manual for modern synthetic and analytical chemists. Master hover-key structure drawing,
-            multi-panel reaction schemes, lossless PDF/SVG round-tripping, 120&nbsp;fps pure-Rust Bruker 1D NMR processing,
-            characterization drafting, and zero-API-key AI &amp; MCP workflows — all offline in one native studio.
+            instant offline Name/CAS-to-Structure (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd>) &amp; 64 curated templates,
+            bidirectional <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code> interop &amp; 3D <code>.xyz</code> export,
+            multi-panel reaction schemes &amp; live stoichiometry, multi-vendor 120&nbsp;fps 1D NMR with stacking,
+            offline ¹H/¹³C shift prediction + Hungarian auto-assign, med-chem &amp; 3D conformers, and 16 local
+            <code>bondsmith-mcp</code> tools — all offline in one native studio.
           </p>
           <div class="bs-hero-meta">
-            <span class="bs-pill"><strong>8</strong> Practical Chapters</span>
-            <span class="bs-pill"><strong>5</strong> Journal Presets</span>
+            <span class="bs-pill"><strong>v0.4.0</strong> · 8 Chapters</span>
+            <span class="bs-pill"><strong>16</strong> Local MCP Tools</span>
+            <span class="bs-pill"><strong>64</strong> Templates · <strong>1,000+</strong> Compounds</span>
+            <span class="bs-pill"><strong>4</strong> 1D NMR Formats</span>
             <span class="bs-pill"><strong>6,589 / 6,589</strong> PubChem Zero-Overlap</span>
             <span class="bs-pill"><strong>45 / 45</strong> Real CC0 BMRB Bruker 1D</span>
             <span class="bs-pill">Press <kbd>/</kbd> to Search</span>
@@ -214,9 +219,10 @@
           <section class="bs-section" id="sec-install">
             <h3>Installing on macOS, Windows &amp; Linux</h3>
             <p>
-              Every BondSmith installer is self-contained: it bundles <code>libchem_rdkit</code> (RDKit + CoordGen + InChI 1.07),
-              the <code>bondsmith-mcp</code> server, five permissive <code>OFL-1.1</code> font families, five publisher stylesheets,
-              and four CC0 Bruker 1D NMR sample datasets. Zero accounts, zero license servers, and zero telemetry.
+              Every BondSmith v0.4.0 installer is self-contained: it bundles <code>libchem_rdkit</code> (RDKit + CoordGen + InChI 1.07),
+              the <code>bondsmith-mcp</code> server (16 local MCP tools), a pure-Rust offline IUPAC parser + 1,000+ curated compound &amp; CAS
+              dictionary, 64 curated templates, five permissive <code>OFL-1.1</code> font families, five publisher stylesheets,
+              four CC0 Bruker 1D NMR sample datasets, and a 1-click Lab Examples Gallery. Zero accounts, zero license servers, and zero telemetry.
             </p>
             <div class="bs-grid-3">
               <div class="bs-card">
@@ -288,8 +294,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   <span class="bs-card-tag"><kbd>⌘</kbd><kbd>1</kbd></span>
                 </div>
                 <p>
-                  Publication CAD canvas with hover-atom and hover-bond hotkeys, multi-molecule reaction schemes, live
-                  formula/MW/InChIKey inspector, and instant 5-journal style switching.
+                  Publication CAD canvas with hover-atom and hover-bond hotkeys, <kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd>
+                  offline Name/CAS &amp; 64 templates, reaction schemes, live stoichiometry, med-chem scorecard, high-res
+                  ESI isotopes, 3D conformers, and 5-journal style switching.
                 </p>
               </div>
               <div class="bs-card">
@@ -298,8 +305,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   <span class="bs-card-tag"><kbd>⌘</kbd><kbd>2</kbd></span>
                 </div>
                 <p>
-                  120&nbsp;fps pure-Rust <code>f64</code> Bruker 1D NMR processor with non-destructive digital filter guard,
-                  drag phasing, <code>arPLS</code> baseline correction, and Fulmer (2010) solvent lock referencing.
+                  120&nbsp;fps pure-Rust <code>f64</code> multi-vendor 1D NMR processor for Bruker, JCAMP-DX, Varian/Agilent,
+                  and CSV/TSV — with Overlay &amp; Vertical Stacked modes, drag phasing, <code>arPLS</code> baseline, and
+                  Fulmer (2010) solvent lock referencing.
                 </p>
               </div>
               <div class="bs-card">
@@ -308,10 +316,20 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   <span class="bs-card-tag"><kbd>⌘</kbd><kbd>3</kbd></span>
                 </div>
                 <p>
-                  Bidirectional structure–spectrum workspace linking heavy atoms, attached hydrogens, and superatom sub-atoms
-                  to chemical shifts, multiplets, and 1-click journal experimental paragraphs.
+                  Bidirectional structure–spectrum workspace combining offline ¹H/¹³C shift prediction, 1-click optimal
+                  Hungarian auto-assign against real multiplets &amp; DEPT-135, and 1-click journal experimental paragraphs.
                 </p>
               </div>
+            </div>
+
+            <div class="bs-callout tip">
+              <div class="bs-callout-title">1-Click Lab Examples Gallery (Try v0.4.0 in Seconds)</div>
+              <p>
+                Open the <strong>Lab Examples Gallery</strong> from the welcome bar or Command Palette (<kbd>⌘</kbd><kbd>K</kbd>) to
+                load curated end-to-end bench workflows in a single click: <strong>Suzuki–Miyaura Reaction + Stoichiometry</strong>,
+                <strong>Paclitaxel Publication Plate</strong>, <strong>Phenylacetaldehyde Real 1D NMR + Shift Auto-Assign</strong>, and
+                <strong>Ibuprofen Stereo / Med-Chem / 3D Conformer</strong>.
+              </p>
             </div>
 
             <figure class="bs-figure">
@@ -492,6 +510,98 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             </div>
           </section>
 
+          <section class="bs-section" id="sec-quick-insert">
+            <h3>Offline Name / CAS-to-Structure (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd>), Structure-to-Name &amp; 64 Templates</h3>
+            <p>
+              Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd>) anywhere in Draw Mode
+              to launch the <strong>Quick-Insert Omnibar</strong> — 100% offline, powered by a pure-Rust IUPAC parser and curated
+              chemical libraries with zero internet requests:
+            </p>
+            <div class="bs-grid-2">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Name / CAS-to-Structure &amp; Structure-to-Name</span>
+                  <span class="bs-card-tag">1,000+ Offline</span>
+                </div>
+                <p>
+                  Type systematic IUPAC names (e.g., <code>2-bromopyridine</code>, <code>4-methoxybiphenyl</code>),
+                  1,000+ curated drugs, amino acids, heterocycles, solvents &amp; reagents (<code>aspirin</code>,
+                  <code>ibuprofen</code>, <code>THF</code>, <code>DMF</code>, <code>Pd(PPh3)4</code>), or verified CAS
+                  Registry Numbers (e.g., <code>50-78-2</code>, <code>15687-27-1</code>). The Inspector also computes
+                  instant <strong>Structure-to-Name</strong> labels for any drawn molecule.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">64 Curated Instant-Stamp Templates</span>
+                  <span class="bs-card-tag">8 Categories</span>
+                </div>
+                <p>
+                  Switch to the <strong>Templates</strong> tab in <kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd> to stamp or replace
+                  structures across 8 curated groups: <strong>Protecting Groups</strong>, <strong>Catalyst Ligands</strong>,
+                  <strong>Bicyclics &amp; Rings</strong>, <strong>Amino Acids</strong>, <strong>Nucleobases</strong>,
+                  <strong>Sugars</strong>, <strong>Heterocycles</strong>, and <strong>Functional Scaffolds</strong>.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-medchem-3d">
+            <h3>Med-Chem Scorecard, High-Res Isotope Simulator, Stoichiometry &amp; 3D Conformers</h3>
+            <p>
+              Every molecule and reaction scheme on your canvas feeds BondSmith's live bench-chemistry analytics — updated
+              locally as you draw with zero cloud latency:
+            </p>
+            <div class="bs-grid-2">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Live Med-Chem Scorecard</span>
+                  <span class="bs-card-tag">Inspector</span>
+                </div>
+                <p>
+                  Computes <strong>Wildman–Crippen cLogP</strong>, <strong>Ertl TPSA</strong> (Å²), <strong>QED</strong>
+                  drug-likeness, <strong>Lipinski Rule of 5</strong> &amp; <strong>Veber</strong> compliance, HBD/HBA,
+                  rotatable bonds, ionizable motif <strong>pKa estimates</strong>, and <strong>structural alerts</strong>
+                  (PAINS / Brenk / reactive motifs) with clickable atom cross-highlighting.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">High-Res ESI Isotope Simulator</span>
+                  <span class="bs-card-tag">HRMS Envelopes</span>
+                </div>
+                <p>
+                  Interactive sparkline and peak table for <code>[M+H]⁺</code>, <code>[M+Na]⁺</code>,
+                  <code>[M−H]⁻</code>, and <code>[M+Cl]⁻</code> adducts — showing exact monoisotopic mass and fine-structure
+                  isotope distributions for halogen, sulfur, boron, and silicon compounds.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Live Reaction Stoichiometry Table</span>
+                  <span class="bs-card-tag">MD / CSV / TSV</span>
+                </div>
+                <p>
+                  Auto-populates reactants, reagents, catalysts, solvents, and products straight from your reaction scheme
+                  with CIAAW 2021 molecular weights. Set limiting reagent, equivalents, purity %, neat density (<code>g/mL</code>),
+                  or solution molarity (<code>M</code>), then copy the full table as <strong>Markdown</strong>,
+                  <strong>CSV</strong>, or <strong>TSV</strong> for your ELN.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Instant Interactive 3D Conformer</span>
+                  <span class="bs-card-tag">0% Idle Power</span>
+                </div>
+                <p>
+                  Generate an RDKit 3D conformer in one click with <strong>Ball-and-Stick</strong>, <strong>Stick</strong>,
+                  and <strong>Space-Fill</strong> modes, CPK coloring, CIP stereocenter callouts, and direct 3D <code>.xyz</code>
+                  export — using event-driven rendering with zero idle CPU/GPU drain.
+                </p>
+              </div>
+            </div>
+          </section>
+
           <section class="bs-section" id="sec-structure-check">
             <h3>Live Structure Check &amp; AI Chemistry Review</h3>
             <p>
@@ -530,7 +640,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               <li><strong>Double-Click Molecule Select:</strong> With Select (<kbd>Space</kbd>), double-click any atom or bond to select its entire connected molecule — no tedious marquee dragging around crowded schemes.</li>
               <li><strong>Fast Duplication:</strong> Hold <kbd>⌥</kbd> (<kbd>Alt</kbd>) while dragging any selection, or press <kbd>⌘</kbd><kbd>D</kbd> (<kbd>Ctrl</kbd>+<kbd>D</kbd>), to clone molecules, arrows, or labels with fresh IDs.</li>
               <li><strong>Smart 4&nbsp;pt Alignment Guides:</strong> Dragging a molecule or text block snaps its center horizontally or vertically to neighboring scheme units within <code>4 pt</code>, displaying crisp cobalt-blue alignment hairlines.</li>
-              <li><strong>Align &amp; Distribute Toolbar:</strong> Select two or more scheme units to align centers/edges or evenly distribute reactants, arrows, and products from the Scheme Style Inspector.</li>
+              <li><strong>Align &amp; Distribute Toolbar:</strong> Select two or more scheme units to align centers/edges or evenly distribute reactants, arrows, and products from the Scheme Style Inspector. Any drawn reaction scheme also feeds BondSmith's live <strong>Stoichiometry Calculator</strong> with 1-click Markdown, CSV, and TSV ELN table export.</li>
               <li><strong>Pan &amp; Lasso:</strong> Hold <kbd>Space</kbd> + drag to pan the canvas; press <kbd>⇧</kbd><kbd>Space</kbd> for freehand Lasso selection; <kbd>⇧</kbd><kbd>⌘</kbd><kbd>H</kbd> / <kbd>⇧</kbd><kbd>⌘</kbd><kbd>V</kbd> flips selections horizontally or vertically.</li>
             </ul>
           </section>
@@ -714,20 +824,80 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
         </article>
 
         <!-- ================================================================
-             CHAPTER 4: VECTOR EXPORT & FIGSMITH / ILLUSTRATOR HANDOFF
+             CHAPTER 4: FILE INTEROP, VECTOR EXPORT & FIGSMITH HANDOFF
              ================================================================ -->
         <article class="bs-chapter" id="ch-export" data-chapter-num="04">
           <header class="bs-chapter-head">
             <div class="bs-chapter-eyebrow">
               <span class="bs-chapter-num">Chapter 04 · Publishing &amp; Interoperability</span>
-              <span class="bs-read-time">4 min read</span>
+              <span class="bs-read-time">5 min read</span>
             </div>
-            <h2>Vector Export &amp; FigSmith / Illustrator Handoff</h2>
+            <h2>Bidirectional File Interop, Vector Export &amp; FigSmith / Illustrator Handoff</h2>
             <p class="bs-chapter-lead">
-              Export true vector PDF 1.4, cleanly grouped editable SVG, and crisp 600&nbsp;DPI PNG — every export embeds
-              lossless <code>SceneIR</code> metadata so any figure can be dropped back onto the canvas to re-edit later.
+              Full read &amp; write interoperability for binary <code>.cdx</code>, <code>.cdxml</code>, CTfile <code>.mol</code>
+              (V2000 &amp; V3000), and multi-record <code>.sdf</code>, plus 3D Conformer <code>.xyz</code> export — alongside editable Illustrator/FigSmith
+              SVG, strict PDF 1.4, and 600&nbsp;DPI PNG with lossless embedded <code>SceneIR</code> round-trip metadata.
             </p>
           </header>
+
+          <section class="bs-section" id="sec-file-interop">
+            <h3>Full Bidirectional Chemical File Interoperability (Read &amp; Write)</h3>
+            <p>
+              Collaborate freely with colleagues on legacy proprietary suites, ELNs, docking tools, and quantum-chemistry packages
+              without format lock-in. Open any supported file via <kbd>⌘</kbd><kbd>O</kbd> or drag-and-drop, and export back via
+              <kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd>:
+            </p>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Format</th>
+                    <th>Extensions</th>
+                    <th>Direction</th>
+                    <th>What’s Preserved</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Binary Chemical Drawing</td>
+                    <td><code>.cdx</code></td>
+                    <td>Read &amp; Write</td>
+                    <td>2D coordinates, bond orders, stereo wedges/hashes, charges, superatoms, and reaction arrows for binary legacy archive compatibility.</td>
+                  </tr>
+                  <tr>
+                    <td>XML Chemical Drawing</td>
+                    <td><code>.cdxml</code></td>
+                    <td>Read &amp; Write</td>
+                    <td>Human-readable XML chemical drawing structure, stereochemistry, text labels, and scheme geometry.</td>
+                  </tr>
+                  <tr>
+                    <td>MDL / CTfile Molfile</td>
+                    <td><code>.mol</code></td>
+                    <td>Read &amp; Write</td>
+                    <td>Full <strong>V2000</strong> and <strong>V3000</strong> connection tables with stereobonds, isotopes, radicals, and formal charges.</td>
+                  </tr>
+                  <tr>
+                    <td>Multi-Record Structure Data</td>
+                    <td><code>.sdf</code></td>
+                    <td>Read &amp; Write</td>
+                    <td>Multi-compound compound libraries and screening sets with associated SD property tags.</td>
+                  </tr>
+                  <tr>
+                    <td>3D Cartesian Coordinates</td>
+                    <td><code>.xyz</code></td>
+                    <td>Export</td>
+                    <td>3D atomic coordinates exported from the instant 3D Conformer viewer (or <kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd> Export Options) for DFT and computational chemistry packages.</td>
+                  </tr>
+                  <tr>
+                    <td>BondSmith Open Study</td>
+                    <td><code>.chemz</code> / <code>.chem/</code></td>
+                    <td>Read &amp; Write</td>
+                    <td>Complete unified archive: structures, reaction schemes, NMR processing recipes, shift predictions, assignments, and provenance hashes.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
 
           <section class="bs-section" id="sec-export-formats">
             <h3>Publication PDF 1.4, Semantic SVG &amp; 600-DPI PNG</h3>
@@ -819,52 +989,100 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                     <td>Smart Paste</td>
                     <td><kbd>⌘</kbd><kbd>V</kbd></td>
                     <td><kbd>Ctrl</kbd>+<kbd>V</kbd></td>
-                    <td>Priority-ordered paste: BondSmith <code>SceneIR</code> → SVG / PDF / PNG (embedded <code>SceneIR</code>) → CDXML → V2000/V3000 MOL/SDF → SMILES.</td>
+                    <td>Priority-ordered paste: BondSmith <code>SceneIR</code> → SVG / PDF / PNG (embedded <code>SceneIR</code>) → <code>.cdxml</code> → V2000/V3000 <code>.mol</code> → SMILES.</td>
                   </tr>
                 </tbody>
               </table>
             </div>
             <p>
-              <strong>Importing Existing Files:</strong> Drag and drop <code>.mol</code> (V2000/V3000), <code>.sdf</code>,
-              standard XML chemical drawing files (<code>.cdxml</code>), <code>.chemz</code>, or previously exported BondSmith
-              <code>.svg</code> / <code>.pdf</code> / <code>.png</code> files directly onto the canvas to import or migrate existing libraries
-              from legacy proprietary chemical drawing suites without losing stereochemistry.
+              <strong>Importing &amp; Exporting Existing Libraries:</strong> Drag and drop (or open via <kbd>⌘</kbd><kbd>O</kbd>) binary <code>.cdx</code>, <code>.cdxml</code>,
+              CTfile <code>.mol</code> (V2000/V3000), multi-record <code>.sdf</code>, <code>.chemz</code>, or
+              previously exported BondSmith <code>.svg</code> / <code>.pdf</code> / <code>.png</code> files directly onto the canvas (and Bruker, JCAMP-DX <code>.jdx</code>/<code>.dx</code>, Varian <code>.fid</code>, or <code>.csv</code>/<code>.tsv</code> in Spectra Mode) —
+              and export cleanly to <code>.cdx</code>, <code>.cdxml</code>, <code>.mol</code>, <code>.sdf</code>, 3D Conformer <code>.xyz</code>, or publication vectors via <kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd> without losing stereochemistry.
             </p>
           </section>
         </article>
 
         <!-- ================================================================
-             CHAPTER 5: 1D BRUKER NMR PROCESSING
+             CHAPTER 5: MULTI-VENDOR 1D NMR PROCESSING & STACKING
              ================================================================ -->
         <article class="bs-chapter" id="ch-nmr" data-chapter-num="05">
           <header class="bs-chapter-head">
             <div class="bs-chapter-eyebrow">
-              <span class="bs-chapter-num">Chapter 05 · Pure-Rust 1D Spectroscopy</span>
-              <span class="bs-read-time">5 min read</span>
+              <span class="bs-chapter-num">Chapter 05 · Pure-Rust Multi-Vendor 1D Spectroscopy</span>
+              <span class="bs-read-time">6 min read</span>
             </div>
-            <h2>1D Bruker NMR Processing</h2>
+            <h2>Multi-Vendor 1D NMR Processing &amp; Stacking</h2>
             <p class="bs-chapter-lead">
-              Zero vendor DLLs, 120&nbsp;fps interactive drag-phasing, and verified bit-exact parity across 45 real CC0 BMRB
-              experimental datasets — all driven by a non-destructive BLAKE3-cached <code>f64</code> DSP pipeline.
+              Zero vendor DLLs, native decoding for <strong>Bruker</strong>, <strong>JCAMP-DX</strong>,
+              <strong>Varian / Agilent</strong>, and <strong>CSV / TSV</strong>, 120&nbsp;fps Overlay &amp; Vertical Stacked
+              comparison, and verified bit-exact parity across 45 real CC0 BMRB experimental datasets.
             </p>
           </header>
 
           <section class="bs-section" id="sec-nmr-import">
-            <h3>Smart Drag-and-Drop Import</h3>
+            <h3>Multi-Vendor Drag-and-Drop Import (4 Native Formats)</h3>
             <p>
-              Switch to Spectra Mode (<kbd>⌘</kbd><kbd>2</kbd>) and drop almost anything from your spectrometer archive anywhere on the window:
+              Switch to Spectra Mode (<kbd>⌘</kbd><kbd>2</kbd>) and drop raw spectrometer data or open exchange files anywhere on the window:
+            </p>
+            <div class="bs-grid-2">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Bruker TopSpin</span>
+                  <span class="bs-card-tag">fid · acqus · .zip</span>
+                </div>
+                <p>
+                  Drop a single experiment folder (<code>10/</code>), a parent sample folder with multiple numbered experiments,
+                  an individual <code>fid</code> / <code>acqus</code> / <code>pdata/1/1r</code> file, or a <code>.zip</code>
+                  archive from a core facility. Supports <code>DTYPA 0/1/2</code>, mixed endianness, <code>DSPFVS 10–13</code>,
+                  and <code>baseopt</code> (<code>DIGMOD=3</code>) with automatic impulse-location guard.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">JCAMP-DX</span>
+                  <span class="bs-card-tag">.jdx · .dx</span>
+                </div>
+                <p>
+                  Native pure-Rust parser for standard IUPAC JCAMP-DX 1D NMR spectra (including compressed DIFDUP/SQZ/DIF
+                  arrays, XYDATA, and NTUPLES), extracting spectrometer frequency, nucleus, and solvent metadata automatically.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Varian / Agilent</span>
+                  <span class="bs-card-tag">fid + procpar</span>
+                </div>
+                <p>
+                  Drop or open (<kbd>⌘</kbd><kbd>O</kbd>) a Varian/Agilent <code>.fid</code> directory (containing <code>fid</code> + <code>procpar</code>) or
+                  zipped archive. Decodes 32-bit/64-bit integer and floating-point binary blocks, spectral width, and carrier
+                  frequency straight into the 120&nbsp;fps DSP pipeline.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">CSV / TSV Tables</span>
+                  <span class="bs-card-tag">.csv · .tsv</span>
+                </div>
+                <p>
+                  Import two-column <code>(ppm, intensity)</code> tabular 1D spectra exported from any instrument, benchtop NMR,
+                  ELN, or custom Python/MATLAB script with automatic delimiter and header detection.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-nmr-stacking">
+            <h3>Multi-Spectrum Overlay &amp; Vertical Stacked Modes (120&nbsp;fps)</h3>
+            <p>
+              Compare reaction time-courses, starting material vs. product, purified vs. crude fractions, or <code>¹H</code> alongside
+              <code>DEPT-135</code> without leaving the canvas using the <strong>Spectra Stack Bar</strong>:
             </p>
             <ul>
-              <li><strong>Single experiment folder</strong> (e.g., <code>10/</code> containing <code>fid</code> + <code>acqus</code>).</li>
-              <li><strong>Parent sample directory</strong> containing multiple numbered experiments (<code>10/</code>, <code>11/</code>, <code>12/</code>) — BondSmith discovers every experiment and lists them as 1-click tabs in the Spectra Inspector.</li>
-              <li><strong>Individual file</strong> (<code>fid</code>, <code>acqus</code>, or <code>pdata/1/1r</code>) — BondSmith automatically resolves the parent experiment folder.</li>
-              <li><strong><code>.zip</code> archive</strong> straight from a core-facility NMR server or ELN attachment — extracted and parsed safely without manual unzipping.</li>
+              <li><strong>Single / Overlay / Stacked Modes:</strong> Switch seamlessly between focused <strong>Single</strong> trace view, direct <strong>Overlay</strong> (for exact chemical-shift alignment checks), and <strong>Vertical Stacked</strong> waterfall plots with live adjustable stack spacing.</li>
+              <li><strong>Per-Trace Controls:</strong> Add multiple Bruker, JCAMP-DX, Varian/Agilent, or CSV/TSV traces, toggle individual trace visibility, color-code each trace, and select the active trace for phasing, integration, or peak picking.</li>
+              <li><strong>Predicted ¹H/¹³C Stick Overlay:</strong> Toggle <strong>Predicted</strong> right in the Stack Bar to superimpose offline predicted shifts from your current Draw structure directly over your experimental spectrum at 120&nbsp;fps.</li>
             </ul>
-            <p>
-              Under the hood, BondSmith reads <code>DTYPA 0/1/2</code> (32-bit int, 64-bit float, 64-bit int), mixed endianness,
-              <code>DSPFVS 10–13</code> digital filters, and modern Bruker <code>baseopt</code> (<code>DIGMOD=3</code>) acquisitions with an
-              automatic impulse-location guard so already-shifted FIDs are never double-shifted.
-            </p>
           </section>
 
           <section class="bs-section" id="sec-nmr-controls">
@@ -945,21 +1163,55 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
         </article>
 
         <!-- ================================================================
-             CHAPTER 6: STRUCTURE–SPECTRUM ASSIGNMENT & EXPERIMENTAL DRAFTING
+             CHAPTER 6: SHIFT PREDICTION, AUTO-ASSIGN & EXPERIMENTAL DRAFTING
              ================================================================ -->
         <article class="bs-chapter" id="ch-assign" data-chapter-num="06">
           <header class="bs-chapter-head">
             <div class="bs-chapter-eyebrow">
               <span class="bs-chapter-num">Chapter 06 · Characterization &amp; SI</span>
-              <span class="bs-read-time">5 min read</span>
+              <span class="bs-read-time">6 min read</span>
             </div>
-            <h2>Structure–Spectrum Assignment &amp; Experimental Drafting</h2>
+            <h2>Shift Prediction, Hungarian Auto-Assign &amp; Experimental Drafting</h2>
             <p class="bs-chapter-lead">
-              Go from raw Bruker FID to publication-ready Supporting Information: pick peaks, integrate &amp; calibrate,
-              analyze first-order multiplets to <code>0.1 Hz</code>, link signals directly to atoms, and copy formatted ACS,
-              Nature, or RSC characterization paragraphs in one click.
+              Go from raw Bruker, JCAMP-DX, or Varian FID to publication-ready Supporting Information: predict ¹H/¹³C shifts
+              offline, run 1-click optimal Hungarian auto-assign against real multiplets and DEPT-135 inside <code>⌘3 Assign</code>,
+              and copy formatted ACS, Nature, or RSC characterization paragraphs in one click.
             </p>
           </header>
+
+          <section class="bs-section" id="sec-shift-predict-autoassign">
+            <h3>Offline ¹H / ¹³C Shift Predictor + 1-Click Hungarian Auto-Assign</h3>
+            <p>
+              BondSmith v0.4.0 includes a 100% offline, pure-Rust chemical shift predictor coupled directly to an exact
+              combinatorial assignment solver — no cloud server or external license required:
+            </p>
+            <div class="bs-grid-2">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Empirical ¹H &amp; ¹³C Shift Predictor</span>
+                  <span class="bs-card-tag">100% Offline</span>
+                </div>
+                <p>
+                  Uses textbook additive increment tables (Pretsch, Shoolery, Curphy–Morrison, Grant–Paul, Lindeman–Adams,
+                  Tobey–Simon, and substituted aromatic/heteroaromatic tables) paired with topological symmetry perception to
+                  group equivalent spins, predict chemical shifts, estimate splitting, and classify <code>DEPT-135</code> parity
+                  (<code>CH</code>/<code>CH₃</code> positive, <code>CH₂</code> negative, quaternary absent).
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">1-Click Hungarian Auto-Assign</span>
+                  <span class="bs-card-tag">O(N³) Optimal</span>
+                </div>
+                <p>
+                  Inside <kbd>⌘</kbd><kbd>3</kbd> <strong>Assign</strong>, click <strong>Auto-Assign</strong> to run optimal
+                  <code>O(N³)</code> Kuhn–Munkres bipartite matching between predicted resonances and your real experimental
+                  Bruker, JCAMP-DX, or Varian multiplets — weighting shift proximity, proton integral counts, and
+                  <code>DEPT-135</code> sign parity with per-link confidence scores and 1-click manual override.
+                </p>
+              </div>
+            </div>
+          </section>
 
           <section class="bs-section" id="sec-peaks-integrals">
             <h3>Peak Picking, Integration &amp; First-Order Multiplet Analysis</h3>
@@ -1036,12 +1288,12 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               <pre class="bs-code-pre"><code>2-Acetoxybenzoic acid (1): 1H NMR (500 MHz, CDCl3) δ 8.10 (dd, J = 7.9, 1.7 Hz, 1H), 7.60 (ddd, J = 8.1, 7.4, 1.7 Hz, 1H), 7.34 (td, J = 7.6, 1.2 Hz, 1H), 7.13 (dd, J = 8.1, 1.2 Hz, 1H), 2.35 (s, 3H). HRMS (ESI-TOF) m/z: [M + Na]+ Calcd for C9H8NaO4 203.0315; Found 203.0318.</code></pre>
             </div>
             <div class="bs-callout warn">
-              <div class="bs-callout-title">Scientific Integrity Note on Shift-Window Checks</div>
+              <div class="bs-callout-title">Scientific Integrity Note on Empirical Shift Prediction &amp; Auto-Assign</div>
               <p>
-                Automated structure–spectrum consistency checks in BondSmith use transparent heuristic literature shift windows
-                (paired with Fulmer 2010 residual solvent tables) to flag gross mismatches and common solvent impurities.
-                They are <strong>not</strong> quantum-chemical DFT shift predictions — always verify stereochemistry and
-                closely spaced isomers with 2D NMR or authentic standards.
+                BondSmith's offline ¹H/¹³C shift predictor and Hungarian auto-assign use transparent empirical additive increment
+                models paired with Fulmer (2010) residual solvent tables to accelerate routine assignment and flag gross mismatches.
+                They are <strong>not</strong> quantum-chemical DFT shift calculations — always confirm stereochemistry,
+                diastereotopic pairs, and closely spaced regioisomers with 2D NMR (COSY/HSQC/HMBC) or authentic standards.
               </p>
             </div>
           </section>
@@ -1211,12 +1463,12 @@ args = []</code></pre>
           </section>
 
           <section class="bs-section" id="sec-live-bridge">
-            <h3>Live Canvas Sync &amp; Complete MCP Tool Reference (11 Tools)</h3>
+            <h3>Live Canvas Sync &amp; Complete MCP Tool Reference (16 Local MCP Tools)</h3>
             <p>
               Enable <strong>Live Canvas Sync</strong> in the MCP Hub (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd> → MCP). BondSmith
               opens a strictly loopback-only HTTP bridge with a per-session bearer token and live-PID verification
               (<code>live-bridge.json</code>), so when Claude Desktop, Codex, or Cursor calls <code>add_molecule_to_canvas</code>
-              or <code>build_reaction_scheme</code>, the reaction appears live in your open BondSmith window. All 11 built-in MCP tools:
+              or <code>build_reaction_scheme</code>, the reaction appears live in your open BondSmith window. All 16 local MCP tools in v0.4.0:
             </p>
             <div class="bs-table-wrap">
               <table class="bs-table">
@@ -1271,6 +1523,26 @@ args = []</code></pre>
                     <td><code>validate_structure</code></td>
                     <td>Runs deterministic chemical structure linting (valence, formal charge, stereochemical wedges, aromaticity, and 2D geometry) on the active canvas or a supplied SMILES/SceneIR and returns structured warnings with atom/bond anchors and auto-fix hints.</td>
                   </tr>
+                  <tr>
+                    <td><code>resolve_name_or_cas</code></td>
+                    <td>Resolves IUPAC names, 1,000+ curated common drug/reagent/solvent/amino-acid names, or verified CAS Registry Numbers completely offline into canonical SMILES, formula, MW, and optional canvas placement (plus Structure-to-Name lookup).</td>
+                  </tr>
+                  <tr>
+                    <td><code>predict_nmr_shifts</code></td>
+                    <td>Predicts offline empirical ¹H and ¹³C chemical shifts (with topological symmetry groups, multiplicity estimates, and <code>DEPT-135</code> carbon parity) from a supplied SMILES or the active canvas molecule.</td>
+                  </tr>
+                  <tr>
+                    <td><code>auto_assign_nmr</code></td>
+                    <td>Runs optimal <code>O(N³)</code> Hungarian (Kuhn–Munkres) matching between predicted ¹H/¹³C shifts and experimental multiplets (Bruker, JCAMP-DX, Varian/Agilent, or peak tables), honoring proton integrals and <code>DEPT-135</code> polarity.</td>
+                  </tr>
+                  <tr>
+                    <td><code>compute_medchem_descriptors</code></td>
+                    <td>Computes live medicinal-chemistry descriptors (Wildman–Crippen cLogP, Ertl TPSA, QED, Lipinski Rule of 5 &amp; Veber compliance, pKa estimates, structural alerts) and high-resolution ESI isotope envelopes (<code>[M+H]+</code>, <code>[M+Na]+</code>, <code>[M-H]-</code>, <code>[M+Cl]-</code>).</td>
+                  </tr>
+                  <tr>
+                    <td><code>calculate_stoichiometry</code></td>
+                    <td>Calculates complete reaction stoichiometry tables (limiting reagent, mmol, purity-adjusted mass, neat liquid volume from density or solution volume from molarity, theoretical yield) formatted for Markdown, CSV, or TSV.</td>
+                  </tr>
                 </tbody>
               </table>
             </div>
@@ -1320,6 +1592,12 @@ args = []</code></pre>
                   </tr>
                   <tr>
                     <td>Global</td>
+                    <td>Quick-Insert Omnibar (Name / CAS / 64 Templates)</td>
+                    <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd></td>
+                    <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Global</td>
                     <td>Fuzzy Command Palette</td>
                     <td><kbd>⌘</kbd><kbd>K</kbd></td>
                     <td><kbd>Ctrl</kbd>+<kbd>K</kbd></td>
@@ -1356,7 +1634,7 @@ args = []</code></pre>
                   </tr>
                   <tr>
                     <td>Global</td>
-                    <td>Export Options (SVG / PDF / PNG)…</td>
+                    <td>Export Options (CDX / CDXML / MOL / SDF / XYZ / SVG / PDF / PNG)…</td>
                     <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd></td>
                     <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd></td>
                   </tr>
@@ -1479,12 +1757,12 @@ args = []</code></pre>
                 <div class="bs-cheatsheet-title">
                   <img src="./assets/bondsmith-icon.svg" alt="BondSmith" width="24" height="24" />
                   <div>
-                    <h4>BondSmith Lab Cheat Sheet</h4>
+                    <h4>BondSmith v0.4.0 Lab Cheat Sheet</h4>
                     <div class="bs-cheatsheet-sub">Mod = ⌘ (macOS) / Ctrl (Win·Linux) · MIT Open Source · Offline Studio</div>
                   </div>
                 </div>
                 <div class="bs-cheatsheet-sub">
-                  Draw <kbd>⌘1</kbd> · Spectra <kbd>⌘2</kbd> · Assign <kbd>⌘3</kbd> · Palette <kbd>⌘K</kbd> · Guide <kbd>?</kbd>
+                  Draw <kbd>⌘1</kbd> · Spectra <kbd>⌘2</kbd> · Assign <kbd>⌘3</kbd> · Quick-Insert <kbd>⇧⌘N</kbd> · Palette <kbd>⌘K</kbd> · Guide <kbd>?</kbd>
                 </div>
               </div>
 
@@ -1517,8 +1795,9 @@ args = []</code></pre>
                 </div>
 
                 <div class="bs-cheat-box">
-                  <h5>Draw Tools &amp; Schemes</h5>
+                  <h5>Draw Tools &amp; Quick-Insert</h5>
                   <ul class="bs-cheat-list">
+                    <li><span>Quick-Insert (Name/CAS/64 Tmpl)</span><span><kbd>⇧⌘N</kbd></span></li>
                     <li><span>Select / Hold+Drag Pan / Lasso</span><span><kbd>Space</kbd> / <kbd>⇧Space</kbd></span></li>
                     <li><span>Bond / Chain / Solid &amp; Hash</span><span><kbd>X</kbd> / <kbd>⇧X</kbd> / <kbd>W</kbd> / <kbd>⇧W</kbd></span></li>
                     <li><span>Benzene / Cyclohexane / Eraser</span><span><kbd>J</kbd> / <kbd>⇧J</kbd> / <kbd>G</kbd></span></li>
@@ -1526,35 +1805,34 @@ args = []</code></pre>
                     <li><span>Clean Up 2D (CoordGen)</span><span><kbd>⇧⌘K</kbd></span></li>
                     <li><span>Duplicate / Option-Drag</span><span><kbd>⌘D</kbd> / <kbd>⌥-drag</kbd></span></li>
                     <li><span>Flip H / Flip V / Select All</span><span><kbd>⇧⌘H</kbd><kbd>⇧⌘V</kbd><kbd>⌘A</kbd></span></li>
-                    <li><span>Zoom In / Out / Fit / 100% / Sel.</span><span><kbd>⌘=</kbd><kbd>⌘−</kbd><kbd>⌘0</kbd><kbd>⌥⌘0</kbd><kbd>⇧1</kbd></span></li>
                     <li><span>Print Preview Lock / Dark Mode</span><span><kbd>⇧⌘P</kbd> / <kbd>⇧⌘D</kbd></span></li>
                   </ul>
                 </div>
 
                 <div class="bs-cheat-box">
-                  <h5>1D Bruker NMR (<kbd>⌘2</kbd>)</h5>
+                  <h5>Multi-Vendor 1D NMR (<kbd>⌘2</kbd>)</h5>
                   <ul class="bs-cheat-list">
-                    <li><span>Box Zoom / Zoom Out</span><span><kbd>z</kbd> / <kbd>⇧Z</kbd></span></li>
-                    <li><span>Full Spectrum / Fit Height</span><span><kbd>f</kbd> / <kbd>h</kbd></span></li>
+                    <li><span>Bruker / JCAMP / Varian / CSV</span><span>Drop / <kbd>⌘O</kbd></span></li>
+                    <li><span>Box Zoom / Zoom Out / Full</span><span><kbd>z</kbd><kbd>⇧Z</kbd><kbd>f</kbd><kbd>h</kbd></span></li>
                     <li><span>Phase HUD (drag PH0 / ⌥ PH1)</span><span><kbd>p</kbd></span></li>
                     <li><span>Auto-Phase (ACME / DEPT-135)</span><span><kbd>⇧P</kbd></span></li>
                     <li><span>Baseline HUD (arPLS)</span><span><kbd>b</kbd></span></li>
                     <li><span>Solvent Lock-Ref (Fulmer)</span><span><kbd>l</kbd></span></li>
                     <li><span>Manual Ref / Crosshair</span><span><kbd>r</kbd> / <kbd>c</kbd></span></li>
-                    <li><span>Auto-Pick Multiplets / Integrate</span><span><kbd>m</kbd> / <kbd>i</kbd></span></li>
+                    <li><span>Auto-Pick / Integrate / Stack</span><span><kbd>m</kbd> / <kbd>i</kbd></span></li>
                   </ul>
                 </div>
 
                 <div class="bs-cheat-box">
-                  <h5>Clipboard &amp; Export</h5>
+                  <h5>Interop, Clipboard &amp; Export</h5>
                   <ul class="bs-cheat-list">
                     <li><span>Universal Vector Copy</span><span><kbd>⌘C</kbd></span></li>
                     <li><span>MS Office Safe SVG-First Copy</span><span><kbd>⇧⌥⌘C</kbd></span></li>
                     <li><span>Copy Canonical SMILES</span><span><kbd>⌥⌘C</kbd></span></li>
                     <li><span>Copy InChIKey / Text</span><span><kbd>⇧⌘C</kbd></span></li>
-                    <li><span>Smart Paste (SMILES/MOL/PNG)</span><span><kbd>⌘V</kbd></span></li>
-                    <li><span>Export Options (SVG/PDF/PNG)…</span><span><kbd>⇧⌘E</kbd></span></li>
-                    <li><span>AI Assistant / Guide Book</span><span><kbd>⇧⌘I</kbd> / <kbd>?</kbd></span></li>
+                    <li><span>Smart Paste (CDXML/MOL/SMILES)</span><span><kbd>⌘V</kbd></span></li>
+                    <li><span>Export CDX/MOL/SDF/XYZ/SVG/PDF</span><span><kbd>⇧⌘E</kbd></span></li>
+                    <li><span>AI &amp; 16 MCP Tools / Guide Book</span><span><kbd>⇧⌘I</kbd> / <kbd>?</kbd></span></li>
                     <li><span>Atomic Undo / Redo</span><span><kbd>⌘Z</kbd> / <kbd>⇧⌘Z</kbd></span></li>
                   </ul>
                 </div>
@@ -1621,6 +1899,23 @@ args = []</code></pre>
                 </p>
               </details>
               <details>
+                <summary><span>Can I open and export legacy binary <code>.cdx</code>, <code>.cdxml</code>, <code>.mol</code>, <code>.sdf</code>, and 3D <code>.xyz</code> files?</span><span>▾</span></summary>
+                <p>
+                  Yes! BondSmith v0.4.0 supports full bidirectional read and write (drag-and-drop &amp; Open) for binary <code>.cdx</code>, <code>.cdxml</code>,
+                  CTfile <code>.mol</code> (V2000 &amp; V3000), and multi-record <code>.sdf</code>, plus 3D Conformer <code>.xyz</code> export — alongside
+                  editable SVG for FigSmith and Illustrator, strict PDF 1.4, and 600&nbsp;DPI PNG.
+                </p>
+              </details>
+              <details>
+                <summary><span>Which 1D NMR spectrometer formats does BondSmith support?</span><span>▾</span></summary>
+                <p>
+                  BondSmith v0.4.0 natively decodes <strong>Bruker</strong> (<code>fid</code>/<code>acqus</code>/<code>1r</code>/<code>.zip</code>),
+                  <strong>JCAMP-DX</strong> (<code>.jdx</code>/<code>.dx</code>), <strong>Varian / Agilent</strong>
+                  (<code>fid</code> + <code>procpar</code>), and <strong>CSV / TSV</strong> — with 120&nbsp;fps Overlay and Vertical Stacked
+                  comparison plus offline ¹H/¹³C shift prediction and 1-click Hungarian auto-assign.
+                </p>
+              </details>
+              <details>
                 <summary><span>Can I re-edit a figure I exported to PNG, SVG, or PDF months ago?</span><span>▾</span></summary>
                 <p>
                   Yes! Every BondSmith PNG, SVG, and PDF 1.4 export embeds lossless <code>SceneIR</code> metadata. Drag that file straight
@@ -1641,7 +1936,7 @@ args = []</code></pre>
     </div>
 
     <footer class="bs-footer">
-      <span>BondSmith Guide Book · MIT Open Source · Works 100% Offline</span>
+      <span>BondSmith v0.4.0 Guide Book · MIT Open Source · Works 100% Offline</span>
       <span>
         <a href="https://jameshyojaelee.github.io/BondSmith/download/" target="_blank" rel="noopener noreferrer">Download Portal</a> ·
         <a href="https://github.com/jameshyojaelee/BondSmith" target="_blank" rel="noopener noreferrer">GitHub</a> ·

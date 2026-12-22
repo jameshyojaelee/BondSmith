@@ -5,16 +5,44 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chem_layout::{FontRegistry, LayoutOptions, compile_scene};
 use chem_model::{
     AtomId, BondId, BondOrder, BondStereo, DEFAULT_STYLE_ID, JournalStyle, LintReport, SceneBond,
     SceneGraph, StructureWarning, Study, SuperatomGroup, WarningCategory, WarningSeverity,
+    cdx::export_cdx,
+    conformer::{export_xyz, generate_conformer_3d},
+    export::{export_cdxml, export_mol_v2000, export_mol_v3000, export_sdf},
+    import::{MAX_IMPORT_ATOMS, MAX_IMPORT_BONDS},
     load_chem_dir, load_chemz, load_styles_dir,
+    naming::{
+        parse_iupac_to_smiles, resolve_name_or_cas as naming_resolve_name_or_cas, search_chemicals,
+        structure_to_name,
+    },
+    stoich::{
+        StoichRole, StoichRowInput, compute_stoichiometry, extract_arrow_conditions,
+        extract_reaction_components,
+    },
+};
+use chem_rdkit_bridge::{
+    BondKind, Composition, Molecule2D,
+    descriptors::{
+        DescriptorAtom, DescriptorBond, DescriptorGraph, compute_descriptors,
+        compute_descriptors_from_graph,
+    },
+    isotope::{IsotopeAdduct, simulate_isotope_pattern},
 };
 use chem_render::{SvgOptions, render_pdf_1_4, render_png_600dpi, render_svg};
+use nmr_dsp::{
+    Multiplet1D,
+    predict::{
+        PredictAtom, PredictBond, PredictBondOrder, PredictMolecule, auto_assign_multiplets,
+        infer_implicit_h, predict_nmr_1d,
+    },
+};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,7 +68,7 @@ use crate::scheme_builder::{
 /// string is omitted to prevent oversized JSON-RPC frames.
 pub const MAX_INLINE_SVG_BYTES: usize = 512 * 1024;
 
-/// Output format requested from [`FigureExporter`].
+/// Output format requested from [`FigureExporter`] or chemical interchange exporters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
@@ -48,6 +76,14 @@ pub enum ExportFormat {
     Pdf,
     #[serde(rename = "png_600dpi")]
     Png600Dpi,
+    Cdx,
+    Cdxml,
+    #[serde(rename = "mol_v2000")]
+    MolV2000,
+    #[serde(rename = "mol_v3000")]
+    MolV3000,
+    Sdf,
+    Xyz,
 }
 
 impl ExportFormat {
@@ -56,11 +92,35 @@ impl ExportFormat {
             "svg" => Ok(Self::Svg),
             "pdf" | "pdf_1_4" => Ok(Self::Pdf),
             "png" | "png_600dpi" | "png600" => Ok(Self::Png600Dpi),
+            "cdx" => Ok(Self::Cdx),
+            "cdxml" => Ok(Self::Cdxml),
+            "mol" | "mol_v2000" | "v2000" => Ok(Self::MolV2000),
+            "mol_v3000" | "v3000" => Ok(Self::MolV3000),
+            "sdf" => Ok(Self::Sdf),
+            "xyz" => Ok(Self::Xyz),
             other => Err(AiError::InvalidArgs {
                 tool: "export_publication_figure".to_owned(),
-                message: format!("unsupported format `{other}` (expected svg, pdf, or png_600dpi)"),
+                message: format!(
+                    "unsupported format `{other}` (expected svg, pdf, png_600dpi, cdx, cdxml, mol_v2000, mol_v3000, sdf, or xyz)"
+                ),
             }),
         }
+    }
+
+    #[must_use]
+    pub const fn is_chemical_interchange(self) -> bool {
+        matches!(
+            self,
+            Self::Cdx | Self::Cdxml | Self::MolV2000 | Self::MolV3000 | Self::Sdf | Self::Xyz
+        )
+    }
+
+    #[must_use]
+    pub const fn is_text_interchange(self) -> bool {
+        matches!(
+            self,
+            Self::Cdxml | Self::MolV2000 | Self::MolV3000 | Self::Sdf | Self::Xyz
+        )
     }
 
     #[must_use]
@@ -69,6 +129,11 @@ impl ExportFormat {
             Self::Svg => "image/svg+xml",
             Self::Pdf => "application/pdf",
             Self::Png600Dpi => "image/png",
+            Self::Cdx => "chemical/x-cdx",
+            Self::Cdxml => "chemical/x-cdxml",
+            Self::MolV2000 | Self::MolV3000 => "chemical/x-mdl-molfile",
+            Self::Sdf => "chemical/x-mdl-sdfile",
+            Self::Xyz => "chemical/x-xyz",
         }
     }
 
@@ -78,6 +143,11 @@ impl ExportFormat {
             Self::Svg => "svg",
             Self::Pdf => "pdf",
             Self::Png600Dpi => "png",
+            Self::Cdx => "cdx",
+            Self::Cdxml => "cdxml",
+            Self::MolV2000 | Self::MolV3000 => "mol",
+            Self::Sdf => "sdf",
+            Self::Xyz => "xyz",
         }
     }
 }
@@ -137,6 +207,9 @@ impl FigureExporter for ChemRenderExporter {
         style: &JournalStyle,
         format: ExportFormat,
     ) -> Result<ExportedFigure, AiError> {
+        if format.is_chemical_interchange() {
+            return export_chemical_interchange(scene, format, None, true);
+        }
         let mut fonts = self
             .fonts
             .lock()
@@ -155,6 +228,12 @@ impl FigureExporter for ChemRenderExporter {
                 .map_err(|e| AiError::Scene(format!("PDF 1.4 render failed: {e}")))?,
             ExportFormat::Png600Dpi => render_png_600dpi(&display, scene)
                 .map_err(|e| AiError::Scene(format!("600-DPI PNG render failed: {e}")))?,
+            ExportFormat::Cdx
+            | ExportFormat::Cdxml
+            | ExportFormat::MolV2000
+            | ExportFormat::MolV3000
+            | ExportFormat::Sdf
+            | ExportFormat::Xyz => unreachable!("handled above"),
         };
 
         Ok(ExportedFigure {
@@ -438,7 +517,7 @@ impl ToolEngine {
         Self
     }
 
-    /// Returns the canonical JSON-Schema registry of all 11 BondSmith chemistry & NMR tools.
+    /// Returns the canonical JSON-Schema registry of all 16 BondSmith chemistry & NMR tools.
     #[must_use]
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         vec![
@@ -657,16 +736,18 @@ impl ToolEngine {
             },
             ToolSpec {
                 name: "export_publication_figure".to_owned(),
-                description: "Export the active SceneGraph (or a supplied SceneGraph / .chem / .chemz path) to publication-grade SVG, PDF 1.4, or 600-DPI PNG using the attached renderer.".to_owned(),
+                description: "Export the active SceneGraph (or a supplied SceneGraph / .chem / .chemz path) to publication-grade SVG, PDF 1.4, or 600-DPI PNG (using the attached renderer), or to chemical interchange formats CDX, CDXML, MOL V2000, MOL V3000, SDF, or 3D conformer XYZ.".to_owned(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["format"],
                     "properties": {
-                        "format": { "type": "string", "enum": ["svg", "pdf", "png_600dpi"] },
+                        "format": { "type": "string", "enum": ["svg", "pdf", "png_600dpi", "cdx", "cdxml", "mol_v2000", "mol_v3000", "sdf", "xyz"] },
                         "style_id": { "type": "string" },
                         "study_path": { "type": "string", "description": "Optional path to .chem or .chemz file" },
-                        "output_path": { "type": "string", "description": "Optional destination path (extension must match format: .svg, .pdf, or .png)" },
+                        "output_path": { "type": "string", "description": "Optional destination path (extension must match format: .svg, .pdf, .png, .cdx, .cdxml, .mol, .sdf, or .xyz)" },
                         "overwrite": { "type": "boolean", "description": "Explicitly allow overwriting an existing file at output_path (default false)" },
+                        "title": { "type": "string", "description": "Optional record title for SDF or XYZ chemical exports" },
+                        "include_hydrogens": { "type": "boolean", "description": "For XYZ 3D conformer export: sprout explicit 3D implicit hydrogens (default true)" },
                         "scene": {
                             "type": "object",
                             "description": "Optional explicit SceneGraph JSON",
@@ -784,6 +865,111 @@ impl ToolEngine {
                     }
                 }),
             },
+            ToolSpec {
+                name: "resolve_name_or_cas".to_owned(),
+                description: "Offline chemical name/CAS resolver and structure-to-name engine (pure Rust, zero network). Resolves CAS numbers, drug/trivial names, abbreviations, and systematic IUPAC names to SMILES with ranked curated alternatives, OR names a provided `smiles`, `scene_json`, or the active live canvas structure.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Chemical name, synonym, abbreviation, systematic IUPAC name, or CAS Registry Number (e.g. \"50-78-2\", \"aspirin\", \"4-bromophenol\")" },
+                        "limit": { "type": "integer", "description": "Maximum ranked curated alternatives to return (default 8, max 25)" },
+                        "smiles": { "type": "string", "description": "Optional SMILES string for structure-to-name lookup when `query` is omitted" },
+                        "scene_json": scene_graph_schema("Optional BondSmith SceneGraph JSON object for structure-to-name lookup when `query` is omitted")
+                    }
+                }),
+            },
+            ToolSpec {
+                name: "predict_nmr_shifts".to_owned(),
+                description: "Predict 1D 1H and 13C NMR chemical shifts offline from a SMILES string, a BondSmith SceneGraph (`scene_json`), or the active live canvas using deterministic empirical additive increment tables (Pretsch/Shoolery/Grant-Paul/Lindeman-Adams) and topological symmetry perception, returning per-atom shifts, grouped proton signals, multiplicities, and uncertainty/confidence estimates.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "smiles": { "type": "string", "description": "Optional SMILES string to predict NMR shifts for" },
+                        "scene_json": scene_graph_schema("Optional BondSmith SceneGraph JSON object; falls back to the active live canvas when both `smiles` and `scene_json` are omitted"),
+                        "nucleus": { "type": "string", "enum": ["1H", "13C", "both"], "description": "Nucleus to predict: \"1H\", \"13C\", or \"both\" (default \"both\")" }
+                    }
+                }),
+            },
+            ToolSpec {
+                name: "auto_assign_nmr".to_owned(),
+                description: "Optimally assign experimental 1D 1H or 13C/DEPT-135 NMR multiplets (from a Bruker folder, the live on-screen NMR spectrum, or a supplied `multiplets` array) to atoms of a SMILES, `scene_json`, or active canvas structure using offline shift prediction paired with exact O(N^3) Hungarian optimal matching.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "smiles": { "type": "string", "description": "Optional SMILES string of the target structure" },
+                        "scene_json": scene_graph_schema("Optional BondSmith SceneGraph JSON object; falls back to active live canvas if omitted"),
+                        "bruker_path": { "type": "string", "description": "Optional Bruker 1D experiment folder path containing fid and acqus" },
+                        "multiplets": {
+                            "type": "array",
+                            "description": "Optional experimental multiplets (objects with {ppm or ppm_center, ppm_high, ppm_low, multiplicity, integral or normalized_h, polarity, j_hz, ppm_range}; bare numeric ppm values also accepted)",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "ppm": { "type": "number" },
+                                    "ppm_center": { "type": "number" },
+                                    "ppm_high": { "type": "number", "description": "Optional downfield multiplet boundary in ppm" },
+                                    "ppm_low": { "type": "number", "description": "Optional upfield multiplet boundary in ppm" },
+                                    "multiplicity": { "type": "string" },
+                                    "integral": { "type": "number" },
+                                    "normalized_h": { "type": "number" },
+                                    "raw_area": { "type": "number" },
+                                    "polarity": { "type": "string" },
+                                    "j_hz": { "type": "array", "items": { "type": "number" } },
+                                    "ppm_range": { "type": "array", "items": { "type": "number" } }
+                                }
+                            }
+                        },
+                        "nucleus": { "type": "string", "enum": ["1H", "13C"], "description": "Observed nucleus: \"1H\" or \"13C\" (inferred from Bruker/live spectrum if omitted, else \"1H\")" },
+                        "is_dept135": { "type": "boolean", "description": "Optional flag indicating DEPT-135 phase-edited 13C multiplets (inferred from Bruker/live spectrum if omitted)" }
+                    }
+                }),
+            },
+            ToolSpec {
+                name: "compute_medchem_descriptors".to_owned(),
+                description: "Compute offline medicinal chemistry physicochemical descriptors (Wildman-Crippen cLogP, Ertl TPSA, Bickerton QED, Lipinski/Veber compliance, Fsp3, molar refractivity, aqueous pKa estimates, clean-room structural alerts) AND a high-resolution CIAAW/AME2020 ESI isotope pattern envelope from SMILES, `scene_json`, or the active live canvas.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "smiles": { "type": "string", "description": "Optional SMILES string to analyze" },
+                        "scene_json": scene_graph_schema("Optional BondSmith SceneGraph JSON object; falls back to active live canvas when omitted"),
+                        "adduct": { "type": "string", "enum": ["M+H", "M+Na", "M-H", "M+Cl", "M+K", "M+2H", "Neutral"], "description": "ESI ionization adduct for isotope envelope simulation (default \"M+H\")" },
+                        "resolution": { "type": "number", "minimum": 100.0, "maximum": 1000000.0, "description": "Mass spectrometer resolving power R = m/Δm for Gaussian envelope broadening (default 10000, clamped to 100..=1000000)" }
+                    }
+                }),
+            },
+            ToolSpec {
+                name: "calculate_stoichiometry".to_owned(),
+                description: "Extract reaction components (reactants, reagents, products) from a BondSmith reaction SceneGraph (supplied `scene_json` or active live canvas) or use explicit `rows` to compute a complete lab-notebook stoichiometry table (MW, Hill formula, equivalents, mmol, mass mg, volume uL, limiting reagent, theoretical & isolated % yield, plus Markdown/CSV/TSV exports).".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "scene_json": scene_graph_schema("Optional BondSmith reaction SceneGraph JSON object; falls back to active live canvas when both `rows` and `scene_json` are omitted"),
+                        "scale_mmol": { "type": "number", "description": "Limiting reagent reaction scale in mmol (default 1.0)" },
+                        "isolated_mg": { "type": "number", "description": "Optional isolated mass of primary product in mg to compute % yield" },
+                        "rows": {
+                            "type": "array",
+                            "description": "Optional explicit stoichiometry rows (overrides automatic SceneGraph extraction)",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "component_id": { "type": "string" },
+                                    "name": { "type": "string" },
+                                    "role": { "type": "string", "enum": ["reactant", "reagent", "catalyst", "base", "solvent", "product"] },
+                                    "smiles": { "type": "string" },
+                                    "formula": { "type": "string" },
+                                    "mw": { "type": "number" },
+                                    "equivalents": { "type": "number" },
+                                    "density_g_ml": { "type": "number" },
+                                    "molarity_m": { "type": "number" },
+                                    "purity_pct": { "type": "number" },
+                                    "is_limiting": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    }
+                }),
+            },
         ]
     }
 
@@ -806,6 +992,11 @@ impl ToolEngine {
             "inspect_study" => exec_inspect_study(args, ctx),
             "lookup_reagent" => exec_lookup_reagent(args),
             "validate_structure" => exec_validate_structure(args, ctx),
+            "resolve_name_or_cas" => exec_resolve_name_or_cas(args, ctx),
+            "predict_nmr_shifts" => exec_predict_nmr_shifts(args, ctx),
+            "auto_assign_nmr" => exec_auto_assign_nmr(args, ctx),
+            "compute_medchem_descriptors" => exec_compute_medchem_descriptors(args, ctx),
+            "calculate_stoichiometry" => exec_calculate_stoichiometry(args, ctx),
             other => Err(AiError::UnknownTool(other.to_owned())),
         }
     }
@@ -1323,29 +1514,85 @@ fn exec_style_and_annotate(
     })
 }
 
+fn export_chemical_interchange(
+    scene: &SceneGraph,
+    format: ExportFormat,
+    title: Option<&str>,
+    include_hydrogens: bool,
+) -> Result<ExportedFigure, AiError> {
+    let (width_pt, height_pt) = scene
+        .bounding_box()
+        .map(|(min, max)| ((max.x - min.x).max(0.0), (max.y - min.y).max(0.0)))
+        .unwrap_or((0.0, 0.0));
+    let clean_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("BondSmith");
+
+    let bytes = match format {
+        ExportFormat::Cdx => export_cdx(scene)
+            .map_err(|e| AiError::Scene(format!("CDX export failed: {e}")))?,
+        ExportFormat::Cdxml => export_cdxml(scene)
+            .map_err(|e| AiError::Scene(format!("CDXML export failed: {e}")))?
+            .into_bytes(),
+        ExportFormat::MolV2000 => export_mol_v2000(scene)
+            .map_err(|e| AiError::Scene(format!("MOL V2000 export failed: {e}")))?
+            .into_bytes(),
+        ExportFormat::MolV3000 => export_mol_v3000(scene)
+            .map_err(|e| AiError::Scene(format!("MOL V3000 export failed: {e}")))?
+            .into_bytes(),
+        ExportFormat::Sdf => export_sdf(&[(scene, clean_title, &[])])
+            .map_err(|e| AiError::Scene(format!("SDF export failed: {e}")))?
+            .into_bytes(),
+        ExportFormat::Xyz => {
+            scene
+                .validate()
+                .map_err(|e| AiError::Scene(format!("scene validation failed: {e}")))?;
+            let conf = generate_conformer_3d(scene, include_hydrogens);
+            export_xyz(&conf, clean_title).into_bytes()
+        }
+        ExportFormat::Svg | ExportFormat::Pdf | ExportFormat::Png600Dpi => {
+            return Err(AiError::InvalidArgs {
+                tool: "export_publication_figure".to_owned(),
+                message: "internal error: figure format routed to chemical exporter".to_owned(),
+            });
+        }
+    };
+
+    Ok(ExportedFigure {
+        format,
+        bytes,
+        width_pt,
+        height_pt,
+    })
+}
+
 fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutionOutput, AiError> {
     let fmt_str = args
         .get("format")
         .and_then(Value::as_str)
         .ok_or_else(|| AiError::InvalidArgs {
             tool: "export_publication_figure".to_owned(),
-            message: "`format` is required (svg, pdf, or png_600dpi)".to_owned(),
+            message: "`format` is required (svg, pdf, png_600dpi, cdx, cdxml, mol_v2000, mol_v3000, sdf, or xyz)".to_owned(),
         })?;
     let format = ExportFormat::parse(fmt_str)?;
-    let exporter = ctx.exporter.clone().ok_or_else(|| {
-        AiError::NoRenderer(
-            "no FigureExporter is attached in this host context; connect chem-render to export vector/raster figures"
-                .to_owned(),
-        )
-    })?;
+    let exporter = if format.is_chemical_interchange() {
+        None
+    } else {
+        Some(ctx.exporter.clone().ok_or_else(|| {
+            AiError::NoRenderer(
+                "no FigureExporter is attached in this host context; connect chem-render to export vector/raster figures"
+                    .to_owned(),
+            )
+        })?)
+    };
 
-    let scene = if let Some(scene_val) = args.get("scene") {
-        serde_json::from_value::<SceneGraph>(scene_val.clone()).map_err(|e| {
-            AiError::InvalidArgs {
-                tool: "export_publication_figure".to_owned(),
-                message: format!("invalid `scene`: {e}"),
-            }
-        })?
+    let scene = if let Some(scene_val) = args
+        .get("scene")
+        .filter(|v| !v.is_null())
+        .or_else(|| args.get("scene_json").filter(|v| !v.is_null()))
+    {
+        parse_scene_value(scene_val, "export_publication_figure", "scene")?
     } else if let Some(path_str) = args.get("study_path").and_then(Value::as_str) {
         let study = load_study_path(Path::new(path_str))?;
         study
@@ -1354,12 +1601,8 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
             .next()
             .map(|c| c.structure)
             .ok_or_else(|| AiError::Scene("study contains no compounds".to_owned()))?
-    } else if let Some(bridge) = resolve_live_bridge_info(ctx)
-        && let Some(live_scene) = fetch_live_scene(&bridge)
-    {
-        live_scene
-    } else if let Some(ref active) = ctx.active_scene {
-        active.clone()
+    } else if let Some(live_or_active) = resolve_active_or_live_scene(ctx) {
+        live_or_active
     } else {
         return Err(AiError::InvalidArgs {
             tool: "export_publication_figure".to_owned(),
@@ -1367,21 +1610,30 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
         });
     };
 
-    // An explicit `style_id` argument is validated strictly; a scene's own (possibly custom,
-    // user-loaded) `style_id` falls back to the default style instead of failing the export.
-    let style = match args
-        .get("style_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(explicit) => ctx.resolve_style(Some(explicit))?,
-        None => match ctx.styles.get(scene.style_id.as_str()) {
-            Some(s) => s.clone(),
-            None => ctx.resolve_style(None)?,
-        },
+    let exported = if let Some(exporter) = exporter {
+        // An explicit `style_id` argument is validated strictly; a scene's own (possibly custom,
+        // user-loaded) `style_id` falls back to the default style instead of failing the export.
+        let style = match args
+            .get("style_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => ctx.resolve_style(Some(explicit))?,
+            None => match ctx.styles.get(scene.style_id.as_str()) {
+                Some(s) => s.clone(),
+                None => ctx.resolve_style(None)?,
+            },
+        };
+        exporter.export(&scene, &style, format)?
+    } else {
+        let title = args.get("title").and_then(Value::as_str);
+        let include_h = args
+            .get("include_hydrogens")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        export_chemical_interchange(&scene, format, title, include_h)?
     };
-    let exported = exporter.export(&scene, &style, format)?;
 
     let overwrite = args
         .get("overwrite")
@@ -1407,45 +1659,15 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
                 ),
             });
         }
-        if let Ok(meta) = std::fs::symlink_metadata(p)
-            && meta.file_type().is_symlink()
-        {
-            return Err(AiError::InvalidArgs {
-                tool: "export_publication_figure".to_owned(),
-                message: format!("refusing to export through symlink `{out}`"),
-            });
-        }
+        validate_export_path_no_symlinks(p, out)?;
         if let Some(ref allowed_dir) = ctx.allowed_export_dir {
             ensure_path_within_dir(p, allowed_dir)?;
         }
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        if overwrite {
-            std::fs::write(p, &exported.bytes)?;
-        } else {
-            match OpenOptions::new().write(true).create_new(true).open(p) {
-                Ok(mut f) => {
-                    f.write_all(&exported.bytes)?;
-                    f.sync_all()?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(AiError::InvalidArgs {
-                        tool: "export_publication_figure".to_owned(),
-                        message: format!(
-                            "refusing to overwrite existing file `{out}` without explicit `overwrite: true`"
-                        ),
-                    });
-                }
-                Err(e) => return Err(AiError::Io(e)),
-            }
-        }
+        write_export_file_safely(p, out, &exported.bytes, overwrite)?;
         written_path = Some(out.to_owned());
     }
 
-    let mut svg_omitted = false;
+    let mut inline_omitted = false;
     let mut result = json!({
         "format": exported.format,
         "mime_type": exported.format.mime_type(),
@@ -1458,7 +1680,7 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
     if let Some(obj) = result.as_object_mut() {
         if exported.format == ExportFormat::Svg {
             if exported.bytes.len() > MAX_INLINE_SVG_BYTES {
-                svg_omitted = true;
+                inline_omitted = true;
                 obj.insert("svg_omitted".to_owned(), Value::Bool(true));
                 obj.insert(
                     "svg_omitted_reason".to_owned(),
@@ -1472,6 +1694,23 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
                 };
                 obj.insert("svg_text".to_owned(), svg_val);
             }
+        } else if exported.format.is_text_interchange() {
+            obj.insert("svg_text".to_owned(), Value::Null);
+            if exported.bytes.len() > MAX_INLINE_SVG_BYTES {
+                inline_omitted = true;
+                obj.insert("content_omitted".to_owned(), Value::Bool(true));
+                obj.insert(
+                    "content_omitted_reason".to_owned(),
+                    Value::String("exceeds_inline_limit_512kib".to_owned()),
+                );
+                obj.insert("bytes".to_owned(), json!(exported.bytes.len()));
+            } else {
+                let text_val = match String::from_utf8(exported.bytes.clone()) {
+                    Ok(s) => Value::String(s),
+                    Err(_) => Value::Null,
+                };
+                obj.insert("content_text".to_owned(), text_val);
+            }
         } else {
             obj.insert("svg_text".to_owned(), Value::Null);
         }
@@ -1479,9 +1718,10 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
     Ok(ToolExecutionOutput {
         result,
         mutated_scene: None,
-        summary: if svg_omitted {
+        summary: if inline_omitted {
             format!(
-                "Exported SVG figure ({} bytes, {:.1}x{:.1} pt; inline SVG omitted > {} bytes)",
+                "Exported {} ({} bytes, {:.1}x{:.1} pt; inline content omitted > {} bytes)",
+                exported.format.extension().to_uppercase(),
                 exported.bytes.len(),
                 exported.width_pt,
                 exported.height_pt,
@@ -1489,7 +1729,7 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
             )
         } else {
             format!(
-                "Exported {} figure ({} bytes, {:.1}x{:.1} pt)",
+                "Exported {} ({} bytes, {:.1}x{:.1} pt)",
                 exported.format.extension().to_uppercase(),
                 exported.bytes.len(),
                 exported.width_pt,
@@ -2405,6 +2645,199 @@ fn ensure_path_within_dir(target: &Path, allowed_dir: &Path) -> Result<(), AiErr
     Ok(())
 }
 
+/// Returns `true` only for root-owned OS-level directory symlinks (such as macOS `/tmp -> private/tmp`
+/// and `/var -> private/var`) so temp-directory exports work cleanly while user-owned parent symlinks
+/// are always rejected.
+fn is_allowed_system_parent_symlink(path: &Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let is_known_system_link = matches!(
+            path.to_str(),
+            Some("/tmp" | "/var" | "/etc" | "/var/run" | "/var/tmp")
+        );
+        is_known_system_link && meta.uid() == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, meta);
+        false
+    }
+}
+
+/// Rejects any leaf symlink (live or dangling) and any non-system parent directory symlink
+/// along `target`, even when `allowed_export_dir` is `None`.
+fn validate_export_path_no_symlinks(target: &Path, display_out: &str) -> Result<(), AiError> {
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AiError::InvalidArgs {
+            tool: "export_publication_figure".to_owned(),
+            message: format!("refusing to export through symlink `{display_out}`"),
+        });
+    }
+
+    let abs_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(target)
+    };
+
+    if let Some(parent) = abs_target.parent() {
+        let mut acc = PathBuf::new();
+        for comp in parent.components() {
+            acc.push(comp.as_os_str());
+            if matches!(
+                comp,
+                Component::RootDir | Component::Prefix(_) | Component::CurDir
+            ) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&acc)
+                && meta.file_type().is_symlink()
+                && !is_allowed_system_parent_symlink(&acc, &meta)
+            {
+                return Err(AiError::InvalidArgs {
+                    tool: "export_publication_figure".to_owned(),
+                    message: format!(
+                        "refusing to export through symlinked parent directory `{}` for `{display_out}`",
+                        acc.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Writes `bytes` to `target` using a symlink-safe sibling temp file (`create_new(true)` +
+/// `sync_all()` + leaf symlink re-verification + atomic `fs::rename`) when `overwrite` is true,
+/// or atomic exclusive creation (`create_new(true)` + `sync_all()`) when `overwrite` is false.
+fn write_export_file_safely(
+    target: &Path,
+    display_out: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), AiError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = target.file_name().ok_or_else(|| AiError::InvalidArgs {
+        tool: "export_publication_figure".to_owned(),
+        message: format!("output_path `{display_out}` must include a file name"),
+    })?;
+
+    let parent_dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)?;
+            parent.to_path_buf()
+        }
+        _ => PathBuf::from("."),
+    };
+
+    // Re-verify after `create_dir_all` and operate inside the canonical parent directory so
+    // parent-directory symlink swaps cannot redirect temp-file creation or atomic rename.
+    validate_export_path_no_symlinks(target, display_out)?;
+    let canon_parent = std::fs::canonicalize(&parent_dir)?;
+    let canon_target = canon_parent.join(file_name);
+
+    if let Ok(meta) = std::fs::symlink_metadata(&canon_target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AiError::InvalidArgs {
+            tool: "export_publication_figure".to_owned(),
+            message: format!("refusing to export through symlink `{display_out}`"),
+        });
+    }
+
+    if !overwrite {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&canon_target)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&canon_target);
+                    return Err(AiError::Io(e));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(AiError::InvalidArgs {
+                    tool: "export_publication_figure".to_owned(),
+                    message: format!(
+                        "refusing to overwrite existing file `{display_out}` without explicit `overwrite: true`"
+                    ),
+                });
+            }
+            Err(e) => return Err(AiError::Io(e)),
+        }
+    }
+
+    // Overwrite path: write to a fresh sibling temp file with `create_new(true)`, flush to disk,
+    // re-verify the leaf target is not a symlink, and rename atomically into place.
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let leaf_label = file_name.to_string_lossy();
+    let mut created_tmp: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = canon_parent.join(format!(".{leaf_label}.bondsmith-tmp-{pid}-{nanos}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                created_tmp = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(AiError::Io(e)),
+        }
+    }
+    let (tmp_path, mut tmp_file) = created_tmp.ok_or_else(|| {
+        AiError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique sibling temp file for atomic export",
+        ))
+    })?;
+
+    if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AiError::Io(e));
+    }
+    drop(tmp_file);
+
+    if let Ok(meta) = std::fs::symlink_metadata(&canon_target)
+        && meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AiError::InvalidArgs {
+            tool: "export_publication_figure".to_owned(),
+            message: format!("refusing to export through symlink `{display_out}`"),
+        });
+    }
+    if let Err(e) = validate_export_path_no_symlinks(target, display_out) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &canon_target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AiError::Io(e));
+    }
+    Ok(())
+}
+
+const MAX_FLEXIBLE_PEAKS: usize = 2_048;
+
 fn parse_flexible_peaks(val: Option<&Value>) -> Result<Vec<NmrPeak>, AiError> {
     let items = match val {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -2416,6 +2849,15 @@ fn parse_flexible_peaks(val: Option<&Value>) -> Result<Vec<NmrPeak>, AiError> {
             });
         }
     };
+    if items.len() > MAX_FLEXIBLE_PEAKS {
+        return Err(AiError::InvalidArgs {
+            tool: "nmr_peaks".to_owned(),
+            message: format!(
+                "`peaks` count {} exceeds maximum allowed ({MAX_FLEXIBLE_PEAKS})",
+                items.len()
+            ),
+        });
+    }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         if let Some(ppm) = item.as_f64().filter(|v| v.is_finite()) {
@@ -2507,6 +2949,1514 @@ fn refresh_context_after_scene_mutation(ctx: &mut ToolContext, scene: &SceneGrap
     ctx.live_warnings = chem_model::lint::lint_scene(scene).warnings;
 }
 
+fn round3(v: f64) -> f64 {
+    (v * 1_000.0).round() / 1_000.0
+}
+
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+// ============================================================================
+// v0.4.0 Deterministic Offline Chemistry & NMR Engines (Tools 12–16)
+// ============================================================================
+
+fn scene_graph_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "style_id": { "type": "string" },
+            "atoms": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "element": { "type": "string" }
+                    }
+                }
+            },
+            "bonds": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "order": { "type": "string" }
+                    }
+                }
+            },
+            "arrows": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "kind": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn parse_scene_value(val: &Value, tool: &str, field: &str) -> Result<SceneGraph, AiError> {
+    let scene = match val {
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`{field}` string must not be empty"),
+                });
+            }
+            serde_json::from_str::<SceneGraph>(trimmed).map_err(|e| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("invalid `{field}` JSON string: {e}"),
+            })?
+        }
+        obj if obj.is_object() => {
+            if let Some(n_atoms) = obj.get("atoms").and_then(Value::as_array).map(Vec::len)
+                && n_atoms > MAX_IMPORT_ATOMS
+            {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "`{field}` atom count {n_atoms} exceeds maximum allowed ({MAX_IMPORT_ATOMS})"
+                    ),
+                });
+            }
+            if let Some(n_bonds) = obj.get("bonds").and_then(Value::as_array).map(Vec::len)
+                && n_bonds > MAX_IMPORT_BONDS
+            {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "`{field}` bond count {n_bonds} exceeds maximum allowed ({MAX_IMPORT_BONDS})"
+                    ),
+                });
+            }
+            serde_json::from_value::<SceneGraph>(obj.clone()).map_err(|e| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("invalid `{field}` object: {e}"),
+            })?
+        }
+        _ => {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!(
+                    "`{field}` must be a SceneGraph JSON object or serialized JSON string"
+                ),
+            });
+        }
+    };
+    if scene.atoms.len() > MAX_IMPORT_ATOMS || scene.bonds.len() > MAX_IMPORT_BONDS {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!(
+                "`{field}` exceeds scene size limits (atoms: {}/{MAX_IMPORT_ATOMS}, bonds: {}/{MAX_IMPORT_BONDS})",
+                scene.atoms.len(),
+                scene.bonds.len()
+            ),
+        });
+    }
+    Ok(scene)
+}
+
+fn parse_optional_scene_arg(args: &Value, tool: &str) -> Result<Option<SceneGraph>, AiError> {
+    match args.get("scene_json") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(v) => Ok(Some(parse_scene_value(v, tool, "scene_json")?)),
+    }
+}
+
+fn resolve_active_or_live_scene(ctx: &mut ToolContext) -> Option<SceneGraph> {
+    if let Some(bridge) = resolve_live_bridge_info(ctx)
+        && let Some(live_scene) = fetch_live_scene(&bridge)
+    {
+        ctx.live_atom_topology = Some(format_atom_topology_table(&live_scene));
+        ctx.active_scene = Some(live_scene.clone());
+        return Some(live_scene);
+    }
+    if let Some(ref active) = ctx.active_scene {
+        return Some(active.clone());
+    }
+    if let Some(ref raw) = ctx.live_scene_json
+        && let Ok(parsed) = serde_json::from_str::<SceneGraph>(raw)
+    {
+        ctx.live_atom_topology = Some(format_atom_topology_table(&parsed));
+        ctx.active_scene = Some(parsed.clone());
+        return Some(parsed);
+    }
+    None
+}
+
+fn element_symbol_to_atomic_num(raw: &str) -> (u8, u16) {
+    const SYMBOLS: [&str; 118] = [
+        "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S",
+        "Cl", "Ar", "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga",
+        "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd",
+        "Ag", "Cd", "In", "Sn", "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Pm",
+        "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os",
+        "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th", "Pa",
+        "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr", "Rf", "Db", "Sg",
+        "Bh", "Hs", "Mt", "Ds", "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
+    ];
+    let trimmed = raw.trim();
+    if trimmed == "D" {
+        return (1, 2);
+    }
+    if trimmed == "T" {
+        return (1, 3);
+    }
+    if let Some(pos) = SYMBOLS.iter().position(|&s| s.eq_ignore_ascii_case(trimmed)) {
+        ((pos + 1) as u8, 0)
+    } else {
+        (0, 0)
+    }
+}
+
+fn molecule2d_to_predict_molecule(mol: &Molecule2D) -> PredictMolecule {
+    let atoms = mol
+        .atoms
+        .iter()
+        .map(|a| PredictAtom {
+            id: u64::from(a.idx) + 1,
+            element: a.symbol.clone(),
+            formal_charge: a.formal_charge.clamp(i8::MIN as i32, i8::MAX as i32) as i8,
+            implicit_h: a.num_hs.min(u8::MAX as u32) as u8,
+            explicit_h_count: 0,
+            is_aromatic: a.aromatic,
+        })
+        .collect();
+    let bonds = mol
+        .bonds
+        .iter()
+        .filter_map(|b| {
+            if b.begin == b.end {
+                return None;
+            }
+            let order = if b.aromatic || b.kind == BondKind::Aromatic {
+                PredictBondOrder::Aromatic
+            } else {
+                match b.kind {
+                    BondKind::Double => PredictBondOrder::Double,
+                    BondKind::Triple | BondKind::Quadruple => PredictBondOrder::Triple,
+                    _ => PredictBondOrder::Single,
+                }
+            };
+            Some(PredictBond {
+                begin: u64::from(b.begin) + 1,
+                end: u64::from(b.end) + 1,
+                order,
+            })
+        })
+        .collect();
+    PredictMolecule { atoms, bonds }
+}
+
+fn scene_to_predict_molecule(scene: &SceneGraph) -> PredictMolecule {
+    let g = flatten_collapsed_superatoms(scene);
+    let mut arom_atoms = std::collections::BTreeSet::new();
+    for b in &g.bonds {
+        if b.order == BondOrder::Aromatic {
+            arom_atoms.insert(b.begin);
+            arom_atoms.insert(b.end);
+        }
+    }
+    let atoms = g
+        .atoms
+        .iter()
+        .map(|a| PredictAtom {
+            id: a.id.0,
+            element: a.element.clone(),
+            formal_charge: a.formal_charge,
+            implicit_h: a.implicit_h,
+            explicit_h_count: a.explicit_h,
+            is_aromatic: arom_atoms.contains(&a.id),
+        })
+        .collect();
+    let bonds = g
+        .bonds
+        .iter()
+        .filter_map(|b| {
+            if b.begin == b.end {
+                return None;
+            }
+            let order = match b.order {
+                BondOrder::Single => PredictBondOrder::Single,
+                BondOrder::Double => PredictBondOrder::Double,
+                BondOrder::Triple | BondOrder::Quadruple => PredictBondOrder::Triple,
+                BondOrder::Aromatic => PredictBondOrder::Aromatic,
+            };
+            Some(PredictBond {
+                begin: b.begin.0,
+                end: b.end.0,
+                order,
+            })
+        })
+        .collect();
+    PredictMolecule { atoms, bonds }
+}
+
+fn scene_to_descriptor_graph(scene: &SceneGraph) -> DescriptorGraph {
+    let g = flatten_collapsed_superatoms(scene);
+    let pred = scene_to_predict_molecule(&g);
+    let has_any_h_spec = g
+        .atoms
+        .iter()
+        .any(|a| a.implicit_h > 0 || a.explicit_h > 0 || a.element.trim().eq_ignore_ascii_case("H"));
+
+    let mut id_to_idx: BTreeMap<AtomId, usize> = BTreeMap::new();
+    let mut arom_atoms = std::collections::BTreeSet::new();
+    for b in &g.bonds {
+        if b.order == BondOrder::Aromatic {
+            arom_atoms.insert(b.begin);
+            arom_atoms.insert(b.end);
+        }
+    }
+
+    let mut graph = DescriptorGraph::new();
+    for a in &g.atoms {
+        let (z, default_iso) = element_symbol_to_atomic_num(&a.element);
+        let iso = a.isotope.unwrap_or(default_iso);
+        let num_hs = if has_any_h_spec {
+            u32::from(a.implicit_h) + u32::from(a.explicit_h)
+        } else {
+            u32::from(infer_implicit_h(&pred, a.id.0))
+        };
+        let idx = graph.add_atom(DescriptorAtom {
+            atomic_num: z,
+            isotope: iso,
+            formal_charge: i32::from(a.formal_charge),
+            num_hs,
+            aromatic: arom_atoms.contains(&a.id),
+        });
+        id_to_idx.insert(a.id, idx);
+    }
+
+    for b in &g.bonds {
+        if b.begin == b.end {
+            continue;
+        }
+        let (Some(&u), Some(&v)) = (id_to_idx.get(&b.begin), id_to_idx.get(&b.end)) else {
+            continue;
+        };
+        let (kind, aromatic) = match b.order {
+            BondOrder::Single => (BondKind::Single, false),
+            BondOrder::Double => (BondKind::Double, false),
+            BondOrder::Triple => (BondKind::Triple, false),
+            BondOrder::Quadruple => (BondKind::Quadruple, false),
+            BondOrder::Aromatic => (BondKind::Aromatic, true),
+        };
+        graph.bonds.push(DescriptorBond {
+            begin: u,
+            end: v,
+            kind,
+            aromatic,
+        });
+    }
+
+    // Mark alternating Kekulé 6-membered rings as aromatic so pure-Rust descriptor
+    // calculations match RDKit aromaticity even when RDKit is unavailable.
+    // Guard against combinatorial DFS blowup on huge or dense synthetic graphs.
+    const MAX_AROMATIC_PERCEPTION_ATOMS: usize = 2_000;
+    const MAX_DFS_STEPS: usize = 50_000;
+    let n = graph.atoms.len();
+    if scene.atoms.len() <= MAX_AROMATIC_PERCEPTION_ATOMS && n <= MAX_AROMATIC_PERCEPTION_ATOMS {
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+        for (bi, b) in graph.bonds.iter().enumerate() {
+            adj[b.begin].push((b.end, bi));
+            adj[b.end].push((b.begin, bi));
+        }
+        let mut kekule_arom_atoms = vec![false; n];
+        let mut kekule_arom_bonds = vec![false; graph.bonds.len()];
+        let mut dfs_steps = 0usize;
+        'outer: for start in 0..n {
+            if !matches!(graph.atoms[start].atomic_num, 6 | 7) {
+                continue;
+            }
+            let mut stack: Vec<(usize, Vec<usize>, Vec<usize>)> =
+                vec![(start, vec![start], Vec::new())];
+            while let Some((curr, path, bpath)) = stack.pop() {
+                dfs_steps += 1;
+                if dfs_steps > MAX_DFS_STEPS {
+                    break 'outer;
+                }
+                if path.len() == 6 {
+                    if let Some(&(_, close_bi)) = adj[curr].iter().find(|&&(nb, _)| nb == start) {
+                        let mut all_bonds = bpath.clone();
+                        all_bonds.push(close_bi);
+                        let dbl = all_bonds
+                            .iter()
+                            .filter(|&&bi| graph.bonds[bi].kind == BondKind::Double)
+                            .count();
+                        let all_cn = path
+                            .iter()
+                            .all(|&u| matches!(graph.atoms[u].atomic_num, 6 | 7));
+                        let all_have_dbl = path.iter().all(|&u| {
+                            adj[u]
+                                .iter()
+                                .any(|&(_, bi)| graph.bonds[bi].kind == BondKind::Double)
+                        });
+                        if all_cn && dbl == 3 && all_have_dbl {
+                            for &u in &path {
+                                kekule_arom_atoms[u] = true;
+                            }
+                            for &bi in &all_bonds {
+                                kekule_arom_bonds[bi] = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for &(nxt, bi) in &adj[curr] {
+                    if nxt <= start || path.contains(&nxt) {
+                        continue;
+                    }
+                    if !matches!(graph.atoms[nxt].atomic_num, 6 | 7) {
+                        continue;
+                    }
+                    dfs_steps += 1;
+                    if dfs_steps > MAX_DFS_STEPS {
+                        break 'outer;
+                    }
+                    let mut np = path.clone();
+                    np.push(nxt);
+                    let mut nb = bpath.clone();
+                    nb.push(bi);
+                    stack.push((nxt, np, nb));
+                }
+            }
+        }
+        for (i, &flag) in kekule_arom_atoms.iter().enumerate() {
+            if flag {
+                graph.atoms[i].aromatic = true;
+            }
+        }
+        for (bi, &flag) in kekule_arom_bonds.iter().enumerate() {
+            if flag {
+                graph.bonds[bi].aromatic = true;
+            }
+        }
+    }
+
+    graph
+}
+
+fn resolve_predict_molecule(
+    args: &Value,
+    ctx: &mut ToolContext,
+    tool: &str,
+) -> Result<(PredictMolecule, &'static str, Option<String>), AiError> {
+    if let Some(scene) = parse_optional_scene_arg(args, tool)? {
+        if scene.atoms.is_empty() {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "`scene_json` contains no atoms".to_owned(),
+            });
+        }
+        return Ok((scene_to_predict_molecule(&scene), "scene_json", None));
+    }
+
+    if let Some(smiles) = args
+        .get("smiles")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let rd = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
+        let mol = rd
+            .from_smiles(smiles)
+            .map_err(|e| AiError::Chemistry(format!("RDKit SMILES parse failed: {e}")))?;
+        let canonical = mol.canonical_smiles.clone();
+        return Ok((
+            molecule2d_to_predict_molecule(&mol),
+            "smiles",
+            Some(canonical),
+        ));
+    }
+
+    if let Some(scene) = resolve_active_or_live_scene(ctx) {
+        if scene.atoms.is_empty() {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "active canvas SceneGraph contains no atoms".to_owned(),
+            });
+        }
+        return Ok((scene_to_predict_molecule(&scene), "active_scene", None));
+    }
+
+    Err(AiError::InvalidArgs {
+        tool: tool.to_owned(),
+        message: "supply `smiles`, `scene_json`, or open a structure on the active canvas"
+            .to_owned(),
+    })
+}
+
+fn exec_resolve_name_or_cas(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 25) as usize;
+
+    let query_opt = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let smiles_opt = args
+        .get("smiles")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scene_opt = parse_optional_scene_arg(&args, "resolve_name_or_cas")?;
+
+    if let Some(query) = query_opt {
+        let resolved = naming_resolve_name_or_cas(query).or_else(|| {
+            parse_iupac_to_smiles(query).map(|smiles| chem_model::naming::NameResolution {
+                canonical_name: query.split_whitespace().collect::<Vec<_>>().join(" "),
+                cas: None,
+                smiles,
+                source: "systematic_iupac".to_owned(),
+                category: None,
+            })
+        });
+        let alternatives = search_chemicals(query, limit);
+        let found = resolved.is_some();
+
+        let (canonical_name, cas, smiles, source, category) = match resolved {
+            Some(r) => (
+                Some(r.canonical_name),
+                r.cas,
+                Some(r.smiles),
+                r.source,
+                r.category,
+            ),
+            None => (None, None, None, "not_found".to_owned(), None),
+        };
+
+        let summary = if let Some(ref cname) = canonical_name {
+            let cas_part = cas
+                .as_deref()
+                .map(|c| format!(", CAS {c}"))
+                .unwrap_or_default();
+            format!(
+                "Resolved `{query}` -> {cname}{cas_part} (SMILES: {}, source: {source})",
+                smiles.as_deref().unwrap_or("N/A")
+            )
+        } else {
+            format!(
+                "Could not directly resolve `{query}` ({} ranked curated alternative(s) found)",
+                alternatives.len()
+            )
+        };
+
+        return Ok(ToolExecutionOutput {
+            result: json!({
+                "mode": "name_to_structure",
+                "query": query,
+                "found": found,
+                "canonical_name": canonical_name,
+                "cas": cas,
+                "smiles": smiles,
+                "source": source,
+                "category": category,
+                "alternatives": alternatives,
+            }),
+            mutated_scene: None,
+            summary,
+        });
+    }
+
+    // Structure-to-name path: explicit `scene_json`, explicit `smiles`, or active scene fallback.
+    let (scene, input_smiles, mode_source) = if let Some(sc) = scene_opt {
+        (sc, smiles_opt.map(ToOwned::to_owned), "scene_json")
+    } else if let Some(smi) = smiles_opt {
+        (SceneGraph::default(), Some(smi.to_owned()), "smiles")
+    } else if let Some(sc) = resolve_active_or_live_scene(ctx) {
+        (sc, None, "active_scene")
+    } else {
+        return Err(AiError::InvalidArgs {
+            tool: "resolve_name_or_cas".to_owned(),
+            message: "supply `query`, `smiles`, `scene_json`, or open a structure on the active canvas".to_owned(),
+        });
+    };
+
+    if scene.atoms.is_empty() && input_smiles.is_none() {
+        return Err(AiError::InvalidArgs {
+            tool: "resolve_name_or_cas".to_owned(),
+            message: "supplied SceneGraph contains no atoms".to_owned(),
+        });
+    }
+
+    // Optionally enrich canonical SMILES and InChIKey via RDKit if loaded (pure-Rust fallback works without it).
+    let (canonical_smiles_hint, inchikey_hint) = if let Some(ref smi) = input_smiles {
+        if let Ok(rd) = chem_rdkit_bridge::bridge()
+            && let Ok(mol) = rd.from_smiles(smi)
+        {
+            (Some(mol.canonical_smiles), mol.inchikey)
+        } else {
+            (Some(smi.clone()), None)
+        }
+    } else if !scene.atoms.is_empty()
+        && let Ok(rd) = chem_rdkit_bridge::bridge()
+        && let Ok(mol) = rd.properties_from_molblock(&scene_to_v3000_molblock(&scene))
+    {
+        (Some(mol.canonical_smiles), mol.inchikey)
+    } else {
+        (None, None)
+    };
+
+    let named = structure_to_name(
+        &scene,
+        canonical_smiles_hint.as_deref(),
+        inchikey_hint.as_deref(),
+    );
+
+    if let Some(name) = named {
+        let lookup = naming_resolve_name_or_cas(&name);
+        let alternatives = search_chemicals(&name, limit);
+        let cas = lookup.as_ref().and_then(|r| r.cas.clone());
+        let resolved_smiles = lookup
+            .as_ref()
+            .map(|r| r.smiles.clone())
+            .or(canonical_smiles_hint)
+            .or(input_smiles);
+        let source = lookup
+            .as_ref()
+            .map(|r| r.source.clone())
+            .unwrap_or_else(|| "structure_to_name".to_owned());
+        let category = lookup.and_then(|r| r.category);
+
+        let cas_part = cas
+            .as_deref()
+            .map(|c| format!(", CAS {c}"))
+            .unwrap_or_default();
+        let summary = format!("Named structure ({mode_source}) -> {name}{cas_part} ({source})");
+        Ok(ToolExecutionOutput {
+            result: json!({
+                "mode": "structure_to_name",
+                "input_source": mode_source,
+                "found": true,
+                "canonical_name": name,
+                "cas": cas,
+                "smiles": resolved_smiles,
+                "source": source,
+                "category": category,
+                "alternatives": alternatives,
+            }),
+            mutated_scene: None,
+            summary,
+        })
+    } else {
+        Ok(ToolExecutionOutput {
+            result: json!({
+                "mode": "structure_to_name",
+                "input_source": mode_source,
+                "found": false,
+                "canonical_name": Value::Null,
+                "cas": Value::Null,
+                "smiles": canonical_smiles_hint.or(input_smiles),
+                "source": "not_found",
+                "category": Value::Null,
+                "alternatives": [],
+            }),
+            mutated_scene: None,
+            summary: format!("Structure ({mode_source}) is outside offline naming coverage"),
+        })
+    }
+}
+
+fn shift_confidence(uncertainty_ppm: f64, is_c13: bool) -> f64 {
+    let scale = if is_c13 { 15.0 } else { 1.5 };
+    round3((1.0 - (uncertainty_ppm.max(0.0) / scale)).clamp(0.35, 0.98))
+}
+
+fn exec_predict_nmr_shifts(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let nucleus_raw = args
+        .get("nucleus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("both");
+    let nucleus = match nucleus_raw.to_ascii_lowercase().as_str() {
+        "1h" | "h" | "h1" => "1H",
+        "13c" | "c" | "c13" => "13C",
+        "both" | "all" => "both",
+        other => {
+            return Err(AiError::InvalidArgs {
+                tool: "predict_nmr_shifts".to_owned(),
+                message: format!("unsupported `nucleus` `{other}` (expected \"1H\", \"13C\", or \"both\")"),
+            });
+        }
+    };
+
+    let (pred_mol, input_source, canonical_smiles) =
+        resolve_predict_molecule(&args, ctx, "predict_nmr_shifts")?;
+    let report = predict_nmr_1d(&pred_mol);
+
+    let include_1h = nucleus == "1H" || nucleus == "both";
+    let include_13c = nucleus == "13C" || nucleus == "both";
+
+    let proton_shifts: Vec<Value> = if include_1h {
+        report
+            .proton_shifts
+            .iter()
+            .map(|s| {
+                json!({
+                    "atom_id": s.atom_id,
+                    "nucleus": s.nucleus,
+                    "shift_ppm": s.shift_ppm,
+                    "uncertainty_ppm": s.uncertainty_ppm,
+                    "confidence": shift_confidence(s.uncertainty_ppm, false),
+                    "h_count": s.h_count,
+                    "multiplicity_hint": s.multiplicity_hint,
+                    "environment": s.environment,
+                    "equivalent_group": s.equivalent_group,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let grouped_proton_signals: Vec<Value> = if include_1h {
+        report
+            .grouped_proton_signals
+            .iter()
+            .map(|g| {
+                json!({
+                    "equivalent_group": g.equivalent_group,
+                    "atom_ids": g.atom_ids,
+                    "total_h": g.total_h,
+                    "shift_ppm": g.shift_ppm,
+                    "uncertainty_ppm": g.uncertainty_ppm,
+                    "confidence": shift_confidence(g.uncertainty_ppm, false),
+                    "multiplicity_hint": g.multiplicity_hint,
+                    "environment": g.environment,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let carbon_shifts: Vec<Value> = if include_13c {
+        report
+            .carbon_shifts
+            .iter()
+            .map(|s| {
+                json!({
+                    "atom_id": s.atom_id,
+                    "nucleus": s.nucleus,
+                    "shift_ppm": s.shift_ppm,
+                    "uncertainty_ppm": s.uncertainty_ppm,
+                    "confidence": shift_confidence(s.uncertainty_ppm, true),
+                    "h_count": s.h_count,
+                    "multiplicity_hint": s.multiplicity_hint,
+                    "environment": s.environment,
+                    "equivalent_group": s.equivalent_group,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mean_h_conf = if include_1h && !report.grouped_proton_signals.is_empty() {
+        let sum: f64 = report
+            .grouped_proton_signals
+            .iter()
+            .map(|g| shift_confidence(g.uncertainty_ppm, false))
+            .sum();
+        Some(round3(sum / report.grouped_proton_signals.len() as f64))
+    } else {
+        None
+    };
+    let mean_c_conf = if include_13c && !report.carbon_shifts.is_empty() {
+        let sum: f64 = report
+            .carbon_shifts
+            .iter()
+            .map(|s| shift_confidence(s.uncertainty_ppm, true))
+            .sum();
+        Some(round3(sum / report.carbon_shifts.len() as f64))
+    } else {
+        None
+    };
+
+    let summary = format!(
+        "Predicted {nucleus} NMR shifts ({input_source}): {} grouped 1H signal(s), {} 13C site(s)",
+        grouped_proton_signals.len(),
+        carbon_shifts.len()
+    );
+
+    Ok(ToolExecutionOutput {
+        result: json!({
+            "method": "empirical_additive_increment",
+            "disclaimer": "Offline empirical additive increment prediction (Pretsch/Shoolery/Grant-Paul/Lindeman-Adams) — NOT DFT quantum-chemical shift prediction.",
+            "input_source": input_source,
+            "canonical_smiles": canonical_smiles,
+            "nucleus": nucleus,
+            "proton_shifts": proton_shifts,
+            "grouped_proton_signals": grouped_proton_signals,
+            "carbon_shifts": carbon_shifts,
+            "confidence_summary": {
+                "mean_1h_confidence": mean_h_conf,
+                "mean_13c_confidence": mean_c_conf,
+            },
+        }),
+        mutated_scene: None,
+        summary,
+    })
+}
+
+const MAX_FLEXIBLE_MULTIPLETS: usize = 512;
+
+fn parse_flexible_multiplets(val: &Value) -> Result<Vec<Multiplet1D>, AiError> {
+    let Some(items) = val.as_array() else {
+        return Err(AiError::InvalidArgs {
+            tool: "auto_assign_nmr".to_owned(),
+            message: "`multiplets` must be an array".to_owned(),
+        });
+    };
+    if items.len() > MAX_FLEXIBLE_MULTIPLETS {
+        return Err(AiError::InvalidArgs {
+            tool: "auto_assign_nmr".to_owned(),
+            message: format!(
+                "`multiplets` count {} exceeds maximum allowed ({MAX_FLEXIBLE_MULTIPLETS})",
+                items.len()
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let default_id = format!("M{}", idx + 1);
+        if let Some(ppm) = item.as_f64().filter(|v| v.is_finite()) {
+            out.push(Multiplet1D {
+                id: default_id,
+                k_start: 0,
+                k_end: 0,
+                ppm_center: ppm,
+                ppm_high: ppm,
+                ppm_low: ppm,
+                raw_area: 1.0,
+                normalized_h: None,
+                lines_hz: Vec::new(),
+                multiplicity: String::new(),
+                j_hz: Vec::new(),
+            });
+        } else if item.is_object() {
+            let ppm = item
+                .get("ppm_center")
+                .or_else(|| item.get("ppm"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: "auto_assign_nmr".to_owned(),
+                    message: format!("multiplet[{idx}] missing finite numeric `ppm` or `ppm_center`"),
+                })?;
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or(default_id);
+            let multiplicity = item
+                .get("multiplicity")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let normalized_h = item
+                .get("normalized_h")
+                .or_else(|| item.get("integral"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let is_neg = item
+                .get("polarity")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("negative") || p.eq_ignore_ascii_case("inverted"));
+            let raw_area = item
+                .get("raw_area")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or_else(|| {
+                    let mag = normalized_h.unwrap_or(1.0);
+                    if is_neg { -mag } else { mag }
+                });
+            let (ppm_high, ppm_low) = if let Some(arr) =
+                item.get("ppm_range").and_then(Value::as_array)
+                && arr.len() == 2
+                && let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64())
+                && a.is_finite()
+                && b.is_finite()
+            {
+                (a.max(b), a.min(b))
+            } else {
+                let hi = item
+                    .get("ppm_high")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(ppm);
+                let lo = item
+                    .get("ppm_low")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(ppm);
+                (hi.max(lo), hi.min(lo))
+            };
+            let j_hz = item
+                .get("j_hz")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .collect::<Vec<f64>>()
+                })
+                .unwrap_or_default();
+            out.push(Multiplet1D {
+                id,
+                k_start: 0,
+                k_end: 0,
+                ppm_center: ppm,
+                ppm_high,
+                ppm_low,
+                raw_area,
+                normalized_h,
+                lines_hz: Vec::new(),
+                multiplicity,
+                j_hz,
+            });
+        } else {
+            return Err(AiError::InvalidArgs {
+                tool: "auto_assign_nmr".to_owned(),
+                message: format!(
+                    "multiplet[{idx}] must be a numeric ppm value or multiplet object"
+                ),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn nmr_peaks_to_multiplets(peaks: &[NmrPeak]) -> Vec<Multiplet1D> {
+    peaks
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let (ppm_high, ppm_low) = match p.ppm_range {
+                Some([a, b]) => (a.max(b), a.min(b)),
+                None => (p.ppm, p.ppm),
+            };
+            let is_neg = p.polarity.eq_ignore_ascii_case("negative");
+            let mag = p.integral.unwrap_or_else(|| p.rel_intensity.abs().max(0.01));
+            Multiplet1D {
+                id: format!("M{}", idx + 1),
+                k_start: 0,
+                k_end: 0,
+                ppm_center: p.ppm,
+                ppm_high,
+                ppm_low,
+                raw_area: if is_neg { -mag } else { mag },
+                normalized_h: p.integral,
+                lines_hz: Vec::new(),
+                multiplicity: p.multiplicity.clone().unwrap_or_default(),
+                j_hz: p.j_hz.clone().unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+fn exec_auto_assign_nmr(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let (pred_mol, structure_source, canonical_smiles) =
+        resolve_predict_molecule(&args, ctx, "auto_assign_nmr")?;
+
+    let (exp_multiplets, exp_source, inferred_nucleus, inferred_dept) =
+        if let Some(m_val) = args.get("multiplets").filter(|v| !v.is_null()) {
+            let parsed = parse_flexible_multiplets(m_val)?;
+            (parsed, "supplied_multiplets", None, None)
+        } else if let Some(bpath) = args
+            .get("bruker_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("live"))
+        {
+            let proc = process_bruker_1d(Path::new(bpath), 80)?;
+            let src_peaks = if !proc.multiplets.is_empty() {
+                &proc.multiplets
+            } else {
+                &proc.peaks
+            };
+            (
+                nmr_peaks_to_multiplets(src_peaks),
+                "bruker_path",
+                Some(proc.nucleus),
+                Some(proc.is_dept_or_phase_edited),
+            )
+        } else if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
+            let proc = process_live_nmr_snapshot(&snap, 80)?;
+            let src_peaks = if !proc.multiplets.is_empty() {
+                &proc.multiplets
+            } else {
+                &proc.peaks
+            };
+            (
+                nmr_peaks_to_multiplets(src_peaks),
+                "live_nmr_snapshot",
+                Some(proc.nucleus),
+                Some(proc.is_dept_or_phase_edited),
+            )
+        } else {
+            return Err(AiError::InvalidArgs {
+                tool: "auto_assign_nmr".to_owned(),
+                message: "supply `multiplets`, `bruker_path`, or connect to a live NMR spectrum"
+                    .to_owned(),
+            });
+        };
+
+    if exp_multiplets.is_empty() {
+        return Err(AiError::InvalidArgs {
+            tool: "auto_assign_nmr".to_owned(),
+            message: "no experimental multiplets available for auto-assignment".to_owned(),
+        });
+    }
+
+    let raw_nuc = args
+        .get("nucleus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(inferred_nucleus)
+        .unwrap_or_else(|| "1H".to_owned());
+    let nucleus = match raw_nuc
+        .trim()
+        .trim_matches(['<', '>'])
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "1h" | "h" | "h1" => "1H",
+        "13c" | "c" | "c13" => "13C",
+        other => {
+            return Err(AiError::InvalidArgs {
+                tool: "auto_assign_nmr".to_owned(),
+                message: format!("unsupported `nucleus` `{other}` (expected \"1H\" or \"13C\")"),
+            });
+        }
+    };
+    let is_dept135 = args
+        .get("is_dept135")
+        .and_then(Value::as_bool)
+        .or(inferred_dept)
+        .unwrap_or(false);
+
+    let prediction = predict_nmr_1d(&pred_mol);
+    let mut suggestions =
+        auto_assign_multiplets(&prediction, &exp_multiplets, nucleus, is_dept135);
+
+    // Rank best-confidence matches first (tie-broken by smallest |delta_ppm|, then index).
+    suggestions.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| a.delta_ppm.abs().total_cmp(&b.delta_ppm.abs()))
+            .then_with(|| a.multiplet_index.cmp(&b.multiplet_index))
+    });
+
+    let matched_multiplet_indices: std::collections::BTreeSet<usize> =
+        suggestions.iter().map(|s| s.multiplet_index).collect();
+    let matched_atom_ids: std::collections::BTreeSet<u64> = suggestions
+        .iter()
+        .flat_map(|s| s.atom_ids.iter().copied())
+        .collect();
+
+    let mut unmatched_warnings: Vec<String> = Vec::new();
+    let mut unmatched_multiplet_indices: Vec<usize> = Vec::new();
+    for (idx, m) in exp_multiplets.iter().enumerate() {
+        if !matched_multiplet_indices.contains(&idx) {
+            unmatched_multiplet_indices.push(idx);
+            unmatched_warnings.push(format!(
+                "Experimental multiplet {} at {:.2} ppm could not be matched to any predicted {nucleus} signal",
+                m.id, m.ppm_center
+            ));
+        }
+    }
+
+    let mut unmatched_atom_ids: Vec<u64> = Vec::new();
+    let predicted_signal_count: usize;
+    if nucleus == "13C" {
+        let mut seen_groups = std::collections::BTreeSet::new();
+        let mut count = 0usize;
+        for c in &prediction.carbon_shifts {
+            if is_dept135 && c.h_count == 0 {
+                continue;
+            }
+            if c.equivalent_group != 0 && !seen_groups.insert(c.equivalent_group) {
+                continue;
+            }
+            count += 1;
+            if !matched_atom_ids.contains(&c.atom_id) {
+                unmatched_atom_ids.push(c.atom_id);
+                unmatched_warnings.push(format!(
+                    "Predicted 13C signal at {:.1} ppm ({}, atom {}) has no matched experimental peak",
+                    c.shift_ppm, c.environment, c.atom_id
+                ));
+            }
+        }
+        predicted_signal_count = count;
+    } else {
+        predicted_signal_count = prediction.grouped_proton_signals.len();
+        for g in &prediction.grouped_proton_signals {
+            if !g.atom_ids.iter().any(|id| matched_atom_ids.contains(id)) {
+                unmatched_atom_ids.extend(g.atom_ids.iter().copied());
+                unmatched_warnings.push(format!(
+                    "Predicted 1H signal at {:.2} ppm ({}H, {}, atoms {:?}) has no matched experimental multiplet",
+                    g.shift_ppm, g.total_h, g.environment, g.atom_ids
+                ));
+            }
+        }
+    }
+
+    let assignments: Vec<Value> = suggestions
+        .iter()
+        .enumerate()
+        .map(|(rank_idx, s)| {
+            let mult_id = exp_multiplets
+                .get(s.multiplet_index)
+                .map(|m| m.id.as_str())
+                .unwrap_or("?");
+            json!({
+                "rank": rank_idx + 1,
+                "multiplet_index": s.multiplet_index,
+                "multiplet_id": mult_id,
+                "atom_ids": s.atom_ids,
+                "predicted_ppm": s.predicted_ppm,
+                "experimental_ppm": round3(s.multiplet_center_ppm),
+                "delta_ppm": s.delta_ppm,
+                "confidence": s.confidence,
+                "score": s.confidence,
+                "rationale": s.rationale,
+            })
+        })
+        .collect();
+
+    let summary = format!(
+        "Auto-assigned {}/{} experimental {nucleus} multiplet(s) ({} predicted signal(s), {} unmatched warning(s))",
+        assignments.len(),
+        exp_multiplets.len(),
+        predicted_signal_count,
+        unmatched_warnings.len()
+    );
+
+    Ok(ToolExecutionOutput {
+        result: json!({
+            "method": "hungarian_optimal_matching",
+            "structure_source": structure_source,
+            "experimental_source": exp_source,
+            "canonical_smiles": canonical_smiles,
+            "nucleus": nucleus,
+            "is_dept135": is_dept135,
+            "matched_count": assignments.len(),
+            "experimental_multiplet_count": exp_multiplets.len(),
+            "predicted_signal_count": predicted_signal_count,
+            "assignments": assignments,
+            "unmatched_multiplet_indices": unmatched_multiplet_indices,
+            "unmatched_atom_ids": unmatched_atom_ids,
+            "unmatched_warnings": unmatched_warnings,
+        }),
+        mutated_scene: None,
+        summary,
+    })
+}
+
+fn parse_isotope_adduct(raw: &str) -> Result<IsotopeAdduct, AiError> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches(['+', '-'])
+        .to_ascii_lowercase()
+        .replace(' ', "");
+    match raw.trim().to_ascii_lowercase().replace(' ', "").as_str() {
+        "m+h" | "[m+h]+" | "m_plus_h" => Ok(IsotopeAdduct::MPlusH),
+        "m+na" | "[m+na]+" | "m_plus_na" => Ok(IsotopeAdduct::MPlusNa),
+        "m+k" | "[m+k]+" | "m_plus_k" => Ok(IsotopeAdduct::MPlusK),
+        "m-h" | "[m-h]-" | "m_minus_h" => Ok(IsotopeAdduct::MMinusH),
+        "m+cl" | "[m+cl]-" | "m_plus_cl" => Ok(IsotopeAdduct::MPlusCl),
+        "m+2h" | "[m+2h]2+" | "m_plus_2h" => Ok(IsotopeAdduct::MPlus2H),
+        "m" | "neutral" => Ok(IsotopeAdduct::Neutral),
+        _ => match cleaned.as_str() {
+            "m+h" => Ok(IsotopeAdduct::MPlusH),
+            "m+na" => Ok(IsotopeAdduct::MPlusNa),
+            "m+k" => Ok(IsotopeAdduct::MPlusK),
+            "m-h" => Ok(IsotopeAdduct::MMinusH),
+            "m+cl" => Ok(IsotopeAdduct::MPlusCl),
+            _ => Err(AiError::InvalidArgs {
+                tool: "compute_medchem_descriptors".to_owned(),
+                message: format!(
+                    "unsupported `adduct` `{raw}` (expected M+H, M+Na, M-H, M+Cl, M+K, M+2H, or Neutral)"
+                ),
+            }),
+        },
+    }
+}
+
+fn exec_compute_medchem_descriptors(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let adduct_str = args
+        .get("adduct")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("M+H");
+    let adduct = parse_isotope_adduct(adduct_str)?;
+
+    let resolution = match args.get("resolution").filter(|v| !v.is_null()) {
+        None => 10_000.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map(|r| r.clamp(100.0, 1_000_000.0))
+            .ok_or_else(|| AiError::InvalidArgs {
+                tool: "compute_medchem_descriptors".to_owned(),
+                message: "`resolution` must be a positive finite number".to_owned(),
+            })?,
+    };
+
+    let (descriptors, composition, input_source, canonical_smiles): (
+        chem_rdkit_bridge::descriptors::PhyschemDescriptors,
+        Composition,
+        &'static str,
+        Option<String>,
+    ) = if let Some(scene) = parse_optional_scene_arg(&args, "compute_medchem_descriptors")? {
+        if scene.atoms.is_empty() {
+            return Err(AiError::InvalidArgs {
+                tool: "compute_medchem_descriptors".to_owned(),
+                message: "`scene_json` contains no atoms".to_owned(),
+            });
+        }
+        if let Ok(rd) = chem_rdkit_bridge::bridge()
+            && let Ok(mol) = rd.properties_from_molblock(&scene_to_v3000_molblock(&scene))
+        {
+            let desc = compute_descriptors(&mol);
+            let comp = mol.composition();
+            (desc, comp, "scene_json", Some(mol.canonical_smiles))
+        } else {
+            let graph = scene_to_descriptor_graph(&scene);
+            let desc = compute_descriptors_from_graph(&graph);
+            let comp = graph.composition();
+            (desc, comp, "scene_json", None)
+        }
+    } else if let Some(smiles) = args
+        .get("smiles")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let rd = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
+        let mol = rd
+            .from_smiles(smiles)
+            .map_err(|e| AiError::Chemistry(format!("RDKit SMILES parse failed: {e}")))?;
+        let desc = compute_descriptors(&mol);
+        let comp = mol.composition();
+        (desc, comp, "smiles", Some(mol.canonical_smiles))
+    } else if let Some(scene) = resolve_active_or_live_scene(ctx) {
+        if scene.atoms.is_empty() {
+            return Err(AiError::InvalidArgs {
+                tool: "compute_medchem_descriptors".to_owned(),
+                message: "active canvas SceneGraph contains no atoms".to_owned(),
+            });
+        }
+        if let Ok(rd) = chem_rdkit_bridge::bridge()
+            && let Ok(mol) = rd.properties_from_molblock(&scene_to_v3000_molblock(&scene))
+        {
+            let desc = compute_descriptors(&mol);
+            let comp = mol.composition();
+            (desc, comp, "active_scene", Some(mol.canonical_smiles))
+        } else {
+            let graph = scene_to_descriptor_graph(&scene);
+            let desc = compute_descriptors_from_graph(&graph);
+            let comp = graph.composition();
+            (desc, comp, "active_scene", None)
+        }
+    } else {
+        return Err(AiError::InvalidArgs {
+            tool: "compute_medchem_descriptors".to_owned(),
+            message: "supply `smiles`, `scene_json`, or open a structure on the active canvas"
+                .to_owned(),
+        });
+    };
+
+    let formula = composition.hill_formula();
+    let isotope_pattern = simulate_isotope_pattern(&composition, adduct, resolution);
+
+    let summary = format!(
+        "MedChem descriptors for {formula} ({input_source}): MW {:.2}, cLogP {:.2}, TPSA {:.1} Å², QED {:.3}, Lipinski {}, Veber {}, {} alert(s); {} m/z {:.4}",
+        descriptors.molecular_weight,
+        descriptors.clogp,
+        descriptors.tpsa,
+        descriptors.qed,
+        if descriptors.lipinski_pass { "pass" } else { "fail" },
+        if descriptors.veber_pass { "pass" } else { "fail" },
+        descriptors.structural_alerts.len(),
+        isotope_pattern.adduct,
+        isotope_pattern.monoisotopic_mz
+    );
+
+    Ok(ToolExecutionOutput {
+        result: json!({
+            "input_source": input_source,
+            "formula": formula,
+            "canonical_smiles": canonical_smiles,
+            "molecular_weight": round4(descriptors.molecular_weight),
+            "exact_mass": round4(descriptors.exact_mass),
+            "clogp": round3(descriptors.clogp),
+            "tpsa": round3(descriptors.tpsa),
+            "hbd": descriptors.hbd,
+            "hba": descriptors.hba,
+            "rotatable_bonds": descriptors.rotatable_bonds,
+            "heavy_atom_count": descriptors.heavy_atom_count,
+            "ring_count": descriptors.ring_count,
+            "aromatic_ring_count": descriptors.aromatic_ring_count,
+            "fsp3": round3(descriptors.fsp3),
+            "molar_refractivity": round3(descriptors.molar_refractivity),
+            "lipinski_violations": descriptors.lipinski_violations,
+            "lipinski_pass": descriptors.lipinski_pass,
+            "veber_pass": descriptors.veber_pass,
+            "qed": round3(descriptors.qed),
+            "pka_estimates": descriptors.pka_estimates,
+            "structural_alerts": descriptors.structural_alerts,
+            "resolution": resolution,
+            "isotope_pattern": isotope_pattern,
+        }),
+        mutated_scene: None,
+        summary,
+    })
+}
+
+const MAX_FLEXIBLE_STOICH_ROWS: usize = 256;
+
+fn parse_flexible_stoich_rows(val: &Value) -> Result<Vec<StoichRowInput>, AiError> {
+    let Some(items) = val.as_array() else {
+        return Err(AiError::InvalidArgs {
+            tool: "calculate_stoichiometry".to_owned(),
+            message: "`rows` must be an array of stoichiometry row objects".to_owned(),
+        });
+    };
+    if items.len() > MAX_FLEXIBLE_STOICH_ROWS {
+        return Err(AiError::InvalidArgs {
+            tool: "calculate_stoichiometry".to_owned(),
+            message: format!(
+                "`rows` count {} exceeds maximum allowed ({MAX_FLEXIBLE_STOICH_ROWS})",
+                items.len()
+            ),
+        });
+    }
+    let mut rows = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(AiError::InvalidArgs {
+                tool: "calculate_stoichiometry".to_owned(),
+                message: format!("rows[{idx}] must be an object"),
+            });
+        };
+        let role = match obj
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("reactant")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "reactant" => StoichRole::Reactant,
+            "reagent" | "catalyst" | "base" | "solvent" => StoichRole::Reagent,
+            "product" => StoichRole::Product,
+            other => {
+                return Err(AiError::InvalidArgs {
+                    tool: "calculate_stoichiometry".to_owned(),
+                    message: format!(
+                        "rows[{idx}] invalid `role` `{other}` (expected reactant, reagent, catalyst, base, solvent, or product)"
+                    ),
+                });
+            }
+        };
+        let component_id = obj
+            .get("component_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{}_{}", role.as_str().to_ascii_lowercase(), idx + 1));
+        let mut formula = obj
+            .get("formula")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let mut mw = obj
+            .get("mw")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
+        // If `mw` was omitted or zero and a `smiles` is provided on the row, compute exact average MW.
+        if mw <= 0.0
+            && let Some(smi) = obj
+                .get("smiles")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Ok(rd) = chem_rdkit_bridge::bridge()
+            && let Ok(mol) = rd.from_smiles(smi)
+            && let Ok(props) = mol.properties()
+        {
+            mw = round4(props.average_mw);
+            if formula.is_empty() {
+                formula = props.hill_formula;
+            }
+        }
+
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if !formula.is_empty() {
+                    formula.clone()
+                } else {
+                    component_id.clone()
+                }
+            });
+        let equivalents = obj
+            .get("equivalents")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
+        let density_g_ml = obj
+            .get("density_g_ml")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let molarity_m = obj
+            .get("molarity_m")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let purity_pct = obj
+            .get("purity_pct")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(100.0);
+        let is_limiting = obj
+            .get("is_limiting")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        rows.push(StoichRowInput {
+            component_id,
+            name,
+            role,
+            formula,
+            mw,
+            equivalents,
+            density_g_ml,
+            molarity_m,
+            purity_pct,
+            is_limiting,
+        });
+    }
+    Ok(rows)
+}
+
+fn exec_calculate_stoichiometry(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let scale_mmol = match args.get("scale_mmol").filter(|v| !v.is_null()) {
+        None => 1.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .ok_or_else(|| AiError::InvalidArgs {
+                tool: "calculate_stoichiometry".to_owned(),
+                message: "`scale_mmol` must be a non-negative finite number".to_owned(),
+            })?,
+    };
+    let isolated_mg = match args.get("isolated_mg").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|m| m.is_finite() && *m >= 0.0)
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: "calculate_stoichiometry".to_owned(),
+                    message: "`isolated_mg` must be a non-negative finite number".to_owned(),
+                })?,
+        ),
+    };
+
+    let (rows, input_source, arrow_conditions) =
+        if let Some(rows_val) = args.get("rows").filter(|v| !v.is_null()) {
+            let parsed = parse_flexible_stoich_rows(rows_val)?;
+            (parsed, "rows", Vec::new())
+        } else if let Some(scene) = parse_optional_scene_arg(&args, "calculate_stoichiometry")? {
+            let extracted = extract_reaction_components(&scene);
+            let conds = extract_arrow_conditions(&scene);
+            (extracted, "scene_json", conds)
+        } else if let Some(scene) = resolve_active_or_live_scene(ctx) {
+            let extracted = extract_reaction_components(&scene);
+            let conds = extract_arrow_conditions(&scene);
+            (extracted, "active_scene", conds)
+        } else {
+            return Err(AiError::InvalidArgs {
+                tool: "calculate_stoichiometry".to_owned(),
+                message: "supply `rows`, `scene_json`, or open a reaction scheme on the active canvas"
+                    .to_owned(),
+            });
+        };
+
+    if rows.is_empty() {
+        return Err(AiError::InvalidArgs {
+            tool: "calculate_stoichiometry".to_owned(),
+            message: "no reaction components or stoichiometry rows found".to_owned(),
+        });
+    }
+
+    let table = compute_stoichiometry(&rows, scale_mmol, isolated_mg);
+    let yield_note = table
+        .rows
+        .iter()
+        .find_map(|r| r.yield_pct.map(|y| format!(", isolated yield {y:.1}%")))
+        .unwrap_or_default();
+    let summary = format!(
+        "Computed stoichiometry ({input_source}, scale {:.3} mmol, limiting `{}`): {} component(s){yield_note}",
+        table.scale_mmol,
+        table.limiting_id,
+        table.rows.len()
+    );
+
+    let mut result = serde_json::to_value(&table)?;
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("input_source".to_owned(), json!(input_source));
+        obj.insert("arrow_conditions".to_owned(), json!(arrow_conditions));
+    }
+
+    Ok(ToolExecutionOutput {
+        result,
+        mutated_scene: None,
+        summary,
+    })
 }

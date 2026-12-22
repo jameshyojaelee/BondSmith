@@ -1319,7 +1319,7 @@
 
   const handlers = {
     get_runtime_status: () => ({
-      app_name: 'BondSmith', version: '0.3.0-e2e', promotion_status: 'native_mac_os26_plus', low_power_mode: false, rdkit_ready: true,
+      app_name: 'BondSmith', version: '0.4.0-e2e', promotion_status: 'native_mac_os26_plus', low_power_mode: false, rdkit_ready: true,
       linux_guard: { platform: 'macos', effective_mode: 'auto', crash_sentinel_stepped_down: false, notice: null },
     }),
     list_dev_bmrb_fixtures: () => [
@@ -1611,8 +1611,8 @@
       return { enabled: mock.liveBridgeEnabled, port: mock.liveBridgePort };
     },
     app_check_update: () => ({
-      current_version: '0.3.0',
-      latest_version: '0.3.0',
+      current_version: '0.4.0',
+      latest_version: '0.4.0',
       update_available: false,
       release_url: 'https://github.com/jameshyojaelee/BondSmith/releases',
       download_url: null,
@@ -1980,6 +1980,767 @@
     ai_update_selection: (a) => {
       mock.aiSelection = Array.isArray(a.selectionIds) ? a.selectionIds : [];
       return null;
+    },
+
+    // ---- v0.4 Name/CAS Search, Templates, Quick Insert ---------------------
+    chem_search_names: (a) => {
+      const q = String(a.query || '').trim().toLowerCase();
+      const lim = Math.max(1, Number(a.limit || 20));
+      const catalog = [
+        {
+          id: 'chem-aspirin',
+          name: 'Aspirin',
+          smiles: 'CC(=O)Oc1ccccc1C(=O)O',
+          cas: '50-78-2',
+          category: 'Drug',
+          formula: 'C9H8O4',
+          mw: 180.159,
+          aliases: ['acetylsalicylic acid', '2-acetoxybenzoic acid', 'asa'],
+        },
+        {
+          id: 'chem-ibuprofen',
+          name: '(S)-Ibuprofen',
+          smiles: 'CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O',
+          cas: '51146-56-6',
+          category: 'Drug',
+          formula: 'C13H18O2',
+          mw: 206.285,
+          aliases: ['ibuprofen', 'dexibuprofen', '15687-27-1', 'advil'],
+        },
+        {
+          id: 'chem-caffeine',
+          name: 'Caffeine',
+          smiles: 'Cn1cnc2c1c(=O)n(C)c(=O)n2C',
+          cas: '58-08-2',
+          category: 'Drug',
+          formula: 'C8H10N4O2',
+          mw: 194.194,
+          aliases: ['1,3,7-trimethylxanthine', 'theine'],
+        },
+        {
+          id: 'chem-4-bromoanisole',
+          name: '4-Bromoanisole',
+          smiles: 'COc1ccc(Br)cc1',
+          cas: '104-92-7',
+          category: 'Reagent',
+          formula: 'C7H7BrO',
+          mw: 187.034,
+          aliases: ['1-bromo-4-methoxybenzene', 'p-bromoanisole'],
+        },
+        {
+          id: 'chem-phenylboronic-acid',
+          name: 'Phenylboronic acid',
+          smiles: 'OB(O)c1ccccc1',
+          cas: '98-80-6',
+          category: 'Reagent',
+          formula: 'C6H7BO2',
+          mw: 121.93,
+          aliases: ['benzeneboronic acid', 'phb(oh)2'],
+        },
+        {
+          id: 'chem-4-methoxybiphenyl',
+          name: '4-Methoxybiphenyl',
+          smiles: 'COc1ccc(-c2ccccc2)cc1',
+          cas: '613-37-6',
+          category: 'IUPAC',
+          formula: 'C13H12O',
+          mw: 184.238,
+          aliases: ['p-methoxybiphenyl'],
+        },
+        {
+          id: 'chem-acetaminophen',
+          name: 'Acetaminophen',
+          smiles: 'CC(=O)Nc1ccc(O)cc1',
+          cas: '103-90-2',
+          category: 'Drug',
+          formula: 'C8H9NO2',
+          mw: 151.163,
+          aliases: ['paracetamol', 'tylenol'],
+        },
+        {
+          id: 'chem-phenylacetaldehyde',
+          name: 'Phenylacetaldehyde',
+          smiles: 'O=CCc1ccccc1',
+          cas: '122-78-1',
+          category: 'Reagent',
+          formula: 'C8H8O',
+          mw: 120.151,
+          aliases: ['2-phenylacetaldehyde'],
+        },
+        {
+          id: 'chem-paclitaxel',
+          name: 'Paclitaxel',
+          smiles: 'CC1=C2[C@@]([C@]([C@H]([C@@H]3[C@]4([C@H](OC4)C[C@@H]([C@]3(C(=O)[C@@H]2OC(=O)C)C)O)OC(=O)C)OC(=O)c5ccccc5)(C[C@@H]1OC(=O)[C@H](O)[C@@H](NC(=O)c6ccccc6)c7ccccc7)O)(C)C',
+          cas: '33069-62-4',
+          category: 'Drug',
+          formula: 'C47H51NO14',
+          mw: 853.918,
+          aliases: ['taxol'],
+        },
+        {
+          id: 'chem-l-alanine',
+          name: 'L-Alanine',
+          smiles: 'C[C@H](N)C(=O)O',
+          cas: '56-41-7',
+          category: 'Amino Acid',
+          formula: 'C3H7NO2',
+          mw: 89.094,
+          aliases: ['alanine', 'ala'],
+        },
+        {
+          id: 'chem-thf',
+          name: 'Tetrahydrofuran',
+          smiles: 'C1CCOC1',
+          cas: '109-99-9',
+          category: 'Solvent',
+          formula: 'C4H8O',
+          mw: 72.107,
+          aliases: ['thf', 'oxolane'],
+        },
+      ];
+      if (!q) return catalog.slice(0, lim);
+      return catalog
+        .filter(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            (item.cas && item.cas.toLowerCase().includes(q)) ||
+            (item.formula && item.formula.toLowerCase().includes(q)) ||
+            item.smiles.toLowerCase().includes(q) ||
+            item.aliases.some((al) => al.toLowerCase().includes(q)),
+        )
+        .slice(0, lim);
+    },
+    chem_resolve_name: (a) => {
+      const q = String(a.query || '').trim();
+      if (!q) return null;
+      const ql = q.toLowerCase();
+      const hits = handlers.chem_search_names({ query: q, limit: 5 });
+      const exact = hits.find(
+        (h) =>
+          h.name.toLowerCase() === ql ||
+          (h.cas && h.cas.toLowerCase() === ql) ||
+          (h.aliases && h.aliases.some((al) => al.toLowerCase() === ql)),
+      ) || hits[0];
+      if (exact) {
+        return {
+          name: exact.name,
+          smiles: exact.smiles,
+          cas: exact.cas ?? null,
+          category: exact.category,
+          formula: exact.formula ?? null,
+          mw: exact.mw ?? null,
+          source: 'offline_curated',
+        };
+      }
+      if (/^[A-Za-z0-9@+\-\[\]()=#$%\\\/.]+$/.test(q) && /[cCnNoOsSpPbBfFiI]/.test(q)) {
+        return {
+          name: q,
+          smiles: q,
+          cas: null,
+          category: 'IUPAC',
+          formula: null,
+          mw: null,
+          source: 'direct_smiles',
+        };
+      }
+      return null;
+    },
+    chem_structure_to_name: () => {
+      const c = activeCompound();
+      if (compoundAtomBondCounts(c).atoms === 0) return null;
+      const s = String(c.smiles || '');
+      if (s.includes('COc1ccc(Br)cc1')) return '1-bromo-4-methoxybenzene';
+      if (s.includes('O=CCc1ccccc1')) return '2-phenylacetaldehyde';
+      if (s.includes('CC(C)Cc1ccc') || s.includes('[C@H](C)C(=O)O')) return '(2S)-2-[4-(2-methylpropyl)phenyl]propanoic acid';
+      if (s.includes('Cn1cnc2')) return '1,3,7-trimethylpurine-2,6-dione';
+      if (c.formula === 'C47H51NO14') return 'paclitaxel';
+      if (s.includes('CC(=O)Nc1ccc(O)cc1')) return 'N-(4-hydroxyphenyl)acetamide';
+      return '2-acetoxybenzoic acid';
+    },
+    chem_list_templates: (a) => {
+      const templates = [
+        { id: 'pg-boc', abbr: 'Boc', name: 'tert-Butoxycarbonyl', category: 'Protecting Groups', smiles: 'CC(C)(C)OC(=O)O', formula: 'C5H9O2', description: 'Acid-labile amine protecting group' },
+        { id: 'pg-fmoc', abbr: 'Fmoc', name: '9-Fluorenylmethyloxycarbonyl', category: 'Protecting Groups', smiles: 'O=C(OCC1c2ccccc2-c2ccccc12)O', formula: 'C15H11O2', description: 'Base-labile peptide protecting group' },
+        { id: 'pg-cbz', abbr: 'Cbz', name: 'Benzyloxycarbonyl', category: 'Protecting Groups', smiles: 'O=C(OCc1ccccc1)O', formula: 'C8H7O2', description: 'Hydrogenolysis-labile carbamate' },
+        { id: 'pg-tbs', abbr: 'TBS', name: 'tert-Butyldimethylsilyl', category: 'Protecting Groups', smiles: 'CC(C)(C)[Si](C)(C)O', formula: 'C6H15Si', description: 'Fluoride-labile alcohol silyl ether' },
+        { id: 'pg-ts', abbr: 'Ts', name: 'p-Toluenesulfonyl (Tosyl)', category: 'Protecting Groups', smiles: 'Cc1ccc(S(=O)(=O)O)cc1', formula: 'C7H7O2S', description: 'Sulfonate leaving / protecting group' },
+        { id: 'lig-binap', abbr: 'BINAP', name: "2,2'-Bis(diphenylphosphino)-1,1'-binaphthyl", category: 'Ligands', smiles: 'c1ccc(P(c2ccccc2)c2ccc3ccccc3c2-c2c(P(c3ccccc3)c3ccccc3)ccc3ccccc23)cc1', formula: 'C44H32P2', description: 'Axially chiral atropisomeric diphosphine' },
+        { id: 'lig-xphos', abbr: 'XPhos', name: "2-Dicyclohexylphosphino-2',4',6'-triisopropylbiphenyl", category: 'Ligands', smiles: 'CC(C)c1cc(C(C)C)c(-c2ccccc2P(C2CCCCC2)C2CCCCC2)c(C(C)C)c1', formula: 'C33H49P', description: 'Buchwald dialkylbiaryl cross-coupling ligand' },
+        { id: 'lig-pph3', abbr: 'PPh3', name: 'Triphenylphosphine', category: 'Ligands', smiles: 'c1ccc(P(c2ccccc2)c2ccccc2)cc1', formula: 'C18H15P', description: 'Classic triarylphosphine ligand' },
+        { id: 'ring-adamantane', abbr: 'Adamantane', name: 'Tricyclo[3.3.1.1(3,7)]decane', category: 'Bicyclics & Rings', smiles: 'C1C2CC3CC1CC(C2)C3', formula: 'C10H16', description: 'Diamondoid cage hydrocarbon' },
+        { id: 'ring-bcp', abbr: 'BCP', name: 'Bicyclo[1.1.1]pentane', category: 'Bicyclics & Rings', smiles: 'C1C2CC1C2', formula: 'C5H8', description: 'Para-phenylene 3D bioisostere' },
+        { id: 'aa-ala', abbr: 'L-Ala', name: 'L-Alanine', category: 'Amino Acids', smiles: 'C[C@H](N)C(=O)O', formula: 'C3H7NO2', description: 'Aliphatic proteinogenic amino acid' },
+        { id: 'aa-trp', abbr: 'L-Trp', name: 'L-Tryptophan', category: 'Amino Acids', smiles: 'N[C@@H](Cc1c[nH]c2ccccc12)C(=O)O', formula: 'C11H12N2O2', description: 'Indole-bearing aromatic amino acid' },
+        { id: 'nuc-ade', abbr: 'Adenine', name: '6-Aminopurine', category: 'Nucleobases', smiles: 'Nc1ncnc2[nH]cnc12', formula: 'C5H5N5', description: 'Purine nucleobase (A)' },
+        { id: 'sug-glc', abbr: 'D-Glc', name: 'β-D-Glucopyranose', category: 'Sugars', smiles: 'OC[C@H]1O[C@@H](O)[C@H](O)[C@@H](O)[C@@H]1O', formula: 'C6H12O6', description: 'Hexose pyranose monosaccharide' },
+        { id: 'het-indole', abbr: 'Indole', name: '1H-Indole', category: 'Heterocycles', smiles: 'c1ccc2[nH]ccc2c1', formula: 'C8H7N', description: 'Benzo-fused pyrrole scaffold' },
+        { id: 'het-pyridine', abbr: 'Pyridine', name: 'Pyridine', category: 'Heterocycles', smiles: 'c1ccncc1', formula: 'C5H5N', description: '6-membered nitrogen heteroaromatic' },
+      ];
+      const cat = a.category ? String(a.category).trim().toLowerCase() : '';
+      if (!cat || cat === 'all') return templates;
+      return templates.filter((t) => t.category.toLowerCase() === cat);
+    },
+    chem_insert_quick: (a) => {
+      const p = a.payload || a || {};
+      const mode = p.mode === 'replace' ? 'replace' : 'insert';
+      const c = activeCompound();
+      c.undoStack.push(snapshotCompound(c));
+      c.redoStack = [];
+      let resolvedName = p.name || '';
+      let resolvedSmiles = p.smiles || '';
+      let resolvedFormula = '';
+      let resolvedMw = 0;
+
+      if (p.template_id) {
+        const tpl = handlers.chem_list_templates({}).find((t) => t.id === p.template_id);
+        if (tpl) {
+          resolvedName = resolvedName || tpl.name;
+          resolvedSmiles = resolvedSmiles || tpl.smiles;
+          resolvedFormula = tpl.formula || '';
+        }
+      } else if (!resolvedSmiles && resolvedName) {
+        const res = handlers.chem_resolve_name({ query: resolvedName });
+        if (res) {
+          resolvedName = res.name;
+          resolvedSmiles = res.smiles;
+          resolvedFormula = res.formula || '';
+          resolvedMw = res.mw || 0;
+        }
+      } else if (resolvedSmiles) {
+        const hit = handlers.chem_search_names({ query: resolvedSmiles, limit: 1 })[0];
+        if (hit && hit.smiles === resolvedSmiles) {
+          resolvedName = resolvedName || hit.name;
+          resolvedFormula = hit.formula || '';
+          resolvedMw = hit.mw || 0;
+        }
+      }
+
+      if (mode === 'replace') {
+        c.cleared = false;
+        c.erasedAtoms.clear();
+        c.erasedBonds.clear();
+        c.extraBonds = [];
+        c.smiles = resolvedSmiles || c.smiles || 'CC(=O)Oc1ccccc1C(=O)O';
+        c.label = resolvedName || c.label;
+        if (resolvedFormula) c.formula = resolvedFormula;
+        if (resolvedMw > 0) {
+          c.ciaaw_mw = resolvedMw;
+          c.codata_exact_mass = Number((resolvedMw - 0.11).toFixed(5));
+        } else if (c.smiles.includes('COc1ccc(Br)cc1')) {
+          c.formula = 'C7H7BrO'; c.ciaaw_mw = 187.034; c.codata_exact_mass = 185.96803; c.inchi_key = 'XKMJYVAZNQXFBR-UHFFFAOYSA-N';
+        } else if (c.smiles.includes('[C@H](C)C(=O)O')) {
+          c.formula = 'C13H18O2'; c.ciaaw_mw = 206.285; c.codata_exact_mass = 206.13068; c.inchi_key = 'HEFNNWSXXWATRW-JTQLQIEISA-N';
+        } else if (c.smiles.includes('Cn1cnc2')) {
+          c.formula = 'C8H10N4O2'; c.ciaaw_mw = 194.194; c.codata_exact_mass = 194.08038; c.inchi_key = 'RYYVLZVUVIJVGH-UHFFFAOYSA-N';
+        } else if (!c.formula) {
+          c.formula = 'C9H8O4'; c.ciaaw_mw = 180.159; c.codata_exact_mass = 180.0422587;
+        }
+      } else {
+        const r = 14.4 * styleScale(mock.styleId);
+        c.extraBonds.push(...ringBonds(68, 0, 'benzene', r));
+        if (c.cleared && !c.formula) {
+          c.formula = resolvedFormula || 'C6H6';
+          c.smiles = resolvedSmiles || 'c1ccccc1';
+          c.ciaaw_mw = resolvedMw || 78.114;
+          c.codata_exact_mass = resolvedMw ? Number((resolvedMw - 0.08).toFixed(5)) : 78.04695;
+        }
+      }
+      c.mutations.push(`quick_insert:${mode}`);
+      mock.dirty = true;
+      const counts = compoundAtomBondCounts(c);
+      const label = resolvedName || p.template_id || c.label;
+      return {
+        ok: true,
+        message: `${mode === 'replace' ? 'Replaced with' : 'Inserted'} ${label}`,
+        atoms: counts.atoms,
+        bonds: counts.bonds,
+        properties: compoundProps(c),
+        label,
+        smiles: resolvedSmiles || c.smiles,
+        elapsed_ms: 0.45,
+      };
+    },
+
+    // ---- v0.4 Med-Chem Descriptors & High-Res Isotope Pattern --------------
+    chem_compute_descriptors: () => {
+      const c = activeCompound();
+      if (compoundAtomBondCounts(c).atoms === 0) return null;
+      const s = String(c.smiles || '');
+      if (s.includes('[C@H](C)C(=O)O') || c.formula === 'C13H18O2') {
+        return {
+          clogp: 3.5,
+          tpsa: 37.3,
+          hbd: 1,
+          hba: 2,
+          rot_bonds: 4,
+          fsp3: 0.54,
+          qed: 0.82,
+          mw: 206.285,
+          lipinski_violations: 0,
+          lipinski_pass: true,
+          veber_pass: true,
+          pka_estimates: [{ kind: 'acidic', value: 4.91, group: 'Carboxylic acid', atom_id: 'a_9' }],
+          structural_alerts: [],
+          iupac_name: '(2S)-2-[4-(2-methylpropyl)phenyl]propanoic acid',
+        };
+      }
+      if (c.formula === 'C47H51NO14') {
+        return {
+          clogp: 3.74,
+          tpsa: 221.3,
+          hbd: 4,
+          hba: 14,
+          rot_bonds: 14,
+          fsp3: 0.55,
+          qed: 0.16,
+          mw: 853.918,
+          lipinski_violations: 2,
+          lipinski_pass: false,
+          veber_pass: false,
+          pka_estimates: [{ kind: 'acidic', value: 11.9, group: 'Secondary alcohol', atom_id: 'a_9' }],
+          structural_alerts: [
+            { id: 'brenk_oxetane', family: 'Brenk', name: 'Strained oxetane ring', description: '4-membered cyclic ether motif', severity: 'info', atom_ids: ['a_10'] },
+          ],
+          iupac_name: 'paclitaxel',
+        };
+      }
+      if (s.includes('Cn1cnc2') || c.formula === 'C8H10N4O2') {
+        return {
+          clogp: -0.07,
+          tpsa: 58.4,
+          hbd: 0,
+          hba: 6,
+          rot_bonds: 0,
+          fsp3: 0.38,
+          qed: 0.54,
+          mw: 194.194,
+          lipinski_violations: 0,
+          lipinski_pass: true,
+          veber_pass: true,
+          pka_estimates: [{ kind: 'basic', value: 0.6, group: 'Imidazole N', atom_id: 'a_3' }],
+          structural_alerts: [],
+          iupac_name: '1,3,7-trimethylpurine-2,6-dione',
+        };
+      }
+      return {
+        clogp: 1.31,
+        tpsa: 63.6,
+        hbd: 1,
+        hba: 4,
+        rot_bonds: 3,
+        fsp3: 0.11,
+        qed: 0.55,
+        mw: c.ciaaw_mw || 180.159,
+        lipinski_violations: 0,
+        lipinski_pass: true,
+        veber_pass: true,
+        pka_estimates: [{ kind: 'acidic', value: 3.49, group: 'Carboxylic acid', atom_id: 'a_9' }],
+        structural_alerts: [],
+        iupac_name: handlers.chem_structure_to_name(),
+      };
+    },
+    chem_simulate_isotope: (a) => {
+      const c = activeCompound();
+      if (compoundAtomBondCounts(c).atoms === 0) return null;
+      const adduct = a.adduct || 'M+H';
+      const exact = c.codata_exact_mass || 180.0422587;
+      const offset =
+        adduct === 'M+H' ? 1.0072764
+          : adduct === 'M+Na' ? 22.989218
+            : adduct === 'M-H' ? -1.0072764
+              : 34.969402;
+      const mono = exact + offset;
+      const hasBr = String(c.formula || '').includes('Br');
+      const isCl = adduct === 'M+Cl';
+      const m2Rel = hasBr ? 97.3 : isCl ? 33.2 : 1.25;
+      const m3Rel = hasBr ? 7.6 : isCl ? 3.24 : 0.11;
+      const res = Number(a.resolution || 0);
+      return {
+        adduct,
+        formula: `${c.formula || 'C9H8O4'}[${adduct}]`,
+        charge: adduct === 'M-H' || adduct === 'M+Cl' ? -1 : 1,
+        monoisotopic_mz: Number(mono.toFixed(4)),
+        base_peak_mz: Number(mono.toFixed(4)),
+        fwhm_da: res > 0 ? mono / res : 0.018,
+        peaks: [
+          { mz: Number(mono.toFixed(4)), rel_intensity: 100.0, probability: hasBr ? 0.468 : 0.892, nominal_offset: 0, label: 'M' },
+          { mz: Number((mono + 1.0034).toFixed(4)), rel_intensity: hasBr ? 7.75 : 9.85, probability: hasBr ? 0.036 : 0.088, nominal_offset: 1, label: 'M+1' },
+          { mz: Number((mono + 1.998).toFixed(4)), rel_intensity: m2Rel, probability: hasBr ? 0.455 : isCl ? 0.296 : 0.011, nominal_offset: 2, label: 'M+2' },
+          { mz: Number((mono + 3.0014).toFixed(4)), rel_intensity: m3Rel, probability: hasBr ? 0.035 : isCl ? 0.029 : 0.001, nominal_offset: 3, label: 'M+3' },
+        ],
+      };
+    },
+
+    // ---- v0.4 Reaction Stoichiometry ---------------------------------------
+    chem_compute_stoichiometry: (a) => {
+      const c = activeCompound();
+      const scale = typeof a.scaleMmol === 'number' && Number.isFinite(a.scaleMmol) ? a.scaleMmol : 1.0;
+      const isolated = typeof a.isolatedMg === 'number' && Number.isFinite(a.isolatedMg) ? a.isolatedMg : null;
+      const overrides = Array.isArray(a.overrides) && a.overrides.length > 0 ? a.overrides : null;
+      const defaultRows = [
+        { id: 'stoich_1', role: 'reactant', name: '4-Bromoanisole', formula: 'C7H7BrO', mw: 187.034, equivalents: 1.0, density_g_ml: 1.494, molarity_m: null, concentration_unit: 'g_ml', is_limiting: true, purity_pct: 99, smiles: 'COc1ccc(Br)cc1', source_component_id: 'comp_1' },
+        { id: 'stoich_2', role: 'reagent', name: 'Phenylboronic acid', formula: 'C6H7BO2', mw: 121.93, equivalents: 1.2, density_g_ml: null, molarity_m: null, concentration_unit: 'g_ml', is_limiting: false, purity_pct: 98, smiles: 'OB(O)c1ccccc1', source_component_id: 'comp_2' },
+        { id: 'stoich_3', role: 'catalyst', name: 'Pd(PPh3)4', formula: 'C72H60P4Pd', mw: 1155.56, equivalents: 0.05, density_g_ml: null, molarity_m: null, concentration_unit: 'g_ml', is_limiting: false, purity_pct: 99, smiles: null, source_component_id: 'comp_3' },
+        { id: 'stoich_4', role: 'product', name: '4-Methoxybiphenyl', formula: 'C13H12O', mw: 184.238, equivalents: 1.0, density_g_ml: null, molarity_m: null, concentration_unit: 'g_ml', is_limiting: false, purity_pct: 100, smiles: 'COc1ccc(-c2ccccc2)cc1', source_component_id: 'comp_4' },
+      ];
+      const baseRows = overrides || defaultRows;
+      const limiting = baseRows.find((r) => r.is_limiting && r.role !== 'product');
+      const refEq = limiting && limiting.equivalents > 0 ? limiting.equivalents : 1.0;
+      const rows = baseRows.map((r) => {
+        const eq = Number(r.equivalents) || 0;
+        const mw = Number(r.mw) || 0;
+        const purity = Number(r.purity_pct) > 0 ? Math.min(100, Number(r.purity_pct)) : 100;
+        const mmol = scale * (eq / refEq);
+        const pureMass = mmol * mw;
+        const mass_mg = r.role === 'product' ? pureMass : pureMass / (purity / 100);
+        const unit = r.concentration_unit || (r.molarity_m ? 'molar' : 'g_ml');
+        const vol_ul =
+          unit === 'molar' && r.molarity_m > 0
+            ? (mmol * 1000) / r.molarity_m
+            : r.density_g_ml > 0
+              ? mass_mg / r.density_g_ml
+              : null;
+        return { ...r, concentration_unit: unit, mmol, mass_mg, vol_ul };
+      });
+      const product = rows.find((r) => r.role === 'product' && r.mass_mg > 0);
+      const theoretical = product ? product.mass_mg : null;
+      const yield_pct = isolated !== null && theoretical && theoretical > 0 ? (isolated / theoretical) * 100 : null;
+      const mdLines = [
+        '| Role | Name | Formula | MW | Equiv | mmol | Mass (mg) |',
+        '| :--- | :--- | :--- | ---: | ---: | ---: | ---: |',
+        ...rows.map((r) => `| ${r.role} | ${r.name} | ${r.formula} | ${r.mw.toFixed(2)} | ${r.equivalents.toFixed(2)} | ${r.mmol.toFixed(3)} | ${r.mass_mg.toFixed(1)} |`),
+      ];
+      return {
+        scale_mmol: scale,
+        isolated_mg: isolated,
+        theoretical_yield_mg: theoretical,
+        yield_pct,
+        has_reaction_arrow: c.arrows.length > 0 || !overrides,
+        rows,
+        markdown: mdLines.join('\n'),
+        csv: rows.map((r) => `${r.role},${r.name},${r.formula},${r.mw.toFixed(2)},${r.equivalents.toFixed(2)},${r.mmol.toFixed(3)},${r.mass_mg.toFixed(2)}`).join('\n'),
+        tsv: rows.map((r) => `${r.role}\t${r.name}\t${r.formula}\t${r.mw.toFixed(2)}\t${r.equivalents.toFixed(2)}\t${r.mmol.toFixed(3)}\t${r.mass_mg.toFixed(2)}`).join('\n'),
+      };
+    },
+
+    // ---- v0.4 3D Conformer & .xyz Export -----------------------------------
+    chem_generate_conformer_3d: (a) => {
+      const c = activeCompound();
+      if (compoundAtomBondCounts(c).atoms === 0) return null;
+      const includeH = Boolean(a.includeHydrogens);
+      const isIbu = String(c.smiles || '').includes('[C@H](C)C(=O)O') || c.formula === 'C13H18O2';
+      const heavyAtoms = [
+        { id: 'a_1', element: 'C', atomic_number: 6, x: 0.0, y: 1.39, z: 0.02, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_2', element: 'C', atomic_number: 6, x: 1.21, y: 0.69, z: -0.04, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_3', element: 'C', atomic_number: 6, x: 1.21, y: -0.7, z: -0.02, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_4', element: 'C', atomic_number: 6, x: 0.0, y: -1.39, z: 0.03, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_5', element: 'C', atomic_number: 6, x: -1.21, y: -0.69, z: 0.06, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_6', element: 'C', atomic_number: 6, x: -1.21, y: 0.7, z: 0.05, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_7', element: 'C', atomic_number: 6, x: 2.5, y: -1.43, z: -0.18, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: isIbu, cip_label: isIbu ? 'S' : null, is_implicit_h: false },
+        { id: 'a_8', element: 'O', atomic_number: 8, x: 2.58, y: -2.61, z: -0.46, cpk_color_hex: '#e03131', covalent_radius_ang: 0.66, vdw_radius_ang: 1.52, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_9', element: 'O', atomic_number: 8, x: 3.61, y: -0.68, z: -0.02, cpk_color_hex: '#e03131', covalent_radius_ang: 0.66, vdw_radius_ang: 1.52, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_10', element: 'O', atomic_number: 8, x: 2.38, y: 1.42, z: -0.12, cpk_color_hex: '#e03131', covalent_radius_ang: 0.66, vdw_radius_ang: 1.52, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_11', element: 'C', atomic_number: 6, x: 2.66, y: 2.15, z: 0.99, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_12', element: 'O', atomic_number: 8, x: 2.02, y: 2.05, z: 2.02, cpk_color_hex: '#e03131', covalent_radius_ang: 0.66, vdw_radius_ang: 1.52, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+        { id: 'a_13', element: 'C', atomic_number: 6, x: 3.85, y: 3.05, z: 0.84, cpk_color_hex: '#3b3f48', covalent_radius_ang: 0.76, vdw_radius_ang: 1.7, is_chiral_center: false, cip_label: null, is_implicit_h: false },
+      ];
+      const hAtoms = includeH
+        ? [
+            { id: 'h_1', element: 'H', atomic_number: 1, x: 0.0, y: 2.47, z: 0.05, cpk_color_hex: '#f5f5f4', covalent_radius_ang: 0.31, vdw_radius_ang: 1.2, is_chiral_center: false, cip_label: null, is_implicit_h: true },
+            { id: 'h_2', element: 'H', atomic_number: 1, x: 0.0, y: -2.47, z: 0.05, cpk_color_hex: '#f5f5f4', covalent_radius_ang: 0.31, vdw_radius_ang: 1.2, is_chiral_center: false, cip_label: null, is_implicit_h: true },
+            { id: 'h_3', element: 'H', atomic_number: 1, x: -2.15, y: -1.23, z: 0.1, cpk_color_hex: '#f5f5f4', covalent_radius_ang: 0.31, vdw_radius_ang: 1.2, is_chiral_center: false, cip_label: null, is_implicit_h: true },
+            { id: 'h_4', element: 'H', atomic_number: 1, x: -2.15, y: 1.24, z: 0.08, cpk_color_hex: '#f5f5f4', covalent_radius_ang: 0.31, vdw_radius_ang: 1.2, is_chiral_center: false, cip_label: null, is_implicit_h: true },
+            { id: 'h_5', element: 'H', atomic_number: 1, x: 4.35, y: -1.24, z: -0.14, cpk_color_hex: '#f5f5f4', covalent_radius_ang: 0.31, vdw_radius_ang: 1.2, is_chiral_center: false, cip_label: null, is_implicit_h: true },
+            { id: 'h_6', element: 'H', atomic_number: 1, x: 4.02, y: 3.61, z: 1.75, cpk_color_hex: '#f5f5f4', covalent_radius_ang: 0.31, vdw_radius_ang: 1.2, is_chiral_center: false, cip_label: null, is_implicit_h: true },
+            { id: 'h_7', element: 'H', atomic_number: 1, x: 4.72, y: 2.45, z: 0.59, cpk_color_hex: '#f5f5f4', covalent_radius_ang: 0.31, vdw_radius_ang: 1.2, is_chiral_center: false, cip_label: null, is_implicit_h: true },
+            { id: 'h_8', element: 'H', atomic_number: 1, x: 3.66, y: 3.74, z: 0.03, cpk_color_hex: '#f5f5f4', covalent_radius_ang: 0.31, vdw_radius_ang: 1.2, is_chiral_center: false, cip_label: null, is_implicit_h: true },
+          ]
+        : [];
+      const atoms = [...heavyAtoms, ...hAtoms];
+      const bonds = [
+        { from_index: 0, to_index: 1, order: 1.5, is_aromatic: true },
+        { from_index: 1, to_index: 2, order: 1.5, is_aromatic: true },
+        { from_index: 2, to_index: 3, order: 1.5, is_aromatic: true },
+        { from_index: 3, to_index: 4, order: 1.5, is_aromatic: true },
+        { from_index: 4, to_index: 5, order: 1.5, is_aromatic: true },
+        { from_index: 5, to_index: 0, order: 1.5, is_aromatic: true },
+        { from_index: 2, to_index: 6, order: 1, is_aromatic: false },
+        { from_index: 6, to_index: 7, order: 2, is_aromatic: false },
+        { from_index: 6, to_index: 8, order: 1, is_aromatic: false },
+        { from_index: 1, to_index: 9, order: 1, is_aromatic: false },
+        { from_index: 9, to_index: 10, order: 1, is_aromatic: false },
+        { from_index: 10, to_index: 11, order: 2, is_aromatic: false },
+        { from_index: 10, to_index: 12, order: 1, is_aromatic: false },
+        ...(includeH
+          ? [
+              { from_index: 0, to_index: 13, order: 1, is_aromatic: false },
+              { from_index: 3, to_index: 14, order: 1, is_aromatic: false },
+              { from_index: 4, to_index: 15, order: 1, is_aromatic: false },
+              { from_index: 5, to_index: 16, order: 1, is_aromatic: false },
+              { from_index: 8, to_index: 17, order: 1, is_aromatic: false },
+              { from_index: 12, to_index: 18, order: 1, is_aromatic: false },
+              { from_index: 12, to_index: 19, order: 1, is_aromatic: false },
+              { from_index: 12, to_index: 20, order: 1, is_aromatic: false },
+            ]
+          : []),
+      ];
+      const xyz_text = [
+        String(atoms.length),
+        `${c.label} (BondSmith 3D UFF-lite)`,
+        ...atoms.map((at) => `${at.element} ${at.x.toFixed(4)} ${at.y.toFixed(4)} ${at.z.toFixed(4)}`),
+      ].join('\n');
+      return {
+        atoms,
+        bonds,
+        heavy_atom_count: heavyAtoms.length,
+        total_atom_count: atoms.length,
+        energy_kcal_mol: 18.42,
+        method: 'BondSmith UFF-lite',
+        xyz_text,
+      };
+    },
+    chem_export_xyz_dialog: (a) => {
+      if (mock.nextDialogCancel) {
+        mock.nextDialogCancel = false;
+        return { ok: false, cancelled: true };
+      }
+      const suffix = a.includeHydrogens ? '_withH' : '';
+      return { ok: true, path: `/tmp/mock-exports/conformer${suffix}.xyz` };
+    },
+
+    // ---- v0.4 Chemical Interchange Export & Clipboard Copy -----------------
+    chem_export_format_dialog: (a) => {
+      if (mock.nextDialogCancel) {
+        mock.nextDialogCancel = false;
+        return { ok: false, cancelled: true };
+      }
+      const fmt = String(a.format || 'mol_v2000');
+      const extMap = {
+        cdx: 'cdx',
+        cdxml: 'cdxml',
+        mol_v2000: 'mol',
+        mol_v3000: 'mol',
+        sdf: 'sdf',
+        xyz: 'xyz',
+      };
+      const ext = extMap[fmt] || 'mol';
+      return { ok: true, path: `/tmp/mock-exports/structure.${ext}` };
+    },
+    chem_copy_format_text: (a) => {
+      const c = activeCompound();
+      const fmt = String(a.format || 'smiles');
+      let text = c.smiles || 'CC(=O)Oc1ccccc1C(=O)O';
+      if (fmt === 'mol_v2000') {
+        text = `${c.label}\n  BondSmith 0.4.0\n\n  3  2  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    1.4000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    2.1000    1.2124    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n  1  2  1  0  0  0  0\n  2  3  2  0  0  0  0\nM  END\n`;
+      } else if (fmt === 'cdxml') {
+        text = `<?xml version="1.0" encoding="UTF-8"?>\n<CDXML CreationProgram="BondSmith"><page><fragment id="1"><n id="2" p="0 0" Element="6"/></fragment></page></CDXML>`;
+      }
+      mock.lastCopiedChemical = { format: fmt, text };
+      return { ok: true, text };
+    },
+
+    // ---- v0.4 NMR Shift Prediction, Hungarian Auto-Assign & Multi-Vendor ---
+    nmr_predict_shifts: () => {
+      const c = activeCompound();
+      if (compoundAtomBondCounts(c).atoms === 0) return null;
+      const isPaa = String(c.smiles || '').includes('O=CCc1ccccc1');
+      const proton_shifts = isPaa
+        ? [
+            { atom_id: 'a_7', atom_label: 'CHO (a_7)', nucleus: '1H', shift_ppm: 9.74, uncertainty_ppm: 0.18, h_count: 1, multiplicity: 't', environment: 'Aldehyde CHO', confidence: 0.97, equivalent_group: 1 },
+            { atom_id: 'a_4', atom_label: 'Ar-H m (a_4)', nucleus: '1H', shift_ppm: 7.34, uncertainty_ppm: 0.14, h_count: 2, multiplicity: 'm', environment: 'Aromatic meta CH', confidence: 0.93, equivalent_group: 2 },
+            { atom_id: 'a_5', atom_label: 'Ar-H p (a_5)', nucleus: '1H', shift_ppm: 7.26, uncertainty_ppm: 0.15, h_count: 1, multiplicity: 'm', environment: 'Aromatic para CH', confidence: 0.91, equivalent_group: 3 },
+            { atom_id: 'a_1', atom_label: 'Ar-H o (a_1)', nucleus: '1H', shift_ppm: 7.21, uncertainty_ppm: 0.14, h_count: 2, multiplicity: 'd', environment: 'Aromatic ortho CH', confidence: 0.94, equivalent_group: 4 },
+            { atom_id: 'a_11', atom_label: 'CH2 (a_11)', nucleus: '1H', shift_ppm: 3.69, uncertainty_ppm: 0.12, h_count: 2, multiplicity: 'd', environment: 'Benzylic alpha-CH2', confidence: 0.96, equivalent_group: 5 },
+          ]
+        : [
+            { atom_id: 'a_9', atom_label: 'OH (a_9)', nucleus: '1H', shift_ppm: 11.42, uncertainty_ppm: 0.45, h_count: 1, multiplicity: 'br s', environment: 'Carboxylic acid OH', confidence: 0.86, equivalent_group: 1 },
+            { atom_id: 'a_4', atom_label: 'H-6 (a_4)', nucleus: '1H', shift_ppm: 8.08, uncertainty_ppm: 0.14, h_count: 1, multiplicity: 'dd', environment: 'Aromatic CH ortho to COOH', confidence: 0.95, equivalent_group: 2 },
+            { atom_id: 'a_5', atom_label: 'H-4 (a_5)', nucleus: '1H', shift_ppm: 7.58, uncertainty_ppm: 0.15, h_count: 1, multiplicity: 'td', environment: 'Aromatic CH para to COOH', confidence: 0.93, equivalent_group: 3 },
+            { atom_id: 'a_6', atom_label: 'H-5 (a_6)', nucleus: '1H', shift_ppm: 7.32, uncertainty_ppm: 0.15, h_count: 1, multiplicity: 'td', environment: 'Aromatic CH meta to COOH', confidence: 0.92, equivalent_group: 4 },
+            { atom_id: 'a_1', atom_label: 'H-3 (a_1)', nucleus: '1H', shift_ppm: 7.11, uncertainty_ppm: 0.14, h_count: 1, multiplicity: 'dd', environment: 'Aromatic CH ortho to OAc', confidence: 0.94, equivalent_group: 5 },
+            { atom_id: 'a_13', atom_label: 'CH3 (a_13)', nucleus: '1H', shift_ppm: 2.34, uncertainty_ppm: 0.12, h_count: 3, multiplicity: 's', environment: 'Acetate methyl', confidence: 0.97, equivalent_group: 6 },
+          ];
+      const carbon_shifts = isPaa
+        ? [
+            { atom_id: 'a_7', atom_label: 'CHO (a_7)', nucleus: '13C', shift_ppm: 199.4, uncertainty_ppm: 1.5, h_count: 1, multiplicity: 'CH', environment: 'Aldehyde carbonyl', confidence: 0.97, equivalent_group: 10 },
+            { atom_id: 'a_2', atom_label: 'Ar-C ipso (a_2)', nucleus: '13C', shift_ppm: 131.8, uncertainty_ppm: 2.0, h_count: 0, multiplicity: 'C', environment: 'Aromatic ipso carbon', confidence: 0.92, equivalent_group: 11 },
+            { atom_id: 'a_11', atom_label: 'CH2 (a_11)', nucleus: '13C', shift_ppm: 50.6, uncertainty_ppm: 1.3, h_count: 2, multiplicity: 'CH2', environment: 'Benzylic CH2', confidence: 0.95, equivalent_group: 12 },
+          ]
+        : [
+            { atom_id: 'a_7', atom_label: 'C=O (a_7)', nucleus: '13C', shift_ppm: 169.8, uncertainty_ppm: 1.8, h_count: 0, multiplicity: 'C', environment: 'Carboxylic acid C=O', confidence: 0.94, equivalent_group: 10 },
+            { atom_id: 'a_11', atom_label: 'C=O (a_11)', nucleus: '13C', shift_ppm: 169.3, uncertainty_ppm: 1.8, h_count: 0, multiplicity: 'C', environment: 'Acetate ester C=O', confidence: 0.93, equivalent_group: 11 },
+            { atom_id: 'a_2', atom_label: 'Ar-C (a_2)', nucleus: '13C', shift_ppm: 151.1, uncertainty_ppm: 2.1, h_count: 0, multiplicity: 'C', environment: 'Aromatic C-OAc', confidence: 0.91, equivalent_group: 12 },
+            { atom_id: 'a_13', atom_label: 'CH3 (a_13)', nucleus: '13C', shift_ppm: 21.1, uncertainty_ppm: 1.2, h_count: 3, multiplicity: 'CH3', environment: 'Acetate methyl', confidence: 0.96, equivalent_group: 13 },
+          ];
+      const items = [...proton_shifts, ...carbon_shifts].map((s) => ({
+        atomId: s.atom_id,
+        atomLabel: s.atom_label,
+        shiftPpm: s.shift_ppm,
+        nucleus: s.nucleus,
+        multiplicity: s.multiplicity,
+        confidence: s.confidence,
+      }));
+      return {
+        proton_shifts,
+        carbon_shifts,
+        items,
+        method: 'additive_pretsch_hoese_v1',
+        elapsed_ms: 0.6,
+      };
+    },
+    nmr_auto_assign: () => {
+      const pred = handlers.nmr_predict_shifts();
+      if (!pred || !pred.proton_shifts.length) return [];
+      const mults = mock.multiplets.length > 0 ? mock.multiplets : handlers.spectra_analyze_multiplets({});
+      const remaining = [...mults];
+      const suggestions = [];
+      for (const sh of pred.proton_shifts) {
+        if (remaining.length === 0) break;
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < remaining.length; i++) {
+          const d = Math.abs(remaining[i].ppm_center - sh.shift_ppm);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        const m = remaining.splice(bestIdx, 1)[0];
+        const delta = Number((m.ppm_center - sh.shift_ppm).toFixed(3));
+        const score = Number(Math.max(0.55, Math.min(0.99, 1 - Math.abs(delta) * 0.45)).toFixed(2));
+        suggestions.push({
+          atomId: sh.atom_id,
+          atomLabel: sh.atom_label,
+          multipletId: m.id,
+          predictedPpm: sh.shift_ppm,
+          experimentalPpm: Number(m.ppm_center.toFixed(2)),
+          deltaPpm: delta,
+          score,
+        });
+      }
+      return suggestions;
+    },
+    spectra_open_multi_vendor_dialog: () => {
+      if (mock.nextDialogCancel) {
+        mock.nextDialogCancel = false;
+        return null;
+      }
+      mock.spectra = spectraDto('tests/oracle/fixtures/jcamp/sample_1H.jdx');
+      return {
+        ...mock.spectra,
+        vendor: 'jcamp_dx',
+        vendor_label: 'JCAMP-DX',
+        message: 'Loaded JCAMP-DX 1H NMR spectrum',
+      };
+    },
+    spectra_load_overlay_dialog: () => {
+      if (mock.nextDialogCancel) {
+        mock.nextDialogCancel = false;
+        return null;
+      }
+      const num = (mock.nextOverlayNum = (mock.nextOverlayNum || 0) + 1);
+      const colors = ['#2563eb', '#157347', '#b45309', '#7c3aed'];
+      const n = 256;
+      const ppmPoints = [];
+      const intensities = [];
+      for (let i = 0; i < n; i++) {
+        const ppm = 12.2 - (i / (n - 1)) * 12.6;
+        ppmPoints.push(Number(ppm.toFixed(4)));
+        const p1 = 0.72 / (1 + ((ppm - 7.82) / 0.08) ** 2);
+        const p2 = 0.54 / (1 + ((ppm - 6.95) / 0.08) ** 2);
+        const p3 = 1.0 / (1 + ((ppm - 3.81) / 0.06) ** 2);
+        intensities.push(Number((p1 + p2 + p3).toFixed(5)));
+      }
+      return {
+        id: `overlay_${num}`,
+        label: `Overlay Spectrum #${num} (1H)`,
+        color: colors[(num - 1) % colors.length],
+        visible: true,
+        ppmPoints,
+        intensities,
+        offsetY: 0,
+      };
+    },
+
+    // ---- v0.4 Curated Lab Examples Gallery ---------------------------------
+    study_open_lab_example: (a) => {
+      const exampleId = String(a.exampleId || 'suzuki_scheme');
+      const num = mock.nextCompoundNum++;
+      const id = `cmpd_${String(num).padStart(3, '0')}`;
+      let title = 'Suzuki–Miyaura Reaction + Stoichiometry';
+      let mode = 'draw';
+      let open_stoichiometry = false;
+      let loadedSpectra = null;
+      const c = makeCompound(id, title, false);
+
+      if (exampleId === 'suzuki_scheme') {
+        title = 'Suzuki–Miyaura Reaction + Stoichiometry';
+        c.label = 'Suzuki–Miyaura Scheme';
+        c.smiles = 'COc1ccc(Br)cc1';
+        c.formula = 'C7H7BrO';
+        c.ciaaw_mw = 187.034;
+        c.codata_exact_mass = 185.96803;
+        c.inchi_key = 'XKMJYVAZNQXFBR-UHFFFAOYSA-N';
+        c.arrows.push({ id: 'arr_1', kind: 'straight', x1: 58, y1: 0, x2: 122, y2: 0, color: '#0f1116', above: 'Pd(PPh3)4 (5 mol%)', below: 'K2CO3, THF/H2O, 80 °C' });
+        c.stamps.push({ id: 'stm_1', kind: 'plus_sign', x: 38, y: 0, label: '+', color: '#0f1116', fill_hex: null });
+        c.nextArrId = 2;
+        c.nextStmId = 2;
+        open_stoichiometry = true;
+      } else if (exampleId === 'paclitaxel_plate') {
+        title = 'Paclitaxel ACS 14.4 pt Publication Plate';
+        c.label = 'Paclitaxel (ACS 14.4 pt)';
+        c.smiles = 'CC1=C2[C@@]([C@]([C@H]([C@@H]3[C@]4([C@H](OC4)C[C@@H]([C@]3(C(=O)[C@@H]2OC(=O)C)C)O)OC(=O)C)OC(=O)c5ccccc5)(C[C@@H]1OC(=O)[C@H](O)[C@@H](NC(=O)c6ccccc6)c7ccccc7)O)(C)C';
+        c.formula = 'C47H51NO14';
+        c.ciaaw_mw = 853.918;
+        c.codata_exact_mass = 853.33095;
+        c.inchi_key = 'RCINICONIXBYQM-MZXODVADSA-N';
+        c.bondStereos.set('b_7', 'solid_wedge');
+      } else if (exampleId === 'phenylacetaldehyde_nmr') {
+        title = 'Phenylacetaldehyde ¹H + DEPT-135 Bruker NMR';
+        mode = 'assign';
+        c.label = 'Phenylacetaldehyde (bmse000427)';
+        c.smiles = 'O=CCc1ccccc1';
+        c.formula = 'C8H8O';
+        c.ciaaw_mw = 120.151;
+        c.codata_exact_mass = 120.057515;
+        c.inchi_key = 'DTUQWGWMVIHBKE-UHFFFAOYSA-N';
+        mock.spectra = spectraDto('tests/oracle/fixtures/bmrb/bmse000427_1H');
+        loadedSpectra = { ...mock.spectra };
+        mock.multiplets = [
+          { id: 'M1', label: 'M1', k_start: 120, k_end: 150, ppm_center: 9.74, ppm_high: 9.80, ppm_low: 9.68, raw_area: 1.0, normalized_h: 1.0, lines_hz: [4868.5], multiplicity: 't', j_hz: [2.2] },
+          { id: 'M2', label: 'M2', k_start: 340, k_end: 375, ppm_center: 7.34, ppm_high: 7.39, ppm_low: 7.29, raw_area: 2.0, normalized_h: 2.0, lines_hz: [3669.0], multiplicity: 'm', j_hz: [] },
+          { id: 'M3', label: 'M3', k_start: 380, k_end: 410, ppm_center: 7.26, ppm_high: 7.29, ppm_low: 7.23, raw_area: 1.0, normalized_h: 1.0, lines_hz: [3629.0], multiplicity: 'm', j_hz: [] },
+          { id: 'M4', label: 'M4', k_start: 415, k_end: 445, ppm_center: 7.21, ppm_high: 7.24, ppm_low: 7.18, raw_area: 2.0, normalized_h: 2.0, lines_hz: [3604.0], multiplicity: 'd', j_hz: [7.4] },
+          { id: 'M5', label: 'M5', k_start: 710, k_end: 750, ppm_center: 3.69, ppm_high: 3.74, ppm_low: 3.64, raw_area: 2.0, normalized_h: 2.0, lines_hz: [1844.5], multiplicity: 'd', j_hz: [2.2] },
+        ];
+        mock.nextMultipletNum = 6;
+      } else if (exampleId === 'ibuprofen_stereo') {
+        title = '(S)-Ibuprofen Stereocenter & Live Structure Check';
+        c.label = '(S)-Ibuprofen';
+        c.smiles = 'CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O';
+        c.formula = 'C13H18O2';
+        c.ciaaw_mw = 206.285;
+        c.codata_exact_mass = 206.13068;
+        c.inchi_key = 'HEFNNWSXXWATRW-JTQLQIEISA-N';
+        c.bondStereos.set('b_7', 'solid_wedge');
+      } else {
+        throw new Error(`Unknown lab example id: ${exampleId}`);
+      }
+
+      mock.compounds.push(c);
+      mock.activeId = id;
+      mock.documentName = `${exampleId}.chemz`;
+      mock.dirty = false;
+      const toast_message = `Loaded lab example: ${title}`;
+      return {
+        id: exampleId,
+        title,
+        mode,
+        study: buildStudyState(toast_message),
+        spectra: loadedSpectra,
+        open_stoichiometry,
+        toast_message,
+      };
     },
     'plugin:event|listen': (a) => {
       const id = mock.nextEventId++;

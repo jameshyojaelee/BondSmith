@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -20,11 +20,15 @@ import {
 } from "./components/AiAssistantDrawer";
 import { AssignWorkbench } from "./components/AssignWorkbench";
 import { CommandPalette } from "./components/CommandPalette";
+import { Conformer3DModal } from "./components/Conformer3DModal";
 import { DrawInspector } from "./components/DrawInspector";
 import { DrawToolRail, ToolOptionsBar, type ToolSelection } from "./components/DrawToolRail";
+import { ExamplesGalleryModal, LAB_EXAMPLES } from "./components/ExamplesGalleryModal";
 import { ExportOptionsModal } from "./components/ExportOptionsModal";
 import { GuideBookModal } from "./components/GuideBookModal";
+import { QuickInsertModal, type QuickInsertSelection } from "./components/QuickInsertModal";
 import { SpectraInspector } from "./components/SpectraInspector";
+import type { SpectraOverlayItem } from "./components/SpectraStackBar";
 import { StatusBar } from "./components/StatusBar";
 import { StudyTree, type SampleStructure } from "./components/StudyTree";
 import { TitleBar, type AppMode } from "./components/TitleBar";
@@ -46,6 +50,10 @@ import {
   assignCreateLink,
   assignDeleteLink,
   assignListLinks,
+  autoAssignNmr,
+  computeMedchemDescriptors,
+  computeReactionStoichiometry,
+  copyChemicalText,
   copyToClipboard,
   deleteCompound,
   documentIsDirty,
@@ -54,34 +62,47 @@ import {
   drawInsertSmiles,
   drawSmartPaste,
   duplicateCompound,
+  exportChemicalFormatDialog,
+  exportConformerXyz,
   exportOpenInFigsmith,
   exportStructureDialog,
   exportStructureWithOptions,
   fetchDisplaySceneBinary,
   fetchSceneJson,
   formulaHydrogenCount,
+  generateConformer3d,
   getRuntimeStatus,
   getStudyState,
   importBrukerPath,
+  insertFromSmilesOrTemplate,
   isProtonSpectrum,
   isTauriRuntime,
+  listChemTemplates,
   listDevBmrbFixtures,
+  loadOverlaySpectrumDialog,
   loadSmiles,
   multipletDisplayLabel,
   newCompound,
+  normalizeAssignmentLink,
   openBruker1d,
+  openLabExample,
+  openMultiVendorSpectrumDialog,
   openStudyDialog,
   openStudyDocument,
   pickBrukerDialog,
+  predictNmrShifts,
   refreshProperties,
   renameCompound,
+  resolveNameOrCas,
   runAutoPhase,
   saveStudyDialog,
   schemeAlign,
   schemeCopySelection,
   schemeInsertTemplate,
+  searchChemicals,
   selectCompound,
   setActiveStyle,
+  simulateIsotopePattern,
   spectraAddIntegralRegion,
   spectraAnalyzeMultiplets,
   spectraCalibrateIntegral,
@@ -89,24 +110,39 @@ import {
   spectraDraftExperimental,
   spectraExportFigure,
   spectraGetMultiplets,
+  structureToName,
   updateSpectraRecipe,
   SCHEME_TEMPLATES,
   type AlignMode,
   type ArrowKind,
   type AssignmentLinkDto,
+  type AutoAssignSuggestion,
   type BondPreset,
   type BrukerExperiment,
   type BrukerImport,
+  type ChemTemplateDto,
+  type ChemicalCopyFormat,
+  type ChemicalExportFormat,
   type CompoundPropertiesDto,
   type CompoundSummary,
+  type Conformer3DDto,
   type CopyProfileId,
   type DevBmrbFixture,
   type DrawOp,
   type EditReceipt,
+  type EsiAdduct,
   type ExperimentalStyle,
   type ExportFormat,
   type ExportOptionsRequest,
+  type IsotopePatternDto,
+  type LabExampleId,
   type MultipletDto,
+  type NmrPredictionReportDto,
+  type PhyschemDescriptorsDto,
+  type PredictedShiftItem,
+  type PredictedShiftMarker,
+  type QuickInsertHit,
+  type QuickInsertPayload,
   type RingKind,
   type RuntimeStatus,
   type SceneJson,
@@ -114,7 +150,11 @@ import {
   type ShapeTool,
   type SpectraExportFigureRequest,
   type SpectraLoadedDto,
+  type SpectraOverlayTrace,
+  type SpectraStackMode,
   type StampKind,
+  type StoichRowInputDto,
+  type StoichTableDto,
   type StructureWarningDto,
   type StudyState,
   type StylePatch,
@@ -140,7 +180,7 @@ const SAMPLE_STRUCTURES: readonly SampleStructure[] = [
   { label: "Naphthalene", smiles: "c1ccc2ccccc2c1" },
 ];
 
-const APP_VERSION_FALLBACK = "0.3.0";
+const APP_VERSION_FALLBACK = "0.4.0";
 
 const INITIAL_PROPERTIES: CompoundPropertiesDto = {
   compound_id: "cmpd_001",
@@ -222,12 +262,34 @@ type PendingLeave = (
   | { readonly kind: "close" }
   | { readonly kind: "open_dialog" }
   | { readonly kind: "open_path"; readonly path: string }
+  | { readonly kind: "open_example"; readonly id: LabExampleId }
 ) & { /** Saved, but the check that nothing is left unsaved did not pass. */ readonly unconfirmed?: boolean };
+
+const OVERLAY_TRACE_PALETTE: readonly string[] = [
+  "#2563eb",
+  "#0f766e",
+  "#7c3aed",
+  "#d97706",
+  "#059669",
+];
+
+function extractPredictedShiftItems(report: NmrPredictionReportDto | null): readonly PredictedShiftItem[] {
+  if (!report) return [];
+  if (report.items && report.items.length > 0) return report.items;
+  return [...report.proton_shifts, ...report.carbon_shifts].map((s) => ({
+    atomId: s.atom_id,
+    atomLabel: s.atom_label,
+    shiftPpm: s.shift_ppm,
+    nucleus: s.nucleus,
+    multiplicity: s.multiplicity,
+    confidence: s.confidence,
+  }));
+}
 
 const fileNameOf = (path: string): string => path.split(/[\\/]/).pop() || path;
 
 const STUDY_EXTENSIONS = /\.(chem|chemz)$/i;
-const STRUCTURE_IMPORT_EXTENSIONS = /\.(png|pdf|svg|mol|sdf|cdxml|json)$/i;
+const STRUCTURE_IMPORT_EXTENSIONS = /\.(png|pdf|svg|mol|sdf|cdx|cdxml|json)$/i;
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -296,11 +358,44 @@ export const App: React.FC = () => {
   const [updateOpen, setUpdateOpen] = useState<boolean>(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null);
+  const [leaveBusy, setLeaveBusy] = useState<boolean>(false);
   const [dirty, setDirty] = useState<boolean>(false);
   const [hoverKeysEnabled, setHoverKeysEnabled] = useState<boolean>(readHoverKeysPreference);
   const [showWarnings, setShowWarnings] = useState<boolean>(true);
   const [focusedWarningId, setFocusedWarningId] = useState<string | null>(null);
   const [pendingAiPrompt, setPendingAiPrompt] = useState<PendingAiPrompt | null>(null);
+
+  // v0.4.0 modals & chemistry workflows
+  const [quickInsertOpen, setQuickInsertOpen] = useState<boolean>(false);
+  const [quickInsertResults, setQuickInsertResults] = useState<readonly QuickInsertHit[]>([]);
+  const [quickInsertTemplates, setQuickInsertTemplates] = useState<readonly ChemTemplateDto[]>([]);
+  const [quickInsertLoading, setQuickInsertLoading] = useState<boolean>(false);
+  const [quickInsertError, setQuickInsertError] = useState<string | null>(null);
+
+  const [examplesOpen, setExamplesOpen] = useState<boolean>(false);
+  const [exampleLoadingId, setExampleLoadingId] = useState<LabExampleId | null>(null);
+
+  const [structureName, setStructureName] = useState<string | null>(null);
+  const [medchemDescriptors, setMedchemDescriptors] = useState<PhyschemDescriptorsDto | null>(null);
+  const [isotopeAdduct, setIsotopeAdduct] = useState<EsiAdduct>("M+H");
+  const [isotopePattern, setIsotopePattern] = useState<IsotopePatternDto | null>(null);
+  const [stoichTable, setStoichTable] = useState<StoichTableDto | null>(null);
+  const [stoichModalOpen, setStoichModalOpen] = useState<boolean>(false);
+
+  const [conformer3dOpen, setConformer3dOpen] = useState<boolean>(false);
+  const [conformer3d, setConformer3d] = useState<Conformer3DDto | null>(null);
+  const [conformerIncludeH, setConformerIncludeH] = useState<boolean>(true);
+  const [conformerBusy, setConformerBusy] = useState<boolean>(false);
+
+  const [stackMode, setStackMode] = useState<SpectraStackMode>("single");
+  const [stackSpacingPct, setStackSpacingPct] = useState<number>(35);
+  const [primaryVisible, setPrimaryVisible] = useState<boolean>(true);
+  const [overlayTraces, setOverlayTraces] = useState<readonly SpectraOverlayTrace[]>([]);
+  const [showPredictedShifts, setShowPredictedShifts] = useState<boolean>(false);
+  const [predictedShifts, setPredictedShifts] = useState<readonly PredictedShiftItem[]>([]);
+  const [autoAssignSuggestions, setAutoAssignSuggestions] = useState<readonly AutoAssignSuggestion[]>([]);
+  const [autoAssignBusy, setAutoAssignBusy] = useState<boolean>(false);
+  const [highlightedPredictedAtomId, setHighlightedPredictedAtomId] = useState<string | null>(null);
 
   const [themePreference, setThemePreference] = useState<ThemePreference>(readThemePreference);
   const [theme, setTheme] = useState<ResolvedTheme>(() => resolveTheme(readThemePreference()));
@@ -343,7 +438,41 @@ export const App: React.FC = () => {
   activeStyleRef.current = activeStyleId;
   const dirtyRef = useRef<boolean>(dirty);
   dirtyRef.current = dirty;
+  const pendingLeaveRef = useRef<PendingLeave | null>(null);
+  pendingLeaveRef.current = pendingLeave;
+  const leaveBusyRef = useRef<boolean>(false);
+  const leaveDialogRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusBeforeLeaveRef = useRef<HTMLElement | null>(null);
+  const wasLeaveOpenRef = useRef<boolean>(false);
   const allowCloseRef = useRef<boolean>(false);
+  const isotopeAdductRef = useRef<EsiAdduct>(isotopeAdduct);
+  isotopeAdductRef.current = isotopeAdduct;
+  const isotopeSeqRef = useRef<number>(0);
+  const stoichSeqRef = useRef<number>(0);
+  const stoichTimerRef = useRef<number | null>(null);
+  const spectraLoadSeqRef = useRef<number>(0);
+  const multipletsSeqRef = useRef<number>(0);
+  const autoAssignSeqRef = useRef<number>(0);
+  const showPredictedShiftsRef = useRef<boolean>(showPredictedShifts);
+  showPredictedShiftsRef.current = showPredictedShifts;
+  const prevCompoundIdRef = useRef<string>(properties.compound_id);
+  const quickInsertSearchSeqRef = useRef<number>(0);
+  const conformerSeqRef = useRef<number>(0);
+  const otherBlockingModalOpenRef = useRef<boolean>(false);
+  otherBlockingModalOpenRef.current = Boolean(
+    pendingLeave ||
+      paletteOpen ||
+      exportOpen ||
+      guideOpen ||
+      updateOpen ||
+      examplesOpen ||
+      conformer3dOpen ||
+      stoichModalOpen,
+  );
+  const quickInsertOpenRef = useRef<boolean>(false);
+  quickInsertOpenRef.current = quickInsertOpen;
+  const anyBlockingModalOpenRef = useRef<boolean>(false);
+  anyBlockingModalOpenRef.current = otherBlockingModalOpenRef.current || quickInsertOpen;
   /** Text and drawing edits sent to the engine but not answered yet; each resolves to "it landed". */
   const pendingEditsRef = useRef<Set<Promise<boolean>>>(new Set());
   const spectraRef = useRef<SpectraState>(spectra);
@@ -473,9 +602,50 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshMultipletsAndLinks = useCallback(async () => {
+    multipletsSeqRef.current += 1;
+    const seq = multipletsSeqRef.current;
     const [m, l] = await Promise.all([spectraGetMultiplets(), assignListLinks()]);
+    if (seq !== multipletsSeqRef.current) return;
     setMultiplets(m);
     setAssignLinks(l);
+  }, []);
+
+  const invalidateAutoAssign = useCallback(() => {
+    autoAssignSeqRef.current += 1;
+    setAutoAssignSuggestions([]);
+    setAutoAssignBusy(false);
+  }, []);
+
+  const resetTransientWorkspaceForNewStudy = useCallback(() => {
+    spectraLoadSeqRef.current += 1;
+    conformerSeqRef.current += 1;
+    stoichSeqRef.current += 1;
+    if (stoichTimerRef.current !== null) {
+      window.clearTimeout(stoichTimerRef.current);
+      stoichTimerRef.current = null;
+    }
+    invalidateAutoAssign();
+    setOverlayTraces([]);
+    setStackMode("single");
+    setPrimaryVisible(true);
+    setConformer3dOpen(false);
+    setConformer3d(null);
+    setConformerBusy(false);
+    setStoichTable(null);
+    setStoichModalOpen(false);
+    setHighlightedPredictedAtomId(null);
+    if (!showPredictedShiftsRef.current) {
+      setPredictedShifts([]);
+    }
+  }, [invalidateAutoAssign]);
+
+  useEffect(() => {
+    return () => {
+      if (stoichTimerRef.current !== null) {
+        window.clearTimeout(stoichTimerRef.current);
+        stoichTimerRef.current = null;
+      }
+    };
   }, []);
 
   const applyStudy = useCallback(
@@ -491,6 +661,7 @@ export const App: React.FC = () => {
       const active = next.compounds.find((c) => c.active);
       if (active) setAtomCount(active.atoms);
       if (syncSpectra && next.spectra !== undefined) {
+        spectraLoadSeqRef.current += 1;
         if (next.spectra) {
           setSpectra((prev) => spectraPatchFromLoaded(next.spectra!, prev));
         } else {
@@ -571,9 +742,12 @@ export const App: React.FC = () => {
   /** True when nothing would be lost. Otherwise raises the unsaved-changes prompt for `leave`. */
   const canLeave = useCallback(
     async (leave: PendingLeave): Promise<boolean> => {
+      if (leaveBusyRef.current) return false;
       if (!(await settleDrafts())) return false;
+      if (leaveBusyRef.current) return false;
       // The engine can be dirty before React hears about it, so ask it too.
       if (!dirtyRef.current && !(await documentIsDirty())) return true;
+      if (leaveBusyRef.current) return false;
       setPendingLeave(leave);
       return false;
     },
@@ -605,20 +779,73 @@ export const App: React.FC = () => {
     };
   }, [canLeave]);
 
+  // Save & restore focus around the unsaved-changes dialog.
   useEffect(() => {
-    if (!pendingLeave) return;
+    const isOpen = pendingLeave !== null;
+    if (isOpen && !wasLeaveOpenRef.current) {
+      prevFocusBeforeLeaveRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    } else if (!isOpen && wasLeaveOpenRef.current) {
+      const prev = prevFocusBeforeLeaveRef.current;
+      prevFocusBeforeLeaveRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    }
+    wasLeaveOpenRef.current = isOpen;
+  }, [pendingLeave]);
+
+  // Registered once on mount (first capture listener on window) so Esc + Tab trap always take
+  // precedence over any underlying modal's window capture listener.
+  useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (!pendingLeaveRef.current) return;
       // Keep canvas shortcuts (Delete, Space-pan, tool keys) from reaching the drawing behind the
-      // prompt. Native Enter / Space / Tab behaviour on the focused button is unaffected.
+      // prompt. Native Enter / Space / Tab behaviour on the focused button is handled below.
       e.stopPropagation();
       if (e.key === "Escape") {
         e.preventDefault();
-        setPendingLeave(null);
+        e.stopImmediatePropagation();
+        if (!leaveBusyRef.current) setPendingLeave(null);
+        return;
+      }
+      if (e.key === "Tab") {
+        const dialog = leaveDialogRef.current;
+        if (!dialog) {
+          e.preventDefault();
+          return;
+        }
+        const focusables = Array.from(
+          dialog.querySelectorAll<HTMLElement>(
+            'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => !el.hasAttribute("disabled") && el.offsetParent !== null);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !dialog.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+      if (leaveBusyRef.current && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [pendingLeave]);
+  }, []);
 
   const appVersion = runtimeStatus?.version ?? APP_VERSION_FALLBACK;
   const appVersionRef = useRef<string>(appVersion);
@@ -661,9 +888,10 @@ export const App: React.FC = () => {
       setProperties(receipt.properties);
       setAtomCount(receipt.atoms);
       setStatusMessage(receipt.message);
+      invalidateAutoAssign();
       await syncAfterChange();
     },
-    [syncAfterChange],
+    [invalidateAutoAssign, syncAfterChange],
   );
 
   const applyEdit = useCallback(
@@ -721,13 +949,13 @@ export const App: React.FC = () => {
   );
 
   const styleSelection = useCallback(
-    async (patch: StylePatch) => {
+    async (patch: StylePatch): Promise<boolean> => {
       const sel = currentSelection();
       if (selectionCount(sel) === 0) {
         toast("info", "Select an atom, bond, arrow, text box, frame or stamp first");
-        return;
+        return false;
       }
-      await runEdit({ op: "set_style", selection: toSchemeSelection(sel), patch });
+      return runEdit({ op: "set_style", selection: toSchemeSelection(sel), patch });
     },
     [currentSelection, runEdit, toast],
   );
@@ -842,10 +1070,11 @@ export const App: React.FC = () => {
   }, [runEdit, toast]);
 
   const clearCanvas = useCallback(async () => {
+    if (!(await settleDrafts())) return;
     await runAction("structure.clear", undefined, "Canvas cleared · ⌘Z to undo");
     drawRef.current?.clearSelection();
     setSelection(EMPTY_SELECTION);
-  }, [runAction]);
+  }, [runAction, settleDrafts]);
 
   const handleChangeStyle = useCallback(
     async (styleId: StyleSheetId) => {
@@ -874,6 +1103,7 @@ export const App: React.FC = () => {
           const nextProps = await loadSmiles(smiles);
           setDirty(true);
           setProperties(nextProps);
+          invalidateAutoAssign();
           drawRef.current?.clearSelection();
           setSelection(EMPTY_SELECTION);
           await syncAfterChange();
@@ -890,15 +1120,17 @@ export const App: React.FC = () => {
         toast("error", `SMILES not loaded: ${errorText(err)}`);
       }
     },
-    [afterEdit, syncAfterChange, toast],
+    [afterEdit, invalidateAutoAssign, syncAfterChange, toast],
   );
 
   // ------------------------------------------------------------------ compounds
   const studyCall = useCallback(
     async (fn: () => Promise<StudyState>, okText: (s: StudyState) => string, markDirty = true) => {
+      if (!(await settleDrafts())) return;
       try {
         const next = await fn();
         pasteCountRef.current = 0;
+        invalidateAutoAssign();
         applyStudy(next, true);
         if (markDirty && next.dirty === undefined) setDirty(true);
         drawRef.current?.clearSelection();
@@ -911,7 +1143,7 @@ export const App: React.FC = () => {
         toast("error", errorText(err));
       }
     },
-    [applyStudy, refreshScene, scheduleRdkitRefresh, toast],
+    [applyStudy, invalidateAutoAssign, refreshScene, scheduleRdkitRefresh, settleDrafts, toast],
   );
 
   const handleNewCompound = useCallback(() => {
@@ -957,6 +1189,7 @@ export const App: React.FC = () => {
 
   const handleInsertSample = useCallback(
     async (sample: SampleStructure) => {
+      if (!(await settleDrafts())) return;
       setActiveMode("draw");
       let createdId: string | null = null;
       try {
@@ -964,6 +1197,7 @@ export const App: React.FC = () => {
         createdId = created.active_id;
         await loadSmiles(sample.smiles);
         const renamed = await renameCompound(createdId, sample.label);
+        invalidateAutoAssign();
         applyStudy(renamed, true);
         setDirty(true);
         drawRef.current?.clearSelection();
@@ -983,15 +1217,17 @@ export const App: React.FC = () => {
         toast("error", errorText(err));
       }
     },
-    [applyStudy, refreshScene, scheduleRdkitRefresh, toast],
+    [applyStudy, invalidateAutoAssign, refreshScene, scheduleRdkitRefresh, settleDrafts, toast],
   );
 
   const handleInsertScheme = useCallback(
     async (templateId: SchemeTemplateInfo["id"]) => {
+      if (!(await settleDrafts())) return;
       setActiveMode("draw");
       const info = SCHEME_TEMPLATES.find((t) => t.id === templateId);
       try {
         const st = await schemeInsertTemplate(templateId);
+        invalidateAutoAssign();
         applyStudy(st, true);
         setDirty(true);
         drawRef.current?.clearSelection();
@@ -1004,7 +1240,7 @@ export const App: React.FC = () => {
         toast("error", errorText(err));
       }
     },
-    [applyStudy, refreshScene, scheduleRdkitRefresh, toast],
+    [applyStudy, invalidateAutoAssign, refreshScene, scheduleRdkitRefresh, settleDrafts, toast],
   );
 
   // ------------------------------------------------------------------ files & export
@@ -1038,6 +1274,7 @@ export const App: React.FC = () => {
         setStatusMessage(outcome.message);
         return;
       }
+      resetTransientWorkspaceForNewStudy();
       if (outcome.result) {
         applyStudy(outcome.result, true);
         setActiveStyleId(outcome.result.properties.active_style_id);
@@ -1053,12 +1290,14 @@ export const App: React.FC = () => {
     } catch (err) {
       toast("error", `Open failed: ${errorText(err)}`);
     }
-  }, [applyStudy, refreshScene, scheduleRdkitRefresh, toast]);
+  }, [applyStudy, refreshScene, resetTransientWorkspaceForNewStudy, scheduleRdkitRefresh, toast]);
 
   const openStudyFromPath = useCallback(
     async (path: string) => {
+      spectraLoadSeqRef.current += 1;
       try {
         await openStudyDocument(path);
+        resetTransientWorkspaceForNewStudy();
         const st = await getStudyState();
         if (st) applyStudy(st, true);
         setDirty(false);
@@ -1072,7 +1311,43 @@ export const App: React.FC = () => {
         toast("error", `Open failed: ${errorText(err)}`);
       }
     },
-    [applyStudy, refreshScene, scheduleRdkitRefresh, toast],
+    [applyStudy, refreshScene, resetTransientWorkspaceForNewStudy, scheduleRdkitRefresh, toast],
+  );
+
+  const openLabExampleNow = useCallback(
+    async (exampleId: LabExampleId) => {
+      spectraLoadSeqRef.current += 1;
+      autoAssignSeqRef.current += 1;
+      setExampleLoadingId(exampleId);
+      try {
+        const res = await openLabExample(exampleId);
+        resetTransientWorkspaceForNewStudy();
+        applyStudy(res.study, true);
+        if (res.spectra) {
+          setSpectra((prev) => spectraPatchFromLoaded(res.spectra!, prev));
+        }
+        setDirty(Boolean(res.study.dirty));
+        setActiveMode(res.mode);
+        setExamplesOpen(false);
+        if (res.open_stoichiometry) {
+          setStoichModalOpen(true);
+        }
+        drawRef.current?.clearSelection();
+        setSelection(EMPTY_SELECTION);
+        await Promise.all([
+          refreshScene(res.study.properties.active_style_id),
+          refreshMultipletsAndLinks(),
+        ]);
+        drawRef.current?.fitCamera();
+        scheduleRdkitRefresh();
+        toast("ok", res.toast_message || `Opened ${res.title}`);
+      } catch (err) {
+        toast("error", `Could not open example: ${errorText(err)}`);
+      } finally {
+        setExampleLoadingId(null);
+      }
+    },
+    [applyStudy, refreshMultipletsAndLinks, refreshScene, resetTransientWorkspaceForNewStudy, scheduleRdkitRefresh, toast],
   );
 
   const proceedWithLeave = useCallback(
@@ -1082,6 +1357,8 @@ export const App: React.FC = () => {
         await openStudyFromDialog();
       } else if (leave.kind === "open_path") {
         await openStudyFromPath(leave.path);
+      } else if (leave.kind === "open_example") {
+        await openLabExampleNow(leave.id);
       } else if (isTauriRuntime()) {
         allowCloseRef.current = true;
         try {
@@ -1092,29 +1369,366 @@ export const App: React.FC = () => {
         }
       }
     },
-    [openStudyFromDialog, openStudyFromPath, toast],
+    [openLabExampleNow, openStudyFromDialog, openStudyFromPath, toast],
   );
 
   /** Opening replaces every compound and the undo history, so ask first when work is unsaved. */
   const requestOpen = useCallback(
     async (leave: PendingLeave) => {
+      if (leaveBusyRef.current) {
+        toast("info", "Finish saving before opening another file.");
+        return;
+      }
       if (await canLeave(leave)) await proceedWithLeave(leave);
     },
-    [canLeave, proceedWithLeave],
+    [canLeave, proceedWithLeave, toast],
   );
 
-  const handleConfirmSaveAndLeave = useCallback(async () => {
-    if (!pendingLeave) return;
-    if (!(await handleSave(false))) return;
-    // Something changed after the file was written, or the check failed: keep asking.
-    if (await documentIsDirty()) {
-      setPendingLeave((cur) => cur && { ...cur, unconfirmed: true });
-      return;
+  const closeLeaveDialog = useCallback(() => {
+    if (leaveBusyRef.current) return;
+    setPendingLeave(null);
+  }, []);
+
+  const handleDiscardAndLeave = useCallback(async () => {
+    if (!pendingLeave || leaveBusyRef.current) return;
+    const target = pendingLeave;
+    leaveBusyRef.current = true;
+    setLeaveBusy(true);
+    try {
+      await proceedWithLeave(target);
+    } finally {
+      leaveBusyRef.current = false;
+      setLeaveBusy(false);
     }
-    await proceedWithLeave(pendingLeave);
+  }, [pendingLeave, proceedWithLeave]);
+
+  const handleConfirmSaveAndLeave = useCallback(async () => {
+    if (!pendingLeave || leaveBusyRef.current) return;
+    const target = pendingLeave;
+    leaveBusyRef.current = true;
+    setLeaveBusy(true);
+    try {
+      if (!(await handleSave(false))) return;
+      // Something changed after the file was written, or the check failed: keep asking.
+      if (await documentIsDirty()) {
+        setPendingLeave((cur) => cur && { ...cur, unconfirmed: true });
+        return;
+      }
+      await proceedWithLeave(target);
+    } finally {
+      leaveBusyRef.current = false;
+      setLeaveBusy(false);
+    }
   }, [handleSave, pendingLeave, proceedWithLeave]);
 
   const handleOpen = useCallback(() => requestOpen({ kind: "open_dialog" }), [requestOpen]);
+
+  const handleRequestOpenExample = useCallback(
+    (exampleId: LabExampleId) => requestOpen({ kind: "open_example", id: exampleId }),
+    [requestOpen],
+  );
+
+  // ------------------------------------------------------------------ v0.4.0 Quick Insert, Med-Chem, 3D, Chemical Export
+  useEffect(() => {
+    if (!quickInsertOpen) return;
+    setQuickInsertError(null);
+    if (quickInsertTemplates.length === 0) {
+      void listChemTemplates()
+        .then((list) => {
+          if (list.length > 0) setQuickInsertTemplates(list);
+        })
+        .catch(() => undefined);
+    }
+  }, [quickInsertOpen, quickInsertTemplates.length]);
+
+  const handleQuickInsertSearch = useCallback((query: string) => {
+    quickInsertSearchSeqRef.current += 1;
+    const seq = quickInsertSearchSeqRef.current;
+    setQuickInsertLoading(true);
+    setQuickInsertError(null);
+    void searchChemicals(query, 20)
+      .then((hits) => {
+        if (seq === quickInsertSearchSeqRef.current) {
+          setQuickInsertResults(hits);
+        }
+      })
+      .catch((err) => {
+        if (seq === quickInsertSearchSeqRef.current) {
+          setQuickInsertError(errorText(err));
+        }
+      })
+      .finally(() => {
+        if (seq === quickInsertSearchSeqRef.current) {
+          setQuickInsertLoading(false);
+        }
+      });
+  }, []);
+
+  const handleQuickInsert = useCallback(
+    async (sel: QuickInsertSelection): Promise<void> => {
+      if (!(await settleDrafts())) {
+        throw new Error("Finish or cancel the active inline text edit first.");
+      }
+      setQuickInsertError(null);
+      let toasted = false;
+      try {
+        let payload: QuickInsertPayload;
+        let usedDirectFallback = false;
+        if (sel.kind === "template") {
+          payload = {
+            template_id: sel.templateId,
+            smiles: sel.smiles,
+            name: sel.label,
+            mode: sel.mode,
+          };
+        } else if (sel.kind === "hit") {
+          payload = {
+            smiles: sel.smiles,
+            name: sel.label,
+            mode: sel.mode,
+          };
+        } else {
+          const resolved = await resolveNameOrCas(sel.query);
+          if (resolved) {
+            payload = { smiles: resolved.smiles, name: resolved.name, mode: sel.mode };
+          } else {
+            usedDirectFallback = true;
+            payload = { smiles: sel.query, name: sel.query, mode: sel.mode };
+          }
+        }
+        let res = await insertFromSmilesOrTemplate(payload);
+        if (!res.ok && usedDirectFallback) {
+          res = await insertFromSmilesOrTemplate({ name: sel.query, mode: sel.mode });
+        }
+        if (!res.ok) {
+          const msg = res.message || `Could not insert “${sel.label}”`;
+          setQuickInsertError(msg);
+          toast("error", msg);
+          toasted = true;
+          throw new Error(msg);
+        }
+        setActiveMode("draw");
+        setDirty(true);
+        setProperties(res.properties);
+        setAtomCount(res.atoms);
+        invalidateAutoAssign();
+        drawRef.current?.clearSelection();
+        setSelection(EMPTY_SELECTION);
+        await syncAfterChange();
+        drawRef.current?.fitCamera();
+        toast(
+          "ok",
+          res.message ||
+            `${sel.mode === "replace" ? "Replaced canvas with" : "Inserted"} ${sel.label} · ⌘Z to undo`,
+        );
+      } catch (err) {
+        const msg = errorText(err);
+        setQuickInsertError(msg);
+        if (!toasted) {
+          toast("error", `Quick Insert failed: ${msg}`);
+        }
+        throw err;
+      }
+    },
+    [invalidateAutoAssign, settleDrafts, syncAfterChange, toast],
+  );
+
+  // Debounced live Med-Chem Scorecard, ESI Isotope Pattern, Structure-to-Name & Stoichiometry
+  useEffect(() => {
+    if (activeMode !== "draw" && activeMode !== "assign") return;
+    if (atomCount === 0) {
+      isotopeSeqRef.current += 1;
+      stoichSeqRef.current += 1;
+      if (stoichTimerRef.current !== null) {
+        window.clearTimeout(stoichTimerRef.current);
+        stoichTimerRef.current = null;
+      }
+      setStructureName(null);
+      setMedchemDescriptors(null);
+      setIsotopePattern(null);
+      setStoichTable(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      isotopeSeqRef.current += 1;
+      const isoSeq = isotopeSeqRef.current;
+      stoichSeqRef.current += 1;
+      const stoichSeq = stoichSeqRef.current;
+      void Promise.all([
+        structureToName().catch(() => null),
+        computeMedchemDescriptors().catch(() => null),
+        simulateIsotopePattern(isotopeAdductRef.current).catch(() => null),
+        computeReactionStoichiometry().catch(() => null),
+      ]).then(([nameRes, descRes, isoRes, stoichRes]) => {
+        if (cancelled) return;
+        setStructureName(nameRes);
+        setMedchemDescriptors(descRes);
+        if (isoSeq === isotopeSeqRef.current) setIsotopePattern(isoRes);
+        if (stoichSeq === stoichSeqRef.current) setStoichTable(stoichRes);
+      });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeMode, atomCount, properties.compound_id, properties.formula, properties.smiles, scene]);
+
+  const handleChangeIsotopeAdduct = useCallback((adduct: EsiAdduct) => {
+    setIsotopeAdduct(adduct);
+    isotopeSeqRef.current += 1;
+    const seq = isotopeSeqRef.current;
+    void simulateIsotopePattern(adduct)
+      .then((pat) => {
+        if (seq === isotopeSeqRef.current) setIsotopePattern(pat);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const handleStoichChange = useCallback(
+    (rows: StoichRowInputDto[], scaleMmol: number, isolatedMg: number | null) => {
+      stoichSeqRef.current += 1;
+      const seq = stoichSeqRef.current;
+      if (stoichTimerRef.current !== null) {
+        window.clearTimeout(stoichTimerRef.current);
+      }
+      stoichTimerRef.current = window.setTimeout(() => {
+        stoichTimerRef.current = null;
+        void computeReactionStoichiometry(rows, scaleMmol, isolatedMg)
+          .then((next) => {
+            if (seq === stoichSeqRef.current && next) {
+              setStoichTable(next);
+            }
+          })
+          .catch(() => undefined);
+      }, 160);
+    },
+    [],
+  );
+
+  const loadConformer3d = useCallback(
+    async (includeH: boolean) => {
+      conformerSeqRef.current += 1;
+      const seq = conformerSeqRef.current;
+      setConformerBusy(true);
+      setStatusMessage("Generating 3D conformer…");
+      try {
+        const res = await generateConformer3d(includeH);
+        if (seq !== conformerSeqRef.current) return;
+        if (res) {
+          setConformer3d(res);
+          setStatusMessage(
+            `3D conformer ready (${res.total_atom_count ?? res.atoms.length} atoms${res.method ? ` · ${res.method}` : ""})`,
+          );
+        } else {
+          setConformer3dOpen(false);
+          setConformer3d(null);
+          toast("error", "Could not generate 3D conformer for this structure");
+        }
+      } catch (err) {
+        if (seq !== conformerSeqRef.current) return;
+        setConformer3dOpen(false);
+        setConformer3d(null);
+        toast("error", `3D conformer failed: ${errorText(err)}`);
+      } finally {
+        if (seq === conformerSeqRef.current) setConformerBusy(false);
+      }
+    },
+    [toast],
+  );
+
+  const handleOpenConformer3D = useCallback(() => {
+    if (atomCount === 0) {
+      toast("info", "Draw or load a molecule first to view its 3D conformer");
+      return;
+    }
+    setConformer3dOpen(true);
+    void loadConformer3d(conformerIncludeH);
+  }, [atomCount, conformerIncludeH, loadConformer3d, toast]);
+
+  const handleToggleConformerH = useCallback(
+    (next: boolean) => {
+      setConformerIncludeH(next);
+      void loadConformer3d(next);
+    },
+    [loadConformer3d],
+  );
+
+  const handleCloseConformer3D = useCallback(() => {
+    conformerSeqRef.current += 1;
+    setConformer3dOpen(false);
+    setConformer3d(null);
+    setConformerBusy(false);
+  }, []);
+
+  const handleExportConformerXyz = useCallback(async (): Promise<boolean> => {
+    try {
+      if (conformer3d?.xyz_text && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(conformer3d.xyz_text).catch(() => undefined);
+      }
+      const res = await exportConformerXyz(conformerIncludeH);
+      if (res.cancelled) {
+        setStatusMessage("XYZ export cancelled");
+        return false;
+      }
+      if (res.ok) {
+        toast(
+          "ok",
+          res.path ? `Exported 3D conformer to ${fileNameOf(res.path)}` : "Exported 3D conformer (.xyz)",
+        );
+        return true;
+      }
+      if (conformer3d?.xyz_text) {
+        toast("ok", "Copied .xyz coordinates to clipboard");
+        return true;
+      }
+      toast("error", res.error || "XYZ export failed");
+      return false;
+    } catch (err) {
+      toast("error", `XYZ export failed: ${errorText(err)}`);
+      return false;
+    }
+  }, [conformer3d, conformerIncludeH, toast]);
+
+  const handleExportChemicalFormat = useCallback(
+    async (format: ChemicalExportFormat) => {
+      try {
+        const res = await exportChemicalFormatDialog(format);
+        if (res.cancelled) {
+          setStatusMessage(`${format.toUpperCase()} export cancelled`);
+          return;
+        }
+        if (res.ok) {
+          toast("ok", res.path ? `Exported ${fileNameOf(res.path)}` : `Exported ${format.toUpperCase()}`);
+        } else {
+          toast("error", res.error || `Export failed (${format})`);
+        }
+      } catch (err) {
+        toast("error", `Export failed: ${errorText(err)}`);
+      }
+    },
+    [toast],
+  );
+
+  const handleCopyChemicalText = useCallback(
+    async (format: ChemicalCopyFormat) => {
+      try {
+        const res = await copyChemicalText(format);
+        if (!res.ok) {
+          toast("error", res.error || `Copy failed (${format})`);
+          return;
+        }
+        if (res.text && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(res.text).catch(() => undefined);
+        }
+        const label = format === "smiles" ? "SMILES" : format === "mol_v2000" ? "MOL V2000" : "CDXML";
+        toast("ok", `Copied ${label} to clipboard`);
+      } catch (err) {
+        toast("error", `Copy failed: ${errorText(err)}`);
+      }
+    },
+    [toast],
+  );
 
   const handleExport = useCallback(
     async (format: ExportFormat) => {
@@ -1169,12 +1783,14 @@ export const App: React.FC = () => {
   // ------------------------------------------------------------------ spectra & multiplets & assign
   const applyLoaded = useCallback(
     (loaded: SpectraLoadedDto, markDirty = true) => {
+      spectraLoadSeqRef.current += 1;
+      invalidateAutoAssign();
       setSpectra((prev) => spectraPatchFromLoaded(loaded, prev));
       if (markDirty) setDirty(true);
       setActiveMode("spectra");
       void refreshMultipletsAndLinks();
     },
-    [refreshMultipletsAndLinks],
+    [invalidateAutoAssign, refreshMultipletsAndLinks],
   );
 
   const applyImport = useCallback(
@@ -1198,6 +1814,7 @@ export const App: React.FC = () => {
 
   const handleImportPath = useCallback(
     async (path: string) => {
+      spectraLoadSeqRef.current += 1;
       try {
         applyImport(await importBrukerPath(path));
       } catch (err) {
@@ -1209,6 +1826,7 @@ export const App: React.FC = () => {
 
   const handleSelectExperiment = useCallback(
     async (exp: BrukerExperiment) => {
+      spectraLoadSeqRef.current += 1;
       try {
         const loaded = await openBruker1d(exp.path);
         applyLoaded(loaded);
@@ -1222,6 +1840,7 @@ export const App: React.FC = () => {
 
   const handleLoadFixture = useCallback(
     async (path: string) => {
+      spectraLoadSeqRef.current += 1;
       try {
         const loaded = await openBruker1d(path);
         applyLoaded(loaded);
@@ -1258,12 +1877,17 @@ export const App: React.FC = () => {
     const first = devFixtures[0];
     if (!first) return;
     autoLoadedRef.current = true;
-    void openBruker1d(first.path)
+    spectraLoadSeqRef.current += 1;
+    const seq = spectraLoadSeqRef.current;
+    void openBruker1d(first.path, false)
       .then((loaded) => {
+        if (seq !== spectraLoadSeqRef.current) return;
         setSpectra((prev) => spectraPatchFromLoaded(loaded, prev));
         void refreshMultipletsAndLinks();
       })
-      .catch(() => undefined);
+      .catch(() => {
+        autoLoadedRef.current = false;
+      });
   }, [activeMode, devFixtures, refreshMultipletsAndLinks, spectra.loadedFolder]);
 
   useEffect(() => {
@@ -1277,6 +1901,7 @@ export const App: React.FC = () => {
       const updated = await updateSpectraRecipe({ ph0_deg: ph0Deg, ph1_deg: ph1Deg });
       if (updated) {
         setDirty(true);
+        invalidateAutoAssign();
         setSpectra((prev) => ({
           ...prev,
           ph0Deg: updated.ph0_deg,
@@ -1286,7 +1911,7 @@ export const App: React.FC = () => {
         void refreshMultipletsAndLinks();
       }
     },
-    [refreshMultipletsAndLinks],
+    [invalidateAutoAssign, refreshMultipletsAndLinks],
   );
 
   const handleToggleBaseline = useCallback(
@@ -1295,6 +1920,7 @@ export const App: React.FC = () => {
       const updated = await updateSpectraRecipe({ arpls_enabled: enabled });
       if (updated) {
         setDirty(true);
+        invalidateAutoAssign();
         setSpectra((prev) => ({
           ...prev,
           arplsEnabled: updated.arpls_enabled,
@@ -1307,7 +1933,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [refreshMultipletsAndLinks],
+    [invalidateAutoAssign, refreshMultipletsAndLinks],
   );
 
   const handleCommitLambda = useCallback(
@@ -1316,6 +1942,7 @@ export const App: React.FC = () => {
       const updated = await updateSpectraRecipe({ arpls_log10_lambda: log10Lambda });
       if (updated) {
         setDirty(true);
+        invalidateAutoAssign();
         setSpectra((prev) => ({
           ...prev,
           arplsEnabled: updated.arpls_enabled,
@@ -1326,13 +1953,14 @@ export const App: React.FC = () => {
         setStatusMessage(`arPLS λ = 10^${updated.arpls_log10_lambda.toFixed(1)} (${updated.elapsed_ms.toFixed(1)} ms)`);
       }
     },
-    [refreshMultipletsAndLinks],
+    [invalidateAutoAssign, refreshMultipletsAndLinks],
   );
 
   const handleAutoPhase = useCallback(async () => {
     try {
       const res = await runAutoPhase();
       setDirty(true);
+      invalidateAutoAssign();
       setSpectra((prev) => ({
         ...prev,
         ph0Deg: res.ph0_deg,
@@ -1346,12 +1974,13 @@ export const App: React.FC = () => {
     } catch (err) {
       toast("error", errorText(err));
     }
-  }, [refreshMultipletsAndLinks, toast]);
+  }, [invalidateAutoAssign, refreshMultipletsAndLinks, toast]);
 
   const handleSolventLockRef = useCallback(async () => {
     const updated = await updateSpectraRecipe({ auto_reference: true });
     if (updated) {
       setDirty(true);
+      invalidateAutoAssign();
       setSpectra((prev) => ({
         ...prev,
         solventName: updated.solvent || prev.solventName,
@@ -1373,7 +2002,7 @@ export const App: React.FC = () => {
     }
     setSpectra((prev) => ({ ...prev, solventName: "CDCl₃", solventRefPpm: 7.26, solventRefMatched: true, pivotPpm: 7.26 }));
     setStatusMessage("Lock-Ref: CDCl₃ → 7.26 ppm (preview)");
-  }, [refreshMultipletsAndLinks, toast]);
+  }, [invalidateAutoAssign, refreshMultipletsAndLinks, toast]);
 
   const handleManualReference = useCallback(
     async (deltaPpm: number) => {
@@ -1381,6 +2010,7 @@ export const App: React.FC = () => {
       const updated = await updateSpectraRecipe({ manual_shift_delta_ppm: nextDelta });
       if (updated) {
         setDirty(true);
+        invalidateAutoAssign();
         setSpectra((prev) => ({
           ...prev,
           ppmLeft: updated.ppm_left,
@@ -1394,7 +2024,7 @@ export const App: React.FC = () => {
       }
       toast("ok", `Manual shift reference applied (Δ ${deltaPpm >= 0 ? "+" : ""}${deltaPpm.toFixed(3)} ppm)`);
     },
-    [refreshMultipletsAndLinks, toast],
+    [invalidateAutoAssign, refreshMultipletsAndLinks, toast],
   );
 
   const handleAnalyzeMultiplets = useCallback(
@@ -1410,31 +2040,39 @@ export const App: React.FC = () => {
             resolvedH = formulaH;
           }
         }
+        multipletsSeqRef.current += 1;
+        const seq = multipletsSeqRef.current;
         const list = await spectraAnalyzeMultiplets(resolvedH);
-        setMultiplets(list);
         const freshLinks = await assignListLinks();
+        if (seq !== multipletsSeqRef.current) return;
+        setMultiplets(list);
         setAssignLinks(freshLinks);
+        invalidateAutoAssign();
         setDirty(true);
         toast("ok", `Picked ${list.length} multiplet${list.length === 1 ? "" : "s"}`);
       } catch (err) {
         toast("error", `Multiplet analysis failed: ${errorText(err)}`);
       }
     },
-    [toast],
+    [invalidateAutoAssign, toast],
   );
 
   const handleAddIntegralRegion = useCallback(
     async (ppmHigh: number, ppmLow: number) => {
       try {
+        multipletsSeqRef.current += 1;
+        const seq = multipletsSeqRef.current;
         const list = await spectraAddIntegralRegion(ppmHigh, ppmLow);
+        if (seq !== multipletsSeqRef.current) return;
         setMultiplets(list);
+        invalidateAutoAssign();
         setDirty(true);
         toast("ok", `Added integral ${ppmHigh.toFixed(2)}–${ppmLow.toFixed(2)} ppm`);
       } catch (err) {
         toast("error", errorText(err));
       }
     },
-    [toast],
+    [invalidateAutoAssign, toast],
   );
 
   const handleDeleteMultiplet = useCallback(
@@ -1442,17 +2080,21 @@ export const App: React.FC = () => {
       try {
         const m = multipletsRef.current.find((item) => item.id === id);
         const label = m ? multipletDisplayLabel(m) : id;
+        multipletsSeqRef.current += 1;
+        const seq = multipletsSeqRef.current;
         const list = await spectraDeleteMultiplet(id);
-        setMultiplets(list);
         const freshLinks = await assignListLinks();
+        if (seq !== multipletsSeqRef.current) return;
+        setMultiplets(list);
         setAssignLinks(freshLinks);
+        invalidateAutoAssign();
         setDirty(true);
         toast("info", `Deleted multiplet ${label}`);
       } catch (err) {
         toast("error", errorText(err));
       }
     },
-    [toast],
+    [invalidateAutoAssign, toast],
   );
 
   const handleCalibrateIntegral = useCallback(
@@ -1460,15 +2102,19 @@ export const App: React.FC = () => {
       try {
         const m = multipletsRef.current.find((item) => item.id === id);
         const label = m ? multipletDisplayLabel(m) : id;
+        multipletsSeqRef.current += 1;
+        const seq = multipletsSeqRef.current;
         const list = await spectraCalibrateIntegral(id, referenceH);
+        if (seq !== multipletsSeqRef.current) return;
         setMultiplets(list);
+        invalidateAutoAssign();
         setDirty(true);
         toast("ok", `Calibrated ${label} = ${referenceH.toFixed(1)} H`);
       } catch (err) {
         toast("error", errorText(err));
       }
     },
-    [toast],
+    [invalidateAutoAssign, toast],
   );
 
   const handleCopyExperimental = useCallback(
@@ -1538,6 +2184,266 @@ export const App: React.FC = () => {
     setStatusMessage("Full spectrum");
   }, []);
 
+  // ------------------------------------------------------------------ v0.4.0 Multi-Vendor NMR, Stacking, Predicted Shifts & Auto-Assign
+  const handleOpenMultiVendorSpectrum = useCallback(async () => {
+    try {
+      const loaded = await openMultiVendorSpectrumDialog();
+      if (!loaded || loaded.cancelled) {
+        if (loaded?.message) setStatusMessage(loaded.message);
+        return;
+      }
+      applyLoaded(loaded);
+      const found = loaded.experiments ?? [];
+      setExperiments(found);
+      const vendorTag = loaded.vendor_label || loaded.vendor.replace(/_/g, " ").toUpperCase();
+      toast(
+        "ok",
+        loaded.message ||
+          `Loaded ${loaded.name} (${vendorTag} · ${loaded.nucleus} ${loaded.spectrometer_mhz.toFixed(0)} MHz)`,
+      );
+    } catch (err) {
+      toast("error", `Spectrum open failed: ${errorText(err)}`);
+    }
+  }, [applyLoaded, toast]);
+
+  const handleAddOverlaySpectrum = useCallback(async () => {
+    try {
+      const trace = await loadOverlaySpectrumDialog();
+      if (!trace) return;
+      setOverlayTraces((prev) => {
+        const color = trace.color || OVERLAY_TRACE_PALETTE[prev.length % OVERLAY_TRACE_PALETTE.length]!;
+        const id = prev.some((t) => t.id === trace.id) ? `${trace.id}_${Date.now()}` : trace.id;
+        return [...prev, { ...trace, id, color, visible: true }];
+      });
+      setStackMode((prev) => (prev === "single" ? "overlay" : prev));
+      toast("ok", `Added overlay trace: ${trace.label}`);
+    } catch (err) {
+      toast("error", `Overlay import failed: ${errorText(err)}`);
+    }
+  }, [toast]);
+
+  const handleToggleOverlayVisible = useCallback((id: string) => {
+    if (id === "__primary__") {
+      setPrimaryVisible((prev) => !prev);
+      return;
+    }
+    setOverlayTraces((prev) => prev.map((t) => (t.id === id ? { ...t, visible: !t.visible } : t)));
+  }, []);
+
+  const handleRemoveOverlay = useCallback((id: string) => {
+    if (id === "__primary__") return;
+    setOverlayTraces((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Clear stale predicted shifts when switching compounds while the overlay is hidden
+  useEffect(() => {
+    if (prevCompoundIdRef.current !== properties.compound_id) {
+      prevCompoundIdRef.current = properties.compound_id;
+      if (!showPredictedShiftsRef.current) {
+        setPredictedShifts([]);
+        setHighlightedPredictedAtomId(null);
+      }
+    }
+  }, [properties.compound_id]);
+
+  // Live predicted ¹H/¹³C NMR shifts whenever toggled on or scene changes while toggled on
+  useEffect(() => {
+    if (!showPredictedShifts) return;
+    if (atomCount === 0) {
+      setPredictedShifts([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void predictNmrShifts()
+        .then((report) => {
+          if (!cancelled) setPredictedShifts(extractPredictedShiftItems(report));
+        })
+        .catch(() => undefined);
+    }, 140);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showPredictedShifts, atomCount, properties.compound_id, properties.smiles, scene]);
+
+  const handleTogglePredictedShifts = useCallback(
+    (next?: boolean) => {
+      setShowPredictedShifts((prev) => {
+        const resolved = next !== undefined ? next : !prev;
+        if (resolved && !prev) {
+          toast("info", "Predicted ¹H/¹³C NMR shift overlay enabled");
+        } else if (!resolved && prev) {
+          setHighlightedPredictedAtomId(null);
+          toast("info", "Predicted NMR shift overlay hidden");
+        }
+        return resolved;
+      });
+    },
+    [toast],
+  );
+
+  const handleRunAutoAssign = useCallback(async () => {
+    if (autoAssignBusy) return;
+    autoAssignSeqRef.current += 1;
+    const seq = autoAssignSeqRef.current;
+    setAutoAssignBusy(true);
+    try {
+      const [suggestions, predReport] = await Promise.all([
+        autoAssignNmr(),
+        predictNmrShifts().catch(() => null),
+      ]);
+      if (seq !== autoAssignSeqRef.current) return;
+      if (predReport) {
+        setPredictedShifts(extractPredictedShiftItems(predReport));
+      }
+      setShowPredictedShifts(true);
+      setAutoAssignSuggestions(suggestions);
+      if (suggestions.length > 0) {
+        toast("ok", `Found ${suggestions.length} Hungarian auto-assign match${suggestions.length === 1 ? "" : "es"}`);
+      } else {
+        toast("info", "No Hungarian matches found — auto-pick multiplets and check structure first");
+      }
+    } catch (err) {
+      if (seq !== autoAssignSeqRef.current) return;
+      toast("error", `Auto-assign failed: ${errorText(err)}`);
+    } finally {
+      if (seq === autoAssignSeqRef.current) {
+        setAutoAssignBusy(false);
+      }
+    }
+  }, [autoAssignBusy, toast]);
+
+  const handleAcceptAutoAssignOne = useCallback(
+    async (atomId: string, multipletId: string) => {
+      await handleCreateAssignLink(atomId, multipletId, "All");
+    },
+    [handleCreateAssignLink],
+  );
+
+  const handleAcceptAutoAssignAll = useCallback(async () => {
+    if (autoAssignSuggestions.length === 0) return;
+    const existingPairs = new Set(
+      assignLinks.map((l) => {
+        const norm = normalizeAssignmentLink(l);
+        return `${norm.atomId}::${norm.multipletId}`;
+      }),
+    );
+    const pending = autoAssignSuggestions.filter(
+      (s) => !existingPairs.has(`${s.atomId}::${s.multipletId}`),
+    );
+    if (pending.length === 0) {
+      toast("info", "All suggested peaks are already assigned");
+      return;
+    }
+    try {
+      let latestLinks: readonly AssignmentLinkDto[] = assignLinks;
+      let accepted = 0;
+      for (const s of pending) {
+        latestLinks = await assignCreateLink(s.atomId, s.multipletId, "All");
+        accepted += 1;
+      }
+      setAssignLinks(latestLinks);
+      setDirty(true);
+      toast("ok", `Assigned ${accepted} peak${accepted === 1 ? "" : "s"} via Hungarian matching`);
+    } catch (err) {
+      toast("error", `Batch assignment failed: ${errorText(err)}`);
+    }
+  }, [assignLinks, autoAssignSuggestions, toast]);
+
+  const overlayItems = useMemo<readonly SpectraOverlayItem[]>(() => {
+    const primaryLabel = spectra.loadedFolder
+      ? fileNameOf(spectra.loadedFolder)
+      : `${spectra.nucleus || "1H"} Active`;
+    const items: SpectraOverlayItem[] = [
+      {
+        id: "__primary__",
+        label: primaryLabel,
+        nucleus: spectra.nucleus || "1H",
+        color: "var(--accent)",
+        visible: primaryVisible,
+        offsetPct: 0,
+        isPrimary: true,
+      },
+    ];
+    overlayTraces.forEach((trace, idx) => {
+      items.push({
+        id: trace.id,
+        label: trace.label,
+        nucleus: spectra.nucleus || "1H",
+        color: trace.color,
+        visible: trace.visible,
+        offsetPct: (idx + 1) * stackSpacingPct,
+        isPrimary: false,
+      });
+    });
+    return items;
+  }, [overlayTraces, primaryVisible, spectra.loadedFolder, spectra.nucleus, stackSpacingPct]);
+
+  const handleFocusAtoms = useCallback((atomIds: readonly string[]) => {
+    if (atomIds.length === 0) return;
+    drawRef.current?.setSelection({
+      ...EMPTY_SELECTION,
+      atoms: [...atomIds],
+    });
+    drawRef.current?.fitSelection();
+  }, []);
+
+  const handleFocusMultipletRegion = useCallback((ppmHigh: number, ppmLow: number) => {
+    setSpectra((prev) => {
+      const hi = Math.max(ppmHigh, ppmLow);
+      const lo = Math.min(ppmHigh, ppmLow);
+      const regionSpan = Math.max(0.05, hi - lo);
+      const minPad = isProtonSpectrum(prev.nucleus) ? 0.3 : 3.0;
+      const pad = Math.max(minPad, regionSpan * 1.5);
+      const fullSpan = Math.max(0.005, prev.fullPpmLeft - prev.fullPpmRight);
+      const targetLeft = Math.min(prev.fullPpmLeft, hi + pad);
+      const targetRight = Math.max(prev.fullPpmRight, lo - pad);
+      const span = Math.max(0.02, Math.min(fullSpan, targetLeft - targetRight));
+      const clampedLeft = Math.min(prev.fullPpmLeft, Math.max(prev.fullPpmRight + span, targetLeft));
+      return {
+        ...prev,
+        ppmLeft: clampedLeft,
+        ppmRight: clampedLeft - span,
+        boxZoomActive: false,
+        manualRefActive: false,
+        integrateActive: false,
+      };
+    });
+  }, []);
+
+  const predictedShiftMarkers = useMemo<readonly PredictedShiftMarker[]>(() => {
+    if (predictedShifts.length === 0) return [];
+    const assignedByAtom = new Map<string, string>();
+    for (const link of assignLinks) {
+      const norm = normalizeAssignmentLink(link);
+      if (norm.atomId && norm.multipletId && !assignedByAtom.has(norm.atomId)) {
+        assignedByAtom.set(norm.atomId, norm.multipletId);
+      }
+    }
+    return predictedShifts.map((p) => ({
+      atomId: p.atomId,
+      label: p.atomLabel,
+      shiftPpm: p.shiftPpm,
+      nucleus: p.nucleus,
+      multiplicity: p.multiplicity,
+      confidence: p.confidence,
+      assignedMultipletId: assignedByAtom.get(p.atomId) ?? null,
+    }));
+  }, [assignLinks, predictedShifts]);
+
+  const predictedShiftLabels = useMemo<ReadonlyMap<string, string>>(() => {
+    const map = new Map<string, string>();
+    if (predictedShifts.length === 0) return map;
+    const preferredNucleus: "1H" | "13C" = isProtonSpectrum(spectra.nucleus) ? "1H" : "13C";
+    const matching = predictedShifts.filter((p) => p.nucleus === preferredNucleus);
+    const source = matching.length > 0 ? matching : predictedShifts;
+    for (const p of source) {
+      map.set(p.atomId, p.shiftPpm.toFixed(p.nucleus === "13C" ? 1 : 2));
+    }
+    return map;
+  }, [predictedShifts, spectra.nucleus]);
+
   // ------------------------------------------------------------------ tools
   const selectTool = useCallback((sel: ToolSelection) => {
     setActiveTool(sel.tool);
@@ -1563,6 +2469,28 @@ export const App: React.FC = () => {
           return;
         case "ui.command_palette":
           setPaletteOpen((v) => !v);
+          return;
+        case "ui.quick_insert":
+          setQuickInsertOpen(true);
+          return;
+        case "ui.examples_gallery":
+          setExamplesOpen(true);
+          return;
+        case "chem.conformer_3d":
+          handleOpenConformer3D();
+          return;
+        case "spectra.predict_shifts":
+          handleTogglePredictedShifts();
+          return;
+        case "spectra.auto_assign":
+          setActiveMode("assign");
+          void handleRunAutoAssign();
+          return;
+        case "spectra.open_multi_vendor":
+          void handleOpenMultiVendorSpectrum();
+          return;
+        case "ui.export_chemical_formats":
+          setExportOpen(true);
           return;
         case "ui.toggle_ai":
           setAiOpen((v) => !v);
@@ -1820,10 +2748,14 @@ export const App: React.FC = () => {
       handleFullSpectrum,
       handleNewCompound,
       handleOpen,
+      handleOpenConformer3D,
       handleOpenInFigsmith,
+      handleOpenMultiVendorSpectrum,
+      handleRunAutoAssign,
       handleSave,
       handleSmartPaste,
       handleSolventLockRef,
+      handleTogglePredictedShifts,
       handleToggleTheme,
       handleToggleWarnings,
       handleAskAiAboutWarning,
@@ -1839,6 +2771,36 @@ export const App: React.FC = () => {
       const target = e.target as HTMLElement | null;
       const inField =
         target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable === true;
+
+      const isMac = typeof navigator !== "undefined" && navigator.platform.toUpperCase().includes("MAC");
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      const isQuickInsertShortcut =
+        mod &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.code === "KeyN" || e.key.toLowerCase() === "n");
+
+      if (anyBlockingModalOpenRef.current) {
+        if (isQuickInsertShortcut && quickInsertOpenRef.current && !otherBlockingModalOpenRef.current) {
+          e.preventDefault();
+          setQuickInsertOpen(false);
+        }
+        return;
+      }
+
+      if (isQuickInsertShortcut && !inField) {
+        e.preventDefault();
+        setQuickInsertOpen(true);
+        return;
+      }
+
+      const isInteractiveTarget = Boolean(
+        target?.closest?.('button, select, [role="button"], [role="switch"], [role="radio"], [role="tab"]'),
+      );
+
+      if (e.code === "Space" && isInteractiveTarget) {
+        return;
+      }
 
       if (
         e.code === "Space" &&
@@ -1884,6 +2846,46 @@ export const App: React.FC = () => {
               ? "superatom"
               : "none";
 
+      // Authoritative hover-key aliases (Shift+6 benzene sprout/fuse & =/_ formal charge aliases)
+      if (
+        activeMode === "draw" &&
+        !inField &&
+        hoverKeysRef.current &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        hovered?.id
+      ) {
+        const isShift6 = (e.code === "Digit6" && e.shiftKey) || e.key === "^";
+        if (hoveredKind === "atom" || hoveredKind === "superatom") {
+          if (e.key === "=" || (!e.shiftKey && e.code === "Equal")) {
+            e.preventDefault();
+            void executeAction("atom.charge_increment", hovered.id, true);
+            return;
+          }
+          if (e.key === "_" || (e.shiftKey && e.code === "Minus")) {
+            e.preventDefault();
+            void executeAction("atom.charge_decrement", hovered.id, true);
+            return;
+          }
+          if (isShift6) {
+            e.preventDefault();
+            const atomId = hovered.id;
+            void runEdit({ op: "ring_on_atom", ring: "benzene", atom_id: atomId }).then((ok) => {
+              if (ok) {
+                drawRef.current?.flashEntity(atomId);
+                toast("ok", "Sprouted phenyl · ⌘Z");
+              }
+            });
+            return;
+          }
+        } else if (hoveredKind === "bond" && isShift6) {
+          e.preventDefault();
+          void executeAction("bond.fuse_ring.benzene", hovered.id, true);
+          return;
+        }
+      }
+
       const match = dispatchKeyEvent(e, {
         mode: activeMode,
         hoveredKind,
@@ -1927,11 +2929,12 @@ export const App: React.FC = () => {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [activeMode, deleteSelection, executeAction, selectTool]);
+  }, [activeMode, deleteSelection, executeAction, runEdit, selectTool, toast]);
 
   // ------------------------------------------------------------------ native menu
   const menuRef = useRef<(id: string) => void>(() => undefined);
   menuRef.current = (id: string): void => {
+    if (pendingLeaveRef.current || leaveBusyRef.current) return;
     switch (id) {
       case "view.mode_draw":
         setActiveMode("draw");
@@ -2097,6 +3100,10 @@ export const App: React.FC = () => {
   const dropRef = useRef<(paths: readonly string[]) => void>(() => undefined);
   dropRef.current = (paths: readonly string[]): void => {
     if (paths.length === 0) return;
+    if (leaveBusyRef.current) {
+      toast("info", "Finish saving before opening another file.");
+      return;
+    }
     const studyPath = paths.find((p) => STUDY_EXTENSIONS.test(p));
     if (studyPath) {
       void requestOpen({ kind: "open_path", path: studyPath });
@@ -2314,6 +3321,9 @@ export const App: React.FC = () => {
         onToggleAi={() => setAiOpen((v) => !v)}
         updateVersion={updateInfo?.update_available === true ? updateInfo.latest_version : null}
         onOpenUpdate={openUpdates}
+        onOpenQuickInsert={() => setQuickInsertOpen(true)}
+        onOpenExamples={() => setExamplesOpen(true)}
+        onOpenConformer3D={handleOpenConformer3D}
       />
 
       <main className="workspace-body">
@@ -2384,6 +3394,9 @@ export const App: React.FC = () => {
                 warnings={activeWarnings}
                 showWarnings={showWarnings}
                 focusedWarningId={focusedWarningId}
+                predictedShiftLabels={predictedShiftLabels}
+                showPredictedShiftBadges={showPredictedShifts}
+                highlightedPredictedAtomId={highlightedPredictedAtomId}
               />
             </>
           )}
@@ -2407,6 +3420,19 @@ export const App: React.FC = () => {
               onFullSpectrum={handleFullSpectrum}
               onPickBrukerFolder={handlePickBrukerFolder}
               onPickBrukerFile={handlePickBrukerFile}
+              onOpenMultiVendorFile={() => void handleOpenMultiVendorSpectrum()}
+              stackMode={stackMode}
+              primaryVisible={primaryVisible}
+              stackSpacingPct={stackSpacingPct}
+              overlayTraces={overlayTraces}
+              showPredictedShifts={showPredictedShifts}
+              predictedShifts={predictedShiftMarkers}
+              highlightedAtomId={highlightedPredictedAtomId}
+              onHoverPredictedAtom={setHighlightedPredictedAtomId}
+              onClickPredictedShift={(atomId, shiftPpm) => {
+                setHighlightedPredictedAtomId(atomId);
+                setStatusMessage(`Predicted δ ${shiftPpm.toFixed(2)} ppm (${atomId})`);
+              }}
             />
           )}
 
@@ -2429,6 +3455,14 @@ export const App: React.FC = () => {
               onCopyExperimental={handleCopyExperimentalClick}
               onSwitchToDraw={() => setActiveMode("draw")}
               onSwitchToSpectra={() => setActiveMode("spectra")}
+              predictedShifts={predictedShifts}
+              autoAssignSuggestions={autoAssignSuggestions}
+              showPredictedOverlay={showPredictedShifts}
+              onTogglePredictedOverlay={handleTogglePredictedShifts}
+              onRunAutoAssign={handleRunAutoAssign}
+              onAcceptAutoAssignAll={handleAcceptAutoAssignAll}
+              onAcceptAutoAssignOne={handleAcceptAutoAssignOne}
+              autoAssignBusy={autoAssignBusy}
             />
           )}
         </section>
@@ -2447,7 +3481,7 @@ export const App: React.FC = () => {
             onClearCanvas={() => void clearCanvas()}
             onDeleteSelection={() => void deleteSelection()}
             sceneJson={sceneJson}
-            onStyle={(patch) => void styleSelection(patch)}
+            onStyle={styleSelection}
             onShadeRing={(hex) => void shadeRing(hex)}
             onAlign={(mode) => void alignSelection(mode)}
             onDuplicate={() => void duplicateSelection()}
@@ -2459,6 +3493,18 @@ export const App: React.FC = () => {
             onFocusWarning={handleFocusWarning}
             onApplyLintFix={(w) => void handleApplyLintFix(w)}
             onAskAiAboutWarning={handleAskAiAboutWarning}
+            structureName={structureName}
+            descriptors={medchemDescriptors}
+            isotopePattern={isotopePattern}
+            isotopeAdduct={isotopeAdduct}
+            onChangeIsotopeAdduct={handleChangeIsotopeAdduct}
+            onFocusAtoms={handleFocusAtoms}
+            stoichTable={stoichTable}
+            onStoichChange={handleStoichChange}
+            stoichModalOpen={stoichModalOpen}
+            onStoichModalOpenChange={setStoichModalOpen}
+            onOpenConformer3D={handleOpenConformer3D}
+            onOpenQuickInsert={() => setQuickInsertOpen(true)}
           />
         )}
 
@@ -2474,6 +3520,7 @@ export const App: React.FC = () => {
             onAnalyzeMultiplets={handleAnalyzeMultipletsClick}
             onDeleteMultiplet={handleDeleteMultipletClick}
             onCalibrateIntegral={handleCalibrateIntegralClick}
+            onFocusMultipletRegion={handleFocusMultipletRegion}
             onCopyExperimental={handleCopyExperimentalClick}
             onExportFigure={handleExportSpectraFigureClick}
             onLoadBrukerFolder={handleLoadBrukerFolder}
@@ -2481,6 +3528,18 @@ export const App: React.FC = () => {
             onPickBrukerFile={handlePickBrukerFile}
             experiments={experiments}
             onSelectExperiment={handleSelectExperimentClick}
+            stackMode={stackMode}
+            onChangeStackMode={setStackMode}
+            overlayItems={overlayItems}
+            onToggleOverlayVisible={handleToggleOverlayVisible}
+            onRemoveOverlay={handleRemoveOverlay}
+            onAddOverlaySpectrum={() => void handleAddOverlaySpectrum()}
+            showPredictedShifts={showPredictedShifts}
+            onTogglePredictedShifts={handleTogglePredictedShifts}
+            predictedShiftCount={predictedShifts.length}
+            onOpenMultiVendorFile={() => void handleOpenMultiVendorSpectrum()}
+            stackSpacingPct={stackSpacingPct}
+            onStackSpacingChange={setStackSpacingPct}
           />
         )}
       </main>
@@ -2502,7 +3561,10 @@ export const App: React.FC = () => {
         <div className="app-drop-overlay" aria-hidden="true">
           <div className="app-drop-card">
             <strong>Drop to open or import</strong>
-            <span>.chemz / .mol / .sdf / .cdxml / .json / .svg / .pdf / .png · or Bruker 1D NMR folder / .zip</span>
+            <span>
+              .chemz / .mol / .sdf / .cdx / .cdxml / .json / .svg / .pdf / .png · or Bruker, JCAMP
+              (.jdx/.dx/.jcamp), Varian .fid, .csv/.tsv NMR
+            </span>
           </div>
         </div>
       )}
@@ -2518,11 +3580,57 @@ export const App: React.FC = () => {
         onExecute={(action) => void executeAction(action, getEphemeralSnapshot().hoveredHit?.id)}
       />
 
+      <QuickInsertModal
+        open={quickInsertOpen}
+        results={quickInsertResults}
+        templates={quickInsertTemplates}
+        loading={quickInsertLoading}
+        error={quickInsertError}
+        onClose={() => setQuickInsertOpen(false)}
+        onSearch={handleQuickInsertSearch}
+        onInsert={handleQuickInsert}
+        onSelectTemplate={(tpl, mode) =>
+          handleQuickInsert({
+            kind: "template",
+            query: tpl.smiles,
+            label: tpl.name,
+            smiles: tpl.smiles,
+            templateId: tpl.id,
+            mode,
+          })
+        }
+      />
+
+      <ExamplesGalleryModal
+        open={examplesOpen}
+        loadingId={exampleLoadingId}
+        onClose={() => setExamplesOpen(false)}
+        onOpenExample={handleRequestOpenExample}
+      />
+
+      <Conformer3DModal
+        open={conformer3dOpen}
+        loading={conformerBusy}
+        conformer={conformer3dOpen ? conformer3d : null}
+        title={
+          conformerBusy
+            ? `${activeCompound?.label ?? properties.label} (updating…)`
+            : activeCompound?.label ?? properties.label
+        }
+        includeHydrogens={conformerIncludeH}
+        onToggleHydrogens={handleToggleConformerH}
+        onExportXyz={handleExportConformerXyz}
+        onClose={handleCloseConformer3D}
+      />
+
       <ExportOptionsModal
         open={exportOpen}
         onClose={() => setExportOpen(false)}
         onExport={handleExportWithOptions}
         onOpenInFigsmith={handleOpenInFigsmith}
+        onExportChemicalFormat={handleExportChemicalFormat}
+        onCopyChemicalText={handleCopyChemicalText}
+        compoundLabel={activeCompound?.label ?? properties.label}
       />
 
       <GuideBookModal
@@ -2533,8 +3641,9 @@ export const App: React.FC = () => {
       />
 
       {pendingLeave && (
-        <div className="palette-backdrop export-backdrop" onClick={() => setPendingLeave(null)}>
+        <div className="palette-backdrop leave-confirm-backdrop" onClick={closeLeaveDialog}>
           <div
+            ref={leaveDialogRef}
             className="close-confirm-dialog"
             role="dialog"
             aria-modal="true"
@@ -2547,7 +3656,8 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className="chrome-icon-btn"
-                onClick={() => setPendingLeave(null)}
+                aria-disabled={leaveBusy}
+                onClick={closeLeaveDialog}
                 aria-label={pendingLeave.kind === "close" ? "Cancel close" : "Cancel open"}
                 title="Cancel (Esc)"
               >
@@ -2562,25 +3672,38 @@ export const App: React.FC = () => {
                 <>
                   opening <strong>{fileNameOf(pendingLeave.path)}</strong>
                 </>
+              ) : pendingLeave.kind === "open_example" ? (
+                <>
+                  opening{" "}
+                  <strong>
+                    {LAB_EXAMPLES.find((ex) => ex.id === pendingLeave.id)?.title ?? pendingLeave.id}
+                  </strong>
+                </>
               ) : (
                 "opening another one"
               )}
               ?
             </p>
             {pendingLeave.unconfirmed && (
-              <p role="alert" className="close-confirm-body">
+              <p role="alert" className="close-confirm-alert">
                 Could not confirm that every change was saved, so this study is still open. Try again, or discard to
                 continue anyway.
               </p>
             )}
             <div className="close-confirm-actions">
-              <button type="button" className="secondary-btn" onClick={() => setPendingLeave(null)}>
+              <button
+                type="button"
+                className="secondary-btn"
+                aria-disabled={leaveBusy}
+                onClick={closeLeaveDialog}
+              >
                 Cancel
               </button>
               <button
                 type="button"
                 className="secondary-btn danger"
-                onClick={() => void proceedWithLeave(pendingLeave)}
+                aria-disabled={leaveBusy}
+                onClick={() => void handleDiscardAndLeave()}
               >
                 {pendingLeave.kind === "close" ? "Discard & Quit" : "Discard & Open"}
               </button>
@@ -2588,9 +3711,14 @@ export const App: React.FC = () => {
                 type="button"
                 className="primary-btn"
                 autoFocus
+                aria-disabled={leaveBusy}
                 onClick={() => void handleConfirmSaveAndLeave()}
               >
-                {pendingLeave.kind === "close" ? "Save & Close" : "Save & Open"}
+                {leaveBusy
+                  ? "Saving…"
+                  : pendingLeave.kind === "close"
+                    ? "Save & Close"
+                    : "Save & Open"}
               </button>
             </div>
           </div>

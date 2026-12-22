@@ -14,6 +14,7 @@ pub mod fft;
 pub mod multiplet;
 pub mod phase;
 pub mod pipeline;
+pub mod predict;
 pub mod reference;
 
 pub use apodize::{Apodization, DcOffsetReport, apply_apodization, apply_first_point_scale, remove_dc_offset};

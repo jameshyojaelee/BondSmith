@@ -6,14 +6,19 @@ pub mod dialogs;
 pub mod draw_ops;
 #[cfg(test)]
 mod draw_tests;
+pub mod examples;
 pub mod ipc_wire;
 pub mod linux_guard;
 pub mod macos_promotion;
+pub mod multi_spectra_import;
 pub mod scheme_ops;
 pub mod scheme_templates;
 pub mod updater;
+pub mod v04_dto;
 #[cfg(test)]
 mod scheme_tests;
+#[cfg(test)]
+mod v04_tests;
 
 use std::time::{Duration, Instant};
 
@@ -346,6 +351,23 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             updater::app_download_and_open_update,
             updater::app_open_releases_page,
             updater::app_open_guide_book,
+            commands::chem_search_names,
+            commands::chem_resolve_name,
+            commands::chem_structure_to_name,
+            commands::chem_list_templates,
+            commands::chem_insert_quick,
+            commands::chem_compute_descriptors,
+            commands::chem_simulate_isotope,
+            commands::chem_compute_stoichiometry,
+            commands::chem_generate_conformer_3d,
+            dialogs::chem_export_xyz_dialog,
+            dialogs::chem_export_format_dialog,
+            commands::chem_copy_format_text,
+            commands::nmr_predict_shifts,
+            commands::nmr_auto_assign,
+            dialogs::spectra_open_multi_vendor_dialog,
+            dialogs::spectra_load_overlay_dialog,
+            commands::study_open_lab_example,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BondSmith Tauri application")

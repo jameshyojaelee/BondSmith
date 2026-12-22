@@ -144,6 +144,10 @@ export interface DrawCanvasProps {
   readonly warnings?: readonly StructureWarningDto[];
   readonly showWarnings?: boolean;
   readonly focusedWarningId?: string | null;
+  /** Optional predicted NMR shift badges on atoms (atomId -> compact ppm string like `"7.42"` or `"128.4"`). */
+  readonly predictedShiftLabels?: ReadonlyMap<string, string>;
+  readonly showPredictedShiftBadges?: boolean;
+  readonly highlightedPredictedAtomId?: string | null;
 }
 
 interface Camera {
@@ -319,6 +323,93 @@ const CTX_ELEMENTS: ReadonlyArray<{ readonly el: string; readonly key: string }>
 ];
 
 const CTX_GROUPS = ["Me", "Et", "Ph", "Boc", "Bpin", "Fmoc", "N3"];
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rad = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+/**
+ * Precomputes unit vectors pointing away from each atom's attached bonds (in display space, Y-down),
+ * so predicted NMR shift badges never obscure bond lines or atom labels.
+ */
+function computeAtomOutwardVectors(
+  cache: ReadOnlyHitCache,
+  scene: DecodedDisplayScene | null,
+): Map<string, { readonly ux: number; readonly uy: number }> {
+  const sums = new Map<string, { sx: number; sy: number; refX: number; refY: number; count: number }>();
+  for (const b of cache.allBonds()) {
+    const dx = b.x2 - b.x1;
+    const dy = b.y2 - b.y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-4) continue;
+    const ux = dx / len;
+    const uy = dy / len;
+
+    const accA = sums.get(b.a);
+    if (accA) {
+      accA.sx += ux;
+      accA.sy += uy;
+      accA.count += 1;
+    } else {
+      sums.set(b.a, { sx: ux, sy: uy, refX: ux, refY: uy, count: 1 });
+    }
+
+    const accB = sums.get(b.b);
+    if (accB) {
+      accB.sx -= ux;
+      accB.sy -= uy;
+      accB.count += 1;
+    } else {
+      sums.set(b.b, { sx: -ux, sy: -uy, refX: -ux, refY: -uy, count: 1 });
+    }
+  }
+
+  const sceneCx = scene ? 0.5 * (scene.boundsMinX + scene.boundsMaxX) : 0;
+  const sceneCy = scene ? 0.5 * (scene.boundsMinY + scene.boundsMaxY) : 0;
+  const out = new Map<string, { readonly ux: number; readonly uy: number }>();
+
+  for (const a of cache.allAtoms()) {
+    const acc = sums.get(a.id);
+    if (!acc || acc.count === 0) {
+      out.set(a.id, { ux: 0.7071, uy: -0.7071 });
+      continue;
+    }
+    const mag = Math.hypot(acc.sx, acc.sy);
+    if (mag >= 0.15) {
+      out.set(a.id, { ux: -acc.sx / mag, uy: -acc.sy / mag });
+    } else {
+      // Nearly collinear or symmetric bonds: pick the perpendicular pointing away from scene center.
+      let px = -acc.refY;
+      let py = acc.refX;
+      const toOutX = a.anchorX - sceneCx;
+      const toOutY = a.anchorY - sceneCy;
+      if (px * toOutX + py * toOutY < 0) {
+        px = -px;
+        py = -py;
+      } else if (Math.abs(px * toOutX + py * toOutY) < 1e-3 && py > 0) {
+        px = -px;
+        py = -py;
+      }
+      const pLen = Math.hypot(px, py);
+      out.set(a.id, pLen > 1e-4 ? { ux: px / pLen, uy: py / pLen } : { ux: 0.7071, uy: -0.7071 });
+    }
+  }
+  return out;
+}
 
 function isAtomish(h: DecodedHitEntry | null): h is DecodedHitEntry & { readonly kind: "atom" | "superatom" } {
   return h !== null && (h.kind === "atom" || h.kind === "superatom");
@@ -557,6 +648,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     warnings = [],
     showWarnings = true,
     focusedWarningId = null,
+    predictedShiftLabels,
+    showPredictedShiftBadges = false,
+    highlightedPredictedAtomId = null,
   },
   ref,
 ) {
@@ -599,6 +693,13 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   showWarningsRef.current = showWarnings;
   const focusedWarningIdRef = useRef<string | null>(focusedWarningId);
   focusedWarningIdRef.current = focusedWarningId;
+  const predictedShiftLabelsRef = useRef<ReadonlyMap<string, string> | undefined>(predictedShiftLabels);
+  predictedShiftLabelsRef.current = predictedShiftLabels;
+  const showPredictedShiftBadgesRef = useRef<boolean>(showPredictedShiftBadges);
+  showPredictedShiftBadgesRef.current = showPredictedShiftBadges;
+  const highlightedPredictedAtomIdRef = useRef<string | null>(highlightedPredictedAtomId);
+  highlightedPredictedAtomIdRef.current = highlightedPredictedAtomId;
+  const atomOutwardVectorsRef = useRef<Map<string, { readonly ux: number; readonly uy: number }>>(new Map());
 
   const cameraRef = useRef<Camera>({ cx: 22, cy: 0, pxPerPt: BASE_PX_PER_PT });
   const cameraFittedRef = useRef<boolean>(false);
@@ -619,6 +720,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const hoverChipTimerRef = useRef<number | null>(null);
 
   const [editor, setEditor] = useState<FloatEditor | null>(null);
+  const editorOpenRef = useRef<boolean>(false);
+  editorOpenRef.current = editor !== null;
   const [labelDraft, setLabelDraft] = useState<string>("");
   const [belowDraft, setBelowDraft] = useState<string>("");
   const labelCancelledRef = useRef<boolean>(false);
@@ -635,6 +738,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const [isDraggingOverlay, setIsDraggingOverlay] = useState<boolean>(false);
   const [flipBowPos, setFlipBowPos] = useState<{ id: string; x: number; y: number } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const ctxMenuOpenRef = useRef<boolean>(false);
+  ctxMenuOpenRef.current = ctxMenu !== null;
   const [hoverChip, setHoverChip] = useState<{ text: string; severity?: WarningSeverity; x: number; y: number } | null>(null);
   const miniBarRef = useRef<HTMLDivElement | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
@@ -852,6 +957,17 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const openTextEditorRef = useRef(openTextEditorAt);
   openTextEditorRef.current = openTextEditorAt;
 
+  const triggerFlash = (id: string): void => {
+    flashRef.current = { id, until: performance.now() + 280 };
+    markDirty();
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashRef.current = null;
+      flashTimerRef.current = null;
+      markDirty();
+    }, 290);
+  };
+
   useImperativeHandle(ref, () => ({
     openLabelEditor: (targetId: string) => {
       const atom = hitCacheRef.current.atom(targetId);
@@ -913,14 +1029,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     setZoomPct: (pct: number) => setZoomFactor((BASE_PX_PER_PT * pct) / 100),
     getZoomPct: () => Math.round((cameraRef.current.pxPerPt / BASE_PX_PER_PT) * 100),
     flashEntity: (id: string) => {
-      flashRef.current = { id, until: performance.now() + 280 };
-      markDirty();
-      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
-      flashTimerRef.current = window.setTimeout(() => {
-        flashRef.current = null;
-        flashTimerRef.current = null;
-        markDirty();
-      }, 290);
+      triggerFlash(id);
     },
     focusWarning: (warning: StructureWarningDto) => {
       panToWarningIfOffCenter(warning);
@@ -934,6 +1043,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     if (scene) {
       cache.load(scene.hitEntries);
       cache.loadArrowCurves(sceneJsonRef.current);
+      atomOutwardVectorsRef.current = computeAtomOutwardVectors(cache, scene);
       const sel = selectionRef.current;
       const live = (ids: Set<string>): Set<string> => new Set([...ids].filter((id) => cache.object(id) !== undefined));
       selectionRef.current = {
@@ -953,6 +1063,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         cameraRef.current.cy = 0.5 * (scene.boundsMinY + scene.boundsMaxY);
       }
       syncSelectionOverlay();
+    } else {
+      atomOutwardVectorsRef.current = new Map();
     }
     previewRef.current = { key: null, data: null, offX: 0, offY: 0 };
     wantedPreviewRef.current = null;
@@ -969,7 +1081,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
   useEffect(() => {
     markDirty();
-  }, [highlightedAtomIds, assignedAtomIds]);
+  }, [highlightedAtomIds, assignedAtomIds, predictedShiftLabels, showPredictedShiftBadges, highlightedPredictedAtomId]);
 
   useEffect(() => {
     warningsRef.current = warnings;
@@ -1553,6 +1665,113 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       const cache = hitCacheRef.current;
       const press = pressRef.current;
       const toScreen = (x: number, y: number): [number, number] => worldToScreen(x, y, cssW, cssH);
+      const isDark = themeRef.current === "dark";
+
+      // Optional predicted NMR shift badges & indigo halo (never painted in Print Preview Lock; zero ctx.measureText)
+      const drawPredictedShiftOverlays = (): void => {
+        const rawHighlightId = highlightedPredictedAtomIdRef.current;
+        const highlightedId = rawHighlightId ? cache.atomIdFor(rawHighlightId) : null;
+        const haloOuterR = Math.max(13, 4.8 * cam.pxPerPt);
+        const haloInnerR = Math.max(10, 3.8 * cam.pxPerPt);
+
+        if (highlightedId) {
+          const ha = cache.atom(highlightedId);
+          if (ha) {
+            const [hsx, hsy] = toScreen(ha.anchorX, ha.anchorY);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(hsx, hsy, haloOuterR, 0, Math.PI * 2);
+            ctx.fillStyle = isDark ? "rgba(129, 140, 248, 0.22)" : "rgba(99, 102, 241, 0.16)";
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(hsx, hsy, haloInnerR, 0, Math.PI * 2);
+            ctx.strokeStyle = isDark ? "#818cf8" : "#4f46e5";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+
+        if (!showPredictedShiftBadgesRef.current) return;
+        const shiftMap = predictedShiftLabelsRef.current;
+        if (!shiftMap || shiftMap.size === 0) return;
+
+        const outwardVectors = atomOutwardVectorsRef.current;
+
+        const drawShiftPill = (atomId: string, rawVal: string, isHighlighted: boolean): void => {
+          const trimmed = rawVal.trim();
+          if (!trimmed) return;
+          if (!isHighlighted && cam.pxPerPt < 1.5) return;
+          const resolvedId = cache.atomIdFor(atomId);
+          const a = cache.atom(resolvedId);
+          if (!a) return;
+
+          const text = trimmed.startsWith("δ") ? trimmed : `δ ${trimmed}`;
+          const fontSize = isHighlighted ? 10 : 9.5;
+          const padX = 5.5;
+          // Monospace fixed-advance estimate — zero ctx.measureText calls in render loop
+          const pillW = Math.ceil(text.length * fontSize * 0.63 + padX * 2);
+          const pillH = Math.round(fontSize + 5.5);
+          const radius = pillH * 0.5;
+
+          const dir = outwardVectors.get(resolvedId) ?? { ux: 0.7071, uy: -0.7071 };
+          const [sx, sy] = toScreen(a.anchorX, a.anchorY);
+          const atomHalfW = Math.max(5, 0.5 * (a.maxX - a.minX) * cam.pxPerPt);
+          const atomHalfH = Math.max(5, 0.5 * (a.maxY - a.minY) * cam.pxPerPt);
+          const atomClear = Math.abs(dir.ux) * atomHalfW + Math.abs(dir.uy) * atomHalfH;
+          const pillClear = Math.abs(dir.ux) * (pillW * 0.5) + Math.abs(dir.uy) * (pillH * 0.5);
+          const gapPx = Math.max(4, Math.min(7, 1.35 * cam.pxPerPt));
+          const dist = atomClear + pillClear + gapPx;
+          const px = sx + dir.ux * dist;
+          const py = sy + dir.uy * dist;
+
+          ctx.save();
+          if (isHighlighted) {
+            const leadStart = Math.max(haloInnerR, atomClear);
+            const leadEnd = Math.max(leadStart, dist - pillClear);
+            if (leadEnd > leadStart + 1) {
+              ctx.strokeStyle = isDark ? "rgba(129, 140, 248, 0.65)" : "rgba(79, 70, 229, 0.55)";
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(sx + dir.ux * leadStart, sy + dir.uy * leadStart);
+              ctx.lineTo(sx + dir.ux * leadEnd, sy + dir.uy * leadEnd);
+              ctx.stroke();
+            }
+          }
+
+          drawRoundedRectPath(ctx, px - pillW * 0.5, py - pillH * 0.5, pillW, pillH, radius);
+          if (isHighlighted) {
+            ctx.fillStyle = isDark ? "#6366f1" : "#4f46e5";
+            ctx.strokeStyle = isDark ? "#c7d2fe" : "#312e81";
+          } else {
+            ctx.fillStyle = isDark ? "rgba(22, 24, 34, 0.90)" : "rgba(248, 250, 252, 0.92)";
+            ctx.strokeStyle = isDark ? "rgba(129, 140, 248, 0.42)" : "rgba(99, 102, 241, 0.34)";
+          }
+          ctx.fill();
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          ctx.fillStyle = isHighlighted ? "#ffffff" : isDark ? "#c7d2fe" : "#3730a3";
+          ctx.font = `600 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(text, px, py + 0.5);
+          ctx.restore();
+        };
+
+        let highlightedEntry: { readonly id: string; readonly val: string } | null = null;
+        for (const [atomId, val] of shiftMap) {
+          const resolvedId = cache.atomIdFor(atomId);
+          if (highlightedId && resolvedId === highlightedId) {
+            highlightedEntry = { id: resolvedId, val };
+            continue;
+          }
+          drawShiftPill(resolvedId, val, false);
+        }
+        if (highlightedEntry) {
+          drawShiftPill(highlightedEntry.id, highlightedEntry.val, true);
+        }
+      };
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1601,6 +1820,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           ctx.lineWidth = 1.5;
           ctx.stroke();
         }
+        drawPredictedShiftOverlays();
         ctx.restore();
         return;
       }
@@ -2244,6 +2464,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.stroke();
         ctx.setLineDash([]);
       }
+
+      drawPredictedShiftOverlays();
 
       ctx.restore();
     };
