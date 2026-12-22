@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-draw-preview-edit"
+description = "Enables the draw_preview_edit command without any pre-configured scope."
+commands.allow = ["draw_preview_edit"]
+
+[[permission]]
+identifier = "deny-draw-preview-edit"
+description = "Denies the draw_preview_edit command without any pre-configured scope."
+commands.deny = ["draw_preview_edit"]

@@ -7,6 +7,7 @@ import type {
   StructureWarningDto,
   StylePatch,
 } from "../ipc/client";
+import { hasNativeBondSmithPlugin } from "../ipc/osiBridge";
 import { selectionCount, type DrawSelection } from "../canvas/DrawCanvas";
 import { ClearIcon, ExportIcon } from "./Icons";
 import {
@@ -150,7 +151,8 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
   const canvasEmpty = noAtoms && !hasSchemeObjects;
   const selCount = selectionCount(selection);
   const hasSelection = selCount > 0;
-  const rdkitPending = !properties.rdkit_ready && !noAtoms;
+  // RDKit starts in the background in the native apps. The browser engine has none to wait for.
+  const rdkitPending = !properties.rdkit_ready && !noAtoms && hasNativeBondSmithPlugin();
   const resolvedStructureName = (structureName ?? descriptors?.iupac_name ?? null)?.trim() || null;
   const showMedChemSection =
     descriptors !== undefined || isotopePattern !== undefined || onChangeIsotopeAdduct !== undefined;
@@ -601,7 +603,9 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
 
       <section className="inspector-section">
         <div className="inspector-section-head">
-          <div className="panel-section-title">Insert SMILES → CoordGen 2D</div>
+          <div className="panel-section-title">
+            {hasNativeBondSmithPlugin() ? "Insert SMILES → CoordGen 2D" : "Insert SMILES"}
+          </div>
           {onOpenQuickInsert && (
             <button
               type="button"

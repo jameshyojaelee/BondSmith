@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-compound-duplicate"
+description = "Enables the compound_duplicate command without any pre-configured scope."
+commands.allow = ["compound_duplicate"]
+
+[[permission]]
+identifier = "deny-compound-duplicate"
+description = "Denies the compound_duplicate command without any pre-configured scope."
+commands.deny = ["compound_duplicate"]

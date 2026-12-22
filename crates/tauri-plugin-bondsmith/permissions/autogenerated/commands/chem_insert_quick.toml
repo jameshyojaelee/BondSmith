@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-insert-quick"
+description = "Enables the chem_insert_quick command without any pre-configured scope."
+commands.allow = ["chem_insert_quick"]
+
+[[permission]]
+identifier = "deny-chem-insert-quick"
+description = "Denies the chem_insert_quick command without any pre-configured scope."
+commands.deny = ["chem_insert_quick"]

@@ -7,6 +7,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -410,7 +411,7 @@ pub fn is_process_alive(pid: u32) -> bool {
     if pid == std::process::id() {
         return true;
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "ios")))]
     {
         let proc_path = PathBuf::from(format!("/proc/{pid}"));
         if proc_path.exists() {
@@ -456,7 +457,7 @@ pub fn is_process_alive(pid: u32) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(any(target_os = "ios", not(any(unix, windows))))]
     {
         let _ = pid;
         false

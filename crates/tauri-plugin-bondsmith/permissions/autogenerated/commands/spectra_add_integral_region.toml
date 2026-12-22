@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-add-integral-region"
+description = "Enables the spectra_add_integral_region command without any pre-configured scope."
+commands.allow = ["spectra_add_integral_region"]
+
+[[permission]]
+identifier = "deny-spectra-add-integral-region"
+description = "Denies the spectra_add_integral_region command without any pre-configured scope."
+commands.deny = ["spectra_add_integral_region"]

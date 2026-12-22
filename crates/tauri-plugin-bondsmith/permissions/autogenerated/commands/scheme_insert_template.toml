@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-scheme-insert-template"
+description = "Enables the scheme_insert_template command without any pre-configured scope."
+commands.allow = ["scheme_insert_template"]
+
+[[permission]]
+identifier = "deny-scheme-insert-template"
+description = "Denies the scheme_insert_template command without any pre-configured scope."
+commands.deny = ["scheme_insert_template"]

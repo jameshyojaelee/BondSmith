@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-compute-stoichiometry"
+description = "Enables the chem_compute_stoichiometry command without any pre-configured scope."
+commands.allow = ["chem_compute_stoichiometry"]
+
+[[permission]]
+identifier = "deny-chem-compute-stoichiometry"
+description = "Denies the chem_compute_stoichiometry command without any pre-configured scope."
+commands.deny = ["chem_compute_stoichiometry"]

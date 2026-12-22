@@ -103,6 +103,9 @@ impl FontFace {
 /// in-repo directory this crate was compiled from.
 #[must_use]
 pub fn discover_asset_fonts_dir() -> Option<PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return None; // no disk; also keeps the build folder's name out of the published .wasm
+    }
     let looks_valid = |p: &Path| p.join("liberation-sans").is_dir() || p.join("stix-two").is_dir();
 
     if let Some(dir) = std::env::var_os(FONTS_DIR_ENV_VAR).map(PathBuf::from)

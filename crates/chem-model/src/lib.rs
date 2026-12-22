@@ -1,6 +1,10 @@
 //! `chem-model`: Canonical BondSmith data model, journal style sheets, collision-tested keymaps,
 //! and isomorphic `.chem/` + `.chemz` package persistence.
 
+// Browser build: `std::fs` & co. resolve to the in-memory stand-in shared with `bondsmith-wasm`.
+#[cfg(target_arch = "wasm32")]
+extern crate bondsmith_memfs as std;
+
 pub mod cdx;
 pub mod conformer;
 pub mod export;

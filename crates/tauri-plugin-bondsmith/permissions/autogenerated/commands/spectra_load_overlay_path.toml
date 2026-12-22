@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-load-overlay-path"
+description = "Enables the spectra_load_overlay_path command without any pre-configured scope."
+commands.allow = ["spectra_load_overlay_path"]
+
+[[permission]]
+identifier = "deny-spectra-load-overlay-path"
+description = "Denies the spectra_load_overlay_path command without any pre-configured scope."
+commands.deny = ["spectra_load_overlay_path"]

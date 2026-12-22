@@ -1,0 +1,49 @@
+# Decoupled Tauri v2 studio plugin for the unified OpenScienceInfra-iOS host
+# (see STUDIO_CONTRACT.md there). Standalone `[workspace]`, so mobile Tauri deps stay out of the
+# pure-Rust core workspace and out of apps/desktop/src-tauri.
+
+[workspace]
+
+[package]
+name = "tauri-plugin-bondsmith"
+version = "0.4.0"
+edition = "2024"
+# Same floor as chem-layout, the strictest path dependency.
+rust-version = "1.96"
+license = "MIT"
+publish = false
+repository = "https://github.com/jameshyojaelee/BondSmith"
+description = "BondSmith studio plugin (chemical CAD, 1D NMR, BYO AI) for the OpenScienceInfra iOS/iPadOS host"
+authors = ["Bio for Humanity / BondSmith Contributors"]
+# Required by tauri-plugin's build script to hand the ACL permissions to the host.
+links = "tauri-plugin-bondsmith"
+
+[lib]
+name = "tauri_plugin_bondsmith"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+base64 = "0.22"
+# Owns the only reqwest dependency: rustls on iOS, never native-tls there.
+bondsmith-ai = { path = "../bondsmith-ai" }
+chem-clipboard = { path = "../chem-clipboard" }
+chem-layout = { path = "../chem-layout" }
+chem-model = { path = "../chem-model" }
+chem-rdkit-bridge = { path = "../chem-rdkit-bridge" }
+chem-render = { path = "../chem-render" }
+nmr-dsp = { path = "../nmr-dsp" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+spectra-io = { path = "../spectra-io" }
+tauri = { version = "2", default-features = false }
+thiserror = "2.0"
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tauri = { version = "2", default-features = false, features = ["test", "dynamic-acl"] }
+toml = "0.8"

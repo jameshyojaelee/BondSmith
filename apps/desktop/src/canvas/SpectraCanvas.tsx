@@ -132,6 +132,20 @@ const PAD_BOTTOM_CLEARANCE = 48;
 const FALLBACK_DOCK_COMPACT = 48;
 const FALLBACK_DOCK_HUD = 136;
 const MIN_BOX_ZOOM_SPAN_PPM = 0.005;
+const PALM_REJECT_WINDOW_MS = 350;
+const PALM_CONTACT_MAX_PX = 36;
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_MOVE_SLOP_PX = 8;
+const DOUBLE_TAP_MS = 320;
+const DOUBLE_TAP_SLOP_PX = 28;
+const PHASE_AXIS_LOCK_PX = 8;
+
+function triggerOsiHaptic(style: "light" | "medium" | "selection" | "success"): void {
+  if (typeof window === "undefined" || !("__OSI_HOST__" in window && (window as unknown as { __OSI_HOST__?: unknown }).__OSI_HOST__)) return;
+  const invoke = (window as unknown as { __TAURI__?: { core?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<unknown> } }; __TAURI_INTERNALS__?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<unknown> } }).__TAURI__?.core?.invoke
+    ?? (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__?.invoke;
+  void invoke?.("plugin:osi-platform|trigger_haptic", { style }).catch(() => {});
+}
 
 function padTopFor(measuredTopHudHeight: number, assignMode: boolean): number {
   if (assignMode) return 24;
@@ -421,14 +435,33 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
   const envelopeRef = useRef<DecodedNmrEnvelope | null>(null);
   const cursorPxRef = useRef<{ x: number; y: number } | null>(null);
-  const boxZoomDragRef = useRef<{ startX: number; currentX: number; mode: "zoom" | "integrate" } | null>(null);
-  const panDragRef = useRef<{ startX: number; origLeft: number; origRight: number } | null>(null);
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const lastPenActiveMsRef = useRef<number>(0);
+  const boxZoomDragRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    currentX: number;
+    mode: "zoom" | "integrate";
+  } | null>(null);
+  const panDragRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    origLeft: number;
+    origRight: number;
+    moved: boolean;
+  } | null>(null);
   const phaseDragRef = useRef<{
+    pointerId: number;
+    pointerType: string;
     startX: number;
     startY: number;
     origPh0: number;
     origPh1: number;
     isPh1: boolean;
+    axisLock: "none" | "ph0" | "ph1";
   } | null>(null);
   const draggingPhaseRef = useRef<boolean>(false);
   const draggingLambdaRef = useRef<boolean>(false);
@@ -449,6 +482,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onManualReference,
     onAddIntegralRegion,
     onCalibrateIntegral,
+    onFullSpectrum,
     onTelemetry,
     onRustFrameTiming,
     onCursorPpm,
@@ -464,6 +498,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onManualReference,
     onAddIntegralRegion,
     onCalibrateIntegral,
+    onFullSpectrum,
     onTelemetry,
     onRustFrameTiming,
     onCursorPpm,
@@ -1774,6 +1809,79 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       return best;
     };
 
+    const activeTouches = activeTouchesRef.current;
+    const rejectedTouchIds = new Set<number>();
+    let pinchState: {
+      startMidX: number;
+      startDist: number;
+      origLeft: number;
+      origRight: number;
+      anchorPpm: number;
+    } | null = null;
+    let longPressTimer: number | null = null;
+    let longPressOrigin: { pointerId: number; clientX: number; clientY: number } | null = null;
+    let longPressFiredPointerId: number | null = null;
+    let pendingTouchBadge: { pointerId: number; box: IntegralBadgeBox } | null = null;
+    let lastTouchTap: { timeMs: number; x: number; y: number } | null = null;
+
+    const isTouchOrPen = (pointerType: string): boolean => pointerType === "touch" || pointerType === "pen";
+    const isLargePalmContact = (e: PointerEvent): boolean =>
+      e.pointerType === "touch" && (e.width > PALM_CONTACT_MAX_PX || e.height > PALM_CONTACT_MAX_PX);
+
+    const cancelLongPress = (): void => {
+      if (longPressTimer !== null) {
+        window.clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+      longPressOrigin = null;
+    };
+
+    const findIntegralBadgeAt = (xCss: number, yCss: number, padPx = 0): IntegralBadgeBox | null => {
+      for (let i = 0; i < integralBoxesRef.current.length; i++) {
+        const b = integralBoxesRef.current[i]!;
+        if (xCss >= b.x - padPx && xCss <= b.x + b.w + padPx && yCss >= b.y - padPx && yCss <= b.y + b.h + padPx) {
+          return b;
+        }
+      }
+      return null;
+    };
+
+    const openIntegralCalPopover = (box: IntegralBadgeBox, rect: { width: number; height: number }): void => {
+      setCalDraft(box.currentH.toFixed(1));
+      setCalPopover({
+        id: box.id,
+        label: box.label,
+        x: Math.max(12, Math.min(box.x, Math.max(12, rect.width - 180))),
+        y: Math.max(12, box.y - 70),
+      });
+    };
+
+    const anchorPinchFromTouches = (): void => {
+      if (activeTouches.size < 2) {
+        pinchState = null;
+        return;
+      }
+      const iter = activeTouches.values();
+      const p1 = iter.next().value as { x: number; y: number };
+      const p2 = iter.next().value as { x: number; y: number };
+      const rect = cachedRectRef.current;
+      const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
+      const s = stateRef.current;
+      const origLeft = envelopeRef.current?.ppmLeft ?? s.ppmLeft;
+      const origRight = envelopeRef.current?.ppmRight ?? s.ppmRight;
+      const origSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, origLeft - origRight);
+      const startMidX = 0.5 * (p1.x + p2.x);
+      const midFrac = (startMidX - rect.left - PAD_LEFT) / plotW;
+      const anchorPpm = origLeft - midFrac * origSpan;
+      pinchState = {
+        startMidX,
+        startDist: Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
+        origLeft,
+        origRight,
+        anchorPpm,
+      };
+    };
+
     const onContextMenu = (e: MouseEvent): void => {
       if (!assignModeRef.current && stateRef.current.activeHud === "phase") {
         e.preventDefault();
@@ -1783,50 +1891,79 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     const onPointerDown = (e: PointerEvent): void => {
       setRefPopover(null);
       setCalPopover(null);
+
+      if (e.pointerType === "pen") {
+        lastPenActiveMsRef.current = performance.now();
+        if (panDragRef.current?.pointerType === "touch") {
+          cancelLongPress();
+          panDragRef.current = null;
+        }
+      }
+
+      if (e.pointerType === "touch") {
+        if (isLargePalmContact(e)) {
+          rejectedTouchIds.add(e.pointerId);
+          return;
+        }
+        const nextTouchCount = activeTouches.has(e.pointerId) ? activeTouches.size : activeTouches.size + 1;
+        if (nextTouchCount === 1 && performance.now() - lastPenActiveMsRef.current < PALM_REJECT_WINDOW_MS) {
+          rejectedTouchIds.add(e.pointerId);
+          return;
+        }
+        activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        canvas.setPointerCapture(e.pointerId);
+        if (activeTouches.size >= 2) {
+          cancelLongPress();
+          pendingTouchBadge = null;
+          lastTouchTap = null;
+          panDragRef.current = null;
+          boxZoomDragRef.current = null;
+          if (phaseDragRef.current) {
+            phaseDragRef.current = null;
+            draggingPhaseRef.current = false;
+            requestBinaryFrame.current();
+          }
+          anchorPinchFromTouches();
+          scheduler.markDirty();
+          return;
+        }
+      }
+
       const rect = cachedRectRef.current;
       const xCss = e.clientX - rect.left;
       const yCss = e.clientY - rect.top;
       const s = stateRef.current;
+      const pointerType = e.pointerType || "mouse";
+      const touchOrPen = isTouchOrPen(pointerType);
+      const isNeutralMode =
+        !assignModeRef.current &&
+        s.activeHud === "none" &&
+        !s.manualRefActive &&
+        !s.boxZoomActive &&
+        !s.integrateActive;
 
       // Predicted shift stick click (works in both Spectra and Assign modes when not in a drag/ref tool)
-      if (
-        e.button === 0 &&
-        (assignModeRef.current ||
-          (s.activeHud === "none" && !s.manualRefActive && !s.boxZoomActive && !s.integrateActive))
-      ) {
+      if (e.button === 0 && (assignModeRef.current || isNeutralMode)) {
         const hitStick = findPredictedStickAt(xCss, yCss);
         if (hitStick) {
+          if (touchOrPen) triggerOsiHaptic("selection");
           callbacksRef.current.onClickPredictedShift?.(hitStick.atomId, hitStick.shiftPpm);
           return;
         }
       }
 
-      // Check clickable integral calibration badge first (1H spectra only, when not in assign/phase/zoom mode)
-      if (
-        !assignModeRef.current &&
-        isProtonSpectrum(s.nucleus) &&
-        s.activeHud === "none" &&
-        !s.manualRefActive &&
-        !s.boxZoomActive &&
-        !s.integrateActive
-      ) {
-        const hitBox = integralBoxesRef.current.find(
-          (b) => xCss >= b.x && xCss <= b.x + b.w && yCss >= b.y && yCss <= b.y + b.h,
-        );
-        if (hitBox) {
-          setCalDraft(hitBox.currentH.toFixed(1));
-          setCalPopover({
-            id: hitBox.id,
-            label: hitBox.label,
-            x: Math.min(hitBox.x, Math.max(12, rect.width - 180)),
-            y: Math.max(12, hitBox.y - 70),
-          });
-          return;
-        }
+      // Check clickable integral calibration badge (1H spectra only, when not in assign/phase/zoom mode)
+      const hitBadge =
+        isNeutralMode && isProtonSpectrum(s.nucleus)
+          ? findIntegralBadgeAt(xCss, yCss, touchOrPen ? 6 : 0)
+          : null;
+      if (hitBadge && !touchOrPen) {
+        openIntegralCalPopover(hitBadge, rect);
+        return;
       }
 
       // Assign mode: clicking a multiplet band selects/arms it
-      if (assignModeRef.current && e.button === 0) {
+      if (assignModeRef.current && e.button === 0 && !touchOrPen) {
         const ppm = xToPpm(xCss, rect.width);
         const hitM = findMultipletAtPpm(ppm, rect.width);
         if (hitM) {
@@ -1844,6 +1981,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           x: Math.max(12, Math.min(xCss, rect.width - 210)),
           y: Math.max(40, Math.min(yCss, rect.height - 130)),
         });
+        if (touchOrPen) triggerOsiHaptic("selection");
         return;
       }
 
@@ -1853,37 +1991,168 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const isPh1 = e.button === 2 || e.altKey;
         draggingPhaseRef.current = true;
         phaseDragRef.current = {
+          pointerId: e.pointerId,
+          pointerType,
           startX: e.clientX,
           startY: e.clientY,
           origPh0: s.ph0Deg,
           origPh1: s.ph1Deg,
           isPh1,
+          axisLock: "none",
         };
         return;
       }
 
       if (!assignModeRef.current && s.integrateActive && e.button === 0) {
-        boxZoomDragRef.current = { startX: xCss, currentX: xCss, mode: "integrate" };
+        boxZoomDragRef.current = {
+          pointerId: e.pointerId,
+          pointerType,
+          startX: xCss,
+          currentX: xCss,
+          mode: "integrate",
+        };
         scheduler.markDirty();
         return;
       }
 
       if (!assignModeRef.current && s.boxZoomActive && e.button === 0) {
-        boxZoomDragRef.current = { startX: xCss, currentX: xCss, mode: "zoom" };
+        boxZoomDragRef.current = {
+          pointerId: e.pointerId,
+          pointerType,
+          startX: xCss,
+          currentX: xCss,
+          mode: "zoom",
+        };
         scheduler.markDirty();
         return;
       }
 
       if (e.button === 0 || e.button === 1) {
+        if (touchOrPen && hitBadge) {
+          pendingTouchBadge = { pointerId: e.pointerId, box: hitBadge };
+        }
         panDragRef.current = {
+          pointerId: e.pointerId,
+          pointerType,
           startX: e.clientX,
+          startY: e.clientY,
           origLeft: envelopeRef.current?.ppmLeft ?? s.ppmLeft,
           origRight: envelopeRef.current?.ppmRight ?? s.ppmRight,
+          moved: false,
         };
+
+        // 500ms Long-Press on integral badge or multiplet peak (touch / stationary Apple Pencil)
+        if (touchOrPen && (isNeutralMode || assignModeRef.current)) {
+          const ppmAtDown = xToPpm(xCss, rect.width);
+          const hitMultiplet = findMultipletAtPpm(ppmAtDown, rect.width);
+          if (hitBadge || hitMultiplet) {
+            cancelLongPress();
+            const originPointerId = e.pointerId;
+            const originClientX = e.clientX;
+            const originClientY = e.clientY;
+            const originXCss = xCss;
+            const originYCss = yCss;
+            longPressOrigin = { pointerId: originPointerId, clientX: originClientX, clientY: originClientY };
+            longPressTimer = window.setTimeout(() => {
+              longPressTimer = null;
+              longPressOrigin = null;
+              if (pinchState !== null || activeTouches.size > 1) return;
+              if (panDragRef.current?.pointerId !== originPointerId || panDragRef.current.moved) return;
+
+              longPressFiredPointerId = originPointerId;
+              panDragRef.current = null;
+              pendingTouchBadge = null;
+              lastTouchTap = null;
+              const curRect = cachedRectRef.current;
+              const curState = stateRef.current;
+
+              if (assignModeRef.current && hitMultiplet) {
+                triggerOsiHaptic("medium");
+                callbacksRef.current.onSelectMultiplet?.(hitMultiplet.id);
+                return;
+              }
+              if (hitBadge && isProtonSpectrum(curState.nucleus)) {
+                triggerOsiHaptic("medium");
+                openIntegralCalPopover(hitBadge, curRect);
+                return;
+              }
+              if (hitMultiplet) {
+                triggerOsiHaptic("medium");
+                if (isProtonSpectrum(curState.nucleus)) {
+                  const matchingBox = integralBoxesRef.current.find((b) => b.id === hitMultiplet.id);
+                  if (matchingBox) {
+                    openIntegralCalPopover(matchingBox, curRect);
+                  } else {
+                    const normH = multipletNormalizedH(hitMultiplet) ?? 1.0;
+                    setCalDraft(normH.toFixed(1));
+                    setCalPopover({
+                      id: hitMultiplet.id,
+                      label: multipletDisplayLabel(hitMultiplet),
+                      x: Math.max(12, Math.min(originXCss, Math.max(12, curRect.width - 180))),
+                      y: Math.max(12, Math.min(originYCss - 70, Math.max(12, curRect.height - 130))),
+                    });
+                  }
+                } else {
+                  setRefDraft(hitMultiplet.ppm_center.toFixed(2));
+                  setRefPopover({
+                    clickedPpm: hitMultiplet.ppm_center,
+                    x: Math.max(12, Math.min(originXCss, Math.max(12, curRect.width - 210))),
+                    y: Math.max(40, Math.min(originYCss, Math.max(40, curRect.height - 130))),
+                  });
+                }
+              }
+            }, LONG_PRESS_MS);
+          }
+        }
       }
     };
 
     const onPointerMove = (e: PointerEvent): void => {
+      if (e.pointerType === "pen") {
+        lastPenActiveMsRef.current = performance.now();
+      }
+      if (e.pointerType === "touch") {
+        if (rejectedTouchIds.has(e.pointerId)) return;
+        if (isLargePalmContact(e)) {
+          rejectedTouchIds.add(e.pointerId);
+          activeTouches.delete(e.pointerId);
+          if (longPressOrigin?.pointerId === e.pointerId) cancelLongPress();
+          if (panDragRef.current?.pointerId === e.pointerId) panDragRef.current = null;
+          if (activeTouches.size < 2) pinchState = null;
+          else anchorPinchFromTouches();
+          return;
+        }
+        if (activeTouches.has(e.pointerId)) {
+          activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        }
+        if (pinchState && activeTouches.size >= 2) {
+          const iter = activeTouches.values();
+          const p1 = iter.next().value as { x: number; y: number };
+          const p2 = iter.next().value as { x: number; y: number };
+          const rect = cachedRectRef.current;
+          const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
+          const s = stateRef.current;
+          const curMidX = 0.5 * (p1.x + p2.x);
+          const curDist = Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+          const origSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, pinchState.origLeft - pinchState.origRight);
+          const fullSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, s.fullPpmLeft - s.fullPpmRight);
+          const zoomRatio = curDist / pinchState.startDist;
+          const nextSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, Math.min(fullSpan, origSpan / zoomRatio));
+          const curMidFrac = (curMidX - rect.left - PAD_LEFT) / plotW;
+          const nextLeft = pinchState.anchorPpm + curMidFrac * nextSpan;
+          callbacksRef.current.onUpdateState(
+            clampPpmWindow(nextLeft, nextLeft - nextSpan, s.fullPpmLeft, s.fullPpmRight),
+          );
+          return;
+        }
+      }
+
+      if (longPressOrigin && longPressOrigin.pointerId === e.pointerId) {
+        if (Math.hypot(e.clientX - longPressOrigin.clientX, e.clientY - longPressOrigin.clientY) > LONG_PRESS_MOVE_SLOP_PX) {
+          cancelLongPress();
+        }
+      }
+
       const rect = cachedRectRef.current;
       const xCss = e.clientX - rect.left;
       const yCss = e.clientY - rect.top;
@@ -1915,37 +2184,72 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       if (phaseDragRef.current) {
         const drag = phaseDragRef.current;
+        if (drag.pointerId !== e.pointerId) return;
         const dy = drag.startY - e.clientY;
         const dx = e.clientX - drag.startX;
-        const deltaDeg = dy * 0.45 + dx * 0.15;
-        if (drag.isPh1) {
-          callbacksRef.current.onUpdateState({
-            ph1Deg: Math.max(-360, Math.min(360, drag.origPh1 + deltaDeg)),
-          });
+        if (isTouchOrPen(drag.pointerType)) {
+          // 1-Finger 120fps Touch/Pencil NMR Drag-Phasing: horizontal -> PH0, vertical (or Shift/Alt) -> PH1
+          if (drag.axisLock === "none" && Math.hypot(dx, dy) >= PHASE_AXIS_LOCK_PX) {
+            drag.axisLock = Math.abs(dy) > Math.abs(dx) * 1.25 ? "ph1" : "ph0";
+          }
+          const usePh1 =
+            e.shiftKey ||
+            e.altKey ||
+            drag.axisLock === "ph1" ||
+            (drag.axisLock === "none" && Math.abs(dy) > Math.abs(dx) * 1.25);
+          if (usePh1) {
+            callbacksRef.current.onUpdateState({
+              ph1Deg: Math.max(-360, Math.min(360, drag.origPh1 + dy * 0.6)),
+            });
+          } else {
+            callbacksRef.current.onUpdateState({
+              ph0Deg: Math.max(-180, Math.min(180, drag.origPh0 + dx * 0.45)),
+            });
+          }
         } else {
-          callbacksRef.current.onUpdateState({
-            ph0Deg: Math.max(-180, Math.min(180, drag.origPh0 + deltaDeg)),
-          });
+          const deltaDeg = dy * 0.45 + dx * 0.15;
+          if (drag.isPh1) {
+            callbacksRef.current.onUpdateState({
+              ph1Deg: Math.max(-360, Math.min(360, drag.origPh1 + deltaDeg)),
+            });
+          } else {
+            callbacksRef.current.onUpdateState({
+              ph0Deg: Math.max(-180, Math.min(180, drag.origPh0 + deltaDeg)),
+            });
+          }
         }
         return;
       }
 
       if (boxZoomDragRef.current) {
+        if (boxZoomDragRef.current.pointerId !== e.pointerId) return;
         boxZoomDragRef.current.currentX = xCss;
         scheduler.markDirty();
         return;
       }
 
       if (panDragRef.current) {
+        const pan = panDragRef.current;
+        if (pan.pointerId !== e.pointerId) return;
+        const distPx = Math.hypot(e.clientX - pan.startX, e.clientY - pan.startY);
+        if (!pan.moved && isTouchOrPen(pan.pointerType) && distPx <= LONG_PRESS_MOVE_SLOP_PX) {
+          return;
+        }
+        if (distPx > 3) {
+          pan.moved = true;
+          if (pendingTouchBadge?.pointerId === e.pointerId) {
+            pendingTouchBadge = null;
+          }
+        }
         const s = stateRef.current;
         const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
-        const span = panDragRef.current.origLeft - panDragRef.current.origRight;
-        const dxPx = e.clientX - panDragRef.current.startX;
+        const span = pan.origLeft - pan.origRight;
+        const dxPx = e.clientX - pan.startX;
         const shiftPpm = (dxPx / plotW) * span;
         callbacksRef.current.onUpdateState(
           clampPpmWindow(
-            panDragRef.current.origLeft + shiftPpm,
-            panDragRef.current.origRight + shiftPpm,
+            pan.origLeft + shiftPpm,
+            pan.origRight + shiftPpm,
             s.fullPpmLeft,
             s.fullPpmRight,
           ),
@@ -1962,14 +2266,78 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
       }
-      panDragRef.current = null;
-      if (phaseDragRef.current) {
+      if (e.pointerType === "touch") {
+        if (rejectedTouchIds.delete(e.pointerId)) return;
+        activeTouches.delete(e.pointerId);
+        if (activeTouches.size < 2) {
+          pinchState = null;
+        } else {
+          anchorPinchFromTouches();
+        }
+      }
+      if (longPressOrigin?.pointerId === e.pointerId) {
+        cancelLongPress();
+      }
+      if (longPressFiredPointerId === e.pointerId) {
+        longPressFiredPointerId = null;
+        return;
+      }
+
+      const activePan = panDragRef.current;
+      if (activePan && activePan.pointerId === e.pointerId) {
+        panDragRef.current = null;
+        const badgeTap = pendingTouchBadge?.pointerId === e.pointerId ? pendingTouchBadge.box : null;
+        if (pendingTouchBadge?.pointerId === e.pointerId) pendingTouchBadge = null;
+
+        if (!cancelled && !activePan.moved && isTouchOrPen(activePan.pointerType)) {
+          const rect = cachedRectRef.current;
+          const xCss = e.clientX - rect.left;
+          const s = stateRef.current;
+          if (badgeTap && !assignModeRef.current && isProtonSpectrum(s.nucleus)) {
+            triggerOsiHaptic("selection");
+            openIntegralCalPopover(badgeTap, rect);
+            lastTouchTap = null;
+            return;
+          }
+          if (assignModeRef.current) {
+            const ppm = xToPpm(xCss, rect.width);
+            const hitM = findMultipletAtPpm(ppm, rect.width);
+            if (hitM) {
+              triggerOsiHaptic("selection");
+              callbacksRef.current.onSelectMultiplet?.(hitM.id);
+              lastTouchTap = null;
+              return;
+            }
+          }
+          // Double-tap in neutral mode resets to full spectrum
+          const now = performance.now();
+          if (
+            lastTouchTap &&
+            now - lastTouchTap.timeMs <= DOUBLE_TAP_MS &&
+            Math.hypot(e.clientX - lastTouchTap.x, e.clientY - lastTouchTap.y) <= DOUBLE_TAP_SLOP_PX
+          ) {
+            lastTouchTap = null;
+            triggerOsiHaptic("selection");
+            callbacksRef.current.onFullSpectrum();
+          } else {
+            lastTouchTap = { timeMs: now, x: e.clientX, y: e.clientY };
+          }
+        } else if (activePan.moved) {
+          lastTouchTap = null;
+        }
+      }
+
+      if (phaseDragRef.current && phaseDragRef.current.pointerId === e.pointerId) {
+        const drag = phaseDragRef.current;
         phaseDragRef.current = null;
         draggingPhaseRef.current = false;
         const s = stateRef.current;
         callbacksRef.current.onCommitPhase(s.ph0Deg, s.ph1Deg);
+        if (!cancelled && isTouchOrPen(drag.pointerType)) {
+          triggerOsiHaptic("light");
+        }
       }
-      if (boxZoomDragRef.current) {
+      if (boxZoomDragRef.current && boxZoomDragRef.current.pointerId === e.pointerId) {
         const rect = cachedRectRef.current;
         const drag = boxZoomDragRef.current;
         const x1 = Math.min(drag.startX, drag.currentX);
@@ -1982,6 +2350,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           if (drag.mode === "integrate") {
             callbacksRef.current.onAddIntegralRegion(Math.max(leftPpm, rightPpm), Math.min(leftPpm, rightPpm));
             callbacksRef.current.onUpdateState({ integrateActive: false });
+            if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("light");
           } else {
             if (leftPpm - rightPpm < MIN_BOX_ZOOM_SPAN_PPM) {
               const mid = 0.5 * (leftPpm + rightPpm);
@@ -1992,6 +2361,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               ...clampPpmWindow(leftPpm, rightPpm, s.fullPpmLeft, s.fullPpmRight),
               boxZoomActive: false,
             });
+            if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("selection");
           }
         } else {
           scheduler.markDirty();
@@ -2036,6 +2406,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("pointercancel", onPointerCancel);
       canvas.removeEventListener("pointerleave", onPointerLeave);
+      cancelLongPress();
+      activeTouches.clear();
+      rejectedTouchIds.clear();
       if (!assignModeRef.current) {
         setEphemeralCursorPpm(null);
       }
@@ -2047,12 +2420,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     <div
       ref={containerRef}
       className={`viewport-stage ${printPreviewLock ? "is-print-lock" : ""}`}
+      style={{ touchAction: "none" }}
       aria-label={assignMode ? "BondSmith Assign Spectra Canvas" : "BondSmith 1D NMR Spectra Canvas"}
     >
       <canvas
         ref={canvasRef}
         className="viewport-canvas"
         style={{
+          touchAction: "none",
           cursor:
             !assignMode && state.activeHud === "phase"
               ? "ns-resize"

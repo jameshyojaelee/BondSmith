@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-get-multiplets"
+description = "Enables the spectra_get_multiplets command without any pre-configured scope."
+commands.allow = ["spectra_get_multiplets"]
+
+[[permission]]
+identifier = "deny-spectra-get-multiplets"
+description = "Denies the spectra_get_multiplets command without any pre-configured scope."
+commands.deny = ["spectra_get_multiplets"]

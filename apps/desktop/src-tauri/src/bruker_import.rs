@@ -11,6 +11,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
+use spectra_io::{path_exists, path_is_dir, path_is_file};
 
 const MAX_DEPTH: usize = 6;
 const MAX_ZIP_BYTES: u64 = 1 << 30;
@@ -35,7 +36,7 @@ pub struct ResolvedBrukerImport {
 /// for uppercase `FID`/`ACQUS`/`PROCS`/`1R` on case-sensitive Linux/APFS/SMB volumes).
 fn find_child_ci(dir: &Path, target: &str) -> Option<PathBuf> {
     let exact = dir.join(target);
-    if exact.exists() {
+    if path_exists(&exact) {
         return Some(exact);
     }
     let rd = fs::read_dir(dir).ok()?;
@@ -52,14 +53,14 @@ fn find_child_ci(dir: &Path, target: &str) -> Option<PathBuf> {
 }
 
 fn has_file_ci(dir: &Path, target: &str) -> bool {
-    find_child_ci(dir, target).is_some_and(|p| p.is_file())
+    find_child_ci(dir, target).is_some_and(|p| path_is_file(&p))
 }
 
 fn has_processed_1r(dir: &Path) -> bool {
-    let Some(pdata) = find_child_ci(dir, "pdata").filter(|p| p.is_dir()) else {
+    let Some(pdata) = find_child_ci(dir, "pdata").filter(|p| path_is_dir(p)) else {
         return false;
     };
-    if let Some(p1) = find_child_ci(&pdata, "1").filter(|p| p.is_dir())
+    if let Some(p1) = find_child_ci(&pdata, "1").filter(|p| path_is_dir(p))
         && has_file_ci(&p1, "1r")
         && has_file_ci(&p1, "procs")
     {
@@ -70,7 +71,7 @@ fn has_processed_1r(dir: &Path) -> bool {
     };
     rd.filter_map(Result::ok).any(|e| {
         let p = e.path();
-        p.is_dir() && has_file_ci(&p, "1r") && has_file_ci(&p, "procs")
+        path_is_dir(&p) && has_file_ci(&p, "1r") && has_file_ci(&p, "procs")
     })
 }
 
@@ -101,7 +102,7 @@ fn climb_to_experiment(start: &Path) -> Option<PathBuf> {
     let mut cur = Some(start);
     for _ in 0..4 {
         let p = cur?;
-        if p.is_dir() && is_experiment_dir(p) {
+        if path_is_dir(p) && is_experiment_dir(p) {
             return Some(p.to_path_buf());
         }
         cur = p.parent();
@@ -171,7 +172,7 @@ fn discover(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.is_dir()
+            path_is_dir(p)
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| !n.starts_with('.') && n != "pdata" && n != "__MACOSX")
@@ -261,7 +262,7 @@ fn dir_contains_hint(root: &Path, name: &str, depth: usize) -> bool {
     };
     for entry in rd.filter_map(Result::ok).take(32) {
         let p = entry.path();
-        if p.is_dir()
+        if path_is_dir(&p)
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.starts_with('.') && n != "__MACOSX")
@@ -304,7 +305,7 @@ fn unsupported(original: &Path, inspected: &Path) -> String {
             original.display()
         );
     }
-    let check_dir = if inspected.is_dir() {
+    let check_dir = if path_is_dir(inspected) {
         Some(inspected)
     } else {
         inspected.parent()
@@ -337,7 +338,7 @@ fn unsupported(original: &Path, inspected: &Path) -> String {
 /// Resolves any dropped / picked path into `(effective_root, experiments, temp_dir)` (`1H` first,
 /// natural numeric expno sort). On error, any extracted temp dir is removed automatically.
 pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<ResolvedBrukerImport, String> {
-    if !path.exists() {
+    if !path_exists(path) {
         return Err(format!("`{}` does not exist", path.display()));
     }
     let is_zip = path
@@ -348,7 +349,7 @@ pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<ResolvedBrukerImport
     let (root, temp_dir) = if is_zip {
         let dir = extract_zip(path)?;
         (dir.clone(), Some(dir))
-    } else if path.is_file() {
+    } else if path_is_file(path) {
         let exp = climb_to_experiment(path.parent().unwrap_or(path))
             .ok_or_else(|| unsupported(path, path))?;
         let effective_root = exp.parent().unwrap_or(&exp).to_path_buf();
@@ -391,7 +392,7 @@ pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<ResolvedBrukerImport
 /// Sidebar entries for discovered experiments (relative ids under the effective root).
 #[must_use]
 pub fn describe_experiments(effective_root: &Path, exps: &[PathBuf]) -> Vec<BrukerExperimentDto> {
-    let base = if effective_root.is_file() {
+    let base = if path_is_file(effective_root) {
         effective_root.parent().unwrap_or(effective_root)
     } else {
         effective_root

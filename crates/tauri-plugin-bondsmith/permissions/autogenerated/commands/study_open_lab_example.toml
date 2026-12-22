@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-open-lab-example"
+description = "Enables the study_open_lab_example command without any pre-configured scope."
+commands.allow = ["study_open_lab_example"]
+
+[[permission]]
+identifier = "deny-study-open-lab-example"
+description = "Denies the study_open_lab_example command without any pre-configured scope."
+commands.deny = ["study_open_lab_example"]

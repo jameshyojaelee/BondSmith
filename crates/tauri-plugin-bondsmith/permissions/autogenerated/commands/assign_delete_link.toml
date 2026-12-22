@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-assign-delete-link"
+description = "Enables the assign_delete_link command without any pre-configured scope."
+commands.allow = ["assign_delete_link"]
+
+[[permission]]
+identifier = "deny-assign-delete-link"
+description = "Denies the assign_delete_link command without any pre-configured scope."
+commands.deny = ["assign_delete_link"]

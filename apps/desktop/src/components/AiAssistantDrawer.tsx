@@ -7,7 +7,6 @@ import {
   aiListModels,
   aiSaveSettings,
   aiTestConnection,
-  isTauriRuntime,
   mcpGetHubInfo,
   mcpInstallClientConfig,
   mcpToggleLiveBridge,
@@ -24,6 +23,7 @@ import {
   type McpHubInfo,
   type StructureWarningDto,
 } from "../ipc/client";
+import { hasNativeBondSmithPlugin } from "../ipc/osiBridge";
 
 type DrawerTab = "assistant" | "providers" | "mcp";
 
@@ -410,7 +410,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
 
   // Keep streaming AI listener mounted cleanly so open-and-send never races listener registration
   useEffect(() => {
-    if (!isTauriRuntime()) {
+    if (!hasNativeBondSmithPlugin()) {
       listenerReadyRef.current = Promise.resolve();
       return;
     }

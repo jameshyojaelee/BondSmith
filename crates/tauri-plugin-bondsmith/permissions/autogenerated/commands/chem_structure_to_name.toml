@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-structure-to-name"
+description = "Enables the chem_structure_to_name command without any pre-configured scope."
+commands.allow = ["chem_structure_to_name"]
+
+[[permission]]
+identifier = "deny-chem-structure-to-name"
+description = "Denies the chem_structure_to_name command without any pre-configured scope."
+commands.deny = ["chem_structure_to_name"]

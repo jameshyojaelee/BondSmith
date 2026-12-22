@@ -26,6 +26,7 @@ import { DrawToolRail, ToolOptionsBar, type ToolSelection } from "./components/D
 import { ExamplesGalleryModal, LAB_EXAMPLES } from "./components/ExamplesGalleryModal";
 import { ExportOptionsModal } from "./components/ExportOptionsModal";
 import { GuideBookModal } from "./components/GuideBookModal";
+import { MobileHostBar, type MobileShareFormat } from "./components/MobileHostBar";
 import { QuickInsertModal, type QuickInsertSelection } from "./components/QuickInsertModal";
 import { SpectraInspector } from "./components/SpectraInspector";
 import type { SpectraOverlayItem } from "./components/SpectraStackBar";
@@ -160,6 +161,17 @@ import {
   type StylePatch,
   type UpdateInfo,
 } from "./ipc/client";
+import {
+  getOsiHost,
+  hasNativeBondSmithPlugin,
+  initOsiMobileDocument,
+  isOsiMobileHost,
+  listenOsiEvent,
+  osiPlatform,
+  type OsiHandoffReceivedEvent,
+  type OsiOpenFileEvent,
+} from "./ipc/osiBridge";
+import { registerDroppedFiles } from "./ipc/wasmEngine";
 import type { DecodedDisplayScene } from "./ipc/wire";
 import { getEphemeralSnapshot, setEphemeralIpcTiming } from "./state/ephemeral";
 import {
@@ -260,6 +272,9 @@ const SELECT_CREATED_OPS = new Set<DrawOp["op"]>([
 /** What the user was about to do when the unsaved-changes prompt interrupted them. */
 type PendingLeave = (
   | { readonly kind: "close" }
+  /** Other pages of the web app; the engine and its study end with this one. */
+  | { readonly kind: "hub" }
+  | { readonly kind: "figsmith" }
   | { readonly kind: "open_dialog" }
   | { readonly kind: "open_path"; readonly path: string }
   | { readonly kind: "open_example"; readonly id: LabExampleId }
@@ -347,10 +362,21 @@ function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: SpectraState): S
 }
 
 export const App: React.FC = () => {
+  const mobileHost = useMemo(() => isOsiMobileHost(), []);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const isCompactMobile = mobileHost && viewportWidth < 1024;
+  const isPhoneMobile = mobileHost && viewportWidth < 640;
+
   const [activeMode, setActiveMode] = useState<AppMode>("draw");
   const [printPreviewLock, setPrintPreviewLock] = useState<boolean>(false);
-  const [showStudyTree, setShowStudyTree] = useState<boolean>(true);
-  const [showInspector, setShowInspector] = useState<boolean>(true);
+  const [showStudyTree, setShowStudyTree] = useState<boolean>(() => !isOsiMobileHost());
+  const [showInspector, setShowInspector] = useState<boolean>(() =>
+    isOsiMobileHost() ? typeof window !== "undefined" && window.innerWidth >= 1024 : true,
+  );
+  const [mobileToolsOpen, setMobileToolsOpen] = useState<boolean>(false);
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState<boolean>(false);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [aiOpen, setAiOpen] = useState<boolean>(false);
   const [exportOpen, setExportOpen] = useState<boolean>(false);
@@ -489,6 +515,38 @@ export const App: React.FC = () => {
   const spacePanDraggedRef = useRef<boolean>(false);
   const toastSeqRef = useRef<number>(0);
   const autoLoadedRef = useRef<boolean>(false);
+  const activeToolRef = useRef<DrawToolId>(activeTool);
+  activeToolRef.current = activeTool;
+  const activeModeRef = useRef<AppMode>(activeMode);
+  activeModeRef.current = activeMode;
+  const prevPencilToolRef = useRef<DrawToolId>("bond");
+  const osiPendingConsumedRef = useRef<boolean>(false);
+
+  // Mark document root for OSI mobile host & track responsive viewport breakpoints
+  useEffect(() => {
+    initOsiMobileDocument("bondsmith");
+    if (!mobileHost) return;
+    const onResize = (): void => {
+      setViewportWidth(window.innerWidth);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [mobileHost]);
+
+  // Track last non-eraser tool for Apple Pencil double-tap toggling
+  useEffect(() => {
+    if (activeTool !== "eraser") {
+      prevPencilToolRef.current = activeTool;
+    }
+  }, [activeTool]);
+
+  // Close mobile overlay sheets when widening back to iPad Landscape (>=1024px)
+  useEffect(() => {
+    if (!isCompactMobile) {
+      setMobileToolsOpen(false);
+      setMobileInspectorOpen(false);
+    }
+  }, [isCompactMobile]);
 
   // ------------------------------------------------------------------ toasts
   const toast = useCallback((kind: ToastKind, text: string) => {
@@ -754,9 +812,9 @@ export const App: React.FC = () => {
     [settleDrafts],
   );
 
-  // Non-blocking in-app unsaved-changes close guard on native window close
+  // Non-blocking in-app unsaved-changes close guard on native window close (desktop only)
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!hasNativeBondSmithPlugin() || mobileHost) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     try {
@@ -847,12 +905,22 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKey, true);
   }, []);
 
+  // Reloading or closing the tab in a browser. (Safari on iPadOS may not ask.)
+  useEffect(() => {
+    if (hasNativeBondSmithPlugin()) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent): void => {
+      if (dirtyRef.current && !allowCloseRef.current) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
   const appVersion = runtimeStatus?.version ?? APP_VERSION_FALLBACK;
   const appVersionRef = useRef<string>(appVersion);
   appVersionRef.current = appVersion;
 
   useEffect(() => {
-    if (!isTauriRuntime() || !readAutoCheckUpdates()) return;
+    if (mobileHost || !hasNativeBondSmithPlugin() || !readAutoCheckUpdates()) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void appCheckUpdate(appVersionRef.current)
@@ -865,12 +933,13 @@ export const App: React.FC = () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [mobileHost]);
 
   const openUpdates = useCallback(() => {
+    if (mobileHost) return;
     setUpdateOpen(true);
     void appCheckUpdate(appVersionRef.current).then(setUpdateInfo).catch(() => undefined);
-  }, []);
+  }, [mobileHost]);
 
   const afterEdit = useCallback(
     async (receipt: EditReceipt) => {
@@ -1108,7 +1177,7 @@ export const App: React.FC = () => {
           setSelection(EMPTY_SELECTION);
           await syncAfterChange();
           drawRef.current?.fitCamera();
-          toast("ok", `Loaded ${nextProps.formula} · 2D coordinates by CoordGen`);
+          toast("ok", `Loaded ${nextProps.formula}${nextProps.rdkit_ready ? " · 2D coordinates by CoordGen" : ""}`);
         } else {
           const pt = getEphemeralSnapshot().cursorWorldPt;
           const receipt = await drawInsertSmiles(smiles, pt?.x ?? null, pt?.y ?? null);
@@ -1350,6 +1419,17 @@ export const App: React.FC = () => {
     [applyStudy, refreshMultipletsAndLinks, refreshScene, resetTransientWorkspaceForNewStudy, scheduleRdkitRefresh, toast],
   );
 
+  const sendToFigsmith = useCallback(async (): Promise<boolean> => {
+    try {
+      const receipt = await exportOpenInFigsmith();
+      toast(receipt.ok ? "ok" : "info", receipt.message);
+      return receipt.ok;
+    } catch (err) {
+      toast("error", `FigSmith hand-off failed: ${errorText(err)}`);
+      return false;
+    }
+  }, [toast]);
+
   const proceedWithLeave = useCallback(
     async (leave: PendingLeave) => {
       setPendingLeave(null);
@@ -1359,7 +1439,13 @@ export const App: React.FC = () => {
         await openStudyFromPath(leave.path);
       } else if (leave.kind === "open_example") {
         await openLabExampleNow(leave.id);
-      } else if (isTauriRuntime()) {
+      } else if (leave.kind === "hub") {
+        allowCloseRef.current = true;
+        getOsiHost()?.returnToHub();
+      } else if (leave.kind === "figsmith") {
+        allowCloseRef.current = true;
+        if (!(await sendToFigsmith())) allowCloseRef.current = false;
+      } else if (hasNativeBondSmithPlugin()) {
         allowCloseRef.current = true;
         try {
           await getCurrentWindow().destroy();
@@ -1369,7 +1455,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [openLabExampleNow, openStudyFromDialog, openStudyFromPath, toast],
+    [openLabExampleNow, openStudyFromDialog, openStudyFromPath, sendToFigsmith, toast],
   );
 
   /** Opening replaces every compound and the undo history, so ask first when work is unsaved. */
@@ -1759,13 +1845,9 @@ export const App: React.FC = () => {
   );
 
   const handleOpenInFigsmith = useCallback(async () => {
-    try {
-      const receipt = await exportOpenInFigsmith();
-      toast(receipt.ok ? "ok" : "info", receipt.message);
-    } catch (err) {
-      toast("error", `FigSmith hand-off failed: ${errorText(err)}`);
-    }
-  }, [toast]);
+    if (hasNativeBondSmithPlugin()) await sendToFigsmith();
+    else await requestOpen({ kind: "figsmith" });
+  }, [requestOpen, sendToFigsmith]);
 
   const handleCopyProfile = useCallback(
     async (profile: CopyProfileId) => {
@@ -3049,7 +3131,7 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!hasNativeBondSmithPlugin()) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen<string>("bondsmith://menu-action", (event) => menuRef.current(event.payload)).then((fn) => {
@@ -3076,7 +3158,7 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!hasNativeBondSmithPlugin()) return;
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     const subscribe = (event: string, kind: "updates" | "ai" | "scene"): void => {
@@ -3154,9 +3236,9 @@ export const App: React.FC = () => {
     })();
   };
 
-  // Consume pending OS-launched open-file paths & listen for future Finder double-clicks
+  // Consume pending OS-launched open-file paths & listen for future Finder double-clicks (desktop)
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!hasNativeBondSmithPlugin() || mobileHost) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void appConsumePendingOpenPaths().then((paths) => {
@@ -3176,10 +3258,10 @@ export const App: React.FC = () => {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [mobileHost]);
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!hasNativeBondSmithPlugin() || mobileHost) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void getCurrentWebview()
@@ -3203,8 +3285,217 @@ export const App: React.FC = () => {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [mobileHost]);
 
+  // Files dropped on the page in a browser (the native apps get paths from the window above).
+  useEffect(() => {
+    if (hasNativeBondSmithPlugin() || !isTauriRuntime()) return;
+    const hasFiles = (e: DragEvent): boolean => e.dataTransfer?.types.includes("Files") ?? false;
+    const onOver = (e: DragEvent): void => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); // without this the browser opens the file and leaves the app
+      setDropActive(true);
+    };
+    const onLeave = (e: DragEvent): void => {
+      if (e.relatedTarget === null) setDropActive(false);
+    };
+    const onDrop = (e: DragEvent): void => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      setDropActive(false);
+      registerDroppedFiles([...(e.dataTransfer?.files ?? [])])
+        .then((paths) => dropRef.current(paths))
+        .catch((err: unknown) => toast("error", errorText(err)));
+    };
+    window.addEventListener("dragover", onOver);
+    window.addEventListener("dragleave", onLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragover", onOver);
+      window.removeEventListener("dragleave", onLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [toast]);
+
+  // ------------------------------------------------------------------ OSI Mobile Host lifecycle events
+  const handleConsumeHandoff = useCallback(
+    async (handoffId: string) => {
+      try {
+        const { payload, bytesBase64 } = await osiPlatform.consumeHandoff(handoffId);
+        let importPath = payload.filePath;
+        if (!importPath && bytesBase64) {
+          const fallbackExt =
+            payload.mimeType === "chemical/x-cdxml"
+              ? "cdxml"
+              : payload.mimeType === "chemical/x-mdl-molfile"
+                ? "mol"
+                : payload.mimeType === "application/vnd.bondsmith.scene+json"
+                  ? "json"
+                  : "svg";
+          const safeName = payload.fileName || `handoff-${handoffId}.${fallbackExt}`;
+          const written = await osiPlatform.vaultWriteBytes("bondsmith", safeName, bytesBase64);
+          importPath = written.path;
+        }
+        if (!importPath) {
+          toast("error", "Incoming handoff did not contain a readable file payload");
+          return;
+        }
+        if (STUDY_EXTENSIONS.test(importPath)) {
+          await openStudyFromPath(importPath);
+        } else if (
+          STRUCTURE_IMPORT_EXTENSIONS.test(importPath) ||
+          payload.mimeType === "application/vnd.bondsmith.scene+json" ||
+          payload.mimeType === "chemical/x-mdl-molfile" ||
+          payload.mimeType === "chemical/x-cdxml" ||
+          payload.mimeType === "image/svg+xml"
+        ) {
+          setActiveMode("draw");
+          const receipt = await drawImportFile(importPath, false);
+          await afterEdit(receipt);
+          drawRef.current?.fitCamera();
+          toast("ok", `Imported ${payload.label || fileNameOf(importPath)} from ${payload.fromStudio}`);
+        } else {
+          dropRef.current([importPath]);
+        }
+        void osiPlatform.triggerHaptic("success");
+      } catch (err) {
+        toast("error", `Handoff import failed: ${errorText(err)}`);
+      }
+    },
+    [afterEdit, openStudyFromPath, toast],
+  );
+
+  const handleOsiMemoryWarning = useCallback(() => {
+    setOverlayTraces([]);
+    setStackMode("single");
+    setPrimaryVisible(true);
+    setConformer3d(null);
+    setQuickInsertResults([]);
+    setPredictedShifts([]);
+    setAutoAssignSuggestions([]);
+    setHighlightedPredictedAtomId(null);
+    toast("info", "Cleared cached overlays to free memory");
+  }, [toast]);
+
+  const handlePencilDoubleTap = useCallback(() => {
+    if (activeModeRef.current === "draw") {
+      if (activeToolRef.current === "eraser") {
+        const restore = prevPencilToolRef.current === "eraser" ? "bond" : prevPencilToolRef.current;
+        setActiveTool(restore);
+        void osiPlatform.triggerHaptic("selection");
+        toast("info", `Apple Pencil: switched to ${restore}`);
+      } else {
+        setActiveTool("eraser");
+        void osiPlatform.triggerHaptic("selection");
+        toast("info", "Apple Pencil: Eraser active");
+      }
+      return;
+    }
+    void osiPlatform.triggerHaptic("light");
+    void executeAction("history.undo");
+  }, [executeAction, toast]);
+
+  const osiHandlersRef = useRef({
+    onMemoryWarning: handleOsiMemoryWarning,
+    onHandoff: handleConsumeHandoff,
+    onPencilDoubleTap: handlePencilDoubleTap,
+  });
+  osiHandlersRef.current = {
+    onMemoryWarning: handleOsiMemoryWarning,
+    onHandoff: handleConsumeHandoff,
+    onPencilDoubleTap: handlePencilDoubleTap,
+  };
+
+  useEffect(() => {
+    if (!mobileHost) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    const bind = <T,>(eventName: string, fn: (payload: T) => void): void => {
+      void listenOsiEvent<T>(eventName, (payload) => {
+        if (!disposed) fn(payload);
+      })
+        .then((unsub) => {
+          if (disposed) unsub();
+          else unlisteners.push(unsub);
+        })
+        .catch(() => undefined);
+    };
+
+    bind("osi:memory-warning", () => osiHandlersRef.current.onMemoryWarning());
+    bind<OsiOpenFileEvent | string>("osi:open-file", (payload) => {
+      const filePath = typeof payload === "string" ? payload : payload?.path;
+      if (filePath) dropRef.current([filePath]);
+    });
+    bind<OsiHandoffReceivedEvent>("osi:handoff-received", (payload) => {
+      // The web host announces every handoff to every open studio, the sender included.
+      if (payload?.toStudio && payload.toStudio !== "bondsmith") return;
+      if (payload?.handoffId) {
+        void osiHandlersRef.current.onHandoff(payload.handoffId);
+      } else if (payload?.filePath) {
+        dropRef.current([payload.filePath]);
+      }
+    });
+    bind("osi:pencil-double-tap", () => osiHandlersRef.current.onPencilDoubleTap());
+
+    const host = getOsiHost();
+    if (host && !osiPendingConsumedRef.current) {
+      osiPendingConsumedRef.current = true;
+      if (host.pendingHandoffId) {
+        void osiHandlersRef.current.onHandoff(host.pendingHandoffId);
+      } else if (host.pendingOpenFile) {
+        dropRef.current([host.pendingOpenFile]);
+      }
+    }
+
+    return () => {
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [mobileHost]);
+
+  const handleMobileToggleTools = useCallback(() => {
+    if (isCompactMobile) {
+      setMobileToolsOpen((prev) => {
+        const next = !prev;
+        if (next) setMobileInspectorOpen(false);
+        return next;
+      });
+    } else {
+      setShowStudyTree((v) => !v);
+    }
+  }, [isCompactMobile]);
+
+  const handleMobileToggleInspector = useCallback(() => {
+    if (isCompactMobile) {
+      setMobileInspectorOpen((prev) => {
+        const next = !prev;
+        if (next) setMobileToolsOpen(false);
+        return next;
+      });
+    } else {
+      setShowInspector((v) => !v);
+    }
+  }, [isCompactMobile]);
+
+  const handleMobileShareFormat = useCallback(
+    (format: MobileShareFormat) => {
+      if (format === "chemz") {
+        void handleSave(true);
+      } else if (activeModeRef.current === "spectra") {
+        void handleExportSpectraFigure({
+          format,
+          path: null,
+          transparentBg: true,
+        });
+      } else {
+        void handleExport(format);
+      }
+    },
+    [handleExport, handleExportSpectraFigure, handleSave],
+  );
+
+  const leavesApp = pendingLeave?.kind === "close" || pendingLeave?.kind === "hub" || pendingLeave?.kind === "figsmith";
   const activeCompound = study?.compounds.find((c) => c.active);
   const studyName = study?.document_name ?? "Untitled Study.chemz";
 
@@ -3293,56 +3584,142 @@ export const App: React.FC = () => {
     [handleSelectExperiment],
   );
 
+  const effectiveShowStudyTree = isCompactMobile ? mobileToolsOpen : showStudyTree;
+  const effectiveShowToolRailInline = activeMode === "draw" && !isPhoneMobile;
+  const effectiveShowToolRailInDrawer = activeMode === "draw" && isPhoneMobile && mobileToolsOpen;
+  const effectiveShowInspector = isCompactMobile ? mobileInspectorOpen : showInspector;
+  const mobileScrimVisible = isCompactMobile && (mobileToolsOpen || mobileInspectorOpen);
+
   return (
-    <div className="app-shell">
-      <TitleBar
-        studyName={studyName}
-        compoundLabel={activeCompound?.label ?? properties.label}
-        dirty={dirty}
-        activeMode={activeMode}
-        activeStyleId={activeStyleId}
-        printPreviewLock={printPreviewLock}
-        showStudyTree={showStudyTree}
-        showInspector={showInspector}
-        theme={theme}
-        themePreference={themePreference}
-        onChangeMode={setActiveMode}
-        onChangeStyle={(id) => void handleChangeStyle(id)}
-        onTogglePrintPreview={() => setPrintPreviewLock((v) => !v)}
-        onToggleStudyTree={() => setShowStudyTree((v) => !v)}
-        onToggleInspector={() => setShowInspector((v) => !v)}
-        onOpenCommandPalette={() => setPaletteOpen(true)}
-        onOpenExportOptions={() => setExportOpen(true)}
-        onCopyProfile={(p) => void handleCopyProfile(p)}
-        onOpenInFigsmith={() => void handleOpenInFigsmith()}
-        onOpenGuideBook={() => setGuideOpen(true)}
-        onToggleTheme={handleToggleTheme}
-        aiOpen={aiOpen}
-        onToggleAi={() => setAiOpen((v) => !v)}
-        updateVersion={updateInfo?.update_available === true ? updateInfo.latest_version : null}
-        onOpenUpdate={openUpdates}
-        onOpenQuickInsert={() => setQuickInsertOpen(true)}
-        onOpenExamples={() => setExamplesOpen(true)}
-        onOpenConformer3D={handleOpenConformer3D}
-      />
+    <div
+      className={`app-shell${mobileHost ? " is-osi-mobile" : ""}${isCompactMobile ? " is-osi-compact" : ""}${isPhoneMobile ? " is-osi-phone" : ""}`}
+    >
+      {mobileHost ? (
+        <MobileHostBar
+          activeMode={activeMode}
+          dirty={dirty}
+          toolsOpen={isCompactMobile ? mobileToolsOpen : showStudyTree}
+          inspectorOpen={isCompactMobile ? mobileInspectorOpen : showInspector}
+          onChangeMode={(m) => {
+            setActiveMode(m);
+            if (isCompactMobile) {
+              setMobileToolsOpen(false);
+              setMobileInspectorOpen(false);
+            }
+          }}
+          onToggleTools={handleMobileToggleTools}
+          onToggleInspector={handleMobileToggleInspector}
+          onSendToFigsmith={() => void handleOpenInFigsmith()}
+          onShareFormat={handleMobileShareFormat}
+          onOpenExportOptions={() => setExportOpen(true)}
+          onOpenStudy={() => void handleOpen()}
+          onReturnToHub={hasNativeBondSmithPlugin() ? undefined : () => void requestOpen({ kind: "hub" })}
+        />
+      ) : (
+        <TitleBar
+          studyName={studyName}
+          compoundLabel={activeCompound?.label ?? properties.label}
+          dirty={dirty}
+          activeMode={activeMode}
+          activeStyleId={activeStyleId}
+          printPreviewLock={printPreviewLock}
+          showStudyTree={showStudyTree}
+          showInspector={showInspector}
+          theme={theme}
+          themePreference={themePreference}
+          onChangeMode={setActiveMode}
+          onChangeStyle={(id) => void handleChangeStyle(id)}
+          onTogglePrintPreview={() => setPrintPreviewLock((v) => !v)}
+          onToggleStudyTree={() => setShowStudyTree((v) => !v)}
+          onToggleInspector={() => setShowInspector((v) => !v)}
+          onOpenCommandPalette={() => setPaletteOpen(true)}
+          onOpenExportOptions={() => setExportOpen(true)}
+          onCopyProfile={(p) => void handleCopyProfile(p)}
+          onOpenInFigsmith={() => void handleOpenInFigsmith()}
+          onOpenGuideBook={() => setGuideOpen(true)}
+          onToggleTheme={handleToggleTheme}
+          aiOpen={aiOpen}
+          onToggleAi={() => setAiOpen((v) => !v)}
+          updateVersion={updateInfo?.update_available === true ? updateInfo.latest_version : null}
+          onOpenUpdate={openUpdates}
+          onOpenQuickInsert={() => setQuickInsertOpen(true)}
+          onOpenExamples={() => setExamplesOpen(true)}
+          onOpenConformer3D={handleOpenConformer3D}
+        />
+      )}
 
       <main className="workspace-body">
-        {showStudyTree && (
-          <StudyTree
-            studyName={studyName}
-            compounds={study?.compounds ?? []}
-            samples={SAMPLE_STRUCTURES}
-            onNewCompound={handleNewCompound}
-            onSelectCompound={handleSelectCompound}
-            onRenameCompound={handleRenameCompound}
-            onDuplicateCompound={handleDuplicateCompound}
-            onDeleteCompound={handleDeleteCompound}
-            onInsertSample={(s) => void handleInsertSample(s)}
-            onInsertScheme={(id) => void handleInsertScheme(id)}
+        {mobileScrimVisible && (
+          <div
+            className="osi-drawer-scrim"
+            aria-hidden="true"
+            onClick={() => {
+              setMobileToolsOpen(false);
+              setMobileInspectorOpen(false);
+            }}
           />
         )}
 
-        {activeMode === "draw" && (
+        {effectiveShowStudyTree && (
+          <div className={isCompactMobile ? "osi-mobile-drawer osi-drawer-left" : "osi-panel-pass"}>
+            {isCompactMobile && (
+              <div className="osi-drawer-header">
+                <strong>Study &amp; Tools</strong>
+                <button
+                  type="button"
+                  className="osi-drawer-close osi-touch-target"
+                  aria-label="Close Study and Tools drawer"
+                  onClick={() => setMobileToolsOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+            <div className={isCompactMobile ? "osi-drawer-body" : "osi-panel-pass"}>
+              {effectiveShowToolRailInDrawer && (
+                <DrawToolRail
+                  activeTool={activeTool}
+                  bondPreset={bondPreset}
+                  ringKind={ringKind}
+                  onSelectTool={(sel) => {
+                    selectTool(sel);
+                    setMobileToolsOpen(false);
+                  }}
+                  onRunCleanup={() => {
+                    void executeAction("structure.cleanup_2d");
+                    setMobileToolsOpen(false);
+                  }}
+                />
+              )}
+              <StudyTree
+                studyName={studyName}
+                compounds={study?.compounds ?? []}
+                samples={SAMPLE_STRUCTURES}
+                onNewCompound={() => {
+                  handleNewCompound();
+                  if (isCompactMobile) setMobileToolsOpen(false);
+                }}
+                onSelectCompound={(id) => {
+                  handleSelectCompound(id);
+                  if (isCompactMobile) setMobileToolsOpen(false);
+                }}
+                onRenameCompound={handleRenameCompound}
+                onDuplicateCompound={handleDuplicateCompound}
+                onDeleteCompound={handleDeleteCompound}
+                onInsertSample={(s) => {
+                  void handleInsertSample(s);
+                  if (isCompactMobile) setMobileToolsOpen(false);
+                }}
+                onInsertScheme={(id) => {
+                  void handleInsertScheme(id);
+                  if (isCompactMobile) setMobileToolsOpen(false);
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {effectiveShowToolRailInline && (
           <DrawToolRail
             activeTool={activeTool}
             bondPreset={bondPreset}
@@ -3467,95 +3844,247 @@ export const App: React.FC = () => {
           )}
         </section>
 
-        {showInspector && activeMode === "draw" && (
-          <DrawInspector
-            properties={properties}
-            activeCopyProfile={activeCopyProfile}
-            selection={selection}
-            atomCount={atomCount}
-            smilesInputRef={smilesInputRef}
-            onSubmitSmiles={(s, replace) => void handleSubmitSmiles(s, replace)}
-            onCopyProfile={(p) => void handleCopyProfile(p)}
-            onOpenExportOptions={() => setExportOpen(true)}
-            onOpenInFigsmith={() => void handleOpenInFigsmith()}
-            onClearCanvas={() => void clearCanvas()}
-            onDeleteSelection={() => void deleteSelection()}
-            sceneJson={sceneJson}
-            onStyle={styleSelection}
-            onShadeRing={(hex) => void shadeRing(hex)}
-            onAlign={(mode) => void alignSelection(mode)}
-            onDuplicate={() => void duplicateSelection()}
-            warnings={activeWarnings}
-            showWarnings={showWarnings}
-            focusedWarningId={focusedWarningId}
-            structureCheckRef={structureCheckRef}
-            onToggleWarnings={handleToggleWarnings}
-            onFocusWarning={handleFocusWarning}
-            onApplyLintFix={(w) => void handleApplyLintFix(w)}
-            onAskAiAboutWarning={handleAskAiAboutWarning}
-            structureName={structureName}
-            descriptors={medchemDescriptors}
-            isotopePattern={isotopePattern}
-            isotopeAdduct={isotopeAdduct}
-            onChangeIsotopeAdduct={handleChangeIsotopeAdduct}
-            onFocusAtoms={handleFocusAtoms}
-            stoichTable={stoichTable}
-            onStoichChange={handleStoichChange}
-            stoichModalOpen={stoichModalOpen}
-            onStoichModalOpenChange={setStoichModalOpen}
-            onOpenConformer3D={handleOpenConformer3D}
-            onOpenQuickInsert={() => setQuickInsertOpen(true)}
-          />
+        {effectiveShowInspector && activeMode === "draw" && (
+          <div className={isCompactMobile ? "osi-mobile-drawer osi-drawer-right" : "osi-panel-pass"}>
+            {isCompactMobile && (
+              <div className="osi-drawer-header">
+                <strong>Inspector</strong>
+                <button
+                  type="button"
+                  className="osi-drawer-close osi-touch-target"
+                  aria-label="Close Inspector sheet"
+                  onClick={() => setMobileInspectorOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+            <DrawInspector
+              properties={properties}
+              activeCopyProfile={activeCopyProfile}
+              selection={selection}
+              atomCount={atomCount}
+              smilesInputRef={smilesInputRef}
+              onSubmitSmiles={(s, replace) => void handleSubmitSmiles(s, replace)}
+              onCopyProfile={(p) => void handleCopyProfile(p)}
+              onOpenExportOptions={() => setExportOpen(true)}
+              onOpenInFigsmith={() => void handleOpenInFigsmith()}
+              onClearCanvas={() => void clearCanvas()}
+              onDeleteSelection={() => void deleteSelection()}
+              sceneJson={sceneJson}
+              onStyle={styleSelection}
+              onShadeRing={(hex) => void shadeRing(hex)}
+              onAlign={(mode) => void alignSelection(mode)}
+              onDuplicate={() => void duplicateSelection()}
+              warnings={activeWarnings}
+              showWarnings={showWarnings}
+              focusedWarningId={focusedWarningId}
+              structureCheckRef={structureCheckRef}
+              onToggleWarnings={handleToggleWarnings}
+              onFocusWarning={handleFocusWarning}
+              onApplyLintFix={(w) => void handleApplyLintFix(w)}
+              onAskAiAboutWarning={handleAskAiAboutWarning}
+              structureName={structureName}
+              descriptors={medchemDescriptors}
+              isotopePattern={isotopePattern}
+              isotopeAdduct={isotopeAdduct}
+              onChangeIsotopeAdduct={handleChangeIsotopeAdduct}
+              onFocusAtoms={handleFocusAtoms}
+              stoichTable={stoichTable}
+              onStoichChange={handleStoichChange}
+              stoichModalOpen={stoichModalOpen}
+              onStoichModalOpenChange={setStoichModalOpen}
+              onOpenConformer3D={handleOpenConformer3D}
+              onOpenQuickInsert={() => setQuickInsertOpen(true)}
+            />
+          </div>
         )}
 
-        {showInspector && activeMode === "spectra" && (
-          <SpectraInspector
-            state={spectra}
-            multiplets={multiplets}
-            devFixtures={devFixtures}
-            onUpdateState={handleUpdateSpectra}
-            onToggleBaseline={handleToggleBaselineClick}
-            onAutoPhase={handleAutoPhaseClick}
-            onSolventLockRef={handleSolventLockRefClick}
-            onAnalyzeMultiplets={handleAnalyzeMultipletsClick}
-            onDeleteMultiplet={handleDeleteMultipletClick}
-            onCalibrateIntegral={handleCalibrateIntegralClick}
-            onFocusMultipletRegion={handleFocusMultipletRegion}
-            onCopyExperimental={handleCopyExperimentalClick}
-            onExportFigure={handleExportSpectraFigureClick}
-            onLoadBrukerFolder={handleLoadBrukerFolder}
-            onPickBrukerFolder={handlePickBrukerFolder}
-            onPickBrukerFile={handlePickBrukerFile}
-            experiments={experiments}
-            onSelectExperiment={handleSelectExperimentClick}
-            stackMode={stackMode}
-            onChangeStackMode={setStackMode}
-            overlayItems={overlayItems}
-            onToggleOverlayVisible={handleToggleOverlayVisible}
-            onRemoveOverlay={handleRemoveOverlay}
-            onAddOverlaySpectrum={() => void handleAddOverlaySpectrum()}
-            showPredictedShifts={showPredictedShifts}
-            onTogglePredictedShifts={handleTogglePredictedShifts}
-            predictedShiftCount={predictedShifts.length}
-            onOpenMultiVendorFile={() => void handleOpenMultiVendorSpectrum()}
-            stackSpacingPct={stackSpacingPct}
-            onStackSpacingChange={setStackSpacingPct}
-          />
+        {effectiveShowInspector && activeMode === "spectra" && (
+          <div className={isCompactMobile ? "osi-mobile-drawer osi-drawer-right" : "osi-panel-pass"}>
+            {isCompactMobile && (
+              <div className="osi-drawer-header">
+                <strong>1D NMR Inspector</strong>
+                <button
+                  type="button"
+                  className="osi-drawer-close osi-touch-target"
+                  aria-label="Close NMR Inspector sheet"
+                  onClick={() => setMobileInspectorOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+            <SpectraInspector
+              state={spectra}
+              multiplets={multiplets}
+              devFixtures={devFixtures}
+              onUpdateState={handleUpdateSpectra}
+              onToggleBaseline={handleToggleBaselineClick}
+              onAutoPhase={handleAutoPhaseClick}
+              onSolventLockRef={handleSolventLockRefClick}
+              onAnalyzeMultiplets={handleAnalyzeMultipletsClick}
+              onDeleteMultiplet={handleDeleteMultipletClick}
+              onCalibrateIntegral={handleCalibrateIntegralClick}
+              onFocusMultipletRegion={handleFocusMultipletRegion}
+              onCopyExperimental={handleCopyExperimentalClick}
+              onExportFigure={handleExportSpectraFigureClick}
+              onLoadBrukerFolder={handleLoadBrukerFolder}
+              onPickBrukerFolder={handlePickBrukerFolder}
+              onPickBrukerFile={handlePickBrukerFile}
+              experiments={experiments}
+              onSelectExperiment={handleSelectExperimentClick}
+              stackMode={stackMode}
+              onChangeStackMode={setStackMode}
+              overlayItems={overlayItems}
+              onToggleOverlayVisible={handleToggleOverlayVisible}
+              onRemoveOverlay={handleRemoveOverlay}
+              onAddOverlaySpectrum={() => void handleAddOverlaySpectrum()}
+              showPredictedShifts={showPredictedShifts}
+              onTogglePredictedShifts={handleTogglePredictedShifts}
+              predictedShiftCount={predictedShifts.length}
+              onOpenMultiVendorFile={() => void handleOpenMultiVendorSpectrum()}
+              stackSpacingPct={stackSpacingPct}
+              onStackSpacingChange={setStackSpacingPct}
+            />
+          </div>
         )}
       </main>
 
-      <StatusBar
-        mode={activeMode}
-        statusMessage={statusMessage}
-        runtimeStatus={runtimeStatus}
-        printPreviewLock={printPreviewLock}
-        hoverKeysEnabled={hoverKeysEnabled}
-        onToggleHoverKeys={handleToggleHoverKeys}
-        warnings={activeWarnings}
-        showWarnings={showWarnings}
-        onToggleWarnings={handleToggleWarnings}
-        onFocusStructureCheck={handleFocusStructureCheck}
-      />
+      {isPhoneMobile && (
+        <nav className="osi-phone-bottom-bar" aria-label="Quick mobile tools">
+          {activeMode === "draw" ? (
+            <>
+              <button
+                type="button"
+                className={`osi-bottom-btn osi-touch-target ${activeTool === "select" || activeTool === "lasso" ? "is-active" : ""}`}
+                onClick={() => selectTool({ tool: "select" })}
+              >
+                Select
+              </button>
+              <button
+                type="button"
+                className={`osi-bottom-btn osi-touch-target ${activeTool === "bond" ? "is-active" : ""}`}
+                onClick={() => selectTool({ tool: "bond", bondPreset: "single" })}
+              >
+                Bond
+              </button>
+              <button
+                type="button"
+                className={`osi-bottom-btn osi-touch-target ${activeTool === "ring" ? "is-active" : ""}`}
+                onClick={() => selectTool({ tool: "ring", ringKind: "benzene" })}
+              >
+                Ring
+              </button>
+              <button
+                type="button"
+                className={`osi-bottom-btn osi-touch-target ${activeTool === "eraser" ? "is-active" : ""}`}
+                onClick={() => selectTool({ tool: "eraser" })}
+              >
+                Erase
+              </button>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={() => void executeAction("history.undo")}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={() => setQuickInsertOpen(true)}
+              >
+                Insert
+              </button>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={() => drawRef.current?.fitCamera()}
+              >
+                Fit
+              </button>
+            </>
+          ) : activeMode === "spectra" ? (
+            <>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={handleAutoPhaseClick}
+              >
+                Phase
+              </button>
+              <button
+                type="button"
+                className={`osi-bottom-btn osi-touch-target ${spectra.arplsEnabled ? "is-active" : ""}`}
+                onClick={() => handleToggleBaselineClick(!spectra.arplsEnabled)}
+              >
+                Base
+              </button>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={handleAutoPickMultiplets}
+              >
+                Peaks
+              </button>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={handleFullSpectrum}
+              >
+                Full
+              </button>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={() => void handleOpenMultiVendorSpectrum()}
+              >
+                Import
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={() => void handleRunAutoAssign()}
+              >
+                Auto-Assign
+              </button>
+              <button
+                type="button"
+                className={`osi-bottom-btn osi-touch-target ${showPredictedShifts ? "is-active" : ""}`}
+                onClick={() => handleTogglePredictedShifts()}
+              >
+                Predict
+              </button>
+              <button
+                type="button"
+                className="osi-bottom-btn osi-touch-target"
+                onClick={() => handleCopyExperimentalClick("acs")}
+              >
+                Copy ACS
+              </button>
+            </>
+          )}
+        </nav>
+      )}
+
+      {!isPhoneMobile && (
+        <StatusBar
+          mode={activeMode}
+          statusMessage={statusMessage}
+          runtimeStatus={runtimeStatus}
+          printPreviewLock={printPreviewLock}
+          hoverKeysEnabled={hoverKeysEnabled}
+          onToggleHoverKeys={handleToggleHoverKeys}
+          warnings={activeWarnings}
+          showWarnings={showWarnings}
+          onToggleWarnings={handleToggleWarnings}
+          onFocusStructureCheck={handleFocusStructureCheck}
+        />
+      )}
 
       {dropActive && (
         <div className="app-drop-overlay" aria-hidden="true">
@@ -3658,7 +4187,7 @@ export const App: React.FC = () => {
                 className="chrome-icon-btn"
                 aria-disabled={leaveBusy}
                 onClick={closeLeaveDialog}
-                aria-label={pendingLeave.kind === "close" ? "Cancel close" : "Cancel open"}
+                aria-label={leavesApp ? "Cancel close" : "Cancel open"}
                 title="Cancel (Esc)"
               >
                 ×
@@ -3668,6 +4197,10 @@ export const App: React.FC = () => {
               You have unsaved changes in <strong>{studyName}</strong>. Do you want to save your study before{" "}
               {pendingLeave.kind === "close" ? (
                 "closing"
+              ) : pendingLeave.kind === "hub" ? (
+                "returning to the hub"
+              ) : pendingLeave.kind === "figsmith" ? (
+                "opening FigSmith"
               ) : pendingLeave.kind === "open_path" ? (
                 <>
                   opening <strong>{fileNameOf(pendingLeave.path)}</strong>
@@ -3705,7 +4238,7 @@ export const App: React.FC = () => {
                 aria-disabled={leaveBusy}
                 onClick={() => void handleDiscardAndLeave()}
               >
-                {pendingLeave.kind === "close" ? "Discard & Quit" : "Discard & Open"}
+                {pendingLeave.kind === "close" ? "Discard & Quit" : leavesApp ? "Discard & Leave" : "Discard & Open"}
               </button>
               <button
                 type="button"
@@ -3718,7 +4251,9 @@ export const App: React.FC = () => {
                   ? "Saving…"
                   : pendingLeave.kind === "close"
                     ? "Save & Close"
-                    : "Save & Open"}
+                    : leavesApp
+                      ? "Save & Leave"
+                      : "Save & Open"}
               </button>
             </div>
           </div>
@@ -3730,7 +4265,7 @@ export const App: React.FC = () => {
         onClose={() => setAiOpen(false)}
         activeCompoundId={study?.active_id ?? null}
         appVersion={appVersion}
-        updateAvailable={updateInfo?.update_available === true}
+        updateAvailable={!mobileHost && updateInfo?.update_available === true}
         onSceneChanged={async () => {
           setActiveMode("draw");
           drawRef.current?.clearSelection();
@@ -3752,14 +4287,16 @@ export const App: React.FC = () => {
         }}
       />
 
-      <UpdateModal
-        open={updateOpen}
-        onClose={() => setUpdateOpen(false)}
-        currentVersion={appVersion}
-        info={updateInfo}
-        onInfo={setUpdateInfo}
-        onToast={toast}
-      />
+      {!mobileHost && (
+        <UpdateModal
+          open={updateOpen}
+          onClose={() => setUpdateOpen(false)}
+          currentVersion={appVersion}
+          info={updateInfo}
+          onInfo={setUpdateInfo}
+          onToast={toast}
+        />
+      )}
     </div>
   );
 };

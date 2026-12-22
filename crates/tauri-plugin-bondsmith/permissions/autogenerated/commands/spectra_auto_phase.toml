@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-auto-phase"
+description = "Enables the spectra_auto_phase command without any pre-configured scope."
+commands.allow = ["spectra_auto_phase"]
+
+[[permission]]
+identifier = "deny-spectra-auto-phase"
+description = "Denies the spectra_auto_phase command without any pre-configured scope."
+commands.deny = ["spectra_auto_phase"]

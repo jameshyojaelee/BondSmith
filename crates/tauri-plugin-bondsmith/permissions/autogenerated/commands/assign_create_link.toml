@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-assign-create-link"
+description = "Enables the assign_create_link command without any pre-configured scope."
+commands.allow = ["assign_create_link"]
+
+[[permission]]
+identifier = "deny-assign-create-link"
+description = "Denies the assign_create_link command without any pre-configured scope."
+commands.deny = ["assign_create_link"]

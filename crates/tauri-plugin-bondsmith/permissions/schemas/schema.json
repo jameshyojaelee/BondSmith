@@ -1,0 +1,1182 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PermissionFile",
+  "description": "Permission file that can define a default permission, a set of permissions or a list of inlined permissions.",
+  "type": "object",
+  "properties": {
+    "default": {
+      "description": "The default permission set for the plugin",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DefaultPermission"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "set": {
+      "description": "A list of permissions sets defined",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PermissionSet"
+      }
+    },
+    "permission": {
+      "description": "A list of inlined permissions",
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Permission"
+      }
+    }
+  },
+  "definitions": {
+    "DefaultPermission": {
+      "description": "The default permission set of the plugin.\n\nWorks similarly to a permission with the \"default\" identifier.",
+      "type": "object",
+      "required": [
+        "permissions"
+      ],
+      "properties": {
+        "version": {
+          "description": "The version of the permission.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1.0
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does. Tauri convention is to use `<h4>` headings in markdown content for Tauri documentation generation purposes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "description": "All permissions this set contains.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "PermissionSet": {
+      "description": "A set of direct permissions grouped together under a new name.",
+      "type": "object",
+      "required": [
+        "description",
+        "identifier",
+        "permissions"
+      ],
+      "properties": {
+        "identifier": {
+          "description": "A unique identifier for the permission.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does.",
+          "type": "string"
+        },
+        "permissions": {
+          "description": "All permissions this set contains.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PermissionKind"
+          }
+        }
+      }
+    },
+    "Permission": {
+      "description": "Descriptions of explicit privileges of commands.\n\nIt can enable commands to be accessible in the frontend of the application.\n\nIf the scope is defined it can be used to fine grain control the access of individual or multiple commands.",
+      "type": "object",
+      "required": [
+        "identifier"
+      ],
+      "properties": {
+        "version": {
+          "description": "The version of the permission.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1.0
+        },
+        "identifier": {
+          "description": "A unique identifier for the permission.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Human-readable description of what the permission does. Tauri internal convention is to use `<h4>` headings in markdown content for Tauri documentation generation purposes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commands": {
+          "description": "Allowed or denied commands when using this permission.",
+          "default": {
+            "allow": [],
+            "deny": []
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/Commands"
+            }
+          ]
+        },
+        "scope": {
+          "description": "Allowed or denied scoped when using this permission.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Scopes"
+            }
+          ]
+        },
+        "platforms": {
+          "description": "Target platforms this permission applies. By default all platforms are affected by this permission.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Target"
+          }
+        }
+      }
+    },
+    "Commands": {
+      "description": "Allowed and denied commands inside a permission.\n\nIf two commands clash inside of `allow` and `deny`, it should be denied by default.",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Allowed command.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "description": "Denied command, which takes priority.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Scopes": {
+      "description": "An argument for fine grained behavior control of Tauri commands.\n\nIt can be of any serde serializable type and is used to allow or prevent certain actions inside a Tauri command. The configured scope is passed to the command and will be enforced by the command implementation.\n\n## Example\n\n```json { \"allow\": [{ \"path\": \"$HOME/**\" }], \"deny\": [{ \"path\": \"$HOME/secret.txt\" }] } ```",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Data that defines what is allowed by the scope.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        },
+        "deny": {
+          "description": "Data that defines what is denied by the scope. This should be prioritized by validation logic.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        }
+      }
+    },
+    "Value": {
+      "description": "All supported ACL values.",
+      "anyOf": [
+        {
+          "description": "Represents a null JSON value.",
+          "type": "null"
+        },
+        {
+          "description": "Represents a [`bool`].",
+          "type": "boolean"
+        },
+        {
+          "description": "Represents a valid ACL [`Number`].",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Number"
+            }
+          ]
+        },
+        {
+          "description": "Represents a [`String`].",
+          "type": "string"
+        },
+        {
+          "description": "Represents a list of other [`Value`]s.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Value"
+          }
+        },
+        {
+          "description": "Represents a map of [`String`] keys to [`Value`]s.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/Value"
+          }
+        }
+      ]
+    },
+    "Number": {
+      "description": "A valid ACL number.",
+      "anyOf": [
+        {
+          "description": "Represents an [`i64`].",
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "description": "Represents a [`f64`].",
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "Target": {
+      "description": "Platform target.",
+      "oneOf": [
+        {
+          "description": "MacOS.",
+          "type": "string",
+          "enum": [
+            "macOS"
+          ]
+        },
+        {
+          "description": "Windows.",
+          "type": "string",
+          "enum": [
+            "windows"
+          ]
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "enum": [
+            "linux"
+          ]
+        },
+        {
+          "description": "Android.",
+          "type": "string",
+          "enum": [
+            "android"
+          ]
+        },
+        {
+          "description": "iOS.",
+          "type": "string",
+          "enum": [
+            "iOS"
+          ]
+        }
+      ]
+    },
+    "PermissionKind": {
+      "type": "string",
+      "oneOf": [
+        {
+          "description": "Enables the ai_chat command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-chat",
+          "markdownDescription": "Enables the ai_chat command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_chat command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-chat",
+          "markdownDescription": "Denies the ai_chat command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_chat_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-chat-cancel",
+          "markdownDescription": "Enables the ai_chat_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_chat_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-chat-cancel",
+          "markdownDescription": "Denies the ai_chat_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_chat_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-chat-stream",
+          "markdownDescription": "Enables the ai_chat_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_chat_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-chat-stream",
+          "markdownDescription": "Denies the ai_chat_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_detect_providers command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-detect-providers",
+          "markdownDescription": "Enables the ai_detect_providers command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_detect_providers command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-detect-providers",
+          "markdownDescription": "Denies the ai_detect_providers command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_list_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-list-models",
+          "markdownDescription": "Enables the ai_list_models command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_list_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-list-models",
+          "markdownDescription": "Denies the ai_list_models command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_save_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-save-settings",
+          "markdownDescription": "Enables the ai_save_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_save_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-save-settings",
+          "markdownDescription": "Denies the ai_save_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_test_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-test-connection",
+          "markdownDescription": "Enables the ai_test_connection command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_test_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-test-connection",
+          "markdownDescription": "Denies the ai_test_connection command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ai_update_selection command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-update-selection",
+          "markdownDescription": "Enables the ai_update_selection command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_update_selection command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-update-selection",
+          "markdownDescription": "Denies the ai_update_selection command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the assign_create_link command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-assign-create-link",
+          "markdownDescription": "Enables the assign_create_link command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the assign_create_link command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-assign-create-link",
+          "markdownDescription": "Denies the assign_create_link command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the assign_delete_link command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-assign-delete-link",
+          "markdownDescription": "Enables the assign_delete_link command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the assign_delete_link command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-assign-delete-link",
+          "markdownDescription": "Denies the assign_delete_link command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the assign_list_links command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-assign-list-links",
+          "markdownDescription": "Enables the assign_list_links command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the assign_list_links command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-assign-list-links",
+          "markdownDescription": "Denies the assign_list_links command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_compute_descriptors command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-compute-descriptors",
+          "markdownDescription": "Enables the chem_compute_descriptors command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_compute_descriptors command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-compute-descriptors",
+          "markdownDescription": "Denies the chem_compute_descriptors command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_compute_stoichiometry command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-compute-stoichiometry",
+          "markdownDescription": "Enables the chem_compute_stoichiometry command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_compute_stoichiometry command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-compute-stoichiometry",
+          "markdownDescription": "Denies the chem_compute_stoichiometry command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_copy_format_text command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-copy-format-text",
+          "markdownDescription": "Enables the chem_copy_format_text command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_copy_format_text command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-copy-format-text",
+          "markdownDescription": "Denies the chem_copy_format_text command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_generate_conformer_3d command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-generate-conformer-3d",
+          "markdownDescription": "Enables the chem_generate_conformer_3d command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_generate_conformer_3d command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-generate-conformer-3d",
+          "markdownDescription": "Denies the chem_generate_conformer_3d command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_insert_quick command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-insert-quick",
+          "markdownDescription": "Enables the chem_insert_quick command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_insert_quick command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-insert-quick",
+          "markdownDescription": "Denies the chem_insert_quick command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_list_templates command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-list-templates",
+          "markdownDescription": "Enables the chem_list_templates command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_list_templates command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-list-templates",
+          "markdownDescription": "Denies the chem_list_templates command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_resolve_name command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-resolve-name",
+          "markdownDescription": "Enables the chem_resolve_name command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_resolve_name command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-resolve-name",
+          "markdownDescription": "Denies the chem_resolve_name command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_search_names command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-search-names",
+          "markdownDescription": "Enables the chem_search_names command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_search_names command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-search-names",
+          "markdownDescription": "Denies the chem_search_names command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_simulate_isotope command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-simulate-isotope",
+          "markdownDescription": "Enables the chem_simulate_isotope command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_simulate_isotope command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-simulate-isotope",
+          "markdownDescription": "Denies the chem_simulate_isotope command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chem_structure_to_name command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-chem-structure-to-name",
+          "markdownDescription": "Enables the chem_structure_to_name command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chem_structure_to_name command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-chem-structure-to-name",
+          "markdownDescription": "Denies the chem_structure_to_name command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clipboard_copy command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clipboard-copy",
+          "markdownDescription": "Enables the clipboard_copy command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clipboard_copy command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clipboard-copy",
+          "markdownDescription": "Denies the clipboard_copy command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clipboard_serialize_ios command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clipboard-serialize-ios",
+          "markdownDescription": "Enables the clipboard_serialize_ios command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clipboard_serialize_ios command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clipboard-serialize-ios",
+          "markdownDescription": "Denies the clipboard_serialize_ios command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the compound_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-compound-delete",
+          "markdownDescription": "Enables the compound_delete command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the compound_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-compound-delete",
+          "markdownDescription": "Denies the compound_delete command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the compound_duplicate command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-compound-duplicate",
+          "markdownDescription": "Enables the compound_duplicate command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the compound_duplicate command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-compound-duplicate",
+          "markdownDescription": "Denies the compound_duplicate command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the compound_new command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-compound-new",
+          "markdownDescription": "Enables the compound_new command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the compound_new command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-compound-new",
+          "markdownDescription": "Denies the compound_new command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the compound_rename command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-compound-rename",
+          "markdownDescription": "Enables the compound_rename command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the compound_rename command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-compound-rename",
+          "markdownDescription": "Denies the compound_rename command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the compound_select command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-compound-select",
+          "markdownDescription": "Enables the compound_select command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the compound_select command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-compound-select",
+          "markdownDescription": "Denies the compound_select command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the document_is_dirty command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-document-is-dirty",
+          "markdownDescription": "Enables the document_is_dirty command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the document_is_dirty command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-document-is-dirty",
+          "markdownDescription": "Denies the document_is_dirty command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the document_mark_clean command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-document-mark-clean",
+          "markdownDescription": "Enables the document_mark_clean command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the document_mark_clean command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-document-mark-clean",
+          "markdownDescription": "Denies the document_mark_clean command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the document_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-document-open",
+          "markdownDescription": "Enables the document_open command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the document_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-document-open",
+          "markdownDescription": "Denies the document_open command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the document_save command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-document-save",
+          "markdownDescription": "Enables the document_save command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the document_save command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-document-save",
+          "markdownDescription": "Denies the document_save command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the drag_phase_frame command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-drag-phase-frame",
+          "markdownDescription": "Enables the drag_phase_frame command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the drag_phase_frame command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-drag-phase-frame",
+          "markdownDescription": "Denies the drag_phase_frame command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_apply_action command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-apply-action",
+          "markdownDescription": "Enables the draw_apply_action command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_apply_action command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-apply-action",
+          "markdownDescription": "Denies the draw_apply_action command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_apply_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-apply-edit",
+          "markdownDescription": "Enables the draw_apply_edit command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_apply_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-apply-edit",
+          "markdownDescription": "Denies the draw_apply_edit command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_apply_lint_fix command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-apply-lint-fix",
+          "markdownDescription": "Enables the draw_apply_lint_fix command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_apply_lint_fix command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-apply-lint-fix",
+          "markdownDescription": "Denies the draw_apply_lint_fix command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_get_scene_binary command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-get-scene-binary",
+          "markdownDescription": "Enables the draw_get_scene_binary command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_get_scene_binary command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-get-scene-binary",
+          "markdownDescription": "Denies the draw_get_scene_binary command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_get_scene_json command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-get-scene-json",
+          "markdownDescription": "Enables the draw_get_scene_json command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_get_scene_json command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-get-scene-json",
+          "markdownDescription": "Denies the draw_get_scene_json command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_import_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-import-file",
+          "markdownDescription": "Enables the draw_import_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_import_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-import-file",
+          "markdownDescription": "Denies the draw_import_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_insert_smiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-insert-smiles",
+          "markdownDescription": "Enables the draw_insert_smiles command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_insert_smiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-insert-smiles",
+          "markdownDescription": "Denies the draw_insert_smiles command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_load_smiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-load-smiles",
+          "markdownDescription": "Enables the draw_load_smiles command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_load_smiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-load-smiles",
+          "markdownDescription": "Denies the draw_load_smiles command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_preview_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-preview-edit",
+          "markdownDescription": "Enables the draw_preview_edit command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_preview_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-preview-edit",
+          "markdownDescription": "Denies the draw_preview_edit command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_refresh_properties command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-refresh-properties",
+          "markdownDescription": "Enables the draw_refresh_properties command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_refresh_properties command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-refresh-properties",
+          "markdownDescription": "Denies the draw_refresh_properties command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_set_style command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-set-style",
+          "markdownDescription": "Enables the draw_set_style command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_set_style command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-set-style",
+          "markdownDescription": "Denies the draw_set_style command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_smart_paste command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-smart-paste",
+          "markdownDescription": "Enables the draw_smart_paste command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_smart_paste command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-smart-paste",
+          "markdownDescription": "Denies the draw_smart_paste command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the draw_validate_structure command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-draw-validate-structure",
+          "markdownDescription": "Enables the draw_validate_structure command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the draw_validate_structure command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-draw-validate-structure",
+          "markdownDescription": "Denies the draw_validate_structure command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the export_open_in_figsmith command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-export-open-in-figsmith",
+          "markdownDescription": "Enables the export_open_in_figsmith command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the export_open_in_figsmith command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-export-open-in-figsmith",
+          "markdownDescription": "Denies the export_open_in_figsmith command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the export_payload_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-export-payload-bytes",
+          "markdownDescription": "Enables the export_payload_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the export_payload_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-export-payload-bytes",
+          "markdownDescription": "Denies the export_payload_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the export_structure_with_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-export-structure-with-options",
+          "markdownDescription": "Enables the export_structure_with_options command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the export_structure_with_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-export-structure-with-options",
+          "markdownDescription": "Denies the export_structure_with_options command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_runtime_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-runtime-status",
+          "markdownDescription": "Enables the get_runtime_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_runtime_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-runtime-status",
+          "markdownDescription": "Denies the get_runtime_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_dev_bmrb_fixtures command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-dev-bmrb-fixtures",
+          "markdownDescription": "Enables the list_dev_bmrb_fixtures command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_dev_bmrb_fixtures command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-dev-bmrb-fixtures",
+          "markdownDescription": "Denies the list_dev_bmrb_fixtures command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the nmr_auto_assign command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-auto-assign",
+          "markdownDescription": "Enables the nmr_auto_assign command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_auto_assign command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-auto-assign",
+          "markdownDescription": "Denies the nmr_auto_assign command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the nmr_predict_shifts command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-predict-shifts",
+          "markdownDescription": "Enables the nmr_predict_shifts command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_predict_shifts command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-predict-shifts",
+          "markdownDescription": "Denies the nmr_predict_shifts command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_bruker_1d command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-bruker-1d",
+          "markdownDescription": "Enables the open_bruker_1d command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_bruker_1d command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-bruker-1d",
+          "markdownDescription": "Denies the open_bruker_1d command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the scheme_align command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-scheme-align",
+          "markdownDescription": "Enables the scheme_align command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the scheme_align command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-scheme-align",
+          "markdownDescription": "Denies the scheme_align command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the scheme_copy_selection command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-scheme-copy-selection",
+          "markdownDescription": "Enables the scheme_copy_selection command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the scheme_copy_selection command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-scheme-copy-selection",
+          "markdownDescription": "Denies the scheme_copy_selection command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the scheme_insert_template command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-scheme-insert-template",
+          "markdownDescription": "Enables the scheme_insert_template command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the scheme_insert_template command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-scheme-insert-template",
+          "markdownDescription": "Denies the scheme_insert_template command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the scheme_list_templates command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-scheme-list-templates",
+          "markdownDescription": "Enables the scheme_list_templates command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the scheme_list_templates command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-scheme-list-templates",
+          "markdownDescription": "Denies the scheme_list_templates command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_add_integral_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-add-integral-region",
+          "markdownDescription": "Enables the spectra_add_integral_region command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_add_integral_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-add-integral-region",
+          "markdownDescription": "Denies the spectra_add_integral_region command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_analyze_multiplets command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-analyze-multiplets",
+          "markdownDescription": "Enables the spectra_analyze_multiplets command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_analyze_multiplets command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-analyze-multiplets",
+          "markdownDescription": "Denies the spectra_analyze_multiplets command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_auto_phase command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-auto-phase",
+          "markdownDescription": "Enables the spectra_auto_phase command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_auto_phase command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-auto-phase",
+          "markdownDescription": "Denies the spectra_auto_phase command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_calibrate_integral command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-calibrate-integral",
+          "markdownDescription": "Enables the spectra_calibrate_integral command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_calibrate_integral command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-calibrate-integral",
+          "markdownDescription": "Denies the spectra_calibrate_integral command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_delete_multiplet command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-delete-multiplet",
+          "markdownDescription": "Enables the spectra_delete_multiplet command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_delete_multiplet command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-delete-multiplet",
+          "markdownDescription": "Denies the spectra_delete_multiplet command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_draft_experimental command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-draft-experimental",
+          "markdownDescription": "Enables the spectra_draft_experimental command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_draft_experimental command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-draft-experimental",
+          "markdownDescription": "Denies the spectra_draft_experimental command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_export_figure command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-export-figure",
+          "markdownDescription": "Enables the spectra_export_figure command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_export_figure command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-export-figure",
+          "markdownDescription": "Denies the spectra_export_figure command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_get_multiplets command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-get-multiplets",
+          "markdownDescription": "Enables the spectra_get_multiplets command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_get_multiplets command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-get-multiplets",
+          "markdownDescription": "Denies the spectra_get_multiplets command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_import_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-import-path",
+          "markdownDescription": "Enables the spectra_import_path command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_import_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-import-path",
+          "markdownDescription": "Denies the spectra_import_path command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_load_overlay_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-load-overlay-path",
+          "markdownDescription": "Enables the spectra_load_overlay_path command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_load_overlay_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-load-overlay-path",
+          "markdownDescription": "Denies the spectra_load_overlay_path command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_update_recipe command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-update-recipe",
+          "markdownDescription": "Enables the spectra_update_recipe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_update_recipe command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-update-recipe",
+          "markdownDescription": "Denies the spectra_update_recipe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_export_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-export-bytes",
+          "markdownDescription": "Enables the study_export_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_export_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-export-bytes",
+          "markdownDescription": "Denies the study_export_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_open_lab_example command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-open-lab-example",
+          "markdownDescription": "Enables the study_open_lab_example command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_open_lab_example command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-open-lab-example",
+          "markdownDescription": "Denies the study_open_lab_example command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_open_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-open-path",
+          "markdownDescription": "Enables the study_open_path command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_open_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-open-path",
+          "markdownDescription": "Denies the study_open_path command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-state",
+          "markdownDescription": "Enables the study_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-state",
+          "markdownDescription": "Denies the study_state command without any pre-configured scope."
+        },
+        {
+          "description": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-scheme-align`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`",
+          "type": "string",
+          "const": "default",
+          "markdownDescription": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-scheme-align`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`"
+        }
+      ]
+    }
+  }
+}

@@ -538,13 +538,32 @@ fn pow2(e: i32) -> f64 {
     scale
 }
 
+/// `Path::exists`, routed through `fs::metadata` (as std does) so that it also sees the in-memory
+/// files of the browser build. See `bondsmith-memfs`.
+#[must_use]
+pub fn path_exists(path: &Path) -> bool {
+    fs::metadata(path).is_ok()
+}
+
+/// `Path::is_file`; see [`path_exists`].
+#[must_use]
+pub fn path_is_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// `Path::is_dir`; see [`path_exists`].
+#[must_use]
+pub fn path_is_dir(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
 /// Resolve a file inside `dir` by name, trying exact match first and falling back to an
 /// ASCII case-insensitive directory scan (handles `FID`, `ACQUS`, `PROCS`, `1R`, `1I` on
 /// case-sensitive filesystems).
 #[must_use]
 pub fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
     let direct = dir.join(name);
-    if direct.is_file() {
+    if path_is_file(&direct) {
         return Some(direct);
     }
     let entries = fs::read_dir(dir).ok()?;
@@ -556,7 +575,7 @@ pub fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
         })
         .map(|e| e.path())
-        .filter(|p| p.is_file())
+        .filter(|p| path_is_file(p))
         .collect();
     matches.sort();
     matches.into_iter().next()
@@ -568,7 +587,7 @@ pub fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
 #[must_use]
 pub fn find_dir_case_insensitive(dir: &Path, target: &str) -> Option<PathBuf> {
     let direct = dir.join(target);
-    if direct.is_dir() {
+    if path_is_dir(&direct) {
         return Some(direct);
     }
     let entries = fs::read_dir(dir).ok()?;
@@ -580,7 +599,7 @@ pub fn find_dir_case_insensitive(dir: &Path, target: &str) -> Option<PathBuf> {
                 .is_some_and(|n| n.eq_ignore_ascii_case(target))
         })
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| path_is_dir(p))
         .collect();
     matches.sort();
     matches.into_iter().next()
@@ -598,7 +617,7 @@ pub fn resolve_pdata_dir(exp_dir: &Path, procno: Option<u32>) -> Option<(u32, Pa
     let pdata_root = find_dir_case_insensitive(exp_dir, "pdata")?;
     if let Some(preferred_procno) = procno {
         let preferred = pdata_root.join(preferred_procno.to_string());
-        if preferred.is_dir() && has_procs_and_1r(&preferred) {
+        if path_is_dir(&preferred) && has_procs_and_1r(&preferred) {
             return Some((preferred_procno, preferred));
         }
     }
@@ -608,7 +627,7 @@ pub fn resolve_pdata_dir(exp_dir: &Path, procno: Option<u32>) -> Option<(u32, Pa
         .filter_map(|e| {
             let num = e.file_name().to_str()?.parse::<u32>().ok()?;
             let p = e.path();
-            if p.is_dir() && has_procs_and_1r(&p) {
+            if path_is_dir(&p) && has_procs_and_1r(&p) {
                 Some((num, p))
             } else {
                 None

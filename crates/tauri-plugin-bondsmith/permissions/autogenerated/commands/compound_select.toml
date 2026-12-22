@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-compound-select"
+description = "Enables the compound_select command without any pre-configured scope."
+commands.allow = ["compound_select"]
+
+[[permission]]
+identifier = "deny-compound-select"
+description = "Denies the compound_select command without any pre-configured scope."
+commands.deny = ["compound_select"]

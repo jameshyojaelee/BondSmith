@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-update-recipe"
+description = "Enables the spectra_update_recipe command without any pre-configured scope."
+commands.allow = ["spectra_update_recipe"]
+
+[[permission]]
+identifier = "deny-spectra-update-recipe"
+description = "Denies the spectra_update_recipe command without any pre-configured scope."
+commands.deny = ["spectra_update_recipe"]

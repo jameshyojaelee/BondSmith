@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-list-templates"
+description = "Enables the chem_list_templates command without any pre-configured scope."
+commands.allow = ["chem_list_templates"]
+
+[[permission]]
+identifier = "deny-chem-list-templates"
+description = "Denies the chem_list_templates command without any pre-configured scope."
+commands.deny = ["chem_list_templates"]

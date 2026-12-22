@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-ai-update-selection"
+description = "Enables the ai_update_selection command without any pre-configured scope."
+commands.allow = ["ai_update_selection"]
+
+[[permission]]
+identifier = "deny-ai-update-selection"
+description = "Denies the ai_update_selection command without any pre-configured scope."
+commands.deny = ["ai_update_selection"]

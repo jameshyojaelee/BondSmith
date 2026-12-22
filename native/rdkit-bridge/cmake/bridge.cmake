@@ -1,6 +1,7 @@
 # Bridge stage (entered from CMakeLists.txt with -DCHEM_BRIDGE_STAGE=bridge):
-# links src/chem_bridge.cpp + the static RDKit archives into ONE shared library that
-# exports nothing but the chem_bridge_* C symbols.
+# links src/chem_bridge.cpp + the static RDKit archives into ONE shared library (desktop)
+# that exports nothing but the chem_bridge_* C symbols, or ONE combined static archive
+# libchem_rdkit.a (iOS / iOS Simulator when BONDSMITH_BUILD_STATIC_IOS=ON).
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,12 +48,18 @@ endforeach()
 set(_components_json
   "{\"rdkit\":\"${BONDSMITH_RDKIT_VERSION}\",\"rdkit_tag\":\"${BONDSMITH_RDKIT_TAG}\",\"rdkit_sha256\":\"${BONDSMITH_RDKIT_SHA256}\",\"coordgen\":\"${BONDSMITH_COORDGEN_VERSION}\",\"maeparser\":\"${BONDSMITH_MAEPARSER_VERSION}\",\"inchi\":\"${BONDSMITH_INCHI_VERSION}\",\"boost_headers\":\"${BONDSMITH_BOOST_VERSION}\"}")
 
-add_library(chem_rdkit SHARED src/chem_bridge.cpp)
-set_target_properties(chem_rdkit PROPERTIES
-  OUTPUT_NAME chem_rdkit
-  MACOSX_RPATH ON
-  INSTALL_NAME_DIR "@rpath"
-  BUILD_WITH_INSTALL_NAME_DIR ON)
+if(BONDSMITH_BUILD_STATIC_IOS)
+  add_library(chem_rdkit STATIC src/chem_bridge.cpp)
+  set_target_properties(chem_rdkit PROPERTIES
+    OUTPUT_NAME chem_rdkit_facade)
+else()
+  add_library(chem_rdkit SHARED src/chem_bridge.cpp)
+  set_target_properties(chem_rdkit PROPERTIES
+    OUTPUT_NAME chem_rdkit
+    MACOSX_RPATH ON
+    INSTALL_NAME_DIR "@rpath"
+    BUILD_WITH_INSTALL_NAME_DIR ON)
+endif()
 target_include_directories(chem_rdkit
   PUBLIC  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>"
   PRIVATE "${RDKIT_SOURCE_DIR}/External/CoordGen")
@@ -68,52 +75,143 @@ if(MSVC)
 endif()
 target_link_libraries(chem_rdkit PRIVATE ${_rdkit_libs})
 
-# Export ONLY the C ABI.
-if(APPLE)
-  target_link_options(chem_rdkit PRIVATE
-    "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.exp"
-    "LINKER:-dead_strip"
-    "LINKER:-headerpad_max_install_names")
-elseif(UNIX)
-  target_link_options(chem_rdkit PRIVATE
-    "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.map"
-    "LINKER:--exclude-libs,ALL"
-    "LINKER:--no-undefined"
-    "LINKER:--gc-sections"
-    "LINKER:-z,relro,-z,now")
-  set_target_properties(chem_rdkit PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.map")
-endif()
-
-# Strip local symbols from the installed artifact (debug info stays in the build tree).
-if(APPLE)
-  find_program(BONDSMITH_STRIP strip)
-  set(_strip_args -x)
-elseif(UNIX)
-  find_program(BONDSMITH_STRIP strip)
-  set(_strip_args --strip-unneeded)
-endif()
-
-# Standalone C smoke test (pure C caller, exercises the ABI exactly like Rust does).
-enable_testing()
-add_executable(chem_bridge_smoke tests/smoke.c)
-set_target_properties(chem_bridge_smoke PROPERTIES C_STANDARD 99 BUILD_RPATH "${CMAKE_BINARY_DIR}/out")
-target_link_libraries(chem_bridge_smoke PRIVATE chem_rdkit)
-add_test(NAME chem_bridge_smoke COMMAND chem_bridge_smoke)
-
 include(GNUInstallDirs)
-install(TARGETS chem_rdkit
-  RUNTIME DESTINATION lib
-  LIBRARY DESTINATION lib
-  ARCHIVE DESTINATION lib)
-install(FILES include/chem_bridge.h DESTINATION include)
-if(BONDSMITH_STRIP)
+
+if(BONDSMITH_BUILD_STATIC_IOS)
+  # Recursively collect the exact transitive set of imported static RDKit archives
+  # needed by chem_rdkit, deduplicated so libtool -static receives each .a once.
+  function(_bs_collect_static_deps _target _visited_var _out_targets_var)
+    set(_visited "${${_visited_var}}")
+    set(_out "${${_out_targets_var}}")
+    if(_target IN_LIST _visited)
+      return()
+    endif()
+    list(APPEND _visited "${_target}")
+
+    if(TARGET "${_target}")
+      get_target_property(_type "${_target}" TYPE)
+      if(_type STREQUAL "STATIC_LIBRARY")
+        list(APPEND _out "${_target}")
+      endif()
+      get_target_property(_deps "${_target}" INTERFACE_LINK_LIBRARIES)
+      if(_deps)
+        foreach(_dep IN LISTS _deps)
+          if(TARGET "${_dep}")
+            _bs_collect_static_deps("${_dep}" _visited _out)
+          endif()
+        endforeach()
+      endif()
+    endif()
+
+    set(${_visited_var} "${_visited}" PARENT_SCOPE)
+    set(${_out_targets_var} "${_out}" PARENT_SCOPE)
+  endfunction()
+
+  set(_bs_visited_targets "")
+  set(_bs_static_dep_targets "")
+  foreach(_t IN LISTS _rdkit_libs)
+    _bs_collect_static_deps("${_t}" _bs_visited_targets _bs_static_dep_targets)
+  endforeach()
+
+  set(_bs_archive_exprs "$<TARGET_FILE:chem_rdkit>")
+  foreach(_t IN LISTS _bs_static_dep_targets)
+    list(APPEND _bs_archive_exprs "$<TARGET_FILE:${_t}>")
+  endforeach()
+  string(JOIN "\n" _bs_static_archives_content ${_bs_archive_exprs})
+  set(_bs_static_archives_manifest "${CMAKE_BINARY_DIR}/static_archives.txt")
+  file(GENERATE OUTPUT "${_bs_static_archives_manifest}"
+    CONTENT "${_bs_static_archives_content}\n")
+
+  find_program(BONDSMITH_XCRUN xcrun PATHS /usr/bin NO_DEFAULT_PATH)
+  if(NOT BONDSMITH_XCRUN)
+    find_program(BONDSMITH_XCRUN xcrun)
+  endif()
+  find_program(BONDSMITH_APPLE_LIBTOOL libtool PATHS /usr/bin NO_DEFAULT_PATH)
+  if(BONDSMITH_XCRUN)
+    set(_bs_libtool_cmd "\"${BONDSMITH_XCRUN}\" libtool")
+  elseif(BONDSMITH_APPLE_LIBTOOL)
+    set(_bs_libtool_cmd "\"${BONDSMITH_APPLE_LIBTOOL}\"")
+  else()
+    message(FATAL_ERROR "bridge stage (iOS): neither Apple xcrun nor /usr/bin/libtool was found")
+  endif()
+
+  install(FILES include/chem_bridge.h DESTINATION include)
+  install(FILES "${_bs_static_archives_manifest}" DESTINATION lib)
   install(CODE "
-    set(_lib \"\${CMAKE_INSTALL_PREFIX}/lib/$<TARGET_FILE_NAME:chem_rdkit>\")
-    message(STATUS \"Stripping \${_lib}\")
-    execute_process(COMMAND \"${BONDSMITH_STRIP}\" ${_strip_args} \"\${_lib}\" RESULT_VARIABLE _rc)
-    if(NOT _rc EQUAL 0)
-      message(FATAL_ERROR \"strip failed on \${_lib}\")
+    set(_manifest \"${_bs_static_archives_manifest}\")
+    if(NOT EXISTS \"\${_manifest}\")
+      message(FATAL_ERROR \"bridge stage (iOS): static archive manifest not found: \${_manifest}\")
+    endif()
+    file(STRINGS \"\${_manifest}\" _archives)
+    if(NOT _archives)
+      message(FATAL_ERROR \"bridge stage (iOS): static archive manifest is empty: \${_manifest}\")
+    endif()
+    foreach(_a IN LISTS _archives)
+      if(NOT EXISTS \"\${_a}\")
+        message(FATAL_ERROR \"bridge stage (iOS): missing static archive \${_a}\")
+      endif()
+    endforeach()
+    file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/lib\")
+    set(_out_lib \"\${CMAKE_INSTALL_PREFIX}/lib/libchem_rdkit.a\")
+    list(LENGTH _archives _n_archives)
+    message(STATUS \"Combining \${_n_archives} static archives into \${_out_lib}\")
+    execute_process(
+      COMMAND ${_bs_libtool_cmd} -static -no_warning_for_no_symbols -o \"\${_out_lib}\" \${_archives}
+      RESULT_VARIABLE _rc)
+    if(NOT _rc EQUAL 0 OR NOT EXISTS \"\${_out_lib}\")
+      message(FATAL_ERROR \"libtool -static failed (rc=\${_rc}) while building \${_out_lib}\")
     endif()")
+
+  set(_installed_library_name "libchem_rdkit.a")
+else()
+  # Export ONLY the C ABI.
+  if(APPLE)
+    target_link_options(chem_rdkit PRIVATE
+      "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.exp"
+      "LINKER:-dead_strip"
+      "LINKER:-headerpad_max_install_names")
+  elseif(UNIX)
+    target_link_options(chem_rdkit PRIVATE
+      "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.map"
+      "LINKER:--exclude-libs,ALL"
+      "LINKER:--no-undefined"
+      "LINKER:--gc-sections"
+      "LINKER:-z,relro,-z,now")
+    set_target_properties(chem_rdkit PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.map")
+  endif()
+
+  # Strip local symbols from the installed artifact (debug info stays in the build tree).
+  if(APPLE)
+    find_program(BONDSMITH_STRIP strip)
+    set(_strip_args -x)
+  elseif(UNIX)
+    find_program(BONDSMITH_STRIP strip)
+    set(_strip_args --strip-unneeded)
+  endif()
+
+  # Standalone C smoke test (pure C caller, exercises the ABI exactly like Rust does).
+  enable_testing()
+  add_executable(chem_bridge_smoke tests/smoke.c)
+  set_target_properties(chem_bridge_smoke PROPERTIES C_STANDARD 99 BUILD_RPATH "${CMAKE_BINARY_DIR}/out")
+  target_link_libraries(chem_bridge_smoke PRIVATE chem_rdkit)
+  add_test(NAME chem_bridge_smoke COMMAND chem_bridge_smoke)
+
+  install(TARGETS chem_rdkit
+    RUNTIME DESTINATION lib
+    LIBRARY DESTINATION lib
+    ARCHIVE DESTINATION lib)
+  install(FILES include/chem_bridge.h DESTINATION include)
+  if(BONDSMITH_STRIP)
+    install(CODE "
+      set(_lib \"\${CMAKE_INSTALL_PREFIX}/lib/$<TARGET_FILE_NAME:chem_rdkit>\")
+      message(STATUS \"Stripping \${_lib}\")
+      execute_process(COMMAND \"${BONDSMITH_STRIP}\" ${_strip_args} \"\${_lib}\" RESULT_VARIABLE _rc)
+      if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR \"strip failed on \${_lib}\")
+      endif()")
+  endif()
+
+  set(_installed_library_name "$<TARGET_FILE_NAME:chem_rdkit>")
 endif()
 
 # Third-party notices shipped next to the binary.
@@ -127,6 +225,6 @@ if(DEFINED BOOST_LICENSE_DIR AND EXISTS "${BOOST_LICENSE_DIR}/LICENSE_1_0.txt")
   install(FILES "${BOOST_LICENSE_DIR}/LICENSE_1_0.txt" DESTINATION share/licenses/boost)
 endif()
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/BUILDINFO.json" CONTENT
-"{\"abi\":${BONDSMITH_CHEM_BRIDGE_ABI},\"library\":\"$<TARGET_FILE_NAME:chem_rdkit>\",\"system\":\"${CMAKE_SYSTEM_NAME}\",\"processor\":\"${CMAKE_SYSTEM_PROCESSOR}\",\"osx_architectures\":\"${CMAKE_OSX_ARCHITECTURES}\",\"osx_deployment_target\":\"${CMAKE_OSX_DEPLOYMENT_TARGET}\",\"compiler\":\"${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\",\"msvc_runtime\":\"MultiThreadedDLL\",\"components\":${_components_json}}
+"{\"abi\":${BONDSMITH_CHEM_BRIDGE_ABI},\"library\":\"${_installed_library_name}\",\"system\":\"${CMAKE_SYSTEM_NAME}\",\"processor\":\"${CMAKE_SYSTEM_PROCESSOR}\",\"osx_architectures\":\"${CMAKE_OSX_ARCHITECTURES}\",\"osx_deployment_target\":\"${CMAKE_OSX_DEPLOYMENT_TARGET}\",\"compiler\":\"${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\",\"msvc_runtime\":\"MultiThreadedDLL\",\"components\":${_components_json}}
 ")
 install(FILES "${CMAKE_BINARY_DIR}/BUILDINFO.json" DESTINATION .)

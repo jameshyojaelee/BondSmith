@@ -567,7 +567,9 @@ pub fn build_phenylacetaldehyde_scene(style: &JournalStyle) -> Result<SceneGraph
 #[must_use]
 pub fn discover_bmse000427_1h_dir() -> Option<PathBuf> {
     let candidate = EngineCore::discover_bmrb_samples_dir()?.join("bmse000427_1H");
-    if candidate.is_dir() && candidate.join("acqus").is_file() && candidate.join("fid").is_file() {
+    if spectra_io::path_is_file(&candidate.join("acqus"))
+        && spectra_io::path_is_file(&candidate.join("fid"))
+    {
         Some(candidate)
     } else {
         None

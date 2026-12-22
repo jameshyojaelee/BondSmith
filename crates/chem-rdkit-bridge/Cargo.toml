@@ -1,20 +1,26 @@
 [package]
 name = "chem-rdkit-bridge"
-description = "Lazy libloading bridge to the bundled libchem_rdkit (RDKit + CoordGen + InChI) with CIAAW/AME2020/CODATA 2022 mass math"
+description = "Lazy libloading bridge (desktop) and static XCFramework bridge (iOS) to bundled libchem_rdkit (RDKit + CoordGen + InChI) with CIAAW/AME2020/CODATA 2022 mass math"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-# No build.rs on purpose: the native library is loaded at run time, so `cargo check`
-# never touches CMake/RDKit and stays fast.
+# Desktop builds load libchem_rdkit at run time (zero build-time linking).
+# iOS builds only emit static link flags in build.rs when BONDSMITH_RDKIT_XCFRAMEWORK
+# or the `ios-static-rdkit` feature is enabled, so `cargo check` never touches CMake/RDKit.
+
+[features]
+ios-static-rdkit = []
 
 [dependencies]
-libloading = "0.8"     # ISC
 serde = { workspace = true }
 serde_json = "1"       # MIT OR Apache-2.0
 thiserror = { workspace = true }
+
+[target.'cfg(not(any(target_os = "ios", target_arch = "wasm32")))'.dependencies]
+libloading = "0.8"     # ISC
 
 [lints]
 workspace = true

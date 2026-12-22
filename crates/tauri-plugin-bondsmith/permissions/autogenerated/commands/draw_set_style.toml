@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-draw-set-style"
+description = "Enables the draw_set_style command without any pre-configured scope."
+commands.allow = ["draw_set_style"]
+
+[[permission]]
+identifier = "deny-draw-set-style"
+description = "Denies the draw_set_style command without any pre-configured scope."
+commands.deny = ["draw_set_style"]

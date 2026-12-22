@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-draw-refresh-properties"
+description = "Enables the draw_refresh_properties command without any pre-configured scope."
+commands.allow = ["draw_refresh_properties"]
+
+[[permission]]
+identifier = "deny-draw-refresh-properties"
+description = "Denies the draw_refresh_properties command without any pre-configured scope."
+commands.deny = ["draw_refresh_properties"]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-draw-get-scene-binary"
+description = "Enables the draw_get_scene_binary command without any pre-configured scope."
+commands.allow = ["draw_get_scene_binary"]
+
+[[permission]]
+identifier = "deny-draw-get-scene-binary"
+description = "Denies the draw_get_scene_binary command without any pre-configured scope."
+commands.deny = ["draw_get_scene_binary"]

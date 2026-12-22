@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-export-figure"
+description = "Enables the spectra_export_figure command without any pre-configured scope."
+commands.allow = ["spectra_export_figure"]
+
+[[permission]]
+identifier = "deny-spectra-export-figure"
+description = "Denies the spectra_export_figure command without any pre-configured scope."
+commands.deny = ["spectra_export_figure"]

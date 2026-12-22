@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-delete-multiplet"
+description = "Enables the spectra_delete_multiplet command without any pre-configured scope."
+commands.allow = ["spectra_delete_multiplet"]
+
+[[permission]]
+identifier = "deny-spectra-delete-multiplet"
+description = "Denies the spectra_delete_multiplet command without any pre-configured scope."
+commands.deny = ["spectra_delete_multiplet"]

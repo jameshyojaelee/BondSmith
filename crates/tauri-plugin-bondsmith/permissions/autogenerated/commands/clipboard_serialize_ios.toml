@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-clipboard-serialize-ios"
+description = "Enables the clipboard_serialize_ios command without any pre-configured scope."
+commands.allow = ["clipboard_serialize_ios"]
+
+[[permission]]
+identifier = "deny-clipboard-serialize-ios"
+description = "Denies the clipboard_serialize_ios command without any pre-configured scope."
+commands.deny = ["clipboard_serialize_ios"]

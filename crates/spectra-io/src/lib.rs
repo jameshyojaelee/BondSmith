@@ -14,6 +14,10 @@
 //! # Ok::<(), spectra_io::SpectraIoError>(())
 //! ```
 
+// Browser build: `std::fs` & co. resolve to the in-memory stand-in shared with `bondsmith-wasm`.
+#[cfg(target_arch = "wasm32")]
+extern crate bondsmith_memfs as std;
+
 pub mod bruker;
 pub mod csv_spectrum;
 pub mod dsp_table;
@@ -24,8 +28,8 @@ pub mod varian;
 pub use bruker::{
     AcquisitionParams, Bruker1D, BrukerReadOptions, ByteOrder, GroupDelaySource,
     NmrglueUnitConversion, ProcessedSpectrum, ProcessingParams, RawDigests, SampleType,
-    decode_samples, find_dir_case_insensitive, find_file_case_insensitive, resolve_group_delay,
-    resolve_pdata_dir, sha256_hex,
+    decode_samples, find_dir_case_insensitive, find_file_case_insensitive, path_exists, path_is_dir,
+    path_is_file, resolve_group_delay, resolve_pdata_dir, sha256_hex,
 };
 pub use dsp_table::{BRUKER_DSPFVS_TABLE, dspfvs_group_delay};
 pub use error::SpectraIoError;

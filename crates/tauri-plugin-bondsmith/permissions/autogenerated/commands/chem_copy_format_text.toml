@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-copy-format-text"
+description = "Enables the chem_copy_format_text command without any pre-configured scope."
+commands.allow = ["chem_copy_format_text"]
+
+[[permission]]
+identifier = "deny-chem-copy-format-text"
+description = "Denies the chem_copy_format_text command without any pre-configured scope."
+commands.deny = ["chem_copy_format_text"]

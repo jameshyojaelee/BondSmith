@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-draw-smart-paste"
+description = "Enables the draw_smart_paste command without any pre-configured scope."
+commands.allow = ["draw_smart_paste"]
+
+[[permission]]
+identifier = "deny-draw-smart-paste"
+description = "Denies the draw_smart_paste command without any pre-configured scope."
+commands.deny = ["draw_smart_paste"]

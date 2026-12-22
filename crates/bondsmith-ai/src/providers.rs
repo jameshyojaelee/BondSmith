@@ -5,16 +5,29 @@
 //! Zero BondSmith cloud proxy — all traffic flows directly from the user's machine to their
 //! chosen local CLI, local Ollama/LM Studio server, or personal API endpoint.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(not(target_os = "ios"))]
+use std::collections::BTreeSet;
+#[cfg(not(target_os = "ios"))]
 use std::ffi::OsString;
+#[cfg(not(target_os = "ios"))]
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::io::{BufRead, BufReader, Read as _};
+#[cfg(not(target_os = "ios"))]
+use std::io::Write as _;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(not(target_os = "ios"))]
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "ios"))]
+use std::sync::atomic::AtomicU64;
+#[cfg(not(target_os = "ios"))]
 use std::sync::mpsc;
+#[cfg(not(target_os = "ios"))]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,10 +36,13 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{AiSettings, ProviderKind, default_config_dir, non_empty_env, url_host_is};
+#[cfg(not(target_os = "ios"))]
+use crate::config::default_config_dir;
+use crate::config::{AiSettings, ProviderKind, non_empty_env, url_host_is};
 use crate::error::AiError;
 use crate::tools::{ToolContext, ToolEngine, ToolSpec, format_structure_warnings_summary};
 
+#[cfg(not(target_os = "ios"))]
 static NEXT_MCP_CFG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Hard execution deadline enforced on local subscription CLI subprocesses (`claude`, `codex`, `gemini`).
@@ -341,7 +357,7 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
     let cfg = settings.unwrap_or(&default_settings);
     let mut out = Vec::with_capacity(7);
 
-    // 1. Subscription CLIs
+    // 1. Subscription CLIs (desktop-only)
     for (kind, bin_default, override_path, desc) in [
         (
             ProviderKind::ClaudeCli,
@@ -362,16 +378,31 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
             "Google AI Pro/Ultra subscription",
         ),
     ] {
-        let found = find_executable(override_path.unwrap_or(bin_default));
+        #[cfg(not(target_os = "ios"))]
+        let (available, detail) = {
+            let found = find_executable(override_path.unwrap_or(bin_default));
+            (
+                found.is_some(),
+                match found {
+                    Some(p) => format!("{desc} ({})", p.display()),
+                    None => format!("`{bin_default}` not found on PATH"),
+                },
+            )
+        };
+        #[cfg(target_os = "ios")]
+        let (available, detail) = {
+            let _ = (bin_default, override_path, desc);
+            (
+                false,
+                "Subscription CLI providers are desktop-only (unavailable on iOS); use a direct API key or LAN Ollama provider".to_owned(),
+            )
+        };
         out.push(DetectedProvider {
             kind,
             name: kind.display_name().to_owned(),
-            available: found.is_some(),
+            available,
             mode: "subscription_cli".to_owned(),
-            detail: match found {
-                Some(p) => format!("{desc} ({})", p.display()),
-                None => format!("`{bin_default}` not found on PATH"),
-            },
+            detail,
             models: Vec::new(),
         });
     }
@@ -479,45 +510,53 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
 /// still discover Homebrew, Volta, Bun, Cargo, npm-global, `~/.local/bin`, and newest NVM Node.
 #[must_use]
 pub fn augmented_path_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
-            dirs.push(p);
-        }
-    };
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            push_unique(dir);
-        }
-    }
-
-    push_unique(PathBuf::from("/opt/homebrew/bin"));
-    push_unique(PathBuf::from("/usr/local/bin"));
-
-    if let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    #[cfg(target_os = "ios")]
     {
-        for rel in [
-            ".local/bin",
-            ".volta/bin",
-            ".bun/bin",
-            ".cargo/bin",
-            ".npm-global/bin",
-        ] {
-            push_unique(home.join(rel));
-        }
-
-        if let Some(newest_nvm_bin) = find_newest_nvm_node_bin(&home) {
-            push_unique(newest_nvm_bin);
-        }
+        Vec::new()
     }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut push_unique = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+                dirs.push(p);
+            }
+        };
 
-    dirs
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                push_unique(dir);
+            }
+        }
+
+        push_unique(PathBuf::from("/opt/homebrew/bin"));
+        push_unique(PathBuf::from("/usr/local/bin"));
+
+        if let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        {
+            for rel in [
+                ".local/bin",
+                ".volta/bin",
+                ".bun/bin",
+                ".cargo/bin",
+                ".npm-global/bin",
+            ] {
+                push_unique(home.join(rel));
+            }
+
+            if let Some(newest_nvm_bin) = find_newest_nvm_node_bin(&home) {
+                push_unique(newest_nvm_bin);
+            }
+        }
+
+        dirs
+    }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn find_newest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
     let versions_dir = home.join(".nvm").join("versions").join("node");
     let entries = fs::read_dir(&versions_dir).ok()?;
@@ -544,12 +583,14 @@ fn find_newest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
     candidates.into_iter().next().map(|(_, _, bin)| bin)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn augmented_path_env() -> OsString {
     let dirs = augmented_path_dirs();
     std::env::join_paths(&dirs)
         .unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
 }
 
+#[cfg(not(target_os = "ios"))]
 fn is_executable_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -567,6 +608,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn find_executable_in_dirs(name_or_path: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     let trimmed = name_or_path.trim();
     if trimmed.is_empty() {
@@ -595,10 +637,18 @@ pub(crate) fn find_executable_in_dirs(name_or_path: &str, dirs: &[PathBuf]) -> O
 }
 
 /// Resolves an executable by explicit path or across [`augmented_path_dirs`], verifying Unix
-/// execute permissions (`mode & 0o111 != 0`).
+/// execute permissions (`mode & 0o111 != 0`). Always returns `None` on iOS.
 #[must_use]
 pub fn find_executable(name_or_path: &str) -> Option<PathBuf> {
-    find_executable_in_dirs(name_or_path, &augmented_path_dirs())
+    #[cfg(target_os = "ios")]
+    {
+        let _ = name_or_path;
+        None
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        find_executable_in_dirs(name_or_path, &augmented_path_dirs())
+    }
 }
 
 fn probe_ollama_models(base_url: &str, timeout: Duration) -> Option<Vec<String>> {
@@ -1671,6 +1721,7 @@ impl AiClient {
         }
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn run_cli_multi_turn<F>(
         &self,
         provider: ProviderKind,
@@ -1747,83 +1798,91 @@ impl AiClient {
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
-        reject_cli_vision_images("claude_cli", messages)?;
-        let plain: Vec<ChatMessage> = messages
-            .iter()
-            .map(|m| ChatMessage {
-                role: m.role,
-                content: m.content.clone(),
-            })
-            .collect();
-        let messages = plain.as_slice();
-        let bin_raw = settings.claude_cli_path.as_deref().unwrap_or("claude");
-        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
-        let path_env = augmented_path_env();
-        let work_dir = ensure_cli_working_dir()?;
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (settings, messages, ctx, max_rounds);
+            return Err(cli_desktop_only_error("claude_cli"));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            reject_cli_vision_images("claude_cli", messages)?;
+            let plain: Vec<ChatMessage> = messages
+                .iter()
+                .map(|m| ChatMessage {
+                    role: m.role,
+                    content: m.content.clone(),
+                })
+                .collect();
+            let messages = plain.as_slice();
+            let bin_raw = settings.claude_cli_path.as_deref().unwrap_or("claude");
+            let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+            let path_env = augmented_path_env();
+            let work_dir = ensure_cli_working_dir()?;
 
-        // ALWAYS wire `--strict-mcp-config --mcp-config <temp_file>` (`0600` RAII file) even
-        // when `mcp_binary_path` is `None` (`{"mcpServers":{}}`) so ambient `.mcp.json` or
-        // `~/.claude.json` MCP servers can never be triggered.
-        let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
+            // ALWAYS wire `--strict-mcp-config --mcp-config <temp_file>` (`0600` RAII file) even
+            // when `mcp_binary_path` is `None` (`{"mcpServers":{}}`) so ambient `.mcp.json` or
+            // `~/.claude.json` MCP servers can never be triggered.
+            let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
 
-        let configured_model = normalize_claude_cli_model(settings.claude_cli_model.as_deref());
-        let reported_model = configured_model.unwrap_or("claude-subscription").to_owned();
-        let mut effective_model: Option<String> = configured_model.map(ToOwned::to_owned);
+            let configured_model = normalize_claude_cli_model(settings.claude_cli_model.as_deref());
+            let reported_model = configured_model.unwrap_or("claude-subscription").to_owned();
+            let mut effective_model: Option<String> = configured_model.map(ToOwned::to_owned);
 
-        self.run_cli_multi_turn(
-            ProviderKind::ClaudeCli,
-            &reported_model,
-            messages,
-            ctx,
-            max_rounds,
-            |prompt| {
-                let cmd = build_claude_cli_command(
-                    &bin,
-                    &path_env,
-                    &work_dir,
-                    prompt,
-                    effective_model.as_deref(),
-                    &temp_mcp_guard,
-                );
-                let mut output =
-                    run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "claude_cli")?;
-                if let Some((err_msg, is_model_404)) = parse_claude_cli_error(&output) {
-                    // If the user's `~/.claude` default model is unavailable (e.g. stale preview
-                    // model returning 404 not_found_error) and no explicit override was set,
-                    // retry once with the stable `sonnet` alias and remember it for subsequent
-                    // multi-turn rounds.
-                    if is_model_404 && effective_model.is_none() {
-                        let retry_cmd = build_claude_cli_command(
-                            &bin,
-                            &path_env,
-                            &work_dir,
-                            prompt,
-                            Some("sonnet"),
-                            &temp_mcp_guard,
-                        );
-                        output = run_command_with_timeout(
-                            retry_cmd,
-                            None,
-                            CLI_SUBPROCESS_TIMEOUT,
-                            "claude_cli",
-                        )?;
-                        if let Some((retry_err, _)) = parse_claude_cli_error(&output) {
+            self.run_cli_multi_turn(
+                ProviderKind::ClaudeCli,
+                &reported_model,
+                messages,
+                ctx,
+                max_rounds,
+                |prompt| {
+                    let cmd = build_claude_cli_command(
+                        &bin,
+                        &path_env,
+                        &work_dir,
+                        prompt,
+                        effective_model.as_deref(),
+                        &temp_mcp_guard,
+                    );
+                    let mut output =
+                        run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "claude_cli")?;
+                    if let Some((err_msg, is_model_404)) = parse_claude_cli_error(&output) {
+                        // If the user's `~/.claude` default model is unavailable (e.g. stale preview
+                        // model returning 404 not_found_error) and no explicit override was set,
+                        // retry once with the stable `sonnet` alias and remember it for subsequent
+                        // multi-turn rounds.
+                        if is_model_404 && effective_model.is_none() {
+                            let retry_cmd = build_claude_cli_command(
+                                &bin,
+                                &path_env,
+                                &work_dir,
+                                prompt,
+                                Some("sonnet"),
+                                &temp_mcp_guard,
+                            );
+                            output = run_command_with_timeout(
+                                retry_cmd,
+                                None,
+                                CLI_SUBPROCESS_TIMEOUT,
+                                "claude_cli",
+                            )?;
+                            if let Some((retry_err, _)) = parse_claude_cli_error(&output) {
+                                return Err(AiError::Provider {
+                                    provider: "claude_cli".to_owned(),
+                                    message: retry_err,
+                                });
+                            }
+                            effective_model = Some("sonnet".to_owned());
+                        } else {
                             return Err(AiError::Provider {
                                 provider: "claude_cli".to_owned(),
-                                message: retry_err,
+                                message: err_msg,
                             });
                         }
-                        effective_model = Some("sonnet".to_owned());
-                    } else {
-                        return Err(AiError::Provider {
-                            provider: "claude_cli".to_owned(),
-                            message: err_msg,
-                        });
                     }
-                }
-                Ok(extract_claude_cli_result(&output.stdout))
-            },
-        )
+                    Ok(extract_claude_cli_result(&output.stdout))
+                },
+            )
+        }
     }
 
     fn chat_codex_cli(
@@ -1833,54 +1892,62 @@ impl AiClient {
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
-        reject_cli_vision_images("codex_cli", messages)?;
-        let plain: Vec<ChatMessage> = messages
-            .iter()
-            .map(|m| ChatMessage {
-                role: m.role,
-                content: m.content.clone(),
-            })
-            .collect();
-        let messages = plain.as_slice();
-        let bin_raw = settings.codex_cli_path.as_deref().unwrap_or("codex");
-        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
-        let path_env = augmented_path_env();
-        let work_dir = ensure_cli_working_dir()?;
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (settings, messages, ctx, max_rounds);
+            return Err(cli_desktop_only_error("codex_cli"));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            reject_cli_vision_images("codex_cli", messages)?;
+            let plain: Vec<ChatMessage> = messages
+                .iter()
+                .map(|m| ChatMessage {
+                    role: m.role,
+                    content: m.content.clone(),
+                })
+                .collect();
+            let messages = plain.as_slice();
+            let bin_raw = settings.codex_cli_path.as_deref().unwrap_or("codex");
+            let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+            let path_env = augmented_path_env();
+            let work_dir = ensure_cli_working_dir()?;
 
-        self.run_cli_multi_turn(
-            ProviderKind::CodexCli,
-            "codex-subscription",
-            messages,
-            ctx,
-            max_rounds,
-            |prompt| {
-                let mut cmd = Command::new(&bin);
-                cmd.current_dir(&work_dir).env("PATH", &path_env).args([
-                    "exec",
-                    "--json",
-                    "--skip-git-repo-check",
-                    "--ephemeral",
-                    "-s",
-                    "read-only",
-                    "-",
-                ]);
-                let output = run_command_with_timeout(
-                    cmd,
-                    Some(prompt.as_bytes()),
-                    CLI_SUBPROCESS_TIMEOUT,
-                    "codex_cli",
-                )?;
-                if !output.status.success() {
-                    return Err(AiError::Provider {
-                        provider: "codex_cli".to_owned(),
-                        message: format_cli_error(&output),
-                    });
-                }
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                Ok(extract_codex_jsonl_text(&stdout)
-                    .unwrap_or_else(|| stdout.trim().to_owned()))
-            },
-        )
+            self.run_cli_multi_turn(
+                ProviderKind::CodexCli,
+                "codex-subscription",
+                messages,
+                ctx,
+                max_rounds,
+                |prompt| {
+                    let mut cmd = Command::new(&bin);
+                    cmd.current_dir(&work_dir).env("PATH", &path_env).args([
+                        "exec",
+                        "--json",
+                        "--skip-git-repo-check",
+                        "--ephemeral",
+                        "-s",
+                        "read-only",
+                        "-",
+                    ]);
+                    let output = run_command_with_timeout(
+                        cmd,
+                        Some(prompt.as_bytes()),
+                        CLI_SUBPROCESS_TIMEOUT,
+                        "codex_cli",
+                    )?;
+                    if !output.status.success() {
+                        return Err(AiError::Provider {
+                            provider: "codex_cli".to_owned(),
+                            message: format_cli_error(&output),
+                        });
+                    }
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    Ok(extract_codex_jsonl_text(&stdout)
+                        .unwrap_or_else(|| stdout.trim().to_owned()))
+                },
+            )
+        }
     }
 
     fn chat_gemini_cli(
@@ -1890,42 +1957,50 @@ impl AiClient {
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
-        reject_cli_vision_images("gemini_cli", messages)?;
-        let plain: Vec<ChatMessage> = messages
-            .iter()
-            .map(|m| ChatMessage {
-                role: m.role,
-                content: m.content.clone(),
-            })
-            .collect();
-        let messages = plain.as_slice();
-        let bin_raw = settings.gemini_cli_path.as_deref().unwrap_or("gemini");
-        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
-        let path_env = augmented_path_env();
-        let work_dir = ensure_cli_working_dir()?;
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (settings, messages, ctx, max_rounds);
+            return Err(cli_desktop_only_error("gemini_cli"));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            reject_cli_vision_images("gemini_cli", messages)?;
+            let plain: Vec<ChatMessage> = messages
+                .iter()
+                .map(|m| ChatMessage {
+                    role: m.role,
+                    content: m.content.clone(),
+                })
+                .collect();
+            let messages = plain.as_slice();
+            let bin_raw = settings.gemini_cli_path.as_deref().unwrap_or("gemini");
+            let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+            let path_env = augmented_path_env();
+            let work_dir = ensure_cli_working_dir()?;
 
-        self.run_cli_multi_turn(
-            ProviderKind::GeminiCli,
-            "gemini-subscription",
-            messages,
-            ctx,
-            max_rounds,
-            |prompt| {
-                let mut cmd = Command::new(&bin);
-                cmd.current_dir(&work_dir)
-                    .env("PATH", &path_env)
-                    .args(["--approval-mode", "plan", "-p", prompt]);
-                let output =
-                    run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "gemini_cli")?;
-                if !output.status.success() {
-                    return Err(AiError::Provider {
-                        provider: "gemini_cli".to_owned(),
-                        message: format_cli_error(&output),
-                    });
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            },
-        )
+            self.run_cli_multi_turn(
+                ProviderKind::GeminiCli,
+                "gemini-subscription",
+                messages,
+                ctx,
+                max_rounds,
+                |prompt| {
+                    let mut cmd = Command::new(&bin);
+                    cmd.current_dir(&work_dir)
+                        .env("PATH", &path_env)
+                        .args(["--approval-mode", "plan", "-p", prompt]);
+                    let output =
+                        run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "gemini_cli")?;
+                    if !output.status.success() {
+                        return Err(AiError::Provider {
+                            provider: "gemini_cli".to_owned(),
+                            message: format_cli_error(&output),
+                        });
+                    }
+                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                },
+            )
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2988,6 +3063,7 @@ impl AiClient {
         Err(AiError::MaxToolRoundsExceeded(max_rounds))
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[allow(clippy::too_many_arguments)]
     fn run_cli_multi_turn_stream<F, E>(
         &self,
@@ -3091,87 +3167,95 @@ impl AiClient {
     where
         F: FnMut(StreamEvent) + Send,
     {
-        reject_cli_vision_images("claude_cli", messages)?;
-        let bin_raw = settings.claude_cli_path.as_deref().unwrap_or("claude");
-        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
-        let path_env = augmented_path_env();
-        let work_dir = ensure_cli_working_dir()?;
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (settings, messages, ctx, max_rounds, cancel, on_event);
+            return Err(cli_desktop_only_error("claude_cli"));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            reject_cli_vision_images("claude_cli", messages)?;
+            let bin_raw = settings.claude_cli_path.as_deref().unwrap_or("claude");
+            let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+            let path_env = augmented_path_env();
+            let work_dir = ensure_cli_working_dir()?;
 
-        let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
+            let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
 
-        let configured_model = normalize_claude_cli_model(settings.claude_cli_model.as_deref());
-        let reported_model = configured_model.unwrap_or("claude-subscription").to_owned();
-        let mut effective_model: Option<String> = configured_model.map(ToOwned::to_owned);
+            let configured_model = normalize_claude_cli_model(settings.claude_cli_model.as_deref());
+            let reported_model = configured_model.unwrap_or("claude-subscription").to_owned();
+            let mut effective_model: Option<String> = configured_model.map(ToOwned::to_owned);
 
-        self.run_cli_multi_turn_stream(
-            ProviderKind::ClaudeCli,
-            &reported_model,
-            messages,
-            ctx,
-            max_rounds,
-            cancel,
-            on_event,
-            |prompt, emit| {
-                // Buffer stdout until the process finishes (since `--output-format json` emits a
-                // single JSON document anyway) so pretty-printed multi-line JSON or raw
-                // ```bondsmith_tool blocks never leak into `StreamEvent::Delta`, while still
-                // honoring immediate cancellation via `run_command_streaming_with_cancel`.
-                let cmd = build_claude_cli_command(
-                    &bin,
-                    &path_env,
-                    &work_dir,
-                    prompt,
-                    effective_model.as_deref(),
-                    &temp_mcp_guard,
-                );
-                let mut output = run_command_streaming_with_cancel(
-                    cmd,
-                    None,
-                    CLI_SUBPROCESS_TIMEOUT,
-                    "claude_cli",
-                    cancel,
-                    |_| {},
-                )?;
-                if let Some((err_msg, is_model_404)) = parse_claude_cli_error(&output) {
-                    if is_model_404 && effective_model.is_none() {
-                        let retry_cmd = build_claude_cli_command(
-                            &bin,
-                            &path_env,
-                            &work_dir,
-                            prompt,
-                            Some("sonnet"),
-                            &temp_mcp_guard,
-                        );
-                        output = run_command_streaming_with_cancel(
-                            retry_cmd,
-                            None,
-                            CLI_SUBPROCESS_TIMEOUT,
-                            "claude_cli",
-                            cancel,
-                            |_| {},
-                        )?;
-                        if let Some((retry_err, _)) = parse_claude_cli_error(&output) {
+            self.run_cli_multi_turn_stream(
+                ProviderKind::ClaudeCli,
+                &reported_model,
+                messages,
+                ctx,
+                max_rounds,
+                cancel,
+                on_event,
+                |prompt, emit| {
+                    // Buffer stdout until the process finishes (since `--output-format json` emits a
+                    // single JSON document anyway) so pretty-printed multi-line JSON or raw
+                    // ```bondsmith_tool blocks never leak into `StreamEvent::Delta`, while still
+                    // honoring immediate cancellation via `run_command_streaming_with_cancel`.
+                    let cmd = build_claude_cli_command(
+                        &bin,
+                        &path_env,
+                        &work_dir,
+                        prompt,
+                        effective_model.as_deref(),
+                        &temp_mcp_guard,
+                    );
+                    let mut output = run_command_streaming_with_cancel(
+                        cmd,
+                        None,
+                        CLI_SUBPROCESS_TIMEOUT,
+                        "claude_cli",
+                        cancel,
+                        |_| {},
+                    )?;
+                    if let Some((err_msg, is_model_404)) = parse_claude_cli_error(&output) {
+                        if is_model_404 && effective_model.is_none() {
+                            let retry_cmd = build_claude_cli_command(
+                                &bin,
+                                &path_env,
+                                &work_dir,
+                                prompt,
+                                Some("sonnet"),
+                                &temp_mcp_guard,
+                            );
+                            output = run_command_streaming_with_cancel(
+                                retry_cmd,
+                                None,
+                                CLI_SUBPROCESS_TIMEOUT,
+                                "claude_cli",
+                                cancel,
+                                |_| {},
+                            )?;
+                            if let Some((retry_err, _)) = parse_claude_cli_error(&output) {
+                                return Err(AiError::Provider {
+                                    provider: "claude_cli".to_owned(),
+                                    message: retry_err,
+                                });
+                            }
+                            effective_model = Some("sonnet".to_owned());
+                        } else {
                             return Err(AiError::Provider {
                                 provider: "claude_cli".to_owned(),
-                                message: retry_err,
+                                message: err_msg,
                             });
                         }
-                        effective_model = Some("sonnet".to_owned());
-                    } else {
-                        return Err(AiError::Provider {
-                            provider: "claude_cli".to_owned(),
-                            message: err_msg,
-                        });
                     }
-                }
-                let raw_text = extract_claude_cli_result(&output.stdout);
-                let visible = strip_bondsmith_tool_blocks(&raw_text);
-                if !visible.is_empty() {
-                    emit(StreamEvent::Delta { text: visible });
-                }
-                Ok(raw_text)
-            },
-        )
+                    let raw_text = extract_claude_cli_result(&output.stdout);
+                    let visible = strip_bondsmith_tool_blocks(&raw_text);
+                    if !visible.is_empty() {
+                        emit(StreamEvent::Delta { text: visible });
+                    }
+                    Ok(raw_text)
+                },
+            )
+        }
     }
 
     fn chat_codex_cli_stream<F>(
@@ -3186,67 +3270,75 @@ impl AiClient {
     where
         F: FnMut(StreamEvent) + Send,
     {
-        reject_cli_vision_images("codex_cli", messages)?;
-        let bin_raw = settings.codex_cli_path.as_deref().unwrap_or("codex");
-        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
-        let path_env = augmented_path_env();
-        let work_dir = ensure_cli_working_dir()?;
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (settings, messages, ctx, max_rounds, cancel, on_event);
+            return Err(cli_desktop_only_error("codex_cli"));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            reject_cli_vision_images("codex_cli", messages)?;
+            let bin_raw = settings.codex_cli_path.as_deref().unwrap_or("codex");
+            let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+            let path_env = augmented_path_env();
+            let work_dir = ensure_cli_working_dir()?;
 
-        self.run_cli_multi_turn_stream(
-            ProviderKind::CodexCli,
-            "codex-subscription",
-            messages,
-            ctx,
-            max_rounds,
-            cancel,
-            on_event,
-            |prompt, emit| {
-                let mut cmd = Command::new(&bin);
-                cmd.current_dir(&work_dir).env("PATH", &path_env).args([
-                    "exec",
-                    "--json",
-                    "--skip-git-repo-check",
-                    "--ephemeral",
-                    "-s",
-                    "read-only",
-                    "-",
-                ]);
-                let mut last_emitted = String::new();
-                let output = run_command_streaming_with_cancel(
-                    cmd,
-                    Some(prompt.as_bytes()),
-                    CLI_SUBPROCESS_TIMEOUT,
-                    "codex_cli",
-                    cancel,
-                    |line| {
-                        if let Some(t) = extract_codex_jsonl_text(line)
-                            && !t.is_empty()
-                        {
-                            if let Some(suffix) = t.strip_prefix(last_emitted.as_str()) {
-                                if !suffix.is_empty() {
-                                    emit(StreamEvent::Delta {
-                                        text: suffix.to_owned(),
-                                    });
+            self.run_cli_multi_turn_stream(
+                ProviderKind::CodexCli,
+                "codex-subscription",
+                messages,
+                ctx,
+                max_rounds,
+                cancel,
+                on_event,
+                |prompt, emit| {
+                    let mut cmd = Command::new(&bin);
+                    cmd.current_dir(&work_dir).env("PATH", &path_env).args([
+                        "exec",
+                        "--json",
+                        "--skip-git-repo-check",
+                        "--ephemeral",
+                        "-s",
+                        "read-only",
+                        "-",
+                    ]);
+                    let mut last_emitted = String::new();
+                    let output = run_command_streaming_with_cancel(
+                        cmd,
+                        Some(prompt.as_bytes()),
+                        CLI_SUBPROCESS_TIMEOUT,
+                        "codex_cli",
+                        cancel,
+                        |line| {
+                            if let Some(t) = extract_codex_jsonl_text(line)
+                                && !t.is_empty()
+                            {
+                                if let Some(suffix) = t.strip_prefix(last_emitted.as_str()) {
+                                    if !suffix.is_empty() {
+                                        emit(StreamEvent::Delta {
+                                            text: suffix.to_owned(),
+                                        });
+                                        last_emitted = t;
+                                    }
+                                } else if !last_emitted.starts_with(t.as_str()) {
+                                    emit(StreamEvent::Delta { text: t.clone() });
                                     last_emitted = t;
                                 }
-                            } else if !last_emitted.starts_with(t.as_str()) {
-                                emit(StreamEvent::Delta { text: t.clone() });
-                                last_emitted = t;
                             }
-                        }
-                    },
-                )?;
-                if !output.status.success() {
-                    return Err(AiError::Provider {
-                        provider: "codex_cli".to_owned(),
-                        message: format_cli_error(&output),
-                    });
-                }
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                Ok(extract_codex_jsonl_text(&stdout)
-                    .unwrap_or_else(|| stdout.trim().to_owned()))
-            },
-        )
+                        },
+                    )?;
+                    if !output.status.success() {
+                        return Err(AiError::Provider {
+                            provider: "codex_cli".to_owned(),
+                            message: format_cli_error(&output),
+                        });
+                    }
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    Ok(extract_codex_jsonl_text(&stdout)
+                        .unwrap_or_else(|| stdout.trim().to_owned()))
+                },
+            )
+        }
     }
 
     fn chat_gemini_cli_stream<F>(
@@ -3261,48 +3353,56 @@ impl AiClient {
     where
         F: FnMut(StreamEvent) + Send,
     {
-        reject_cli_vision_images("gemini_cli", messages)?;
-        let bin_raw = settings.gemini_cli_path.as_deref().unwrap_or("gemini");
-        let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
-        let path_env = augmented_path_env();
-        let work_dir = ensure_cli_working_dir()?;
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (settings, messages, ctx, max_rounds, cancel, on_event);
+            return Err(cli_desktop_only_error("gemini_cli"));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            reject_cli_vision_images("gemini_cli", messages)?;
+            let bin_raw = settings.gemini_cli_path.as_deref().unwrap_or("gemini");
+            let bin = find_executable(bin_raw).unwrap_or_else(|| PathBuf::from(bin_raw));
+            let path_env = augmented_path_env();
+            let work_dir = ensure_cli_working_dir()?;
 
-        self.run_cli_multi_turn_stream(
-            ProviderKind::GeminiCli,
-            "gemini-subscription",
-            messages,
-            ctx,
-            max_rounds,
-            cancel,
-            on_event,
-            |prompt, emit| {
-                let mut cmd = Command::new(&bin);
-                cmd.current_dir(&work_dir)
-                    .env("PATH", &path_env)
-                    .args(["--approval-mode", "plan", "-p", prompt]);
-                let output = run_command_streaming_with_cancel(
-                    cmd,
-                    None,
-                    CLI_SUBPROCESS_TIMEOUT,
-                    "gemini_cli",
-                    cancel,
-                    |line| {
-                        if !line.is_empty() {
-                            emit(StreamEvent::Delta {
-                                text: line.to_owned(),
-                            });
-                        }
-                    },
-                )?;
-                if !output.status.success() {
-                    return Err(AiError::Provider {
-                        provider: "gemini_cli".to_owned(),
-                        message: format_cli_error(&output),
-                    });
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            },
-        )
+            self.run_cli_multi_turn_stream(
+                ProviderKind::GeminiCli,
+                "gemini-subscription",
+                messages,
+                ctx,
+                max_rounds,
+                cancel,
+                on_event,
+                |prompt, emit| {
+                    let mut cmd = Command::new(&bin);
+                    cmd.current_dir(&work_dir)
+                        .env("PATH", &path_env)
+                        .args(["--approval-mode", "plan", "-p", prompt]);
+                    let output = run_command_streaming_with_cancel(
+                        cmd,
+                        None,
+                        CLI_SUBPROCESS_TIMEOUT,
+                        "gemini_cli",
+                        cancel,
+                        |line| {
+                            if !line.is_empty() {
+                                emit(StreamEvent::Delta {
+                                    text: line.to_owned(),
+                                });
+                            }
+                        },
+                    )?;
+                    if !output.status.success() {
+                        return Err(AiError::Provider {
+                            provider: "gemini_cli".to_owned(),
+                            message: format_cli_error(&output),
+                        });
+                    }
+                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                },
+            )
+        }
     }
 
     fn run_tool_and_record(
@@ -3377,12 +3477,22 @@ struct CliToolBlockOutcome {
     mutated_scene: Option<SceneGraph>,
 }
 
+#[cfg(target_os = "ios")]
+fn cli_desktop_only_error(provider: &str) -> AiError {
+    AiError::Provider {
+        provider: provider.to_owned(),
+        message: "Subscription CLI providers are desktop-only and unavailable on iOS; configure a direct API key (Anthropic, OpenAI, Gemini) or Ollama provider instead.".to_owned(),
+    }
+}
+
 /// RAII temporary `--mcp-config` file created exclusively (`O_CREAT | O_EXCL`, `0600`) inside
 /// BondSmith's private config dir so concurrent calls never collide or leave stray files.
+#[cfg(not(target_os = "ios"))]
 struct TempMcpConfigFile {
     path: PathBuf,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl TempMcpConfigFile {
     fn create_private(bytes: &[u8]) -> Result<Self, AiError> {
         let dir = default_config_dir();
@@ -3412,6 +3522,7 @@ impl TempMcpConfigFile {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl Drop for TempMcpConfigFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -3468,6 +3579,7 @@ fn append_tool_outputs_to_text(cleaned: &str, outputs: &[(String, String, bool)]
     out
 }
 
+#[cfg(not(target_os = "ios"))]
 fn format_cli_error(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if !stderr.is_empty() {
@@ -3480,6 +3592,7 @@ fn format_cli_error(output: &Output) -> String {
     format!("process exited with status {}", output.status)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn normalize_claude_cli_model(raw: Option<&str>) -> Option<&str> {
     let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
     if trimmed.eq_ignore_ascii_case("claude-subscription")
@@ -3491,12 +3604,14 @@ fn normalize_claude_cli_model(raw: Option<&str>) -> Option<&str> {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn ensure_cli_working_dir() -> Result<PathBuf, AiError> {
     let dir = default_config_dir();
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn create_claude_mcp_config_file(settings: &AiSettings) -> Result<TempMcpConfigFile, AiError> {
     let cfg_json = match settings
         .mcp_binary_path
@@ -3518,6 +3633,7 @@ fn create_claude_mcp_config_file(settings: &AiSettings) -> Result<TempMcpConfigF
     TempMcpConfigFile::create_private(&bytes)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn strip_bondsmith_tool_blocks(raw_text: &str) -> String {
     let mut kept_lines: Vec<&str> = Vec::new();
     let mut in_tool_block = false;
@@ -3556,6 +3672,7 @@ fn strip_bondsmith_tool_blocks(raw_text: &str) -> String {
     cleaned.trim().to_owned()
 }
 
+#[cfg(not(target_os = "ios"))]
 fn build_claude_cli_command(
     bin: &Path,
     path_env: &std::ffi::OsStr,
@@ -3585,6 +3702,7 @@ fn build_claude_cli_command(
 
 /// Parses a `claude --output-format json` result and detects both non-zero exit codes
 /// and JSON-level `"is_error": true` responses (returning `(clean_message, is_model_404)`).
+#[cfg(not(target_os = "ios"))]
 fn parse_claude_cli_error(output: &Output) -> Option<(String, bool)> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
@@ -3627,6 +3745,7 @@ fn parse_claude_cli_error(output: &Output) -> Option<(String, bool)> {
     None
 }
 
+#[cfg(not(target_os = "ios"))]
 fn extract_claude_cli_result(stdout_bytes: &[u8]) -> String {
     let stdout = String::from_utf8_lossy(stdout_bytes);
     serde_json::from_str::<Value>(stdout.trim())
@@ -3642,6 +3761,7 @@ fn extract_claude_cli_result(stdout_bytes: &[u8]) -> String {
 
 /// Runs a CLI subprocess with a strict wall-clock timeout while draining stdout, stderr,
 /// and optional stdin on background threads to prevent pipe-buffer deadlocks.
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     stdin_bytes: Option<&[u8]>,
@@ -4171,66 +4291,86 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
 
     match settings.active_provider {
         ProviderKind::ClaudeCli | ProviderKind::CodexCli | ProviderKind::GeminiCli => {
-            let (default_bin, override_bin, provider_tag) = match settings.active_provider {
-                ProviderKind::ClaudeCli => ("claude", settings.claude_cli_path.as_deref(), "claude_cli"),
-                ProviderKind::CodexCli => ("codex", settings.codex_cli_path.as_deref(), "codex_cli"),
-                ProviderKind::GeminiCli => ("gemini", settings.gemini_cli_path.as_deref(), "gemini_cli"),
-                _ => unreachable!(),
-            };
-            let bin_query = override_bin.unwrap_or(default_bin);
-            let Some(bin) = find_executable(bin_query) else {
-                return ConnectionTestResult {
+            #[cfg(target_os = "ios")]
+            {
+                ConnectionTestResult {
                     ok: false,
                     latency_ms: elapsed_ms(started),
-                    summary: format!("CLI executable `{bin_query}` not found on PATH"),
+                    summary: format!(
+                        "{} is desktop-only and unavailable on iOS; use a direct API key or Ollama provider instead.",
+                        settings.active_provider.display_name()
+                    ),
                     detected_version: None,
                     models: Vec::new(),
-                };
-            };
-            let mut cmd = Command::new(&bin);
-            if let Ok(work_dir) = ensure_cli_working_dir() {
-                cmd.current_dir(work_dir);
+                }
             }
-            cmd.env("PATH", augmented_path_env()).arg("--version");
-            match run_command_with_timeout(cmd, None, Duration::from_secs(5), provider_tag) {
-                Ok(out) if out.status.success() => {
-                    let combined = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    let ver = combined
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .map(ToOwned::to_owned);
-                    let models = list_models(settings).unwrap_or_default();
-                    ConnectionTestResult {
-                        ok: true,
+            #[cfg(not(target_os = "ios"))]
+            {
+                let (default_bin, override_bin, provider_tag) = match settings.active_provider {
+                    ProviderKind::ClaudeCli => ("claude", settings.claude_cli_path.as_deref(), "claude_cli"),
+                    ProviderKind::CodexCli => ("codex", settings.codex_cli_path.as_deref(), "codex_cli"),
+                    ProviderKind::GeminiCli => ("gemini", settings.gemini_cli_path.as_deref(), "gemini_cli"),
+                    _ => unreachable!(),
+                };
+                let bin_query = override_bin.unwrap_or(default_bin);
+                let Some(bin) = find_executable(bin_query) else {
+                    return ConnectionTestResult {
+                        ok: false,
+                        latency_ms: elapsed_ms(started),
+                        summary: format!("CLI executable `{bin_query}` not found on PATH"),
+                        detected_version: None,
+                        models: Vec::new(),
+                    };
+                };
+                let mut cmd = Command::new(&bin);
+                if let Ok(work_dir) = ensure_cli_working_dir() {
+                    cmd.current_dir(work_dir);
+                }
+                cmd.env("PATH", augmented_path_env()).arg("--version");
+                match run_command_with_timeout(cmd, None, Duration::from_secs(5), provider_tag) {
+                    Ok(out) if out.status.success() => {
+                        let combined = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        let ver = combined
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(ToOwned::to_owned);
+                        let models = list_models(settings).unwrap_or_default();
+                        ConnectionTestResult {
+                            ok: true,
+                            latency_ms: elapsed_ms(started),
+                            summary: format!(
+                                "{} reachable ({})",
+                                settings.active_provider.display_name(),
+                                ver.as_deref().unwrap_or("version unknown")
+                            ),
+                            detected_version: ver,
+                            models,
+                        }
+                    }
+                    Ok(out) => ConnectionTestResult {
+                        ok: false,
                         latency_ms: elapsed_ms(started),
                         summary: format!(
-                            "{} reachable ({})",
-                            settings.active_provider.display_name(),
-                            ver.as_deref().unwrap_or("version unknown")
+                            "`{}` --version failed: {}",
+                            bin.display(),
+                            format_cli_error(&out)
                         ),
-                        detected_version: ver,
-                        models,
-                    }
+                        detected_version: None,
+                        models: Vec::new(),
+                    },
+                    Err(e) => ConnectionTestResult {
+                        ok: false,
+                        latency_ms: elapsed_ms(started),
+                        summary: e.to_string(),
+                        detected_version: None,
+                        models: Vec::new(),
+                    },
                 }
-                Ok(out) => ConnectionTestResult {
-                    ok: false,
-                    latency_ms: elapsed_ms(started),
-                    summary: format!("`{}` --version failed: {}", bin.display(), format_cli_error(&out)),
-                    detected_version: None,
-                    models: Vec::new(),
-                },
-                Err(e) => ConnectionTestResult {
-                    ok: false,
-                    latency_ms: elapsed_ms(started),
-                    summary: e.to_string(),
-                    detected_version: None,
-                    models: Vec::new(),
-                },
             }
         }
         ProviderKind::OllamaLocal => {
@@ -4588,7 +4728,7 @@ fn infer_vision_support(model_id: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "ios")))]
 #[allow(unsafe_code)]
 mod unix_pgid {
     use std::os::unix::process::CommandExt as _;
@@ -4628,6 +4768,7 @@ mod unix_pgid {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn configure_child_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     unix_pgid::configure_process_group(cmd);
@@ -4635,6 +4776,7 @@ fn configure_child_process_group(cmd: &mut Command) {
     let _ = cmd;
 }
 
+#[cfg(not(target_os = "ios"))]
 fn kill_child_process_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     unix_pgid::kill_process_group(child);
@@ -4645,6 +4787,7 @@ fn kill_child_process_group(child: &mut std::process::Child) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn cli_timeout_error(provider: &str, timeout: Duration) -> AiError {
     let timeout_label = if timeout.subsec_nanos() == 0 {
         format!("{}s", timeout.as_secs())
@@ -4657,6 +4800,7 @@ fn cli_timeout_error(provider: &str, timeout: Duration) -> AiError {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn reject_cli_vision_images(
     provider_label: &str,
     messages: &[MultimodalChatMessage],
@@ -4786,6 +4930,7 @@ fn read_bounded_error_body(
 /// Runs a CLI subprocess streaming stdout lines incrementally to `on_line` while polling
 /// `cancel` every ~50 ms and enforcing `timeout`; kills the child process group immediately
 /// on cancel or timeout so Node/MCP grandchildren never leak.
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn run_command_streaming_with_cancel<F>(
     mut cmd: Command,
     stdin_bytes: Option<&[u8]>,
@@ -5071,6 +5216,7 @@ fn flatten_messages_for_cli_with_ctx(
 }
 
 /// Parses Codex `--json` JSONL output, preferring `agent_message` items over `reasoning` / `error`.
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn extract_codex_jsonl_text(stdout: &str) -> Option<String> {
     let mut last_agent_msg: Option<String> = None;
     let mut last_fallback: Option<String> = None;
@@ -5115,6 +5261,7 @@ pub(crate) fn extract_codex_jsonl_text(stdout: &str) -> Option<String> {
     last_agent_msg.or(last_fallback)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn extract_text_from_value(item: &Value) -> Option<String> {
     if let Some(t) = item.get("text").and_then(Value::as_str) {
         return Some(t.to_owned());

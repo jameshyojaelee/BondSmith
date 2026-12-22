@@ -22,6 +22,7 @@ use spectra_io::Bruker1D;
 use spectra_io::csv_spectrum::CsvSpectrum1D;
 use spectra_io::jcamp::JcampSpectrum1D;
 use spectra_io::varian::Varian1D;
+use spectra_io::{path_exists, path_is_dir, path_is_file};
 
 use crate::bruker_import;
 
@@ -90,7 +91,7 @@ impl Drop for TempDirGuard {
 /// Finds a direct child matching `target` (exact fast-path, then ASCII case-insensitive fallback).
 fn find_child_ci(dir: &Path, target: &str) -> Option<PathBuf> {
     let exact = dir.join(target);
-    if exact.exists() {
+    if path_exists(&exact) {
         return Some(exact);
     }
     let rd = fs::read_dir(dir).ok()?;
@@ -107,12 +108,12 @@ fn find_child_ci(dir: &Path, target: &str) -> Option<PathBuf> {
 }
 
 fn has_file_ci(dir: &Path, target: &str) -> bool {
-    find_child_ci(dir, target).is_some_and(|p| p.is_file())
+    find_child_ci(dir, target).is_some_and(|p| path_is_file(&p))
 }
 
 /// Returns `true` when `dir` is a Varian/Agilent 1D experiment folder (`procpar` + `fid`).
 fn is_varian_experiment_dir(dir: &Path) -> bool {
-    dir.is_dir() && has_file_ci(dir, "procpar") && has_file_ci(dir, "fid")
+    path_is_dir(dir) && has_file_ci(dir, "procpar") && has_file_ci(dir, "fid")
 }
 
 /// Climbs up to `max_levels` ancestor directories searching for a Bruker 1D experiment folder.
@@ -120,7 +121,7 @@ fn climb_to_bruker_dir(start: &Path, max_levels: usize) -> Option<PathBuf> {
     let mut cur = Some(start);
     for _ in 0..=max_levels {
         let p = cur?;
-        if p.is_dir() && bruker_import::is_experiment_dir(p) {
+        if path_is_dir(p) && bruker_import::is_experiment_dir(p) {
             return Some(p.to_path_buf());
         }
         cur = p.parent();
@@ -144,7 +145,7 @@ fn find_varian_dir(root: &Path, depth: usize, visited: &mut usize) -> Option<Pat
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.is_dir()
+            path_is_dir(p)
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| !n.starts_with('.') && n != "__MACOSX" && n != "pdata")
@@ -175,7 +176,7 @@ fn contains_bruker_dir(root: &Path, depth: usize, visited: &mut usize) -> bool {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.is_dir()
+            path_is_dir(p)
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| !n.starts_with('.') && n != "__MACOSX" && n != "pdata")
@@ -285,7 +286,7 @@ pub fn detect_vendor_format(path: &Path) -> Option<DetectedVendorFormat> {
         .map(str::to_ascii_lowercase);
 
     // Directory checks first (handles `.fid` directories, Bruker experiment/sample folders, `pdata`).
-    if path.is_dir() {
+    if path_is_dir(path) {
         if is_varian_experiment_dir(path) {
             return Some(DetectedVendorFormat::VarianAgilent);
         }
@@ -314,14 +315,14 @@ pub fn detect_vendor_format(path: &Path) -> Option<DetectedVendorFormat> {
         Some("jdx" | "dx" | "jcamp") => return Some(DetectedVendorFormat::JcampDx),
         Some("csv" | "tsv") => return Some(DetectedVendorFormat::CsvTsv),
         Some("zip") => {
-            if path.is_file() {
+            if path_is_file(path) {
                 return detect_zip_vendor(path);
             }
             return None;
         }
         Some("fid") => {
             // Non-existent path ending in `.fid` is conventionally a Varian/Agilent directory.
-            if !path.exists() {
+            if !path_exists(path) {
                 return Some(DetectedVendorFormat::VarianAgilent);
             }
         }
@@ -329,7 +330,7 @@ pub fn detect_vendor_format(path: &Path) -> Option<DetectedVendorFormat> {
     }
 
     // File located inside a Varian or Bruker experiment folder (`procpar`, `fid`, `acqus`, `1r`, ...).
-    if path.is_file()
+    if path_is_file(path)
         && let Some(parent) = path.parent()
     {
         if is_varian_experiment_dir(parent) {
@@ -574,7 +575,7 @@ fn load_csv_tsv_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
 }
 
 fn load_varian_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
-    let is_zip = path.is_file()
+    let is_zip = path_is_file(path)
         && path
             .extension()
             .and_then(|e| e.to_str())
@@ -587,7 +588,7 @@ fn load_varian_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
         let extracted = bruker_import::extract_zip(path)?;
         search_root = extracted.clone();
         _temp_guard = Some(TempDirGuard(extracted));
-    } else if path.is_file() {
+    } else if path_is_file(path) {
         let parent = path
             .parent()
             .ok_or_else(|| format!("cannot determine parent folder of `{}`", path.display()))?;
@@ -783,7 +784,7 @@ fn load_bruker_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
 /// Guarantees monotonically descending ppm ordering on frequency-domain spectra, bounded point
 /// counts, clean error diagnostics, and zero panics on malformed inputs.
 pub fn load_multi_vendor_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
-    if !path.exists() {
+    if !path_exists(path) {
         return Err(format!("`{}` does not exist", path.display()));
     }
     let Some(format) = detect_vendor_format(path) else {

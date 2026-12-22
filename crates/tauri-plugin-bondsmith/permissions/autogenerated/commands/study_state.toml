@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-state"
+description = "Enables the study_state command without any pre-configured scope."
+commands.allow = ["study_state"]
+
+[[permission]]
+identifier = "deny-study-state"
+description = "Denies the study_state command without any pre-configured scope."
+commands.deny = ["study_state"]

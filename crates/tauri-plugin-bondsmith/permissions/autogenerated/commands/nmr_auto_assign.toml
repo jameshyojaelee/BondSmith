@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-auto-assign"
+description = "Enables the nmr_auto_assign command without any pre-configured scope."
+commands.allow = ["nmr_auto_assign"]
+
+[[permission]]
+identifier = "deny-nmr-auto-assign"
+description = "Denies the nmr_auto_assign command without any pre-configured scope."
+commands.deny = ["nmr_auto_assign"]

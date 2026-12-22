@@ -1,5 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
+  getOsiHost,
+  hasNativeBondSmithPlugin,
+  isOsiMobileHost,
+  osiPlatform,
+  type MultiUtiClipboardPayload,
+} from "./osiBridge";
+import { NO_SPECTRUM_LOADED, invokeWasmEngine } from "./wasmEngine";
+import {
   BSDS_HEADER_BYTES,
   BSDS_MAGIC,
   BSDS_VERSION_V1,
@@ -666,13 +674,105 @@ export interface EditPreview {
 const WEB_PREVIEW_READ_ONLY =
   "Structure editing runs in the BondSmith desktop app (this web preview is read-only)";
 
+const BONDSMITH_PLUGIN_SLUG = "bondsmith";
+
+export interface ExportPayloadBytesDto {
+  readonly suggested_name: string;
+  readonly bytes_base64: string;
+  readonly mime_type: string;
+  readonly elapsed_ms?: number;
+  readonly study?: StudyState | null;
+}
+
+/** The Open Science Infra build carries the WebAssembly engine for browsers. */
+const HAS_WASM_ENGINE = import.meta.env.VITE_OSI_MOBILE === "1";
+
+/**
+ * Whether an engine answers commands: the native one, or the WebAssembly one in a browser.
+ * Use `hasNativeBondSmithPlugin()` for what only the native apps have (windows, AI, updates).
+ */
 export function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return hasNativeBondSmithPlugin() || (HAS_WASM_ENGINE && typeof window !== "undefined");
+}
+
+/**
+ * Centralized BondSmith IPC router:
+ * - Standalone Desktop: `invoke(cmd, args)` (100% untouched).
+ * - Inside OpenScienceInfra-iOS (`window.__OSI_HOST__`): `invoke("plugin:bondsmith|" + cmd, args)`.
+ * - In a browser or the installed web app: the WebAssembly engine in this page.
+ */
+export function studioInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!hasNativeBondSmithPlugin()) return invokeWasmEngine<T>(cmd, args);
+  const qualified =
+    isOsiMobileHost() && !cmd.startsWith("plugin:")
+      ? `plugin:${BONDSMITH_PLUGIN_SLUG}|${cmd}`
+      : cmd;
+  return invoke<T>(qualified, args);
+}
+
+/** Browsers may refuse clipboard access; the host then answers `ok: false`. */
+async function writeOsiClipboard(payload: MultiUtiClipboardPayload): Promise<void> {
+  const reply = await osiPlatform.writeClipboardMultiUti(payload);
+  if (reply?.ok === false) throw new Error("This browser did not allow copying to the clipboard");
+}
+
+/**
+ * Whether the file left the app. The web app answers a cancelled share sheet exactly like a plain
+ * download (`shared: false` with a path). Where the file can be shared, that nearly always means
+ * cancelled; the exception (sharing failed, so it was downloaded) only leaves the study unsaved.
+ */
+function wasDelivered(saved: { path: string; shared: boolean }, name: string, mimeType: string): boolean {
+  if (saved.shared) return true;
+  if (!saved.path) return false;
+  if (getOsiHost()?.runtime !== "pwa") return true;
+  const probe = new File(["x"], name, { type: mimeType });
+  return !(typeof navigator.share === "function" && navigator.canShare?.({ files: [probe] }));
+}
+
+function inferSpectraVendorFromPath(filePath: string): SpectraVendorFormat {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".jdx") || lower.endsWith(".dx") || lower.endsWith(".jcamp")) {
+    return "jcamp_dx";
+  }
+  if (lower.endsWith(".csv") || lower.endsWith(".tsv")) {
+    return "csv_tsv";
+  }
+  if (lower.endsWith(".fid")) {
+    return "varian_agilent";
+  }
+  return "bruker";
+}
+
+function defaultMimeForExport(format: string): string {
+  switch (format.toLowerCase()) {
+    case "svg":
+      return "image/svg+xml";
+    case "pdf":
+      return "application/pdf";
+    case "png":
+      return "image/png";
+    case "chemz":
+      return "application/zip";
+    case "cdxml":
+      return "chemical/x-cdxml";
+    case "cdx":
+      return "chemical/x-cdx";
+    case "mol":
+    case "mol_v2000":
+    case "mol_v3000":
+      return "chemical/x-mdl-molfile";
+    case "sdf":
+      return "chemical/x-mdl-sdfile";
+    case "xyz":
+      return "chemical/x-xyz";
+    default:
+      return "application/octet-stream";
+  }
 }
 
 export async function getRuntimeStatus(): Promise<RuntimeStatus> {
   if (isTauriRuntime()) {
-    return invoke<RuntimeStatus>("get_runtime_status");
+    return studioInvoke<RuntimeStatus>("get_runtime_status");
   }
   return {
     app_name: "BondSmith",
@@ -694,7 +794,7 @@ export async function fetchDisplaySceneBinary(
 ): Promise<{ scene: DecodedDisplayScene; ipcMs: number }> {
   const t0 = performance.now();
   const buf = isTauriRuntime()
-    ? await invoke<ArrayBuffer>("draw_get_scene_binary", { styleId })
+    ? await studioInvoke<ArrayBuffer>("draw_get_scene_binary", { styleId })
     : buildPreviewBsdsBuffer(styleId);
   const scene = decodeDisplayScene(buf);
   return { scene, ipcMs: performance.now() - t0 };
@@ -702,14 +802,14 @@ export async function fetchDisplaySceneBinary(
 
 export async function setActiveStyle(styleId: StyleSheetId): Promise<ActionReceipt> {
   if (isTauriRuntime()) {
-    return invoke<ActionReceipt>("draw_set_style", { styleId });
+    return studioInvoke<ActionReceipt>("draw_set_style", { styleId });
   }
   return { ok: true, message: `Style switched to ${styleId}`, elapsed_ms: 0.05 };
 }
 
 export async function loadSmiles(smiles: string): Promise<CompoundPropertiesDto> {
   if (isTauriRuntime()) {
-    return invoke<CompoundPropertiesDto>("draw_load_smiles", { smiles });
+    return studioInvoke<CompoundPropertiesDto>("draw_load_smiles", { smiles });
   }
   const clean = smiles.trim();
   if (clean === "CC(=O)Nc1ccc(O)cc1") {
@@ -751,7 +851,7 @@ export async function applyDrawAction(
   targetId?: string,
 ): Promise<EditReceipt> {
   if (isTauriRuntime()) {
-    return invoke<EditReceipt>("draw_apply_action", {
+    return studioInvoke<EditReceipt>("draw_apply_action", {
       action,
       targetId: targetId ?? null,
     });
@@ -761,7 +861,7 @@ export async function applyDrawAction(
 
 export async function applyDrawEdit(op: DrawOp): Promise<EditReceipt> {
   if (isTauriRuntime()) {
-    return invoke<EditReceipt>("draw_apply_edit", { op });
+    return studioInvoke<EditReceipt>("draw_apply_edit", { op });
   }
   throw new Error(WEB_PREVIEW_READ_ONLY);
 }
@@ -770,7 +870,7 @@ export async function applyDrawEdit(op: DrawOp): Promise<EditReceipt> {
 export async function previewDrawEdit(op: DrawOp): Promise<EditPreview | null> {
   if (!isTauriRuntime()) return null;
   try {
-    return await invoke<EditPreview>("draw_preview_edit", { op });
+    return await studioInvoke<EditPreview>("draw_preview_edit", { op });
   } catch {
     return null;
   }
@@ -780,7 +880,7 @@ export async function previewDrawEdit(op: DrawOp): Promise<EditPreview | null> {
 export async function fetchSceneJson(): Promise<SceneJson | null> {
   if (!isTauriRuntime()) return null;
   try {
-    const json = await invoke<unknown>("draw_get_scene_json");
+    const json = await studioInvoke<unknown>("draw_get_scene_json");
     const ok =
       typeof json === "object" &&
       json !== null &&
@@ -794,21 +894,21 @@ export async function fetchSceneJson(): Promise<SceneJson | null> {
 
 export async function schemeAlign(selection: SchemeSelection, mode: AlignMode): Promise<EditReceipt> {
   if (isTauriRuntime()) {
-    return invoke<EditReceipt>("scheme_align", { selection, mode });
+    return studioInvoke<EditReceipt>("scheme_align", { selection, mode });
   }
   throw new Error(WEB_PREVIEW_READ_ONLY);
 }
 
 export async function schemeCopySelection(selection: SchemeSelection): Promise<ActionReceipt> {
   if (isTauriRuntime()) {
-    return invoke<ActionReceipt>("scheme_copy_selection", { selection });
+    return studioInvoke<ActionReceipt>("scheme_copy_selection", { selection });
   }
   throw new Error(WEB_PREVIEW_READ_ONLY);
 }
 
 export async function schemeInsertTemplate(templateId: SchemeTemplateInfo["id"]): Promise<StudyState> {
   if (isTauriRuntime()) {
-    const st = await invoke<unknown>("scheme_insert_template", { templateId });
+    const st = await studioInvoke<unknown>("scheme_insert_template", { templateId });
     if (typeof st !== "object" || st === null || !Array.isArray((st as { compounds?: unknown }).compounds)) {
       throw new Error(`Scheme template ${templateId}: unexpected backend response`);
     }
@@ -820,12 +920,12 @@ export async function schemeInsertTemplate(templateId: SchemeTemplateInfo["id"])
 /** Re-derives live properties (waits for RDKit SMILES / InChIKey when still warming up). */
 export async function refreshProperties(): Promise<CompoundPropertiesDto | null> {
   if (!isTauriRuntime()) return null;
-  return invoke<CompoundPropertiesDto>("draw_refresh_properties");
+  return studioInvoke<CompoundPropertiesDto>("draw_refresh_properties");
 }
 
 export async function drawValidateStructure(): Promise<LintReportDto> {
   if (isTauriRuntime()) {
-    return invoke<LintReportDto>("draw_validate_structure");
+    return studioInvoke<LintReportDto>("draw_validate_structure");
   }
   return { warnings: [], error_count: 0, warning_count: 0, info_count: 0 };
 }
@@ -837,7 +937,7 @@ export async function drawApplyLintFix(args: {
   readonly bondIds: readonly string[];
 }): Promise<EditReceipt> {
   if (isTauriRuntime()) {
-    return invoke<EditReceipt>("draw_apply_lint_fix", {
+    return studioInvoke<EditReceipt>("draw_apply_lint_fix", {
       warningId: args.warningId,
       code: args.code,
       atomIds: [...args.atomIds],
@@ -848,15 +948,30 @@ export async function drawApplyLintFix(args: {
 }
 
 export async function copyToClipboard(profile: CopyProfileId): Promise<ActionReceipt> {
+  if (isOsiMobileHost()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<MultiUtiClipboardPayload>("clipboard_serialize_ios", {
+      profile,
+    });
+    await writeOsiClipboard(payload);
+    void osiPlatform.triggerHaptic("success");
+    return {
+      ok: true,
+      message: `Copied (${profile.replace(/_/g, " ")}) to iOS clipboard`,
+      elapsed_ms: performance.now() - t0,
+    };
+  }
   if (isTauriRuntime()) {
-    return invoke<ActionReceipt>("clipboard_copy", { profile });
+    return studioInvoke<ActionReceipt>("clipboard_copy", { profile });
   }
   throw new Error("Native clipboard copy runs in the BondSmith desktop app (web preview)");
 }
 
+export const copyVector = copyToClipboard;
+
 export async function listDevBmrbFixtures(): Promise<readonly DevBmrbFixture[]> {
   if (isTauriRuntime()) {
-    return invoke<DevBmrbFixture[]>("list_dev_bmrb_fixtures");
+    return studioInvoke<DevBmrbFixture[]>("list_dev_bmrb_fixtures");
   }
   return [
     { id: "bmse000427_1H", label: "bmse000427 · ¹H (CC0 BMRB)", path: "tests/oracle/fixtures/bmrb/bmse000427_1H" },
@@ -871,7 +986,7 @@ export async function openBruker1d(
   markDirty = true,
 ): Promise<SpectraLoadedDto> {
   if (isTauriRuntime()) {
-    return invoke<SpectraLoadedDto>("open_bruker_1d", { folderPath, markDirty });
+    return studioInvoke<SpectraLoadedDto>("open_bruker_1d", { folderPath, markDirty });
   }
   return {
     loaded_path: folderPath,
@@ -906,7 +1021,7 @@ export async function updateSpectraRecipe(
 ): Promise<SpectraLoadedDto | null> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<SpectraLoadedDto>("spectra_update_recipe", { req });
+      return await studioInvoke<SpectraLoadedDto>("spectra_update_recipe", { req });
     } catch {
       return null;
     }
@@ -919,7 +1034,10 @@ export async function fetchSpectraFrameBinary(
 ): Promise<{ envelope: DecodedNmrEnvelope; ipcMs: number }> {
   const t0 = performance.now();
   const buf = isTauriRuntime()
-    ? await invoke<ArrayBuffer>("drag_phase_frame", { req })
+    ? await studioInvoke<ArrayBuffer>("drag_phase_frame", { req }).catch((err: unknown) => {
+        if (err instanceof Error && err.message === NO_SPECTRUM_LOADED) return buildPreviewNmr1Buffer(req);
+        throw err;
+      })
     : buildPreviewNmr1Buffer(req);
   const envelope = decodeNmrEnvelope(buf);
   return { envelope, ipcMs: performance.now() - t0 };
@@ -927,7 +1045,7 @@ export async function fetchSpectraFrameBinary(
 
 export async function runAutoPhase(): Promise<AutoPhaseResult> {
   if (isTauriRuntime()) {
-    return invoke<AutoPhaseResult>("spectra_auto_phase");
+    return studioInvoke<AutoPhaseResult>("spectra_auto_phase");
   }
   return {
     ph0_deg: 0,
@@ -940,14 +1058,17 @@ export async function runAutoPhase(): Promise<AutoPhaseResult> {
 
 export async function saveStudyDocument(path: string): Promise<ActionReceipt> {
   if (isTauriRuntime()) {
-    return invoke<ActionReceipt>("document_save", { path });
+    return studioInvoke<ActionReceipt>("document_save", { path });
   }
   throw new Error("Saving .chem / .chemz runs in the BondSmith desktop app (web preview)");
 }
 
 export async function openStudyDocument(path: string): Promise<CompoundPropertiesDto | null> {
+  if (isTauriRuntime() && !hasNativeBondSmithPlugin()) {
+    return (await studioInvoke<StudyState>("study_open_path", { path })).properties;
+  }
   if (isTauriRuntime()) {
-    return invoke<CompoundPropertiesDto>("document_open", { path });
+    return studioInvoke<CompoundPropertiesDto>("document_open", { path });
   }
   throw new Error("Opening .chem / .chemz runs in the BondSmith desktop app (web preview)");
 }
@@ -1285,53 +1406,112 @@ export interface DialogOutcome<T> {
   readonly message: string;
 }
 
-const DESKTOP_ONLY = "runs in the BondSmith desktop app (web preview is read-only)";
+const DESKTOP_ONLY = HAS_WASM_ENGINE
+  ? "runs in the BondSmith desktop app"
+  : "runs in the BondSmith desktop app (web preview is read-only)";
 
 export async function getStudyState(): Promise<StudyState | null> {
   if (!isTauriRuntime()) return null;
-  return invoke<StudyState>("study_state");
+  return studioInvoke<StudyState>("study_state");
 }
 
 export async function newCompound(): Promise<StudyState> {
   if (!isTauriRuntime()) throw new Error(`New Compound ${DESKTOP_ONLY}`);
-  return invoke<StudyState>("compound_new");
+  return studioInvoke<StudyState>("compound_new");
 }
 
 export async function selectCompound(id: string): Promise<StudyState> {
   if (!isTauriRuntime()) throw new Error(`Compound switching ${DESKTOP_ONLY}`);
-  return invoke<StudyState>("compound_select", { id });
+  return studioInvoke<StudyState>("compound_select", { id });
 }
 
 export async function renameCompound(id: string, label: string): Promise<StudyState> {
   if (!isTauriRuntime()) throw new Error(`Renaming ${DESKTOP_ONLY}`);
-  return invoke<StudyState>("compound_rename", { id, label });
+  return studioInvoke<StudyState>("compound_rename", { id, label });
 }
 
 export async function duplicateCompound(id: string): Promise<StudyState> {
   if (!isTauriRuntime()) throw new Error(`Duplicating ${DESKTOP_ONLY}`);
-  return invoke<StudyState>("compound_duplicate", { id });
+  return studioInvoke<StudyState>("compound_duplicate", { id });
 }
 
 export async function deleteCompound(id: string): Promise<StudyState> {
   if (!isTauriRuntime()) throw new Error(`Deleting ${DESKTOP_ONLY}`);
-  return invoke<StudyState>("compound_delete", { id });
+  return studioInvoke<StudyState>("compound_delete", { id });
 }
 
 export async function saveStudyDialog(saveAs: boolean): Promise<DialogOutcome<StudyState>> {
+  if (isOsiMobileHost()) {
+    const payload = await studioInvoke<ExportPayloadBytesDto>("study_export_bytes", { saveAs });
+    const suggestedName = payload.suggested_name || "Untitled Study.chemz";
+    const mimeType = payload.mime_type || "application/zip";
+    const saved = await osiPlatform.saveOrShareFile(suggestedName, payload.bytes_base64, mimeType);
+    if (!wasDelivered(saved, suggestedName, mimeType)) {
+      return { cancelled: true, result: null, message: "Save cancelled" };
+    }
+    await documentMarkClean();
+    const study = payload.study ?? (await getStudyState());
+    void osiPlatform.triggerHaptic("success");
+    return {
+      cancelled: false,
+      result: study,
+      message: saved.path ? `Saved ${suggestedName}` : `Shared ${suggestedName}`,
+    };
+  }
   if (!isTauriRuntime()) throw new Error(`Saving ${DESKTOP_ONLY}`);
-  return invoke<DialogOutcome<StudyState>>("study_save_dialog", { saveAs });
+  return studioInvoke<DialogOutcome<StudyState>>("study_save_dialog", { saveAs });
 }
 
 export async function openStudyDialog(): Promise<DialogOutcome<StudyState>> {
+  if (isOsiMobileHost()) {
+    const picked = await osiPlatform.pickFiles(
+      ["chemz", "chem", "cdx", "cdxml", "mol", "sdf"],
+      false,
+    );
+    if (!picked || picked.length === 0) {
+      return { cancelled: true, result: null, message: "Open cancelled" };
+    }
+    const file = picked[0]!;
+    const study = await studioInvoke<StudyState>("study_open_path", { path: file.path });
+    void osiPlatform.triggerHaptic("success");
+    return {
+      cancelled: false,
+      result: study,
+      message: study.message || `Opened ${file.name}`,
+    };
+  }
   if (!isTauriRuntime()) throw new Error(`Opening studies ${DESKTOP_ONLY}`);
-  return invoke<DialogOutcome<StudyState>>("study_open_dialog");
+  return studioInvoke<DialogOutcome<StudyState>>("study_open_dialog");
 }
 
 export type ExportFormat = "pdf" | "svg" | "png";
 
 export async function exportStructureDialog(format: ExportFormat): Promise<DialogOutcome<ActionReceipt>> {
+  if (isOsiMobileHost()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+      kind: "structure",
+      format,
+      transparentBg: true,
+      outlineText: format !== "svg",
+      dpi: 600,
+    });
+    const suggestedName = payload.suggested_name || `bondsmith-structure.${format}`;
+    const mimeType = payload.mime_type || defaultMimeForExport(format);
+    const saved = await osiPlatform.saveOrShareFile(suggestedName, payload.bytes_base64, mimeType);
+    if (!wasDelivered(saved, suggestedName, mimeType)) {
+      return { cancelled: true, result: null, message: "Export cancelled" };
+    }
+    void osiPlatform.triggerHaptic("success");
+    const receipt: ActionReceipt = {
+      ok: true,
+      message: `Shared ${suggestedName}`,
+      elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
+    };
+    return { cancelled: false, result: receipt, message: receipt.message };
+  }
   if (!isTauriRuntime()) throw new Error(`Export ${DESKTOP_ONLY}`);
-  return invoke<DialogOutcome<ActionReceipt>>("export_structure_dialog", { format });
+  return studioInvoke<DialogOutcome<ActionReceipt>>("export_structure_dialog", { format });
 }
 
 export interface BrukerExperiment {
@@ -1348,14 +1528,52 @@ export type BrukerImport = SpectraLoadedDto & {
 
 /** Native picker: `folder` = folder dialog, otherwise a .zip / fid / acqus / 1r file dialog. */
 export async function pickBrukerDialog(folder: boolean): Promise<DialogOutcome<BrukerImport>> {
+  if (isOsiMobileHost()) {
+    if (folder && !hasNativeBondSmithPlugin()) {
+      throw new Error("A browser cannot open a Bruker folder. Compress it to a .zip in Files or Finder, then import the .zip.");
+    }
+    if (folder) {
+      const pickedFolder = await osiPlatform.pickFolder("bruker_1d_nmr");
+      if (!pickedFolder) {
+        return { cancelled: true, result: null, message: "Bruker folder import cancelled" };
+      }
+      const imported = await studioInvoke<BrukerImport>("spectra_import_path", {
+        path: pickedFolder.path,
+      });
+      void osiPlatform.triggerHaptic("success");
+      return {
+        cancelled: false,
+        result: imported,
+        message: `Imported ${imported.name}`,
+      };
+    }
+    const pickedFiles = await osiPlatform.pickFiles(
+      ["zip", "jdx", "dx", "jcamp", "fid", "csv", "tsv"],
+      false,
+    );
+    if (!pickedFiles || pickedFiles.length === 0) {
+      return { cancelled: true, result: null, message: "NMR file import cancelled" };
+    }
+    const imported = await studioInvoke<BrukerImport>("spectra_import_path", {
+      path: pickedFiles[0]!.path,
+    });
+    void osiPlatform.triggerHaptic("success");
+    return {
+      cancelled: false,
+      result: imported,
+      message: `Imported ${imported.name}`,
+    };
+  }
   if (!isTauriRuntime()) throw new Error(`Opening Bruker data ${DESKTOP_ONLY}`);
-  return invoke<DialogOutcome<BrukerImport>>("spectra_pick_bruker_folder", { folder });
+  return studioInvoke<DialogOutcome<BrukerImport>>("spectra_pick_bruker_folder", { folder });
 }
+
+export const pickBrukerFolder = pickBrukerDialog;
 
 /** Smart import of a dropped Finder path (expno, fid, pdata/1/1r, parent folder, .zip). */
 export async function importBrukerPath(path: string): Promise<BrukerImport> {
   if (!isTauriRuntime()) throw new Error(`Importing Bruker data ${DESKTOP_ONLY}`);
-  return invoke<BrukerImport>("spectra_import_path", { path });
+  return studioInvoke<BrukerImport>("spectra_import_path", { path });
 }
 
 // =============================================================================
@@ -1497,13 +1715,13 @@ export const RELEASES_PAGE_URL = "https://github.com/jameshyojaelee/BondSmith/re
 export const GUIDE_BOOK_URL = "https://jameshyojaelee.github.io/BondSmith/guide/";
 
 export async function aiDetectProviders(): Promise<AiProvidersInfo> {
-  if (!isTauriRuntime()) throw new Error(`AI provider detection ${DESKTOP_ONLY}`);
-  return invoke<AiProvidersInfo>("ai_detect_providers");
+  if (!hasNativeBondSmithPlugin()) throw new Error(`AI provider detection ${DESKTOP_ONLY}`);
+  return studioInvoke<AiProvidersInfo>("ai_detect_providers");
 }
 
 export async function aiSaveSettings(req: AiSaveSettingsRequest): Promise<AiSettingsSummary> {
-  if (!isTauriRuntime()) throw new Error(`AI settings ${DESKTOP_ONLY}`);
-  return invoke<AiSettingsSummary>("ai_save_settings", { req });
+  if (!hasNativeBondSmithPlugin()) throw new Error(`AI settings ${DESKTOP_ONLY}`);
+  return studioInvoke<AiSettingsSummary>("ai_save_settings", { req });
 }
 
 export async function aiChat(
@@ -1511,25 +1729,28 @@ export async function aiChat(
   history: readonly AiChatMessage[],
   activeCompoundId: string | null,
 ): Promise<AiChatResult> {
-  if (!isTauriRuntime()) throw new Error(`The AI assistant ${DESKTOP_ONLY}`);
-  return invoke<AiChatResult>("ai_chat", {
+  if (!hasNativeBondSmithPlugin()) throw new Error(`The AI assistant ${DESKTOP_ONLY}`);
+  return studioInvoke<AiChatResult>("ai_chat", {
     req: { prompt, history, active_compound_id: activeCompoundId },
   });
 }
 
 export async function mcpGetHubInfo(): Promise<McpHubInfo> {
-  if (!isTauriRuntime()) throw new Error(`The MCP Hub ${DESKTOP_ONLY}`);
-  return invoke<McpHubInfo>("mcp_get_hub_info");
+  if (isOsiMobileHost()) throw new Error("Local MCP Hub is available on BondSmith Desktop only");
+  if (!hasNativeBondSmithPlugin()) throw new Error(`The MCP Hub ${DESKTOP_ONLY}`);
+  return studioInvoke<McpHubInfo>("mcp_get_hub_info");
 }
 
 export async function mcpInstallClientConfig(clientId: McpClientKind): Promise<McpInstallResult> {
-  if (!isTauriRuntime()) throw new Error(`MCP client install ${DESKTOP_ONLY}`);
-  return invoke<McpInstallResult>("mcp_install_client_config", { req: { client_id: clientId } });
+  if (isOsiMobileHost()) throw new Error("MCP client config install is available on BondSmith Desktop only");
+  if (!hasNativeBondSmithPlugin()) throw new Error(`MCP client install ${DESKTOP_ONLY}`);
+  return studioInvoke<McpInstallResult>("mcp_install_client_config", { req: { client_id: clientId } });
 }
 
 export async function mcpToggleLiveBridge(enabled: boolean): Promise<LiveBridgeStatus> {
-  if (!isTauriRuntime()) throw new Error(`The Live Canvas Bridge ${DESKTOP_ONLY}`);
-  return invoke<LiveBridgeStatus>("mcp_toggle_live_bridge", { req: { enabled } });
+  if (isOsiMobileHost()) throw new Error("Live Canvas Bridge is available on BondSmith Desktop only");
+  if (!hasNativeBondSmithPlugin()) throw new Error(`The Live Canvas Bridge ${DESKTOP_ONLY}`);
+  return studioInvoke<LiveBridgeStatus>("mcp_toggle_live_bridge", { req: { enabled } });
 }
 
 /** Never throws: offline / private repo / web preview all resolve to `offline_or_private`. */
@@ -1545,9 +1766,9 @@ export async function appCheckUpdate(currentVersion: string): Promise<UpdateInfo
     release_notes: "",
     status: "offline_or_private",
   };
-  if (!isTauriRuntime()) return offline;
+  if (isOsiMobileHost() || !hasNativeBondSmithPlugin()) return offline;
   try {
-    const info = await invoke<Partial<UpdateInfo> | null>("app_check_update");
+    const info = await studioInvoke<Partial<UpdateInfo> | null>("app_check_update");
     if (!info || typeof info.latest_version !== "string" || typeof info.current_version !== "string") {
       return offline;
     }
@@ -1559,16 +1780,16 @@ export async function appCheckUpdate(currentVersion: string): Promise<UpdateInfo
 
 /** Opens the fixed releases page via the OS (the webview ignores `target="_blank"`). */
 export async function appOpenReleasesPage(): Promise<void> {
-  if (!isTauriRuntime()) {
+  if (isOsiMobileHost() || !hasNativeBondSmithPlugin()) {
     window.open(RELEASES_PAGE_URL, "_blank", "noopener,noreferrer");
     return;
   }
-  await invoke<void>("app_open_releases_page");
+  await studioInvoke<void>("app_open_releases_page");
 }
 
 /** Opens the online Guide Book via Tauri opener or browser, falling back cleanly if offline/blocked. */
 export async function appOpenGuideBook(): Promise<boolean> {
-  if (!isTauriRuntime()) {
+  if (isOsiMobileHost() || !hasNativeBondSmithPlugin()) {
     try {
       const w = window.open(GUIDE_BOOK_URL, "_blank", "noopener,noreferrer");
       return w !== null;
@@ -1577,7 +1798,7 @@ export async function appOpenGuideBook(): Promise<boolean> {
     }
   }
   try {
-    await invoke<void>("app_open_guide_book");
+    await studioInvoke<void>("app_open_guide_book");
     return true;
   } catch {
     try {
@@ -1596,8 +1817,9 @@ export async function appOpenGuideBook(): Promise<boolean> {
 }
 
 export async function appDownloadAndOpenUpdate(req: DownloadUpdateRequest): Promise<DownloadUpdateResult> {
-  if (!isTauriRuntime()) throw new Error(`Updating ${DESKTOP_ONLY}`);
-  return invoke<DownloadUpdateResult>("app_download_and_open_update", { req });
+  if (isOsiMobileHost()) throw new Error("App updates on iOS are managed through the App Store / TestFlight");
+  if (!hasNativeBondSmithPlugin()) throw new Error(`Updating ${DESKTOP_ONLY}`);
+  return studioInvoke<DownloadUpdateResult>("app_download_and_open_update", { req });
 }
 
 // =============================================================================
@@ -1798,7 +2020,7 @@ export async function drawInsertSmiles(
   yPt?: number | null,
 ): Promise<EditReceipt> {
   if (isTauriRuntime()) {
-    return invoke<EditReceipt>("draw_insert_smiles", {
+    return studioInvoke<EditReceipt>("draw_insert_smiles", {
       smiles,
       xPt: xPt ?? null,
       yPt: yPt ?? null,
@@ -1812,7 +2034,7 @@ export async function drawSmartPaste(
   yPt?: number | null,
 ): Promise<EditReceipt> {
   if (isTauriRuntime()) {
-    return invoke<EditReceipt>("draw_smart_paste", {
+    return studioInvoke<EditReceipt>("draw_smart_paste", {
       xPt: xPt ?? null,
       yPt: yPt ?? null,
     });
@@ -1822,7 +2044,7 @@ export async function drawSmartPaste(
 
 export async function drawImportFile(path: string, replace: boolean): Promise<EditReceipt> {
   if (isTauriRuntime()) {
-    return invoke<EditReceipt>("draw_import_file", { path, replace });
+    return studioInvoke<EditReceipt>("draw_import_file", { path, replace });
   }
   throw new Error(WEB_PREVIEW_READ_ONLY);
 }
@@ -1830,8 +2052,34 @@ export async function drawImportFile(path: string, replace: boolean): Promise<Ed
 export async function exportStructureWithOptions(
   req: ExportOptionsRequest,
 ): Promise<ActionReceipt> {
+  if (isOsiMobileHost()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+      kind: "structure",
+      format: req.format,
+      transparentBg: req.transparentBg,
+      outlineText: req.outlineText,
+      dpi: req.dpi,
+    });
+    const suggestedName = payload.suggested_name || `bondsmith-structure.${req.format}`;
+    const mimeType = payload.mime_type || defaultMimeForExport(req.format);
+    const saved = await osiPlatform.saveOrShareFile(suggestedName, payload.bytes_base64, mimeType);
+    if (!wasDelivered(saved, suggestedName, mimeType)) {
+      return {
+        ok: false,
+        message: "Export cancelled",
+        elapsed_ms: performance.now() - t0,
+      };
+    }
+    void osiPlatform.triggerHaptic("success");
+    return {
+      ok: true,
+      message: `Shared ${suggestedName}`,
+      elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
+    };
+  }
   if (isTauriRuntime()) {
-    return invoke<ActionReceipt>("export_structure_with_options", {
+    return studioInvoke<ActionReceipt>("export_structure_with_options", {
       format: req.format,
       path: req.path ?? null,
       transparentBg: req.transparentBg,
@@ -1843,8 +2091,37 @@ export async function exportStructureWithOptions(
 }
 
 export async function exportOpenInFigsmith(): Promise<ActionReceipt> {
+  if (isOsiMobileHost()) {
+    const t0 = performance.now();
+    const host = getOsiHost()!;
+    const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+      kind: "structure",
+      format: "svg",
+      transparentBg: true,
+      outlineText: false,
+      dpi: 600,
+    });
+    const fileName = payload.suggested_name || "bondsmith-structure.svg";
+    const label = fileName.replace(/\.svg$/i, "") || "BondSmith Structure";
+    const handoff = await osiPlatform.createHandoff({
+      fromStudio: "bondsmith",
+      toStudio: "figsmith",
+      mimeType: "image/svg+xml",
+      label,
+      fileName,
+      bytesBase64: payload.bytes_base64,
+      metadata: { source: "bondsmith", editableSvg: true },
+    });
+    void osiPlatform.triggerHaptic("success");
+    await host.openStudio("figsmith", { handoffId: handoff.handoffId });
+    return {
+      ok: true,
+      message: `Sent ${label} SVG to FigSmith`,
+      elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
+    };
+  }
   if (isTauriRuntime()) {
-    return invoke<ActionReceipt>("export_open_in_figsmith");
+    return studioInvoke<ActionReceipt>("export_open_in_figsmith");
   }
   throw new Error(`Open in FigSmith ${DESKTOP_ONLY}`);
 }
@@ -1857,12 +2134,16 @@ const DOCUMENT_DIRTY_TIMEOUT_MS = 3000;
  */
 export async function documentIsDirty(): Promise<boolean> {
   if (!isTauriRuntime()) return false;
+  if (!hasNativeBondSmithPlugin()) {
+    // The timeout below guards the native bridge. Here it would only expire while the engine loads.
+    return studioInvoke<boolean>("document_is_dirty").catch(() => true);
+  }
   let timerId: ReturnType<typeof setTimeout> | null = null;
   try {
     const timeoutPromise = new Promise<boolean>((resolve) => {
       timerId = setTimeout(() => resolve(true), DOCUMENT_DIRTY_TIMEOUT_MS);
     });
-    const invokePromise = invoke<boolean>("document_is_dirty")
+    const invokePromise = studioInvoke<boolean>("document_is_dirty")
       .then((res) => Boolean(res))
       .catch(() => true);
     return await Promise.race([invokePromise, timeoutPromise]);
@@ -1878,16 +2159,16 @@ export async function documentIsDirty(): Promise<boolean> {
 export async function documentMarkClean(): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
-    await invoke<void>("document_mark_clean");
+    await studioInvoke<void>("document_mark_clean");
   } catch {
     // Non-fatal
   }
 }
 
 export async function appConsumePendingOpenPaths(): Promise<readonly string[]> {
-  if (!isTauriRuntime()) return [];
+  if (isOsiMobileHost() || !hasNativeBondSmithPlugin()) return [];
   try {
-    const res = await invoke<string[]>("app_consume_pending_open_paths");
+    const res = await studioInvoke<string[]>("app_consume_pending_open_paths");
     return Array.isArray(res) ? res : [];
   } catch {
     return [];
@@ -1898,7 +2179,7 @@ export async function spectraAnalyzeMultiplets(
   expectedTotalH?: number | null,
 ): Promise<readonly MultipletDto[]> {
   if (isTauriRuntime()) {
-    return invoke<MultipletDto[]>("spectra_analyze_multiplets", {
+    return studioInvoke<MultipletDto[]>("spectra_analyze_multiplets", {
       expectedTotalH: expectedTotalH ?? null,
     });
   }
@@ -1914,7 +2195,7 @@ export async function spectraAnalyzeMultiplets(
 export async function spectraGetMultiplets(): Promise<readonly MultipletDto[]> {
   if (!isTauriRuntime()) return [];
   try {
-    const res = await invoke<MultipletDto[]>("spectra_get_multiplets");
+    const res = await studioInvoke<MultipletDto[]>("spectra_get_multiplets");
     return Array.isArray(res) ? res : [];
   } catch {
     return [];
@@ -1926,14 +2207,14 @@ export async function spectraAddIntegralRegion(
   ppmLow: number,
 ): Promise<readonly MultipletDto[]> {
   if (isTauriRuntime()) {
-    return invoke<MultipletDto[]>("spectra_add_integral_region", { ppmHigh, ppmLow });
+    return studioInvoke<MultipletDto[]>("spectra_add_integral_region", { ppmHigh, ppmLow });
   }
   throw new Error(`NMR integration ${DESKTOP_ONLY}`);
 }
 
 export async function spectraDeleteMultiplet(id: string): Promise<readonly MultipletDto[]> {
   if (isTauriRuntime()) {
-    return invoke<MultipletDto[]>("spectra_delete_multiplet", { id });
+    return studioInvoke<MultipletDto[]>("spectra_delete_multiplet", { id });
   }
   throw new Error(`NMR multiplet edit ${DESKTOP_ONLY}`);
 }
@@ -1943,21 +2224,35 @@ export async function spectraCalibrateIntegral(
   referenceH: number,
 ): Promise<readonly MultipletDto[]> {
   if (isTauriRuntime()) {
-    return invoke<MultipletDto[]>("spectra_calibrate_integral", { id, referenceH });
+    return studioInvoke<MultipletDto[]>("spectra_calibrate_integral", { id, referenceH });
   }
   throw new Error(`Integral calibration ${DESKTOP_ONLY}`);
 }
 
 export async function spectraDraftExperimental(
   style: ExperimentalStyle,
-  copyToClipboard = false,
+  copyToClipboardFlag = false,
 ): Promise<string> {
+  if (isOsiMobileHost()) {
+    const text = await studioInvoke<string>("spectra_draft_experimental", {
+      style,
+      copyToClipboard: false,
+    });
+    if (copyToClipboardFlag) {
+      await writeOsiClipboard({ plainText: text });
+      void osiPlatform.triggerHaptic("success");
+    }
+    return text;
+  }
   if (isTauriRuntime()) {
-    return invoke<string>("spectra_draft_experimental", { style, copyToClipboard });
+    return studioInvoke<string>("spectra_draft_experimental", {
+      style,
+      copyToClipboard: copyToClipboardFlag,
+    });
   }
   const text =
     "1H NMR (400 MHz, CDCl3) δ 8.10 (dd, J = 7.8, 1.6 Hz, 1H), 7.61 (td, J = 7.8, 1.6 Hz, 1H), 7.34 (td, J = 7.6, 1.2 Hz, 1H), 7.13 (dd, J = 8.0, 1.2 Hz, 1H), 2.35 (s, 3H).";
-  if (copyToClipboard) {
+  if (copyToClipboardFlag) {
     if (!navigator.clipboard?.writeText) {
       throw new Error("Clipboard API unavailable in this browser");
     }
@@ -1969,8 +2264,34 @@ export async function spectraDraftExperimental(
 export async function spectraExportFigure(
   req: SpectraExportFigureRequest,
 ): Promise<ActionReceipt> {
+  if (isOsiMobileHost()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+      kind: "spectrum",
+      format: req.format,
+      transparentBg: req.transparentBg,
+      insetPpmHigh: req.insetPpmHigh ?? null,
+      insetPpmLow: req.insetPpmLow ?? null,
+    });
+    const suggestedName = payload.suggested_name || `bondsmith-spectrum.${req.format}`;
+    const mimeType = payload.mime_type || defaultMimeForExport(req.format);
+    const saved = await osiPlatform.saveOrShareFile(suggestedName, payload.bytes_base64, mimeType);
+    if (!wasDelivered(saved, suggestedName, mimeType)) {
+      return {
+        ok: false,
+        message: "Spectrum export cancelled",
+        elapsed_ms: performance.now() - t0,
+      };
+    }
+    void osiPlatform.triggerHaptic("success");
+    return {
+      ok: true,
+      message: `Shared ${suggestedName}`,
+      elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
+    };
+  }
   if (isTauriRuntime()) {
-    return invoke<ActionReceipt>("spectra_export_figure", {
+    return studioInvoke<ActionReceipt>("spectra_export_figure", {
       format: req.format,
       path: req.path ?? null,
       transparentBg: req.transparentBg,
@@ -1981,10 +2302,12 @@ export async function spectraExportFigure(
   throw new Error(`Spectrum export ${DESKTOP_ONLY}`);
 }
 
+export const exportSpectrum = spectraExportFigure;
+
 export async function assignListLinks(): Promise<readonly AssignmentLinkDto[]> {
   if (!isTauriRuntime()) return [];
   try {
-    const res = await invoke<AssignmentLinkDto[]>("assign_list_links");
+    const res = await studioInvoke<AssignmentLinkDto[]>("assign_list_links");
     return Array.isArray(res) ? res : [];
   } catch {
     return [];
@@ -1997,7 +2320,7 @@ export async function assignCreateLink(
   hSlot?: string | null,
 ): Promise<readonly AssignmentLinkDto[]> {
   if (isTauriRuntime()) {
-    return invoke<AssignmentLinkDto[]>("assign_create_link", {
+    return studioInvoke<AssignmentLinkDto[]>("assign_create_link", {
       atomId,
       multipletId,
       hSlot: hSlot ?? null,
@@ -2008,7 +2331,7 @@ export async function assignCreateLink(
 
 export async function assignDeleteLink(id: string): Promise<readonly AssignmentLinkDto[]> {
   if (isTauriRuntime()) {
-    return invoke<AssignmentLinkDto[]>("assign_delete_link", { id });
+    return studioInvoke<AssignmentLinkDto[]>("assign_delete_link", { id });
   }
   throw new Error(`Assign links ${DESKTOP_ONLY}`);
 }
@@ -2017,25 +2340,25 @@ export async function aiChatStream(
   requestId: string,
   messages: readonly AiStreamMessage[],
 ): Promise<AiChatResponseDto> {
-  if (isTauriRuntime()) {
-    return invoke<AiChatResponseDto>("ai_chat_stream", { requestId, messages });
+  if (hasNativeBondSmithPlugin()) {
+    return studioInvoke<AiChatResponseDto>("ai_chat_stream", { requestId, messages });
   }
   throw new Error(`The AI assistant ${DESKTOP_ONLY}`);
 }
 
 export async function aiChatCancel(requestId: string): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+  if (!hasNativeBondSmithPlugin()) return false;
   try {
-    return await invoke<boolean>("ai_chat_cancel", { requestId });
+    return await studioInvoke<boolean>("ai_chat_cancel", { requestId });
   } catch {
     return false;
   }
 }
 
 export async function aiListModels(): Promise<readonly AiModelInfoDto[]> {
-  if (!isTauriRuntime()) return [];
+  if (!hasNativeBondSmithPlugin()) return [];
   try {
-    const res = await invoke<AiModelInfoDto[]>("ai_list_models");
+    const res = await studioInvoke<AiModelInfoDto[]>("ai_list_models");
     return Array.isArray(res) ? res : [];
   } catch {
     return [];
@@ -2043,16 +2366,16 @@ export async function aiListModels(): Promise<readonly AiModelInfoDto[]> {
 }
 
 export async function aiTestConnection(): Promise<AiConnectionTestDto> {
-  if (isTauriRuntime()) {
-    return invoke<AiConnectionTestDto>("ai_test_connection");
+  if (hasNativeBondSmithPlugin()) {
+    return studioInvoke<AiConnectionTestDto>("ai_test_connection");
   }
   throw new Error(`AI connection test ${DESKTOP_ONLY}`);
 }
 
 export async function aiUpdateSelection(selectionIds: readonly string[]): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!hasNativeBondSmithPlugin()) return;
   try {
-    await invoke<void>("ai_update_selection", { selectionIds });
+    await studioInvoke<void>("ai_update_selection", { selectionIds });
   } catch {
     // Non-fatal
   }
@@ -2330,7 +2653,7 @@ export async function searchChemicals(
 ): Promise<QuickInsertHit[]> {
   if (isTauriRuntime()) {
     try {
-      const res = await invoke<QuickInsertHit[]>("chem_search_names", { query, limit });
+      const res = await studioInvoke<QuickInsertHit[]>("chem_search_names", { query, limit });
       return Array.isArray(res) ? res : [];
     } catch {
       return [];
@@ -2352,7 +2675,7 @@ export async function searchChemicals(
 export async function resolveNameOrCas(query: string): Promise<NameResolutionDto | null> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<NameResolutionDto | null>("chem_resolve_name", { query });
+      return await studioInvoke<NameResolutionDto | null>("chem_resolve_name", { query });
     } catch {
       return null;
     }
@@ -2380,7 +2703,7 @@ export async function resolveNameOrCas(query: string): Promise<NameResolutionDto
 export async function structureToName(): Promise<string | null> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<string | null>("chem_structure_to_name");
+      return await studioInvoke<string | null>("chem_structure_to_name");
     } catch {
       return null;
     }
@@ -2391,7 +2714,7 @@ export async function structureToName(): Promise<string | null> {
 export async function listChemTemplates(category?: string): Promise<ChemTemplateDto[]> {
   if (isTauriRuntime()) {
     try {
-      const res = await invoke<ChemTemplateDto[]>("chem_list_templates", {
+      const res = await studioInvoke<ChemTemplateDto[]>("chem_list_templates", {
         category: category ?? null,
       });
       return Array.isArray(res) ? res : [];
@@ -2408,7 +2731,7 @@ export async function insertFromSmilesOrTemplate(
   payload: QuickInsertPayload,
 ): Promise<SceneRefreshDto> {
   if (isTauriRuntime()) {
-    return invoke<SceneRefreshDto>("chem_insert_quick", { payload });
+    return studioInvoke<SceneRefreshDto>("chem_insert_quick", { payload });
   }
   const props = await loadSmiles(payload.smiles || "CC(=O)Oc1ccccc1C(=O)O");
   const label = payload.name || payload.template_id || props.label;
@@ -2429,7 +2752,7 @@ export async function insertFromSmilesOrTemplate(
 export async function computeMedchemDescriptors(): Promise<PhyschemDescriptorsDto | null> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<PhyschemDescriptorsDto | null>("chem_compute_descriptors");
+      return await studioInvoke<PhyschemDescriptorsDto | null>("chem_compute_descriptors");
     } catch {
       return null;
     }
@@ -2460,7 +2783,7 @@ export async function simulateIsotopePattern(
 ): Promise<IsotopePatternDto | null> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<IsotopePatternDto | null>("chem_simulate_isotope", {
+      return await studioInvoke<IsotopePatternDto | null>("chem_simulate_isotope", {
         adduct,
         resolution: resolution ?? null,
       });
@@ -2511,7 +2834,7 @@ export async function computeReactionStoichiometry(
 ): Promise<StoichTableDto | null> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<StoichTableDto | null>("chem_compute_stoichiometry", {
+      return await studioInvoke<StoichTableDto | null>("chem_compute_stoichiometry", {
         overrides: overrides ?? null,
         ...(scaleMmol !== undefined ? { scaleMmol } : {}),
         ...(isolatedMg !== undefined ? { isolatedMg } : {}),
@@ -2604,7 +2927,7 @@ export async function generateConformer3d(
 ): Promise<Conformer3DDto | null> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<Conformer3DDto | null>("chem_generate_conformer_3d", {
+      return await studioInvoke<Conformer3DDto | null>("chem_generate_conformer_3d", {
         includeHydrogens,
       });
     } catch {
@@ -2677,8 +3000,30 @@ export async function generateConformer3d(
 export async function exportConformerXyz(
   includeHydrogens: boolean,
 ): Promise<ChemicalExportDialogResult> {
+  if (isOsiMobileHost()) {
+    try {
+      const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+        kind: "conformer_xyz",
+        format: "xyz",
+        includeHydrogens,
+      });
+      const suggestedName = payload.suggested_name || "conformer-3d.xyz";
+      const saved = await osiPlatform.saveOrShareFile(
+        suggestedName,
+        payload.bytes_base64,
+        payload.mime_type || "chemical/x-xyz",
+      );
+      if (!wasDelivered(saved, suggestedName, payload.mime_type || "chemical/x-xyz")) {
+        return { ok: false, cancelled: true };
+      }
+      void osiPlatform.triggerHaptic("success");
+      return { ok: true, path: saved.path || suggestedName };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
   if (isTauriRuntime()) {
-    return invoke<ChemicalExportDialogResult>("chem_export_xyz_dialog", { includeHydrogens });
+    return studioInvoke<ChemicalExportDialogResult>("chem_export_xyz_dialog", { includeHydrogens });
   }
   return { ok: false, error: `XYZ file export ${DESKTOP_ONLY}` };
 }
@@ -2688,8 +3033,30 @@ export async function exportConformerXyz(
 export async function exportChemicalFormatDialog(
   format: ChemicalExportFormat,
 ): Promise<ChemicalExportDialogResult> {
+  if (isOsiMobileHost()) {
+    try {
+      const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+        kind: "chemical",
+        format,
+      });
+      const ext = format === "mol_v2000" || format === "mol_v3000" ? "mol" : format;
+      const suggestedName = payload.suggested_name || `bondsmith-structure.${ext}`;
+      const saved = await osiPlatform.saveOrShareFile(
+        suggestedName,
+        payload.bytes_base64,
+        payload.mime_type || defaultMimeForExport(format),
+      );
+      if (!wasDelivered(saved, suggestedName, payload.mime_type || defaultMimeForExport(format))) {
+        return { ok: false, cancelled: true };
+      }
+      void osiPlatform.triggerHaptic("success");
+      return { ok: true, path: saved.path || suggestedName };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
   if (isTauriRuntime()) {
-    return invoke<ChemicalExportDialogResult>("chem_export_format_dialog", { format });
+    return studioInvoke<ChemicalExportDialogResult>("chem_export_format_dialog", { format });
   }
   return { ok: false, error: `Chemical file export (${format}) ${DESKTOP_ONLY}` };
 }
@@ -2697,8 +3064,20 @@ export async function exportChemicalFormatDialog(
 export async function copyChemicalText(
   format: ChemicalCopyFormat,
 ): Promise<ChemicalCopyTextResult> {
+  if (isOsiMobileHost()) {
+    try {
+      const payload = await studioInvoke<MultiUtiClipboardPayload>("clipboard_serialize_ios", {
+        profile: format,
+      });
+      await writeOsiClipboard(payload);
+      void osiPlatform.triggerHaptic("success");
+      return { ok: true, text: payload.plainText ?? "" };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
   if (isTauriRuntime()) {
-    return invoke<ChemicalCopyTextResult>("chem_copy_format_text", { format });
+    return studioInvoke<ChemicalCopyTextResult>("chem_copy_format_text", { format });
   }
   const text =
     format === "smiles"
@@ -2721,7 +3100,7 @@ export async function copyChemicalText(
 export async function predictNmrShifts(): Promise<NmrPredictionReportDto | null> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<NmrPredictionReportDto | null>("nmr_predict_shifts");
+      return await studioInvoke<NmrPredictionReportDto | null>("nmr_predict_shifts");
     } catch {
       return null;
     }
@@ -2760,7 +3139,7 @@ export async function predictNmrShifts(): Promise<NmrPredictionReportDto | null>
 export async function autoAssignNmr(): Promise<AutoAssignSuggestion[]> {
   if (isTauriRuntime()) {
     try {
-      const res = await invoke<AutoAssignSuggestion[]>("nmr_auto_assign");
+      const res = await studioInvoke<AutoAssignSuggestion[]>("nmr_auto_assign");
       return Array.isArray(res) ? res : [];
     } catch {
       return [];
@@ -2776,9 +3155,30 @@ export async function autoAssignNmr(): Promise<AutoAssignSuggestion[]> {
 }
 
 export async function openMultiVendorSpectrumDialog(): Promise<SpectraLoadResult | null> {
+  if (isOsiMobileHost()) {
+    const picked = await osiPlatform.pickFiles(
+      ["jdx", "dx", "jcamp", "fid", "csv", "tsv", "zip"],
+      false,
+    );
+    if (!picked || picked.length === 0) return null;
+    const file = picked[0]!;
+    const loaded = await studioInvoke<SpectraLoadResult | BrukerImport>("spectra_import_path", {
+      path: file.path,
+    });
+    void osiPlatform.triggerHaptic("success");
+    const vendor =
+      "vendor" in loaded && loaded.vendor
+        ? loaded.vendor
+        : inferSpectraVendorFromPath(file.path);
+    return {
+      ...loaded,
+      vendor,
+      message: ("message" in loaded && loaded.message) || `Loaded ${loaded.name}`,
+    };
+  }
   if (isTauriRuntime()) {
     try {
-      return await invoke<SpectraLoadResult | null>("spectra_open_multi_vendor_dialog");
+      return await studioInvoke<SpectraLoadResult | null>("spectra_open_multi_vendor_dialog");
     } catch {
       return null;
     }
@@ -2793,9 +3193,21 @@ export async function openMultiVendorSpectrumDialog(): Promise<SpectraLoadResult
 }
 
 export async function loadOverlaySpectrumDialog(): Promise<SpectraOverlayTrace | null> {
+  if (isOsiMobileHost()) {
+    const picked = await osiPlatform.pickFiles(
+      ["jdx", "dx", "jcamp", "fid", "csv", "tsv", "zip"],
+      false,
+    );
+    if (!picked || picked.length === 0) return null;
+    const trace = await studioInvoke<SpectraOverlayTrace | null>("spectra_load_overlay_path", {
+      path: picked[0]!.path,
+    });
+    if (trace) void osiPlatform.triggerHaptic("success");
+    return trace;
+  }
   if (isTauriRuntime()) {
     try {
-      return await invoke<SpectraOverlayTrace | null>("spectra_load_overlay_dialog");
+      return await studioInvoke<SpectraOverlayTrace | null>("spectra_load_overlay_dialog");
     } catch {
       return null;
     }
@@ -2828,7 +3240,7 @@ export async function openLabExample(
   exampleId: LabExampleId,
 ): Promise<LabExampleLoadResult> {
   if (isTauriRuntime()) {
-    return invoke<LabExampleLoadResult>("study_open_lab_example", { exampleId });
+    return studioInvoke<LabExampleLoadResult>("study_open_lab_example", { exampleId });
   }
   const props = await loadSmiles("CC(=O)Oc1ccccc1C(=O)O");
   const mode: "draw" | "spectra" | "assign" =

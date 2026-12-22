@@ -9,6 +9,9 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:ios-module": "node scripts/build-ios-module.mjs",
+    "test:wasm": "node --test tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

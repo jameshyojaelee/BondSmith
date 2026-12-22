@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-export-open-in-figsmith"
+description = "Enables the export_open_in_figsmith command without any pre-configured scope."
+commands.allow = ["export_open_in_figsmith"]
+
+[[permission]]
+identifier = "deny-export-open-in-figsmith"
+description = "Denies the export_open_in_figsmith command without any pre-configured scope."
+commands.deny = ["export_open_in_figsmith"]

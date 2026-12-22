@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-document-is-dirty"
+description = "Enables the document_is_dirty command without any pre-configured scope."
+commands.allow = ["document_is_dirty"]
+
+[[permission]]
+identifier = "deny-document-is-dirty"
+description = "Denies the document_is_dirty command without any pre-configured scope."
+commands.deny = ["document_is_dirty"]

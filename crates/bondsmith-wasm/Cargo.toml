@@ -1,0 +1,53 @@
+# Browser build of the BondSmith engine for the Open Science Infra PWA. Standalone `[workspace]`
+# (like tauri-plugin-bondsmith), so its wasm-only features never reach the native builds.
+
+[workspace]
+
+[package]
+name = "bondsmith-wasm"
+version = "0.4.0"
+edition = "2024"
+# Same floor as chem-layout, the strictest path dependency.
+rust-version = "1.96"
+license = "MIT"
+publish = false
+repository = "https://github.com/jameshyojaelee/BondSmith"
+description = "BondSmith studio engine (chemical CAD, 1D NMR, export) for the browser, without RDKit"
+authors = ["Bio for Humanity / BondSmith Contributors"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+# `pure`: never look for a C compiler. Set here only, native builds keep their SIMD code.
+blake3 = { version = "1.8", features = ["pure"] }
+bondsmith-memfs = { path = "../bondsmith-memfs" }
+chem-clipboard = { path = "../chem-clipboard" }
+chem-layout = { path = "../chem-layout" }
+chem-model = { path = "../chem-model" }
+chem-rdkit-bridge = { path = "../chem-rdkit-bridge" }
+chem-render = { path = "../chem-render" }
+js-sys = "0.3"
+nmr-dsp = { path = "../nmr-dsp" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+spectra-io = { path = "../spectra-io" }
+thiserror = "2.0"
+# `js`: random bytes and time from the browser.
+uuid = { version = "1.11", features = ["v4", "v7", "serde", "js"] }
+wasm-bindgen = "0.2"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Speed matters more than size here (phase drags run once per display frame) and the result stays
+# far below the 20 MiB per-file limit that build-ios-module.mjs enforces.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

@@ -1,0 +1,15 @@
+[package]
+name = "bondsmith-memfs"
+description = "std stand-in for the browser (wasm32-unknown-unknown) build: in-memory filesystem and injected clock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# No dependencies on purpose: chem-model and spectra-io list this crate for wasm32 only, but Cargo
+# records it in every native lockfile too.
+
+[lints]
+workspace = true

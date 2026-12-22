@@ -18,6 +18,7 @@ pub enum StatusCode {
 }
 
 impl StatusCode {
+    #[cfg(any(not(any(target_os = "ios", target_arch = "wasm32")), bondsmith_ios_static_rdkit))]
     pub(crate) fn from_raw(code: i32) -> Self {
         match code {
             1 => Self::InvalidArgument,
@@ -39,22 +40,29 @@ pub enum BridgeError {
         searched: Vec<PathBuf>,
     },
     /// The file exists but the dynamic loader rejected it.
-    #[error("failed to load {path}: {source}")]
+    #[cfg_attr(not(any(target_os = "ios", target_arch = "wasm32")), error("failed to load {path}: {source}"))]
+    #[cfg_attr(any(target_os = "ios", target_arch = "wasm32"), error("failed to load {path}"))]
     Load {
         /// Library path.
         path: PathBuf,
         /// Loader error.
+        #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
         #[source]
         source: libloading::Error,
     },
     /// A required `chem_bridge_*` symbol is missing.
-    #[error("symbol {name} missing from {path}: {source}")]
+    #[cfg_attr(
+        not(any(target_os = "ios", target_arch = "wasm32")),
+        error("symbol {name} missing from {path}: {source}")
+    )]
+    #[cfg_attr(any(target_os = "ios", target_arch = "wasm32"), error("symbol {name} missing from {path}"))]
     Symbol {
         /// Symbol name.
         name: &'static str,
         /// Library path.
         path: PathBuf,
         /// Loader error.
+        #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
         #[source]
         source: libloading::Error,
     },

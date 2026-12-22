@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-assign-list-links"
+description = "Enables the assign_list_links command without any pre-configured scope."
+commands.allow = ["assign_list_links"]
+
+[[permission]]
+identifier = "deny-assign-list-links"
+description = "Denies the assign_list_links command without any pre-configured scope."
+commands.deny = ["assign_list_links"]

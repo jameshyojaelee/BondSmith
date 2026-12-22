@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-scheme-list-templates"
+description = "Enables the scheme_list_templates command without any pre-configured scope."
+commands.allow = ["scheme_list_templates"]
+
+[[permission]]
+identifier = "deny-scheme-list-templates"
+description = "Denies the scheme_list_templates command without any pre-configured scope."
+commands.deny = ["scheme_list_templates"]

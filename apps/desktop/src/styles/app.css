@@ -3,7 +3,12 @@
   flex-direction: column;
   width: 100vw;
   height: 100vh;
+  height: 100dvh;
   background: var(--bg-chrome);
+}
+
+.osi-panel-pass {
+  display: contents;
 }
 
 /* 40px unified macOS overlay titlebar */
@@ -4155,4 +4160,495 @@ select {
 
 .inspector-stack-bar .bs-stack-divider {
   display: none;
+}
+
+/* ===================================================================================
+ * Open Science Infra iOS / iPadOS Mobile Host, Safe Areas & Adaptive Touch Ergonomics
+ * =================================================================================== */
+
+:root {
+  --osi-sat: env(safe-area-inset-top, 0px);
+  --osi-sab: env(safe-area-inset-bottom, 0px);
+  --osi-sal: env(safe-area-inset-left, 0px);
+  --osi-sar: env(safe-area-inset-right, 0px);
+  --osi-accent: #fb7185;
+  --osi-touch-min: 44px;
+}
+
+html.osi-mobile-host,
+body.osi-mobile-host,
+html.osi-mobile-host #root {
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html.osi-mobile-host .osi-desktop-only,
+html.osi-mobile-host .update-pill,
+html.osi-mobile-host .ai-tabs > .ai-tab:nth-child(3),
+html.osi-mobile-host .ai-provider-list > .ai-provider-card:nth-child(-n + 3),
+html.osi-mobile-host .ai-drawer-foot {
+  display: none !important;
+}
+
+.app-shell.is-osi-mobile {
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  padding-left: var(--osi-sal);
+  padding-right: var(--osi-sar);
+}
+
+.app-shell.is-osi-mobile .workspace-body {
+  position: relative;
+  overflow: hidden;
+}
+
+.app-shell.is-osi-mobile .viewport-canvas {
+  touch-action: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.app-shell.is-osi-mobile .statusbar {
+  padding-bottom: max(var(--osi-sab), 4px);
+  min-height: calc(var(--statusbar-h) + var(--osi-sab));
+}
+
+/* Compact Safe-Area Mobile Host Bar */
+.osi-mobile-host-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: max(var(--osi-sat), 6px);
+  padding-left: max(var(--osi-sal), 10px);
+  padding-right: max(var(--osi-sar), 10px);
+  padding-bottom: 6px;
+  min-height: calc(var(--osi-touch-min) + 12px + var(--osi-sat));
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  position: relative;
+  z-index: 45;
+}
+
+.osi-host-bar-left,
+.osi-host-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.osi-brand-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.osi-brand-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--osi-accent);
+  box-shadow: 0 0 0 2px rgba(251, 113, 133, 0.22);
+  flex-shrink: 0;
+}
+
+.osi-brand-dirty {
+  color: var(--osi-accent);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.osi-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-segmented);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.osi-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  border-radius: 8px;
+  min-height: 38px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.osi-mode-btn.is-active {
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  box-shadow: 0 1px 3px rgba(var(--shadow-rgb), 0.14);
+}
+
+.osi-host-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: var(--osi-touch-min);
+  min-width: var(--osi-touch-min);
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.osi-host-btn:active {
+  transform: scale(0.97);
+}
+
+.osi-host-btn.is-active {
+  background: var(--bg-active);
+  border-color: var(--osi-accent);
+  color: var(--accent-strong);
+}
+
+.osi-share-btn {
+  background: var(--osi-accent);
+  border-color: var(--osi-accent);
+  color: #111214;
+  font-weight: 700;
+}
+
+.osi-figsmith-label-short {
+  display: none;
+}
+
+.osi-share-anchor {
+  position: relative;
+}
+
+.osi-share-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 240px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px rgba(var(--shadow-rgb), 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  z-index: 80;
+}
+
+.osi-share-item {
+  width: 100%;
+  min-height: var(--osi-touch-min);
+  padding: 0 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 13.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.osi-share-item:hover,
+.osi-share-item:active {
+  background: var(--bg-hover);
+}
+
+.osi-share-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-segmented);
+}
+
+.osi-share-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 3px 4px;
+}
+
+/* Collapsible Drawers & Slide-over Sheets (iPad Portrait <1024px & iPhone <640px) */
+.osi-drawer-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--backdrop);
+  z-index: 34;
+}
+
+.osi-mobile-drawer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 38;
+  display: flex;
+  flex-direction: column;
+  width: min(320px, 86vw);
+  background: var(--bg-panel);
+  box-shadow: 0 12px 36px rgba(var(--shadow-rgb), 0.28);
+  overflow: hidden;
+}
+
+.osi-mobile-drawer.osi-drawer-left {
+  left: 0;
+  border-right: 1px solid var(--border-strong);
+  padding-left: var(--osi-sal);
+}
+
+.osi-mobile-drawer.osi-drawer-right {
+  right: 0;
+  border-left: 1px solid var(--border-strong);
+  padding-right: var(--osi-sar);
+}
+
+.osi-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 6px 14px;
+  min-height: 48px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13.5px;
+  color: var(--ink-primary);
+  flex-shrink: 0;
+}
+
+.osi-drawer-close {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  border-radius: 8px;
+  min-width: var(--osi-touch-min);
+  min-height: var(--osi-touch-min);
+  font-size: 20px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.osi-drawer-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.osi-drawer-body > .tool-rail {
+  flex-shrink: 0;
+  padding-bottom: max(var(--osi-sab), 16px);
+}
+
+.osi-drawer-body > .study-tree,
+.osi-mobile-drawer > .study-tree,
+.osi-mobile-drawer > .inspector {
+  width: 100%;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  border: none;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: max(var(--osi-sab), 16px);
+}
+
+/* iPhone (<640px) Bottom Quick Toolbar */
+.osi-phone-bottom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  gap: 4px;
+  padding: 6px 8px max(var(--osi-sab), 8px);
+  background: var(--bg-chrome);
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  z-index: 32;
+}
+
+.osi-bottom-btn {
+  min-height: var(--osi-touch-min);
+  min-width: 48px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.osi-bottom-btn.is-active {
+  background: var(--osi-accent);
+  border-color: var(--osi-accent);
+  color: #111214;
+}
+
+/* Touch Ergonomics: >= 44x44px primary interactive targets on coarse pointers */
+@media (pointer: coarse) {
+  .osi-touch-target,
+  .osi-mode-btn,
+  .osi-host-btn,
+  .mode-tab,
+  .rail-btn,
+  .chrome-icon-btn,
+  .chrome-pill-btn,
+  .primary-btn,
+  .secondary-btn,
+  .pill-action,
+  .hud-btn,
+  .copy-btn,
+  .tree-row,
+  .tree-child-row {
+    min-height: var(--osi-touch-min);
+  }
+
+  .osi-touch-target,
+  .rail-btn,
+  .chrome-icon-btn {
+    min-width: var(--osi-touch-min);
+  }
+
+  .tool-rail {
+    width: 54px;
+    gap: 6px;
+    padding: 8px 4px;
+  }
+
+  .rail-btn {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+/* iPad Landscape (>=1024px) inside OSI Mobile Host */
+@media (min-width: 1024px) {
+  .osi-mobile-host .osi-host-bar-right .osi-figsmith-label-full {
+    display: inline;
+  }
+}
+
+/* iPad Portrait / Split View (640px - 1023px) inside OSI Mobile Host */
+@media (max-width: 1023px) {
+  .osi-mobile-host .osi-figsmith-label-full {
+    display: none;
+  }
+  .osi-mobile-host .osi-figsmith-label-short {
+    display: inline;
+  }
+  .osi-mobile-host .osi-brand-pill {
+    padding: 0 8px;
+  }
+  .osi-mobile-host .osi-host-btn {
+    padding: 0 10px;
+    font-size: 12.5px;
+  }
+  .osi-mobile-host .osi-mode-btn {
+    padding: 0 10px;
+    font-size: 12.5px;
+  }
+}
+
+/* iPhone (<640px) inside OSI Mobile Host: Full-bleed canvas + bottom toolbar + slide-over sheets */
+@media (max-width: 639px) {
+  .osi-mobile-host .osi-mobile-host-bar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding-left: max(var(--osi-sal), 6px);
+    padding-right: max(var(--osi-sar), 6px);
+  }
+
+  .osi-mobile-host .osi-brand-name {
+    display: none;
+  }
+
+  .osi-mobile-host .osi-brand-pill {
+    padding: 0 8px;
+    min-width: 28px;
+    justify-content: center;
+  }
+
+  .osi-mobile-host .osi-mode-switch {
+    order: 3;
+    width: 100%;
+    justify-content: stretch;
+  }
+
+  .osi-mobile-host .osi-mode-btn {
+    flex: 1;
+    text-align: center;
+    padding: 0 8px;
+  }
+
+  .osi-mobile-host .osi-host-btn {
+    padding: 0 9px;
+    font-size: 12px;
+  }
+
+  .osi-mobile-host .osi-mobile-drawer {
+    width: min(92vw, 360px);
+  }
+
+  .osi-mobile-host .osi-mobile-drawer.osi-drawer-right {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: min(74dvh, 560px);
+    border-left: none;
+    border-top: 1px solid var(--border-strong);
+    border-radius: 16px 16px 0 0;
+  }
+
+  .osi-mobile-host .ai-drawer {
+    width: 100vw !important;
+    max-width: 100vw !important;
+  }
 }

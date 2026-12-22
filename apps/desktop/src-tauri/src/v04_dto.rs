@@ -1278,6 +1278,34 @@ struct SmilesBond {
     order: BondOrder,
 }
 
+/// A drawing of `smiles` made without RDKit, and a note for the user when it leaves something out.
+///
+/// The browser build has no RDKit at all, so it uses the full 2D layout of `chem_model::naming`
+/// and refuses what that cannot read.
+#[cfg(target_arch = "wasm32")]
+pub fn scene_without_rdkit(
+    smiles: &str,
+    style_id: &str,
+    bond_len_pt: f64,
+) -> Result<(SceneGraph, String), String> {
+    let drawing = chem_model::naming::scene_from_smiles(smiles, style_id, bond_len_pt)
+        .ok_or_else(|| format!("`{}` is not a known name or a readable SMILES", smiles.trim()))?;
+    let note = match drawing.omitted_stereo {
+        0 => String::new(),
+        n => format!(". The configuration of {n} stereocenter(s) or double bond(s) is not shown"),
+    };
+    Ok((drawing.scene, note))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn scene_without_rdkit(
+    smiles: &str,
+    style_id: &str,
+    bond_len_pt: f64,
+) -> Result<(SceneGraph, String), String> {
+    Ok((fallback_scene_from_smiles(smiles, style_id, bond_len_pt)?, String::new()))
+}
+
 /// Lightweight pure-Rust SMILES parser + deterministic 2D coordinate layout fallback used ONLY
 /// when `libchem_rdkit` is unavailable (e.g. offline test environments without the native dylib).
 pub fn fallback_scene_from_smiles(

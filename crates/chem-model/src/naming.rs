@@ -7,6 +7,10 @@
 //! [`parse_iupac_to_smiles`] returns `None` instead of guessing whenever a name is ambiguous
 //! (e.g. `dibromobenzene` without locants).
 
+mod depict;
+
+pub use depict::{Depiction, scene_from_smiles, scene_to_smiles};
+
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

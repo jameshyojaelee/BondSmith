@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-draw-apply-lint-fix"
+description = "Enables the draw_apply_lint_fix command without any pre-configured scope."
+commands.allow = ["draw_apply_lint_fix"]
+
+[[permission]]
+identifier = "deny-draw-apply-lint-fix"
+description = "Denies the draw_apply_lint_fix command without any pre-configured scope."
+commands.deny = ["draw_apply_lint_fix"]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-calibrate-integral"
+description = "Enables the spectra_calibrate_integral command without any pre-configured scope."
+commands.allow = ["spectra_calibrate_integral"]
+
+[[permission]]
+identifier = "deny-spectra-calibrate-integral"
+description = "Denies the spectra_calibrate_integral command without any pre-configured scope."
+commands.deny = ["spectra_calibrate_integral"]

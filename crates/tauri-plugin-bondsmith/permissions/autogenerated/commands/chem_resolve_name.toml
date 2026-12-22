@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-resolve-name"
+description = "Enables the chem_resolve_name command without any pre-configured scope."
+commands.allow = ["chem_resolve_name"]
+
+[[permission]]
+identifier = "deny-chem-resolve-name"
+description = "Denies the chem_resolve_name command without any pre-configured scope."
+commands.deny = ["chem_resolve_name"]

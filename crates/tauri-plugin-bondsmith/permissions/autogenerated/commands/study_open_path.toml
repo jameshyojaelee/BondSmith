@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-open-path"
+description = "Enables the study_open_path command without any pre-configured scope."
+commands.allow = ["study_open_path"]
+
+[[permission]]
+identifier = "deny-study-open-path"
+description = "Denies the study_open_path command without any pre-configured scope."
+commands.deny = ["study_open_path"]

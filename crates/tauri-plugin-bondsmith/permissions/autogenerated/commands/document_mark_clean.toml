@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-document-mark-clean"
+description = "Enables the document_mark_clean command without any pre-configured scope."
+commands.allow = ["document_mark_clean"]
+
+[[permission]]
+identifier = "deny-document-mark-clean"
+description = "Denies the document_mark_clean command without any pre-configured scope."
+commands.deny = ["document_mark_clean"]

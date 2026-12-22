@@ -158,6 +158,18 @@ interface Camera {
 }
 
 const BASE_PX_PER_PT = 4.2;
+const PALM_REJECT_WINDOW_MS = 350;
+const PALM_CONTACT_MAX_PX = 36;
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_MOVE_SLOP_PX = 8;
+const PEN_DRAG_SLOP_PX = 5;
+
+function triggerOsiHaptic(style: "light" | "medium" | "selection" | "success"): void {
+  if (typeof window === "undefined" || !("__OSI_HOST__" in window && (window as unknown as { __OSI_HOST__?: unknown }).__OSI_HOST__)) return;
+  const invoke = (window as unknown as { __TAURI__?: { core?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<unknown> } }; __TAURI_INTERNALS__?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<unknown> } }).__TAURI__?.core?.invoke
+    ?? (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__?.invoke;
+  void invoke?.("plugin:osi-platform|trigger_haptic", { style }).catch(() => {});
+}
 
 type HandleDragKind =
   | { readonly kind: "rotate"; readonly pivotX: number; readonly pivotY: number; readonly startAngleRad: number; curDeg: number }
@@ -243,6 +255,8 @@ interface ContextMenuState {
 
 interface Press {
   mode: PressMode;
+  pointerId: number;
+  pointerType: string;
   startClientX: number;
   startClientY: number;
   startX: number;
@@ -706,6 +720,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const hoveredRef = useRef<DecodedHitEntry | null>(null);
   const lastWorldRef = useRef<{ x: number; y: number } | null>(null);
   const pressRef = useRef<Press | null>(null);
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const lastPenActiveMsRef = useRef<number>(0);
   const snapGuideRef = useRef<SnapGuideResult | null>(null);
   const chainBadgeRef = useRef<{ x: number; y: number; text: string } | null>(null);
   const selectionRef = useRef<SelSets>(emptySets());
@@ -2523,9 +2539,116 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     });
 
     // ---------------------------------------------------------------------------------------
-    // Pointer interaction
+    // Pointer interaction (Desktop mouse/trackpad + iOS/iPadOS Touch & Apple Pencil)
     // ---------------------------------------------------------------------------------------
     const styleLen = (): number => getStyleSpec(styleIdRef.current).fixedBondLengthPt;
+    const activeTouches = activeTouchesRef.current;
+    const rejectedTouchIds = new Set<number>();
+    let pinchState: { midX: number; midY: number; dist: number } | null = null;
+    let longPressTimer: number | null = null;
+    let longPressOrigin: { pointerId: number; clientX: number; clientY: number } | null = null;
+    let lastSnapHapticKey: string | null = null;
+
+    const isTouchOrPen = (pointerType: string): boolean => pointerType === "touch" || pointerType === "pen";
+    const isLargePalmContact = (e: PointerEvent): boolean =>
+      e.pointerType === "touch" && (e.width > PALM_CONTACT_MAX_PX || e.height > PALM_CONTACT_MAX_PX);
+
+    const cancelLongPress = (): void => {
+      if (longPressTimer !== null) {
+        window.clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+      longPressOrigin = null;
+    };
+
+    const cancelActivePress = (): void => {
+      pressRef.current = null;
+      snapGuideRef.current = null;
+      chainBadgeRef.current = null;
+      lastSnapHapticKey = null;
+      setIsDraggingOverlay(false);
+      wantPreview(null, null);
+    };
+
+    const anchorPinchFromTouches = (): void => {
+      if (activeTouches.size < 2) {
+        pinchState = null;
+        return;
+      }
+      const iter = activeTouches.values();
+      const p1 = iter.next().value as { x: number; y: number };
+      const p2 = iter.next().value as { x: number; y: number };
+      pinchState = {
+        midX: 0.5 * (p1.x + p2.x),
+        midY: 0.5 * (p1.y + p2.y),
+        dist: Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
+      };
+    };
+
+    const openContextMenuAt = (clientX: number, clientY: number): void => {
+      if (readOnlyRef.current || printLockRef.current) return;
+      const rect = cachedRectRef.current;
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      const world = screenToWorld(clientX, clientY);
+      const hit = hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT);
+      setHoverChip(null);
+      if (isAtomish(hit)) {
+        const atomId = hitCacheRef.current.atomIdFor(hit.id);
+        const atom = sceneJsonRef.current?.atoms?.find((a) => a.id === atomId);
+        setCtxMenu({
+          kind: "atom",
+          targetId: atomId,
+          wx: world.x,
+          wy: world.y,
+          rawX: localX,
+          rawY: localY,
+          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
+          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 290))),
+          label: atom?.label_override || atom?.element || "Atom",
+        });
+      } else if (hit?.kind === "bond") {
+        setCtxMenu({
+          kind: "bond",
+          targetId: hit.id,
+          wx: world.x,
+          wy: world.y,
+          rawX: localX,
+          rawY: localY,
+          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
+          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 240))),
+          label: "Bond",
+        });
+      } else {
+        setCtxMenu({
+          kind: "empty",
+          targetId: null,
+          wx: world.x,
+          wy: world.y,
+          rawX: localX,
+          rawY: localY,
+          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
+          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 190))),
+        });
+      }
+    };
+
+    const isOverActiveSelection = (hit: DecodedHitEntry | null, world: { x: number; y: number }): boolean => {
+      const sel = selectionRef.current;
+      if (setsSize(sel) === 0) return false;
+      if (hit) {
+        if (isSchemeHitKind(hit.kind)) {
+          if (sel[OBJECT_SET[hit.kind]].has(hit.id)) return true;
+        } else if (hit.kind === "bond") {
+          if (sel.bonds.has(hit.id)) return true;
+        } else if (sel.atoms.has(hitCacheRef.current.atomIdFor(hit.id))) {
+          return true;
+        }
+      }
+      const wbox = computeSelectionWorldBox(sel);
+      if (!wbox) return false;
+      return world.x >= wbox.minX - HIT_TOL_PT && world.x <= wbox.maxX + HIT_TOL_PT && world.y >= wbox.minY - HIT_TOL_PT && world.y <= wbox.maxY + HIT_TOL_PT;
+    };
 
     const setCursor = (hit: DecodedHitEntry | null, localX?: number, localY?: number): void => {
       let c = "default";
@@ -2717,15 +2840,18 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           if (isAtomish(hit)) emit({ op: "bond_from_atom", atom_id: hit.id, preset });
           else if (hit?.kind === "bond") emit({ op: "bond_click", bond_id: hit.id, preset });
           else emit({ op: "bond_at_point", x: p.startX, y: p.startY, preset });
+          if (isTouchOrPen(p.pointerType)) triggerOsiHaptic("light");
           return;
         case "ring":
           if (isAtomish(hit)) emit({ op: "ring_on_atom", ring, atom_id: hit.id });
           else if (hit?.kind === "bond") emit({ op: "fuse_ring", ring, bond_id: hit.id });
           else emit({ op: "stamp_ring", ring, x: p.startX, y: p.startY });
+          if (isTouchOrPen(p.pointerType)) triggerOsiHaptic("light");
           return;
         case "chain":
           if (isAtomish(hit)) emit({ op: "bond_from_atom", atom_id: hit.id, preset: "single" });
           else emit({ op: "chain", from_atom_id: null, x: p.startX, y: p.startY, angle_deg: 0, bonds: 2 });
+          if (isTouchOrPen(p.pointerType)) triggerOsiHaptic("light");
           return;
         case "text":
           if (isAtomish(hit)) {
@@ -2846,7 +2972,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         const from = isAtomish(p.hit) ? hitCacheRef.current.atom(p.hit.id) ?? p.hit : null;
         const sx = from ? from.anchorX : p.startX;
         const sy = from ? from.anchorY : p.startY;
-        snapGuideRef.current = hitCacheRef.current.computeSnapGuide(
+        const snap = hitCacheRef.current.computeSnapGuide(
           sx,
           sy,
           from ? hitCacheRef.current.atomIdFor(p.hit!.id) : null,
@@ -2854,6 +2980,14 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           p.curY,
           styleLen(),
         );
+        snapGuideRef.current = snap;
+        if (isTouchOrPen(p.pointerType)) {
+          const snapKey = snap.mergeTarget ? `merge:${snap.mergeTarget.id}` : `angle:${snap.snappedAngleDeg}`;
+          if (snapKey !== lastSnapHapticKey) {
+            lastSnapHapticKey = snapKey;
+            triggerOsiHaptic("selection");
+          }
+        }
       } else if (p.mode === "chain") {
         const from = isAtomish(p.hit) ? hitCacheRef.current.atom(p.hit.id) ?? p.hit : null;
         const sx = from ? from.anchorX : p.startX;
@@ -2864,6 +2998,13 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         const bonds = Math.max(1, Math.min(40, Math.round(dist / (styleLen() * Math.cos(Math.PI / 6)))));
         const carbons = from ? bonds : bonds + 1;
         chainBadgeRef.current = { x: p.curX, y: p.curY, text: `C${carbons}` };
+        if (isTouchOrPen(p.pointerType)) {
+          const snapKey = `chain:${angle}:${bonds}`;
+          if (snapKey !== lastSnapHapticKey) {
+            lastSnapHapticKey = snapKey;
+            triggerOsiHaptic("selection");
+          }
+        }
         const op: DrawOp = {
           op: "chain",
           from_atom_id: from ? p.hit!.id : null,
@@ -2873,6 +3014,14 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           bonds,
         };
         wantPreview(`chain:${op.from_atom_id ?? `${p.startX.toFixed(2)},${p.startY.toFixed(2)}`}:${angle}:${bonds}`, op);
+      } else if (p.mode === "arrow") {
+        if (isTouchOrPen(p.pointerType)) {
+          const snapKey = `arrow:${snapArrowEnd(p).deg}`;
+          if (snapKey !== lastSnapHapticKey) {
+            lastSnapHapticKey = snapKey;
+            triggerOsiHaptic("selection");
+          }
+        }
       } else if (p.mode === "move") {
         updateAlignment(p);
       } else if (p.mode === "lasso") {
@@ -2969,6 +3118,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           } else {
             emit({ op: "bond_at_point", x: p.startX, y: p.startY, preset, angle_deg: snap.snappedAngleDeg });
           }
+          if (isTouchOrPen(p.pointerType)) triggerOsiHaptic("light");
         }
       } else if (p.mode === "chain") {
         const key = wantedPreviewRef.current?.key;
@@ -2987,6 +3137,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             angle_deg: angle,
             bonds,
           });
+          if (isTouchOrPen(p.pointerType)) triggerOsiHaptic("light");
         }
       } else if (p.mode === "marquee") {
         const minX = Math.min(p.startX, p.curX);
@@ -3045,6 +3196,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       }
       snapGuideRef.current = null;
       chainBadgeRef.current = null;
+      lastSnapHapticKey = null;
       wantPreview(null, null);
     };
 
@@ -3071,6 +3223,60 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     const onPointerMove = (e: PointerEvent): void => {
+      if (e.pointerType === "pen") {
+        lastPenActiveMsRef.current = performance.now();
+      }
+      if (e.pointerType === "touch") {
+        if (rejectedTouchIds.has(e.pointerId)) return;
+        if (isLargePalmContact(e)) {
+          rejectedTouchIds.add(e.pointerId);
+          activeTouches.delete(e.pointerId);
+          if (pressRef.current?.pointerId === e.pointerId) cancelActivePress();
+          if (longPressOrigin?.pointerId === e.pointerId) cancelLongPress();
+          if (activeTouches.size < 2) pinchState = null;
+          else anchorPinchFromTouches();
+          scheduler.markDirty();
+          return;
+        }
+        if (activeTouches.has(e.pointerId)) {
+          activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        }
+        if (pinchState && activeTouches.size >= 2) {
+          const iter = activeTouches.values();
+          const p1 = iter.next().value as { x: number; y: number };
+          const p2 = iter.next().value as { x: number; y: number };
+          const newMidX = 0.5 * (p1.x + p2.x);
+          const newMidY = 0.5 * (p1.y + p2.y);
+          const newDist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+          const cam = cameraRef.current;
+          cam.cx -= (newMidX - pinchState.midX) / cam.pxPerPt;
+          cam.cy -= (newMidY - pinchState.midY) / cam.pxPerPt;
+          if (pinchState.dist >= 8 && newDist >= 8) {
+            const factor = newDist / pinchState.dist;
+            if (Number.isFinite(factor) && factor > 0 && Math.abs(factor - 1) > 1e-4) {
+              const before = screenToWorld(newMidX, newMidY);
+              cam.pxPerPt = Math.max(0.8, Math.min(24, cam.pxPerPt * factor));
+              const after = screenToWorld(newMidX, newMidY);
+              cam.cx += before.x - after.x;
+              cam.cy += before.y - after.y;
+            }
+          }
+          pinchState = { midX: newMidX, midY: newMidY, dist: newDist };
+          layer0DirtyRef.current = true;
+          syncZoomDisplay();
+          syncSelectionOverlay();
+          scheduler.markDirty();
+          return;
+        }
+        if (!pressRef.current) return;
+      }
+
+      if (longPressOrigin && longPressOrigin.pointerId === e.pointerId) {
+        if (Math.hypot(e.clientX - longPressOrigin.clientX, e.clientY - longPressOrigin.clientY) > LONG_PRESS_MOVE_SLOP_PX) {
+          cancelLongPress();
+        }
+      }
+
       const rect = cachedRectRef.current;
       const localX = e.clientX - rect.left;
       const localY = e.clientY - rect.top;
@@ -3078,6 +3284,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       lastWorldRef.current = world;
       const p = pressRef.current;
       if (p) {
+        if (p.pointerId !== e.pointerId) return;
         if (hoverChipTimerRef.current !== null) {
           window.clearTimeout(hoverChipTimerRef.current);
           hoverChipTimerRef.current = null;
@@ -3098,7 +3305,14 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         p.curX = world.x;
         p.curY = world.y;
         if (p.mode === "pending") {
-          if (Math.hypot(e.clientX - p.startClientX, e.clientY - p.startClientY) > CLICK_SLOP_PX) {
+          const dragSlop =
+            p.pointerType === "touch"
+              ? LONG_PRESS_MOVE_SLOP_PX
+              : p.pointerType === "pen"
+                ? PEN_DRAG_SLOP_PX
+                : CLICK_SLOP_PX;
+          if (Math.hypot(e.clientX - p.startClientX, e.clientY - p.startClientY) > dragSlop) {
+            cancelLongPress();
             beginDrag(p);
           }
         }
@@ -3107,12 +3321,22 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         return;
       }
 
+      // Hover path: drives desktop mouse hover AND Apple Pencil Hover Preview (pointerType === "pen", buttons === 0)
       const hit = hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT);
       const prev = hoveredRef.current;
       if (hit?.id !== prev?.id || hit?.kind !== prev?.kind) {
         hoveredRef.current = hit;
         scheduler.markDirty();
         scheduleHoverChip(hit, localX, localY);
+        if (
+          hit &&
+          e.pointerType === "pen" &&
+          e.buttons === 0 &&
+          (toolRef.current === "bond" || toolRef.current === "ring" || toolRef.current === "chain") &&
+          (isAtomish(hit) || hit.kind === "bond")
+        ) {
+          triggerOsiHaptic("selection");
+        }
       }
       updateHoverPreview(hit, world);
       setCursor(hit, localX, localY);
@@ -3124,6 +3348,37 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       setZoomMenuOpen(false);
       setMiniPopover("none");
       setHoverChip(null);
+
+      if (e.pointerType === "pen") {
+        lastPenActiveMsRef.current = performance.now();
+        // Cancel incidental single-finger palm touch if Apple Pencil touches down
+        if (pressRef.current?.pointerType === "touch") {
+          cancelLongPress();
+          cancelActivePress();
+        }
+      }
+
+      if (e.pointerType === "touch") {
+        if (isLargePalmContact(e)) {
+          rejectedTouchIds.add(e.pointerId);
+          return;
+        }
+        const nextTouchCount = activeTouches.has(e.pointerId) ? activeTouches.size : activeTouches.size + 1;
+        if (nextTouchCount === 1 && performance.now() - lastPenActiveMsRef.current < PALM_REJECT_WINDOW_MS) {
+          rejectedTouchIds.add(e.pointerId);
+          return;
+        }
+        activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        canvas.setPointerCapture(e.pointerId);
+        if (activeTouches.size >= 2) {
+          cancelLongPress();
+          cancelActivePress();
+          anchorPinchFromTouches();
+          scheduler.markDirty();
+          return;
+        }
+      }
+
       if (e.button !== 0 && e.button !== 1) return;
       const pan = spacePanRef.current || e.button === 1;
       if (printLockRef.current && !pan) return;
@@ -3133,12 +3388,16 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       const localY = e.clientY - rect.top;
       const world = screenToWorld(e.clientX, e.clientY);
       const cam = cameraRef.current;
+      const pointerType = e.pointerType || "mouse";
+      lastSnapHapticKey = null;
 
       const handleHit = !pan ? hitTestHandle(localX, localY) : null;
       if (handleHit) {
         setIsDraggingOverlay(true);
         pressRef.current = {
           mode: "handle",
+          pointerId: e.pointerId,
+          pointerType,
           startClientX: e.clientX,
           startClientY: e.clientY,
           startX: world.x,
@@ -3163,15 +3422,18 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         return;
       }
 
+      const downHit = pan ? null : hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT);
       pressRef.current = {
         mode: pan ? "pan" : "pending",
+        pointerId: e.pointerId,
+        pointerType,
         startClientX: e.clientX,
         startClientY: e.clientY,
         startX: world.x,
         startY: world.y,
         curX: world.x,
         curY: world.y,
-        hit: pan ? null : hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT),
+        hit: downHit,
         shift: e.shiftKey,
         alt: e.altKey,
         origCx: cam.cx,
@@ -3186,15 +3448,63 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         guides: [],
       };
       if (pan) canvas.style.cursor = "grabbing";
+
+      // 500ms Long-Press Context Menu on touch / stationary Apple Pencil
+      if (!pan && !readOnlyRef.current && !printLockRef.current && isTouchOrPen(pointerType)) {
+        cancelLongPress();
+        const originPointerId = e.pointerId;
+        const originClientX = e.clientX;
+        const originClientY = e.clientY;
+        const originWorld = world;
+        longPressOrigin = { pointerId: originPointerId, clientX: originClientX, clientY: originClientY };
+        longPressTimer = window.setTimeout(() => {
+          longPressTimer = null;
+          longPressOrigin = null;
+          const activePress = pressRef.current;
+          if (
+            !activePress ||
+            activePress.pointerId !== originPointerId ||
+            activePress.mode !== "pending" ||
+            pinchState !== null ||
+            activeTouches.size > 1
+          ) {
+            return;
+          }
+          const lpHit = activePress.hit;
+          const canOpenMenu =
+            isAtomish(lpHit) ||
+            lpHit?.kind === "bond" ||
+            isOverActiveSelection(lpHit, originWorld) ||
+            toolRef.current === "select" ||
+            toolRef.current === "lasso";
+          if (!canOpenMenu) return;
+          cancelActivePress();
+          triggerOsiHaptic("medium");
+          openContextMenuAt(originClientX, originClientY);
+          scheduler.markDirty();
+        }, LONG_PRESS_MS);
+      }
     };
 
     const onPointerUp = (e: PointerEvent): void => {
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
       }
+      if (e.pointerType === "touch") {
+        if (rejectedTouchIds.delete(e.pointerId)) return;
+        activeTouches.delete(e.pointerId);
+        if (activeTouches.size < 2) {
+          pinchState = null;
+        } else {
+          anchorPinchFromTouches();
+        }
+      }
+      if (longPressOrigin?.pointerId === e.pointerId) {
+        cancelLongPress();
+      }
       const p = pressRef.current;
+      if (!p || p.pointerId !== e.pointerId) return;
       pressRef.current = null;
-      if (!p) return;
       if (p.mode === "pending") commitClick(p);
       else if (p.mode !== "pan") finishDrag(p);
       else setIsDraggingOverlay(false);
@@ -3202,12 +3512,24 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       refreshHover();
     };
 
-    const onPointerCancel = (): void => {
-      pressRef.current = null;
-      snapGuideRef.current = null;
-      chainBadgeRef.current = null;
-      setIsDraggingOverlay(false);
-      wantPreview(null, null);
+    const onPointerCancel = (e: PointerEvent): void => {
+      if (canvas.hasPointerCapture(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+      if (e.pointerType === "touch") {
+        rejectedTouchIds.delete(e.pointerId);
+        activeTouches.delete(e.pointerId);
+        if (activeTouches.size < 2) {
+          pinchState = null;
+        } else {
+          anchorPinchFromTouches();
+        }
+      }
+      if (longPressOrigin?.pointerId === e.pointerId) {
+        cancelLongPress();
+      }
+      if (pressRef.current && pressRef.current.pointerId !== e.pointerId) return;
+      cancelActivePress();
       scheduler.markDirty();
     };
 
@@ -3240,50 +3562,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     const onContextMenu = (e: MouseEvent): void => {
       if (readOnlyRef.current || printLockRef.current) return;
       e.preventDefault();
-      const rect = cachedRectRef.current;
-      const localX = e.clientX - rect.left;
-      const localY = e.clientY - rect.top;
-      const world = screenToWorld(e.clientX, e.clientY);
-      const hit = hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT);
-      setHoverChip(null);
-      if (isAtomish(hit)) {
-        const atomId = hitCacheRef.current.atomIdFor(hit.id);
-        const atom = sceneJsonRef.current?.atoms?.find((a) => a.id === atomId);
-        setCtxMenu({
-          kind: "atom",
-          targetId: atomId,
-          wx: world.x,
-          wy: world.y,
-          rawX: localX,
-          rawY: localY,
-          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
-          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 290))),
-          label: atom?.label_override || atom?.element || "Atom",
-        });
-      } else if (hit?.kind === "bond") {
-        setCtxMenu({
-          kind: "bond",
-          targetId: hit.id,
-          wx: world.x,
-          wy: world.y,
-          rawX: localX,
-          rawY: localY,
-          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
-          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 240))),
-          label: "Bond",
-        });
-      } else {
-        setCtxMenu({
-          kind: "empty",
-          targetId: null,
-          wx: world.x,
-          wy: world.y,
-          rawX: localX,
-          rawY: localY,
-          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 230))),
-          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 190))),
-        });
-      }
+      openContextMenuAt(e.clientX, e.clientY);
     };
 
     const onPointerLeave = (): void => {
@@ -3322,6 +3601,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       canvas.removeEventListener("contextmenu", onContextMenu);
       if (hoverChipTimerRef.current !== null) window.clearTimeout(hoverChipTimerRef.current);
       if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      cancelLongPress();
+      activeTouches.clear();
+      rejectedTouchIds.clear();
       if (!readOnlyRef.current) {
         setEphemeralHover(null, null, null);
       }
@@ -3457,9 +3739,10 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     <div
       ref={containerRef}
       className={`viewport-stage ${printPreviewLock ? "is-print-lock" : ""} ${readOnly ? "is-readonly" : ""}`}
+      style={{ touchAction: "none" }}
       aria-label={readOnly ? "BondSmith Assign Structure Canvas" : "BondSmith Draw Canvas"}
     >
-      <canvas ref={canvasRef} className="viewport-canvas" />
+      <canvas ref={canvasRef} className="viewport-canvas" style={{ touchAction: "none" }} />
 
       {readOnly && armedHint && (
         <div className="assign-armed-banner">{armedHint}</div>

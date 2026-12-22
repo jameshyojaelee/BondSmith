@@ -12,6 +12,7 @@
   "scripts": {
     "check:rust": "cargo check --workspace",
     "test:model": "cargo test -p chem-model",
-    "check:deny": "cargo deny check licenses advisories bans"
+    "check:deny": "cargo deny check licenses advisories bans",
+    "build:ios-module": "node apps/desktop/scripts/build-ios-module.mjs"
   }
 }

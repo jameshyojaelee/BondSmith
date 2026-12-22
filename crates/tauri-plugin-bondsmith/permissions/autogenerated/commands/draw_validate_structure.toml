@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-draw-validate-structure"
+description = "Enables the draw_validate_structure command without any pre-configured scope."
+commands.allow = ["draw_validate_structure"]
+
+[[permission]]
+identifier = "deny-draw-validate-structure"
+description = "Denies the draw_validate_structure command without any pre-configured scope."
+commands.deny = ["draw_validate_structure"]

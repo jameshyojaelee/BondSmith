@@ -4,12 +4,14 @@
 //! - macOS: `NSPasteboard` + lazy `NSPasteboardItemDataProvider` (`UniversalMac` & `MsOfficeSvgFirst`)
 //! - Windows: Win32 delayed rendering (`WM_RENDERFORMAT` / `WM_RENDERALLFORMATS`) + `CF_ENHMETAFILE` (`EmfPlusDual` + `GDICOMMENT`)
 //! - Linux: Wayland/X11 MIME offers with graceful headless fallback
+//! - iOS: Multi-UTI payload serializer (`IosClipboardPayload`) for `UIPasteboard` bridge
 //!
 //! Strictly omits `public.tiff` and plain-text SMILES (`public.utf8-plain-text` / `CF_UNICODETEXT`)
 //! on vector copy (`⌘C` / `⇧⌥⌘C`); plain-text SMILES is exposed exclusively via [`copy_smiles_text`] (`⌥⌘C`).
 //! CDX/CDXML clipboard UTIs are deliberately omitted in `v0.1` (deferred to `v1.0` alongside `cdx-rs`).
 
 pub mod emf_comment;
+pub mod ios;
 pub mod types;
 
 #[cfg(target_os = "macos")]
@@ -26,6 +28,7 @@ pub use emf_comment::{
     encode_emr_comment_record, encode_gdicomment_payload, extract_scene_from_emf_bytes,
     inject_scene_comment_into_emf,
 };
+pub use ios::{IosClipboardPayload, serialize_ios_clipboard};
 pub use types::{
     ClipboardError, ClipboardPayload, ClipboardReadResult, CopyProfile, MIME_PDF, MIME_PLAIN_TEXT,
     MIME_PNG, MIME_SCENE, MIME_SVG, UTI_PDF, UTI_PLAIN_TEXT, UTI_PNG, UTI_SCENE, UTI_SVG,

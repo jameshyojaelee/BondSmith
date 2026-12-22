@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-generate-conformer-3d"
+description = "Enables the chem_generate_conformer_3d command without any pre-configured scope."
+commands.allow = ["chem_generate_conformer_3d"]
+
+[[permission]]
+identifier = "deny-chem-generate-conformer-3d"
+description = "Denies the chem_generate_conformer_3d command without any pre-configured scope."
+commands.deny = ["chem_generate_conformer_3d"]

@@ -892,6 +892,9 @@ impl std::fmt::Debug for EngineCore {
 
 /// Discovers repository root when running from `apps/desktop/src-tauri` or built binary.
 pub fn discover_repo_root() -> Option<PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return None; // no disk; also keeps the build folder's name out of the published .wasm
+    }
     let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()?
         .parent()?
@@ -1909,6 +1912,12 @@ impl EngineCore {
                 }
                 Err(e) => inchi_key = format!("RDKit unavailable: {e}"),
             }
+        }
+
+        // Valid SMILES with stereochemistry, but not in RDKit's canonical atom order.
+        #[cfg(target_arch = "wasm32")]
+        if smiles.is_empty() {
+            smiles = chem_model::naming::scene_to_smiles(&self.scene).unwrap_or_default();
         }
 
         if dummies > 0 {
@@ -3009,12 +3018,18 @@ impl EngineCore {
         if clean.is_empty() {
             return Err("SMILES input is empty".into());
         }
-        let bridge = chem_rdkit_bridge::bridge().map_err(|e| format!("RDKit bridge error: {e}"))?;
-        let mol = bridge
-            .from_smiles(clean)
-            .map_err(|e| format!("RDKit SMILES parse failed: {e}"))?;
-        let style = self.active_style();
-        let frag = scene_from_molecule_2d(&mol, &style);
+        #[cfg(target_arch = "wasm32")]
+        let frag =
+            crate::v04_dto::scene_without_rdkit(clean, &self.active_style_id, self.bond_len())?.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let frag = {
+            let bridge =
+                chem_rdkit_bridge::bridge().map_err(|e| format!("RDKit bridge error: {e}"))?;
+            let mol = bridge
+                .from_smiles(clean)
+                .map_err(|e| format!("RDKit SMILES parse failed: {e}"))?;
+            scene_from_molecule_2d(&mol, &self.active_style())
+        };
         let (dx, dy) = self.compute_insert_offset(&frag, x_pt, y_pt);
         let mut next = self.scene.clone();
         let created = scheme_ops::merge_fragment(&mut next, &frag, dx, dy);
@@ -3557,6 +3572,12 @@ impl EngineCore {
     // Real Bruker 1D NMR Backend (`spectra-io` + `nmr-dsp`)
     // =========================================================================
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn discover_bmrb_samples_dir() -> Option<PathBuf> {
+        Some(PathBuf::from(crate::samples::DIR))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn discover_bmrb_samples_dir() -> Option<PathBuf> {
         if let Some(bundled) = discover_bundled_subdir("samples/bmrb") {
             return Some(bundled);
@@ -3580,7 +3601,9 @@ impl EngineCore {
         let mut out = Vec::new();
         for (dir_name, label) in preferred {
             let full = bmrb_dir.join(dir_name);
-            if full.join("acqus").is_file() && full.join("fid").is_file() {
+            if spectra_io::path_is_file(&full.join("acqus"))
+                && spectra_io::path_is_file(&full.join("fid"))
+            {
                 out.push(DevBmrbFixture {
                     id: dir_name.to_owned(),
                     label: label.to_owned(),
@@ -4653,12 +4676,12 @@ impl EngineCore {
             .unwrap_or_else(|| smiles.clone());
 
         let style = self.active_style();
-        let mut frag = if let Ok(bridge) = chem_rdkit_bridge::bridge()
+        let (mut frag, note) = if let Ok(bridge) = chem_rdkit_bridge::bridge()
             && let Ok(mol) = bridge.from_smiles(&smiles)
         {
-            scene_from_molecule_2d(&mol, &style)
+            (scene_from_molecule_2d(&mol, &style), String::new())
         } else {
-            crate::v04_dto::fallback_scene_from_smiles(&smiles, &self.active_style_id, self.bond_len())?
+            crate::v04_dto::scene_without_rdkit(&smiles, &self.active_style_id, self.bond_len())?
         };
         if scheme_ops::fragment_is_empty(&frag) {
             return Err(format!("Could not lay out structure for `{display_label}`"));
@@ -4666,7 +4689,7 @@ impl EngineCore {
         self.normalize_fragment_to_active_style(&mut frag);
 
         let receipt = if replace {
-            let msg = format!("Replaced with {display_label}");
+            let msg = format!("Replaced with {display_label}{note}");
             let r = self.commit_scene(frag, msg, started)?;
             if !display_label.is_empty() {
                 self.slots[self.active_slot].label = display_label.clone();
@@ -4679,7 +4702,7 @@ impl EngineCore {
             let created = scheme_ops::merge_fragment(&mut next, &frag, dx, dy);
             let mut r = self.commit_scene(
                 next,
-                format!("Inserted {display_label} ({} atoms)", created.atom_ids.len()),
+                format!("Inserted {display_label} ({} atoms){note}", created.atom_ids.len()),
                 started,
             )?;
             r.created = created;
@@ -5432,7 +5455,7 @@ fn collect_bruker_raw_files(exp_dir: &Path) -> BTreeMap<String, Vec<u8>> {
             .filter_map(Result::ok)
             .map(|e| e.path())
             .find(|p| {
-                p.is_dir()
+                spectra_io::path_is_dir(p)
                     && p.file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.eq_ignore_ascii_case("pdata"))
@@ -5445,7 +5468,7 @@ fn collect_bruker_raw_files(exp_dir: &Path) -> BTreeMap<String, Vec<u8>> {
             .filter_map(|e| {
                 let num = e.file_name().to_str()?.parse::<u32>().ok()?;
                 let p = e.path();
-                p.is_dir().then_some((num, p))
+                spectra_io::path_is_dir(&p).then_some((num, p))
             })
             .collect();
         pdirs.sort_by_key(|(n, _)| *n);

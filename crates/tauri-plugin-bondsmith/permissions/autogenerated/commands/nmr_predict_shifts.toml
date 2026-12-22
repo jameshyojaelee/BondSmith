@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-predict-shifts"
+description = "Enables the nmr_predict_shifts command without any pre-configured scope."
+commands.allow = ["nmr_predict_shifts"]
+
+[[permission]]
+identifier = "deny-nmr-predict-shifts"
+description = "Denies the nmr_predict_shifts command without any pre-configured scope."
+commands.deny = ["nmr_predict_shifts"]

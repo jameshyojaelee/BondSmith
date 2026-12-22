@@ -1,21 +1,38 @@
-# BondSmith libchem_rdkit: ONE self-contained shared library
+# BondSmith libchem_rdkit: ONE self-contained native library per target
 #   macOS  libchem_rdkit.dylib   Windows  chem_rdkit.dll   Linux  libchem_rdkit.so
+#   iOS / iOS Simulator (BONDSMITH_BUILD_STATIC_IOS=ON)  libchem_rdkit.a
 # = pinned static RDKit + Schrodinger CoordGen/maeparser + IUPAC InChI + header-only Boost
 #   + our pure extern "C" facade (src/chem_bridge.cpp, include/chem_bridge.h).
 #
 # This file is a two-stage superbuild:
 #   * default (superbuild) stage: ExternalProjects for Boost headers, RDKit (static), and
 #     the facade itself (this same directory, re-entered with -DCHEM_BRIDGE_STAGE=bridge).
-#   * bridge stage (cmake/bridge.cmake): links the facade into the shared library.
+#   * bridge stage (cmake/bridge.cmake): links the facade into the shared library (desktop)
+#     or merges facade + static RDKit archives into libchem_rdkit.a (iOS).
 #
-# Typical use:  scripts/build.sh   (or see README.md for the raw cmake commands)
+# Typical use:  scripts/build.sh  (desktop)  |  scripts/build-ios-xcframework.sh  (iOS)
 
 cmake_minimum_required(VERSION 3.24)
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/versions.cmake")
 
+option(BONDSMITH_BUILD_STATIC_IOS
+  "Build static libchem_rdkit.a archive for Apple iOS / iOS Simulator XCFramework" OFF)
+
 # Must precede project(): project() creates an empty cache entry that a later
 # set(CACHE) would not override, leaving minos = host OS version.
-if(APPLE OR CMAKE_HOST_APPLE)
+if(BONDSMITH_BUILD_STATIC_IOS)
+  if(NOT CMAKE_TOOLCHAIN_FILE AND (NOT DEFINED CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STREQUAL ""))
+    set(CMAKE_SYSTEM_NAME "iOS" CACHE STRING "Target system name for iOS builds")
+  endif()
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "16.0" CACHE STRING "Minimum iOS version")
+  set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target iOS architecture(s)")
+  if(NOT DEFINED CMAKE_TRY_COMPILE_TARGET_TYPE OR CMAKE_TRY_COMPILE_TARGET_TYPE STREQUAL "")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  endif()
+  if(NOT DEFINED CMAKE_FIND_ROOT_PATH_MODE_PROGRAM OR CMAKE_FIND_ROOT_PATH_MODE_PROGRAM STREQUAL "")
+    set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+  endif()
+elseif(APPLE OR CMAKE_HOST_APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 endif()
 
@@ -59,7 +76,21 @@ set(_common_args
   -DBoost_DIR=${_boost_cfg_dir}
   -DBoost_NO_SYSTEM_PATHS=ON
 )
-if(APPLE)
+if(BONDSMITH_BUILD_STATIC_IOS)
+  list(APPEND _common_args
+    -DBONDSMITH_BUILD_STATIC_IOS=ON
+    -DCMAKE_SYSTEM_NAME=iOS
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
+    -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+    -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER)
+  if(CMAKE_OSX_SYSROOT)
+    list(APPEND _common_args "-DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}")
+  endif()
+  if(CMAKE_TOOLCHAIN_FILE)
+    list(APPEND _common_args "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
+  endif()
+elseif(APPLE)
   list(APPEND _common_args
     -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
     -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES})
@@ -136,6 +167,12 @@ set(_rdkit_args
   -DRDK_BUILD_THREADSAFE_SSS=ON
   -DRDK_INSTALL_PYTHON_TESTS=OFF
 )
+if(BONDSMITH_BUILD_STATIC_IOS)
+  # Platform/Darwin.cmake sets CMAKE_FIND_ROOT_PATH_MODE_{PACKAGE,INCLUDE,LIBRARY}=ONLY
+  # on iOS. Expose our staged Boost headers prefix in CMAKE_FIND_ROOT_PATH while keeping
+  # host prefixes blocked.
+  list(APPEND _rdkit_args "-DCMAKE_FIND_ROOT_PATH=${_boost_prefix}")
+endif()
 
 ExternalProject_Add(rdkit
   DEPENDS           boost_headers
@@ -161,12 +198,20 @@ ExternalProject_Add_Step(rdkit verify_flags
 
 # ---------------------------------------------------------------------------
 # 3. The facade -> libchem_rdkit (this directory, bridge stage)
+set(_bridge_extra_args)
+if(BONDSMITH_BUILD_STATIC_IOS)
+  list(APPEND _bridge_extra_args
+    "-DCMAKE_FIND_ROOT_PATH=${_rdkit_prefix}$<SEMICOLON>${_boost_prefix}")
+endif()
+
 ExternalProject_Add(chem_rdkit
   DEPENDS           rdkit
   SOURCE_DIR        ${CMAKE_CURRENT_SOURCE_DIR}
   BINARY_DIR        ${CMAKE_BINARY_DIR}/bridge
   CMAKE_ARGS        ${_common_args}
+                    ${_bridge_extra_args}
                     -DCHEM_BRIDGE_STAGE=bridge
+                    -DBONDSMITH_BUILD_STATIC_IOS=${BONDSMITH_BUILD_STATIC_IOS}
                     -DRDKit_DIR=${_rdkit_prefix}/lib/cmake/rdkit
                     -DCMAKE_PREFIX_PATH=${_rdkit_prefix}$<SEMICOLON>${_boost_prefix}
                     -DRDKIT_SOURCE_DIR=${_rdkit_src}
