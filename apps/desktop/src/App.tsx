@@ -49,7 +49,6 @@ import {
   copyToClipboard,
   deleteCompound,
   documentIsDirty,
-  documentMarkClean,
   drawApplyLintFix,
   drawImportFile,
   drawInsertSmiles,
@@ -218,6 +217,15 @@ const SELECT_CREATED_OPS = new Set<DrawOp["op"]>([
   "add_stamp",
 ]);
 
+/** What the user was about to do when the unsaved-changes prompt interrupted them. */
+type PendingLeave = (
+  | { readonly kind: "close" }
+  | { readonly kind: "open_dialog" }
+  | { readonly kind: "open_path"; readonly path: string }
+) & { /** Saved, but the check that nothing is left unsaved did not pass. */ readonly unconfirmed?: boolean };
+
+const fileNameOf = (path: string): string => path.split(/[\\/]/).pop() || path;
+
 const STUDY_EXTENSIONS = /\.(chem|chemz)$/i;
 const STRUCTURE_IMPORT_EXTENSIONS = /\.(png|pdf|svg|mol|sdf|cdxml|json)$/i;
 
@@ -287,7 +295,7 @@ export const App: React.FC = () => {
   const [guideOpen, setGuideOpen] = useState<boolean>(false);
   const [updateOpen, setUpdateOpen] = useState<boolean>(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const [closeConfirmOpen, setCloseConfirmOpen] = useState<boolean>(false);
+  const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null);
   const [dirty, setDirty] = useState<boolean>(false);
   const [hoverKeysEnabled, setHoverKeysEnabled] = useState<boolean>(readHoverKeysPreference);
   const [showWarnings, setShowWarnings] = useState<boolean>(true);
@@ -336,6 +344,8 @@ export const App: React.FC = () => {
   const dirtyRef = useRef<boolean>(dirty);
   dirtyRef.current = dirty;
   const allowCloseRef = useRef<boolean>(false);
+  /** Text and drawing edits sent to the engine but not answered yet; each resolves to "it landed". */
+  const pendingEditsRef = useRef<Set<Promise<boolean>>>(new Set());
   const spectraRef = useRef<SpectraState>(spectra);
   spectraRef.current = spectra;
   const multipletsRef = useRef<readonly MultipletDto[]>(multiplets);
@@ -541,6 +551,35 @@ export const App: React.FC = () => {
     if (isTauriRuntime()) scheduleRdkitRefresh();
   }, [applyStudy, refreshScene, scheduleRdkitRefresh]);
 
+  /**
+   * Applies text still being typed, so saving includes it and the unsaved check sees it. Resolves
+   * `false` when the engine refuses it; the caller should then stop, not lose it.
+   */
+  const settleDrafts = useCallback(async (): Promise<boolean> => {
+    let landed = (await drawRef.current?.commitDraft()) ?? true;
+    // Side-panel fields commit on blur, which neither a shortcut nor closing the window triggers.
+    const field = document.activeElement;
+    if (landed && field instanceof HTMLElement && isEditableElement(field) && !field.closest(".label-editor")) {
+      field.blur();
+      field.focus({ preventScroll: true });
+    }
+    for (const ok of await Promise.all(pendingEditsRef.current)) landed &&= ok;
+    if (!landed) toast("error", "The text you are typing could not be added. Change it, or press Esc to drop it, then try again.");
+    return landed;
+  }, [toast]);
+
+  /** True when nothing would be lost. Otherwise raises the unsaved-changes prompt for `leave`. */
+  const canLeave = useCallback(
+    async (leave: PendingLeave): Promise<boolean> => {
+      if (!(await settleDrafts())) return false;
+      // The engine can be dirty before React hears about it, so ask it too.
+      if (!dirtyRef.current && !(await documentIsDirty())) return true;
+      setPendingLeave(leave);
+      return false;
+    },
+    [settleDrafts],
+  );
+
   // Non-blocking in-app unsaved-changes close guard on native window close
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -548,11 +587,9 @@ export const App: React.FC = () => {
     let unlisten: (() => void) | null = null;
     try {
       void getCurrentWindow()
-        .onCloseRequested((event) => {
-          if (dirtyRef.current && !allowCloseRef.current) {
-            event.preventDefault();
-            setCloseConfirmOpen(true);
-          }
+        .onCloseRequested(async (event) => {
+          // Tauri waits for this handler before it closes the window.
+          if (!allowCloseRef.current && !(await canLeave({ kind: "close" }))) event.preventDefault();
         })
         .then((fn) => {
           if (disposed) fn();
@@ -566,20 +603,22 @@ export const App: React.FC = () => {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [canLeave]);
 
   useEffect(() => {
-    if (!closeConfirmOpen) return;
+    if (!pendingLeave) return;
     const onKey = (e: KeyboardEvent): void => {
+      // Keep canvas shortcuts (Delete, Space-pan, tool keys) from reaching the drawing behind the
+      // prompt. Native Enter / Space / Tab behaviour on the focused button is unaffected.
+      e.stopPropagation();
       if (e.key === "Escape") {
         e.preventDefault();
-        e.stopPropagation();
-        setCloseConfirmOpen(false);
+        setPendingLeave(null);
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [closeConfirmOpen]);
+  }, [pendingLeave]);
 
   const appVersion = runtimeStatus?.version ?? APP_VERSION_FALLBACK;
   const appVersionRef = useRef<string>(appVersion);
@@ -627,10 +666,12 @@ export const App: React.FC = () => {
     [syncAfterChange],
   );
 
-  const runEdit = useCallback(
-    async (op: DrawOp) => {
+  const applyEdit = useCallback(
+    async (op: DrawOp): Promise<boolean> => {
+      let landed = false;
       try {
         const receipt = await applyDrawEdit(op);
+        landed = receipt.ok;
         if (!KEEP_SELECTION_OPS.has(op.op)) drawRef.current?.clearSelection();
         await afterEdit(receipt);
         if (SELECT_CREATED_OPS.has(op.op) && receipt.created) {
@@ -639,8 +680,20 @@ export const App: React.FC = () => {
       } catch (err) {
         toast("error", errorText(err));
       }
+      return landed;
     },
     [afterEdit, toast],
+  );
+
+  /** Resolves `false` when the engine refused the edit. */
+  const runEdit = useCallback(
+    (op: DrawOp): Promise<boolean> => {
+      const edit = applyEdit(op);
+      pendingEditsRef.current.add(edit);
+      void edit.finally(() => pendingEditsRef.current.delete(edit));
+      return edit;
+    },
+    [applyEdit],
   );
 
   const handleApplyLintFix = useCallback(
@@ -957,6 +1010,7 @@ export const App: React.FC = () => {
   // ------------------------------------------------------------------ files & export
   const handleSave = useCallback(
     async (saveAs: boolean): Promise<boolean> => {
+      if (!(await settleDrafts())) return false;
       try {
         const outcome = await saveStudyDialog(saveAs);
         if (outcome.cancelled) {
@@ -964,8 +1018,9 @@ export const App: React.FC = () => {
           return false;
         }
         if (outcome.result) applyStudy(outcome.result);
-        setDirty(false);
-        await documentMarkClean();
+        // Saving already marked the engine clean. Read the flag back, never clear it here: an edit
+        // that landed after the file was written is not in the file.
+        setDirty(await documentIsDirty());
         toast("ok", outcome.message);
         return true;
       } catch (err) {
@@ -973,28 +1028,10 @@ export const App: React.FC = () => {
         return false;
       }
     },
-    [applyStudy, toast],
+    [applyStudy, settleDrafts, toast],
   );
 
-  const handleConfirmSaveAndClose = useCallback(async () => {
-    const saved = await handleSave(false);
-    if (!saved) return;
-    allowCloseRef.current = true;
-    setCloseConfirmOpen(false);
-    if (isTauriRuntime()) {
-      await getCurrentWindow().destroy();
-    }
-  }, [handleSave]);
-
-  const handleConfirmDiscardAndQuit = useCallback(async () => {
-    allowCloseRef.current = true;
-    setCloseConfirmOpen(false);
-    if (isTauriRuntime()) {
-      await getCurrentWindow().destroy();
-    }
-  }, []);
-
-  const handleOpen = useCallback(async () => {
+  const openStudyFromDialog = useCallback(async () => {
     try {
       const outcome = await openStudyDialog();
       if (outcome.cancelled) {
@@ -1017,6 +1054,67 @@ export const App: React.FC = () => {
       toast("error", `Open failed: ${errorText(err)}`);
     }
   }, [applyStudy, refreshScene, scheduleRdkitRefresh, toast]);
+
+  const openStudyFromPath = useCallback(
+    async (path: string) => {
+      try {
+        await openStudyDocument(path);
+        const st = await getStudyState();
+        if (st) applyStudy(st, true);
+        setDirty(false);
+        setActiveMode("draw");
+        drawRef.current?.clearSelection();
+        await refreshScene();
+        drawRef.current?.fitCamera();
+        scheduleRdkitRefresh();
+        toast("ok", `Opened ${fileNameOf(path)}`);
+      } catch (err) {
+        toast("error", `Open failed: ${errorText(err)}`);
+      }
+    },
+    [applyStudy, refreshScene, scheduleRdkitRefresh, toast],
+  );
+
+  const proceedWithLeave = useCallback(
+    async (leave: PendingLeave) => {
+      setPendingLeave(null);
+      if (leave.kind === "open_dialog") {
+        await openStudyFromDialog();
+      } else if (leave.kind === "open_path") {
+        await openStudyFromPath(leave.path);
+      } else if (isTauriRuntime()) {
+        allowCloseRef.current = true;
+        try {
+          await getCurrentWindow().destroy();
+        } catch (err) {
+          allowCloseRef.current = false;
+          toast("error", `Could not close the window: ${errorText(err)}`);
+        }
+      }
+    },
+    [openStudyFromDialog, openStudyFromPath, toast],
+  );
+
+  /** Opening replaces every compound and the undo history, so ask first when work is unsaved. */
+  const requestOpen = useCallback(
+    async (leave: PendingLeave) => {
+      if (await canLeave(leave)) await proceedWithLeave(leave);
+    },
+    [canLeave, proceedWithLeave],
+  );
+
+  const handleConfirmSaveAndLeave = useCallback(async () => {
+    if (!pendingLeave) return;
+    if (!(await handleSave(false))) return;
+    // Something changed after the file was written, or the check failed: keep asking.
+    if (await documentIsDirty()) {
+      setPendingLeave((cur) => cur && { ...cur, unconfirmed: true });
+      return;
+    }
+    await proceedWithLeave(pendingLeave);
+  }, [handleSave, pendingLeave, proceedWithLeave]);
+
+  const handleOpen = useCallback(() => requestOpen({ kind: "open_dialog" }), [requestOpen]);
 
   const handleExport = useCallback(
     async (format: ExportFormat) => {
@@ -2001,22 +2099,7 @@ export const App: React.FC = () => {
     if (paths.length === 0) return;
     const studyPath = paths.find((p) => STUDY_EXTENSIONS.test(p));
     if (studyPath) {
-      void (async () => {
-        try {
-          await openStudyDocument(studyPath);
-          const st = await getStudyState();
-          if (st) applyStudy(st, true);
-          setDirty(false);
-          setActiveMode("draw");
-          drawRef.current?.clearSelection();
-          await refreshScene();
-          drawRef.current?.fitCamera();
-          scheduleRdkitRefresh();
-          toast("ok", `Opened ${studyPath.split("/").pop() ?? studyPath}`);
-        } catch (err) {
-          toast("error", `Open failed: ${errorText(err)}`);
-        }
-      })();
+      void requestOpen({ kind: "open_path", path: studyPath });
       return;
     }
 
@@ -2285,7 +2368,7 @@ export const App: React.FC = () => {
                 printPreviewLock={printPreviewLock}
                 spacePanHeld={spacePanHeld}
                 theme={theme}
-                onEdit={(op) => void runEdit(op)}
+                onEdit={runEdit}
                 onAction={(action, targetId) => void executeAction(action, targetId, false)}
                 onSelectionChange={setSelection}
                 onHint={setStatusMessage}
@@ -2449,13 +2532,14 @@ export const App: React.FC = () => {
         onToast={toast}
       />
 
-      {closeConfirmOpen && (
-        <div className="palette-backdrop export-backdrop" onClick={() => setCloseConfirmOpen(false)}>
+      {pendingLeave && (
+        <div className="palette-backdrop export-backdrop" onClick={() => setPendingLeave(null)}>
           <div
             className="close-confirm-dialog"
             role="dialog"
             aria-modal="true"
             aria-label="Unsaved Changes"
+            aria-describedby="unsaved-changes-body"
             onClick={(e) => e.stopPropagation()}
           >
             <header className="update-head">
@@ -2463,33 +2547,50 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className="chrome-icon-btn"
-                onClick={() => setCloseConfirmOpen(false)}
-                aria-label="Cancel close"
+                onClick={() => setPendingLeave(null)}
+                aria-label={pendingLeave.kind === "close" ? "Cancel close" : "Cancel open"}
                 title="Cancel (Esc)"
               >
                 ×
               </button>
             </header>
-            <p className="close-confirm-body">
-              You have unsaved changes in <strong>{studyName}</strong>. Do you want to save your study before closing?
+            <p id="unsaved-changes-body" className="close-confirm-body">
+              You have unsaved changes in <strong>{studyName}</strong>. Do you want to save your study before{" "}
+              {pendingLeave.kind === "close" ? (
+                "closing"
+              ) : pendingLeave.kind === "open_path" ? (
+                <>
+                  opening <strong>{fileNameOf(pendingLeave.path)}</strong>
+                </>
+              ) : (
+                "opening another one"
+              )}
+              ?
             </p>
+            {pendingLeave.unconfirmed && (
+              <p role="alert" className="close-confirm-body">
+                Could not confirm that every change was saved, so this study is still open. Try again, or discard to
+                continue anyway.
+              </p>
+            )}
             <div className="close-confirm-actions">
-              <button type="button" className="secondary-btn" onClick={() => setCloseConfirmOpen(false)}>
+              <button type="button" className="secondary-btn" onClick={() => setPendingLeave(null)}>
                 Cancel
               </button>
               <button
                 type="button"
                 className="secondary-btn danger"
-                onClick={() => void handleConfirmDiscardAndQuit()}
+                onClick={() => void proceedWithLeave(pendingLeave)}
               >
-                Discard &amp; Quit
+                {pendingLeave.kind === "close" ? "Discard & Quit" : "Discard & Open"}
               </button>
               <button
                 type="button"
                 className="primary-btn"
-                onClick={() => void handleConfirmSaveAndClose()}
+                autoFocus
+                onClick={() => void handleConfirmSaveAndLeave()}
               >
-                Save &amp; Close
+                {pendingLeave.kind === "close" ? "Save & Close" : "Save & Open"}
               </button>
             </div>
           </div>

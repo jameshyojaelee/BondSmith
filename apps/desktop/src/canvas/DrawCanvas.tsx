@@ -85,6 +85,11 @@ export function fromSchemeSelection(sel: Partial<SchemeSelection>): DrawSelectio
 export interface DrawCanvasHandle {
   /** Opens the inline label editor over `targetId` (atom / superatom id). */
   openLabelEditor(targetId: string): void;
+  /**
+   * Applies text still being typed in an inline editor. Resolves `false`, with the editor and its
+   * text restored, when the edit is refused; `true` when it landed or there was nothing to apply.
+   */
+  commitDraft(): Promise<boolean>;
   selectAll(): void;
   clearSelection(): void;
   getSelection(): DrawSelection;
@@ -114,7 +119,8 @@ export interface DrawCanvasProps {
   readonly printPreviewLock: boolean;
   readonly spacePanHeld: boolean;
   readonly theme: ResolvedTheme;
-  readonly onEdit: (op: DrawOp) => void;
+  /** Resolves `false` when the edit was refused. */
+  readonly onEdit: (op: DrawOp) => void | Promise<boolean>;
   readonly onAction?: (action: string, targetId?: string) => void;
   readonly onSelectionChange: (selection: DrawSelection) => void;
   readonly onHint?: (text: string) => void;
@@ -616,6 +622,11 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const [labelDraft, setLabelDraft] = useState<string>("");
   const [belowDraft, setBelowDraft] = useState<string>("");
   const labelCancelledRef = useRef<boolean>(false);
+  /** The open editor until something commits or closes it, so one draft can never commit twice. */
+  const editorRef = useRef<FloatEditor | null>(null);
+  editorRef.current = editor;
+  /** What the open editor started with, to tell typed text from an untouched editor. */
+  const openedDraftRef = useRef<{ readonly label: string; readonly below: string }>({ label: "", below: "" });
 
   const [zoomPct, setZoomPctState] = useState<number>(100);
   const [zoomMenuOpen, setZoomMenuOpen] = useState<boolean>(false);
@@ -808,18 +819,23 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     markDirty();
   };
 
+  const beginDraft = (label: string, below = ""): void => {
+    labelCancelledRef.current = false;
+    openedDraftRef.current = { label, below };
+    setLabelDraft(label);
+    setBelowDraft(below);
+  };
+
   const openEditorAt = (atomId: string | null, wx: number, wy: number): void => {
     const [sx, sy] = worldToLocalPx(wx, wy);
-    labelCancelledRef.current = false;
-    setLabelDraft("");
+    beginDraft("");
     setEditor({ kind: "label", atomId, wx, wy, sx, sy });
   };
 
   const openTextEditorAt = (textId: string | null, wx: number, wy: number): void => {
     const [sx, sy] = worldToLocalPx(wx, wy);
-    labelCancelledRef.current = false;
     const existing = textId ? sceneJsonRef.current?.text_boxes?.find((t) => t.id === textId) : undefined;
-    setLabelDraft(existing ? richTextToMarkup(existing.content) : "");
+    beginDraft(existing ? richTextToMarkup(existing.content) : "");
     setEditor({ kind: "text", textId, wx, wy, sx, sy });
   };
 
@@ -828,9 +844,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     if (!hit) return;
     const [sx, sy] = worldToLocalPx(0.5 * (hit.anchorX + hit.auxX), 0.5 * (hit.anchorY + hit.auxY));
     const arrow = sceneJsonRef.current?.arrows?.find((a) => a.id === arrowId);
-    labelCancelledRef.current = false;
-    setLabelDraft(richTextToMarkup(arrow?.above_label));
-    setBelowDraft(richTextToMarkup(arrow?.below_label));
+    beginDraft(richTextToMarkup(arrow?.above_label), richTextToMarkup(arrow?.below_label));
     setEditor({ kind: "arrow", arrowId, sx, sy });
   };
   const openArrowEditorRef = useRef(openArrowEditor);
@@ -842,6 +856,14 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     openLabelEditor: (targetId: string) => {
       const atom = hitCacheRef.current.atom(targetId);
       if (atom) openEditorAt(hitCacheRef.current.atomIdFor(targetId), atom.anchorX, atom.anchorY);
+    },
+    commitDraft: async () => {
+      const ed = editorRef.current;
+      const opened = openedDraftRef.current;
+      if (!ed || (labelDraft === opened.label && belowDraft === opened.below)) return true;
+      if (await commitEditor(labelDraft, belowDraft)) return true;
+      setEditor(ed);
+      return false;
     },
     selectAll: () => {
       const cache = hitCacheRef.current;
@@ -3088,29 +3110,30 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
   const closeEditor = (): void => setEditor(null);
 
-  const commitEditor = (text: string, below?: string): void => {
-    const ed = editor;
+  const commitEditor = async (text: string, below?: string): Promise<boolean> => {
+    const ed = editorRef.current;
+    editorRef.current = null;
     setEditor(null);
-    if (!ed) return;
-    const emit = callbacksRef.current.onEdit;
+    if (!ed) return true;
+    const emit = async (op: DrawOp): Promise<boolean> => (await callbacksRef.current.onEdit(op)) !== false;
     if (ed.kind === "label") {
       const clean = text.trim();
-      if (clean.length === 0) return;
-      emit({ op: "set_label", atom_id: ed.atomId, x: ed.wx, y: ed.wy, text: clean });
+      if (clean.length === 0) return true;
+      return emit({ op: "set_label", atom_id: ed.atomId, x: ed.wx, y: ed.wy, text: clean });
     } else if (ed.kind === "text") {
       const clean = text.trim();
-      if (clean.length === 0) return;
+      if (clean.length === 0) return true;
       if (ed.textId) {
-        emit({
+        return emit({
           op: "set_style",
           selection: toSchemeSelection({ ...EMPTY_DRAW_SELECTION, texts: [ed.textId] }),
           patch: { markup: clean },
         });
       } else {
-        emit({ op: "add_text_box", x: ed.wx, y: ed.wy, markup: clean });
+        return emit({ op: "add_text_box", x: ed.wx, y: ed.wy, markup: clean });
       }
     } else {
-      emit({
+      return emit({
         op: "set_style",
         selection: toSchemeSelection({ ...EMPTY_DRAW_SELECTION, arrows: [ed.arrowId] }),
         patch: { above: text, below: below ?? "" },
@@ -3120,7 +3143,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
   const inputKeys = (e: React.KeyboardEvent<HTMLInputElement>): void => {
     e.stopPropagation();
-    if (e.key === "Enter") commitEditor(labelDraft, belowDraft);
+    if (e.key === "Enter") void commitEditor(labelDraft, belowDraft);
     else if (e.key === "Escape") {
       labelCancelledRef.current = true;
       closeEditor();
@@ -3131,7 +3154,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     e.stopPropagation();
     if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      commitEditor(labelDraft, belowDraft);
+      void commitEditor(labelDraft, belowDraft);
     } else if (e.key === "Escape") {
       labelCancelledRef.current = true;
       closeEditor();
@@ -3717,7 +3740,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             onChange={(e) => setLabelDraft(e.target.value)}
             onKeyDown={inputKeys}
             onBlur={() => {
-              if (!labelCancelledRef.current && labelDraft.trim()) commitEditor(labelDraft);
+              if (!labelCancelledRef.current && labelDraft.trim()) void commitEditor(labelDraft);
               else closeEditor();
             }}
           />
@@ -3729,7 +3752,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
                 className="label-chip"
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  commitEditor(s);
+                  void commitEditor(s);
                 }}
               >
                 {s}
@@ -3752,7 +3775,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             onChange={(e) => setLabelDraft(e.target.value)}
             onKeyDown={textareaKeys}
             onBlur={() => {
-              if (!labelCancelledRef.current && labelDraft.trim()) commitEditor(labelDraft);
+              if (!labelCancelledRef.current && labelDraft.trim()) void commitEditor(labelDraft);
               else closeEditor();
             }}
           />
@@ -3804,7 +3827,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
               className="label-chip"
               onMouseDown={(e) => {
                 e.preventDefault();
-                commitEditor(labelDraft, belowDraft);
+                void commitEditor(labelDraft, belowDraft);
               }}
             >
               Apply

@@ -26,6 +26,9 @@ use crate::linux_guard::{CRASH_SENTINEL_WINDOW_SECS, LinuxGraphicsGuardReport};
 /// Tauri event emitted when the OS opens files with BondSmith (Finder double-click / dock drop).
 pub const OPEN_FILES_EVENT: &str = "bondsmith://open-files";
 
+/// Menu id of the guarded Quit item (`⌘Q`).
+const QUIT_MENU_ID: &str = "app.quit";
+
 /// Normalizes a CLI argument or `file://` URL into a local filesystem path string.
 #[must_use]
 pub fn normalize_open_path(raw: &str) -> Option<String> {
@@ -92,6 +95,11 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
         .manage(state)
         .setup(move |app| {
             // Native OS menu bar (macOS Help fuzzy search + real native accelerators)
+            // Not the predefined Quit item: on macOS that sends `terminate:`, which exits without
+            // `CloseRequested` and so skips the unsaved-changes prompt.
+            let mi_quit = MenuItemBuilder::with_id(QUIT_MENU_ID, "Quit BondSmith")
+                .accelerator("CmdOrCtrl+Q")
+                .build(app)?;
             let app_menu = SubmenuBuilder::new(app, "BondSmith")
                 .about(None)
                 .text("app.check_updates", "Check for Updates…")
@@ -102,7 +110,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 .hide_others()
                 .show_all()
                 .separator()
-                .quit()
+                .item(&mi_quit)
                 .build()?;
 
             let mi_new_compound = MenuItemBuilder::with_id("file.new_compound", "New Compound")
@@ -213,6 +221,20 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
 
             app.on_menu_event(|app_handle, event| {
                 let id = event.id().as_ref();
+                if id == QUIT_MENU_ID {
+                    // Same path as the window's close button, so the frontend can ask to save.
+                    match app_handle.get_webview_window("main") {
+                        Some(window) => {
+                            // A minimized window would hide the prompt.
+                            if window.is_minimized().unwrap_or(false) {
+                                let _ = window.unminimize();
+                            }
+                            let _ = window.close();
+                        }
+                        None => app_handle.exit(0),
+                    }
+                    return;
+                }
                 let _ = match id {
                     "app.check_updates" | "help.check_updates" => {
                         app_handle.emit("bondsmith://menu-check-updates", id)

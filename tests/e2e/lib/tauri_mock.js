@@ -1683,6 +1683,7 @@
       }
       mock.documentName = a.saveAs ? 'Study-As.chemz' : (mock.documentName || 'Study.chemz');
       mock.documentPath = `/tmp/mock-studies/${mock.documentName}`;
+      mock.dirty = false;
       const msg = `Saved ${mock.documentName}`;
       return { cancelled: false, result: buildStudyState(msg), message: msg };
     },
@@ -1693,6 +1694,7 @@
       }
       mock.documentName = 'Opened.chemz';
       mock.documentPath = '/tmp/mock-studies/Opened.chemz';
+      mock.dirty = false;
       const msg = `Opened Opened.chemz (${mock.compounds.length} compound${mock.compounds.length === 1 ? '' : 's'})`;
       return { cancelled: false, result: buildStudyState(msg), message: msg };
     },
@@ -1986,6 +1988,14 @@
     },
     'plugin:event|unlisten': (a) => {
       mock.listeners.delete(a.eventId);
+      return null;
+    },
+    // Tauri rejects window commands the capability file does not grant, so the mock does too.
+    'plugin:window|destroy': () => {
+      if (!(window.__grantedPermissions || []).includes('core:window:allow-destroy')) {
+        throw new Error('window.destroy not allowed. Permissions associated with this command: core:window:allow-destroy');
+      }
+      mock.windowDestroyed = true;
       return null;
     },
     'plugin:event|emit': () => null,
