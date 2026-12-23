@@ -43,7 +43,8 @@ pub use phase::{
     phase_and_bin_viewport_with_baseline, phase_real, phase_real_into, wrap_deg_180,
 };
 pub use pipeline::{
-    DEFAULT_MAX_CACHE_ENTRIES, DspRecipe1D, MinMaxPyramid, Pipeline1D, Processed1D,
+    DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_ENTRIES, DspRecipe1D, MinMaxPyramid, Pipeline1D,
+    Processed1D,
 };
 pub use reference::{
     FULMER_SOLVENT_TABLE, IUPAC_XI_1H, IUPAC_XI_13C, IUPAC_XI_15N, IUPAC_XI_19F, IUPAC_XI_31P,

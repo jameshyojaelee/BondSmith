@@ -1,7 +1,7 @@
 //! Shared Chemistry & NMR Tool Engine used identically by in-app BYO AI providers and
 //! the `bondsmith-mcp` stdio server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +22,7 @@ use chem_model::{
         parse_iupac_to_smiles, resolve_name_or_cas as naming_resolve_name_or_cas, search_chemicals,
         structure_to_name,
     },
+    sha256_hex,
     stoich::{
         StoichRole, StoichRowInput, compute_stoichiometry, extract_arrow_conditions,
         extract_reaction_components,
@@ -37,7 +38,7 @@ use chem_rdkit_bridge::{
 };
 use chem_render::{SvgOptions, render_pdf_1_4, render_png_600dpi, render_svg};
 use nmr_dsp::{
-    Multiplet1D,
+    Multiplet1D, Pipeline1D,
     predict::{
         PredictAtom, PredictBond, PredictBondOrder, PredictMolecule, auto_assign_multiplets,
         infer_implicit_h, predict_nmr_1d,
@@ -53,8 +54,9 @@ use crate::config::{
 };
 use crate::error::AiError;
 use crate::nmr_assist::{
-    ExperimentalDraftRequest, LiveNmrSnapshot, NmrPeak, check_nmr_structure_consistency_with_temp,
-    draft_experimental_section, process_bruker_1d, process_live_nmr_snapshot,
+    DEFAULT_NMR_MAX_PEAKS, ExperimentalDraftRequest, LiveNmrSnapshot, NmrPeak,
+    check_nmr_structure_consistency_with_temp, draft_experimental_section,
+    process_bruker_1d_with_pipeline, process_live_nmr_snapshot,
 };
 use crate::providers::ImageAttachment;
 use crate::reagents::lookup_reagent;
@@ -245,12 +247,265 @@ impl FigureExporter for ChemRenderExporter {
     }
 }
 
+/// Privacy posture controlling metadata redaction in MCP and AI tool responses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyTier {
+    /// Default OSI v2 privacy posture: redact raw absolute filesystem paths in returned JSON
+    /// metadata (emitting vault-relative handles or basenames instead of `/Users/...`).
+    #[default]
+    SummaryOnly,
+    /// Strictly offline mode; retains full local paths when explicitly permitted.
+    StrictOffline,
+    /// Local developer mode; retains full local paths in tool metadata.
+    OpenLocalDefault,
+}
+
+impl PrivacyTier {
+    pub fn parse(raw: &str) -> Result<Self, AiError> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "summary_only" => Ok(Self::SummaryOnly),
+            "strict_offline" => Ok(Self::StrictOffline),
+            "open_local_default" => Ok(Self::OpenLocalDefault),
+            other => Err(AiError::Config(format!(
+                "invalid privacy tier `{other}` (expected summary_only, strict_offline, or open_local_default)"
+            ))),
+        }
+    }
+}
+
+/// Resolves the default OSI vault root directory:
+/// `$OSI_VAULT_ROOT` -> `$BONDSMITH_WORKSPACE_ROOT` -> `$HOME/OSI-Vault` -> `<temp>/OSI-Vault`.
+#[must_use]
+pub fn default_osi_vault_root() -> PathBuf {
+    if let Ok(v) = std::env::var("OSI_VAULT_ROOT")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    if let Ok(v) = std::env::var("BONDSMITH_WORKSPACE_ROOT")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home).join("OSI-Vault");
+    }
+    std::env::temp_dir().join("OSI-Vault")
+}
+
+/// Strictly confines `path` within `root` for both reads and writes:
+/// - Rejects leaf or non-system parent directory symlinks escaping `root`
+/// - Canonicalizes the deepest existing ancestor and verifies `starts_with(canonical_root)`
+/// - Returns `AiError::InvalidArgs` containing `PATH_TRAVERSAL` whenever outside `root`
+pub fn validate_path_within_workspace(
+    root: &Path,
+    path: &Path,
+    must_exist: bool,
+) -> Result<PathBuf, AiError> {
+    let canon_root = std::fs::canonicalize(root).map_err(|e| AiError::InvalidArgs {
+        tool: "workspace_root".to_owned(),
+        message: format!(
+            "PATH_TRAVERSAL: workspace root `{}` is not accessible: {e}",
+            root.display()
+        ),
+    })?;
+
+    let abs_target = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canon_root.join(path)
+    };
+
+    // Walk components incrementally to reject any user/leaf symlink (live or dangling) before
+    // collapsing `..`, while tolerating root-owned OS links (e.g. `/tmp -> /private/tmp`) and
+    // ancestors of `root` itself.
+    let mut normalized = PathBuf::new();
+    for comp in abs_target.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => {
+                normalized.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&normalized)
+                    && meta.file_type().is_symlink()
+                    && !is_allowed_system_parent_symlink(&normalized, &meta)
+                    && !root.starts_with(&normalized)
+                    && !canon_root.starts_with(&normalized)
+                {
+                    return Err(AiError::InvalidArgs {
+                        tool: "workspace_root".to_owned(),
+                        message: format!(
+                            "PATH_TRAVERSAL: refusing symlink `{}` while accessing `{}`",
+                            normalized.display(),
+                            path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // Check leaf symlink explicitly as well (covers any trailing separator edge case).
+    if let Ok(meta) = std::fs::symlink_metadata(&normalized)
+        && meta.file_type().is_symlink()
+        && !is_allowed_system_parent_symlink(&normalized, &meta)
+        && !root.starts_with(&normalized)
+        && !canon_root.starts_with(&normalized)
+    {
+        return Err(AiError::InvalidArgs {
+            tool: "workspace_root".to_owned(),
+            message: format!(
+                "PATH_TRAVERSAL: refusing symlink `{}`",
+                path.display()
+            ),
+        });
+    }
+
+    // Canonicalize the deepest existing ancestor of `normalized` and append any non-existent tail.
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(existing)
+        && meta.file_type().is_symlink()
+        && !is_allowed_system_parent_symlink(existing, &meta)
+        && !root.starts_with(existing)
+        && !canon_root.starts_with(existing)
+    {
+        return Err(AiError::InvalidArgs {
+            tool: "workspace_root".to_owned(),
+            message: format!(
+                "PATH_TRAVERSAL: refusing symlink ancestor `{}`",
+                existing.display()
+            ),
+        });
+    }
+
+    let mut resolved = std::fs::canonicalize(existing).map_err(|e| AiError::InvalidArgs {
+        tool: "workspace_root".to_owned(),
+        message: format!(
+            "PATH_TRAVERSAL: cannot resolve path `{}` within workspace: {e}",
+            path.display()
+        ),
+    })?;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    if !resolved.starts_with(&canon_root) {
+        return Err(AiError::InvalidArgs {
+            tool: "workspace_root".to_owned(),
+            message: format!(
+                "PATH_TRAVERSAL: path `{}` is outside allowed workspace root `{}`",
+                path.display(),
+                canon_root.display()
+            ),
+        });
+    }
+
+    if must_exist && !resolved.exists() {
+        return Err(AiError::InvalidArgs {
+            tool: "workspace_root".to_owned(),
+            message: format!("path `{}` does not exist", path.display()),
+        });
+    }
+
+    Ok(resolved)
+}
+
+fn resolve_workspace_path(
+    ctx: &ToolContext,
+    path: &Path,
+    must_exist: bool,
+) -> Result<PathBuf, AiError> {
+    if let Some(ref root) = ctx.allowed_workspace_root {
+        validate_path_within_workspace(root, path, must_exist)
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+pub(crate) fn redact_path_for_privacy(path: &Path, ctx: &ToolContext) -> String {
+    if ctx.privacy_tier != PrivacyTier::SummaryOnly {
+        return path.display().to_string();
+    }
+    if let Some(ref root) = ctx.allowed_workspace_root {
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(rel) = canon_path.strip_prefix(&canon_root)
+            && !rel.as_os_str().is_empty()
+        {
+            return rel.display().to_string();
+        }
+        if let Ok(rel) = path.strip_prefix(root)
+            && !rel.as_os_str().is_empty()
+        {
+            return rel.display().to_string();
+        }
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "redacted".to_owned())
+}
+
+/// Standard MCP tool annotations (`2025-03-26`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+    pub open_world_hint: bool,
+}
+
+impl ToolAnnotations {
+    #[must_use]
+    pub const fn read_only_local() -> Self {
+        Self {
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn mutating_local(destructive_hint: bool, idempotent_hint: bool) -> Self {
+        Self {
+            read_only_hint: false,
+            destructive_hint,
+            idempotent_hint,
+            open_world_hint: false,
+        }
+    }
+}
+
 /// JSON-Schema tool descriptor shared by Anthropic, OpenAI, Gemini, Ollama, and MCP `tools/list`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    pub output_schema: Value,
+    pub annotations: ToolAnnotations,
 }
 
 /// Structured result of executing a BondSmith tool.
@@ -273,6 +528,10 @@ pub struct ToolContext {
     pub live_bridge_discovery: Option<LiveBridgeDiscovery>,
     /// Optional directory sandbox for `export_publication_figure` (`None` = unrestricted for MCP CLI).
     pub allowed_export_dir: Option<PathBuf>,
+    /// Mandatory workspace/vault root confinement applied to ALL filesystem reads & writes when set.
+    pub allowed_workspace_root: Option<PathBuf>,
+    /// Privacy posture controlling metadata redaction (`SummaryOnly` default).
+    pub privacy_tier: PrivacyTier,
     /// Optional live open-canvas `SceneGraph` JSON (in-app or fetched from the live bridge).
     pub live_scene_json: Option<String>,
     /// Currently selected atom/bond/arrow/shape IDs in the desktop canvas.
@@ -297,6 +556,8 @@ impl std::fmt::Debug for ToolContext {
             .field("live_bridge", &self.live_bridge)
             .field("live_bridge_discovery", &self.live_bridge_discovery)
             .field("allowed_export_dir", &self.allowed_export_dir)
+            .field("allowed_workspace_root", &self.allowed_workspace_root)
+            .field("privacy_tier", &self.privacy_tier)
             .field("has_live_scene_json", &self.live_scene_json.is_some())
             .field("live_selection_count", &self.live_selection_ids.len())
             .field("has_live_atom_topology", &self.live_atom_topology.is_some())
@@ -325,6 +586,8 @@ impl ToolContext {
             live_bridge: None,
             live_bridge_discovery: None,
             allowed_export_dir: None,
+            allowed_workspace_root: None,
+            privacy_tier: PrivacyTier::SummaryOnly,
             live_scene_json: None,
             live_selection_ids: Vec::new(),
             live_atom_topology: None,
@@ -361,6 +624,18 @@ impl ToolContext {
     #[must_use]
     pub fn with_allowed_export_dir(mut self, dir: PathBuf) -> Self {
         self.allowed_export_dir = Some(dir);
+        self
+    }
+
+    #[must_use]
+    pub fn with_workspace_root(mut self, path: PathBuf) -> Self {
+        self.allowed_workspace_root = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_privacy_tier(mut self, tier: PrivacyTier) -> Self {
+        self.privacy_tier = tier;
         self
     }
 
@@ -507,14 +782,30 @@ pub fn load_embedded_canonical_styles() -> BTreeMap<String, JournalStyle> {
     map
 }
 
-/// Shared tool execution engine.
-#[derive(Clone, Debug, Default)]
-pub struct ToolEngine;
+/// Shared tool execution engine holding one persistent [`Pipeline1D`] DSP cache.
+#[derive(Clone, Debug)]
+pub struct ToolEngine {
+    nmr_pipeline: Arc<Mutex<Pipeline1D>>,
+}
+
+impl Default for ToolEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ToolEngine {
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            nmr_pipeline: Arc::new(Mutex::new(Pipeline1D::new())),
+        }
+    }
+
+    /// Returns a clone of the shared persistent 1D NMR DSP pipeline cache.
+    #[must_use]
+    pub fn nmr_pipeline(&self) -> Arc<Mutex<Pipeline1D>> {
+        Arc::clone(&self.nmr_pipeline)
     }
 
     /// Returns the canonical JSON-Schema registry of all 16 BondSmith chemistry & NMR tools.
@@ -531,6 +822,26 @@ impl ToolEngine {
                         "molblock": { "type": "string", "description": "Optional V2000/V3000 molblock (used if smiles omitted)" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "canonical_smiles": { "type": "string" },
+                        "inchi": { "type": ["string", "null"] },
+                        "inchikey": { "type": ["string", "null"] },
+                        "hill_formula": { "type": "string" },
+                        "monoisotopic_mass": { "type": "number" },
+                        "average_mw": { "type": "number" },
+                        "net_charge": { "type": "integer" },
+                        "hrms_adducts": { "type": ["object", "null"] },
+                        "heavy_atom_count": { "type": "integer" },
+                        "bond_count": { "type": "integer" },
+                        "ring_count_cyclomatic": { "type": "integer" },
+                        "stereocenter_count": { "type": "integer" },
+                        "num_fragments": { "type": "integer" },
+                        "cip_labels": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "add_molecule_to_canvas".to_owned(),
@@ -547,6 +858,19 @@ impl ToolEngine {
                         "style_id": { "type": "string", "description": "Optional canonical style id (acs_journal_14_4pt, rsc_journal_12_2pt, wiley_angewandte, nature_research, slide_16_9_hd)" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "added_atom_ids": { "type": "array", "items": { "type": "integer" } },
+                        "placed_center_pt": { "type": "object" },
+                        "formula": { "type": "string" },
+                        "canonical_smiles": { "type": "string" },
+                        "inchikey": { "type": ["string", "null"] },
+                        "total_scene_atoms": { "type": "integer" },
+                        "total_scene_bonds": { "type": "integer" }
+                    }
+                }),
+                annotations: ToolAnnotations::mutating_local(false, false),
             },
             ToolSpec {
                 name: "build_reaction_scheme".to_owned(),
@@ -633,6 +957,14 @@ impl ToolEngine {
                         "caption": { "type": "string" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "object" },
+                        "scene": { "type": "object" }
+                    }
+                }),
+                annotations: ToolAnnotations::mutating_local(true, true),
             },
             ToolSpec {
                 name: "style_and_annotate_scene".to_owned(),
@@ -733,6 +1065,21 @@ impl ToolEngine {
                         "align_components_horizontal_gap_pt": { "type": "number" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "changes_applied": { "type": "integer" },
+                        "style_id": { "type": "string" },
+                        "atoms": { "type": "integer" },
+                        "bonds": { "type": "integer" },
+                        "arrows": { "type": "integer" },
+                        "text_boxes": { "type": "integer" },
+                        "stamps": { "type": "integer" },
+                        "shapes": { "type": "integer" },
+                        "ring_fills": { "type": "integer" }
+                    }
+                }),
+                annotations: ToolAnnotations::mutating_local(false, false),
             },
             ToolSpec {
                 name: "export_publication_figure".to_owned(),
@@ -744,8 +1091,10 @@ impl ToolEngine {
                         "format": { "type": "string", "enum": ["svg", "pdf", "png_600dpi", "cdx", "cdxml", "mol_v2000", "mol_v3000", "sdf", "xyz"] },
                         "style_id": { "type": "string" },
                         "study_path": { "type": "string", "description": "Optional path to .chem or .chemz file" },
+                        "compound_id": { "type": "string", "description": "Explicit compound ID to export when study_path contains multiple compounds" },
                         "output_path": { "type": "string", "description": "Optional destination path (extension must match format: .svg, .pdf, .png, .cdx, .cdxml, .mol, .sdf, or .xyz)" },
                         "overwrite": { "type": "boolean", "description": "Explicitly allow overwriting an existing file at output_path (default false)" },
+                        "emit_osi_sidecar": { "type": "boolean", "description": "When exporting SVG to output_path, also write a <stem>.osi-molecule.json OSI v2 sidecar (default false)" },
                         "title": { "type": "string", "description": "Optional record title for SDF or XYZ chemical exports" },
                         "include_hydrogens": { "type": "boolean", "description": "For XYZ 3D conformer export: sprout explicit 3D implicit hydrogens (default true)" },
                         "scene": {
@@ -756,9 +1105,29 @@ impl ToolEngine {
                                 "atoms": { "type": "array", "items": { "type": "object", "properties": { "element": { "type": "string" } } } },
                                 "bonds": { "type": "array", "items": { "type": "object", "properties": { "order": { "type": "string" } } } }
                             }
-                        }
+                        },
+                        "scene_json": scene_graph_schema("Optional alias for explicit SceneGraph JSON")
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "format": { "type": "string" },
+                        "mime_type": { "type": "string" },
+                        "extension": { "type": "string" },
+                        "byte_length": { "type": "integer" },
+                        "width_pt": { "type": "number" },
+                        "height_pt": { "type": "number" },
+                        "output_path": { "type": ["string", "null"] },
+                        "osi_sidecar_path": { "type": ["string", "null"] },
+                        "raw_sha256": { "type": "string" },
+                        "app_version": { "type": "string" },
+                        "palette": { "type": "string" },
+                        "svg_text": { "type": ["string", "null"] },
+                        "content_text": { "type": ["string", "null"] }
+                    }
+                }),
+                annotations: ToolAnnotations::mutating_local(true, false),
             },
             ToolSpec {
                 name: "process_bruker_1d_nmr".to_owned(),
@@ -767,9 +1136,36 @@ impl ToolEngine {
                     "type": "object",
                     "properties": {
                         "bruker_path": { "type": "string", "description": "Optional filesystem path to Bruker 1D experiment folder containing fid and acqus (omit or pass \"live\" to analyze the live desktop NMR spectrum)" },
-                        "max_peaks": { "type": "integer", "description": "Maximum peaks to return (default 40)" }
+                        "max_peaks": { "type": "integer", "description": "Maximum peaks to return (default 50)" },
+                        "compound_id": { "type": "string", "description": "Optional OSI v2 compound identifier echoed for cross-app SigCurve joins" },
+                        "batch_id": { "type": "string", "description": "Optional OSI v2 synthesis batch identifier echoed for cross-app joins" },
+                        "assay_id": { "type": "string", "description": "Optional OSI v2 assay identifier echoed for cross-app SigCurve joins" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "folder": { "type": "string" },
+                        "nucleus": { "type": "string" },
+                        "spectrometer_mhz": { "type": "number" },
+                        "pulse_program": { "type": "string" },
+                        "is_dept_or_phase_edited": { "type": "boolean" },
+                        "solvent": { "type": "string" },
+                        "num_points": { "type": "integer" },
+                        "snr": { "type": "number" },
+                        "fid_sha256": { "type": ["string", "null"] },
+                        "acqus_sha256": { "type": ["string", "null"] },
+                        "tree_manifest_sha256": { "type": ["string", "null"] },
+                        "peaks": { "type": "array", "items": { "type": "object" } },
+                        "multiplets": { "type": "array", "items": { "type": "object" } },
+                        "excluded_peaks": { "type": "array", "items": { "type": "object" } },
+                        "source": { "type": ["string", "null"] },
+                        "compound_id": { "type": ["string", "null"] },
+                        "batch_id": { "type": ["string", "null"] },
+                        "assay_id": { "type": ["string", "null"] }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "check_nmr_structure_consistency".to_owned(),
@@ -797,6 +1193,23 @@ impl ToolEngine {
                         }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "analysis_type": { "type": "string" },
+                        "consistency_status": { "type": "string", "enum": ["consistent", "inconsistent", "requires_review"] },
+                        "disclaimer": { "type": "string" },
+                        "canonical_smiles": { "type": "string" },
+                        "formula": { "type": "string" },
+                        "nucleus": { "type": "string" },
+                        "observed_peak_count": { "type": "integer" },
+                        "non_solvent_peak_count": { "type": "integer" },
+                        "solvent_matches": { "type": "array", "items": { "type": "object" } },
+                        "tentative_matches": { "type": "array", "items": { "type": "object" } },
+                        "findings": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "draft_experimental_section".to_owned(),
@@ -831,6 +1244,19 @@ impl ToolEngine {
                         "appearance": { "type": "string" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "journal": { "type": "string" },
+                        "compound_name": { "type": "string" },
+                        "formula": { "type": "string" },
+                        "inchikey": { "type": ["string", "null"] },
+                        "hrms_m_plus_h": { "type": ["number", "null"] },
+                        "plain_text": { "type": "string" },
+                        "markdown": { "type": "string" }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "inspect_study".to_owned(),
@@ -841,6 +1267,17 @@ impl ToolEngine {
                         "path": { "type": "string", "description": "Optional path to .chemz archive or .chem directory" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "source": { "type": "string" },
+                        "study_id": { "type": ["string", "null"] },
+                        "title": { "type": ["string", "null"] },
+                        "compound_count": { "type": ["integer", "null"] },
+                        "compounds": { "type": ["array", "null"] }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "lookup_reagent".to_owned(),
@@ -853,6 +1290,15 @@ impl ToolEngine {
                         "limit": { "type": "integer", "description": "Maximum matches to return (default 8, max 25)" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "total_matches": { "type": "integer" },
+                        "matches": { "type": "array", "items": { "type": "object" } }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "validate_structure".to_owned(),
@@ -864,6 +1310,20 @@ impl ToolEngine {
                         "scene_json": { "type": "string", "description": "Optional serialized BondSmith SceneGraph JSON string to validate (omit both `smiles` and `scene_json` to validate the live open canvas)" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "valid": { "type": "boolean" },
+                        "error_count": { "type": "integer" },
+                        "warning_count": { "type": "integer" },
+                        "info_count": { "type": "integer" },
+                        "warnings": { "type": "array", "items": { "type": "object" } },
+                        "atom_count": { "type": "integer" },
+                        "bond_count": { "type": "integer" },
+                        "summary": { "type": "string" }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "resolve_name_or_cas".to_owned(),
@@ -877,6 +1337,19 @@ impl ToolEngine {
                         "scene_json": scene_graph_schema("Optional BondSmith SceneGraph JSON object for structure-to-name lookup when `query` is omitted")
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string" },
+                        "found": { "type": "boolean" },
+                        "canonical_name": { "type": ["string", "null"] },
+                        "cas": { "type": ["string", "null"] },
+                        "smiles": { "type": ["string", "null"] },
+                        "source": { "type": "string" },
+                        "alternatives": { "type": "array", "items": { "type": "object" } }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "predict_nmr_shifts".to_owned(),
@@ -889,6 +1362,19 @@ impl ToolEngine {
                         "nucleus": { "type": "string", "enum": ["1H", "13C", "both"], "description": "Nucleus to predict: \"1H\", \"13C\", or \"both\" (default \"both\")" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "method": { "type": "string" },
+                        "disclaimer": { "type": "string" },
+                        "nucleus": { "type": "string" },
+                        "proton_shifts": { "type": "array", "items": { "type": "object" } },
+                        "grouped_proton_signals": { "type": "array", "items": { "type": "object" } },
+                        "carbon_shifts": { "type": "array", "items": { "type": "object" } },
+                        "confidence_summary": { "type": "object" }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "auto_assign_nmr".to_owned(),
@@ -924,6 +1410,20 @@ impl ToolEngine {
                         "is_dept135": { "type": "boolean", "description": "Optional flag indicating DEPT-135 phase-edited 13C multiplets (inferred from Bruker/live spectrum if omitted)" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "method": { "type": "string" },
+                        "nucleus": { "type": "string" },
+                        "is_dept135": { "type": "boolean" },
+                        "matched_count": { "type": "integer" },
+                        "assignments": { "type": "array", "items": { "type": "object" } },
+                        "unmatched_multiplet_indices": { "type": "array", "items": { "type": "integer" } },
+                        "unmatched_atom_ids": { "type": "array", "items": { "type": "integer" } },
+                        "unmatched_warnings": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "compute_medchem_descriptors".to_owned(),
@@ -937,6 +1437,22 @@ impl ToolEngine {
                         "resolution": { "type": "number", "minimum": 100.0, "maximum": 1000000.0, "description": "Mass spectrometer resolving power R = m/Δm for Gaussian envelope broadening (default 10000, clamped to 100..=1000000)" }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "formula": { "type": "string" },
+                        "molecular_weight": { "type": "number" },
+                        "exact_mass": { "type": "number" },
+                        "clogp": { "type": "number" },
+                        "tpsa": { "type": "number" },
+                        "qed": { "type": "number" },
+                        "lipinski_pass": { "type": "boolean" },
+                        "veber_pass": { "type": "boolean" },
+                        "structural_alerts": { "type": "array", "items": { "type": "object" } },
+                        "isotope_pattern": { "type": "object" }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
             ToolSpec {
                 name: "calculate_stoichiometry".to_owned(),
@@ -947,6 +1463,9 @@ impl ToolEngine {
                         "scene_json": scene_graph_schema("Optional BondSmith reaction SceneGraph JSON object; falls back to active live canvas when both `rows` and `scene_json` are omitted"),
                         "scale_mmol": { "type": "number", "description": "Limiting reagent reaction scale in mmol (default 1.0)" },
                         "isolated_mg": { "type": "number", "description": "Optional isolated mass of primary product in mg to compute % yield" },
+                        "compound_id": { "type": "string", "description": "Optional OSI v2 compound identifier echoed for cross-app SigCurve joins" },
+                        "batch_id": { "type": "string", "description": "Optional OSI v2 synthesis batch identifier echoed for cross-app joins" },
+                        "assay_id": { "type": "string", "description": "Optional OSI v2 assay identifier echoed for cross-app SigCurve joins" },
                         "rows": {
                             "type": "array",
                             "description": "Optional explicit stoichiometry rows (overrides automatic SceneGraph extraction)",
@@ -969,37 +1488,179 @@ impl ToolEngine {
                         }
                     }
                 }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "scale_mmol": { "type": "number" },
+                        "limiting_id": { "type": "string" },
+                        "rows": { "type": "array", "items": { "type": "object" } },
+                        "input_source": { "type": "string" },
+                        "arrow_conditions": { "type": "array", "items": { "type": "string" } },
+                        "compound_id": { "type": ["string", "null"] },
+                        "batch_id": { "type": ["string", "null"] },
+                        "assay_id": { "type": ["string", "null"] }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
             },
         ]
     }
 
-    /// Executes a named tool against `ctx`, returning structured JSON and any mutated [`SceneGraph`].
+    /// Executes a named tool against `ctx`, enforcing strict closed-schema validation
+    /// before execution and returning structured JSON plus any mutated [`SceneGraph`].
     pub fn execute(
         &self,
         name: &str,
         args: Value,
         ctx: &mut ToolContext,
     ) -> Result<ToolExecutionOutput, AiError> {
+        let specs = self.tool_specs();
+        let Some(spec) = specs.iter().find(|s| s.name == name) else {
+            return Err(AiError::UnknownTool(name.to_owned()));
+        };
+        let args = validate_closed_tool_args(name, &spec.input_schema, args)?;
+
         match name {
             "analyze_molecule" => exec_analyze_molecule(args),
             "add_molecule_to_canvas" => exec_add_molecule(args, ctx),
             "build_reaction_scheme" => exec_build_reaction_scheme(args, ctx),
             "style_and_annotate_scene" => exec_style_and_annotate(args, ctx),
             "export_publication_figure" => exec_export_figure(args, ctx),
-            "process_bruker_1d_nmr" => exec_process_bruker(args, ctx),
-            "check_nmr_structure_consistency" => exec_check_consistency(args, ctx),
-            "draft_experimental_section" => exec_draft_experimental(args, ctx),
+            "process_bruker_1d_nmr" => exec_process_bruker(args, ctx, &self.nmr_pipeline),
+            "check_nmr_structure_consistency" => {
+                exec_check_consistency(args, ctx, &self.nmr_pipeline)
+            }
+            "draft_experimental_section" => exec_draft_experimental(args, ctx, &self.nmr_pipeline),
             "inspect_study" => exec_inspect_study(args, ctx),
             "lookup_reagent" => exec_lookup_reagent(args),
             "validate_structure" => exec_validate_structure(args, ctx),
             "resolve_name_or_cas" => exec_resolve_name_or_cas(args, ctx),
             "predict_nmr_shifts" => exec_predict_nmr_shifts(args, ctx),
-            "auto_assign_nmr" => exec_auto_assign_nmr(args, ctx),
+            "auto_assign_nmr" => exec_auto_assign_nmr(args, ctx, &self.nmr_pipeline),
             "compute_medchem_descriptors" => exec_compute_medchem_descriptors(args, ctx),
             "calculate_stoichiometry" => exec_calculate_stoichiometry(args, ctx),
             other => Err(AiError::UnknownTool(other.to_owned())),
         }
     }
+}
+
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let m = a.len();
+    let n = b.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut d = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in d.iter_mut().enumerate().take(m + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate().take(n + 1) {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = best;
+        }
+    }
+    d[m][n]
+}
+
+fn validate_closed_tool_args(
+    tool_name: &str,
+    input_schema: &Value,
+    args: Value,
+) -> Result<Value, AiError> {
+    let normalized = match args {
+        Value::Null => json!({}),
+        Value::Object(map) => Value::Object(map),
+        _ => {
+            return Err(AiError::InvalidArgs {
+                tool: tool_name.to_owned(),
+                message: "tool arguments must be a JSON object or null".to_owned(),
+            });
+        }
+    };
+
+    let valid_keys: BTreeSet<&str> = input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|props| props.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let mut unknown_arguments: Vec<String> = normalized
+        .as_object()
+        .expect("object")
+        .keys()
+        .filter(|k| !valid_keys.contains(k.as_str()))
+        .cloned()
+        .collect();
+
+    if unknown_arguments.is_empty() {
+        return Ok(normalized);
+    }
+
+    unknown_arguments.sort();
+    let mut did_you_mean: BTreeMap<String, String> = BTreeMap::new();
+    for bad in &unknown_arguments {
+        let bad_lower = bad.to_ascii_lowercase();
+        let mut best: Option<(usize, &str)> = None;
+        for &valid in &valid_keys {
+            let dist = damerau_levenshtein(&bad_lower, &valid.to_ascii_lowercase());
+            if dist <= 3 {
+                match best {
+                    None => best = Some((dist, valid)),
+                    Some((best_dist, best_key))
+                        if dist < best_dist || (dist == best_dist && valid < best_key) =>
+                    {
+                        best = Some((dist, valid));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((_, suggestion)) = best {
+            did_you_mean.insert(bad.clone(), suggestion.to_owned());
+        }
+    }
+
+    let payload = json!({
+        "code": "UNKNOWN_ARGUMENT",
+        "tool": tool_name,
+        "executed": false,
+        "unknown_arguments": unknown_arguments,
+        "did_you_mean": did_you_mean,
+    });
+    Err(AiError::InvalidArgs {
+        tool: tool_name.to_owned(),
+        message: payload.to_string(),
+    })
+}
+
+fn extract_design_join_metadata(args: &Value) -> BTreeMap<&'static str, String> {
+    let mut out = BTreeMap::new();
+    for key in ["compound_id", "batch_id", "assay_id"] {
+        if let Some(val) = args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(key, val.to_owned());
+        }
+    }
+    out
 }
 
 /// Formats a compact, deterministic atom topology table for grounding AI atom-targeted edits
@@ -1593,14 +2254,53 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
         .or_else(|| args.get("scene_json").filter(|v| !v.is_null()))
     {
         parse_scene_value(scene_val, "export_publication_figure", "scene")?
-    } else if let Some(path_str) = args.get("study_path").and_then(Value::as_str) {
-        let study = load_study_path(Path::new(path_str))?;
-        study
-            .compounds
-            .into_values()
-            .next()
-            .map(|c| c.structure)
-            .ok_or_else(|| AiError::Scene("study contains no compounds".to_owned()))?
+    } else if let Some(path_str) = args
+        .get("study_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resolved_study = resolve_workspace_path(ctx, Path::new(path_str), true)?;
+        let study = load_study_path(&resolved_study)?;
+        if study.compounds.is_empty() {
+            return Err(AiError::Scene("study contains no compounds".to_owned()));
+        }
+        let available_ids: Vec<String> = study.compounds.keys().cloned().collect();
+        let requested_compound_id = args
+            .get("compound_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(cid) = requested_compound_id {
+            study
+                .compounds
+                .get(cid)
+                .or_else(|| study.compounds.values().find(|c| c.meta.id == cid))
+                .map(|c| c.structure.clone())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: "export_publication_figure".to_owned(),
+                    message: format!(
+                        "unknown `compound_id` `{cid}` in study (available: {})",
+                        available_ids.join(", ")
+                    ),
+                })?
+        } else if study.compounds.len() > 1 {
+            return Err(AiError::InvalidArgs {
+                tool: "export_publication_figure".to_owned(),
+                message: format!(
+                    "study contains {} compounds; specify `compound_id` explicitly (available: {})",
+                    study.compounds.len(),
+                    available_ids.join(", ")
+                ),
+            });
+        } else {
+            study
+                .compounds
+                .into_values()
+                .next()
+                .map(|c| c.structure)
+                .ok_or_else(|| AiError::Scene("study contains no compounds".to_owned()))?
+        }
     } else if let Some(live_or_active) = resolve_active_or_live_scene(ctx) {
         live_or_active
     } else {
@@ -1635,12 +2335,20 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
         export_chemical_interchange(&scene, format, title, include_h)?
     };
 
+    let raw_sha256 = sha256_hex(&exported.bytes);
+    let app_version = env!("CARGO_PKG_VERSION");
+
     let overwrite = args
         .get("overwrite")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let emit_osi_sidecar = args
+        .get("emit_osi_sidecar")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut written_path: Option<String> = None;
+    let mut osi_sidecar_path: Option<String> = None;
     if let Some(out) = args
         .get("output_path")
         .and_then(Value::as_str)
@@ -1659,12 +2367,38 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
                 ),
             });
         }
-        validate_export_path_no_symlinks(p, out)?;
+        let resolved_out = resolve_workspace_path(ctx, p, false)?;
+        validate_export_path_no_symlinks(&resolved_out, out)?;
         if let Some(ref allowed_dir) = ctx.allowed_export_dir {
-            ensure_path_within_dir(p, allowed_dir)?;
+            ensure_path_within_dir(&resolved_out, allowed_dir)?;
         }
-        write_export_file_safely(p, out, &exported.bytes, overwrite)?;
-        written_path = Some(out.to_owned());
+        write_export_file_safely(&resolved_out, out, &exported.bytes, overwrite)?;
+        written_path = Some(redact_path_for_privacy(&resolved_out, ctx));
+
+        if exported.format == ExportFormat::Svg && emit_osi_sidecar {
+            let stem = resolved_out
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("figure");
+            let sidecar_file = resolved_out.with_file_name(format!("{stem}.osi-molecule.json"));
+            let resolved_sidecar = resolve_workspace_path(ctx, &sidecar_file, false)?;
+            let sidecar_display = resolved_sidecar.display().to_string();
+            validate_export_path_no_symlinks(&resolved_sidecar, &sidecar_display)?;
+            if let Some(ref allowed_dir) = ctx.allowed_export_dir {
+                ensure_path_within_dir(&resolved_sidecar, allowed_dir)?;
+            }
+            let sidecar_payload = json!({
+                "schema": "osi.molecule/1",
+                "raw_sha256": raw_sha256,
+                "scene_json": scene,
+                "app_version": app_version,
+                "palette": "okabe-ito",
+            });
+            let sidecar_bytes = serde_json::to_vec_pretty(&sidecar_payload)?;
+            write_export_file_safely(&resolved_sidecar, &sidecar_display, &sidecar_bytes, overwrite)?;
+            osi_sidecar_path = Some(redact_path_for_privacy(&resolved_sidecar, ctx));
+        }
     }
 
     let mut inline_omitted = false;
@@ -1676,6 +2410,10 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
         "width_pt": exported.width_pt,
         "height_pt": exported.height_pt,
         "output_path": written_path,
+        "osi_sidecar_path": osi_sidecar_path,
+        "raw_sha256": raw_sha256,
+        "app_version": app_version,
+        "palette": "okabe-ito",
     });
     if let Some(obj) = result.as_object_mut() {
         if exported.format == ExportFormat::Svg {
@@ -1739,20 +2477,49 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
     })
 }
 
-fn exec_process_bruker(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutionOutput, AiError> {
+fn exec_process_bruker(
+    args: Value,
+    ctx: &mut ToolContext,
+    nmr_pipeline: &Arc<Mutex<Pipeline1D>>,
+) -> Result<ToolExecutionOutput, AiError> {
     let max_peaks = args
         .get("max_peaks")
         .and_then(Value::as_u64)
-        .unwrap_or(40) as usize;
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_NMR_MAX_PEAKS);
+    let design_meta = extract_design_join_metadata(&args);
 
-    let path_opt = args
-        .get("bruker_path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let summary_dto = match path_opt {
-        Some(p) if !p.eq_ignore_ascii_case("live") => process_bruker_1d(Path::new(p), max_peaks)?,
+    let mut summary_dto = match args.get("bruker_path") {
+        Some(v) if !v.is_null() => {
+            let p = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: "process_bruker_1d_nmr".to_owned(),
+                    message: "`bruker_path` must be a non-empty path string or \"live\"".to_owned(),
+                })?;
+            if p.eq_ignore_ascii_case("live") {
+                if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
+                    process_live_nmr_snapshot(&snap, max_peaks)?
+                } else {
+                    return Err(AiError::InvalidArgs {
+                        tool: "process_bruker_1d_nmr".to_owned(),
+                        message: "no live NMR spectrum is attached for `bruker_path: \"live\"`"
+                            .to_owned(),
+                    });
+                }
+            } else {
+                // Explicit filesystem path: enforce workspace root and NEVER silently fall back to live!
+                let resolved = resolve_workspace_path(ctx, Path::new(p), true)?;
+                let mut pipe = nmr_pipeline
+                    .lock()
+                    .map_err(|_| AiError::Nmr("NMR DSP pipeline lock poisoned".to_owned()))?;
+                let mut processed = process_bruker_1d_with_pipeline(&resolved, max_peaks, &mut pipe)?;
+                processed.folder = redact_path_for_privacy(&resolved, ctx);
+                processed
+            }
+        }
         _ => {
             if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
                 process_live_nmr_snapshot(&snap, max_peaks)?
@@ -1766,6 +2533,13 @@ fn exec_process_bruker(args: Value, ctx: &mut ToolContext) -> Result<ToolExecuti
         }
     };
 
+    if summary_dto.source.as_deref() == Some("bruker_disk") {
+        let p = Path::new(&summary_dto.folder);
+        if p.is_absolute() {
+            summary_dto.folder = redact_path_for_privacy(p, ctx);
+        }
+    }
+
     let summary = format!(
         "Processed {} {} ({:.1} MHz, {}): {} peaks, {} multiplets, SNR {:.1}, PH0 {:.1}°",
         summary_dto.nucleus,
@@ -1777,8 +2551,14 @@ fn exec_process_bruker(args: Value, ctx: &mut ToolContext) -> Result<ToolExecuti
         summary_dto.snr,
         summary_dto.ph0_deg
     );
+    let mut result = serde_json::to_value(&summary_dto)?;
+    if let Some(obj) = result.as_object_mut() {
+        for (k, v) in design_meta {
+            obj.insert(k.to_owned(), Value::String(v));
+        }
+    }
     Ok(ToolExecutionOutput {
-        result: serde_json::to_value(&summary_dto)?,
+        result,
         mutated_scene: None,
         summary,
     })
@@ -1787,6 +2567,7 @@ fn exec_process_bruker(args: Value, ctx: &mut ToolContext) -> Result<ToolExecuti
 fn exec_check_consistency(
     args: Value,
     ctx: &mut ToolContext,
+    nmr_pipeline: &Arc<Mutex<Pipeline1D>>,
 ) -> Result<ToolExecutionOutput, AiError> {
     let smiles = args
         .get("smiles")
@@ -1803,34 +2584,72 @@ fn exec_check_consistency(
         .from_smiles(smiles)
         .map_err(|e| AiError::Chemistry(e.to_string()))?;
 
-    let (peaks, inferred_nuc, inferred_solvent, temp_k, pre_excluded) = if let Some(bpath) = args
-        .get("bruker_path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("live"))
-    {
-        let proc = process_bruker_1d(Path::new(bpath), 50)?;
-        (
-            proc.peaks,
-            Some(proc.nucleus),
-            Some(proc.solvent),
-            proc.temperature_k,
-            proc.excluded_peaks,
-        )
-    } else if args.get("peaks").is_some_and(|v| !v.is_null()) {
-        let pks = parse_flexible_peaks(args.get("peaks"))?;
-        (pks, None, None, None, Vec::new())
-    } else if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
-        let proc = process_live_nmr_snapshot(&snap, 50)?;
-        (
-            proc.peaks,
-            Some(proc.nucleus),
-            Some(proc.solvent),
-            proc.temperature_k,
-            proc.excluded_peaks,
-        )
-    } else {
-        (Vec::new(), None, None, None, Vec::new())
+    let (peaks, inferred_nuc, inferred_solvent, temp_k, pre_excluded) = match args.get("bruker_path") {
+        Some(v) if !v.is_null() => {
+            let bpath = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: "check_nmr_structure_consistency".to_owned(),
+                    message: "`bruker_path` must be a non-empty path string or \"live\"".to_owned(),
+                })?;
+            if bpath.eq_ignore_ascii_case("live") {
+                if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
+                    let proc = process_live_nmr_snapshot(&snap, DEFAULT_NMR_MAX_PEAKS)?;
+                    (
+                        proc.peaks,
+                        Some(proc.nucleus),
+                        Some(proc.solvent),
+                        proc.temperature_k,
+                        proc.excluded_peaks,
+                    )
+                } else {
+                    return Err(AiError::InvalidArgs {
+                        tool: "check_nmr_structure_consistency".to_owned(),
+                        message: "no live NMR spectrum is attached for `bruker_path: \"live\"`"
+                            .to_owned(),
+                    });
+                }
+            } else {
+                // Explicit `bruker_path`: enforce workspace root and NEVER silently fall back to live!
+                let resolved = resolve_workspace_path(ctx, Path::new(bpath), true)?;
+                let mut pipe = nmr_pipeline
+                    .lock()
+                    .map_err(|_| AiError::Nmr("NMR DSP pipeline lock poisoned".to_owned()))?;
+                let proc =
+                    process_bruker_1d_with_pipeline(&resolved, DEFAULT_NMR_MAX_PEAKS, &mut pipe)?;
+                (
+                    proc.peaks,
+                    Some(proc.nucleus),
+                    Some(proc.solvent),
+                    proc.temperature_k,
+                    proc.excluded_peaks,
+                )
+            }
+        }
+        _ if args.get("peaks").is_some_and(|v| !v.is_null()) => {
+            let pks = parse_flexible_peaks(args.get("peaks"))?;
+            (pks, None, None, None, Vec::new())
+        }
+        _ => {
+            if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
+                let proc = process_live_nmr_snapshot(&snap, DEFAULT_NMR_MAX_PEAKS)?;
+                (
+                    proc.peaks,
+                    Some(proc.nucleus),
+                    Some(proc.solvent),
+                    proc.temperature_k,
+                    proc.excluded_peaks,
+                )
+            } else {
+                return Err(AiError::InvalidArgs {
+                    tool: "check_nmr_structure_consistency".to_owned(),
+                    message: "supply `bruker_path`, `peaks`, or attach a live NMR spectrum"
+                        .to_owned(),
+                });
+            }
+        }
     };
 
     let nucleus = args
@@ -1881,6 +2700,7 @@ fn exec_check_consistency(
 fn exec_draft_experimental(
     args: Value,
     ctx: &mut ToolContext,
+    nmr_pipeline: &Arc<Mutex<Pipeline1D>>,
 ) -> Result<ToolExecutionOutput, AiError> {
     // Allow flexible `peaks` (bare ppm floats or full NmrPeak objects)
     let mut normalized = args.clone();
@@ -1902,9 +2722,17 @@ fn exec_draft_experimental(
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("live"))
         {
-            Some(process_bruker_1d(Path::new(bpath), 50)?)
+            let resolved = resolve_workspace_path(ctx, Path::new(bpath), true)?;
+            let mut pipe = nmr_pipeline
+                .lock()
+                .map_err(|_| AiError::Nmr("NMR DSP pipeline lock poisoned".to_owned()))?;
+            Some(process_bruker_1d_with_pipeline(
+                &resolved,
+                DEFAULT_NMR_MAX_PEAKS,
+                &mut pipe,
+            )?)
         } else if let Some(snap) = resolve_live_nmr_snapshot(ctx) {
-            Some(process_live_nmr_snapshot(&snap, 50)?)
+            Some(process_live_nmr_snapshot(&snap, DEFAULT_NMR_MAX_PEAKS)?)
         } else {
             None
         };
@@ -1963,7 +2791,8 @@ fn exec_inspect_study(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let study = load_study_path(Path::new(path_str))?;
+        let resolved = resolve_workspace_path(ctx, Path::new(path_str), true)?;
+        let study = load_study_path(&resolved)?;
         let compounds: Vec<Value> = study
             .compounds
             .values()
@@ -1987,8 +2816,9 @@ fn exec_inspect_study(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
                 })
             })
             .collect();
+        let redacted_source = redact_path_for_privacy(&resolved, ctx);
         let result = json!({
-            "source": path_str,
+            "source": redacted_source,
             "study_id": study.manifest.study_id,
             "title": study.manifest.title,
             "active_style_id": study.style.active_style_id,
@@ -3881,6 +4711,7 @@ fn nmr_peaks_to_multiplets(peaks: &[NmrPeak]) -> Vec<Multiplet1D> {
 fn exec_auto_assign_nmr(
     args: Value,
     ctx: &mut ToolContext,
+    nmr_pipeline: &Arc<Mutex<Pipeline1D>>,
 ) -> Result<ToolExecutionOutput, AiError> {
     let (pred_mol, structure_source, canonical_smiles) =
         resolve_predict_molecule(&args, ctx, "auto_assign_nmr")?;
@@ -3895,7 +4726,11 @@ fn exec_auto_assign_nmr(
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("live"))
         {
-            let proc = process_bruker_1d(Path::new(bpath), 80)?;
+            let resolved = resolve_workspace_path(ctx, Path::new(bpath), true)?;
+            let mut pipe = nmr_pipeline
+                .lock()
+                .map_err(|_| AiError::Nmr("NMR DSP pipeline lock poisoned".to_owned()))?;
+            let proc = process_bruker_1d_with_pipeline(&resolved, 80, &mut pipe)?;
             let src_peaks = if !proc.multiplets.is_empty() {
                 &proc.multiplets
             } else {
@@ -4435,6 +5270,7 @@ fn exec_calculate_stoichiometry(
         });
     }
 
+    let design_meta = extract_design_join_metadata(&args);
     let table = compute_stoichiometry(&rows, scale_mmol, isolated_mg);
     let yield_note = table
         .rows
@@ -4452,6 +5288,9 @@ fn exec_calculate_stoichiometry(
     if let Some(obj) = result.as_object_mut() {
         obj.insert("input_source".to_owned(), json!(input_source));
         obj.insert("arrow_conditions".to_owned(), json!(arrow_conditions));
+        for (k, v) in design_meta {
+            obj.insert(k.to_owned(), Value::String(v));
+        }
     }
 
     Ok(ToolExecutionOutput {

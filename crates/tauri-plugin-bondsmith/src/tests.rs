@@ -14,7 +14,10 @@ use crate::commands::nmr1_frame;
 use crate::draw_ops::DrawOp;
 use crate::ipc_wire::{DisplayScenePacket, Nmr1Envelope};
 use crate::payload::{ExportRequest, clipboard_payload, export_bytes, open_study, study_bytes};
-use crate::state::{StudioPaths, release_memory, resolve_system_symlink};
+use crate::state::{
+    BondSmithState, PATH_TRAVERSAL_ERR, StudioPaths, release_memory, resolve_system_symlink,
+};
+use crate::v04_dto::OVERLAY_TRACE_PALETTE;
 
 /// Commands `client.ts` never sends inside the iOS host: native dialogs, the updater, the MCP hub
 /// and Finder launches. Everything else it can invoke must be served by this plugin.
@@ -504,13 +507,259 @@ fn relative_paths_stay_in_the_vault() {
         ai_settings: PathBuf::from("/data/ai-settings.json"),
         vault: PathBuf::from("/data/OSI-Vault/Chemistry"),
     };
+    assert_eq!(paths.vault_root(), Path::new("/data/OSI-Vault"));
     assert_eq!(
         paths.document("a/b.chemz").unwrap(),
         Path::new("/data/OSI-Vault/Chemistry/a/b.chemz")
     );
-    for bad in ["", "  ", "../x.chemz", "a/../../x.chemz"] {
+    assert_eq!(
+        paths.document("vault://Chemistry/a/b.chemz").unwrap(),
+        Path::new("/data/OSI-Vault/Chemistry/a/b.chemz")
+    );
+    assert_eq!(
+        paths.document("vault://Handoff/fig.svg").unwrap(),
+        Path::new("/data/OSI-Vault/Handoff/fig.svg")
+    );
+    assert_eq!(
+        paths.document("vault://study.chemz").unwrap(),
+        Path::new("/data/OSI-Vault/study.chemz")
+    );
+    for bad in [
+        "",
+        "  ",
+        "../x.chemz",
+        "a/../../x.chemz",
+        "./x.chemz",
+        "a/./b.chemz",
+        "a\\b.chemz",
+        "a\0b.chemz",
+        "a\nb.chemz",
+        ".osi/index.json",
+        "sub/.osi/secret.json",
+        "vault://",
+        "vault:///etc/passwd",
+        "vault://../secret.chemz",
+        "vault://Chemistry/../.osi/index.json",
+        "vault://.osi/manifest.json",
+        "vault://Chemistry/./a.chemz",
+        "vault://Chemistry\\a.chemz",
+        "file:///etc/passwd",
+    ] {
         assert!(paths.document(bad).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn vault_confinement_refuses_outside_absolute_paths_and_honors_host_picker_grants() {
+    let dir = scratch();
+    let vault_root = dir.path().join("OSI-Vault");
+    let chem_dir = vault_root.join("Chemistry");
+    let handoff_dir = vault_root.join("Handoff");
+    let osi_hidden = vault_root.join(".osi");
+    let outside_dir = dir.path().join("outside");
+    fs::create_dir_all(&chem_dir).unwrap();
+    fs::create_dir_all(&handoff_dir).unwrap();
+    fs::create_dir_all(&osi_hidden).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let in_vault_chem = chem_dir.join("aspirin.chemz");
+    let in_vault_handoff = handoff_dir.join("panel.svg");
+    let hidden_manifest = osi_hidden.join("manifest.json");
+    let outside_picked = outside_dir.join("picked.chemz");
+    let outside_ungranted = outside_dir.join("secret.chemz");
+    fs::write(&in_vault_chem, b"ok").unwrap();
+    fs::write(&in_vault_handoff, b"<svg/>").unwrap();
+    fs::write(&hidden_manifest, b"{}").unwrap();
+    fs::write(&outside_picked, b"picked").unwrap();
+    fs::write(&outside_ungranted, b"secret").unwrap();
+
+    let state = BondSmithState::new(StudioPaths {
+        ai_settings: dir.path().join("config/ai-settings.json"),
+        vault: chem_dir.clone(),
+    });
+
+    // `grant_picker_path` is strictly host-only, never exposed as a webview command.
+    assert!(
+        !COMMANDS.iter().any(|c| c.contains("grant_picker")),
+        "picker grant registration must never be a webview IPC command"
+    );
+
+    // 1. `vault://`, plain relative, and in-vault absolute paths succeed.
+    assert_eq!(
+        state.resolve_document_path("aspirin.chemz").unwrap(),
+        fs::canonicalize(&in_vault_chem).unwrap()
+    );
+    assert_eq!(
+        state
+            .resolve_document_path("vault://Chemistry/aspirin.chemz")
+            .unwrap(),
+        fs::canonicalize(&in_vault_chem).unwrap()
+    );
+    assert_eq!(
+        state
+            .resolve_document_path("vault://Handoff/panel.svg")
+            .unwrap(),
+        fs::canonicalize(&in_vault_handoff).unwrap()
+    );
+    assert_eq!(
+        state
+            .resolve_document_path(&in_vault_handoff.to_string_lossy())
+            .unwrap(),
+        fs::canonicalize(&in_vault_handoff).unwrap()
+    );
+    // New non-existent file inside the vault is also allowed for save/export.
+    assert_eq!(
+        state.resolve_document_path("new_study.chemz").unwrap(),
+        fs::canonicalize(&chem_dir).unwrap().join("new_study.chemz")
+    );
+
+    // 2. Hidden `.osi/` paths are refused even when absolute inside the vault.
+    let err_hidden = state
+        .resolve_document_path(&hidden_manifest.to_string_lossy())
+        .unwrap_err();
+    assert!(err_hidden.contains("PATH_TRAVERSAL"), "{err_hidden}");
+
+    // 3. Arbitrary outside absolute paths are refused with exact `PATH_TRAVERSAL` error.
+    for outside in [
+        "/etc/passwd".to_owned(),
+        "/tmp/outside.chemz".to_owned(),
+        outside_picked.to_string_lossy().into_owned(),
+        outside_ungranted.to_string_lossy().into_owned(),
+        format!("{}/../outside/secret.chemz", chem_dir.display()),
+    ] {
+        let err = state.resolve_document_path(&outside).unwrap_err();
+        assert_eq!(err, PATH_TRAVERSAL_ERR, "for outside path `{outside}`");
+    }
+
+    // 4. Explicit host picker grant unlocks ONLY the granted canonical path (and non-existent save targets).
+    let granted = state.grant_picker_path(&outside_picked).unwrap();
+    assert_eq!(granted, fs::canonicalize(&outside_picked).unwrap());
+    assert_eq!(
+        state
+            .resolve_document_path(&outside_picked.to_string_lossy())
+            .unwrap(),
+        granted
+    );
+    let outside_save_target = outside_dir.join("export_target.svg");
+    let granted_save = state.grant_picker_path(&outside_save_target).unwrap();
+    assert_eq!(
+        state
+            .resolve_document_path(&outside_save_target.to_string_lossy())
+            .unwrap(),
+        granted_save
+    );
+    // Ungranted sibling remains refused.
+    assert_eq!(
+        state
+            .resolve_document_path(&outside_ungranted.to_string_lossy())
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+    // Non-absolute picker grants are refused.
+    assert!(state.grant_picker_path(Path::new("relative.chemz")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_confinement_blocks_symlink_escapes_and_osi_symlink_pivots() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch();
+    let vault_root = dir.path().join("OSI-Vault");
+    let chem_dir = vault_root.join("Chemistry");
+    let osi_hidden = vault_root.join(".osi");
+    let outside_dir = dir.path().join("outside");
+    fs::create_dir_all(&chem_dir).unwrap();
+    fs::create_dir_all(&osi_hidden).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let outside_secret = outside_dir.join("secret.chemz");
+    fs::write(&outside_secret, b"secret").unwrap();
+    let hidden_file = osi_hidden.join("token.json");
+    fs::write(&hidden_file, b"{}").unwrap();
+
+    let escape_file_link = chem_dir.join("escape_file.chemz");
+    let escape_dir_link = chem_dir.join("escape_dir");
+    let dangling_link = chem_dir.join("dangling_out");
+    let osi_pivot_link = chem_dir.join("osi_pivot.json");
+    symlink(&outside_secret, &escape_file_link).unwrap();
+    symlink(&outside_dir, &escape_dir_link).unwrap();
+    symlink(outside_dir.join("does_not_exist"), &dangling_link).unwrap();
+    symlink(&hidden_file, &osi_pivot_link).unwrap();
+
+    let state = BondSmithState::new(StudioPaths {
+        ai_settings: dir.path().join("config/ai-settings.json"),
+        vault: chem_dir.clone(),
+    });
+
+    // Direct file symlink escaping vault
+    assert_eq!(
+        state.resolve_document_path("escape_file.chemz").unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+    assert_eq!(
+        state
+            .resolve_document_path("vault://Chemistry/escape_file.chemz")
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+    assert_eq!(
+        state
+            .resolve_document_path(&escape_file_link.to_string_lossy())
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+
+    // Directory symlink escaping vault (both existing and non-existent target child)
+    assert_eq!(
+        state
+            .resolve_document_path("escape_dir/secret.chemz")
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+    assert_eq!(
+        state
+            .resolve_document_path("escape_dir/new_file.chemz")
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+    assert_eq!(
+        state
+            .resolve_document_path("vault://Chemistry/escape_dir/new_file.chemz")
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+
+    // Dangling symlink pointing outside vault
+    assert_eq!(
+        state
+            .resolve_document_path("dangling_out/evil.chemz")
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+
+    // Symlink inside Chemistry pivoting into hidden `.osi/`
+    let osi_err = state
+        .resolve_document_path("osi_pivot.json")
+        .unwrap_err();
+    assert!(osi_err.contains("PATH_TRAVERSAL"), "{osi_err}");
+}
+
+#[test]
+fn overlay_trace_palette_matches_osi_v2_okabe_ito() {
+    assert_eq!(
+        OVERLAY_TRACE_PALETTE,
+        [
+            "#E69F00",
+            "#56B4E9",
+            "#009E73",
+            "#0072B2",
+            "#D55E00",
+            "#CC79A7",
+            "#F0E442",
+            "#000000",
+        ]
+    );
 }
 
 /// iOS container paths start with `/var`, which is a symlink there and on macOS.

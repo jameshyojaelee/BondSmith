@@ -24,12 +24,13 @@ pub use mcp_configs::{
 };
 pub use mcp_server::{MAX_MCP_LINE_BYTES, McpServer, SUPPORTED_PROTOCOL_VERSIONS};
 pub use nmr_assist::{
-    ConsistencyReport, ExperimentalDraft, ExperimentalDraftRequest, ExperimentalJournalStyle,
-    LiveNmrSnapshot, NmrPeak, ProcessedNmrSummary, SolventPeakMatch, StructureFeatureCounts,
-    TentativeRegionMatch, check_nmr_structure_consistency,
-    check_nmr_structure_consistency_with_temp, cluster_first_order_multiplets,
-    draft_experimental_section, fulmer_solvents_json, process_bruker_1d,
-    process_live_nmr_snapshot,
+    ConsistencyReport, ConsistencyStatus, DEFAULT_NMR_MAX_PEAKS, ExperimentalDraft,
+    ExperimentalDraftRequest, ExperimentalJournalStyle, LiveNmrSnapshot, NmrPeak,
+    ProcessedNmrSummary, SolventPeakMatch, StructureFeatureCounts, TentativeRegionMatch,
+    check_nmr_structure_consistency, check_nmr_structure_consistency_with_temp,
+    cluster_first_order_multiplets, draft_experimental_section, fulmer_solvents_json,
+    process_bruker_1d, process_bruker_1d_with_pipeline, process_live_nmr_snapshot,
+    shared_nmr_pipeline,
 };
 pub use providers::{
     ALLOWED_IMAGE_MIME_TYPES, AiClient, CLI_SUBPROCESS_TIMEOUT, ChatMessage, ChatResponse,
@@ -48,7 +49,8 @@ pub use scheme_builder::{
 };
 pub use tools::{
     ChemRenderExporter, ExportFormat, ExportedFigure, FigureExporter, MAX_INLINE_SVG_BYTES,
-    ToolContext, ToolEngine, ToolExecutionOutput, ToolSpec, fetch_live_nmr, fetch_live_scene,
-    fetch_live_selection, fetch_live_study, format_atom_topology_table,
-    format_structure_warnings_summary, load_embedded_canonical_styles, parse_live_study_warnings,
+    PrivacyTier, ToolAnnotations, ToolContext, ToolEngine, ToolExecutionOutput, ToolSpec,
+    default_osi_vault_root, fetch_live_nmr, fetch_live_scene, fetch_live_selection,
+    fetch_live_study, format_atom_topology_table, format_structure_warnings_summary,
+    load_embedded_canonical_styles, parse_live_study_warnings, validate_path_within_workspace,
 };

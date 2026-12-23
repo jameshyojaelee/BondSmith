@@ -90,6 +90,27 @@ fn general_provider_slot() -> &'static Mutex<Option<ProviderHold>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+/// Serializes AppKit `NSPasteboard` IPC calls across threads on macOS so parallel callers
+/// never race inside Objective-C pasteboard server (`pboard`) operations.
+fn appkit_pasteboard_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Process-wide test lock serializing end-to-end macOS `NSPasteboard` test sequences.
+/// Kept distinct from [`appkit_pasteboard_lock`] so acquiring it before calling
+/// [`MacPasteboard`] methods or `copy_vector` / `read_smart_paste` can never deadlock.
+#[cfg(test)]
+pub(crate) fn pasteboard_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn write_vector_to_pasteboard(
     pb: &NSPasteboard,
     payload: ClipboardPayload,
@@ -285,6 +306,7 @@ fn read_smart_paste_on(pb: &NSPasteboard) -> Result<ClipboardReadResult, Clipboa
 
 /// Copies a multi-representation vector payload to the macOS general pasteboard (`⌘C` / `⇧⌥⌘C`).
 pub fn copy_vector(payload: ClipboardPayload, profile: CopyProfile) -> Result<(), ClipboardError> {
+    let _op_guard = appkit_pasteboard_lock();
     let pb = NSPasteboard::generalPasteboard();
     let (provider, _stats) = write_vector_to_pasteboard(&pb, payload, profile)?;
     if let Ok(mut guard) = general_provider_slot().lock() {
@@ -297,6 +319,7 @@ pub fn copy_vector(payload: ClipboardPayload, profile: CopyProfile) -> Result<()
 
 /// Copies plain-text SMILES (`⌥⌘C`) exclusively as `public.utf8-plain-text` to the general pasteboard.
 pub fn copy_smiles_text(smiles: &str) -> Result<(), ClipboardError> {
+    let _op_guard = appkit_pasteboard_lock();
     let pb = NSPasteboard::generalPasteboard();
     write_smiles_to_pasteboard(&pb, smiles)?;
     if let Ok(mut guard) = general_provider_slot().lock() {
@@ -307,6 +330,7 @@ pub fn copy_smiles_text(smiles: &str) -> Result<(), ClipboardError> {
 
 /// Reads the highest-fidelity representation available on the macOS general pasteboard (`⌘V`).
 pub fn read_smart_paste() -> Result<ClipboardReadResult, ClipboardError> {
+    let _op_guard = appkit_pasteboard_lock();
     let pb = NSPasteboard::generalPasteboard();
     read_smart_paste_on(&pb)
 }
@@ -330,6 +354,7 @@ impl MacPasteboard {
     /// Allocates a fresh isolated pasteboard via `NSPasteboard::pasteboardWithUniqueName()`.
     #[must_use]
     pub fn new_unique() -> Self {
+        let _op_guard = appkit_pasteboard_lock();
         Self {
             pb: NSPasteboard::pasteboardWithUniqueName(),
             provider: RefCell::new(None),
@@ -342,6 +367,7 @@ impl MacPasteboard {
         payload: ClipboardPayload,
         profile: CopyProfile,
     ) -> Result<LazyProviderStats, ClipboardError> {
+        let _op_guard = appkit_pasteboard_lock();
         let (provider, stats) = write_vector_to_pasteboard(&self.pb, payload, profile)?;
         *self.provider.borrow_mut() = Some(provider);
         Ok(stats)
@@ -349,6 +375,7 @@ impl MacPasteboard {
 
     /// Writes plain-text SMILES exclusively as `public.utf8-plain-text`.
     pub fn write_smiles_text(&self, smiles: &str) -> Result<(), ClipboardError> {
+        let _op_guard = appkit_pasteboard_lock();
         write_smiles_to_pasteboard(&self.pb, smiles)?;
         *self.provider.borrow_mut() = None;
         Ok(())
@@ -357,23 +384,27 @@ impl MacPasteboard {
     /// Returns the exact ordered UTI list declared on this pasteboard by AppKit.
     #[must_use]
     pub fn declared_types(&self) -> Vec<String> {
+        let _op_guard = appkit_pasteboard_lock();
         declared_types_on(&self.pb)
     }
 
     /// Requests raw bytes for a specific UTI (triggering lazy delivery if deferred).
     #[must_use]
     pub fn read_type(&self, uti: &str) -> Option<Vec<u8>> {
+        let _op_guard = appkit_pasteboard_lock();
         read_type_on(&self.pb, uti)
     }
 
     /// Performs Smart Paste priority read-back on this isolated pasteboard.
     pub fn read_smart_paste(&self) -> Result<ClipboardReadResult, ClipboardError> {
+        let _op_guard = appkit_pasteboard_lock();
         read_smart_paste_on(&self.pb)
     }
 }
 
 impl Drop for MacPasteboard {
     fn drop(&mut self) {
+        let _op_guard = appkit_pasteboard_lock();
         self.pb.clearContents();
         // SAFETY: `releaseGlobally` is the standard AppKit teardown for `pasteboardWithUniqueName`.
         unsafe {
@@ -420,6 +451,7 @@ mod tests {
 
     #[test]
     fn smart_paste_falls_through_unannotated_graphics_to_plain_text_and_prefers_annotated_graphics() {
+        let _test_guard = pasteboard_test_lock();
         let pb = MacPasteboard::new_unique();
         let plain_png = make_png_with_chunk(b"IHDR", &[0u8; 13]);
         let plain_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
@@ -482,5 +514,26 @@ mod tests {
             pb.read_smart_paste().expect("fallback png when no text"),
             ClipboardReadResult::Png(plain_png)
         );
+    }
+
+    #[test]
+    fn macos_parallel_unique_pasteboards_never_flake() {
+        let _test_guard = pasteboard_test_lock();
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let pb = MacPasteboard::new_unique();
+                    let smiles = format!("C{}O", "C".repeat(i));
+                    pb.write_smiles_text(&smiles).expect("write smiles");
+                    assert_eq!(
+                        pb.read_smart_paste().expect("read smiles"),
+                        ClipboardReadResult::PlainText(smiles)
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("parallel MacPasteboard thread must not panic");
+        }
     }
 }

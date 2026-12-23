@@ -27,9 +27,10 @@ pub mod varian;
 
 pub use bruker::{
     AcquisitionParams, Bruker1D, BrukerReadOptions, ByteOrder, GroupDelaySource,
-    NmrglueUnitConversion, ProcessedSpectrum, ProcessingParams, RawDigests, SampleType,
-    decode_samples, find_dir_case_insensitive, find_file_case_insensitive, path_exists, path_is_dir,
-    path_is_file, resolve_group_delay, resolve_pdata_dir, sha256_hex,
+    MAX_BRUKER_FID_BYTES, MAX_BRUKER_PARAM_BYTES, NmrglueUnitConversion, ProcessedSpectrum,
+    ProcessingParams, RawDigests, SampleType, decode_samples, find_dir_case_insensitive,
+    find_file_case_insensitive, path_exists, path_is_dir, path_is_file, resolve_group_delay,
+    resolve_pdata_dir, sha256_hex,
 };
 pub use dsp_table::{BRUKER_DSPFVS_TABLE, dspfvs_group_delay};
 pub use error::SpectraIoError;

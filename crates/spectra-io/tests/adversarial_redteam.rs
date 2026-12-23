@@ -5,8 +5,9 @@
 use std::path::PathBuf;
 
 use spectra_io::{
-    Bruker1D, ByteOrder, GroupDelaySource, SampleType, SpectraIoError, decode_samples,
-    find_dir_case_insensitive, find_file_case_insensitive, resolve_pdata_dir,
+    Bruker1D, ByteOrder, GroupDelaySource, MAX_BRUKER_FID_BYTES, MAX_BRUKER_PARAM_BYTES,
+    SampleType, SpectraIoError, decode_samples, find_dir_case_insensitive,
+    find_file_case_insensitive, resolve_pdata_dir, sha256_hex,
 };
 
 fn scratch(tag: &str) -> PathBuf {
@@ -388,4 +389,120 @@ fn exported_dir_and_pdata_resolvers_and_read_fast_edge_cases() {
     std::fs::write(p1_err.join("1i"), encode_i32_le(&[0, 0, 0, 0])).unwrap();
     assert!(e_err.load_pdata_if_needed().expect("retry succeeds after repair").is_some());
     let _ = std::fs::remove_dir_all(&d_err);
+}
+
+#[test]
+fn oversized_fid_and_param_files_are_rejected_without_allocating() {
+    // 1. Sparse > 64 MiB `fid` must fail immediately with SpectraIoError::TooLarge.
+    let d_fid = scratch("oversized-fid");
+    std::fs::write(d_fid.join("acqus"), acqus("16", "0", "")).unwrap();
+    let fid_file = std::fs::File::create(d_fid.join("fid")).unwrap();
+    let over_fid = (MAX_BRUKER_FID_BYTES as u64) + 4096;
+    fid_file.set_len(over_fid).unwrap();
+    drop(fid_file);
+
+    let err = Bruker1D::read(&d_fid).expect_err("oversized fid must be rejected");
+    assert!(
+        matches!(
+            err,
+            SpectraIoError::TooLarge {
+                actual_bytes,
+                max_bytes: MAX_BRUKER_FID_BYTES,
+                ..
+            } if actual_bytes == over_fid
+        ),
+        "unexpected error for oversized fid: {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d_fid);
+
+    // 2. Sparse > 16 MiB `acqus` must fail immediately with SpectraIoError::TooLarge.
+    let d_acq = scratch("oversized-acqus");
+    let acq_file = std::fs::File::create(d_acq.join("acqus")).unwrap();
+    let over_param = (MAX_BRUKER_PARAM_BYTES as u64) + 1024;
+    acq_file.set_len(over_param).unwrap();
+    drop(acq_file);
+
+    let err = Bruker1D::read(&d_acq).expect_err("oversized acqus must be rejected");
+    assert!(
+        matches!(
+            err,
+            SpectraIoError::TooLarge {
+                actual_bytes,
+                max_bytes: MAX_BRUKER_PARAM_BYTES,
+                ..
+            } if actual_bytes == over_param
+        ),
+        "unexpected error for oversized acqus: {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d_acq);
+
+    // 3. Sparse > 64 MiB `1r` in a 1r-only folder must fail with SpectraIoError::TooLarge.
+    let d_1r = scratch("oversized-1r");
+    std::fs::write(d_1r.join("acqus"), acqus("16", "0", "")).unwrap();
+    let p1 = d_1r.join("pdata").join("1");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::write(p1.join("procs"), procs_text(4, 0, 0)).unwrap();
+    let r_file = std::fs::File::create(p1.join("1r")).unwrap();
+    r_file.set_len(over_fid).unwrap();
+    drop(r_file);
+
+    let err = Bruker1D::read(&d_1r).expect_err("oversized 1r must be rejected");
+    assert!(
+        matches!(
+            err,
+            SpectraIoError::TooLarge {
+                actual_bytes,
+                max_bytes: MAX_BRUKER_FID_BYTES,
+                ..
+            } if actual_bytes == over_fid
+        ),
+        "unexpected error for oversized 1r: {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d_1r);
+}
+
+#[test]
+fn tree_manifest_sha256_is_deterministic_and_tracks_acqus_fid_and_procs() {
+    let d = scratch("tree-manifest");
+    let acq_str = acqus("4", "0", "");
+    let fid_bytes = encode_i32_le(&[1, 2, 3, 4]);
+    std::fs::write(d.join("acqus"), &acq_str).unwrap();
+    std::fs::write(d.join("fid"), &fid_bytes).unwrap();
+
+    let no_procs = Bruker1D::read(&d).unwrap();
+    assert!(no_procs.procs_sha256().is_none());
+    let expected_no_procs = sha256_hex(
+        format!(
+            "acqus:{}\nfid:{}",
+            no_procs.digests.acqus_sha256, no_procs.digests.fid_sha256
+        )
+        .as_bytes(),
+    );
+    assert_eq!(no_procs.tree_manifest_sha256(), expected_no_procs);
+
+    // Adding pdata/1/procs updates the tree manifest hash deterministically for both read & read_fast.
+    let p1 = d.join("pdata").join("1");
+    std::fs::create_dir_all(&p1).unwrap();
+    let procs_str = procs_text(4, 0, 0);
+    std::fs::write(p1.join("procs"), &procs_str).unwrap();
+    std::fs::write(p1.join("1r"), encode_i32_le(&[10, 20, 30, 40])).unwrap();
+
+    let eager = Bruker1D::read(&d).unwrap();
+    let fast = Bruker1D::read_fast(&d).unwrap();
+    let procs_sha = sha256_hex(procs_str.as_bytes());
+    assert_eq!(eager.procs_sha256(), Some(procs_sha.as_str()));
+    assert_eq!(fast.procs_sha256(), Some(procs_sha.as_str()));
+
+    let expected_with_procs = sha256_hex(
+        format!(
+            "acqus:{}\nfid:{}\nprocs:{procs_sha}",
+            eager.digests.acqus_sha256, eager.digests.fid_sha256
+        )
+        .as_bytes(),
+    );
+    assert_eq!(eager.tree_manifest_sha256(), expected_with_procs);
+    assert_eq!(fast.tree_manifest_sha256(), expected_with_procs);
+    assert_ne!(eager.tree_manifest_sha256(), no_procs.tree_manifest_sha256());
+
+    let _ = std::fs::remove_dir_all(&d);
 }

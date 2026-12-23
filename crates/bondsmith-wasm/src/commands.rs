@@ -242,6 +242,47 @@ fn unknown(cmd: &str) -> String {
     format!("`{cmd}` is not available in the browser version of BondSmith")
 }
 
+/// Explicit capability flags exposed by the browser / WASM engine so callers never confuse
+/// the pure-Rust fallback engine with native RDKit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WasmCapabilities {
+    /// Native IUPAC InChIKey generation (unavailable in WASM without RDKit).
+    #[serde(rename = "chem.inchikey")]
+    pub chem_inchikey: bool,
+    /// Native Cahn-Ingold-Prelog (R/S, E/Z) assignment (unavailable in WASM without RDKit).
+    #[serde(rename = "chem.cip")]
+    pub chem_cip: bool,
+    /// Native CoordGen 2D layout / Clean Up 2D (unavailable in WASM without RDKit).
+    #[serde(rename = "chem.layout2d")]
+    pub chem_layout2d: bool,
+    /// Native RDKit canonical SMILES generation (unavailable in WASM without RDKit).
+    #[serde(rename = "chem.canonical_smiles")]
+    pub chem_canonical_smiles: bool,
+    /// Pure-Rust chemistry engine fallback is active.
+    #[serde(rename = "chem.pure_rust_fallback")]
+    pub chem_pure_rust_fallback: bool,
+}
+
+impl WasmCapabilities {
+    /// Exact capability matrix for the browser / WASM pure-Rust build.
+    #[must_use]
+    pub const fn current() -> Self {
+        Self {
+            chem_inchikey: false,
+            chem_cip: false,
+            chem_layout2d: false,
+            chem_canonical_smiles: false,
+            chem_pure_rust_fallback: true,
+        }
+    }
+}
+
+impl Default for WasmCapabilities {
+    fn default() -> Self {
+        Self::current()
+    }
+}
+
 fn runtime_status() -> Value {
     json!({
         "app_name": "BondSmith",
@@ -249,6 +290,7 @@ fn runtime_status() -> Value {
         "promotion_status": "non_mac_os",
         "low_power_mode": false,
         "rdkit_ready": false,
+        "capabilities": WasmCapabilities::current(),
         "linux_guard": {
             "platform": "web",
             "effective_mode": "wasm",
@@ -546,5 +588,25 @@ mod tests {
             }
             assert!(native.contains(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn wasm_capabilities_explicitly_report_pure_rust_fallback_and_missing_rdkit_features() {
+        let mut engine = EngineCore::new();
+        let status_str = run_json(&mut engine, "get_runtime_status", "{}").unwrap();
+        let status: Value = serde_json::from_str(&status_str).unwrap();
+        assert_eq!(status["rdkit_ready"], Value::Bool(false));
+
+        let expected = json!({
+            "chem.inchikey": false,
+            "chem.cip": false,
+            "chem.layout2d": false,
+            "chem.canonical_smiles": false,
+            "chem.pure_rust_fallback": true,
+        });
+        assert_eq!(status["capabilities"], expected);
+
+        let direct: Value = serde_json::from_str(&crate::wasm_capabilities()).unwrap();
+        assert_eq!(direct, expected);
     }
 }

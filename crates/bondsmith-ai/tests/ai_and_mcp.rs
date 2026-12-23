@@ -6123,3 +6123,840 @@ fn w3_export_figure_symlink_safe_atomic_overwrite_and_parent_symlink_refusal() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ============================================================================
+// Phase 0 BS-W1 Regression Tests: P0-BS-1, P0-BS-3, P0-BS-4, and OSI v2
+// ============================================================================
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create dst dir");
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path);
+        } else {
+            fs::copy(entry.path(), &dst_path).expect("copy file");
+        }
+    }
+}
+
+#[test]
+fn p0_bs_1_mcp_workspace_root_blocks_outside_reads_writes_and_symlinks() {
+    use bondsmith_ai::{
+        PrivacyTier, default_osi_vault_root, validate_path_within_workspace,
+    };
+
+    // default_osi_vault_root returns a non-empty path ending in something concrete.
+    assert!(!default_osi_vault_root().as_os_str().is_empty());
+
+    let base = temp_dir("p0-bs-1");
+    let vault = base.join("vault");
+    let outside = base.join("outside");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // Create a valid single-compound .chemz both inside and outside the vault.
+    let mut g = SceneGraph::new("acs_journal_14_4pt");
+    g.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    g.atoms.push(SceneAtom::new(AtomId(2), "O", 14.4, 0.0));
+    g.bonds
+        .push(SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Double));
+    let mut study = Study::new("Vault Study");
+    study.insert_compound(Compound::new("cmpd_1", "1a", g.clone()));
+    let inside_chemz = vault.join("inside.chemz");
+    let outside_chemz = outside.join("outside.chemz");
+    save_chemz(&study, &inside_chemz).unwrap();
+    save_chemz(&study, &outside_chemz).unwrap();
+
+    // Copy real BMRB 1H fixture inside and outside the vault.
+    let bmrb_src = workspace_root().join("tests/oracle/fixtures/bmrb/bmse000427_1H");
+    let inside_nmr = vault.join("nmr_in");
+    let outside_nmr = outside.join("nmr_out");
+    copy_dir_recursive(&bmrb_src, &inside_nmr);
+    copy_dir_recursive(&bmrb_src, &outside_nmr);
+
+    // Direct validate_path_within_workspace checks
+    assert!(validate_path_within_workspace(&vault, &inside_chemz, true).is_ok());
+    let err_out = validate_path_within_workspace(&vault, &outside_chemz, true)
+        .expect_err("outside path must be rejected");
+    assert!(err_out.to_string().contains("PATH_TRAVERSAL"), "got: {err_out}");
+    let err_dotdot = validate_path_within_workspace(&vault, Path::new("../outside/outside.chemz"), true)
+        .expect_err("relative .. traversal must be rejected");
+    assert!(err_dotdot.to_string().contains("PATH_TRAVERSAL"), "got: {err_dotdot}");
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new()
+        .with_scene(g)
+        .with_exporter(Arc::new(MockSvgExporter))
+        .with_workspace_root(vault.clone())
+        .with_privacy_tier(PrivacyTier::SummaryOnly);
+
+    // 1. inspect_study: outside blocked, inside succeeds
+    let err = engine
+        .execute("inspect_study", json!({ "path": outside_chemz.to_string_lossy() }), &mut ctx)
+        .expect_err("inspect_study outside vault must fail");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+    let ok = engine
+        .execute("inspect_study", json!({ "path": inside_chemz.to_string_lossy() }), &mut ctx)
+        .expect("inspect_study inside vault must succeed");
+    assert_eq!(ok.result["title"], "Vault Study");
+
+    // 2. export_publication_figure: outside output_path AND outside study_path both blocked
+    let outside_svg = outside.join("leak.svg");
+    let err = engine
+        .execute(
+            "export_publication_figure",
+            json!({ "format": "svg", "output_path": outside_svg.to_string_lossy() }),
+            &mut ctx,
+        )
+        .expect_err("export outside vault must fail");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+    assert!(!outside_svg.exists());
+
+    let err = engine
+        .execute(
+            "export_publication_figure",
+            json!({ "format": "svg", "study_path": outside_chemz.to_string_lossy() }),
+            &mut ctx,
+        )
+        .expect_err("export reading study_path outside vault must fail");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+    let inside_svg = vault.join("ok.svg");
+    engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "svg",
+                "study_path": inside_chemz.to_string_lossy(),
+                "output_path": inside_svg.to_string_lossy()
+            }),
+            &mut ctx,
+        )
+        .expect("export inside vault must succeed");
+    assert!(inside_svg.is_file());
+
+    // 3. process_bruker_1d_nmr, check_nmr_structure_consistency, auto_assign_nmr, draft_experimental_section
+    let err = engine
+        .execute(
+            "process_bruker_1d_nmr",
+            json!({ "bruker_path": outside_nmr.to_string_lossy() }),
+            &mut ctx,
+        )
+        .expect_err("process_bruker_1d_nmr outside vault must fail");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+    engine
+        .execute(
+            "process_bruker_1d_nmr",
+            json!({ "bruker_path": inside_nmr.to_string_lossy() }),
+            &mut ctx,
+        )
+        .expect("process_bruker_1d_nmr inside vault must succeed");
+
+    if require_rdkit_or_skip() {
+        let err = engine
+            .execute(
+                "check_nmr_structure_consistency",
+                json!({ "smiles": "CCO", "bruker_path": outside_nmr.to_string_lossy() }),
+                &mut ctx,
+            )
+            .expect_err("check_nmr_structure_consistency outside vault must fail");
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+        let err = engine
+            .execute(
+                "auto_assign_nmr",
+                json!({ "smiles": "CCO", "bruker_path": outside_nmr.to_string_lossy() }),
+                &mut ctx,
+            )
+            .expect_err("auto_assign_nmr outside vault must fail");
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+        let err = engine
+            .execute(
+                "draft_experimental_section",
+                json!({
+                    "smiles": "CCO",
+                    "compound_name": "Ethanol",
+                    "bruker_path": outside_nmr.to_string_lossy()
+                }),
+                &mut ctx,
+            )
+            .expect_err("draft_experimental_section outside vault must fail");
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+    }
+
+    // 4. Symlink escapes (both leaf & parent directory) blocked with PATH_TRAVERSAL
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_study = vault.join("sneaky.chemz");
+        symlink(&outside_chemz, &link_study).unwrap();
+        let err = engine
+            .execute("inspect_study", json!({ "path": link_study.to_string_lossy() }), &mut ctx)
+            .expect_err("leaf symlink escaping vault must be rejected");
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+        let link_dir = vault.join("sneaky_dir");
+        symlink(&outside, &link_dir).unwrap();
+        let err = engine
+            .execute(
+                "process_bruker_1d_nmr",
+                json!({ "bruker_path": link_dir.join("nmr_out").to_string_lossy() }),
+                &mut ctx,
+            )
+            .expect_err("parent dir symlink escaping vault must be rejected");
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+        let err = engine
+            .execute(
+                "export_publication_figure",
+                json!({ "format": "svg", "output_path": link_dir.join("escaped.svg").to_string_lossy() }),
+                &mut ctx,
+            )
+            .expect_err("export through parent dir symlink escaping vault must be rejected");
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+    }
+
+    // 5. Compiled `bondsmith-mcp --workspace-root <vault> --privacy summary_only` enforces root!
+    let bin = env!("CARGO_BIN_EXE_bondsmith-mcp");
+    let mut child = Command::new(bin)
+        .arg("--workspace-root")
+        .arg(&vault)
+        .arg("--privacy")
+        .arg("summary_only")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bondsmith-mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "inspect_study", "arguments": { "path": outside_chemz.to_string_lossy() } } })
+        ).unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "inspect_study", "arguments": { "path": inside_chemz.to_string_lossy() } } })
+        ).unwrap();
+    }
+    let out = child.wait_with_output().expect("wait bondsmith-mcp");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("pure JSON-RPC line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["result"]["isError"], true);
+    assert!(lines[0]["result"]["content"][0]["text"].as_str().unwrap().contains("PATH_TRAVERSAL"));
+    assert_eq!(lines[1]["result"]["isError"], false);
+    let inside_meta = mcp_tool_json(&lines[1]);
+    assert_eq!(inside_meta["title"], "Vault Study");
+    assert_eq!(inside_meta["source"], "inside.chemz");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p0_bs_3_multi_compound_study_refuses_implicit_first_compound_and_unifies_nmr_policy() {
+    use bondsmith_ai::{DEFAULT_NMR_MAX_PEAKS, LiveNmrSnapshot};
+
+    assert_eq!(DEFAULT_NMR_MAX_PEAKS, 50);
+
+    let dir = temp_dir("p0-bs-3");
+    let multi_chemz = dir.join("multi.chemz");
+    let single_chemz = dir.join("single.chemz");
+
+    let mut g1 = SceneGraph::new("acs_journal_14_4pt");
+    g1.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    let mut g2 = SceneGraph::new("acs_journal_14_4pt");
+    g2.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    g2.atoms.push(SceneAtom::new(AtomId(2), "N", 14.4, 0.0));
+    g2.atoms.push(SceneAtom::new(AtomId(3), "O", 28.8, 0.0));
+
+    let mut multi_study = Study::new("Multi Compound Study");
+    multi_study.insert_compound(Compound::new("cmpd_alpha", "1a", g1.clone()));
+    multi_study.insert_compound(Compound::new("cmpd_beta", "1b", g2));
+    save_chemz(&multi_study, &multi_chemz).unwrap();
+
+    let mut single_study = Study::new("Single Compound Study");
+    single_study.insert_compound(Compound::new("cmpd_only", "1a", g1));
+    save_chemz(&single_study, &single_chemz).unwrap();
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new().with_exporter(Arc::new(MockSvgExporter));
+
+    // 1. Multi-compound study without `compound_id` MUST refuse and list available compound IDs
+    let err = engine
+        .execute(
+            "export_publication_figure",
+            json!({ "format": "svg", "study_path": multi_chemz.to_string_lossy() }),
+            &mut ctx,
+        )
+        .expect_err("multi-compound study must refuse implicit first compound");
+    let msg = err.to_string();
+    assert!(msg.contains("cmpd_alpha") && msg.contains("cmpd_beta"), "got: {msg}");
+
+    // Unknown compound_id also refused with available list
+    let err_bad_cid = engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "svg",
+                "study_path": multi_chemz.to_string_lossy(),
+                "compound_id": "cmpd_nonexistent"
+            }),
+            &mut ctx,
+        )
+        .expect_err("unknown compound_id must fail");
+    assert!(err_bad_cid.to_string().contains("cmpd_alpha"));
+
+    // Explicit `compound_id: "cmpd_beta"` selects compound 2 (3 atoms)
+    let ok_beta = engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "svg",
+                "study_path": multi_chemz.to_string_lossy(),
+                "compound_id": "cmpd_beta"
+            }),
+            &mut ctx,
+        )
+        .expect("explicit compound_id must succeed");
+    assert!(
+        ok_beta.result["svg_text"]
+            .as_str()
+            .unwrap()
+            .contains("data-atoms=\"3\""),
+        "expected 3-atom cmpd_beta, got: {}",
+        ok_beta.result["svg_text"]
+    );
+
+    // Single-compound study continues to work without `compound_id`
+    let ok_single = engine
+        .execute(
+            "export_publication_figure",
+            json!({ "format": "svg", "study_path": single_chemz.to_string_lossy() }),
+            &mut ctx,
+        )
+        .expect("single-compound study should work without compound_id");
+    assert!(
+        ok_single.result["svg_text"]
+            .as_str()
+            .unwrap()
+            .contains("data-atoms=\"1\"")
+    );
+
+    // 2. Persistent Pipeline1D cache + SHA-256 provenance fields on Bruker processing
+    let bmrb_1h = workspace_root().join("tests/oracle/fixtures/bmrb/bmse000427_1H");
+    let pipe_a = engine.nmr_pipeline();
+    let pipe_b = engine.nmr_pipeline();
+    assert!(Arc::ptr_eq(&pipe_a, &pipe_b), "ToolEngine must persist one shared Pipeline1D");
+
+    let run1 = engine
+        .execute(
+            "process_bruker_1d_nmr",
+            json!({ "bruker_path": bmrb_1h.to_string_lossy() }),
+            &mut ctx,
+        )
+        .expect("first bruker process");
+    let run2 = engine
+        .execute(
+            "process_bruker_1d_nmr",
+            json!({ "bruker_path": bmrb_1h.to_string_lossy() }),
+            &mut ctx,
+        )
+        .expect("second bruker process");
+
+    let fid_sha = run1.result["fid_sha256"].as_str().expect("fid_sha256");
+    let acqus_sha = run1.result["acqus_sha256"].as_str().expect("acqus_sha256");
+    let manifest_sha = run1.result["tree_manifest_sha256"]
+        .as_str()
+        .expect("tree_manifest_sha256");
+    assert_eq!(fid_sha.len(), 64);
+    assert_eq!(acqus_sha.len(), 64);
+    assert_eq!(manifest_sha.len(), 64);
+    assert_eq!(run2.result["tree_manifest_sha256"].as_str(), Some(manifest_sha));
+
+    // 3. No silent fallback to live NMR when explicit `bruker_path` fails, AND clear error when omitted without live
+    let err_no_live_proc = engine
+        .execute("process_bruker_1d_nmr", json!({}), &mut ctx)
+        .expect_err("omitted bruker_path without live NMR must error");
+    assert!(err_no_live_proc.to_string().contains("bruker_path"));
+
+    if require_rdkit_or_skip() {
+        let err_no_live_chk = engine
+            .execute("check_nmr_structure_consistency", json!({ "smiles": "CCO" }), &mut ctx)
+            .expect_err("omitted bruker_path/peaks without live NMR must error");
+        assert!(err_no_live_chk.to_string().contains("bruker_path"));
+    }
+
+    // Attach a valid live snapshot, then pass an explicit nonexistent bruker_path -> MUST STILL ERROR!
+    let live_snap = LiveNmrSnapshot {
+        ppm_axis: (0..64).map(|i| 10.0 - (i as f64) * 0.15).collect(),
+        intensity: (0..64).map(|i| if i == 20 { 100.0 } else { 0.1 }).collect(),
+        offset_ppm: None,
+        sw_ppm: None,
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: 400.0,
+        solvent: "CDCl3".to_owned(),
+        ph0_deg: 0.0,
+        ph1_deg: 0.0,
+        manual_shift_delta_ppm: 0.0,
+        baseline_applied: true,
+        experiment_title: Some("Live Test".to_owned()),
+        is_dept_or_phase_edited: false,
+        temperature_k: Some(298.15),
+    };
+    let mut live_ctx = ToolContext::new().with_live_nmr_snapshot(live_snap);
+    let missing_bruker = dir.join("does_not_exist_bruker");
+    assert!(
+        engine
+            .execute(
+                "process_bruker_1d_nmr",
+                json!({ "bruker_path": missing_bruker.to_string_lossy() }),
+                &mut live_ctx,
+            )
+            .is_err(),
+        "explicit invalid bruker_path must NEVER fall back to live spectrum"
+    );
+    if require_rdkit_or_skip() {
+        assert!(
+            engine
+                .execute(
+                    "check_nmr_structure_consistency",
+                    json!({
+                        "smiles": "CCO",
+                        "bruker_path": missing_bruker.to_string_lossy()
+                    }),
+                    &mut live_ctx,
+                )
+                .is_err(),
+            "check_nmr_structure_consistency with explicit invalid bruker_path must NEVER fall back to live"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p0_bs_4_closed_schema_rejects_unknown_args_with_did_you_mean_and_annotations_present() {
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new();
+
+    // 1. Unknown argument with close typo (`smiels` -> `smiles`) is rejected before execution
+    let err = engine
+        .execute(
+            "analyze_molecule",
+            json!({ "smiels": "CCO", "zzz_completely_unrelated": true }),
+            &mut ctx,
+        )
+        .expect_err("unknown argument must be rejected");
+    let err_str = err.to_string();
+    assert!(err_str.contains("UNKNOWN_ARGUMENT"), "got: {err_str}");
+    assert!(err_str.contains("\"executed\":false"), "got: {err_str}");
+    assert!(err_str.contains("\"smiels\":\"smiles\""), "got: {err_str}");
+    assert!(!err_str.contains("\"zzz_completely_unrelated\":\""), "distant key must not be suggested");
+
+    // 2. Over MCP `tools/call`: returns clean JSON payload with code=UNKNOWN_ARGUMENT & executed=false
+    let mut server = McpServer::new(ToolContext::new());
+    let bad_call_line = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_publication_figure",
+                    "arguments": { "format": "svg", "outpt_path": "x.svg" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("reply");
+    let bad_call: Value = serde_json::from_str(&bad_call_line).unwrap();
+    assert_eq!(bad_call["result"]["isError"], true);
+    let err_payload = mcp_tool_json(&bad_call);
+    assert_eq!(err_payload["code"], "UNKNOWN_ARGUMENT");
+    assert_eq!(err_payload["executed"], false);
+    assert_eq!(err_payload["unknown_arguments"], json!(["outpt_path"]));
+    assert_eq!(err_payload["did_you_mean"]["outpt_path"], "output_path");
+
+    // 3. MCP `tools/list`: every tool has standard `annotations` and `outputSchema`
+    let list_line = server
+        .handle_line(&json!({ "jsonrpc": "2.0", "id": 78, "method": "tools/list" }).to_string())
+        .expect("tools/list reply");
+    let list_val: Value = serde_json::from_str(&list_line).unwrap();
+    let tools = list_val["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 16);
+
+    let read_only_names = [
+        "analyze_molecule",
+        "validate_structure",
+        "lookup_reagent",
+        "inspect_study",
+        "resolve_name_or_cas",
+        "predict_nmr_shifts",
+        "compute_medchem_descriptors",
+        "calculate_stoichiometry",
+        "process_bruker_1d_nmr",
+        "check_nmr_structure_consistency",
+        "draft_experimental_section",
+        "auto_assign_nmr",
+    ];
+    let mutating_names = [
+        "add_molecule_to_canvas",
+        "build_reaction_scheme",
+        "style_and_annotate_scene",
+        "export_publication_figure",
+    ];
+
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        let ann = t["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("tool `{name}` missing annotations"));
+        assert!(ann.contains_key("readOnlyHint"));
+        assert!(ann.contains_key("destructiveHint"));
+        assert!(ann.contains_key("idempotentHint"));
+        assert!(ann.contains_key("openWorldHint"));
+        assert_eq!(ann["openWorldHint"], json!(false));
+
+        let out_schema = t["outputSchema"]
+            .as_object()
+            .unwrap_or_else(|| panic!("tool `{name}` missing outputSchema"));
+        assert_eq!(out_schema.get("type").and_then(Value::as_str), Some("object"));
+        assert!(
+            out_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| !p.is_empty()),
+            "tool `{name}` outputSchema must declare properties"
+        );
+
+        if read_only_names.contains(&name) {
+            assert_eq!(ann["readOnlyHint"], json!(true), "tool `{name}` should be readOnly");
+            assert_eq!(ann["destructiveHint"], json!(false), "tool `{name}` should not be destructive");
+        } else if mutating_names.contains(&name) {
+            assert_eq!(ann["readOnlyHint"], json!(false), "tool `{name}` should be mutating");
+        } else {
+            panic!("unclassified tool `{name}`");
+        }
+    }
+}
+
+#[test]
+fn p0_bs_4_mcp_worker_thread_answers_ping_and_handles_cancellation() {
+    use std::net::TcpStream;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct BlockingExporter {
+        started: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl FigureExporter for BlockingExporter {
+        fn export(
+            &self,
+            _scene: &SceneGraph,
+            _style: &JournalStyle,
+            format: ExportFormat,
+        ) -> Result<ExportedFigure, bondsmith_ai::AiError> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            Ok(ExportedFigure {
+                format,
+                bytes: b"<svg/>".to_vec(),
+                width_pt: 10.0,
+                height_pt: 10.0,
+            })
+        }
+    }
+
+    // Exercise BOTH `serve_stdio` AND `serve_stdio_concurrent` over real duplex TCP pipes.
+    for use_concurrent in [false, true] {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let exporter = Arc::new(BlockingExporter {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let mut g = SceneGraph::new("acs_journal_14_4pt");
+        g.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        let ctx = ToolContext::new().with_scene(g).with_exporter(exporter);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let reader = BufReader::new(stream.try_clone().expect("clone"));
+            let writer = stream;
+            let mut server = McpServer::new(ctx);
+            if use_concurrent {
+                server
+                    .serve_stdio_concurrent(reader, writer)
+                    .expect("serve_stdio_concurrent");
+            } else {
+                server.serve_stdio(reader, writer).expect("serve_stdio");
+            }
+        });
+
+        let mut client_write = TcpStream::connect(addr).expect("connect");
+        let client_read_stream = client_write.try_clone().expect("clone client");
+        client_read_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client_read = BufReader::new(client_read_stream);
+
+        // 1. Send slow tools/call (id=101) and wait until worker thread enters BlockingExporter.
+        writeln!(
+            client_write,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": { "name": "export_publication_figure", "arguments": { "format": "svg" } }
+            })
+        )
+        .unwrap();
+        client_write.flush().unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker thread must start tools/call");
+
+        // 2. While id=101 is STILL blocked on the worker thread, send `ping` (id=102) -> immediate reply!
+        writeln!(
+            client_write,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 102, "method": "ping" })
+        )
+        .unwrap();
+        client_write.flush().unwrap();
+
+        let mut ping_line = String::new();
+        client_read.read_line(&mut ping_line).expect("read immediate ping");
+        let ping_val: Value = serde_json::from_str(ping_line.trim()).expect("valid JSON-RPC");
+        assert_eq!(ping_val["id"], 102, "ping must answer immediately while worker is blocked");
+        assert_eq!(ping_val["result"], json!({}));
+
+        // 3. Cancel in-flight request 101, then release the worker and send a follow-up tool call (id=103).
+        writeln!(
+            client_write,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 101, "reason": "test cancellation" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            client_write,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": { "name": "lookup_reagent", "arguments": { "query": "HATU" } }
+            })
+        )
+        .unwrap();
+        client_write.flush().unwrap();
+
+        // Give the main loop a brief moment to register `notifications/cancelled` before worker unblocks.
+        thread::sleep(Duration::from_millis(25));
+        let _ = release_tx.send(());
+        let _ = client_write.shutdown(std::net::Shutdown::Write);
+
+        let mut remaining = Vec::new();
+        loop {
+            let mut l = String::new();
+            let n = client_read.read_line(&mut l).expect("read remaining");
+            if n == 0 {
+                break;
+            }
+            let v: Value = serde_json::from_str(l.trim()).expect("pure JSON-RPC on stdout");
+            remaining.push(v);
+        }
+        server_thread.join().expect("server thread join");
+
+        assert!(
+            remaining.iter().all(|v| v["id"] != json!(101)),
+            "cancelled request 101 must never emit a response (concurrent={use_concurrent}): {remaining:?}"
+        );
+        assert_eq!(remaining.len(), 1, "expected only follow-up id=103: {remaining:?}");
+        assert_eq!(remaining[0]["id"], 103);
+        assert_eq!(remaining[0]["result"]["isError"], false);
+    }
+}
+
+#[test]
+fn osi_v2_summary_only_redacts_paths_and_emits_sidecar_and_consistency_enum() {
+    use bondsmith_ai::{ConsistencyStatus, PrivacyTier};
+    use chem_model::sha256_hex;
+
+    let vault = temp_dir("osi-v2");
+    let bmrb_src = workspace_root().join("tests/oracle/fixtures/bmrb/bmse000427_1H");
+    let vault_nmr = vault.join("nmr").join("exp_1h");
+    copy_dir_recursive(&bmrb_src, &vault_nmr);
+
+    let mut g = SceneGraph::new("acs_journal_14_4pt");
+    g.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    g.atoms.push(SceneAtom::new(AtomId(2), "O", 14.4, 0.0));
+    g.bonds
+        .push(SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Double));
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new()
+        .with_scene(g)
+        .with_exporter(Arc::new(MockSvgExporter))
+        .with_workspace_root(vault.clone())
+        .with_privacy_tier(PrivacyTier::SummaryOnly);
+
+    // 1. SummaryOnly redacts raw absolute paths in `process_bruker_1d_nmr` + echoes OSI v2 join IDs
+    let nmr_out = engine
+        .execute(
+            "process_bruker_1d_nmr",
+            json!({
+                "bruker_path": vault_nmr.to_string_lossy(),
+                "compound_id": "CMPD-042",
+                "batch_id": "BATCH-2026-A",
+                "assay_id": "ASSAY-IC50-01"
+            }),
+            &mut ctx,
+        )
+        .expect("process_bruker_1d_nmr");
+    let folder_str = nmr_out.result["folder"].as_str().unwrap();
+    assert!(
+        !folder_str.starts_with('/') && !folder_str.contains("/Users/") && !folder_str.contains("/tmp/"),
+        "SummaryOnly must redact absolute path in folder, got: {folder_str}"
+    );
+    assert!(folder_str.ends_with("exp_1h"), "expected relative handle/basename, got: {folder_str}");
+    assert_eq!(nmr_out.result["compound_id"], "CMPD-042");
+    assert_eq!(nmr_out.result["batch_id"], "BATCH-2026-A");
+    assert_eq!(nmr_out.result["assay_id"], "ASSAY-IC50-01");
+
+    // 2. `export_publication_figure` emits raw_sha256, app_version, okabe-ito palette, and OSI sidecar
+    let fig_path = vault.join("figures").join("compound_1a.svg");
+    let exp_out = engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "svg",
+                "output_path": fig_path.to_string_lossy(),
+                "emit_osi_sidecar": true
+            }),
+            &mut ctx,
+        )
+        .expect("export with OSI sidecar");
+    let svg_bytes = fs::read(&fig_path).expect("read svg");
+    let expected_sha = sha256_hex(&svg_bytes);
+    assert_eq!(exp_out.result["raw_sha256"], expected_sha);
+    assert_eq!(exp_out.result["app_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(exp_out.result["palette"], "okabe-ito");
+
+    let out_path_meta = exp_out.result["output_path"].as_str().unwrap();
+    assert!(!out_path_meta.starts_with('/'), "SummaryOnly must redact output_path: {out_path_meta}");
+    let sidecar_meta = exp_out.result["osi_sidecar_path"].as_str().unwrap();
+    assert!(!sidecar_meta.starts_with('/'), "SummaryOnly must redact osi_sidecar_path: {sidecar_meta}");
+    assert!(sidecar_meta.ends_with("compound_1a.osi-molecule.json"));
+
+    let sidecar_disk = vault.join("figures").join("compound_1a.osi-molecule.json");
+    assert!(sidecar_disk.is_file(), "sidecar must be written beside SVG");
+    let sidecar_json: Value =
+        serde_json::from_str(&fs::read_to_string(&sidecar_disk).unwrap()).unwrap();
+    assert_eq!(sidecar_json["schema"], "osi.molecule/1");
+    assert_eq!(sidecar_json["raw_sha256"], expected_sha);
+    assert_eq!(sidecar_json["app_version"], env!("CARGO_PKG_VERSION"));
+    assert!(sidecar_json["scene_json"]["atoms"].is_array());
+
+    // 3. `calculate_stoichiometry` echoes compound_id / batch_id / assay_id for SigCurve join
+    let stoich_out = engine
+        .execute(
+            "calculate_stoichiometry",
+            json!({
+                "scale_mmol": 2.0,
+                "compound_id": "CMPD-042",
+                "batch_id": "BATCH-2026-A",
+                "assay_id": "ASSAY-IC50-01",
+                "rows": [
+                    { "name": "Substrate", "role": "reactant", "mw": 150.0, "equivalents": 1.0, "is_limiting": true },
+                    { "name": "Product", "role": "product", "mw": 200.0, "equivalents": 1.0 }
+                ]
+            }),
+            &mut ctx,
+        )
+        .expect("calculate_stoichiometry");
+    assert_eq!(stoich_out.result["compound_id"], "CMPD-042");
+    assert_eq!(stoich_out.result["batch_id"], "BATCH-2026-A");
+    assert_eq!(stoich_out.result["assay_id"], "ASSAY-IC50-01");
+
+    // 4. `check_nmr_structure_consistency` emits OSI v2 `consistency_status` enum
+    if require_rdkit_or_skip() {
+        let consistent = engine
+            .execute(
+                "check_nmr_structure_consistency",
+                json!({
+                    "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                    "nucleus": "1H",
+                    "solvent": "CDCl3",
+                    "peaks": [11.35, 8.10, 7.61, 7.26, 2.35]
+                }),
+                &mut ctx,
+            )
+            .expect("consistent check");
+        assert_eq!(consistent.result["consistency_status"], "consistent");
+        let disc = consistent.result["disclaimer"].as_str().unwrap();
+        assert!(disc.contains("conclusive") && disc.contains("NOT"), "disclaimer: {disc}");
+
+        let inconsistent = engine
+            .execute(
+                "check_nmr_structure_consistency",
+                json!({
+                    "smiles": "c1ccccc1",
+                    "nucleus": "13C",
+                    "peaks": [15.0]
+                }),
+                &mut ctx,
+            )
+            .expect("inconsistent check");
+        assert_eq!(inconsistent.result["consistency_status"], "inconsistent");
+
+        let review = engine
+            .execute(
+                "check_nmr_structure_consistency",
+                json!({
+                    "smiles": "c1ccccc1",
+                    "nucleus": "1H",
+                    "solvent": "CDCl3",
+                    "peaks": [7.26]
+                }),
+                &mut ctx,
+            )
+            .expect("requires_review check");
+        assert_eq!(review.result["consistency_status"], "requires_review");
+
+        // Verify Rust enum serde values match OSI v2 contract verbatim
+        assert_eq!(serde_json::to_value(ConsistencyStatus::Consistent).unwrap(), "consistent");
+        assert_eq!(serde_json::to_value(ConsistencyStatus::Inconsistent).unwrap(), "inconsistent");
+        assert_eq!(serde_json::to_value(ConsistencyStatus::RequiresReview).unwrap(), "requires_review");
+    }
+
+    let _ = fs::remove_dir_all(&vault);
+}

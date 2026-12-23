@@ -10,12 +10,13 @@ members = [
     "crates/nmr-dsp",
     "crates/verify-oracle",
     "crates/bondsmith-ai",
+    "crates/bondsmith-memfs",
 ]
 
 [workspace.package]
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.96"
 license = "MIT"
 authors = ["Bio for Humanity / BondSmith Contributors"]
 repository = "https://github.com/jameshyojaelee/BondSmith"

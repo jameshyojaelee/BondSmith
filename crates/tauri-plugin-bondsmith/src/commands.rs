@@ -157,7 +157,7 @@ pub fn draw_import_file(
     replace: bool,
     state: BondSmith<'_>,
 ) -> Result<EditReceipt, String> {
-    let path = state.paths.document(&path)?;
+    let path = state.resolve_document_path(&path)?;
     state.with_engine(|e| e.import_file(&path, replace))
 }
 
@@ -317,7 +317,7 @@ fn required_path(
         "a destination path is required on iOS; use export_payload_bytes for the share sheet"
             .to_owned()
     })?;
-    state.paths.document(&path)
+    state.resolve_document_path(&path)
 }
 
 /// Writes the structure to a known path, e.g. in the vault. There is no save dialog to fall back
@@ -343,13 +343,13 @@ pub fn export_structure_with_options(
 
 #[tauri::command(async)]
 pub fn document_save(path: String, state: BondSmith<'_>) -> Result<ActionReceipt, String> {
-    let path = state.paths.document(&path)?;
+    let path = state.resolve_document_path(&path)?;
     state.with_engine(|e| e.save_document(&path))
 }
 
 #[tauri::command(async)]
 pub fn document_open(path: String, state: BondSmith<'_>) -> Result<CompoundPropertiesDto, String> {
-    let path = state.paths.document(&path)?;
+    let path = state.resolve_document_path(&path)?;
     state.with_engine(|e| e.open_document(&path))
 }
 
@@ -374,7 +374,7 @@ pub fn study_state(state: BondSmith<'_>) -> Result<StudyStateDto, String> {
 /// Opens a file picked with `plugin:osi-platform|pick_files` as the current study.
 #[tauri::command(async)]
 pub fn study_open_path(path: String, state: BondSmith<'_>) -> Result<StudyStateDto, String> {
-    let path = state.paths.document(&path)?;
+    let path = state.resolve_document_path(&path)?;
     state.with_engine(|e| payload::open_study(e, &path))
 }
 
@@ -438,7 +438,10 @@ pub fn open_bruker_1d(
     mark_dirty: Option<bool>,
     state: BondSmith<'_>,
 ) -> Result<SpectraLoadedDto, String> {
-    state.with_engine(|e| e.open_bruker_1d_with_dirty(&folder_path, mark_dirty.unwrap_or(true)))
+    let path = state.resolve_document_path(&folder_path)?;
+    state.with_engine(|e| {
+        e.open_bruker_1d_with_dirty(&path.to_string_lossy(), mark_dirty.unwrap_or(true))
+    })
 }
 
 /// Imports a Bruker folder / `.zip`, JCAMP-DX, Varian or CSV/TSV spectrum.
@@ -450,7 +453,7 @@ pub fn spectra_import_path(
     path: String,
     state: BondSmith<'_>,
 ) -> Result<SpectraLoadResultDto, String> {
-    let path = state.paths.document(&path)?;
+    let path = state.resolve_document_path(&path)?;
     // Unzipping and parsing happen before the engine is locked.
     match detect_vendor_format(&path) {
         Some(
@@ -491,7 +494,7 @@ pub fn spectra_load_overlay_path(
 ) -> Result<SpectraOverlayTraceDto, String> {
     static NEXT_COLOR: AtomicUsize = AtomicUsize::new(0);
 
-    let spectrum = load_multi_vendor_1d(&state.paths.document(&path)?)?;
+    let spectrum = load_multi_vendor_1d(&state.resolve_document_path(&path)?)?;
     let color = OVERLAY_TRACE_PALETTE
         [NEXT_COLOR.fetch_add(1, Ordering::Relaxed) % OVERLAY_TRACE_PALETTE.len()];
     imported_spectrum_to_overlay_trace(&spectrum, color)

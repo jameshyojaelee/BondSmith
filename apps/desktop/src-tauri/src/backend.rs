@@ -3454,8 +3454,10 @@ impl EngineCore {
         })
     }
 
-    /// Exports a semantic grouped editable-text transparent SVG to a safe temp directory and
-    /// opens it in FigSmith on macOS (or returns a clean friendly message if not installed).
+    /// Exports a semantic grouped editable-text transparent SVG plus an OSI v2
+    /// `osi.molecule/1` chemistry sidecar (`<stem>.osi-molecule.json`) to a safe temp directory
+    /// and opens the SVG in FigSmith on macOS (or returns `ok: false` with a clear manual-open
+    /// message on other operating systems).
     pub fn export_open_in_figsmith(&mut self) -> Result<ActionReceipt, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static FIGSMITH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3487,11 +3489,34 @@ impl EngineCore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let svg_path = dir.join(format!(
-            "{slug}-{}-{stamp}-{seq}.svg",
-            std::process::id()
-        ));
+        let stem = format!("{slug}-{}-{stamp}-{seq}", std::process::id());
+        let svg_path = dir.join(format!("{stem}.svg"));
+        let sidecar_path = dir.join(format!("{stem}.osi-molecule.json"));
         self.export_structure_with_options("svg", &svg_path, true, false, 600)?;
+
+        // Write OSI v2 chemistry sidecar alongside the SVG via symlink-safe atomic write so
+        // chemistry metadata survives FigSmith's SVG firewall.
+        let svg_bytes = std::fs::read(&svg_path).map_err(|e| {
+            format!(
+                "cannot read exported FigSmith SVG {}: {e}",
+                svg_path.display()
+            )
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(&svg_bytes);
+        let raw_svg_sha256 = format!("{:x}", hasher.finalize());
+        let sidecar = serde_json::json!({
+            "schema_version": "osi.molecule/1",
+            "raw_svg_sha256": raw_svg_sha256,
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "compound_id": self.active_compound_id(),
+            "label": self.properties.label,
+            "smiles": crate::v04_dto::clean_live_smiles(&self.properties.smiles),
+            "scene": &self.scene,
+        });
+        let sidecar_bytes = serde_json::to_vec_pretty(&sidecar)
+            .map_err(|e| format!("serialize FigSmith OSI molecule sidecar: {e}"))?;
+        atomic_write_file(&sidecar_path, &sidecar_bytes)?;
 
         #[cfg(target_os = "macos")]
         {
@@ -3518,9 +3543,9 @@ impl EngineCore {
         #[cfg(not(target_os = "macos"))]
         {
             Ok(ActionReceipt {
-                ok: true,
+                ok: false,
                 message: format!(
-                    "Saved semantic editable SVG for FigSmith at {}",
+                    "FigSmith auto-launch is unavailable on this OS. Saved semantic editable SVG to {} — open it in FigSmith manually.",
                     svg_path.display()
                 ),
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -7235,7 +7260,7 @@ mod tests {
         );
         assert!(!err.contains("SceneIR"), "must not expose internal jargon: {err}");
 
-        // FigSmith export: 64-char slug truncation + distinct sequential filenames.
+        // FigSmith export: 64-char slug truncation, distinct sequential filenames, and OSI v2 sidecar.
         src.properties.label = "A".repeat(100);
         let r1 = src.export_open_in_figsmith().expect("figsmith 1");
         let r2 = src.export_open_in_figsmith().expect("figsmith 2");
@@ -7245,6 +7270,47 @@ mod tests {
             "FigSmith slug must be truncated to <= 64 chars: {}",
             r1.message
         );
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!r1.ok, "off-macOS FigSmith receipt must honestly report ok=false");
+            assert!(
+                r1.message.contains("FigSmith auto-launch is unavailable on this OS"),
+                "unexpected off-macOS message: {}",
+                r1.message
+            );
+        }
+        // Extract the exported SVG path from the receipt message and verify its OSI v2 sidecar.
+        let svg_token = r1
+            .message
+            .split_whitespace()
+            .map(|tok| tok.trim_matches(|c| matches!(c, '(' | ')' | ',' | '.')))
+            .find(|tok| tok.ends_with(".svg"))
+            .expect("FigSmith receipt should contain the exported .svg path");
+        let svg_file = PathBuf::from(svg_token);
+        let sidecar_file = svg_file.with_extension("osi-molecule.json");
+        assert!(
+            sidecar_file.exists(),
+            "expected OSI v2 chemistry sidecar at {}",
+            sidecar_file.display()
+        );
+        let sidecar_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sidecar_file).unwrap()).unwrap();
+        assert_eq!(sidecar_json["schema_version"], "osi.molecule/1");
+        assert_eq!(sidecar_json["app_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(sidecar_json["compound_id"], src.active_compound_id());
+        assert_eq!(sidecar_json["label"], src.properties.label);
+        let svg_bytes = std::fs::read(&svg_file).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(&svg_bytes);
+        assert_eq!(
+            sidecar_json["raw_svg_sha256"],
+            format!("{:x}", hasher.finalize())
+        );
+        let sidecar_scene: SceneGraph =
+            serde_json::from_value(sidecar_json["scene"].clone()).unwrap();
+        assert_eq!(sidecar_scene.atoms.len(), src.scene.atoms.len());
+        let _ = std::fs::remove_file(&svg_file);
+        let _ = std::fs::remove_file(&sidecar_file);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

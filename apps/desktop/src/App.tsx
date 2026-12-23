@@ -280,12 +280,16 @@ type PendingLeave = (
   | { readonly kind: "open_example"; readonly id: LabExampleId }
 ) & { /** Saved, but the check that nothing is left unsaved did not pass. */ readonly unconfirmed?: boolean };
 
+// OSI v2 default Okabe–Ito colorblind-safe categorical overlay palette (matching `v04_dto.rs`).
 const OVERLAY_TRACE_PALETTE: readonly string[] = [
-  "#2563eb",
-  "#0f766e",
-  "#7c3aed",
-  "#d97706",
-  "#059669",
+  "#E69F00",
+  "#56B4E9",
+  "#009E73",
+  "#0072B2",
+  "#D55E00",
+  "#CC79A7",
+  "#F0E442",
+  "#000000",
 ];
 
 function extractPredictedShiftItems(report: NmrPredictionReportDto | null): readonly PredictedShiftItem[] {

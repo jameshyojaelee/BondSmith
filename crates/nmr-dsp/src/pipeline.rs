@@ -99,10 +99,15 @@ impl DspRecipe1D {
         recipe
     }
 
-    /// Build a TopSpin `efp`/`PKNL`-compatible recipe matching `exp.procs()`.
+    /// Build a TopSpin `efp`/`PKNL`-compatible recipe matching `exp.procs()`, along with any
+    /// compatibility warnings (e.g. non-EM `WDW` window functions that fall back to unapodized FFT).
     #[must_use]
-    pub fn topspin_mode_b(exp: &Bruker1D) -> Self {
+    pub fn topspin_mode_b_with_warnings(exp: &Bruker1D) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
         let (si, apod, phase) = if let Some(pr) = exp.procs() {
+            if let Some(warning) = topspin_mode_b_window_warning(pr.wdw, pr.lb) {
+                warnings.push(warning);
+            }
             let apod = if pr.wdw == 1 && pr.lb > 0.0 {
                 Apodization::Em { lb_hz: pr.lb }
             } else {
@@ -116,7 +121,7 @@ impl DspRecipe1D {
         } else {
             (None, Apodization::None, None)
         };
-        Self {
+        let recipe = Self {
             truncate_to_td: true,
             digital_filter: DigitalFilterMode::ModeBTopSpinPostFft,
             dc_offset: false,
@@ -128,7 +133,24 @@ impl DspRecipe1D {
             baseline: BaselineMethod::None,
             auto_reference: false,
             manual_shift_delta_ppm: 0.0,
-        }
+        };
+        (recipe, warnings)
+    }
+
+    /// Build a TopSpin `efp`/`PKNL`-compatible recipe matching `exp.procs()`.
+    #[must_use]
+    pub fn topspin_mode_b(exp: &Bruker1D) -> Self {
+        Self::topspin_mode_b_with_warnings(exp).0
+    }
+}
+
+fn topspin_mode_b_window_warning(wdw: i64, lb: f64) -> Option<String> {
+    if wdw != 0 && !(wdw == 1 && lb > 0.0) {
+        Some(format!(
+            "TopSpin WDW={wdw} (non-EM window) is not applied identically in Mode B; falling back to unapodized FFT"
+        ))
+    } else {
+        None
     }
 }
 
@@ -178,6 +200,15 @@ impl MinMaxPyramid {
     #[must_use]
     pub fn num_levels(&self) -> usize {
         self.levels.len()
+    }
+
+    /// Estimated heap memory footprint of all stored mipmap levels in bytes.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        self.levels
+            .iter()
+            .map(|lvl| lvl.len().saturating_mul(std::mem::size_of::<[f32; 2]>()))
+            .sum()
     }
 
     /// Query lossless `[min, max]` envelope across `[k_start..k_end)` into `out_min_max`.
@@ -277,6 +308,8 @@ pub struct Processed1D {
     pub nmr1_flags: u32,
     /// Number of cache hits during this evaluation.
     pub cache_hits: usize,
+    /// Non-fatal processing warnings (e.g. non-EM TopSpin `WDW` fallback in Mode B).
+    pub warnings: Vec<String>,
 }
 
 impl Processed1D {
@@ -350,92 +383,91 @@ impl Processed1D {
 /// Default maximum number of cached entries per stage inside [`Pipeline1D`].
 pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 16;
 
+/// Default maximum total heap bytes cached across stages inside [`Pipeline1D`] (`128 MiB`).
+pub const DEFAULT_MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
 type TdCacheEntry = (Arc<[Complex64]>, DigitalFilterDecision, Option<DcOffsetReport>);
 
-/// Simple bounded LRU cache backed by a `HashMap` + monotonic access counter.
+/// Byte-tracked bounded LRU map keyed by content hash with an external monotonic access clock
+/// so [`Pipeline1D`] can enforce a unified byte budget across stages.
 #[derive(Debug)]
 struct BoundedLru<K, V> {
-    entries: HashMap<K, (V, u64)>,
-    max_entries: usize,
-    tick: u64,
+    entries: HashMap<K, (V, usize, u64)>,
+    total_bytes: usize,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V> BoundedLru<K, V> {
-    fn new(max_entries: usize) -> Self {
-        Self { entries: HashMap::new(), max_entries, tick: 0 }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
+    fn new() -> Self {
+        Self { entries: HashMap::new(), total_bytes: 0 }
     }
 
     fn len(&self) -> usize {
         self.entries.len()
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
-    fn get(&mut self, key: &K) -> Option<&V> {
-        let t = self.next_tick();
-        self.entries.get_mut(key).map(|(v, last)| {
-            *last = t;
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn get(&mut self, key: &K, tick: u64) -> Option<&V> {
+        self.entries.get_mut(key).map(|(v, _, last)| {
+            *last = tick;
             &*v
         })
     }
 
-    fn insert(&mut self, key: K, val: V) {
-        if self.max_entries == 0 {
-            return;
-        }
-        let t = self.next_tick();
-        if let Some(slot) = self.entries.get_mut(&key) {
-            *slot = (val, t);
-            return;
-        }
-        while self.entries.len() >= self.max_entries {
-            self.evict_oldest();
-        }
-        self.entries.insert(key, (val, t));
+    fn remove(&mut self, key: &K) -> Option<usize> {
+        self.entries.remove(key).map(|(_, bytes, _)| {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            bytes
+        })
     }
 
-    fn set_max_entries(&mut self, max_entries: usize) {
-        self.max_entries = max_entries;
-        if max_entries == 0 {
-            self.entries.clear();
-        } else {
-            while self.entries.len() > max_entries {
-                self.evict_oldest();
-            }
+    fn insert(&mut self, key: K, val: V, bytes: usize, tick: u64) {
+        if let Some((_, old_bytes, _)) = self.entries.insert(key, (val, bytes, tick)) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
     }
 
-    fn evict_oldest(&mut self) {
+    fn oldest_tick(&self) -> Option<u64> {
+        self.entries.values().map(|(_, _, last)| *last).min()
+    }
+
+    fn evict_oldest(&mut self) -> bool {
         if let Some(oldest_key) = self
             .entries
             .iter()
-            .min_by_key(|(_, (_, last))| *last)
+            .min_by_key(|(_, (_, _, last))| *last)
             .map(|(k, _)| k.clone())
         {
-            self.entries.remove(&oldest_key);
+            self.remove(&oldest_key);
+            true
+        } else {
+            false
         }
     }
 }
 
-/// Content-hashed BLAKE3 stage cache for 1D NMR processing with bounded LRU eviction.
+/// Content-hashed BLAKE3 stage cache for 1D NMR processing with byte-budgeted LRU eviction.
 #[derive(Debug)]
 pub struct Pipeline1D {
     fft: FftCache,
     max_cache_entries: usize,
+    max_cache_bytes: usize,
+    tick: u64,
     td_cache: BoundedLru<[u8; 32], TdCacheEntry>,
     freq_cache: BoundedLru<[u8; 32], Arc<[Complex64]>>,
 }
 
 impl Default for Pipeline1D {
     fn default() -> Self {
-        Self::with_max_cache_entries(DEFAULT_MAX_CACHE_ENTRIES)
+        Self::new()
     }
 }
 
@@ -595,20 +627,44 @@ fn next_pow2_min(n: usize) -> usize {
 
 impl Pipeline1D {
     /// Create a fresh 1D pipeline with empty BLAKE3 stage cache (bounded at
-    /// [`DEFAULT_MAX_CACHE_ENTRIES`]) and FFT planner.
+    /// [`DEFAULT_MAX_CACHE_ENTRIES`] entries per stage and [`DEFAULT_MAX_CACHE_BYTES`] total
+    /// bytes) and FFT planner.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_max_cache_entries(DEFAULT_MAX_CACHE_ENTRIES)
+        Self {
+            fft: FftCache::new(),
+            max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
+            max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
+            tick: 0,
+            td_cache: BoundedLru::new(),
+            freq_cache: BoundedLru::new(),
+        }
     }
 
-    /// Create a fresh 1D pipeline with a custom per-stage LRU cache entry cap.
+    /// Create a fresh 1D pipeline with a custom per-stage LRU cache entry cap (and the default
+    /// [`DEFAULT_MAX_CACHE_BYTES`] total byte budget).
     #[must_use]
     pub fn with_max_cache_entries(max_entries: usize) -> Self {
         Self {
             fft: FftCache::new(),
             max_cache_entries: max_entries,
-            td_cache: BoundedLru::new(max_entries),
-            freq_cache: BoundedLru::new(max_entries),
+            max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
+            tick: 0,
+            td_cache: BoundedLru::new(),
+            freq_cache: BoundedLru::new(),
+        }
+    }
+
+    /// Create a fresh 1D pipeline with a strict total byte budget across all cached stages.
+    #[must_use]
+    pub fn with_max_cache_bytes(max_bytes: usize) -> Self {
+        Self {
+            fft: FftCache::new(),
+            max_cache_entries: usize::MAX,
+            max_cache_bytes: max_bytes,
+            tick: 0,
+            td_cache: BoundedLru::new(),
+            freq_cache: BoundedLru::new(),
         }
     }
 
@@ -618,11 +674,108 @@ impl Pipeline1D {
         self.max_cache_entries
     }
 
+    /// Maximum total heap bytes retained across all cached pipeline stages.
+    #[must_use]
+    pub fn max_cache_bytes(&self) -> usize {
+        self.max_cache_bytes
+    }
+
+    /// Current total estimated heap bytes retained across all cached pipeline stages.
+    #[must_use]
+    pub fn cached_bytes(&self) -> usize {
+        self.td_cache.total_bytes().saturating_add(self.freq_cache.total_bytes())
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict_oldest_global(&mut self) -> bool {
+        match (self.td_cache.oldest_tick(), self.freq_cache.oldest_tick()) {
+            (Some(td_t), Some(freq_t)) => {
+                if td_t <= freq_t {
+                    self.td_cache.evict_oldest()
+                } else {
+                    self.freq_cache.evict_oldest()
+                }
+            }
+            (Some(_), None) => self.td_cache.evict_oldest(),
+            (None, Some(_)) => self.freq_cache.evict_oldest(),
+            (None, None) => false,
+        }
+    }
+
+    fn enforce_byte_budget(&mut self, incoming_bytes: usize) {
+        while self.cached_bytes().saturating_add(incoming_bytes) > self.max_cache_bytes {
+            if !self.evict_oldest_global() {
+                break;
+            }
+        }
+    }
+
+    fn insert_td_cached(&mut self, key: [u8; 32], entry: TdCacheEntry) {
+        let bytes = entry.0.len().saturating_mul(std::mem::size_of::<Complex64>());
+        self.td_cache.remove(&key);
+        if self.max_cache_entries == 0
+            || self.max_cache_bytes == 0
+            || bytes > self.max_cache_bytes
+        {
+            return;
+        }
+        while self.td_cache.len() >= self.max_cache_entries {
+            if !self.td_cache.evict_oldest() {
+                break;
+            }
+        }
+        self.enforce_byte_budget(bytes);
+        let tick = self.next_tick();
+        self.td_cache.insert(key, entry, bytes, tick);
+    }
+
+    fn insert_freq_cached(&mut self, key: [u8; 32], spectrum: Arc<[Complex64]>) {
+        let bytes = spectrum.len().saturating_mul(std::mem::size_of::<Complex64>());
+        self.freq_cache.remove(&key);
+        if self.max_cache_entries == 0
+            || self.max_cache_bytes == 0
+            || bytes > self.max_cache_bytes
+        {
+            return;
+        }
+        while self.freq_cache.len() >= self.max_cache_entries {
+            if !self.freq_cache.evict_oldest() {
+                break;
+            }
+        }
+        self.enforce_byte_budget(bytes);
+        let tick = self.next_tick();
+        self.freq_cache.insert(key, spectrum, bytes, tick);
+    }
+
     /// Update the per-stage LRU cache cap, immediately evicting the oldest entries if shrunk.
     pub fn set_max_cache_entries(&mut self, max_entries: usize) {
         self.max_cache_entries = max_entries;
-        self.td_cache.set_max_entries(max_entries);
-        self.freq_cache.set_max_entries(max_entries);
+        if max_entries == 0 {
+            self.clear_caches();
+        } else {
+            while self.td_cache.len() > max_entries {
+                self.td_cache.evict_oldest();
+            }
+            while self.freq_cache.len() > max_entries {
+                self.freq_cache.evict_oldest();
+            }
+        }
+    }
+
+    /// Update the total byte budget across all cached stages, immediately evicting the oldest
+    /// entries until [`Self::cached_bytes`] fits within `max_bytes`.
+    pub fn set_max_cache_bytes(&mut self, max_bytes: usize) {
+        self.max_cache_bytes = max_bytes;
+        if max_bytes == 0 {
+            self.clear_caches();
+        } else {
+            self.enforce_byte_budget(0);
+        }
     }
 
     /// Clear all memoized time-domain and frequency-domain stages.
@@ -808,7 +961,16 @@ impl Pipeline1D {
                 solvent_ref,
                 nmr1_flags: flags,
                 cache_hits: 0,
+                warnings: Vec::new(),
             });
+        }
+
+        let mut warnings = Vec::new();
+        if matches!(recipe.digital_filter, DigitalFilterMode::ModeBTopSpinPostFft)
+            && let Some(pr) = exp.procs()
+            && let Some(warning) = topspin_mode_b_window_warning(pr.wdw, pr.lb)
+        {
+            warnings.push(warning);
         }
 
         // `f64::from_str` accepts `nan`/`inf`, so a corrupted acqus can carry non-finite values
@@ -866,7 +1028,8 @@ impl Pipeline1D {
         td_params.extend_from_slice(&decision.effective_grpdly.to_bits().to_le_bytes());
         let td_key = hash_stage(&raw_blake3, b"td_v2", &td_params);
 
-        let (td_cleaned, df_decision, dc_report) = if let Some(cached) = self.td_cache.get(&td_key) {
+        let td_tick = self.next_tick();
+        let (td_cleaned, df_decision, dc_report) = if let Some(cached) = self.td_cache.get(&td_key, td_tick) {
             cache_hits += 1;
             cached.clone()
         } else {
@@ -889,7 +1052,7 @@ impl Pipeline1D {
                     apply_first_point_scale(&mut work, fcor);
                 }
             let arc: Arc<[Complex64]> = Arc::from(work);
-            self.td_cache.insert(td_key, (arc.clone(), decision, dc_rep));
+            self.insert_td_cached(td_key, (arc.clone(), decision, dc_rep));
             (arc, decision, dc_rep)
         };
 
@@ -935,7 +1098,8 @@ impl Pipeline1D {
         }
         let freq_key = hash_stage(&td_key, b"freq_v1", &freq_params);
 
-        let freq_complex = if let Some(cached) = self.freq_cache.get(&freq_key) {
+        let freq_tick = self.next_tick();
+        let freq_complex = if let Some(cached) = self.freq_cache.get(&freq_key, freq_tick) {
             cache_hits += 1;
             cached.clone()
         } else {
@@ -946,7 +1110,7 @@ impl Pipeline1D {
                 apply_post_fft_group_delay_phase(&mut spec, df_decision.effective_grpdly);
             }
             let arc: Arc<[Complex64]> = Arc::from(spec);
-            self.freq_cache.insert(freq_key, arc.clone());
+            self.insert_freq_cached(freq_key, arc.clone());
             arc
         };
 
@@ -1044,6 +1208,7 @@ impl Pipeline1D {
             solvent_ref,
             nmr1_flags: flags,
             cache_hits,
+            warnings,
         })
     }
 }

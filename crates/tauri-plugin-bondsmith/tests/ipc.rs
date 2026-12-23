@@ -18,6 +18,7 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Emitter, Manager, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_bondsmith::COMMANDS;
 use tauri_plugin_bondsmith::ipc_wire::{DisplayScenePacket, Nmr1Envelope};
+use tauri_plugin_bondsmith::state::BondSmithState;
 
 /// `mock_context` has no plugin manifests, so register the one `build.rs` generates: an
 /// `allow-<command>` per command plus the real `permissions/default.toml`.
@@ -137,9 +138,17 @@ fn studio_session_over_plugin_ipc() {
         before + 3
     );
 
-    // NMR: Bruker folder import, then a phase-drag frame.
-    let bruker = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/oracle/fixtures/bmrb/bmse000427_1H");
+    // NMR: Bruker folder import (outside OSI Vault) is refused until host-granted, then succeeds.
+    let bruker = std::fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/oracle/fixtures/bmrb/bmse000427_1H"),
+    )
+    .unwrap();
+    let refused = call(&w, "spectra_import_path", json!({"path": bruker})).unwrap_err();
+    assert!(refused.to_string().contains("PATH_TRAVERSAL"), "{refused}");
+    app.state::<BondSmithState>()
+        .grant_picker_path(&bruker)
+        .unwrap();
     let loaded = json_reply(&w, "spectra_import_path", json!({"path": bruker}));
     assert_eq!(loaded["vendor"], "bruker");
     assert_eq!(loaded["experiments"].as_array().unwrap().len(), 1);
@@ -209,7 +218,7 @@ fn studio_session_over_plugin_ipc() {
 
 #[test]
 fn other_spectrum_formats_and_lab_examples_load() {
-    let (_app, w) = host(true);
+    let (app, w) = host(true);
     let path = std::env::temp_dir().join(format!("bondsmith-ipc-{}.csv", std::process::id()));
     let rows: String = (0..2000)
         .map(|i| {
@@ -218,6 +227,13 @@ fn other_spectrum_formats_and_lab_examples_load() {
         })
         .collect();
     std::fs::write(&path, format!("ppm,intensity\n{rows}")).unwrap();
+
+    // Outside temp path requires an explicit host picker grant before IPC access.
+    let refused = call(&w, "spectra_import_path", json!({"path": path})).unwrap_err();
+    assert!(refused.to_string().contains("PATH_TRAVERSAL"), "{refused}");
+    app.state::<BondSmithState>()
+        .grant_picker_path(&path)
+        .unwrap();
 
     let loaded = json_reply(&w, "spectra_import_path", json!({"path": path}));
     assert_eq!(loaded["vendor"], "csv_tsv");

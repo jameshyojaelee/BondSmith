@@ -7,12 +7,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chem_rdkit_bridge::{BondKind, Molecule2D};
 use nmr_dsp::{
     AutoPhaseMethod, BaselineMethod, DspRecipe1D, FULMER_SOLVENT_TABLE, Pipeline1D,
     Solvent, d2o_hod_ppm, haar_mad_sigma, is_phase_edited_pulprog, parse_solvent, solvent_entry,
 };
+
+/// Unified default maximum picked 1D NMR peaks shared across `process_bruker_1d_nmr`,
+/// `check_nmr_structure_consistency`, and `draft_experimental_section`.
+pub const DEFAULT_NMR_MAX_PEAKS: usize = 50;
+
+/// Returns the process-wide persistent `Pipeline1D` DSP cache shared by direct `nmr_assist` callers.
+#[must_use]
+pub fn shared_nmr_pipeline() -> Arc<Mutex<Pipeline1D>> {
+    static PIPELINE: OnceLock<Arc<Mutex<Pipeline1D>>> = OnceLock::new();
+    Arc::clone(PIPELINE.get_or_init(|| Arc::new(Mutex::new(Pipeline1D::new()))))
+}
 
 fn solvent_display_name(s: Solvent) -> &'static str {
     match s {
@@ -31,7 +43,7 @@ fn solvent_display_name(s: Solvent) -> &'static str {
     }
 }
 use serde::{Deserialize, Serialize};
-use spectra_io::Bruker1D;
+use spectra_io::{Bruker1D, sha256_hex};
 
 use crate::error::AiError;
 
@@ -133,7 +145,12 @@ pub struct ProcessedNmrSummary {
     pub solvent_ref_ppm: Option<f64>,
     pub noise_sigma: f64,
     pub snr: f64,
-    pub fid_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fid_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acqus_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_k: Option<f64>,
     pub peaks: Vec<NmrPeak>,
@@ -157,12 +174,26 @@ pub(crate) fn is_carbon_nucleus(nucleus: &str) -> bool {
 }
 
 /// Reads and processes a Bruker 1D experiment folder (`fid` + `acqus`) via `spectra-io` +
-/// `nmr-dsp`, returning metadata, phase/baseline/solvent diagnostics, SNR, unrounded parabolic
-/// peaks, and clustered first-order multiplets.
+/// `nmr-dsp` using the shared persistent [`Pipeline1D`] cache, returning metadata,
+/// phase/baseline/solvent diagnostics, SNR, unrounded parabolic peaks, and clustered
+/// first-order multiplets.
 pub fn process_bruker_1d(dir: &Path, max_peaks: usize) -> Result<ProcessedNmrSummary, AiError> {
+    let shared = shared_nmr_pipeline();
+    let mut pipeline = shared
+        .lock()
+        .map_err(|_| AiError::Nmr("NMR DSP pipeline lock poisoned".to_owned()))?;
+    process_bruker_1d_with_pipeline(dir, max_peaks, &mut pipeline)
+}
+
+/// Reads and processes a Bruker 1D experiment folder (`fid` + `acqus`) using a caller-owned
+/// persistent [`Pipeline1D`] cache so repeated calls reuse memoized FFT/DSP stages.
+pub fn process_bruker_1d_with_pipeline(
+    dir: &Path,
+    max_peaks: usize,
+    pipeline: &mut Pipeline1D,
+) -> Result<ProcessedNmrSummary, AiError> {
     let exp = Bruker1D::read(dir)
         .map_err(|e| AiError::Nmr(format!("failed to read Bruker 1D at {}: {e}", dir.display())))?;
-    let mut pipeline = Pipeline1D::new();
     let is_dept = is_phase_edited_pulprog(&exp.acqus.pulprog);
     let is_c13 = is_carbon_nucleus(&exp.acqus.nuc1);
     let mut recipe = DspRecipe1D::for_experiment(&exp);
@@ -204,6 +235,12 @@ pub fn process_bruker_1d(dir: &Path, max_peaks: usize) -> Result<ProcessedNmrSum
         None => "manual",
     };
 
+    let manifest_payload = format!(
+        "acqus:{}\nfid:{}\n",
+        exp.digests.acqus_sha256, exp.digests.fid_sha256
+    );
+    let tree_manifest_sha256 = sha256_hex(manifest_payload.as_bytes());
+
     Ok(ProcessedNmrSummary {
         folder: dir.display().to_string(),
         nucleus: exp.acqus.nuc1.clone(),
@@ -222,7 +259,9 @@ pub fn process_bruker_1d(dir: &Path, max_peaks: usize) -> Result<ProcessedNmrSum
         solvent_ref_ppm: proc.solvent_ref.as_ref().map(|s| s.target_ppm),
         noise_sigma: sigma,
         snr,
-        fid_sha256: exp.digests.fid_sha256.clone(),
+        fid_sha256: Some(exp.digests.fid_sha256.clone()),
+        acqus_sha256: Some(exp.digests.acqus_sha256.clone()),
+        tree_manifest_sha256: Some(tree_manifest_sha256),
         temperature_k: exp.acqus.te_kelvin,
         peaks,
         multiplets,
@@ -304,7 +343,9 @@ pub fn process_live_nmr_snapshot(
         solvent_ref_ppm: None,
         noise_sigma: sigma,
         snr,
-        fid_sha256: String::new(),
+        fid_sha256: None,
+        acqus_sha256: None,
+        tree_manifest_sha256: None,
         temperature_k: snap.temperature_k,
         peaks,
         multiplets,
@@ -771,10 +812,21 @@ pub struct TentativeRegionMatch {
     pub motif_present_in_structure: bool,
 }
 
+/// OSI v2 bounded heuristic NMR-structure consistency verdict.
+/// Never claims conclusive molecular identity or purity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsistencyStatus {
+    Consistent,
+    Inconsistent,
+    RequiresReview,
+}
+
 /// Structured output of `check_nmr_structure_consistency`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConsistencyReport {
     pub analysis_type: String,
+    pub consistency_status: ConsistencyStatus,
     pub disclaimer: String,
     pub canonical_smiles: String,
     pub formula: String,
@@ -871,7 +923,13 @@ pub fn check_nmr_structure_consistency_with_temp(
         });
     }
 
+    let mut has_inconsistency = tentative_matches
+        .iter()
+        .any(|m| !m.motif_present_in_structure);
+    let mut needs_review = false;
+
     if non_solvent_count == 0 {
+        needs_review = true;
         findings.push(format!(
             "Warning: no non-solvent {} peaks were observed for {}; structure consistency cannot be verified.",
             if is_c13 { "13C" } else { "1H" },
@@ -879,6 +937,7 @@ pub fn check_nmr_structure_consistency_with_temp(
         ));
     } else {
         if is_c13 && non_solvent_count > counts.total_carbons {
+            needs_review = true;
             findings.push(format!(
                 "Observed {non_solvent_count} non-solvent 13C peaks, exceeding total carbon count ({}) in {} (possible impurity, rotamers, or C–F/C–P splitting).",
                 counts.total_carbons, props.hill_formula
@@ -889,6 +948,7 @@ pub fn check_nmr_structure_consistency_with_temp(
                 .iter()
                 .any(|m| m.ppm >= 6.4 && m.ppm <= 9.2);
             if !has_arom {
+                has_inconsistency = true;
                 findings.push(format!(
                     "Structure has {} aromatic H atom(s), but no non-solvent 1H peaks were detected in 6.4–9.2 ppm.",
                     counts.aromatic_hydrogens
@@ -903,10 +963,19 @@ pub fn check_nmr_structure_consistency_with_temp(
         }
     }
 
+    let consistency_status = if has_inconsistency {
+        ConsistencyStatus::Inconsistent
+    } else if needs_review {
+        ConsistencyStatus::RequiresReview
+    } else {
+        ConsistencyStatus::Consistent
+    };
+
     Ok(ConsistencyReport {
         analysis_type: "heuristic_shift_window_check".to_owned(),
+        consistency_status,
         disclaimer:
-            "Heuristic literature chemical-shift window analysis only — NOT a quantum-chemical (DFT) shift prediction."
+            "Heuristic literature chemical-shift window analysis only — NOT a quantum-chemical (DFT) shift prediction and does NOT establish conclusive identity or purity."
                 .to_owned(),
         canonical_smiles: props.canonical_smiles,
         formula: props.hill_formula,

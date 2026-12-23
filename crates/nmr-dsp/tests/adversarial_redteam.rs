@@ -8,11 +8,11 @@ use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 use nmr_dsp::{
-    AutoPhaseConfig, AutoPhaseMethod, BaselineMethod, DigitalFilterMode, DspRecipe1D, FftCache,
-    MinMaxPyramid, NMR1_FLAG_BASELINE_APPLIED, PhaseParams, Pipeline1D, Solvent,
-    analyze_digital_filter_raw, angle_diff_deg, angle_diff_mod180_deg, auto_phase,
-    auto_reference_solvent, bin_real_viewport, drag_phase_to_nmr1,
-    drag_phase_with_baseline_to_nmr1, is_phase_edited_pulprog, parse_solvent,
+    Apodization, AutoPhaseConfig, AutoPhaseMethod, BaselineMethod, DEFAULT_MAX_CACHE_BYTES,
+    DigitalFilterMode, DspRecipe1D, FftCache, MinMaxPyramid, NMR1_FLAG_BASELINE_APPLIED,
+    PhaseParams, Pipeline1D, Solvent, analyze_digital_filter_raw, angle_diff_deg,
+    angle_diff_mod180_deg, auto_phase, auto_reference_solvent, bin_real_viewport,
+    drag_phase_to_nmr1, drag_phase_with_baseline_to_nmr1, is_phase_edited_pulprog, parse_solvent,
     phase_and_bin_viewport, phase_real, subtract_baseline_in_place,
     subtract_baseline_with_mask_in_place,
 };
@@ -1205,4 +1205,96 @@ fn pipeline_interior_fid_mutation_and_digital_filter_params_invalidate_cache() {
     );
     assert_eq!(p_digmod0.digital_filter.effective_grpdly, 0.0);
     assert_ne!(&*p_digmod0.real, &*p1.real);
+}
+
+#[test]
+fn topspin_mode_b_non_em_window_emits_explicit_warning() {
+    let base = Bruker1D::read(oracle_bmrb_dir("bmse000001_1H")).expect("read bmse000001_1H");
+    let mut pipe = Pipeline1D::new();
+
+    // WDW=2 (GM) and WDW=3 (SINE) must emit an explicit warning instead of silently pretending
+    // the window was applied in Mode B.
+    for wdw in [2i64, 3i64] {
+        let mut exp = base.clone();
+        exp.processed.as_mut().expect("fixture has procs").procs.wdw = wdw;
+
+        let (recipe, recipe_warnings) = DspRecipe1D::topspin_mode_b_with_warnings(&exp);
+        assert_eq!(recipe.apodization, Apodization::None);
+        assert_eq!(recipe_warnings.len(), 1, "WDW={wdw} must emit one warning");
+        assert!(
+            recipe_warnings[0].contains(&format!("WDW={wdw}")),
+            "warning must mention WDW={wdw}: {:?}",
+            recipe_warnings[0]
+        );
+
+        let proc = pipe.process_bruker(&exp, &recipe).expect("process Mode B");
+        assert!(
+            proc.warnings.iter().any(|w| w.contains(&format!("WDW={wdw}"))),
+            "Processed1D.warnings must surface WDW={wdw} fallback warning, got {:?}",
+            proc.warnings
+        );
+    }
+
+    // WDW=1 with LB > 0 (EM) and WDW=0 (no window) are exact in Mode B and emit zero warnings.
+    for (wdw, lb) in [(0i64, 0.0), (1i64, 0.3)] {
+        let mut exp = base.clone();
+        let pr = &mut exp.processed.as_mut().expect("fixture has procs").procs;
+        pr.wdw = wdw;
+        pr.lb = lb;
+
+        let (recipe, recipe_warnings) = DspRecipe1D::topspin_mode_b_with_warnings(&exp);
+        assert!(recipe_warnings.is_empty(), "WDW={wdw} LB={lb} should emit no warnings");
+        let proc = pipe.process_bruker(&exp, &recipe).expect("process Mode B");
+        assert!(proc.warnings.is_empty(), "WDW={wdw} LB={lb} should emit no warnings");
+    }
+}
+
+#[test]
+fn pipeline_with_max_cache_bytes_strictly_caps_cached_bytes() {
+    let exp = Bruker1D::read(oracle_bmrb_dir("bmse000001_1H")).expect("read bmse000001_1H");
+    assert_eq!(DEFAULT_MAX_CACHE_BYTES, 128 * 1024 * 1024);
+
+    // Budget sized to hold roughly 2 complex stages (TD + 1-2 FFT spectra) so repeated
+    // processing must evict older stages rather than growing unboundedly.
+    let single_freq_bytes = exp.procs().unwrap().si * std::mem::size_of::<Complex64>();
+    let td_bytes = std::mem::size_of_val(exp.fid_td());
+    let budget = td_bytes + single_freq_bytes * 2;
+    let mut pipe = Pipeline1D::with_max_cache_bytes(budget);
+    assert_eq!(pipe.max_cache_bytes(), budget);
+    assert_eq!(pipe.cached_bytes(), 0);
+
+    for step in 0..8 {
+        let recipe = DspRecipe1D {
+            apodization: Apodization::Em { lb_hz: 0.2 + 0.1 * step as f64 },
+            manual_phase: Some(PhaseParams::default()),
+            baseline: BaselineMethod::None,
+            auto_reference: false,
+            ..DspRecipe1D::default()
+        };
+        let _ = pipe.process_bruker(&exp, &recipe).expect("process within byte cap");
+        assert!(
+            pipe.cached_bytes() <= budget,
+            "step {step}: cached_bytes {} exceeded max_cache_bytes {budget}",
+            pipe.cached_bytes()
+        );
+    }
+    assert!(pipe.cached_bytes() > 0, "valid stages smaller than budget should be cached");
+
+    // Shrinking the byte cap immediately evicts oldest entries.
+    pipe.set_max_cache_bytes(single_freq_bytes);
+    assert!(pipe.cached_bytes() <= single_freq_bytes);
+
+    // A budget smaller than any single stage skips caching altogether without panic.
+    let tiny_budget = 64;
+    let mut tiny_pipe = Pipeline1D::with_max_cache_bytes(tiny_budget);
+    let recipe = DspRecipe1D {
+        manual_phase: Some(PhaseParams::default()),
+        baseline: BaselineMethod::None,
+        auto_reference: false,
+        ..DspRecipe1D::default()
+    };
+    let _ = tiny_pipe.process_bruker(&exp, &recipe).expect("process with tiny budget");
+    assert_eq!(tiny_pipe.cached_bytes(), 0);
+    assert_eq!(tiny_pipe.cached_td_entries(), 0);
+    assert_eq!(tiny_pipe.cached_freq_entries(), 0);
 }

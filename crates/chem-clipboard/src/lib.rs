@@ -203,6 +203,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_unique_nspasteboard_universal_and_ms_office_profiles_lazy_delivery_and_smart_paste() {
+        let _test_guard = macos::pasteboard_test_lock();
         let pb = MacPasteboard::new_unique();
         let payload = sample_payload();
 

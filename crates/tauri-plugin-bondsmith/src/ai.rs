@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::backend::EngineCore;
-use crate::state::{BondSmithState, CancelTokens};
+use crate::state::{BondSmithState, CancelTokens, StudioPaths};
 
 /// Emitted after an assistant turn changed the canvas.
 pub const SCENE_UPDATED_EVENT: &str = "bondsmith://scene-updated";
@@ -336,13 +336,18 @@ fn study_summary(engine: &EngineCore) -> Value {
     })
 }
 
-fn tool_context(snapshot: &ChatSnapshot, export_dir: &Path) -> ToolContext {
-    // Best effort: without the folder only the export tool fails, with its own message.
-    let _ = std::fs::create_dir_all(export_dir);
+fn tool_context(snapshot: &ChatSnapshot, paths: &StudioPaths) -> ToolContext {
+    let export_dir = paths.ai_exports();
+    let vault_root = paths.vault_root();
+    // Best effort: ensure the vault root and export directory exist so workspace-root
+    // canonicalization and figure exports succeed cleanly on first launch.
+    let _ = std::fs::create_dir_all(&vault_root);
+    let _ = std::fs::create_dir_all(&export_dir);
     let mut ctx = ToolContext::new()
         .with_scene(snapshot.scene.clone())
         .with_exporter(Arc::new(ChemRenderExporter::new()))
-        .with_allowed_export_dir(export_dir.to_path_buf())
+        .with_workspace_root(vault_root)
+        .with_allowed_export_dir(export_dir)
         .with_live_selection_ids(snapshot.selection_ids.clone())
         .with_live_warnings(snapshot.warnings.clone());
     if let Ok(scene_json) = serde_json::to_string(&snapshot.scene) {
@@ -466,7 +471,7 @@ pub async fn ai_chat<R: Runtime>(
         });
 
         let (settings, _) = load_mobile_settings(&state.paths.ai_settings);
-        let mut ctx = tool_context(&snapshot, &state.paths.ai_exports());
+        let mut ctx = tool_context(&snapshot, &state.paths);
         let response = AiClient::new()
             .chat(&settings, &messages, &mut ctx)
             .map_err(|e| e.to_string())?;
@@ -574,7 +579,7 @@ pub async fn ai_chat_stream<R: Runtime>(
         let state = app.state::<BondSmithState>();
         let snapshot = snapshot_active(&state)?;
         let (settings, _) = load_mobile_settings(&state.paths.ai_settings);
-        let mut ctx = tool_context(&snapshot, &state.paths.ai_exports());
+        let mut ctx = tool_context(&snapshot, &state.paths);
 
         let response = AiClient::new()
             .chat_stream_multimodal(&settings, &messages, &mut ctx, Arc::clone(&cancel.flag), {
@@ -749,7 +754,7 @@ mod tests {
         let _cleanup = crate::backend::TempDirGuard::new(dir.clone());
         let paths = crate::state::StudioPaths {
             ai_settings: dir.join("config/ai-settings.json"),
-            vault: dir.join("vault"),
+            vault: dir.join("OSI-Vault/Chemistry"),
         };
         let app = mock_builder()
             .manage(BondSmithState::new(paths))

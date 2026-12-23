@@ -42,9 +42,9 @@ fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
+    let (chunks, remainder) = input.as_chunks::<3>();
 
-    for chunk in &mut chunks {
+    for chunk in chunks {
         let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
         out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
@@ -52,7 +52,7 @@ fn encode_base64(input: &[u8]) -> String {
         out.push(TABLE[(n & 0x3f) as usize] as char);
     }
 
-    match chunks.remainder() {
+    match remainder {
         [a] => {
             let n = (*a as u32) << 16;
             out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
@@ -94,7 +94,7 @@ mod tests {
         };
 
         let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-        for chunk in bytes.chunks_exact(4) {
+        for chunk in bytes.as_chunks::<4>().0 {
             let c0 = val(chunk[0])? as u32;
             let c1 = val(chunk[1])? as u32;
             match (chunk[2], chunk[3]) {

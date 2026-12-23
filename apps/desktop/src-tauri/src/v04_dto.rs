@@ -2114,14 +2114,16 @@ pub const DEFAULT_QUICK_SEARCH_QUERIES: [&str; 10] = [
     "tetrahydrofuran",
 ];
 
-/// Curated overlay trace color palette matching `App.tsx`.
-pub const OVERLAY_TRACE_PALETTE: [&str; 6] = [
-    "#2563eb",
-    "#157347",
-    "#b45309",
-    "#7c3aed",
-    "#0f766e",
-    "#c81e32",
+/// OSI v2 default Okabe–Ito colorblind-safe categorical overlay palette (matching `App.tsx`).
+pub const OVERLAY_TRACE_PALETTE: [&str; 8] = [
+    "#E69F00",
+    "#56B4E9",
+    "#009E73",
+    "#0072B2",
+    "#D55E00",
+    "#CC79A7",
+    "#F0E442",
+    "#000000",
 ];
 
 /// Computes Hill formula and CIAAW average MW from a `SceneGraph` (helper for SDF export properties).

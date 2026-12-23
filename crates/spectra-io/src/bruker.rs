@@ -17,6 +17,12 @@ use crate::dsp_table::dspfvs_group_delay;
 use crate::error::SpectraIoError;
 use crate::jcamp::ParamSet;
 
+/// Maximum raw Bruker binary file size (`fid`, `1r`, `1i`) accepted (`64 MiB`).
+pub const MAX_BRUKER_FID_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum Bruker parameter file size (`acqus`, `procs`) accepted (`16 MiB`).
+pub const MAX_BRUKER_PARAM_BYTES: usize = 16 * 1024 * 1024;
+
 /// Sample storage type (`DTYPA` for `fid`, `DTYPP` for `1r`/`1i`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SampleType {
@@ -494,6 +500,9 @@ pub struct Bruker1D {
     /// Lightweight `procs` parameters parsed without decoding `1r`/`1i` when `load_pdata: false`.
     #[serde(skip)]
     procs_meta: Option<ProcessingParams>,
+    /// Lower-case hex SHA-256 of the `procs` file bytes when `procs` was read.
+    #[serde(skip)]
+    procs_sha256: Option<String>,
 }
 
 impl PartialEq for Bruker1D {
@@ -507,12 +516,40 @@ impl PartialEq for Bruker1D {
     }
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, SpectraIoError> {
-    fs::read(path).map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SpectraIoError> {
+    use std::io::Read;
+
+    let file = fs::File::open(path)
+        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+    let meta_len = file
+        .metadata()
+        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?
+        .len();
+    if meta_len > max_bytes as u64 {
+        return Err(SpectraIoError::TooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: meta_len,
+            max_bytes,
+        });
+    }
+    let initial_cap = usize::try_from(meta_len).unwrap_or(0).min(max_bytes);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+    if bytes.len() > max_bytes {
+        return Err(SpectraIoError::TooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: bytes.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(bytes)
 }
 
 fn read_text(path: &Path) -> Result<(String, Vec<u8>), SpectraIoError> {
-    let bytes = read_file(path)?;
+    let bytes = read_file_bounded(path, MAX_BRUKER_PARAM_BYTES)?;
     // Parameter files are ASCII/Latin-1; decode losslessly byte-per-char.
     let text: String = bytes.iter().map(|&b| char::from(b)).collect();
     Ok((text, bytes))
@@ -672,16 +709,26 @@ fn read_decode_hash_fid(
 ) -> Result<(Vec<Complex64>, Sha256), SpectraIoError> {
     use std::io::Read;
 
-    let mut file = fs::File::open(path)
+    let file = fs::File::open(path)
         .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+    let meta_len = file
+        .metadata()
+        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?
+        .len();
+    if meta_len > MAX_BRUKER_FID_BYTES as u64 {
+        return Err(SpectraIoError::TooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: meta_len,
+            max_bytes: MAX_BRUKER_FID_BYTES,
+        });
+    }
     let w = ty.width();
     let pair_w = w * 2;
-    let capacity = file
-        .metadata()
+    let capacity = usize::try_from(meta_len)
         .ok()
-        .and_then(|m| usize::try_from(m.len()).ok())
-        .map_or(0, |len| len / pair_w);
+        .map_or(0, |len| len.min(MAX_BRUKER_FID_BYTES) / pair_w);
 
+    let mut limited = file.take((MAX_BRUKER_FID_BYTES as u64).saturating_add(1));
     let mut fid = Vec::with_capacity(capacity);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
@@ -690,13 +737,20 @@ fn read_decode_hash_fid(
     let mut total_bytes = 0usize;
 
     loop {
-        let n = file
+        let n = limited
             .read(&mut buf)
             .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
         if n == 0 {
             break;
         }
-        total_bytes += n;
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > MAX_BRUKER_FID_BYTES {
+            return Err(SpectraIoError::TooLarge {
+                path: path.to_path_buf(),
+                actual_bytes: total_bytes as u64,
+                max_bytes: MAX_BRUKER_FID_BYTES,
+            });
+        }
         let chunk = &buf[..n];
         hasher.update(chunk);
 
@@ -800,36 +854,41 @@ impl Bruker1D {
 
         let pdata_dir = resolve_pdata_dir(&dir, Some(opts.procno)).map(|(_, p)| p);
 
-        let (fid, fid_hasher, processed, lazy_pdata_dir, procs_meta) =
+        let (fid, fid_hasher, processed, lazy_pdata_dir, procs_meta, procs_sha256) =
             if let Some(fid_path) = find_file_case_insensitive(&dir, "fid") {
                 let (fid, fid_hasher) =
                     read_decode_hash_fid(&fid_path, acqus.dtypa, acqus.bytorda)?;
                 if opts.load_pdata || fid.is_empty() || acqus.td_complex() == 0 {
                     // When a valid raw FID exists, treat corrupt/unsupported pdata (e.g. a broken
                     // secondary procno with unsupported DTYPP) as non-fatal so the FID stays readable.
-                    let processed = pdata_dir.and_then(|pdir| Self::read_pdata(&pdir).ok());
-                    (fid, fid_hasher, processed, None, None)
-                } else {
-                    let (lazy_dir, meta) = match pdata_dir {
-                        Some(pdir) => match Self::read_procs_meta(&pdir) {
-                            Ok((procs, has_nonempty_1r)) => {
-                                (has_nonempty_1r.then_some(pdir), Some(procs))
-                            }
-                            Err(_) => (None, None),
-                        },
+                    let (processed, procs_sha) = match pdata_dir
+                        .and_then(|pdir| Self::read_pdata_with_hash(&pdir).ok())
+                    {
+                        Some((p, hash)) => (Some(p), Some(hash)),
                         None => (None, None),
                     };
-                    (fid, fid_hasher, None, lazy_dir, meta)
+                    (fid, fid_hasher, processed, None, None, procs_sha)
+                } else {
+                    let (lazy_dir, meta, procs_sha) = match pdata_dir {
+                        Some(pdir) => match Self::read_procs_meta(&pdir) {
+                            Ok((procs, has_nonempty_1r, hash)) => {
+                                (has_nonempty_1r.then_some(pdir), Some(procs), Some(hash))
+                            }
+                            Err(_) => (None, None, None),
+                        },
+                        None => (None, None, None),
+                    };
+                    (fid, fid_hasher, None, lazy_dir, meta, procs_sha)
                 }
             } else {
-                let processed = match pdata_dir.map(|pdir| Self::read_pdata(&pdir)) {
-                    Some(Ok(p)) => Some(p),
+                let (processed, procs_sha) = match pdata_dir.map(|pdir| Self::read_pdata_with_hash(&pdir)) {
+                    Some(Ok((p, hash))) => (Some(p), Some(hash)),
                     Some(Err(e)) => return Err(e),
-                    None => None,
+                    None => (None, None),
                 };
                 if processed.as_ref().is_some_and(|p| !p.real.is_empty()) {
                     // Processed-1r-only Bruker folder: no raw `fid`, but valid `pdata/<n>/{procs,1r}`.
-                    (Vec::new(), Sha256::new(), processed, None, None)
+                    (Vec::new(), Sha256::new(), processed, None, None, procs_sha)
                 } else {
                     return Err(SpectraIoError::Io {
                         path: dir.join("fid"),
@@ -851,41 +910,45 @@ impl Bruker1D {
             digests,
             lazy_pdata_dir,
             procs_meta,
+            procs_sha256,
         })
     }
 
-    fn read_procs_meta(pdir: &Path) -> Result<(ProcessingParams, bool), SpectraIoError> {
+    fn read_procs_meta(pdir: &Path) -> Result<(ProcessingParams, bool, String), SpectraIoError> {
         let procs_path = find_file_case_insensitive(pdir, "procs")
             .unwrap_or_else(|| pdir.join("procs"));
-        let (text, _) = read_text(&procs_path)?;
+        let (text, procs_bytes) = read_text(&procs_path)?;
+        let procs_sha = sha256_hex(&procs_bytes);
         let procs_raw = ParamSet::parse(&text);
         let procs = ProcessingParams::from_params(&procs_raw)?;
         let sample_width = procs.dtypp.width() as u64;
         let has_nonempty_1r = find_file_case_insensitive(pdir, "1r")
             .and_then(|p| fs::metadata(p).ok())
             .is_some_and(|m| m.len() > 0 && m.len().is_multiple_of(sample_width));
-        Ok((procs, has_nonempty_1r))
+        Ok((procs, has_nonempty_1r, procs_sha))
     }
 
-    fn read_pdata(pdir: &Path) -> Result<ProcessedSpectrum, SpectraIoError> {
+    fn read_pdata_with_hash(pdir: &Path) -> Result<(ProcessedSpectrum, String), SpectraIoError> {
         let procs_path = find_file_case_insensitive(pdir, "procs")
             .unwrap_or_else(|| pdir.join("procs"));
-        let (text, _) = read_text(&procs_path)?;
+        let (text, procs_bytes) = read_text(&procs_path)?;
+        let procs_sha = sha256_hex(&procs_bytes);
         let procs_raw = ParamSet::parse(&text);
         let procs = ProcessingParams::from_params(&procs_raw)?;
         let scale = pow2(procs.nc_proc);
         let r_path = find_file_case_insensitive(pdir, "1r")
             .unwrap_or_else(|| pdir.join("1r"));
-        let real_unscaled =
-            decode_samples(&read_file(&r_path)?, procs.dtypp, procs.bytordp, "1r")?;
+        let r_bytes = read_file_bounded(&r_path, MAX_BRUKER_FID_BYTES)?;
+        let real_unscaled = decode_samples(&r_bytes, procs.dtypp, procs.bytordp, "1r")?;
         let real = scale_samples_checked(&real_unscaled, scale, "procs", "NC_proc")?;
         let imag = if let Some(i_path) = find_file_case_insensitive(pdir, "1i") {
-            let raw = decode_samples(&read_file(&i_path)?, procs.dtypp, procs.bytordp, "1i")?;
+            let i_bytes = read_file_bounded(&i_path, MAX_BRUKER_FID_BYTES)?;
+            let raw = decode_samples(&i_bytes, procs.dtypp, procs.bytordp, "1i")?;
             Some(scale_samples_checked(&raw, scale, "procs", "NC_proc")?)
         } else {
             None
         };
-        Ok(ProcessedSpectrum { procs, procs_raw, real, imag, real_unscaled })
+        Ok((ProcessedSpectrum { procs, procs_raw, real, imag, real_unscaled }, procs_sha))
     }
 
     /// Decode and cache `pdata/<n>/{procs,1r,1i}` on demand when the experiment was opened
@@ -900,12 +963,35 @@ impl Bruker1D {
             return Ok(self.processed.as_ref());
         }
         if let Some(pdir) = self.lazy_pdata_dir.as_deref() {
-            let parsed = Self::read_pdata(pdir)?;
+            let (parsed, procs_sha) = Self::read_pdata_with_hash(pdir)?;
             self.processed = Some(parsed);
+            self.procs_sha256 = Some(procs_sha);
             self.lazy_pdata_dir = None;
             self.procs_meta = None;
         }
         Ok(self.processed.as_ref())
+    }
+
+    /// Lower-case hex SHA-256 of the `procs` file bytes when `procs` was read.
+    #[must_use]
+    pub fn procs_sha256(&self) -> Option<&str> {
+        self.procs_sha256.as_deref()
+    }
+
+    /// Deterministic tree-manifest SHA-256 over the experiment's raw file hashes
+    /// (`"acqus:<sha>\nfid:<sha>"`, plus `"\nprocs:<sha>"` when `procs` is present).
+    #[must_use]
+    pub fn tree_manifest_sha256(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"acqus:");
+        h.update(self.digests.acqus_sha256.as_bytes());
+        h.update(b"\nfid:");
+        h.update(self.digests.fid_sha256.as_bytes());
+        if let Some(procs_sha) = &self.procs_sha256 {
+            h.update(b"\nprocs:");
+            h.update(procs_sha.as_bytes());
+        }
+        hex(&h.finalize())
     }
 
     /// `true` when raw time-domain FID samples are present.

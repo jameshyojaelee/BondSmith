@@ -48,6 +48,8 @@ pub mod commands;
 #[cfg(target_arch = "wasm32")]
 pub mod samples;
 
+pub use commands::WasmCapabilities;
+
 use std::cell::RefCell;
 
 use js_sys::Uint8Array;
@@ -163,4 +165,12 @@ pub fn supported_commands() -> String {
         .copied()
         .collect();
     serde_json::json!(names).to_string()
+}
+
+/// JSON object of explicit chemistry capability flags for the browser / WASM build so callers
+/// never confuse the pure-Rust fallback engine with native RDKit.
+#[wasm_bindgen]
+#[must_use]
+pub fn wasm_capabilities() -> String {
+    serde_json::json!(WasmCapabilities::current()).to_string()
 }

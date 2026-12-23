@@ -5,10 +5,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use bondsmith_ai::tools::{PrivacyTier, default_osi_vault_root};
+
+/// Resolves the workspace root for `--mcp` confinement:
+/// explicit `--workspace-root` / `--root` flag, otherwise `bondsmith_ai::tools::default_osi_vault_root()`
+/// (`$OSI_VAULT_ROOT` -> `$BONDSMITH_WORKSPACE_ROOT` -> `$HOME/OSI-Vault` -> `<temp>/OSI-Vault`).
+fn resolve_mcp_workspace_root(cli_override: Option<PathBuf>) -> PathBuf {
+    cli_override.unwrap_or_else(default_osi_vault_root)
+}
+
 fn run_mcp_mode() {
     let mut bridge_url: Option<String> = None;
     let mut bridge_token: Option<String> = None;
     let mut discovery_file: Option<PathBuf> = None;
+    let mut workspace_root_arg: Option<PathBuf> = None;
+    let mut privacy_tier = PrivacyTier::SummaryOnly;
 
     let mut args = std::env::args().skip(2);
     while let Some(arg) = args.next() {
@@ -34,6 +45,26 @@ fn run_mcp_mode() {
                     std::process::exit(2);
                 }
             },
+            "--workspace-root" | "--root" => match args.next() {
+                Some(v) if !v.trim().is_empty() => workspace_root_arg = Some(PathBuf::from(v)),
+                _ => {
+                    eprintln!("bondsmith --mcp: {arg} requires a directory path");
+                    std::process::exit(2);
+                }
+            },
+            "--privacy" => match args.next() {
+                Some(v) => match PrivacyTier::parse(&v) {
+                    Ok(tier) => privacy_tier = tier,
+                    Err(err) => {
+                        eprintln!("bondsmith --mcp: {err}");
+                        std::process::exit(2);
+                    }
+                },
+                None => {
+                    eprintln!("bondsmith --mcp: --privacy requires a value");
+                    std::process::exit(2);
+                }
+            },
             "--version" | "-V" => {
                 println!("bondsmith-mcp {}", env!("CARGO_PKG_VERSION"));
                 return;
@@ -43,6 +74,8 @@ fn run_mcp_mode() {
                     "bondsmith-desktop --mcp {}\n\
                      BondSmith Model Context Protocol (MCP) stdio server.\n\n\
                      OPTIONS:\n\
+                       --workspace-root <DIR>      Confine file tools to this workspace root (alias: --root)\n\
+                       --privacy <MODE>            Privacy policy: summary_only | strict_offline | open_local_default\n\
                        --live-bridge-url <URL>     Loopback URL of running BondSmith desktop window\n\
                        --live-bridge-token <TOKEN> Bearer token for live bridge updates\n\
                        --bridge-file <PATH>        Custom live-bridge.json discovery file\n\
@@ -59,6 +92,9 @@ fn run_mcp_mode() {
         }
     }
 
+    let workspace_root = resolve_mcp_workspace_root(workspace_root_arg);
+    let _ = std::fs::create_dir_all(&workspace_root);
+
     let discovery = bondsmith_ai::config::LiveBridgeDiscovery {
         url_override: bridge_url,
         token_override: bridge_token,
@@ -66,6 +102,9 @@ fn run_mcp_mode() {
     };
     let mut ctx = bondsmith_ai::tools::ToolContext::new()
         .with_exporter(Arc::new(bondsmith_ai::tools::ChemRenderExporter::new()))
+        .with_workspace_root(workspace_root.clone())
+        .with_allowed_export_dir(workspace_root)
+        .with_privacy_tier(privacy_tier)
         .with_live_bridge_discovery(discovery.clone());
     if let Some(info) = bondsmith_ai::config::discover_live_bridge(
         discovery.url_override.as_deref(),
@@ -76,9 +115,7 @@ fn run_mcp_mode() {
     }
 
     let mut server = bondsmith_ai::mcp_server::McpServer::new(ctx);
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    if let Err(err) = server.serve_stdio(BufReader::new(stdin.lock()), stdout.lock()) {
+    if let Err(err) = server.serve_stdio_concurrent(BufReader::new(io::stdin()), io::stdout()) {
         eprintln!("bondsmith --mcp I/O error: {err}");
         std::process::exit(1);
     }
@@ -113,4 +150,43 @@ fn main() {
     }
 
     bondsmith_desktop_lib::run(linux_guard_report, launched_at);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_privacy_tier_parses_all_variants_and_rejects_unknown() {
+        assert_eq!(
+            PrivacyTier::parse("summary_only").unwrap(),
+            PrivacyTier::SummaryOnly
+        );
+        assert_eq!(
+            PrivacyTier::parse("strict_offline").unwrap(),
+            PrivacyTier::StrictOffline
+        );
+        assert_eq!(
+            PrivacyTier::parse("open_local_default").unwrap(),
+            PrivacyTier::OpenLocalDefault
+        );
+        assert!(PrivacyTier::parse("unrestricted").is_err());
+    }
+
+    #[test]
+    fn resolve_mcp_workspace_root_honors_explicit_cli_override() {
+        let explicit = PathBuf::from("/custom/osi-workspace");
+        assert_eq!(
+            resolve_mcp_workspace_root(Some(explicit.clone())),
+            explicit
+        );
+        let default_root = resolve_mcp_workspace_root(None);
+        assert!(
+            default_root.ends_with("OSI-Vault")
+                || std::env::var_os("BONDSMITH_WORKSPACE_ROOT").is_some()
+                || std::env::var_os("OSI_VAULT_ROOT").is_some(),
+            "expected OSI-Vault default root, got {}",
+            default_root.display()
+        );
+    }
 }

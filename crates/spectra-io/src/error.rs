@@ -38,6 +38,16 @@ pub enum SpectraIoError {
     /// FID has an odd number of real samples (cannot form complex pairs).
     #[error("fid holds an odd number of real samples ({0})")]
     OddSampleCount(usize),
+    /// File exceeds the maximum allowed byte size.
+    #[error("{path} exceeds maximum allowed size of {max_bytes} bytes ({actual_bytes} bytes)")]
+    TooLarge {
+        /// File that exceeded the limit.
+        path: PathBuf,
+        /// Observed or lower-bound size in bytes.
+        actual_bytes: u64,
+        /// Maximum permitted size in bytes.
+        max_bytes: usize,
+    },
 }
 
 impl SpectraIoError {
