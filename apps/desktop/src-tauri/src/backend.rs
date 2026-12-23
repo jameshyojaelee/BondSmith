@@ -3518,7 +3518,7 @@ impl EngineCore {
             .map_err(|e| format!("serialize FigSmith OSI molecule sidecar: {e}"))?;
         atomic_write_file(&sidecar_path, &sidecar_bytes)?;
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(test)))]
         {
             match std::process::Command::new("open")
                 .args(["-a", "FigSmith"])
@@ -3539,6 +3539,17 @@ impl EngineCore {
                     elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 }),
             }
+        }
+        #[cfg(all(target_os = "macos", test))]
+        {
+            Ok(ActionReceipt {
+                ok: true,
+                message: format!(
+                    "Saved semantic editable SVG for FigSmith ({})",
+                    svg_path.display()
+                ),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            })
         }
         #[cfg(not(target_os = "macos"))]
         {
