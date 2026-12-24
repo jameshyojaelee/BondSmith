@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { SpectraState } from "../canvas/SpectraCanvas";
 import {
   isProtonSpectrum,
@@ -17,6 +17,117 @@ import {
   type SpectraStackMode,
 } from "./SpectraStackBar";
 
+export type ApodizationWindowKind = "EM" | "GM" | "SINE" | "QSINE" | "TRAF";
+export type BaselineMode = "auto" | "spline_knots";
+export type ZeroFillFactor = 1 | 2 | 4 | 8;
+export type DeconvLineShapeModel = "PseudoVoigt" | "Lorentzian" | "Gaussian";
+export type ContourPolarityMode = "positive" | "negative" | "both";
+export type NmrNucleusId =
+  | "1H"
+  | "13C"
+  | "DEPT-135"
+  | "19F"
+  | "31P"
+  | "11B"
+  | "15N"
+  | "29Si";
+
+export interface ProcessingParamsPatch {
+  readonly window?: ApodizationWindowKind;
+  readonly lbHz?: number;
+  readonly gb?: number;
+  readonly ssb?: number;
+  readonly zfFactor?: ZeroFillFactor;
+  readonly pivotPpm?: number;
+  readonly baselineMode?: BaselineMode;
+  readonly splineKnotsPpm?: readonly number[];
+}
+
+export interface MultipletEditPatch {
+  readonly label?: string;
+  readonly multiplicity?: string;
+  readonly j_hz?: readonly number[];
+}
+
+export interface ImpurityMatchedPeakDto {
+  readonly signal_label: string;
+  readonly shift_ppm: number;
+  readonly observed_ppm: number;
+  readonly multiplicity?: string;
+  readonly delta_ppm?: number;
+}
+
+export interface TraceImpurityDto {
+  readonly compound: string;
+  readonly short_name: string;
+  readonly nucleus?: string;
+  readonly confidence: number;
+  readonly coverage?: number;
+  readonly matched_signal_count?: number;
+  readonly expected_signal_count?: number;
+  readonly multi_signal_confirmed?: boolean;
+  readonly shifts_ppm?: readonly number[];
+  readonly matched_peaks?: readonly ImpurityMatchedPeakDto[];
+  readonly excluded?: boolean;
+}
+
+export interface DeconvComponentDto {
+  readonly center_ppm: number;
+  readonly amplitude: number;
+  readonly fwhm_ppm: number;
+  readonly fwhm_hz?: number;
+  readonly eta?: number;
+  readonly analytical_area: number;
+  readonly relative_area_pct: number;
+}
+
+export interface DeconvResultDto {
+  readonly model?: DeconvLineShapeModel;
+  readonly components: readonly DeconvComponentDto[];
+  readonly r_squared: number;
+  readonly residual_rms?: number;
+  readonly iterations?: number;
+  readonly converged?: boolean;
+}
+
+export interface DeconvRequest {
+  readonly model: DeconvLineShapeModel;
+  readonly ppmHigh: number;
+  readonly ppmLow: number;
+  readonly maxPeaks?: number;
+}
+
+export interface QnmrComputeRequest {
+  readonly standardName: string;
+  readonly stdMassMg: number;
+  readonly stdMw: number;
+  readonly stdPurityPct: number;
+  readonly stdProtons: number;
+  readonly stdIntegral: number;
+  readonly sampleMassMg: number;
+  readonly sampleMw: number;
+  readonly sampleProtons: number;
+  readonly sampleIntegral: number;
+}
+
+export interface QnmrResultDto {
+  readonly mean_purity_pct: number;
+  readonly sd_purity_pct?: number | null;
+  readonly rsd_pct?: number | null;
+  readonly analyte_mmol?: number;
+  readonly warnings?: readonly (string | { readonly kind: string; readonly [k: string]: unknown })[];
+}
+
+export interface CrossPeak2DDto {
+  readonly id: string;
+  readonly f2Ppm: number;
+  readonly f1Ppm: number;
+  readonly label?: string;
+  readonly intensity?: number;
+  readonly isPositive?: boolean;
+  readonly assigned?: boolean;
+}
+
 export interface SpectraInspectorProps {
   readonly state: SpectraState;
   readonly multiplets: readonly MultipletDto[];
@@ -30,6 +141,7 @@ export interface SpectraInspectorProps {
   readonly onCalibrateIntegral: (id: string, referenceH: number) => void;
   readonly onCopyExperimental: (style: ExperimentalStyle) => void;
   readonly onExportFigure: (req: SpectraExportFigureRequest) => void;
+  readonly onExport2DFigure?: (format: "svg" | "pdf") => void;
   readonly onLoadBrukerFolder: (folderPath: string) => void;
   readonly onPickBrukerFolder: () => void;
   readonly onPickBrukerFile: () => void;
@@ -48,12 +160,429 @@ export interface SpectraInspectorProps {
   readonly stackSpacingPct?: number;
   readonly onStackSpacingChange?: (pct: number) => void;
   readonly onFocusMultipletRegion?: (ppmHigh: number, ppmLow: number) => void;
+  // v0.5-v1.0 Processing & Apodization
+  readonly processingWindow?: ApodizationWindowKind;
+  readonly gbParam?: number;
+  readonly ssbParam?: number;
+  readonly baselineMode?: BaselineMode;
+  readonly splineKnotsPpm?: readonly number[];
+  readonly onUpdateProcessingParams?: (patch: ProcessingParamsPatch) => void;
+  readonly pivotPickMode?: boolean;
+  readonly onTogglePivotPickMode?: (active: boolean) => void;
+  readonly onAddBaselineKnot?: (ppm?: number) => void;
+  readonly onClearBaselineKnots?: () => void;
+  // v0.5-v1.0 Manual Peak & Multiplet Editing
+  readonly manualPeakMode?: boolean;
+  readonly onToggleManualPeakMode?: (active: boolean) => void;
+  readonly onEditMultiplet?: (id: string, patch: MultipletEditPatch) => void;
+  readonly onMergeMultiplets?: (ids: readonly string[]) => void;
+  readonly onSplitMultiplet?: (id: string, splitPpm?: number) => void;
+  // v0.5-v1.0 Fulmer Trace Impurities
+  readonly impurities?: readonly TraceImpurityDto[];
+  readonly showImpurityBadges?: boolean;
+  readonly onToggleImpurityBadges?: (show: boolean) => void;
+  readonly onDetectImpurities?: () => void;
+  readonly excludeImpuritiesFromIntegration?: boolean;
+  readonly onToggleExcludeImpurities?: (exclude: boolean) => void;
+  readonly onToggleImpurityExclude?: (shortName: string, exclude: boolean) => void;
+  // v0.5-v1.0 Line-Shape Deconvolution
+  readonly onRunDeconvolution?: (req: DeconvRequest) => void | Promise<void>;
+  readonly deconvResult?: DeconvResultDto | null;
+  readonly deconvBusy?: boolean;
+  // v0.5-v1.0 qNMR Purity
+  readonly onComputeQnmr?: (req: QnmrComputeRequest) => void | boolean | Promise<void | boolean>;
+  readonly qnmrResult?: QnmrResultDto | null;
+  // v0.5-v1.0 Heteronuclei & 2D Mode Controls
+  readonly onSelectNucleus?: (nucleus: NmrNucleusId) => void;
+  readonly is2DMode?: boolean;
+  readonly experiment2D?: string;
+  readonly contourThreshold?: number;
+  readonly onScaleContourThreshold?: (factor: number) => void;
+  readonly contourLevels?: number;
+  readonly onChangeContourLevels?: (levels: number) => void;
+  readonly contourPolarity?: ContourPolarityMode;
+  readonly onChangeContourPolarity?: (polarity: ContourPolarityMode) => void;
+  readonly onPick2DCrossPeaks?: () => void;
+  readonly onJoint1D2DAutoAssign?: () => void;
+  readonly crossPeaks2D?: readonly CrossPeak2DDto[];
+  readonly onFocusCrossPeak2D?: (peak: CrossPeak2DDto) => void;
+  readonly onDeleteCrossPeak2D?: (id: string) => void;
 }
+
+interface NucleusMeta {
+  readonly id: NmrNucleusId;
+  readonly pretty: string;
+  readonly refStandard: string;
+}
+
+const SUPPORTED_NUCLEI: readonly NucleusMeta[] = [
+  { id: "1H", pretty: "¹H", refStandard: "TMS" },
+  { id: "13C", pretty: "¹³C", refStandard: "TMS" },
+  { id: "DEPT-135", pretty: "DEPT-135", refStandard: "CH/CH₃ +, CH₂ -" },
+  { id: "19F", pretty: "¹⁹F", refStandard: "CFCl₃" },
+  { id: "31P", pretty: "³¹P", refStandard: "85% H₃PO₄" },
+  { id: "11B", pretty: "¹¹B", refStandard: "BF₃·OEt₂" },
+  { id: "15N", pretty: "¹⁵N", refStandard: "NH₃ / MeNO₂" },
+  { id: "29Si", pretty: "²⁹Si", refStandard: "TMS" },
+];
+
+const APODIZATION_WINDOWS: readonly ApodizationWindowKind[] = [
+  "EM",
+  "GM",
+  "SINE",
+  "QSINE",
+  "TRAF",
+];
+
+const ZERO_FILL_FACTORS: readonly ZeroFillFactor[] = [1, 2, 4, 8];
+
+const DECONV_MODELS: readonly { readonly id: DeconvLineShapeModel; readonly label: string }[] = [
+  { id: "PseudoVoigt", label: "PseudoVoigt" },
+  { id: "Lorentzian", label: "Lorentzian" },
+  { id: "Gaussian", label: "Gaussian" },
+];
+
+interface QnmrPreset {
+  readonly id: string;
+  readonly name: string;
+  readonly mw: number;
+  readonly protons: number;
+  readonly hintPpm: string;
+}
+
+const QNMR_PRESETS: readonly QnmrPreset[] = [
+  {
+    id: "tmb",
+    name: "1,3,5-Trimethoxybenzene",
+    mw: 168.192,
+    protons: 3,
+    hintPpm: "6.08 ppm (3H) / 3.75 ppm (9H)",
+  },
+  {
+    id: "maleic",
+    name: "Maleic acid",
+    mw: 116.072,
+    protons: 2,
+    hintPpm: "6.29 ppm (2H, DMSO-d₆)",
+  },
+  {
+    id: "dmso2",
+    name: "Dimethyl sulfone",
+    mw: 94.128,
+    protons: 6,
+    hintPpm: "2.94 ppm (6H)",
+  },
+  {
+    id: "benzyl_benzoate",
+    name: "Benzyl benzoate",
+    mw: 212.248,
+    protons: 2,
+    hintPpm: "5.35 ppm (2H)",
+  },
+  {
+    id: "custom",
+    name: "Custom Standard",
+    mw: 150.0,
+    protons: 1,
+    hintPpm: "Enter MW and proton count",
+  },
+];
+
+function normalizeNucleusId(raw: string | undefined, pulprog?: string): NmrNucleusId {
+  const combined = `${raw ?? ""} ${pulprog ?? ""}`.toUpperCase();
+  if (combined.includes("DEPT")) return "DEPT-135";
+  const norm = (raw ?? "1H")
+    .replace(/¹/g, "1")
+    .replace(/²/g, "2")
+    .replace(/³/g, "3")
+    .replace(/⁹/g, "9")
+    .replace(/⁵/g, "5")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+  if (norm === "13C" || norm === "C13") return "13C";
+  if (norm === "19F" || norm === "F19") return "19F";
+  if (norm === "31P" || norm === "P31") return "31P";
+  if (norm === "11B" || norm === "B11") return "11B";
+  if (norm === "15N" || norm === "N15") return "15N";
+  if (norm === "29SI" || norm === "SI29") return "29Si";
+  return "1H";
+}
+
+function parseJList(raw: string): number[] {
+  return raw
+    .split(/[,\s;]+/)
+    .map((tok) => Number(tok.trim()))
+    .filter((v) => Number.isFinite(v) && v >= 0);
+}
+
+function formatQnmrWarning(
+  w: string | { readonly kind: string; readonly [k: string]: unknown },
+): string {
+  if (typeof w === "string") return w;
+  if (w.kind === "high_rsd" && typeof w.rsd_pct === "number") {
+    return `High RSD (${w.rsd_pct.toFixed(2)}%) across signals`;
+  }
+  if (w.kind === "mean_purity_above_limit" && typeof w.purity_pct === "number") {
+    return `Mean purity ${w.purity_pct.toFixed(1)}% exceeds 102%`;
+  }
+  if (w.kind === "single_signal") {
+    return "Single signal: RSD consistency unavailable";
+  }
+  return w.kind.replace(/_/g, " ");
+}
+
+function confidenceTone(conf: number): { readonly label: string; readonly cls: string } {
+  if (conf >= 0.75) return { label: "High", cls: "is-high" };
+  if (conf >= 0.45) return { label: "Med", cls: "is-med" };
+  return { label: "Low", cls: "is-low" };
+}
+
+const SCOPED_STYLES = `
+.bs-spec-subcard {
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bs-spec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.bs-spec-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.bs-spec-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bs-spec-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.bs-spec-range {
+  width: 100%;
+  accent-color: var(--accent);
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.bs-spec-pill-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.bs-spec-nuc-pill {
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.3;
+}
+
+.bs-spec-nuc-pill:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.bs-spec-nuc-pill.is-active {
+  border-color: var(--accent);
+  background: var(--bg-active);
+  color: var(--accent-ink);
+}
+
+.bs-spec-nuc-pill:disabled {
+  cursor: default;
+}
+
+.bs-spec-accordion-btn {
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.bs-spec-accordion-btn .panel-section-title {
+  margin-bottom: 0;
+}
+
+.bs-spec-caret {
+  font-size: 10px;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+}
+
+.bs-spec-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-segmented);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.bs-spec-badge.is-high {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 40%, transparent);
+  color: var(--ok);
+}
+
+.bs-spec-badge.is-med {
+  background: var(--lint-warning-bg);
+  border-color: color-mix(in srgb, var(--lint-warning) 40%, transparent);
+  color: var(--lint-warning);
+}
+
+.bs-spec-badge.is-low {
+  background: var(--bg-segmented);
+  color: var(--ink-muted);
+}
+
+.bs-spec-badge.is-pos {
+  background: var(--info-bg);
+  color: var(--info-ink);
+  border-color: var(--selection-soft);
+}
+
+.bs-spec-badge.is-neg {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  border-color: rgba(var(--accent-rgb), 0.35);
+}
+
+.bs-spec-toggle-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  border-radius: 6px;
+  padding: 4px 7px;
+  font-size: 10.5px;
+  font-weight: 550;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.bs-spec-toggle-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.bs-spec-toggle-btn.is-active {
+  border-color: var(--accent);
+  background: var(--bg-active);
+  color: var(--accent-ink);
+}
+
+.bs-spec-multiplet-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  margin-top: 3px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+}
+
+.bs-spec-impurity-list,
+.bs-spec-deconv-list,
+.bs-spec-xpeak-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.bs-spec-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+}
+
+.bs-spec-item-row.is-clickable {
+  cursor: pointer;
+}
+
+.bs-spec-item-row.is-clickable:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.bs-spec-qnmr-readout {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+}
+
+.bs-spec-qnmr-pct {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--accent-ink);
+}
+
+.bs-spec-knot-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+`;
 
 export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   state,
   multiplets,
   devFixtures,
+  onUpdateState,
   onToggleBaseline,
   onAutoPhase,
   onSolventLockRef,
@@ -62,6 +591,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onCalibrateIntegral,
   onCopyExperimental,
   onExportFigure,
+  onExport2DFigure,
   onLoadBrukerFolder,
   onPickBrukerFolder,
   onPickBrukerFile,
@@ -80,9 +610,52 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   stackSpacingPct,
   onStackSpacingChange,
   onFocusMultipletRegion,
+  processingWindow,
+  gbParam,
+  ssbParam,
+  baselineMode,
+  splineKnotsPpm,
+  onUpdateProcessingParams,
+  pivotPickMode,
+  onTogglePivotPickMode,
+  onAddBaselineKnot,
+  onClearBaselineKnots,
+  manualPeakMode,
+  onToggleManualPeakMode,
+  onEditMultiplet,
+  onMergeMultiplets,
+  onSplitMultiplet,
+  impurities,
+  showImpurityBadges,
+  onToggleImpurityBadges,
+  onDetectImpurities,
+  excludeImpuritiesFromIntegration,
+  onToggleExcludeImpurities,
+  onToggleImpurityExclude,
+  onRunDeconvolution,
+  deconvResult,
+  deconvBusy = false,
+  onComputeQnmr,
+  qnmrResult,
+  onSelectNucleus,
+  is2DMode = false,
+  experiment2D,
+  contourThreshold,
+  onScaleContourThreshold,
+  contourLevels,
+  onChangeContourLevels,
+  contourPolarity,
+  onChangeContourPolarity,
+  onPick2DCrossPeaks,
+  onJoint1D2DAutoAssign,
+  crossPeaks2D,
+  onFocusCrossPeak2D,
+  onDeleteCrossPeak2D,
 }) => {
   const { rustIpcMs, spectraBytes } = useEphemeralIpcTiming();
-  const isProton = isProtonSpectrum(state.nucleus);
+  const activeNucleus = normalizeNucleusId(state.nucleus, state.pulprog);
+  const isProton = isProtonSpectrum(state.nucleus) && activeNucleus === "1H";
+
   const [folderDraft, setFolderDraft] = useState<string>(
     state.loadedFolder ?? devFixtures[0]?.path ?? "tests/oracle/fixtures/bmrb/bmse000427_1H",
   );
@@ -95,11 +668,133 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   const [calVal, setCalVal] = useState<string>("1.0");
   const [localStackSpacing, setLocalStackSpacing] = useState<number>(35);
 
-  React.useEffect(() => {
+  // Processing & apodization local fallbacks (controlled props override when passed)
+  const [localWindow, setLocalWindow] = useState<ApodizationWindowKind>("EM");
+  const [localGb, setLocalGb] = useState<number>(0.15);
+  const [localSsb, setLocalSsb] = useState<number>(2);
+  const [localBaselineMode, setLocalBaselineMode] = useState<BaselineMode>("auto");
+  const [localSplineKnots, setLocalSplineKnots] = useState<readonly number[]>([]);
+  const [knotDraftPpm, setKnotDraftPpm] = useState<string>("");
+  const [localPivotPick, setLocalPivotPick] = useState<boolean>(false);
+
+  // Manual peak & multiplet editing state
+  const [localManualPeakMode, setLocalManualPeakMode] = useState<boolean>(false);
+  const [selectedMultipletIds, setSelectedMultipletIds] = useState<readonly string[]>([]);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editLabel, setEditLabel] = useState<string>("");
+  const [editMult, setEditMult] = useState<string>("");
+  const [editJText, setEditJText] = useState<string>("");
+
+  // Fulmer trace impurities accordion & fallbacks
+  const [impuritiesOpen, setImpuritiesOpen] = useState<boolean>(
+    Boolean(impurities && impurities.length > 0),
+  );
+  const [localShowImpurityBadges, setLocalShowImpurityBadges] = useState<boolean>(true);
+  const [localExcludeImpurities, setLocalExcludeImpurities] = useState<boolean>(true);
+
+  // Line-shape deconvolution state
+  const [deconvOpen, setDeconvOpen] = useState<boolean>(Boolean(deconvResult));
+  const [deconvModel, setDeconvModel] = useState<DeconvLineShapeModel>("PseudoVoigt");
+
+  // qNMR purity calculator accordion state
+  const [qnmrOpen, setQnmrOpen] = useState<boolean>(false);
+  const [qnmrPresetId, setQnmrPresetId] = useState<string>("tmb");
+  const [stdMassMg, setStdMassMg] = useState<string>("10.0");
+  const [stdMw, setStdMw] = useState<string>("168.192");
+  const [stdPurityPct, setStdPurityPct] = useState<string>("99.5");
+  const [stdProtons, setStdProtons] = useState<string>("3");
+  const [stdIntegral, setStdIntegral] = useState<string>("3.00");
+  const [sampleMassMg, setSampleMassMg] = useState<string>("12.0");
+  const [sampleMw, setSampleMw] = useState<string>("180.159");
+  const [sampleProtons, setSampleProtons] = useState<string>("3");
+  const [sampleIntegral, setSampleIntegral] = useState<string>("3.20");
+
+  // 2D mode local fallbacks
+  const [localContourThreshold, setLocalContourThreshold] = useState<number>(1.0);
+  const [localContourLevels, setLocalContourLevels] = useState<number>(12);
+  const [contourLevelsDraft, setContourLevelsDraft] = useState<string>(String(contourLevels ?? 12));
+  const [localContourPolarity, setLocalContourPolarity] = useState<ContourPolarityMode>("both");
+  const [qnmrResultDirty, setQnmrResultDirty] = useState<boolean>(false);
+  const qnmrRunSeqRef = useRef<number>(0);
+
+  const markQnmrDirty = (): void => {
+    qnmrRunSeqRef.current += 1;
+    setQnmrResultDirty(true);
+  };
+
+  useEffect(() => {
+    setQnmrResultDirty(false);
+  }, [qnmrResult]);
+
+  useEffect(() => {
+    if (contourLevels !== undefined) {
+      setContourLevelsDraft(String(contourLevels));
+    }
+  }, [contourLevels]);
+
+  useEffect(() => {
     if (state.loadedFolder) {
       setFolderDraft(state.loadedFolder);
     }
   }, [state.loadedFolder]);
+
+  useEffect(() => {
+    if (impurities && impurities.length > 0) {
+      setImpuritiesOpen(true);
+    }
+  }, [impurities]);
+
+  useEffect(() => {
+    if (deconvResult) {
+      setDeconvOpen(true);
+    }
+  }, [deconvResult]);
+
+  // Prune stale multiplet selections when multiplets list changes
+  useEffect(() => {
+    const valid = new Set(multiplets.map((m) => m.id));
+    setSelectedMultipletIds((prev) => prev.filter((id) => valid.has(id)));
+    if (editingId && !valid.has(editingId)) {
+      setEditingId(null);
+    }
+  }, [multiplets, editingId]);
+
+  const effectiveWindow = processingWindow ?? localWindow;
+  const effectiveGb = gbParam ?? localGb;
+  const effectiveSsb = ssbParam ?? localSsb;
+  const effectiveBaselineMode = baselineMode ?? localBaselineMode;
+  const effectiveSplineKnots = splineKnotsPpm ?? localSplineKnots;
+  const effectivePivotPick = pivotPickMode ?? localPivotPick;
+  const effectiveManualPeak = manualPeakMode ?? localManualPeakMode;
+  const effectiveShowBadges = showImpurityBadges ?? localShowImpurityBadges;
+  const effectiveExcludeImpurities = excludeImpuritiesFromIntegration ?? localExcludeImpurities;
+  const effectiveContourThreshold = contourThreshold ?? localContourThreshold;
+  const effectiveContourLevels = contourLevels ?? localContourLevels;
+  const effectiveContourPolarity = contourPolarity ?? localContourPolarity;
+
+  const activeNucleusMeta =
+    SUPPORTED_NUCLEI.find((n) => n.id === activeNucleus) ?? SUPPORTED_NUCLEI[0]!;
+
+  const emitProcessingPatch = (patch: ProcessingParamsPatch): void => {
+    if (patch.window !== undefined) setLocalWindow(patch.window);
+    if (patch.gb !== undefined) setLocalGb(patch.gb);
+    if (patch.ssb !== undefined) setLocalSsb(patch.ssb);
+    if (patch.baselineMode !== undefined) setLocalBaselineMode(patch.baselineMode);
+    if (patch.splineKnotsPpm !== undefined) setLocalSplineKnots(patch.splineKnotsPpm);
+    if (
+      patch.lbHz !== undefined ||
+      patch.zfFactor !== undefined ||
+      patch.pivotPpm !== undefined
+    ) {
+      const statePatch: Partial<SpectraState> = {
+        ...(patch.lbHz !== undefined ? { lbHz: patch.lbHz } : {}),
+        ...(patch.zfFactor !== undefined ? { zfFactor: patch.zfFactor } : {}),
+        ...(patch.pivotPpm !== undefined ? { pivotPpm: patch.pivotPpm } : {}),
+      };
+      onUpdateState(statePatch);
+    }
+    onUpdateProcessingParams?.(patch);
+  };
 
   const parsedInset = (): { insetPpmHigh: number | null; insetPpmLow: number | null } => {
     const hi = insetHigh.trim() ? Number(insetHigh) : NaN;
@@ -110,11 +805,133 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
     return { insetPpmHigh: null, insetPpmLow: null };
   };
 
+  const toggleMultipletSelected = (id: string): void => {
+    setSelectedMultipletIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const startEditingMultiplet = (m: MultipletDto): void => {
+    setEditingId(m.id);
+    setEditLabel(multipletDisplayLabel(m));
+    setEditMult(m.multiplicity);
+    setEditJText(m.j_hz.map((j) => j.toFixed(1)).join(", "));
+  };
+
+  const commitMultipletEdit = (id: string): void => {
+    const patch: MultipletEditPatch = {
+      label: editLabel.trim() || undefined,
+      multiplicity: editMult.trim() || "m",
+      j_hz: parseJList(editJText),
+    };
+    onEditMultiplet?.(id, patch);
+    setEditingId(null);
+  };
+
+  // Instant local qNMR purity calculation (overridden by backend qnmrResult when supplied)
+  const localQnmrEstimate = useMemo(() => {
+    const mStd = Number(stdMassMg);
+    const mwStd = Number(stdMw);
+    const pStd = Number(stdPurityPct);
+    const nStd = Number(stdProtons);
+    const iStd = Number(stdIntegral);
+    const mX = Number(sampleMassMg);
+    const mwX = Number(sampleMw);
+    const nX = Number(sampleProtons);
+    const iX = Number(sampleIntegral);
+    const nums = [mStd, mwStd, pStd, nStd, iStd, mX, mwX, nX, iX];
+    if (!nums.every((v) => Number.isFinite(v) && v > 0) || pStd > 100) {
+      return null;
+    }
+    const purityPct = (iX / iStd) * (nStd / nX) * (mwX / mwStd) * (mStd / mX) * pStd;
+    const stdMmol = (mStd / mwStd) * (pStd / 100);
+    const analyteMmol = stdMmol * (nStd / nX) * (iX / iStd);
+    return Number.isFinite(purityPct) ? { purityPct, analyteMmol } : null;
+  }, [
+    stdMassMg,
+    stdMw,
+    stdPurityPct,
+    stdProtons,
+    stdIntegral,
+    sampleMassMg,
+    sampleMw,
+    sampleProtons,
+    sampleIntegral,
+  ]);
+
+  const handleSelectQnmrPreset = (presetId: string): void => {
+    setQnmrPresetId(presetId);
+    markQnmrDirty();
+    const found = QNMR_PRESETS.find((p) => p.id === presetId);
+    if (found && found.id !== "custom") {
+      setStdMw(String(found.mw));
+      setStdProtons(String(found.protons));
+    }
+  };
+
+  const handleRunQnmr = async (): Promise<void> => {
+    if (!localQnmrEstimate) return;
+    const preset = QNMR_PRESETS.find((p) => p.id === qnmrPresetId);
+    const req: QnmrComputeRequest = {
+      standardName: preset?.name ?? "Custom Standard",
+      stdMassMg: Number(stdMassMg),
+      stdMw: Number(stdMw),
+      stdPurityPct: Number(stdPurityPct),
+      stdProtons: Number(stdProtons),
+      stdIntegral: Number(stdIntegral),
+      sampleMassMg: Number(sampleMassMg),
+      sampleMw: Number(sampleMw),
+      sampleProtons: Number(sampleProtons),
+      sampleIntegral: Number(sampleIntegral),
+    };
+    if (!onComputeQnmr) {
+      setQnmrResultDirty(false);
+      return;
+    }
+    qnmrRunSeqRef.current += 1;
+    const seq = qnmrRunSeqRef.current;
+    try {
+      const outcome = await onComputeQnmr(req);
+      if (outcome !== false && seq === qnmrRunSeqRef.current) {
+        setQnmrResultDirty(false);
+      }
+    } catch {
+      // Keep qnmrResultDirty true when compute fails so stale results stay hidden.
+    }
+  };
+
+  const displayedQnmrPct =
+    (!qnmrResultDirty ? qnmrResult?.mean_purity_pct : undefined) ??
+    localQnmrEstimate?.purityPct ??
+    null;
+
+  const commitContourLevelsDraft = (raw: string): void => {
+    const parsed = Math.round(Number(raw));
+    const clamped = Number.isFinite(parsed) ? Math.max(2, Math.min(32, parsed)) : effectiveContourLevels;
+    setLocalContourLevels(clamped);
+    setContourLevelsDraft(String(clamped));
+    onChangeContourLevels?.(clamped);
+  };
+
+  const activePreset = QNMR_PRESETS.find((p) => p.id === qnmrPresetId) ?? QNMR_PRESETS[0]!;
+  const impurityList = impurities ?? [];
+  const crossPeakList = crossPeaks2D ?? [];
+
   return (
-    <aside className="inspector" aria-label="1D NMR recipe stack inspector">
+    <aside
+      className="inspector"
+      aria-label={is2DMode ? "2D NMR inspector" : "1D NMR recipe stack inspector"}
+    >
+      <style>{SCOPED_STYLES}</style>
+
+      {/* Input & Experiment Selection */}
       <section className="inspector-section">
         <div className="panel-section-title">
-          {onOpenMultiVendorFile ? "1D NMR Input" : "Bruker 1D FID Input"}
+          {is2DMode
+            ? `2D NMR Input${experiment2D ? ` (${experiment2D})` : ""}`
+            : onOpenMultiVendorFile
+              ? "1D NMR Input"
+              : "Bruker 1D FID Input"}
         </div>
         <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
           Open Bruker Folder…
@@ -127,7 +944,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             type="button"
             className="secondary-btn wide"
             onClick={onOpenMultiVendorFile}
-            title="Open JCAMP-DX (.jdx / .dx / .jcamp), Varian (.fid), CSV/TSV, or Bruker spectrum"
+            title="Open JCAMP-DX (.jdx / .dx / .jcamp), Varian (.fid), JEOL (.jdf), Magritek, CSV/TSV, or Bruker spectrum"
           >
             Open JCAMP / Varian / CSV
           </button>
@@ -182,29 +999,229 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             </select>
           </label>
         )}
-        <form
-          className="smiles-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (folderDraft.trim()) {
-              onLoadBrukerFolder(folderDraft.trim());
-            }
-          }}
-        >
-          <input
-            type="text"
-            className="mono-input"
-            value={folderDraft}
-            onChange={(e) => setFolderDraft(e.target.value)}
-            placeholder="/path/to/bruker/expno"
-            aria-label="Bruker 1D FID folder path"
-          />
-          <button type="submit" className="primary-btn">
-            Load 1D FID
-          </button>
-        </form>
+        {!is2DMode && (
+          <form
+            className="smiles-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (folderDraft.trim()) {
+                onLoadBrukerFolder(folderDraft.trim());
+              }
+            }}
+          >
+            <input
+              type="text"
+              className="mono-input"
+              value={folderDraft}
+              onChange={(e) => setFolderDraft(e.target.value)}
+              placeholder="/path/to/bruker/expno"
+              aria-label="Bruker 1D FID folder path"
+            />
+            <button type="submit" className="primary-btn">
+              Load 1D FID
+            </button>
+          </form>
+        )}
       </section>
 
+      {/* Heteronuclei Strip */}
+      <section className="inspector-section" aria-label="NMR nucleus and reference">
+        <div className="bs-spec-row" style={{ marginBottom: 6 }}>
+          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+            Nucleus
+          </div>
+          <span className="bs-spec-badge" title={`Primary IUPAC reference: ${activeNucleusMeta.refStandard}`}>
+            {activeNucleusMeta.pretty} · {state.spectrometerMhz.toFixed(1)} MHz · {activeNucleusMeta.refStandard}
+          </span>
+        </div>
+        <div className="bs-spec-pill-group" role="group" aria-label="Supported NMR nuclei">
+          {SUPPORTED_NUCLEI.map((nuc) => {
+            const active = activeNucleus === nuc.id;
+            return (
+              <button
+                key={nuc.id}
+                type="button"
+                className={`bs-spec-nuc-pill ${active ? "is-active" : ""}`}
+                disabled={!onSelectNucleus && !active}
+                title={`${nuc.pretty} NMR (Ref: ${nuc.refStandard})`}
+                aria-pressed={active}
+                onClick={() => onSelectNucleus?.(nuc.id)}
+              >
+                {nuc.id}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 2D Contour & Cross-Peaks Controls (when viewing a 2D spectrum) */}
+      {is2DMode && (
+        <section className="inspector-section" aria-label="2D contour and cross-peak controls">
+          <div className="bs-spec-row" style={{ marginBottom: 6 }}>
+            <div className="panel-section-title" style={{ marginBottom: 0 }}>
+              2D Contours{experiment2D ? ` · ${experiment2D}` : ""}
+            </div>
+            <span className="bs-spec-badge">{crossPeakList.length} cross-peaks</span>
+          </div>
+
+          <div className="bs-spec-subcard">
+            <div className="bs-spec-row">
+              <span className="bs-spec-label">
+                Threshold <strong className="mono">{effectiveContourThreshold.toFixed(2)}×</strong>
+              </span>
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className="mini-link-btn mono"
+                  title="Lower contour threshold (divide by 1.25)"
+                  onClick={() => {
+                    const next = Math.max(0.05, effectiveContourThreshold / 1.25);
+                    setLocalContourThreshold(next);
+                    onScaleContourThreshold?.(0.8);
+                  }}
+                >
+                  ÷1.25
+                </button>
+                <button
+                  type="button"
+                  className="mini-link-btn mono"
+                  title="Raise contour threshold (multiply by 1.25)"
+                  onClick={() => {
+                    const next = Math.min(100, effectiveContourThreshold * 1.25);
+                    setLocalContourThreshold(next);
+                    onScaleContourThreshold?.(1.25);
+                  }}
+                >
+                  ×1.25
+                </button>
+              </div>
+            </div>
+
+            <div className="bs-spec-grid-2">
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Levels</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={32}
+                  step={1}
+                  className="mono-input"
+                  aria-label="2D contour level count"
+                  value={contourLevelsDraft}
+                  onChange={(e) => {
+                    const nextRaw = e.target.value;
+                    setContourLevelsDraft(nextRaw);
+                    const parsed = Number(nextRaw);
+                    if (nextRaw.trim() !== "" && Number.isInteger(parsed) && parsed >= 2 && parsed <= 32) {
+                      setLocalContourLevels(parsed);
+                      onChangeContourLevels?.(parsed);
+                    }
+                  }}
+                  onBlur={() => commitContourLevelsDraft(contourLevelsDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitContourLevelsDraft(contourLevelsDraft);
+                    }
+                  }}
+                />
+              </label>
+
+              <div className="bs-spec-field">
+                <span className="bs-spec-label">Polarity</span>
+                <div className="segmented-choice" role="radiogroup" aria-label="2D contour polarity">
+                  {(
+                    [
+                      ["positive", "+"],
+                      ["negative", "-"],
+                      ["both", "±"],
+                    ] as const
+                  ).map(([mode, sym]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="radio"
+                      aria-checked={effectiveContourPolarity === mode}
+                      className={`choice-btn mono ${effectiveContourPolarity === mode ? "is-active" : ""}`}
+                      onClick={() => {
+                        setLocalContourPolarity(mode);
+                        onChangeContourPolarity?.(mode);
+                      }}
+                    >
+                      {sym}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="inspector-row-actions">
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ flex: 1 }}
+                disabled={!onPick2DCrossPeaks}
+                onClick={() => onPick2DCrossPeaks?.()}
+              >
+                Pick 2D Cross-Peaks
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                style={{ flex: 1 }}
+                disabled={!onJoint1D2DAutoAssign}
+                onClick={() => onJoint1D2DAutoAssign?.()}
+              >
+                Joint 1D+2D Auto-Assign
+              </button>
+            </div>
+          </div>
+
+          {crossPeakList.length > 0 && (
+            <div className="bs-spec-xpeak-list" style={{ marginTop: 7 }} role="list" aria-label="2D cross-peaks">
+              {crossPeakList.map((pk) => {
+                const pos = pk.isPositive !== false;
+                return (
+                  <div
+                    key={pk.id}
+                    role="listitem"
+                    className={`bs-spec-item-row ${onFocusCrossPeak2D ? "is-clickable" : ""}`}
+                    onClick={() => onFocusCrossPeak2D?.(pk)}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                      <span className={`bs-spec-badge ${pos ? "is-pos" : "is-neg"}`}>
+                        {pos ? "+" : "-"}
+                      </span>
+                      <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {pk.label ? `${pk.label} ` : ""}
+                        ({pk.f2Ppm.toFixed(2)}, {pk.f1Ppm.toFixed(1)})
+                      </span>
+                    </div>
+                    <div
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {pk.assigned && <span className="bs-spec-badge is-high">Assigned</span>}
+                      {onDeleteCrossPeak2D && (
+                        <button
+                          type="button"
+                          className="compound-action danger"
+                          aria-label={`Delete cross-peak ${pk.id}`}
+                          onClick={() => onDeleteCrossPeak2D(pk.id)}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Stack & Overlay */}
       {onChangeStackMode && (
         <section className="inspector-section" aria-label="Spectrum stack and overlay">
           <div className="panel-section-title">Stack &amp; Overlay</div>
@@ -228,8 +1245,276 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
         </section>
       )}
 
+      {/* Processing & Apodization Controls (1D mode only) */}
+      {!is2DMode && (
+      <section className="inspector-section" aria-label="Processing and apodization">
+        <div className="panel-section-title">Processing &amp; Apodization</div>
+        <div className="bs-spec-subcard">
+          <div className="bs-spec-field">
+            <span className="bs-spec-label">Window Function</span>
+            <div className="segmented-choice" role="radiogroup" aria-label="Apodization window">
+              {APODIZATION_WINDOWS.map((win) => (
+                <button
+                  key={win}
+                  type="button"
+                  role="radio"
+                  aria-checked={effectiveWindow === win}
+                  className={`choice-btn mono ${effectiveWindow === win ? "is-active" : ""}`}
+                  style={{ padding: "3px 4px", fontSize: 10 }}
+                  onClick={() => emitProcessingPatch({ window: win })}
+                >
+                  {win}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="bs-spec-field">
+            <div className="bs-spec-label">
+              <span>LB (Hz)</span>
+              <input
+                type="number"
+                step="0.1"
+                min={-10}
+                max={20}
+                className="mono-input"
+                aria-label="Line broadening in Hz"
+                style={{ width: 64, padding: "2px 5px", textAlign: "right" }}
+                value={Number.isFinite(state.lbHz) ? state.lbHz : 0.3}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) {
+                    emitProcessingPatch({ lbHz: v });
+                  }
+                }}
+              />
+            </div>
+            <input
+              type="range"
+              className="bs-spec-range"
+              aria-label="Line broadening slider"
+              min={effectiveWindow === "GM" ? -5 : 0}
+              max={10}
+              step={0.1}
+              value={Math.max(-5, Math.min(10, Number.isFinite(state.lbHz) ? state.lbHz : 0.3))}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v)) {
+                  emitProcessingPatch({ lbHz: v });
+                }
+              }}
+            />
+          </div>
+
+          {effectiveWindow === "GM" && (
+            <label className="bs-spec-field">
+              <span className="bs-spec-label">
+                <span>Gaussian Max (GB)</span>
+                <span className="mono">{effectiveGb.toFixed(2)}</span>
+              </span>
+              <input
+                type="range"
+                className="bs-spec-range"
+                aria-label="Gaussian broadening fraction"
+                min={0.05}
+                max={1.0}
+                step={0.05}
+                value={effectiveGb}
+                onChange={(e) => emitProcessingPatch({ gb: Number(e.target.value) })}
+              />
+            </label>
+          )}
+
+          {(effectiveWindow === "SINE" || effectiveWindow === "QSINE") && (
+            <label className="bs-spec-field">
+              <span className="bs-spec-label">
+                <span>Sine-Bell Shift (SSB)</span>
+                <span className="mono">{effectiveSsb.toFixed(1)}</span>
+              </span>
+              <input
+                type="range"
+                className="bs-spec-range"
+                aria-label="Sine-bell shift SSB"
+                min={1}
+                max={4}
+                step={0.5}
+                value={effectiveSsb}
+                onChange={(e) => emitProcessingPatch({ ssb: Number(e.target.value) })}
+              />
+            </label>
+          )}
+
+          <div className="bs-spec-field">
+            <span className="bs-spec-label">Zero-Fill</span>
+            <div className="segmented-choice" role="radiogroup" aria-label="Zero-fill factor">
+              {ZERO_FILL_FACTORS.map((zf) => (
+                <button
+                  key={zf}
+                  type="button"
+                  role="radio"
+                  aria-checked={state.zfFactor === zf}
+                  className={`choice-btn mono ${state.zfFactor === zf ? "is-active" : ""}`}
+                  onClick={() => emitProcessingPatch({ zfFactor: zf })}
+                >
+                  {zf}x
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="bs-spec-field">
+            <span className="bs-spec-label">PH1 Pivot (ppm)</span>
+            <div className="bs-spec-row">
+              <input
+                type="number"
+                step="0.05"
+                className="mono-input"
+                aria-label="PH1 pivot ppm"
+                style={{ width: 82, padding: "4px 6px" }}
+                value={Number.isFinite(state.pivotPpm) ? Number(state.pivotPpm.toFixed(3)) : 0}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) {
+                    emitProcessingPatch({ pivotPpm: v });
+                  }
+                }}
+              />
+              <button
+                type="button"
+                role="switch"
+                aria-checked={effectivePivotPick}
+                className={`bs-spec-toggle-btn ${effectivePivotPick ? "is-active" : ""}`}
+                style={{ flex: 1 }}
+                title="Click directly on the spectrum canvas to set the PH1 pivot"
+                onClick={() => {
+                  const next = !effectivePivotPick;
+                  setLocalPivotPick(next);
+                  onTogglePivotPickMode?.(next);
+                }}
+              >
+                {effectivePivotPick ? "Picking Pivot…" : "Click Canvas to Set Pivot"}
+              </button>
+            </div>
+          </div>
+
+          <div className="bs-spec-field">
+            <span className="bs-spec-label">Baseline Mode</span>
+            <div className="segmented-choice" role="radiogroup" aria-label="Baseline correction mode">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={effectiveBaselineMode === "auto"}
+                className={`choice-btn ${effectiveBaselineMode === "auto" ? "is-active" : ""}`}
+                onClick={() => emitProcessingPatch({ baselineMode: "auto" })}
+              >
+                Auto
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={effectiveBaselineMode === "spline_knots"}
+                className={`choice-btn ${effectiveBaselineMode === "spline_knots" ? "is-active" : ""}`}
+                onClick={() => emitProcessingPatch({ baselineMode: "spline_knots" })}
+              >
+                Spline Knots
+              </button>
+            </div>
+            {effectiveBaselineMode === "spline_knots" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 5, marginTop: 4 }}>
+                <div className="bs-spec-row">
+                  <input
+                    type="number"
+                    step="0.05"
+                    className="mono-input"
+                    style={{ width: 80, padding: "3px 6px" }}
+                    placeholder={state.pivotPpm.toFixed(2)}
+                    aria-label="Baseline knot ppm"
+                    value={knotDraftPpm}
+                    onChange={(e) => setKnotDraftPpm(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    style={{ flex: 1, padding: "4px 6px", fontSize: 10.5 }}
+                    onClick={() => {
+                      const val = knotDraftPpm.trim() ? Number(knotDraftPpm) : state.pivotPpm;
+                      if (!Number.isFinite(val)) return;
+                      const nextKnots = [...effectiveSplineKnots, Number(val.toFixed(3))].sort(
+                        (a, b) => b - a,
+                      );
+                      setLocalSplineKnots(nextKnots);
+                      setKnotDraftPpm("");
+                      if (onAddBaselineKnot) {
+                        onAddBaselineKnot(val);
+                      } else {
+                        onUpdateProcessingParams?.({
+                          baselineMode: "spline_knots",
+                          splineKnotsPpm: nextKnots,
+                        });
+                      }
+                    }}
+                  >
+                    + Add Knot
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    style={{ padding: "4px 6px", fontSize: 10.5 }}
+                    disabled={effectiveSplineKnots.length === 0}
+                    onClick={() => {
+                      setLocalSplineKnots([]);
+                      if (onClearBaselineKnots) {
+                        onClearBaselineKnots();
+                      } else {
+                        onUpdateProcessingParams?.({
+                          baselineMode: "spline_knots",
+                          splineKnotsPpm: [],
+                        });
+                      }
+                    }}
+                  >
+                    Clear
+                  </button>
+                </div>
+                {effectiveSplineKnots.length > 0 && (
+                  <div className="bs-spec-knot-chips">
+                    {effectiveSplineKnots.map((k, idx) => (
+                      <span key={`${k}-${idx}`} className="bs-spec-badge">
+                        {k.toFixed(2)} ppm
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+      )}
+
+      {/* Peaks & Multiplets + Manual Peak/Multiplet Editing */}
       <section className="inspector-section">
-        <div className="panel-section-title">Peaks &amp; Multiplets ({multiplets.length})</div>
+        <div className="bs-spec-row" style={{ marginBottom: 6 }}>
+          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+            Peaks &amp; Multiplets ({multiplets.length})
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={effectiveManualPeak}
+            className={`bs-spec-toggle-btn ${effectiveManualPeak ? "is-active" : ""}`}
+            style={{ padding: "2px 7px", fontSize: 10 }}
+            title="Toggle manual peak add/delete mode on the spectrum canvas"
+            onClick={() => {
+              const next = !effectiveManualPeak;
+              setLocalManualPeakMode(next);
+              onToggleManualPeakMode?.(next);
+            }}
+          >
+            {effectiveManualPeak ? "Manual Peak: ON" : "Manual Peak"}
+          </button>
+        </div>
+
         <div className="multiplet-action-row">
           {isProton && (
             <input
@@ -256,189 +1541,741 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             Auto-Pick Multiplets
           </button>
         </div>
+
+        {multiplets.length > 0 && (
+          <div className="inspector-row-actions" style={{ marginTop: 6 }}>
+            <button
+              type="button"
+              className="secondary-btn"
+              style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+              disabled={selectedMultipletIds.length < 2 || !onMergeMultiplets}
+              title={
+                selectedMultipletIds.length < 2
+                  ? "Select 2 or more multiplets to merge"
+                  : `Merge ${selectedMultipletIds.length} selected multiplets`
+              }
+              onClick={() => {
+                if (selectedMultipletIds.length >= 2 && onMergeMultiplets) {
+                  onMergeMultiplets(selectedMultipletIds);
+                  setSelectedMultipletIds([]);
+                }
+              }}
+            >
+              Merge Selected ({selectedMultipletIds.length})
+            </button>
+            <button
+              type="button"
+              className="secondary-btn"
+              style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+              disabled={selectedMultipletIds.length !== 1 || !onSplitMultiplet}
+              title={
+                selectedMultipletIds.length !== 1
+                  ? "Select 1 multiplet to split at its midpoint"
+                  : "Split selected multiplet"
+              }
+              onClick={() => {
+                const targetId = selectedMultipletIds[0];
+                if (!targetId || !onSplitMultiplet) return;
+                const found = multiplets.find((item) => item.id === targetId);
+                onSplitMultiplet(targetId, found?.ppm_center);
+                setSelectedMultipletIds([]);
+              }}
+            >
+              Split
+            </button>
+          </div>
+        )}
+
         {multiplets.length > 0 && (
           <div className="multiplet-list" role="list" aria-label="Detected multiplets">
             {multiplets.map((m) => {
               const displayLabel = multipletDisplayLabel(m);
               const normH = multipletNormalizedH(m);
               const canFocus = Boolean(onFocusMultipletRegion);
+              const isSelected = selectedMultipletIds.includes(m.id);
+              const isEditing = editingId === m.id;
               return (
-              <div
-                key={m.id}
-                className="multiplet-row"
-                role="listitem"
-                style={canFocus ? { cursor: "pointer" } : undefined}
-                title={canFocus ? "Click to zoom to multiplet" : undefined}
-                onClick={
-                  canFocus
-                    ? () => onFocusMultipletRegion?.(m.ppm_high, m.ppm_low)
-                    : undefined
-                }
-              >
-                <div className="multiplet-main">
-                  <span className="mono multiplet-id">{displayLabel}</span>
-                  <span className="mono">
-                    δ {m.ppm_center.toFixed(2)} ({m.multiplicity}
-                    {m.j_hz.length > 0 ? `, J=${m.j_hz.map((j) => j.toFixed(1)).join(",")}` : ""})
-                  </span>
-                </div>
-                <div className="multiplet-controls" onClick={(e) => e.stopPropagation()}>
-                  {isProton &&
-                    (calId === m.id ? (
-                      <form
-                        className="multiplet-cal-inline"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const v = Number(calVal);
-                          if (Number.isFinite(v) && v > 0) onCalibrateIntegral(m.id, v);
-                          setCalId(null);
-                        }}
-                      >
-                        <input
-                          autoFocus
-                          type="number"
-                          step="0.5"
-                          min="0.1"
-                          className="mono-input"
-                          style={{ width: 48, padding: "2px 4px" }}
-                          value={calVal}
-                          onChange={(e) => setCalVal(e.target.value)}
-                          onKeyDown={(e) => {
-                            e.stopPropagation();
-                            if (e.key === "Escape") setCalId(null);
-                          }}
-                        />
-                        <button type="submit" className="mini-link-btn">
-                          OK
+                <div key={m.id} role="listitem">
+                  <div
+                    className="multiplet-row"
+                    style={canFocus ? { cursor: "pointer" } : undefined}
+                    title={canFocus ? "Click to zoom to multiplet" : undefined}
+                    onClick={
+                      canFocus
+                        ? () => onFocusMultipletRegion?.(m.ppm_high, m.ppm_low)
+                        : undefined
+                    }
+                  >
+                    <div className="multiplet-main">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        aria-label={`Select ${displayLabel}`}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleMultipletSelected(m.id)}
+                      />
+                      <span className="mono multiplet-id">{displayLabel}</span>
+                      <span className="mono">
+                        δ {m.ppm_center.toFixed(2)} ({m.multiplicity}
+                        {m.j_hz.length > 0 ? `, J=${m.j_hz.map((j) => j.toFixed(1)).join(",")}` : ""})
+                      </span>
+                    </div>
+                    <div className="multiplet-controls" onClick={(e) => e.stopPropagation()}>
+                      {isProton &&
+                        (calId === m.id ? (
+                          <form
+                            className="multiplet-cal-inline"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const v = Number(calVal);
+                              if (Number.isFinite(v) && v > 0) onCalibrateIntegral(m.id, v);
+                              setCalId(null);
+                            }}
+                          >
+                            <input
+                              autoFocus
+                              type="number"
+                              step="0.5"
+                              min="0.1"
+                              className="mono-input"
+                              style={{ width: 48, padding: "2px 4px" }}
+                              value={calVal}
+                              onChange={(e) => setCalVal(e.target.value)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Escape") setCalId(null);
+                              }}
+                            />
+                            <button type="submit" className="mini-link-btn">
+                              OK
+                            </button>
+                          </form>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-link-btn mono"
+                            title="Click to calibrate integral H count"
+                            onClick={() => {
+                              setCalId(m.id);
+                              setCalVal(normH != null ? normH.toFixed(1) : "1.0");
+                            }}
+                          >
+                            {normH != null ? `${normH.toFixed(1)}H` : "-"}
+                          </button>
+                        ))}
+                      {onEditMultiplet && (
+                        <button
+                          type="button"
+                          className="mini-link-btn"
+                          title={`Edit ${displayLabel} multiplicity, J values, and label`}
+                          aria-label={`Edit ${displayLabel}`}
+                          onClick={() =>
+                            isEditing ? setEditingId(null) : startEditingMultiplet(m)
+                          }
+                        >
+                          {isEditing ? "Done" : "Edit"}
                         </button>
-                      </form>
-                    ) : (
+                      )}
+                      {onSplitMultiplet && (
+                        <button
+                          type="button"
+                          className="mini-link-btn"
+                          title={`Split ${displayLabel} at δ ${m.ppm_center.toFixed(2)} ppm`}
+                          aria-label={`Split ${displayLabel}`}
+                          onClick={() => onSplitMultiplet(m.id, m.ppm_center)}
+                        >
+                          Split
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="mini-link-btn mono"
-                        title="Click to calibrate integral H count"
-                        onClick={() => {
-                          setCalId(m.id);
-                          setCalVal(normH != null ? normH.toFixed(1) : "1.0");
-                        }}
+                        className="compound-action danger"
+                        aria-label={`Delete ${displayLabel}`}
+                        title="Delete multiplet"
+                        onClick={() => onDeleteMultiplet(m.id)}
                       >
-                        {normH != null ? `${normH.toFixed(1)}H` : "—"}
+                        ×
                       </button>
-                    ))}
-                  <button
-                    type="button"
-                    className="compound-action danger"
-                    aria-label={`Delete ${displayLabel}`}
-                    title="Delete multiplet"
-                    onClick={() => onDeleteMultiplet(m.id)}
-                  >
-                    ×
-                  </button>
+                    </div>
+                  </div>
+                  {isEditing && (
+                    <form
+                      className="bs-spec-multiplet-edit"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        commitMultipletEdit(m.id);
+                      }}
+                    >
+                      <div className="bs-spec-grid-2">
+                        <label className="bs-spec-field">
+                          <span className="bs-spec-label">Label</span>
+                          <input
+                            type="text"
+                            className="mono-input"
+                            style={{ padding: "3px 5px" }}
+                            value={editLabel}
+                            onChange={(e) => setEditLabel(e.target.value)}
+                            aria-label="Multiplet label"
+                          />
+                        </label>
+                        <label className="bs-spec-field">
+                          <span className="bs-spec-label">Multiplicity</span>
+                          <input
+                            type="text"
+                            className="mono-input"
+                            style={{ padding: "3px 5px" }}
+                            value={editMult}
+                            placeholder="dd, td, s, m"
+                            onChange={(e) => setEditMult(e.target.value)}
+                            aria-label="Multiplet multiplicity"
+                          />
+                        </label>
+                      </div>
+                      <label className="bs-spec-field">
+                        <span className="bs-spec-label">J (Hz) comma-separated</span>
+                        <input
+                          type="text"
+                          className="mono-input"
+                          style={{ padding: "3px 5px" }}
+                          value={editJText}
+                          placeholder="7.8, 1.6"
+                          onChange={(e) => setEditJText(e.target.value)}
+                          aria-label="Multiplet J couplings in Hz"
+                        />
+                      </label>
+                      <div className="inspector-row-actions">
+                        <button type="submit" className="primary-btn" style={{ flex: 1, padding: "4px 6px", fontSize: 10.5 }}>
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary-btn"
+                          style={{ padding: "4px 6px", fontSize: 10.5 }}
+                          onClick={() => setEditingId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
-              </div>
               );
             })}
           </div>
         )}
       </section>
 
-      <section className="inspector-section">
-        <div className="panel-section-title">Experimental &amp; Figure Export</div>
-        <div className="segmented-choice" role="radiogroup" aria-label="Experimental journal style">
-          {(
-            [
-              ["acs", "ACS"],
-              ["nature", "Nature"],
-              ["rsc", "RSC"],
-            ] as const
-          ).map(([id, lbl]) => (
-            <button
-              key={id}
-              type="button"
-              role="radio"
-              aria-checked={expStyle === id}
-              className={`choice-btn ${expStyle === id ? "is-active" : ""}`}
-              onClick={() => setExpStyle(id)}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
+      {/* Trace Impurities (Fulmer 2010) */}
+      <section className="inspector-section" aria-label="Trace impurities Fulmer">
         <button
           type="button"
-          className="secondary-btn wide"
-          style={{ marginTop: 6 }}
-          onClick={() => onCopyExperimental(expStyle)}
+          className="bs-spec-accordion-btn"
+          aria-expanded={impuritiesOpen}
+          onClick={() => setImpuritiesOpen((prev) => !prev)}
         >
-          Copy Experimental ({expStyle.toUpperCase()})
+          <span className="panel-section-title">
+            Trace Impurities (Fulmer){impurityList.length > 0 ? ` (${impurityList.length})` : ""}
+          </span>
+          <span className="bs-spec-caret">{impuritiesOpen ? "▾" : "▸"}</span>
         </button>
 
-        <div className="inset-row" style={{ marginTop: 8 }}>
-          <span className="panel-subtitle">Zoom inset (optional ppm)</span>
-          <div className="inset-inputs">
-            <input
-              type="number"
-              step="0.1"
-              className="mono-input"
-              value={insetHigh}
-              onChange={(e) => setInsetHigh(e.target.value)}
-              placeholder="8.5"
-              aria-label="Inset high ppm"
-            />
-            <span className="muted">–</span>
-            <input
-              type="number"
-              step="0.1"
-              className="mono-input"
-              value={insetLow}
-              onChange={(e) => setInsetLow(e.target.value)}
-              placeholder="6.8"
-              aria-label="Inset low ppm"
-            />
+        {impuritiesOpen && (
+          <div className="bs-spec-subcard" style={{ marginTop: 7 }}>
+            <div className="bs-spec-row">
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ flex: 1, fontSize: 10.5, padding: "4px 7px" }}
+                disabled={!onDetectImpurities}
+                onClick={() => onDetectImpurities?.()}
+              >
+                Scan {state.solventName || "Solvent"}
+              </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={effectiveShowBadges}
+                className={`bs-spec-toggle-btn ${effectiveShowBadges ? "is-active" : ""}`}
+                onClick={() => {
+                  const next = !effectiveShowBadges;
+                  setLocalShowImpurityBadges(next);
+                  onToggleImpurityBadges?.(next);
+                }}
+              >
+                {effectiveShowBadges ? "Badges: ON" : "Badges: OFF"}
+              </button>
+            </div>
+
+            <label className="inspector-checkbox">
+              <input
+                type="checkbox"
+                checked={effectiveExcludeImpurities}
+                onChange={(e) => {
+                  setLocalExcludeImpurities(e.target.checked);
+                  onToggleExcludeImpurities?.(e.target.checked);
+                }}
+              />
+              <span>Exclude from Integration</span>
+            </label>
+
+            {impurityList.length === 0 ? (
+              <p className="panel-hint" style={{ margin: 0 }}>
+                No trace solvents or greases detected yet (EtOAc, DCM, H₂O, Silicone grease, THF, Et₂O, etc.).
+              </p>
+            ) : (
+              <div className="bs-spec-impurity-list" role="list" aria-label="Detected trace impurities">
+                {impurityList.map((imp) => {
+                  const tone = confidenceTone(imp.confidence);
+                  const shifts =
+                    imp.shifts_ppm ??
+                    imp.matched_peaks?.map((p) => p.observed_ppm) ??
+                    [];
+                  return (
+                    <div key={`${imp.short_name}-${imp.compound}`} className="bs-spec-item-row" role="listitem">
+                      <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                          <strong style={{ fontSize: 11 }}>{imp.short_name}</strong>
+                          <span className={`bs-spec-badge ${tone.cls}`}>
+                            {tone.label} {Math.round(imp.confidence * 100)}%
+                          </span>
+                          {imp.multi_signal_confirmed && (
+                            <span className="bs-spec-badge is-pos" title="Multi-signal Fulmer confirmation">
+                              {imp.matched_signal_count}/{imp.expected_signal_count}
+                            </span>
+                          )}
+                        </div>
+                        {shifts.length > 0 && (
+                          <span className="mono muted" style={{ fontSize: 9.5 }}>
+                            δ {shifts.map((s) => s.toFixed(2)).join(", ")} ppm
+                          </span>
+                        )}
+                      </div>
+                      {onToggleImpurityExclude && (
+                        <input
+                          type="checkbox"
+                          checked={imp.excluded ?? effectiveExcludeImpurities}
+                          aria-label={`Exclude ${imp.short_name} from integration`}
+                          title="Exclude from integration"
+                          onChange={(e) => onToggleImpurityExclude(imp.short_name, e.target.checked)}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-          <label className="inspector-checkbox">
-            <input
-              type="checkbox"
-              checked={exportTransparent}
-              onChange={(e) => setExportTransparent(e.target.checked)}
-            />
-            <span>Transparent background</span>
-          </label>
+        )}
+      </section>
+
+      {/* Line-Shape Deconvolution (1D mode only) */}
+      {!is2DMode && (
+      <section className="inspector-section" aria-label="Line-shape deconvolution">
+        <button
+          type="button"
+          className="bs-spec-accordion-btn"
+          aria-expanded={deconvOpen}
+          onClick={() => setDeconvOpen((prev) => !prev)}
+        >
+          <span className="panel-section-title">
+            Line-Shape Deconvolution{deconvResult ? ` (${deconvResult.components.length})` : ""}
+          </span>
+          <span className="bs-spec-caret">{deconvOpen ? "▾" : "▸"}</span>
+        </button>
+
+        {deconvOpen && (
+          <div className="bs-spec-subcard" style={{ marginTop: 7 }}>
+            <div className="segmented-choice" role="radiogroup" aria-label="Deconvolution line shape model">
+              {DECONV_MODELS.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={deconvModel === m.id}
+                  className={`choice-btn ${deconvModel === m.id ? "is-active" : ""}`}
+                  style={{ fontSize: 10, padding: "3px 4px" }}
+                  onClick={() => setDeconvModel(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              className="primary-btn wide"
+              disabled={!onRunDeconvolution || deconvBusy}
+              onClick={() =>
+                void onRunDeconvolution?.({
+                  model: deconvModel,
+                  ppmHigh: Math.max(state.ppmLeft, state.ppmRight),
+                  ppmLow: Math.min(state.ppmLeft, state.ppmRight),
+                })
+              }
+            >
+              {deconvBusy ? "Fitting…" : "Deconvolve Visible Region"}
+            </button>
+
+            {deconvResult && (
+              <>
+                <div className="bs-spec-row">
+                  <span className="mono" style={{ fontSize: 10.5 }}>
+                    <strong>{deconvResult.components.length}</strong> peaks
+                  </span>
+                  <span className="mono" style={{ fontSize: 10.5 }}>
+                    R² = <strong>{deconvResult.r_squared.toFixed(4)}</strong>
+                  </span>
+                  {deconvResult.converged !== undefined && (
+                    <span className={`bs-spec-badge ${deconvResult.converged ? "is-high" : "is-med"}`}>
+                      {deconvResult.converged ? "Converged" : "Max iter"}
+                    </span>
+                  )}
+                </div>
+                <div className="bs-spec-deconv-list" role="list" aria-label="Deconvolved components">
+                  {deconvResult.components.map((c, idx) => (
+                    <div key={`${c.center_ppm}-${idx}`} className="bs-spec-item-row" role="listitem">
+                      <span className="mono">
+                        #{idx + 1} δ {c.center_ppm.toFixed(3)}
+                      </span>
+                      <span className="mono muted" style={{ fontSize: 9.5 }}>
+                        {c.fwhm_hz && c.fwhm_hz > 0
+                          ? `${c.fwhm_hz.toFixed(1)} Hz`
+                          : `${(c.fwhm_ppm * 1000).toFixed(1)} mppm`}
+                      </span>
+                      <span className="mono" title={`Analytical area: ${c.analytical_area.toPrecision(4)}`}>
+                        {c.relative_area_pct.toFixed(1)}% ({c.analytical_area.toPrecision(3)})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </section>
+      )}
+
+      {/* qNMR Purity Calculator Accordion (1D mode only) */}
+      {!is2DMode && (
+      <section className="inspector-section" aria-label="qNMR purity calculator">
+        <button
+          type="button"
+          className="bs-spec-accordion-btn"
+          aria-expanded={qnmrOpen}
+          onClick={() => setQnmrOpen((prev) => !prev)}
+        >
+          <span className="panel-section-title">qNMR Purity</span>
+          <span className="bs-spec-caret">{qnmrOpen ? "▾" : "▸"}</span>
+        </button>
+
+        {qnmrOpen && (
+          <div className="bs-spec-subcard" style={{ marginTop: 7 }}>
+            <label className="bs-spec-field">
+              <span className="bs-spec-label">Internal Standard</span>
+              <select
+                className="solvent-select"
+                aria-label="qNMR internal standard preset"
+                value={qnmrPresetId}
+                onChange={(e) => handleSelectQnmrPreset(e.target.value)}
+              >
+                {QNMR_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <span className="muted" style={{ fontSize: 9.5 }}>
+                {activePreset.hintPpm}
+              </span>
+            </label>
+
+            <div className="bs-spec-grid-2">
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Std Mass (mg)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  className="mono-input"
+                  value={stdMassMg}
+                  onChange={(e) => {
+                    setStdMassMg(e.target.value);
+                    markQnmrDirty();
+                  }}
+                />
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Std MW (g/mol)</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="mono-input"
+                  value={stdMw}
+                  onChange={(e) => {
+                    setStdMw(e.target.value);
+                    markQnmrDirty();
+                  }}
+                />
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Std Purity (%)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="100"
+                  className="mono-input"
+                  value={stdPurityPct}
+                  onChange={(e) => {
+                    setStdPurityPct(e.target.value);
+                    markQnmrDirty();
+                  }}
+                />
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Std H / Area</span>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    className="mono-input"
+                    aria-label="Standard protons"
+                    value={stdProtons}
+                    onChange={(e) => {
+                      setStdProtons(e.target.value);
+                      markQnmrDirty();
+                    }}
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    className="mono-input"
+                    aria-label="Standard integral"
+                    value={stdIntegral}
+                    onChange={(e) => {
+                      setStdIntegral(e.target.value);
+                      markQnmrDirty();
+                    }}
+                  />
+                </div>
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Sample Mass (mg)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  className="mono-input"
+                  value={sampleMassMg}
+                  onChange={(e) => {
+                    setSampleMassMg(e.target.value);
+                    markQnmrDirty();
+                  }}
+                />
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Sample MW</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="mono-input"
+                  value={sampleMw}
+                  onChange={(e) => {
+                    setSampleMw(e.target.value);
+                    markQnmrDirty();
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="bs-spec-grid-2">
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Sample H</span>
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  className="mono-input"
+                  value={sampleProtons}
+                  onChange={(e) => {
+                    setSampleProtons(e.target.value);
+                    markQnmrDirty();
+                  }}
+                />
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">Sample Integral</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  className="mono-input"
+                  value={sampleIntegral}
+                  onChange={(e) => {
+                    setSampleIntegral(e.target.value);
+                    markQnmrDirty();
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="bs-spec-qnmr-readout" role="status">
+              <span className="bs-spec-label">Purity (w/w)</span>
+              <span className="bs-spec-qnmr-pct">
+                {displayedQnmrPct !== null ? `${displayedQnmrPct.toFixed(2)}%` : "N/A"}
+              </span>
+            </div>
+
+            {!qnmrResultDirty && qnmrResult?.rsd_pct != null && (
+              <div className="bs-spec-row" style={{ fontSize: 10 }}>
+                <span className="muted">RSD across signals</span>
+                <span className="mono">{qnmrResult.rsd_pct.toFixed(2)}%</span>
+              </div>
+            )}
+
+            {!qnmrResultDirty && qnmrResult?.warnings && qnmrResult.warnings.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                {qnmrResult.warnings.map((w, i) => (
+                  <span key={i} className="bs-spec-badge is-med" style={{ whiteSpace: "normal" }}>
+                    {formatQnmrWarning(w)}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {onComputeQnmr && (
+              <button
+                type="button"
+                className="primary-btn wide"
+                disabled={localQnmrEstimate === null}
+                onClick={() => void handleRunQnmr()}
+              >
+                Compute qNMR Purity
+              </button>
+            )}
+          </div>
+        )}
+      </section>
+      )}
+
+      {/* Experimental & Figure Export */}
+      <section className="inspector-section">
+        <div className="panel-section-title">
+          {is2DMode ? "2D Figure Export" : "Experimental & Figure Export"}
         </div>
+        {!is2DMode && (
+          <>
+            <div className="segmented-choice" role="radiogroup" aria-label="Experimental journal style">
+              {(
+                [
+                  ["acs", "ACS"],
+                  ["nature", "Nature"],
+                  ["rsc", "RSC"],
+                ] as const
+              ).map(([id, lbl]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="radio"
+                  aria-checked={expStyle === id}
+                  className={`choice-btn ${expStyle === id ? "is-active" : ""}`}
+                  onClick={() => setExpStyle(id)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="secondary-btn wide"
+              style={{ marginTop: 6 }}
+              onClick={() => onCopyExperimental(expStyle)}
+            >
+              Copy Experimental ({expStyle.toUpperCase()})
+            </button>
+
+            <div className="inset-row" style={{ marginTop: 8 }}>
+              <span className="panel-subtitle">Zoom inset (optional ppm)</span>
+              <div className="inset-inputs">
+                <input
+                  type="number"
+                  step="0.1"
+                  className="mono-input"
+                  value={insetHigh}
+                  onChange={(e) => setInsetHigh(e.target.value)}
+                  placeholder="8.5"
+                  aria-label="Inset high ppm"
+                />
+                <span className="muted">–</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  className="mono-input"
+                  value={insetLow}
+                  onChange={(e) => setInsetLow(e.target.value)}
+                  placeholder="6.8"
+                  aria-label="Inset low ppm"
+                />
+              </div>
+              <label className="inspector-checkbox">
+                <input
+                  type="checkbox"
+                  checked={exportTransparent}
+                  onChange={(e) => setExportTransparent(e.target.checked)}
+                />
+                <span>Transparent background</span>
+              </label>
+            </div>
+          </>
+        )}
         <div className="inspector-row-actions" style={{ marginTop: 6 }}>
           <button
             type="button"
             className="secondary-btn"
             style={{ flex: 1 }}
-            onClick={() =>
-              onExportFigure({
-                format: "svg",
-                path: null,
-                transparentBg: exportTransparent,
-                ...parsedInset(),
-              })
-            }
+            onClick={() => {
+              if (is2DMode && onExport2DFigure) {
+                onExport2DFigure("svg");
+              } else {
+                onExportFigure({
+                  format: "svg",
+                  path: null,
+                  transparentBg: exportTransparent,
+                  ...parsedInset(),
+                });
+              }
+            }}
           >
-            Export SVG
+            {is2DMode ? "Export 2D SVG" : "Export SVG"}
           </button>
           <button
             type="button"
             className="secondary-btn"
             style={{ flex: 1 }}
-            onClick={() =>
-              onExportFigure({
-                format: "pdf",
-                path: null,
-                transparentBg: exportTransparent,
-                ...parsedInset(),
-              })
-            }
+            onClick={() => {
+              if (is2DMode && onExport2DFigure) {
+                onExport2DFigure("pdf");
+              } else {
+                onExportFigure({
+                  format: "pdf",
+                  path: null,
+                  transparentBg: exportTransparent,
+                  ...parsedInset(),
+                });
+              }
+            }}
           >
-            Export PDF
+            {is2DMode ? "Export 2D PDF" : "Export PDF"}
           </button>
         </div>
       </section>
 
+      {/* Non-Destructive Recipe Stack (1D mode only) */}
+      {!is2DMode && (
       <section className="inspector-section">
         <div className="panel-section-title">Non-Destructive Recipe Stack</div>
         <ol className="recipe-stack">
@@ -460,7 +2297,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               <span className="recipe-tag">f64 rustfft</span>
             </div>
             <div className="recipe-step-detail">
-              {state.pulprog} · EM {state.lbHz.toFixed(2)} Hz · {state.zfFactor}× ZF · BLAKE3 DAG
+              {state.pulprog} · {effectiveWindow} {state.lbHz.toFixed(2)} Hz · {state.zfFactor}× ZF · BLAKE3 DAG
             </div>
           </li>
 
@@ -472,7 +2309,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               </button>
             </div>
             <div className="recipe-step-detail mono">
-              {state.autoPhaseMethod} · PH0 {state.ph0Deg.toFixed(1)}° · PH1 {state.ph1Deg.toFixed(1)}°
+              {state.autoPhaseMethod} · PH0 {state.ph0Deg.toFixed(1)}° · PH1 {state.ph1Deg.toFixed(1)}° · piv {state.pivotPpm.toFixed(2)}
             </div>
           </li>
 
@@ -485,13 +2322,15 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                   checked={state.arplsEnabled}
                   onChange={(e) => onToggleBaseline(e.target.checked)}
                 />
-                <span>arPLS</span>
+                <span>{effectiveBaselineMode === "spline_knots" ? "Spline" : "arPLS"}</span>
               </label>
             </div>
             <div className="recipe-step-detail mono">
-              {state.arplsEnabled
-                ? `arPLS · λ = 10^${state.arplsLog10Lambda.toFixed(1)} (pentadiagonal)`
-                : "Bypassed (raw baseline visible)"}
+              {effectiveBaselineMode === "spline_knots"
+                ? `Spline knots (${effectiveSplineKnots.length} anchors)`
+                : state.arplsEnabled
+                  ? `arPLS · λ = 10^${state.arplsLog10Lambda.toFixed(1)} (pentadiagonal)`
+                  : "Bypassed (raw baseline visible)"}
             </div>
           </li>
 
@@ -512,16 +2351,22 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
           </li>
         </ol>
       </section>
+      )}
 
+      {/* Tier-2 Binary Stream */}
       <section className="inspector-section">
         <div className="panel-section-title">Tier-2 Binary Stream</div>
         <dl className="prop-grid">
           <dt>Wire Format</dt>
-          <dd className="mono">NMR1 (raw ArrayBuffer)</dd>
-          <dt>Window</dt>
-          <dd className="mono">
-            {state.ppmLeft.toFixed(2)} → {state.ppmRight.toFixed(2)} ppm
-          </dd>
+          <dd className="mono">{is2DMode ? "NMR2 (2D contours)" : "NMR1 (raw ArrayBuffer)"}</dd>
+          {!is2DMode && (
+            <>
+              <dt>Window</dt>
+              <dd className="mono">
+                {state.ppmLeft.toFixed(2)} → {state.ppmRight.toFixed(2)} ppm
+              </dd>
+            </>
+          )}
           <dt>Frame Size</dt>
           <dd className="mono">{(spectraBytes / 1024).toFixed(1)} KB</dd>
           <dt>Rust Frame Time</dt>

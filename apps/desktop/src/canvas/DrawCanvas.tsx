@@ -105,6 +105,16 @@ export interface DrawCanvasHandle {
   focusWarning(warning: StructureWarningDto): void;
 }
 
+export type CorrelationArcKind = "COSY" | "HMBC" | "NOESY" | "ROESY" | "HSQC";
+
+export interface CorrelationArc {
+  readonly fromAtomId: number;
+  readonly toAtomId: number;
+  readonly kind: CorrelationArcKind;
+  readonly label?: string;
+  readonly color?: string;
+}
+
 export interface DrawCanvasProps {
   readonly scene: DecodedDisplayScene | null;
   readonly activeStyleId: StyleSheetId;
@@ -148,6 +158,14 @@ export interface DrawCanvasProps {
   readonly predictedShiftLabels?: ReadonlyMap<string, string>;
   readonly showPredictedShiftBadges?: boolean;
   readonly highlightedPredictedAtomId?: string | null;
+  /** Optional 2D NMR correlation arcs (COSY / HMBC / NOESY / ROESY / HSQC) rendered as publication arrows. */
+  readonly correlationArcs?: readonly CorrelationArc[];
+  /** Optional toggle controlling CIP stereochemical status-hint readouts alongside compiler-rendered badges. */
+  readonly showCipLabels?: boolean;
+  /** Optional toggle controlling atom-number status-hint readouts alongside compiler-rendered badges. */
+  readonly showAtomNumbers?: boolean;
+  /** Enables curved-arrow mechanism snap rings for lone pairs, bonds, and atoms (default `true`). */
+  readonly enableMechanismSnap?: boolean;
 }
 
 interface Camera {
@@ -253,6 +271,20 @@ interface ContextMenuState {
   readonly label?: string;
 }
 
+interface MechanismSnapTarget {
+  readonly key: string;
+  readonly kind: "lone_pair" | "radical" | "bond" | "atom";
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly centerX: number;
+  readonly centerY: number;
+  readonly badge: string;
+  readonly shortTag: string;
+  readonly lonePairs: number;
+  readonly radicalElectrons: number;
+}
+
 interface Press {
   mode: PressMode;
   pointerId: number;
@@ -277,6 +309,8 @@ interface Press {
   targets: LayoutUnit[];
   guides: AlignGuide[];
   handle?: HandleDragKind;
+  mechStartSnap?: MechanismSnapTarget | null;
+  mechEndSnap?: MechanismSnapTarget | null;
 }
 
 interface PreviewState {
@@ -589,26 +623,383 @@ function resolveWarningDisplayPoint(
   return { x: w.x_pt, y: w.y_pt };
 }
 
+interface SceneAtomExtended {
+  readonly cip?: string | null;
+  readonly atom_number?: string | number | null;
+  readonly atomNumber?: string | number | null;
+  readonly formal_charge?: number | null;
+  readonly implicit_h?: number | null;
+  readonly explicit_h?: number | null;
+}
+
+interface SceneBondExtended {
+  readonly cip?: string | null;
+}
+
+function formatCipBadge(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("(") && trimmed.endsWith(")")) return trimmed;
+  return `(${trimmed})`;
+}
+
+function formatAtomNumber(raw: string | number | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readAtomCipAndNumber(
+  atomId: string,
+  sceneJson: SceneJson | null,
+): { readonly symbol: string; readonly cip: string | null; readonly atomNumber: string | null } {
+  const atom = sceneJson?.atoms?.find((a) => a.id === atomId);
+  const ext = atom as (typeof atom & SceneAtomExtended) | undefined;
+  const symbol = atom?.label_override || atom?.element || "C";
+  const cip = formatCipBadge(ext?.cip);
+  const atomNumber = formatAtomNumber(ext?.atom_number ?? ext?.atomNumber);
+  return { symbol, cip, atomNumber };
+}
+
+function readBondCip(bondId: string, sceneJson: SceneJson | null): string | null {
+  const bond = sceneJson?.bonds?.find((b) => b.id === bondId);
+  const ext = bond as (typeof bond & SceneBondExtended) | undefined;
+  return formatCipBadge(ext?.cip);
+}
+
+function resolveCorrelationAtom(
+  numericId: number,
+  cache: ReadOnlyHitCache,
+  _sceneJson: SceneJson | null,
+): DecodedHitEntry | undefined {
+  if (!Number.isFinite(numericId)) return undefined;
+  const byPrefixed = cache.atom(`a_${numericId}`);
+  if (byPrefixed) return byPrefixed;
+  const byBare = cache.atom(String(numericId));
+  if (byBare) return byBare;
+  return undefined;
+}
+
+const CORRELATION_ARC_DEFAULTS: Record<
+  CorrelationArcKind,
+  { readonly color: string; readonly lineWidth: number; readonly dashed: boolean; readonly heads: "none" | "end" | "both" }
+> = {
+  HMBC: { color: "#0072B2", lineWidth: 1.75, dashed: false, heads: "end" },
+  COSY: { color: "#D55E00", lineWidth: 2.75, dashed: false, heads: "none" },
+  NOESY: { color: "#009E73", lineWidth: 1.75, dashed: true, heads: "both" },
+  ROESY: { color: "#009E73", lineWidth: 1.75, dashed: true, heads: "both" },
+  HSQC: { color: "#CC79A7", lineWidth: 1.65, dashed: true, heads: "end" },
+};
+
+function drawPublicationArrowhead(
+  ctx: CanvasRenderingContext2D,
+  tipX: number,
+  tipY: number,
+  angleRad: number,
+  lengthPx = 8.5,
+  halfWidthPx = 3.4,
+): void {
+  const cos = Math.cos(angleRad);
+  const sin = Math.sin(angleRad);
+  const bx = tipX - cos * lengthPx;
+  const by = tipY - sin * lengthPx;
+  const nx = -sin * halfWidthPx;
+  const ny = cos * halfWidthPx;
+  const notchX = tipX - cos * (lengthPx * 0.78);
+  const notchY = tipY - sin * (lengthPx * 0.78);
+  ctx.beginPath();
+  ctx.moveTo(tipX, tipY);
+  ctx.lineTo(bx + nx, by + ny);
+  ctx.lineTo(notchX, notchY);
+  ctx.lineTo(bx - nx, by - ny);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function mainGroupValenceElectrons(element: string): number | null {
+  switch (element) {
+    case "H":
+    case "D":
+    case "T":
+    case "Li":
+    case "Na":
+    case "K":
+      return 1;
+    case "Be":
+    case "Mg":
+    case "Ca":
+      return 2;
+    case "B":
+    case "Al":
+      return 3;
+    case "C":
+    case "Si":
+    case "Ge":
+      return 4;
+    case "N":
+    case "P":
+    case "As":
+      return 5;
+    case "O":
+    case "S":
+    case "Se":
+      return 6;
+    case "F":
+    case "Cl":
+    case "Br":
+    case "I":
+      return 7;
+    default:
+      return null;
+  }
+}
+
+function bondOrderNumeric(order?: string): number {
+  switch ((order ?? "single").toLowerCase()) {
+    case "double":
+      return 2;
+    case "triple":
+      return 3;
+    case "quadruple":
+      return 4;
+    case "aromatic":
+      return 1.5;
+    default:
+      return 1;
+  }
+}
+
+function inferredImplicitHydrogens(element: string, bondOrderSum: number, formalCharge: number, radicals: number): number {
+  const used = Math.ceil(bondOrderSum) + radicals;
+  switch (element) {
+    case "C":
+    case "Si":
+      return Math.max(0, Math.max(0, 4 - Math.abs(formalCharge)) - used);
+    case "B":
+      return Math.max(0, Math.max(0, 3 - formalCharge) - used);
+    case "N":
+      return Math.max(0, Math.max(0, 3 + formalCharge) - used);
+    case "P": {
+      const allowed = formalCharge === 0 ? [3, 5] : formalCharge === 1 ? [4] : formalCharge === -1 ? [2] : [];
+      const target = allowed.find((v) => v >= used);
+      return target !== undefined ? target - used : 0;
+    }
+    case "O":
+      return Math.max(0, Math.max(0, 2 + formalCharge) - used);
+    case "S":
+    case "Se": {
+      const allowed = formalCharge === 0 ? [2, 4, 6] : formalCharge === 1 ? [3, 5] : formalCharge === -1 ? [1] : [];
+      const target = allowed.find((v) => v >= used);
+      return target !== undefined ? target - used : 0;
+    }
+    case "F":
+    case "Cl":
+    case "Br":
+    case "I":
+      return formalCharge === 0 ? Math.max(0, 1 - used) : formalCharge === 1 ? Math.max(0, 2 - used) : 0;
+    default:
+      return 0;
+  }
+}
+
+function inferAtomElectrons(
+  atomId: string,
+  sceneJson: SceneJson | null,
+  cache: ReadOnlyHitCache,
+): { readonly element: string; readonly lonePairs: number; readonly radicalElectrons: number } {
+  const atom = sceneJson?.atoms?.find((a) => a.id === atomId);
+  const ext = atom as (typeof atom & SceneAtomExtended) | undefined;
+  const element = (atom?.element || "C").trim();
+  const radicalElectrons = atom?.radical_electrons ?? 0;
+  const formalCharge = ext?.formal_charge ?? 0;
+  const valence = mainGroupValenceElectrons(element);
+  if (valence === null) {
+    return { element, lonePairs: 0, radicalElectrons };
+  }
+
+  let bondOrderSum = 0;
+  if (sceneJson?.bonds) {
+    for (let i = 0; i < sceneJson.bonds.length; i++) {
+      const b = sceneJson.bonds[i]!;
+      if (b.begin === atomId || b.end === atomId) {
+        bondOrderSum += bondOrderNumeric(b.order);
+      }
+    }
+  } else {
+    for (const b of cache.allBonds()) {
+      if (b.a === atomId || b.b === atomId) bondOrderSum += 1;
+    }
+  }
+
+  const explicitH = ext?.explicit_h ?? 0;
+  const implicitH = ext?.implicit_h ?? 0;
+  const attachedH =
+    explicitH > 0 || implicitH > 0
+      ? explicitH + implicitH
+      : inferredImplicitHydrogens(element, bondOrderSum, formalCharge, radicalElectrons);
+  const nonBonding = valence - formalCharge - Math.round(bondOrderSum) - attachedH - radicalElectrons;
+  const lonePairs = Math.max(0, Math.floor(nonBonding / 2));
+  return { element, lonePairs, radicalElectrons };
+}
+
+function findMechanismSnapTargets(
+  worldX: number,
+  worldY: number,
+  role: "source" | "sink",
+  excludeKey: string | null,
+  isFishhook: boolean,
+  cache: ReadOnlyHitCache,
+  sceneJson: SceneJson | null,
+  outwardVectors: ReadonlyMap<string, { readonly ux: number; readonly uy: number }>,
+  snapRadiusPt = 7.8,
+  nearbyRadiusPt = 34,
+): { readonly active: MechanismSnapTarget | null; readonly nearby: readonly MechanismSnapTarget[] } {
+  const nearby: MechanismSnapTarget[] = [];
+  let active: MechanismSnapTarget | null = null;
+  let bestScore = Infinity;
+
+  const bondOrderMap = new Map<string, string>();
+  if (sceneJson?.bonds) {
+    for (let i = 0; i < sceneJson.bonds.length; i++) {
+      const b = sceneJson.bonds[i]!;
+      bondOrderMap.set(b.id, b.order);
+    }
+  }
+
+  // Atoms & atom lone-pair / radical sites
+  for (const a of cache.allAtoms()) {
+    const dCenter = Math.hypot(worldX - a.anchorX, worldY - a.anchorY);
+    if (dCenter > nearbyRadiusPt) continue;
+    const info = inferAtomElectrons(a.id, sceneJson, cache);
+    const dir = outwardVectors.get(a.id) ?? { ux: 0.7071, uy: -0.7071 };
+
+    let kind: MechanismSnapTarget["kind"] = "atom";
+    let anchorX = a.anchorX;
+    let anchorY = a.anchorY;
+    let badge = `${info.element} atom`;
+    let shortTag = info.element;
+
+    if (role === "source") {
+      if (info.radicalElectrons > 0 && (isFishhook || info.lonePairs === 0)) {
+        kind = "radical";
+        anchorX = a.anchorX + dir.ux * 2.4;
+        anchorY = a.anchorY + dir.uy * 2.4;
+        badge = `Rad · ${info.element}`;
+        shortTag = "Rad";
+      } else if (info.lonePairs > 0) {
+        kind = "lone_pair";
+        anchorX = a.anchorX + dir.ux * 2.6;
+        anchorY = a.anchorY + dir.uy * 2.6;
+        badge = `LP · ${info.element}`;
+        shortTag = "LP";
+      }
+    }
+
+    const key = `atom:${a.id}`;
+    if (key === excludeKey) continue;
+
+    const target: MechanismSnapTarget = {
+      key,
+      kind,
+      id: a.id,
+      x: anchorX,
+      y: anchorY,
+      centerX: a.anchorX,
+      centerY: a.anchorY,
+      badge,
+      shortTag,
+      lonePairs: info.lonePairs,
+      radicalElectrons: info.radicalElectrons,
+    };
+
+    // Only clutter nearby preview rings with strong electron sources when role === "source"
+    if (role === "sink" || kind === "lone_pair" || kind === "radical" || dCenter <= snapRadiusPt * 1.4) {
+      nearby.push(target);
+    }
+
+    const dSnap = Math.min(dCenter, Math.hypot(worldX - anchorX, worldY - anchorY));
+    if (dSnap <= snapRadiusPt) {
+      // Slight preference for lone pairs / radicals as electron sources
+      const bias = role === "source" && (kind === "lone_pair" || kind === "radical") ? -0.9 : 0;
+      const score = dSnap + bias;
+      if (score < bestScore) {
+        bestScore = score;
+        active = target;
+      }
+    }
+  }
+
+  // Covalent bonds (midpoint targets)
+  for (const b of cache.allBonds()) {
+    const mx = 0.5 * (b.x1 + b.x2);
+    const my = 0.5 * (b.y1 + b.y2);
+    const dMid = Math.hypot(worldX - mx, worldY - my);
+    if (dMid > nearbyRadiusPt) continue;
+    const key = `bond:${b.id}`;
+    if (key === excludeKey) continue;
+    const rawOrder = (bondOrderMap.get(b.id) ?? "single").toLowerCase();
+    const isPi = rawOrder === "double" || rawOrder === "triple" || rawOrder === "aromatic";
+
+    const target: MechanismSnapTarget = {
+      key,
+      kind: "bond",
+      id: b.id,
+      x: mx,
+      y: my,
+      centerX: mx,
+      centerY: my,
+      badge: isPi ? "π bond" : "Bond",
+      shortTag: isPi ? "π" : "Bond",
+      lonePairs: 0,
+      radicalElectrons: 0,
+    };
+    nearby.push(target);
+
+    if (dMid <= snapRadiusPt) {
+      const bias = role === "source" && isPi ? -0.5 : 0;
+      const score = dMid + bias;
+      if (score < bestScore) {
+        bestScore = score;
+        active = target;
+      }
+    }
+  }
+
+  return { active, nearby };
+}
+
 /** Human-readable chemistry description for StatusBar & delayed hover chip (never raw internal IDs). */
 function describeHoverEntry(
   hit: DecodedHitEntry | null,
   sceneJson: SceneJson | null,
+  cache?: ReadOnlyHitCache,
+  opts?: { readonly showCip?: boolean; readonly showAtomNumbers?: boolean },
 ): { status: string | null; chip: string | null } {
   if (!hit) return { status: null, chip: null };
+  const includeCip = opts?.showCip !== false;
+  const includeNum = opts?.showAtomNumbers !== false;
   if (hit.kind === "atom" || hit.kind === "superatom") {
-    const atom = sceneJson?.atoms?.find((a) => a.id === hit.id);
-    const sym = atom?.label_override || atom?.element || "C";
+    const resolvedId = cache ? cache.atomIdFor(hit.id) : hit.id;
+    const info = readAtomCipAndNumber(resolvedId, sceneJson);
+    const parts = [info.symbol];
+    if (includeNum && info.atomNumber) parts.push(`#${info.atomNumber}`);
+    if (includeCip && info.cip) parts.push(info.cip);
+    const head = parts.join(" ");
     return {
-      status: `${sym} · press N S F Cl Br · 3–6 ring · ↩ label`,
-      chip: `${sym} · N O S F · 3–6 · ↩`,
+      status: `${head} · press N S F Cl Br · 3–6 ring · ↩ label`,
+      chip: `${head} · N O S F · 3–6 · ↩`,
     };
   }
   if (hit.kind === "bond") {
     const bond = sceneJson?.bonds?.find((b) => b.id === hit.id);
     const ord = bond?.order ? bond.order.charAt(0).toUpperCase() + bond.order.slice(1) : "Single";
+    const bondCip = includeCip ? readBondCip(hit.id, sceneJson) : null;
+    const head = bondCip ? `${ord} bond ${bondCip}` : `${ord} bond`;
+    const chipHead = bondCip ? `${ord} ${bondCip}` : ord;
     return {
-      status: `${ord} bond · 1/2/3 · W/H wedge · a/z fuse`,
-      chip: `${ord} · 1/2/3 · W/H · a`,
+      status: `${head} · 1/2/3 · W/H wedge · a/z fuse`,
+      chip: `${chipHead} · 1/2/3 · W/H · a`,
     };
   }
   if (hit.kind === "arrow") {
@@ -665,6 +1056,10 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     predictedShiftLabels,
     showPredictedShiftBadges = false,
     highlightedPredictedAtomId = null,
+    correlationArcs,
+    showCipLabels,
+    showAtomNumbers,
+    enableMechanismSnap = true,
   },
   ref,
 ) {
@@ -713,6 +1108,14 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   showPredictedShiftBadgesRef.current = showPredictedShiftBadges;
   const highlightedPredictedAtomIdRef = useRef<string | null>(highlightedPredictedAtomId);
   highlightedPredictedAtomIdRef.current = highlightedPredictedAtomId;
+  const correlationArcsRef = useRef<readonly CorrelationArc[] | undefined>(correlationArcs);
+  correlationArcsRef.current = correlationArcs;
+  const showCipLabelsRef = useRef<boolean | undefined>(showCipLabels);
+  showCipLabelsRef.current = showCipLabels;
+  const showAtomNumbersRef = useRef<boolean | undefined>(showAtomNumbers);
+  showAtomNumbersRef.current = showAtomNumbers;
+  const enableMechanismSnapRef = useRef<boolean>(enableMechanismSnap);
+  enableMechanismSnapRef.current = enableMechanismSnap;
   const atomOutwardVectorsRef = useRef<Map<string, { readonly ux: number; readonly uy: number }>>(new Map());
 
   const cameraRef = useRef<Camera>({ cx: 22, cy: 0, pxPerPt: BASE_PX_PER_PT });
@@ -721,7 +1124,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const lastWorldRef = useRef<{ x: number; y: number } | null>(null);
   const pressRef = useRef<Press | null>(null);
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const activePenIdRef = useRef<number | null>(null);
   const lastPenActiveMsRef = useRef<number>(0);
+  const zoomHudRef = useRef<HTMLDivElement | null>(null);
   const snapGuideRef = useRef<SnapGuideResult | null>(null);
   const chainBadgeRef = useRef<{ x: number; y: number; text: string } | null>(null);
   const selectionRef = useRef<SelSets>(emptySets());
@@ -1097,7 +1502,20 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
   useEffect(() => {
     markDirty();
-  }, [highlightedAtomIds, assignedAtomIds, predictedShiftLabels, showPredictedShiftBadges, highlightedPredictedAtomId]);
+  }, [
+    highlightedAtomIds,
+    assignedAtomIds,
+    predictedShiftLabels,
+    showPredictedShiftBadges,
+    highlightedPredictedAtomId,
+    correlationArcs,
+    enableMechanismSnap,
+  ]);
+
+  useEffect(() => {
+    refreshHoverRef.current();
+    markDirty();
+  }, [showCipLabels, showAtomNumbers]);
 
   useEffect(() => {
     warningsRef.current = warnings;
@@ -1272,7 +1690,10 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     };
 
     const publishHover = (hit: DecodedHitEntry | null, world: { x: number; y: number } | null): void => {
-      const desc = describeHoverEntry(hit, sceneJsonRef.current);
+      const desc = describeHoverEntry(hit, sceneJsonRef.current, hitCacheRef.current, {
+        showCip: showCipLabelsRef.current,
+        showAtomNumbers: showAtomNumbersRef.current,
+      });
       const warn =
         !readOnlyRef.current && !printLockRef.current && showWarningsRef.current
           ? findWarningForHit(hit, warningsRef.current, hitCacheRef.current)
@@ -1789,6 +2210,421 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         }
       };
 
+      // Optional 2D NMR Correlation Arc Overlay (HMBC / COSY / NOESY / ROESY / HSQC publication arrows)
+      const drawCorrelationArcs = (): void => {
+        const arcs = correlationArcsRef.current;
+        if (!arcs || arcs.length === 0) return;
+        const curScene = sceneRef.current;
+        const curJson = sceneJsonRef.current;
+        const outwardVectors = atomOutwardVectorsRef.current;
+        const sceneCxPt = curScene ? 0.5 * (curScene.boundsMinX + curScene.boundsMaxX) : 0;
+        const sceneCyPt = curScene ? 0.5 * (curScene.boundsMinY + curScene.boundsMaxY) : 0;
+        const [sceneCxPx, sceneCyPx] = toScreen(sceneCxPt, sceneCyPt);
+
+        // Cache fragment centroids in screen space so arcs curve cleanly outward from each molecule
+        const fragCentroidCache = new Map<string, readonly [number, number]>();
+        const fragmentCentroidPx = (atomId: string): readonly [number, number] => {
+          const cached = fragCentroidCache.get(atomId);
+          if (cached) return cached;
+          const frag = cache.fragmentOf(atomId);
+          let sx = 0;
+          let sy = 0;
+          let cnt = 0;
+          for (const id of frag.atoms) {
+            const a = cache.atom(id);
+            if (!a) continue;
+            const [ax, ay] = toScreen(a.anchorX, a.anchorY);
+            sx += ax;
+            sy += ay;
+            cnt += 1;
+          }
+          const centroid: readonly [number, number] = cnt > 0 ? [sx / cnt, sy / cnt] : [sceneCxPx, sceneCyPx];
+          for (const id of frag.atoms) fragCentroidCache.set(id, centroid);
+          return centroid;
+        };
+
+        const pairCounts = new Map<string, number>();
+
+        for (let i = 0; i < arcs.length; i++) {
+          const arc = arcs[i]!;
+          const fromAtom = resolveCorrelationAtom(arc.fromAtomId, cache, curJson);
+          const toAtom = resolveCorrelationAtom(arc.toAtomId, cache, curJson);
+          if (!fromAtom || !toAtom) continue;
+
+          const spec = CORRELATION_ARC_DEFAULTS[arc.kind] ?? CORRELATION_ARC_DEFAULTS.HMBC;
+          const strokeColor = arc.color || spec.color;
+          const [fx, fy] = toScreen(fromAtom.anchorX, fromAtom.anchorY);
+          const [tx, ty] = toScreen(toAtom.anchorX, toAtom.anchorY);
+
+          // Self-atom HSQC marker (1-bond C-H correlation on a single heavy atom)
+          if (fromAtom.id === toAtom.id) {
+            if (arc.kind !== "HSQC") continue;
+            const r = Math.max(9, 3.6 * cam.pxPerPt);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(fx, fy, r, 0, Math.PI * 2);
+            ctx.strokeStyle = strokeColor;
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([3, 2.5]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            if (arc.label) {
+              const lbl = arc.label.trim();
+              if (lbl) {
+                const pw = Math.ceil(lbl.length * 5.6 + 10);
+                const ph = 14;
+                const dir = outwardVectors.get(fromAtom.id) ?? { ux: 0.7071, uy: -0.7071 };
+                const lx = fx + dir.ux * (r + pw * 0.5 + 4);
+                const ly = fy + dir.uy * (r + ph * 0.5 + 4);
+                drawRoundedRectPath(ctx, lx - pw * 0.5, ly - ph * 0.5, pw, ph, ph * 0.5);
+                ctx.fillStyle = pal.paper;
+                ctx.fill();
+                ctx.strokeStyle = strokeColor;
+                ctx.lineWidth = 1;
+                ctx.stroke();
+                ctx.fillStyle = strokeColor;
+                ctx.font = '600 8.8px "JetBrains Mono", ui-monospace, monospace';
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(lbl, lx, ly + 0.5);
+              }
+            }
+            ctx.restore();
+            continue;
+          }
+
+          const dx = tx - fx;
+          const dy = ty - fy;
+          const chordLen = Math.hypot(dx, dy);
+          if (chordLen < 4) continue;
+
+          const pairKey = fromAtom.id < toAtom.id ? `${fromAtom.id}|${toAtom.id}` : `${toAtom.id}|${fromAtom.id}`;
+          const pairIdx = pairCounts.get(pairKey) ?? 0;
+          pairCounts.set(pairKey, pairIdx + 1);
+
+          const mx = 0.5 * (fx + tx);
+          const my = 0.5 * (fy + ty);
+          let nx = -dy / chordLen;
+          let ny = dx / chordLen;
+
+          const [molCx, molCy] = fragmentCentroidPx(fromAtom.id);
+          const outDot = nx * (mx - molCx) + ny * (my - molCy);
+          if (Math.abs(outDot) > 1.5) {
+            if (outDot < 0) {
+              nx = -nx;
+              ny = -ny;
+            }
+          } else {
+            const vA = outwardVectors.get(fromAtom.id);
+            const vB = outwardVectors.get(toAtom.id);
+            const avgUx = (vA?.ux ?? 0) + (vB?.ux ?? 0);
+            const avgUy = (vA?.uy ?? -1) + (vB?.uy ?? -1);
+            if (nx * avgUx + ny * avgUy < 0) {
+              nx = -nx;
+              ny = -ny;
+            }
+          }
+
+          const baseFactor = arc.kind === "COSY" ? 0.22 : 0.30;
+          const bowPx = Math.max(14, Math.min(78, chordLen * (baseFactor + pairIdx * 0.14)));
+          const cx = mx + nx * bowPx;
+          const cy = my + ny * bowPx;
+
+          // Trim endpoints cleanly outside atom labels along the curve end tangents
+          const clearance = Math.min(chordLen * 0.26, Math.max(7.5, Math.min(13, 2.7 * cam.pxPerPt)));
+          const t0x = cx - fx;
+          const t0y = cy - fy;
+          const t0Len = Math.max(1e-4, Math.hypot(t0x, t0y));
+          const p0x = fx + (t0x / t0Len) * clearance;
+          const p0y = fy + (t0y / t0Len) * clearance;
+
+          const t1x = tx - cx;
+          const t1y = ty - cy;
+          const t1Len = Math.max(1e-4, Math.hypot(t1x, t1y));
+          const p1x = tx - (t1x / t1Len) * clearance;
+          const p1y = ty - (t1y / t1Len) * clearance;
+
+          const headLen = arc.kind === "COSY" ? 7.5 : 8.5;
+          const headHalfW = arc.kind === "COSY" ? 3.2 : 3.4;
+
+          // Pull shaft slightly back from arrowhead tip so thick strokes do not blunt the tip
+          const shaftEndPull = spec.heads === "end" || spec.heads === "both" ? headLen * 0.55 : 0;
+          const shaftStartPull = spec.heads === "both" ? headLen * 0.55 : 0;
+          const s0x = p0x + (t0x / t0Len) * shaftStartPull;
+          const s0y = p0y + (t0y / t0Len) * shaftStartPull;
+          const s1x = p1x - (t1x / t1Len) * shaftEndPull;
+          const s1y = p1y - (t1y / t1Len) * shaftEndPull;
+
+          ctx.save();
+          // Subtle paper under-halo keeps publication curves legible over bonds
+          ctx.strokeStyle = pal.paper;
+          ctx.globalAlpha = 0.62;
+          ctx.lineWidth = spec.lineWidth + 2.4;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(s0x, s0y);
+          ctx.quadraticCurveTo(cx, cy, s1x, s1y);
+          ctx.stroke();
+
+          ctx.globalAlpha = 0.94;
+          ctx.strokeStyle = strokeColor;
+          ctx.fillStyle = strokeColor;
+          ctx.lineWidth = spec.lineWidth;
+          ctx.lineCap = "round";
+          if (spec.dashed) {
+            ctx.setLineDash(arc.kind === "HSQC" ? [3, 2.5] : [5, 3.5]);
+          }
+          ctx.beginPath();
+          ctx.moveTo(s0x, s0y);
+          ctx.quadraticCurveTo(cx, cy, s1x, s1y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          if (spec.heads === "end" || spec.heads === "both") {
+            drawPublicationArrowhead(ctx, p1x, p1y, Math.atan2(t1y, t1x), headLen, headHalfW);
+          }
+          if (spec.heads === "both") {
+            drawPublicationArrowhead(ctx, p0x, p0y, Math.atan2(-t0y, -t0x), headLen, headHalfW);
+          }
+          if (arc.kind === "COSY") {
+            // Subtle crisp endpoint beads on bold COSY coupling curves
+            ctx.beginPath();
+            ctx.arc(p0x, p0y, 2.2, 0, Math.PI * 2);
+            ctx.arc(p1x, p1y, 2.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          if (arc.label) {
+            const lbl = arc.label.trim();
+            if (lbl) {
+              const apexX = 0.25 * p0x + 0.5 * cx + 0.25 * p1x;
+              const apexY = 0.25 * p0y + 0.5 * cy + 0.25 * p1y;
+              const pw = Math.ceil(lbl.length * 5.6 + 10);
+              const ph = 14;
+              drawRoundedRectPath(ctx, apexX - pw * 0.5, apexY - ph * 0.5, pw, ph, ph * 0.5);
+              ctx.fillStyle = pal.paper;
+              ctx.globalAlpha = 0.94;
+              ctx.fill();
+              ctx.strokeStyle = strokeColor;
+              ctx.lineWidth = 1;
+              ctx.stroke();
+              ctx.fillStyle = strokeColor;
+              ctx.font = '600 8.8px "JetBrains Mono", ui-monospace, monospace';
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(lbl, apexX, apexY + 0.5);
+            }
+          }
+          ctx.restore();
+        }
+      };
+
+      // CIP & Atom-Number crisp status-hint readout pills on hovered/highlighted atoms
+      const drawCipAndAtomNumberReadouts = (): void => {
+        const curJson = sceneJsonRef.current;
+        if (!curJson) return;
+        const includeCip = showCipLabelsRef.current !== false;
+        const includeNum = showAtomNumbersRef.current !== false;
+        if (!includeCip && !includeNum) return;
+
+        const targetAtomIds = new Set<string>();
+        const hovered = hoveredRef.current;
+        if (isAtomish(hovered)) {
+          targetAtomIds.add(cache.atomIdFor(hovered.id));
+        }
+        const hlSet = highlightedAtomsRef.current;
+        if (hlSet) {
+          for (const id of hlSet) targetAtomIds.add(cache.atomIdFor(id));
+        }
+        const predHl = highlightedPredictedAtomIdRef.current;
+        if (predHl) {
+          targetAtomIds.add(cache.atomIdFor(predHl));
+        }
+        if (targetAtomIds.size === 0) return;
+
+        const outwardVectors = atomOutwardVectorsRef.current;
+        const shiftMap = showPredictedShiftBadgesRef.current ? predictedShiftLabelsRef.current : undefined;
+
+        for (const atomId of targetAtomIds) {
+          const a = cache.atom(atomId);
+          if (!a) continue;
+          const info = readAtomCipAndNumber(atomId, curJson);
+          const hasNum = includeNum && info.atomNumber !== null;
+          const hasCip = includeCip && info.cip !== null;
+          if (!hasNum && !hasCip) continue;
+
+          const parts: string[] = [];
+          if (hasNum) parts.push(`${info.symbol}#${info.atomNumber}`);
+          if (hasCip) parts.push(`CIP ${info.cip}`);
+          const text = parts.join(" · ");
+
+          const fontSize = 9.2;
+          const padX = 5.5;
+          const pillW = Math.ceil(text.length * fontSize * 0.62 + padX * 2);
+          const pillH = 15;
+          const rawDir = outwardVectors.get(atomId) ?? { ux: 0.7071, uy: -0.7071 };
+          // If a predicted shift pill already occupies the outward direction, offset cleanly perpendicular
+          const hasShiftOnAtom = Boolean(shiftMap && shiftMap.has(atomId));
+          const dir = hasShiftOnAtom ? { ux: -rawDir.uy, uy: rawDir.ux } : rawDir;
+
+          const [sx, sy] = toScreen(a.anchorX, a.anchorY);
+          const atomHalfW = Math.max(6, 0.5 * (a.maxX - a.minX) * cam.pxPerPt);
+          const atomHalfH = Math.max(6, 0.5 * (a.maxY - a.minY) * cam.pxPerPt);
+          const atomClear = Math.abs(dir.ux) * atomHalfW + Math.abs(dir.uy) * atomHalfH;
+          const pillClear = Math.abs(dir.ux) * (pillW * 0.5) + Math.abs(dir.uy) * (pillH * 0.5);
+          const dist = atomClear + pillClear + 6;
+          const px = Math.max(pillW * 0.5 + 4, Math.min(cssW - pillW * 0.5 - 4, sx + dir.ux * dist));
+          const py = Math.max(pillH * 0.5 + 4, Math.min(cssH - pillH * 0.5 - 4, sy + dir.uy * dist));
+
+          ctx.save();
+          drawRoundedRectPath(ctx, px - pillW * 0.5, py - pillH * 0.5, pillW, pillH, pillH * 0.5);
+          ctx.fillStyle = isDark ? "rgba(18, 22, 32, 0.92)" : "rgba(255, 255, 255, 0.94)";
+          ctx.fill();
+          ctx.strokeStyle = hasCip
+            ? isDark
+              ? "#38bdf8"
+              : "#0072B2"
+            : isDark
+              ? "rgba(203, 213, 225, 0.5)"
+              : "rgba(71, 85, 105, 0.45)";
+          ctx.lineWidth = 1.05;
+          ctx.stroke();
+
+          ctx.fillStyle = hasCip
+            ? isDark
+              ? "#7dd3fc"
+              : "#0072B2"
+            : isDark
+              ? "#e2e8f0"
+              : "#334155";
+          ctx.font = `600 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(text, px, py + 0.5);
+          ctx.restore();
+        }
+
+        // Also show crisp CIP (E)/(Z) readout pill for a hovered stereogenic double bond
+        if (includeCip && hovered?.kind === "bond") {
+          const bondCip = readBondCip(hovered.id, curJson);
+          const b = bondCip ? cache.bond(hovered.id) : undefined;
+          if (bondCip && b) {
+            const [x1, y1] = toScreen(b.x1, b.y1);
+            const [x2, y2] = toScreen(b.x2, b.y2);
+            const mx = 0.5 * (x1 + x2);
+            const my = 0.5 * (y1 + y2);
+            const len = Math.max(1e-4, Math.hypot(x2 - x1, y2 - y1));
+            const nx = -(y2 - y1) / len;
+            const ny = (x2 - x1) / len;
+            const text = `CIP ${bondCip}`;
+            const pillW = Math.ceil(text.length * 5.7 + 11);
+            const pillH = 15;
+            const px = Math.max(pillW * 0.5 + 4, Math.min(cssW - pillW * 0.5 - 4, mx + nx * 16));
+            const py = Math.max(pillH * 0.5 + 4, Math.min(cssH - pillH * 0.5 - 4, my + ny * 16));
+            ctx.save();
+            drawRoundedRectPath(ctx, px - pillW * 0.5, py - pillH * 0.5, pillW, pillH, pillH * 0.5);
+            ctx.fillStyle = isDark ? "rgba(18, 22, 32, 0.92)" : "rgba(255, 255, 255, 0.94)";
+            ctx.fill();
+            ctx.strokeStyle = isDark ? "#38bdf8" : "#0072B2";
+            ctx.lineWidth = 1.05;
+            ctx.stroke();
+            ctx.fillStyle = isDark ? "#7dd3fc" : "#0072B2";
+            ctx.font = '600 9.2px "JetBrains Mono", ui-monospace, monospace';
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(text, px, py + 0.5);
+            ctx.restore();
+          }
+        }
+      };
+
+      // Glowing snap target ring for mechanism electron-pushing curved arrows
+      const drawMechanismSnapRing = (
+        target: MechanismSnapTarget,
+        active: boolean,
+        role: "source" | "sink",
+      ): void => {
+        const [tx, ty] = toScreen(target.x, target.y);
+        const [cx, cy] = toScreen(target.centerX, target.centerY);
+        const isLp = target.kind === "lone_pair";
+        const isRad = target.kind === "radical";
+        const isBond = target.kind === "bond";
+        const ringColor = isRad
+          ? pal.danger
+          : isLp
+            ? isDark
+              ? "#fbbf24"
+              : "#d97706"
+            : role === "sink"
+              ? isDark
+                ? "#34d399"
+                : "#009E73"
+              : pal.selection;
+        const glowColor = isRad
+          ? pal.dangerSoft
+          : isLp
+            ? isDark
+              ? "rgba(251, 191, 36, 0.24)"
+              : "rgba(217, 119, 6, 0.18)"
+            : role === "sink"
+              ? isDark
+                ? "rgba(52, 211, 153, 0.24)"
+                : "rgba(0, 158, 115, 0.18)"
+              : pal.selectionSoft;
+
+        ctx.save();
+        if (!active) {
+          const r = isBond ? 5.2 : 6.0;
+          ctx.beginPath();
+          ctx.arc(tx, ty, r, 0, Math.PI * 2);
+          ctx.fillStyle = glowColor;
+          ctx.globalAlpha = 0.55;
+          ctx.fill();
+          ctx.strokeStyle = ringColor;
+          ctx.globalAlpha = 0.58;
+          ctx.lineWidth = 1.1;
+          ctx.setLineDash([2.5, 2.5]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+          return;
+        }
+
+        // Active snapped target: soft outer glow halo + crisp inner ring
+        const outerR = Math.max(11, 3.8 * cam.pxPerPt);
+        const innerR = Math.max(6.8, 2.3 * cam.pxPerPt);
+        ctx.beginPath();
+        ctx.arc(tx, ty, outerR, 0, Math.PI * 2);
+        ctx.fillStyle = glowColor;
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(tx, ty, innerR, 0, Math.PI * 2);
+        ctx.strokeStyle = ringColor;
+        ctx.lineWidth = 1.9;
+        ctx.stroke();
+
+        // Lone-pair dual-dot indicator perpendicular to atom outward vector
+        if (isLp) {
+          const vx = tx - cx;
+          const vy = ty - cy;
+          const vLen = Math.hypot(vx, vy);
+          const px = vLen > 0.5 ? -vy / vLen : 0;
+          const py = vLen > 0.5 ? vx / vLen : 1;
+          ctx.fillStyle = ringColor;
+          ctx.beginPath();
+          ctx.arc(tx + px * 2.4, ty + py * 2.4, 1.85, 0, Math.PI * 2);
+          ctx.arc(tx - px * 2.4, ty - py * 2.4, 1.85, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.fillStyle = ringColor;
+          ctx.beginPath();
+          ctx.arc(tx, ty, 2.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      };
+
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -1836,7 +2672,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           ctx.lineWidth = 1.5;
           ctx.stroke();
         }
+        drawCorrelationArcs();
         drawPredictedShiftOverlays();
+        drawCipAndAtomNumberReadouts();
         ctx.restore();
         return;
       }
@@ -2213,11 +3051,37 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           ctx.fillText(`${Math.round(-h.curDeg)}°`, px, py - 12);
           ctx.textAlign = "left";
         } else if (h.kind === "arrow_start" || h.kind === "arrow_end" || h.kind === "arrow_ctrl") {
-          const sx = h.kind === "arrow_start" ? press.curX : h.startX;
-          const sy = h.kind === "arrow_start" ? press.curY : h.startY;
-          const ex = h.kind === "arrow_end" ? press.curX : h.endX;
-          const ey = h.kind === "arrow_end" ? press.curY : h.endY;
           const curved = h.kind === "arrow_ctrl" || h.curved;
+          const handleSnap =
+            curved &&
+            enableMechanismSnapRef.current &&
+            !press.alt &&
+            (h.kind === "arrow_start" || h.kind === "arrow_end")
+              ? findMechanismSnapTargets(
+                  press.curX,
+                  press.curY,
+                  h.kind === "arrow_start" ? "source" : "sink",
+                  null,
+                  cache.arrowCurve(h.id)?.kind === "curved_fishhook",
+                  cache,
+                  sceneJsonRef.current,
+                  atomOutwardVectorsRef.current,
+                )
+              : null;
+          if (handleSnap) {
+            const role = h.kind === "arrow_start" ? "source" : "sink";
+            for (let i = 0; i < handleSnap.nearby.length; i++) {
+              const t = handleSnap.nearby[i]!;
+              if (t.key !== handleSnap.active?.key) drawMechanismSnapRing(t, false, role);
+            }
+            if (handleSnap.active) drawMechanismSnapRing(handleSnap.active, true, role);
+          }
+          const dragX = handleSnap?.active ? handleSnap.active.x : press.curX;
+          const dragY = handleSnap?.active ? handleSnap.active.y : press.curY;
+          const sx = h.kind === "arrow_start" ? dragX : h.startX;
+          const sy = h.kind === "arrow_start" ? dragY : h.startY;
+          const ex = h.kind === "arrow_end" ? dragX : h.endX;
+          const ey = h.kind === "arrow_end" ? dragY : h.endY;
           const cx = h.kind === "arrow_ctrl" ? press.curX : h.ctrlX ?? 0.5 * (sx + ex);
           const cy = h.kind === "arrow_ctrl" ? press.curY : h.ctrlY ?? 0.5 * (sy + ey);
           const [p1x, p1y] = toScreen(sx, sy);
@@ -2372,12 +3236,88 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.restore();
       }
 
-      // Arrow tool drag ghost (curved kinds show a real quadratic curve!)
+      // Mechanism curved-arrow hover snap preview (highlights valid lone pairs, bonds, and atoms)
+      if (
+        !press &&
+        tool === "arrow" &&
+        isCurvedArrowKind(arrowKindRef.current) &&
+        enableMechanismSnapRef.current &&
+        lastWorldRef.current
+      ) {
+        const hoverSnap = findMechanismSnapTargets(
+          lastWorldRef.current.x,
+          lastWorldRef.current.y,
+          "source",
+          null,
+          arrowKindRef.current === "curved_fishhook",
+          cache,
+          sceneJsonRef.current,
+          atomOutwardVectorsRef.current,
+        );
+        for (let i = 0; i < hoverSnap.nearby.length; i++) {
+          const t = hoverSnap.nearby[i]!;
+          if (t.key !== hoverSnap.active?.key) {
+            drawMechanismSnapRing(t, false, "source");
+          }
+        }
+        if (hoverSnap.active) {
+          drawMechanismSnapRing(hoverSnap.active, true, "source");
+          const [sx, sy] = toScreen(hoverSnap.active.x, hoverSnap.active.y);
+          const badgeText = hoverSnap.active.badge;
+          const bw = Math.ceil(badgeText.length * 5.9 + 12);
+          const bh = 16;
+          const bx = Math.max(4, Math.min(cssW - bw - 4, sx + 12));
+          const by = Math.max(4, Math.min(cssH - bh - 4, sy - 22));
+          ctx.save();
+          drawRoundedRectPath(ctx, bx, by, bw, bh, 4);
+          ctx.fillStyle = pal.pillBg;
+          ctx.fill();
+          ctx.fillStyle = pal.pillText;
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(badgeText, bx + bw * 0.5, by + bh * 0.5);
+          ctx.restore();
+        }
+      }
+
+      // Arrow tool drag ghost (curved kinds show a real quadratic curve + glowing snap rings!)
       if (press?.mode === "arrow") {
-        const end = snapArrowEnd(press);
-        const [x1, y1] = toScreen(press.startX, press.startY);
-        const [x2, y2] = toScreen(end.x, end.y);
         const curved = isCurvedArrowKind(arrowKindRef.current);
+        let endPt = snapArrowEnd(press);
+        let activeSink: MechanismSnapTarget | null = null;
+        if (curved && enableMechanismSnapRef.current && !press.alt) {
+          const sinkResult = findMechanismSnapTargets(
+            press.curX,
+            press.curY,
+            "sink",
+            press.mechStartSnap?.key ?? null,
+            arrowKindRef.current === "curved_fishhook",
+            cache,
+            sceneJsonRef.current,
+            atomOutwardVectorsRef.current,
+          );
+          if (press.mechStartSnap) {
+            drawMechanismSnapRing(press.mechStartSnap, true, "source");
+          }
+          for (let i = 0; i < sinkResult.nearby.length; i++) {
+            const t = sinkResult.nearby[i]!;
+            if (t.key !== sinkResult.active?.key) {
+              drawMechanismSnapRing(t, false, "sink");
+            }
+          }
+          if (sinkResult.active) {
+            activeSink = sinkResult.active;
+            drawMechanismSnapRing(activeSink, true, "sink");
+            endPt = {
+              x: activeSink.x,
+              y: activeSink.y,
+              deg: Math.round((Math.atan2(activeSink.y - press.startY, activeSink.x - press.startX) * 180) / Math.PI),
+            };
+          }
+        }
+        const [x1, y1] = toScreen(press.startX, press.startY);
+        const [x2, y2] = toScreen(endPt.x, endPt.y);
         const vx = x2 - x1;
         const vy = y2 - y1;
         const len = Math.max(1e-4, Math.hypot(vx, vy));
@@ -2386,10 +3326,10 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         const ang = curved ? Math.atan2(y2 - cy, x2 - cx) : Math.atan2(y2 - y1, x2 - x1);
         const head = 9;
         ctx.save();
-        ctx.strokeStyle = pal.ghost;
-        ctx.fillStyle = pal.ghost;
+        ctx.strokeStyle = activeSink ? (isDark ? "#34d399" : "#009E73") : pal.ghost;
+        ctx.fillStyle = activeSink ? (isDark ? "#34d399" : "#009E73") : pal.ghost;
         ctx.lineWidth = 1.75;
-        ctx.setLineDash(arrowKindRef.current === "retrosynthetic" ? [] : [5, 3]);
+        ctx.setLineDash(arrowKindRef.current === "retrosynthetic" || activeSink ? [] : [5, 3]);
         ctx.beginPath();
         ctx.moveTo(x1, y1);
         if (curved) ctx.quadraticCurveTo(cx, cy, x2, y2);
@@ -2404,13 +3344,18 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         }
         ctx.closePath();
         ctx.fill();
-        const mx = (x1 + x2) * 0.5 + 8;
-        const my = (y1 + y2) * 0.5 - 14;
+        const pillLabel =
+          curved && (press.mechStartSnap || activeSink)
+            ? `${ARROW_KIND_LABEL[arrowKindRef.current]} · ${press.mechStartSnap?.shortTag ?? "pt"} → ${activeSink?.shortTag ?? displayAngleLabel(endPt.deg)}`
+            : `${ARROW_KIND_LABEL[arrowKindRef.current]} ${displayAngleLabel(endPt.deg)}`;
+        const pillW = Math.max(88, Math.ceil(pillLabel.length * 6.0 + 14));
+        const mx = Math.max(8, Math.min(cssW - pillW - 4, (x1 + x2) * 0.5 + 8));
+        const my = Math.max(16, Math.min(cssH - 12, (y1 + y2) * 0.5 - 14));
         ctx.fillStyle = pal.pillBg;
-        ctx.fillRect(mx - 5, my - 11, 96, 16);
+        ctx.fillRect(mx - 5, my - 11, pillW, 16);
         ctx.fillStyle = pal.pillText;
         ctx.font = '600 10px "JetBrains Mono", monospace';
-        ctx.fillText(`${ARROW_KIND_LABEL[arrowKindRef.current]} ${displayAngleLabel(end.deg)}`, mx, my + 1);
+        ctx.fillText(pillLabel, mx, my + 1);
         ctx.restore();
       }
 
@@ -2481,7 +3426,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.setLineDash([]);
       }
 
+      drawCorrelationArcs();
       drawPredictedShiftOverlays();
+      drawCipAndAtomNumberReadouts();
 
       ctx.restore();
     };
@@ -3015,11 +3962,33 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         };
         wantPreview(`chain:${op.from_atom_id ?? `${p.startX.toFixed(2)},${p.startY.toFixed(2)}`}:${angle}:${bonds}`, op);
       } else if (p.mode === "arrow") {
-        if (isTouchOrPen(p.pointerType)) {
-          const snapKey = `arrow:${snapArrowEnd(p).deg}`;
-          if (snapKey !== lastSnapHapticKey) {
-            lastSnapHapticKey = snapKey;
-            triggerOsiHaptic("selection");
+        if (isCurvedArrowKind(arrowKindRef.current) && enableMechanismSnapRef.current && !p.alt) {
+          const sink = findMechanismSnapTargets(
+            p.curX,
+            p.curY,
+            "sink",
+            p.mechStartSnap?.key ?? null,
+            arrowKindRef.current === "curved_fishhook",
+            hitCacheRef.current,
+            sceneJsonRef.current,
+            atomOutwardVectorsRef.current,
+          ).active;
+          p.mechEndSnap = sink;
+          if (isTouchOrPen(p.pointerType)) {
+            const snapKey = sink ? `mech_sink:${sink.key}` : `arrow:${snapArrowEnd(p).deg}`;
+            if (snapKey !== lastSnapHapticKey) {
+              lastSnapHapticKey = snapKey;
+              triggerOsiHaptic("selection");
+            }
+          }
+        } else {
+          p.mechEndSnap = null;
+          if (isTouchOrPen(p.pointerType)) {
+            const snapKey = `arrow:${snapArrowEnd(p).deg}`;
+            if (snapKey !== lastSnapHapticKey) {
+              lastSnapHapticKey = snapKey;
+              triggerOsiHaptic("selection");
+            }
           }
         }
       } else if (p.mode === "move") {
@@ -3048,24 +4017,50 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             pivot_y: h.pivotY,
           });
         } else if (h.kind === "arrow_start") {
+          const snapStart =
+            h.curved && enableMechanismSnapRef.current && !p.alt
+              ? findMechanismSnapTargets(
+                  p.curX,
+                  p.curY,
+                  "source",
+                  null,
+                  hitCacheRef.current.arrowCurve(h.id)?.kind === "curved_fishhook",
+                  hitCacheRef.current,
+                  sceneJsonRef.current,
+                  atomOutwardVectorsRef.current,
+                ).active
+              : null;
           emit({
             op: "set_arrow_geometry",
             id: h.id,
-            start_x: p.curX,
-            start_y: p.curY,
+            start_x: snapStart ? snapStart.x : p.curX,
+            start_y: snapStart ? snapStart.y : p.curY,
             end_x: h.endX,
             end_y: h.endY,
             control_x: h.ctrlX,
             control_y: h.ctrlY,
           });
         } else if (h.kind === "arrow_end") {
+          const snapEnd =
+            h.curved && enableMechanismSnapRef.current && !p.alt
+              ? findMechanismSnapTargets(
+                  p.curX,
+                  p.curY,
+                  "sink",
+                  null,
+                  hitCacheRef.current.arrowCurve(h.id)?.kind === "curved_fishhook",
+                  hitCacheRef.current,
+                  sceneJsonRef.current,
+                  atomOutwardVectorsRef.current,
+                ).active
+              : null;
           emit({
             op: "set_arrow_geometry",
             id: h.id,
             start_x: h.startX,
             start_y: h.startY,
-            end_x: p.curX,
-            end_y: p.curY,
+            end_x: snapEnd ? snapEnd.x : p.curX,
+            end_y: snapEnd ? snapEnd.y : p.curY,
             control_x: h.ctrlX,
             control_y: h.ctrlY,
           });
@@ -3176,9 +4171,24 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           }
         }
       } else if (p.mode === "arrow") {
-        const end = snapArrowEnd(p);
+        const snappedSink =
+          isCurvedArrowKind(arrowKindRef.current) && enableMechanismSnapRef.current && !p.alt
+            ? p.mechEndSnap ??
+              findMechanismSnapTargets(
+                p.curX,
+                p.curY,
+                "sink",
+                p.mechStartSnap?.key ?? null,
+                arrowKindRef.current === "curved_fishhook",
+                hitCacheRef.current,
+                sceneJsonRef.current,
+                atomOutwardVectorsRef.current,
+              ).active
+            : null;
+        const end = snappedSink ? { x: snappedSink.x, y: snappedSink.y } : snapArrowEnd(p);
         if (Math.hypot(end.x - p.startX, end.y - p.startY) >= 2) {
           emit({ op: "add_arrow", kind: arrowKindRef.current, x1: p.startX, y1: p.startY, x2: end.x, y2: end.y });
+          if (snappedSink && isTouchOrPen(p.pointerType)) triggerOsiHaptic("light");
         }
       } else if (p.mode === "shape") {
         if (Math.abs(p.curX - p.startX) >= 2 && Math.abs(p.curY - p.startY) >= 2) {
@@ -3210,7 +4220,10 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       const warn = showWarningsRef.current
         ? findWarningForHit(hit, warningsRef.current, hitCacheRef.current)
         : null;
-      const desc = describeHoverEntry(hit, sceneJsonRef.current);
+      const desc = describeHoverEntry(hit, sceneJsonRef.current, hitCacheRef.current, {
+        showCip: showCipLabelsRef.current,
+        showAtomNumbers: showAtomNumbersRef.current,
+      });
       const chipText = warn ? `${WARNING_COLORS[warn.severity].icon} ${warn.title}` : desc.chip;
       if (!chipText) return;
       const delayMs = warn ? 110 : 350;
@@ -3304,6 +4317,10 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         }
         p.curX = world.x;
         p.curY = world.y;
+        if (p.mode === "arrow" || p.mode === "handle") {
+          p.alt = e.altKey;
+          p.shift = e.shiftKey;
+        }
         if (p.mode === "pending") {
           const dragSlop =
             p.pointerType === "touch"
@@ -3339,6 +4356,15 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         }
       }
       updateHoverPreview(hit, world);
+      if (
+        !readOnlyRef.current &&
+        !printLockRef.current &&
+        toolRef.current === "arrow" &&
+        isCurvedArrowKind(arrowKindRef.current) &&
+        enableMechanismSnapRef.current
+      ) {
+        scheduler.markDirty();
+      }
       setCursor(hit, localX, localY);
       publishHover(hit, world);
     };
@@ -3350,7 +4376,11 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       setHoverChip(null);
 
       if (e.pointerType === "pen") {
+        activePenIdRef.current = e.pointerId;
         lastPenActiveMsRef.current = performance.now();
+        for (const tid of activeTouches.keys()) rejectedTouchIds.add(tid);
+        activeTouches.clear();
+        pinchState = null;
         // Cancel incidental single-finger palm touch if Apple Pencil touches down
         if (pressRef.current?.pointerType === "touch") {
           cancelLongPress();
@@ -3359,7 +4389,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       }
 
       if (e.pointerType === "touch") {
-        if (isLargePalmContact(e)) {
+        if (activePenIdRef.current !== null || isLargePalmContact(e)) {
           rejectedTouchIds.add(e.pointerId);
           return;
         }
@@ -3423,14 +4453,32 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       }
 
       const downHit = pan ? null : hitCacheRef.current.queryPoint(world.x, world.y, HIT_TOL_PT);
+      const mechStartSnap =
+        !pan &&
+        !readOnlyRef.current &&
+        !e.altKey &&
+        toolRef.current === "arrow" &&
+        isCurvedArrowKind(arrowKindRef.current) &&
+        enableMechanismSnapRef.current
+          ? findMechanismSnapTargets(
+              world.x,
+              world.y,
+              "source",
+              null,
+              arrowKindRef.current === "curved_fishhook",
+              hitCacheRef.current,
+              sceneJsonRef.current,
+              atomOutwardVectorsRef.current,
+            ).active
+          : null;
       pressRef.current = {
         mode: pan ? "pan" : "pending",
         pointerId: e.pointerId,
         pointerType,
         startClientX: e.clientX,
         startClientY: e.clientY,
-        startX: world.x,
-        startY: world.y,
+        startX: mechStartSnap ? mechStartSnap.x : world.x,
+        startY: mechStartSnap ? mechStartSnap.y : world.y,
         curX: world.x,
         curY: world.y,
         hit: downHit,
@@ -3446,6 +4494,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         moveBox: null,
         targets: [],
         guides: [],
+        mechStartSnap,
+        mechEndSnap: null,
       };
       if (pan) canvas.style.cursor = "grabbing";
 
@@ -3490,6 +4540,10 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
       }
+      if (e.pointerType === "pen" && activePenIdRef.current === e.pointerId) {
+        activePenIdRef.current = null;
+        lastPenActiveMsRef.current = performance.now();
+      }
       if (e.pointerType === "touch") {
         if (rejectedTouchIds.delete(e.pointerId)) return;
         activeTouches.delete(e.pointerId);
@@ -3515,6 +4569,10 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     const onPointerCancel = (e: PointerEvent): void => {
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
+      }
+      if (e.pointerType === "pen" && activePenIdRef.current === e.pointerId) {
+        activePenIdRef.current = null;
+        lastPenActiveMsRef.current = performance.now();
       }
       if (e.pointerType === "touch") {
         rejectedTouchIds.delete(e.pointerId);
@@ -3734,6 +4792,35 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
   const currentSel = setsToSelection(selectionRef.current);
   const firstBond = sceneJson?.bonds?.find((b) => b.id === currentSel.bonds[0]);
+
+  useEffect(() => {
+    if (!ctxMenu && !zoomMenuOpen && miniPopover === "none") return;
+    const onDocKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxMenu(null);
+        setZoomMenuOpen(false);
+        setMiniPopover("none");
+      }
+    };
+    const onDocPointerDown = (e: PointerEvent): void => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (ctxMenuRef.current?.contains(target)) return;
+      if (miniBarRef.current?.contains(target)) return;
+      if (zoomHudRef.current?.contains(target)) return;
+      setCtxMenu(null);
+      setZoomMenuOpen(false);
+      setMiniPopover("none");
+    };
+    document.addEventListener("keydown", onDocKeyDown, true);
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    return () => {
+      document.removeEventListener("keydown", onDocKeyDown, true);
+      document.removeEventListener("pointerdown", onDocPointerDown, true);
+    };
+  }, [ctxMenu, zoomMenuOpen, miniPopover]);
 
   return (
     <div
@@ -4355,7 +5442,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
 
       {/* Bottom-left Zoom HUD */}
       {!printPreviewLock && !readOnly && (
-        <div className="zoom-hud" role="toolbar" aria-label="Canvas zoom controls">
+        <div ref={zoomHudRef} className="zoom-hud" role="toolbar" aria-label="Canvas zoom controls">
           <button
             type="button"
             className="zoom-hud-btn"

@@ -1662,7 +1662,7 @@ export const QuickInsertModal: React.FC<QuickInsertModalProps> = ({
                       disabled={submitting}
                       title={
                         tpl.description
-                          ? `${tpl.name} — ${tpl.description}\nClick to insert · Shift+Click to replace canvas`
+                          ? `${tpl.name} - ${tpl.description}\nClick to insert · Shift+Click to replace canvas`
                           : `${tpl.name}\nClick to insert · Shift+Click to replace canvas`
                       }
                       onClick={(e) =>

@@ -91,7 +91,7 @@ const allUnmocked = new Set();
 const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|draw_validate_structure|scheme_list_templates|drag_phase_frame|ai_detect_providers|ai_list_models|ai_update_selection|mcp_get_hub_info|app_check_update|document_is_dirty|app_consume_pending_open_paths|spectra_get_multiplets|assign_list_links|chem_structure_to_name|chem_compute_descriptors|chem_simulate_isotope|chem_compute_stoichiometry|chem_search_names|chem_resolve_name|chem_list_templates|chem_generate_conformer_3d|nmr_predict_shifts|nmr_auto_assign|plugin:event\|.*)$/;
 let page;
 
-async function freshPage({ clearStorage = true } = {}) {
+async function freshPage({ clearStorage = true, extraInit = '' } = {}) {
   if (page) {
     allErrors.push(...page.errors.map((e) => ({ ...e, phase: page.phase })));
     for (const c of await page.eval('window.__ipcUnmocked').catch(() => [])) allUnmocked.add(c);
@@ -101,6 +101,9 @@ async function freshPage({ clearStorage = true } = {}) {
   await page.init({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
   await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
   await page.addInitScript(MOCK);
+  if (extraInit) {
+    await page.addInitScript(extraInit);
+  }
   await page.addInitScript(HELPERS);
   if (clearStorage) {
     await page.addInitScript(`try { if (!sessionStorage.getItem('e2e-clean')) { localStorage.clear(); sessionStorage.setItem('e2e-clean', '1'); } } catch {}`);
@@ -408,17 +411,53 @@ try {
     R.record('Draw rail', `Dedicated rail button: ${name}`, !!hit, hit ? hit.label : 'MISSING from .tool-rail');
   }
 
+  const clickNth = async (selector, index) => {
+    const box = await page.eval(`(() => {
+      const el = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return null;
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (!box) return false;
+    await page.click(box.x, box.y);
+    return true;
+  };
   const emptyXY = cal ? cal.toScreen([geom.atoms.a_9[0] - 40, geom.atoms.a_9[1] + 30]) : null;
   for (let i = 0; i < rails.length; i++) {
     const { label } = rails[i];
     const n0 = await ipcLen();
-    await page.clickSelector(`.tool-rail .rail-btn:nth-child(${i + 1})`);
+    await clickNth('.tool-rail .rail-btn', i);
     await settle(200);
-    const pressed = await page.eval(`document.querySelector('.tool-rail .rail-btn:nth-child(${i + 1})').getAttribute('aria-pressed')`);
+    const pressed = await page.eval(`document.querySelectorAll('.tool-rail .rail-btn')[${i}]?.getAttribute('aria-pressed')`);
     const clickLog = await ipcSince(n0);
     if (/clean/i.test(label)) {
       const ok = clickLog.some((e) => e.cmd === 'draw_apply_action' && e.args.action === 'structure.cleanup_2d');
       R.record('Draw rail', `${label}: click dispatches structure.cleanup_2d`, ok, fmtIpc(clickLog));
+      continue;
+    }
+    if (/tlc plate/i.test(label)) {
+      const opened = await page.eval(`!!document.querySelector('.bs-tlc-dialog')`);
+      if (opened) {
+        await page.key('Escape');
+        await settle(150);
+      }
+      R.record('Draw rail', `${label}: click opens TLC Plate modal`, opened, opened ? 'modal opened & dismissed' : 'modal did not open');
+      continue;
+    }
+    if (/helm biopolymer/i.test(label)) {
+      const opened = await page.eval(`!!document.querySelector('.bs-helm-dialog')`);
+      if (opened) {
+        await page.key('Escape');
+        await settle(150);
+      }
+      R.record('Draw rail', `${label}: click opens HELM Biopolymer modal`, opened, opened ? 'modal opened & dismissed' : 'modal did not open');
+      continue;
+    }
+    if (/mechanism check/i.test(label)) {
+      const ok = clickLog.some((e) => e.cmd === 'chem_check_mechanism_step');
+      R.record('Draw rail', `${label}: click dispatches chem_check_mechanism_step`, ok, fmtIpc(clickLog));
       continue;
     }
     R.record('Draw rail', `${label}: click → active (aria-pressed)`, pressed === 'true', `aria-pressed=${pressed}`);
@@ -492,9 +531,9 @@ try {
     const clickRailMatching = async (re) => {
       const idx = rails2.findIndex((r) => re.test(r.label) || re.test(r.title));
       if (idx < 0) return false;
-      await page.clickSelector(`.tool-rail .rail-btn:nth-child(${idx + 1})`);
+      const clicked = await clickNth('.tool-rail .rail-btn', idx);
       await settle(120);
-      return true;
+      return clicked;
     };
 
     // Ring stamp on empty space (far left-bottom corner, well clear of Aspirin)
@@ -672,7 +711,7 @@ try {
     const logSel = await ipcSince(nSel);
     R.record('Study', 'Click compound 1 in Study Tree → compound_select(cmpd_001)', clickedCmpd && logSel.some((e) => e.cmd === 'compound_select' && e.args.id === 'cmpd_001'), fmtIpc(logSel));
 
-    // Delete compound 2 (NOT compound 1!) so Aspirin stays active for Styles and Copy tests
+    // Delete compound 2 (NOT compound 1!) via inline confirmation bar so Aspirin stays active
     const nDel = await ipcLen();
     const deleteBtnFound = await page.eval(`(() => {
       const dels = Array.from(document.querySelectorAll('.study-tree button, [aria-label*="tudy"] button')).filter(b => /delete|remove|×/i.test((b.getAttribute('aria-label')||'') + ' ' + (b.title||'')));
@@ -682,9 +721,16 @@ try {
       return true;
     })()`);
     if (deleteBtnFound) {
-      await settle(250);
+      await settle(200);
+      const beforeConfirmLog = await ipcSince(nDel);
+      const confirmBarOpen = await page.eval(`!!document.querySelector('.study-tree .st-confirm-bar')`);
+      const noImmediateDelete = !beforeConfirmLog.some((e) => e.cmd === 'compound_delete');
+      if (confirmBarOpen) {
+        await page.clickSelector('.study-tree .st-confirm-bar .st-confirm-btn.is-danger');
+        await settle(250);
+      }
       const delLog = await ipcSince(nDel);
-      R.record('Study', 'Study Tree delete button → compound_delete(cmpd_002)', delLog.some((e) => e.cmd === 'compound_delete' && e.args.id === 'cmpd_002'), fmtIpc(delLog.filter((e) => e.cmd === 'compound_delete')));
+      R.record('Study', 'Study Tree delete requires inline confirmation then dispatches compound_delete(cmpd_002)', confirmBarOpen && noImmediateDelete && delLog.some((e) => e.cmd === 'compound_delete' && e.args.id === 'cmpd_002'), `confirmBar=${confirmBarOpen} noImmediate=${noImmediateDelete} · ${fmtIpc(delLog.filter((e) => e.cmd === 'compound_delete'))}`);
     }
 
     // Clear canvas via file.new menu event -> clear_canvas / structure.clear (then undo so Copy tests have a molecule)
@@ -3189,6 +3235,1295 @@ try {
   }
 
   // =============================================================================
+  // 6f. BondSmith v0.5-v1.0 Workflows: 2D NMR, 1D NMR Upgrades, New Modals &
+  //     Publishing, StudyTree & DrawToolRail, 3D ETKDG & AI CASE, CommandPalette
+  // =============================================================================
+  {
+    // -------------------------------------------------------------------------
+    // 6f-1. 2D NMR Workspace (NMR2 contours, threshold scale, cross-peaks, Joint 1D+2D Auto-Assign)
+    // -------------------------------------------------------------------------
+    {
+      const G = 'v0.5-v1.0 2D NMR';
+      page = await freshPage();
+      page.phase = 'v1-2d-nmr';
+      await parkMouse();
+      await blur();
+
+      await page.key('2', { modifiers: Meta });
+      await settle(340);
+
+      // Load 2D NMR spectrum via workspace toolbar button
+      const nLoad2d = await ipcLen();
+      const clickedLoad2d = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.tool-options button')).find(el => el.textContent?.trim() === 'Load 2D NMR');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(420);
+      const load2dLog = await ipcSince(nLoad2d);
+      const canvas2dStats = await stats('[aria-label="BondSmith 2D NMR Contour Canvas"] .viewport-canvas');
+      const ui2d = await page.eval(`({
+        stageMounted: !!document.querySelector('[aria-label="BondSmith 2D NMR Contour Canvas"]'),
+        badges: Array.from(document.querySelectorAll('.spectra-badge-bar .spectra-pill-badge')).map(e => e.textContent.trim()),
+        inspector2d: !!document.querySelector('[aria-label="2D contour and cross-peak controls"]'),
+        crossPeakRows: document.querySelectorAll('[aria-label="2D cross-peaks"] [role="listitem"]').length,
+      })`);
+      R.record(
+        G,
+        'Load 2D NMR mounts Spectra2DCanvas with decoded NMR2 positive/negative contours & cross-peaks',
+        clickedLoad2d &&
+          load2dLog.some((e) => e.cmd === 'nmr_load_2d_spectrum') &&
+          load2dLog.some((e) => e.cmd === 'nmr_render_2d_frame_nmr2') &&
+          load2dLog.some((e) => e.cmd === 'nmr_pick_2d_peaks') &&
+          ui2d.stageMounted &&
+          ui2d.inspector2d &&
+          ui2d.crossPeakRows >= 5 &&
+          ui2d.badges.some((b) => /HSQC/.test(b)) &&
+          ui2d.badges.some((b) => /CH₂/.test(b)) &&
+          !!canvas2dStats &&
+          canvas2dStats.nonBg > 400 &&
+          canvas2dStats.colored > 100,
+        `peaks=${ui2d.crossPeakRows} ink=${canvas2dStats?.nonBg} colored=${canvas2dStats?.colored} badges="${ui2d.badges.join(' | ')}"`,
+      );
+
+      // Contour threshold scale (x1.25 / /1.25 in Inspector + toolbar +/- + polarity)
+      const thBefore = await page.eval(`document.querySelector('[aria-label="2D contour and cross-peak controls"] strong.mono')?.textContent?.trim() || ''`);
+      const nUp = await ipcLen();
+      const clickedMul = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('[aria-label="2D contour and cross-peak controls"] button')).find(el => el.textContent?.trim() === '×1.25');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(300);
+      const upLog = await ipcSince(nUp);
+      const upReq = upLog.find((e) => e.cmd === 'nmr_render_2d_frame_nmr2')?.args?.req;
+      const thAfterUp = await page.eval(`document.querySelector('[aria-label="2D contour and cross-peak controls"] strong.mono')?.textContent?.trim() || ''`);
+      const statsAfterUp = await stats('[aria-label="BondSmith 2D NMR Contour Canvas"] .viewport-canvas');
+
+      const nDown = await ipcLen();
+      const clickedDiv = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('[aria-label="2D contour and cross-peak controls"] button')).find(el => el.textContent?.trim() === '÷1.25');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(300);
+      const downLog = await ipcSince(nDown);
+      const downReq = downLog.find((e) => e.cmd === 'nmr_render_2d_frame_nmr2')?.args?.req;
+      const thAfterDown = await page.eval(`document.querySelector('[aria-label="2D contour and cross-peak controls"] strong.mono')?.textContent?.trim() || ''`);
+
+      // Also exercise Spectra2DCanvas toolbar +/- and polarity toggle
+      await page.clickSelector('[aria-label="2D NMR quick actions"] button[aria-label="Raise contour threshold"]');
+      await settle(240);
+      await page.clickSelector('[aria-label="2D NMR quick actions"] button[aria-label="Reset contour threshold"]');
+      await settle(240);
+      const nPol = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="2D contour polarity"] [role="radio"]')).find(b => b.textContent?.trim() === '-')?.click(), true`);
+      await settle(240);
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="2D contour polarity"] [role="radio"]')).find(b => b.textContent?.trim() === '±')?.click(), true`);
+      await settle(240);
+      const polLog = await ipcSince(nPol);
+
+      R.record(
+        G,
+        '2D contour threshold scale (×1.25 / ÷1.25), toolbar +/- & polarity re-render NMR2 frame',
+        clickedMul &&
+          clickedDiv &&
+          thBefore === '1.00×' &&
+          thAfterUp === '1.25×' &&
+          thAfterDown === '1.00×' &&
+          typeof upReq?.base_level === 'number' &&
+          typeof downReq?.base_level === 'number' &&
+          upReq.base_level > downReq.base_level &&
+          statsAfterUp?.hash !== canvas2dStats?.hash &&
+          polLog.filter((e) => e.cmd === 'nmr_render_2d_frame_nmr2').length >= 2,
+        `threshold=${thBefore}->${thAfterUp}->${thAfterDown} baseLevel=${upReq?.base_level?.toFixed(3)}->${downReq?.base_level?.toFixed(3)}`,
+      );
+
+      // Cross-peak selection + 2D Assign split view correlation arcs
+      const clickedPeak = await page.eval(`(() => {
+        const row = document.querySelector('[aria-label="2D cross-peaks"] [role="listitem"]');
+        if (!row) return false;
+        row.click();
+        return true;
+      })()`);
+      await settle(240);
+      const peakStatus = await statusMsg();
+      await page.key('3', { modifiers: Meta });
+      await settle(340);
+      const assign2dState = await page.eval(`({
+        toolbar: !!document.querySelector('[aria-label="2D assignment controls"]'),
+        stage2d: !!document.querySelector('.assign-workbench [aria-label="BondSmith 2D NMR Contour Canvas"]'),
+        canvases: document.querySelectorAll('.assign-workbench canvas').length,
+        hint: document.querySelector('[aria-label="2D assignment controls"] .tool-options-hint')?.textContent?.trim() || '',
+      })`);
+      R.record(
+        G,
+        'Cross-peak selection updates status & populates correlation arcs in 2D Assign split view',
+        clickedPeak &&
+          /HSQC cross-peak/i.test(peakStatus) &&
+          assign2dState.toolbar &&
+          assign2dState.stage2d &&
+          assign2dState.canvases >= 2 &&
+          /[1-9]\d* correlation arc/.test(assign2dState.hint),
+        `status="${peakStatus.slice(0, 60)}" hint="${assign2dState.hint}"`,
+      );
+
+      // Joint 1D+2D Auto-Assign + Export 2D SVG
+      await page.key('2', { modifiers: Meta });
+      await settle(280);
+      const nJoint = await ipcLen();
+      const clickedJoint = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('[aria-label="2D contour and cross-peak controls"] button')).find(el => (el.textContent || '').includes('Joint 1D+2D Auto-Assign'));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(340);
+      const jointLog = await ipcSince(nJoint);
+      const assignedBadges = await page.eval(`Array.from(document.querySelectorAll('[aria-label="2D cross-peaks"] .bs-spec-badge')).filter(e => e.textContent?.trim() === 'Assigned').length`);
+
+      const nExp2d = await ipcLen();
+      const clickedExp2d = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.tool-options button')).find(el => el.textContent?.trim() === 'Export 2D SVG');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(260);
+      const exp2dLog = await ipcSince(nExp2d);
+
+      R.record(
+        G,
+        'Joint 1D+2D Auto-Assign dispatches nmr_auto_assign_2d, marks cross-peaks Assigned & Export 2D SVG works',
+        clickedJoint &&
+          jointLog.some((e) => e.cmd === 'nmr_auto_assign_2d') &&
+          assignedBadges >= 5 &&
+          clickedExp2d &&
+          exp2dLog.some((e) => e.cmd === 'nmr_export_2d_figure' && e.args?.req?.format === 'svg'),
+        `assignedBadges=${assignedBadges} export2d=${exp2dLog.some((e) => e.cmd === 'nmr_export_2d_figure')}`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6f-2. 1D NMR Upgrades (Processing EM/GM/SINE/QSINE/TRAF/LB/ZF, Fulmer, Voigt, qNMR, Manual Peaks/Multiplets)
+    // -------------------------------------------------------------------------
+    {
+      const G = 'v0.5-v1.0 1D NMR';
+      page = await freshPage();
+      page.phase = 'v1-1d-nmr';
+      await parkMouse();
+      await blur();
+      await page.key('2', { modifiers: Meta });
+      await settle(340);
+
+      // Load BMRB 1H fixture so backend spectra state is active
+      await page.eval(`(() => {
+        const s = document.querySelector('select[aria-label^="Quick-load"]');
+        if (!s || s.options.length < 2) return false;
+        const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        set.call(s, s.options[1].value);
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(380);
+
+      // 1. Apodization windows (EM, GM, SINE, QSINE, TRAF), LB, ZF, Spline Knots
+      const winChecked = [];
+      let gmSliderShown = false;
+      let sineSliderShown = false;
+      const nProc = await ipcLen();
+      for (const win of ['GM', 'SINE', 'QSINE', 'TRAF', 'EM']) {
+        await page.eval(`Array.from(document.querySelectorAll('[aria-label="Apodization window"] [role="radio"]')).find(b => b.textContent?.trim() === ${JSON.stringify(win)})?.click(), true`);
+        await settle(160);
+        const st = await page.eval(`({
+          checked: Array.from(document.querySelectorAll('[aria-label="Apodization window"] [role="radio"]')).find(b => b.textContent?.trim() === ${JSON.stringify(win)})?.getAttribute('aria-checked') === 'true',
+          hasGb: !!document.querySelector('input[aria-label="Gaussian broadening fraction"]'),
+          hasSsb: !!document.querySelector('input[aria-label="Sine-bell shift SSB"]'),
+        })`);
+        if (st.checked) winChecked.push(win);
+        if (win === 'GM' && st.hasGb) gmSliderShown = true;
+        if (win === 'SINE' && st.hasSsb) sineSliderShown = true;
+      }
+
+      // Update LB (Hz) to 1.2 and ZF to 4x
+      await page.eval(`(() => {
+        const inp = document.querySelector('input[aria-label="Line broadening in Hz"]');
+        if (!inp) return false;
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        set.call(inp, '1.2');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(180);
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Zero-fill factor"] [role="radio"]')).find(b => b.textContent?.trim() === '4x')?.click(), true`);
+      await settle(200);
+      // Spline knots mode
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Baseline correction mode"] [role="radio"]')).find(b => /Spline Knots/.test(b.textContent || ''))?.click(), true`);
+      await settle(150);
+      await page.eval(`Array.from(document.querySelectorAll('section[aria-label="Processing and apodization"] button')).find(b => (b.textContent || '').includes('+ Add Knot'))?.click(), true`);
+      await settle(180);
+      const knotChips = await page.eval(`document.querySelectorAll('.bs-spec-knot-chips .bs-spec-badge').length`);
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Baseline correction mode"] [role="radio"]')).find(b => b.textContent?.trim() === 'Auto')?.click(), true`);
+      await settle(160);
+
+      const procLog = await ipcSince(nProc);
+      const procCalls = procLog.filter((e) => e.cmd === 'nmr_update_processing_params');
+      const recipeText = await page.eval(`Array.from(document.querySelectorAll('.inspector .recipe-step-detail')).map(e => e.textContent).join(' | ')`);
+      R.record(
+        G,
+        'SpectraInspector processing controls (EM/GM/SINE/QSINE/TRAF, LB, ZF, Spline Knots) fire nmr_update_processing_params',
+        winChecked.length === 5 &&
+          gmSliderShown &&
+          sineSliderShown &&
+          procCalls.some((e) => e.args?.req?.lb_hz === 1.2) &&
+          procCalls.some((e) => e.args?.req?.zf_factor === 4) &&
+          procCalls.some((e) => e.args?.req?.baseline_method === 'spline') &&
+          knotChips >= 1 &&
+          /1\.20 Hz/.test(recipeText) &&
+          /4× ZF/.test(recipeText),
+        `wins=[${winChecked.join(',')}] gm=${gmSliderShown} ssb=${sineSliderShown} knots=${knotChips} calls=${procCalls.length}`,
+      );
+
+      // 2. Fulmer trace impurity detection & badge toggle
+      const fulmerSec = 'section[aria-label="Trace impurities Fulmer"]';
+      await page.clickSelector(`${fulmerSec} .bs-spec-accordion-btn`);
+      await settle(160);
+      const nImp = await ipcLen();
+      const clickedScan = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('${fulmerSec} button')).find(el => /^Scan /.test(el.textContent?.trim() || ''));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(300);
+      const impLog = await ipcSince(nImp);
+      const impItems = await page.eval(`Array.from(document.querySelectorAll('[aria-label="Detected trace impurities"] [role="listitem"]')).map(e => e.textContent.trim())`);
+      const hashBadgesOn = (await stats()).hash;
+      const clickedBadgeOff = await page.clickSelector(`${fulmerSec} button[role="switch"]`);
+      await settle(240);
+      const badgeOffChecked = await page.eval(`document.querySelector('${fulmerSec} button[role="switch"]')?.getAttribute('aria-checked')`);
+      const hashBadgesOff = (await stats()).hash;
+      await page.clickSelector(`${fulmerSec} button[role="switch"]`);
+      await settle(200);
+      R.record(
+        G,
+        'Fulmer trace impurity scan detects EtOAc/H2O & badge toggle updates canvas markers',
+        clickedScan &&
+          impLog.some((e) => e.cmd === 'nmr_detect_impurities') &&
+          impItems.some((t) => /EtOAc/.test(t) && /3\/3/.test(t)) &&
+          impItems.some((t) => /H2O/.test(t)) &&
+          clickedBadgeOff &&
+          badgeOffChecked === 'false' &&
+          hashBadgesOn !== hashBadgesOff,
+        `found=${impItems.length} badgesToggle=${badgeOffChecked} canvasChanged=${hashBadgesOn !== hashBadgesOff}`,
+      );
+
+      // 3. Voigt deconvolution run
+      const deconvSec = 'section[aria-label="Line-shape deconvolution"]';
+      await page.clickSelector(`${deconvSec} .bs-spec-accordion-btn`);
+      await settle(160);
+      const deconvModels = await page.eval(`Array.from(document.querySelectorAll('[aria-label="Deconvolution line shape model"] [role="radio"]')).map(b => b.textContent.trim())`);
+      const nDec = await ipcLen();
+      const clickedDec = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('${deconvSec} button')).find(el => /Deconvolve Visible Region/.test(el.textContent || ''));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(320);
+      const decLog = await ipcSince(nDec);
+      const decUi = await page.eval(`({
+        text: document.querySelector('${deconvSec}')?.textContent || '',
+        rows: document.querySelectorAll('[aria-label="Deconvolved components"] [role="listitem"]').length,
+      })`);
+      R.record(
+        G,
+        'Voigt line-shape deconvolution dispatches nmr_deconvolve_region & displays R2 + fitted components',
+        deconvModels.length === 3 &&
+          clickedDec &&
+          decLog.some((e) => e.cmd === 'nmr_deconvolve_region' && e.args?.req?.model === 'pseudo_voigt') &&
+          /0\.9991/.test(decUi.text) &&
+          /Converged/.test(decUi.text) &&
+          decUi.rows >= 2,
+        `models=[${deconvModels.join(',')}] rows=${decUi.rows}`,
+      );
+
+      // 4. qNMR purity tab
+      const qnmrSec = 'section[aria-label="qNMR purity calculator"]';
+      await page.clickSelector(`${qnmrSec} .bs-spec-accordion-btn`);
+      await settle(160);
+      await page.eval(`(() => {
+        const s = document.querySelector('select[aria-label="qNMR internal standard preset"]');
+        if (!s) return false;
+        const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        set.call(s, 'maleic');
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(140);
+      const nQnmr = await ipcLen();
+      const clickedQnmr = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('${qnmrSec} button')).find(el => /Compute qNMR Purity/.test(el.textContent || ''));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(260);
+      const qnmrLog = await ipcSince(nQnmr);
+      const qnmrPct = await page.eval(`document.querySelector('${qnmrSec} .bs-spec-qnmr-pct')?.textContent?.trim() || ''`);
+      R.record(
+        G,
+        'qNMR purity accordion selects standard preset, dispatches nmr_compute_qnmr & displays purity %',
+        clickedQnmr &&
+          qnmrLog.some((e) => e.cmd === 'nmr_compute_qnmr') &&
+          /^\d+\.\d{2}%$/.test(qnmrPct),
+        `purity=${qnmrPct}`,
+      );
+
+      // 5. Manual peak mode + multiplet edit / merge / split controls
+      const nMan = await ipcLen();
+      const toggledMan = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.inspector button[role="switch"]')).find(el => /Manual Peak/.test(el.textContent || ''));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(160);
+      const manOn = await page.eval(`Array.from(document.querySelectorAll('.inspector button[role="switch"]')).find(el => /Manual Peak/.test(el.textContent || ''))?.getAttribute('aria-checked') === 'true'`);
+      const spRect1d = await page.eval(`window.__e2e.rect('.viewport-canvas')`);
+      if (spRect1d) {
+        await page.click(spRect1d.x + spRect1d.w * 0.48, spRect1d.y + spRect1d.h * 0.48);
+        await settle(240);
+      }
+      const manAdded = (await ipcSince(nMan)).some((e) => e.cmd === 'nmr_add_manual_peak');
+      // Turn manual peak mode off
+      await page.eval(`Array.from(document.querySelectorAll('.inspector button[role="switch"]')).find(el => /Manual Peak/.test(el.textContent || ''))?.click(), true`);
+      await settle(140);
+
+      // Auto-pick multiplets, then Edit, Merge, and Split
+      await page.eval(`Array.from(document.querySelectorAll('.inspector button')).find(el => el.textContent?.trim() === 'Auto-Pick Multiplets')?.click(), true`);
+      await settle(280);
+      const nEdit = await ipcLen();
+      await page.eval(`document.querySelector('.inspector button[aria-label^="Edit "]')?.click(), true`);
+      await settle(140);
+      await page.eval(`(() => {
+        const multInp = document.querySelector('input[aria-label="Multiplet multiplicity"]');
+        if (multInp) {
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(multInp, 'dd');
+          multInp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const jInp = document.querySelector('input[aria-label="Multiplet J couplings in Hz"]');
+        if (jInp) {
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(jInp, '8.2, 1.5');
+          jInp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      })()`);
+      await page.eval(`document.querySelector('.bs-spec-multiplet-edit button[type="submit"]')?.click(), true`);
+      await settle(240);
+      const editHit = (await ipcSince(nEdit)).some((e) => e.cmd === 'nmr_edit_multiplet');
+
+      // Merge first two multiplets
+      const nMerge = await ipcLen();
+      await page.eval(`(() => {
+        const cbs = Array.from(document.querySelectorAll('.multiplet-list input[type="checkbox"]'));
+        if (cbs[0]) cbs[0].click();
+        if (cbs[1]) cbs[1].click();
+      })()`);
+      await settle(140);
+      await page.eval(`Array.from(document.querySelectorAll('.inspector button')).find(b => (b.textContent || '').includes('Merge Selected (2)'))?.click(), true`);
+      await settle(240);
+      const mergeHit = (await ipcSince(nMerge)).some((e) => e.cmd === 'nmr_merge_multiplets');
+
+      // Split first multiplet
+      const nSplit = await ipcLen();
+      await page.eval(`document.querySelector('.inspector button[aria-label^="Split "]')?.click(), true`);
+      await settle(240);
+      const splitHit = (await ipcSince(nSplit)).some((e) => e.cmd === 'nmr_split_multiplet');
+
+      R.record(
+        G,
+        'Manual peak click & multiplet Edit / Merge / Split controls dispatch dedicated NMR IPC commands',
+        toggledMan && manOn && manAdded && editHit && mergeHit && splitHit,
+        `manualPeak=${manAdded} edit=${editHit} merge=${mergeHit} split=${splitHit}`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6f-3. New Draw & Publishing Modals (TLC, HELM, Export Manuscript/Archives, SI Compiler, Batch NMR)
+    // -------------------------------------------------------------------------
+    {
+      const G = 'v0.5-v1.0 Modals';
+      page = await freshPage();
+      page.phase = 'v1-modals';
+      await parkMouse();
+      await blur();
+
+      // 1. TlcPlateModal: open, switch stain, add spot, insert onto canvas, reopen & dismiss
+      await page.clickSelector('.tool-rail button[aria-label="TLC Plate"]');
+      await settle(220);
+      const tlcOpen = await page.eval(`({
+        open: !!document.querySelector('.bs-tlc-dialog'),
+        hasSvg: !!document.querySelector('.bs-tlc-svg'),
+        spotsBefore: document.querySelectorAll('.bs-tlc-spot-tabs [role="tab"]').length,
+      })`);
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Stain preset"] [role="radio"]')).find(b => /KMnO/.test(b.textContent || ''))?.click(), true`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-tlc-dialog button')).find(b => (b.textContent || '').includes('+ Add Spot'))?.click(), true`);
+      await settle(160);
+      const spotsAfter = await page.eval(`document.querySelectorAll('.bs-tlc-spot-tabs [role="tab"]').length`);
+      const nTlc = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-tlc-footer button')).find(b => /Insert onto Canvas/.test(b.textContent || ''))?.click(), true`);
+      await settle(280);
+      const tlcLog = await ipcSince(nTlc);
+      const tlcClosedAfterInsert = !(await page.eval(`!!document.querySelector('.bs-tlc-dialog')`));
+      // Re-open and dismiss with Escape
+      await page.clickSelector('.tool-rail button[aria-label="TLC Plate"]');
+      await settle(180);
+      await page.key('Escape');
+      await settle(160);
+      const tlcClosedEsc = !(await page.eval(`!!document.querySelector('.bs-tlc-dialog')`));
+      R.record(
+        G,
+        'TlcPlateModal renders SVG plate, switches stain/adds spot, inserts via chem_render_tlc_svg & dismisses cleanly',
+        tlcOpen.open &&
+          tlcOpen.hasSvg &&
+          spotsAfter === tlcOpen.spotsBefore + 1 &&
+          tlcLog.some((e) => e.cmd === 'chem_render_tlc_svg') &&
+          tlcClosedAfterInsert &&
+          tlcClosedEsc,
+        `spots=${tlcOpen.spotsBefore}->${spotsAfter} closedInsert=${tlcClosedAfterInsert} closedEsc=${tlcClosedEsc}`,
+      );
+
+      // 2. HelmBuilderModal: build oligo & cyclic peptide, verify HELM + ESI table, insert onto canvas
+      await page.clickSelector('.tool-rail button[aria-label="HELM Biopolymer"]');
+      await settle(220);
+      const helmOpen = await page.eval(`!!document.querySelector('.bs-helm-dialog')`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-helm-preset-chip')).find(b => /siRNA 6-mer/.test(b.textContent || ''))?.click(), true`);
+      await settle(160);
+      const oligoState = await page.eval(`({
+        helm: document.querySelector('.bs-helm-string-code')?.textContent?.trim() || '',
+        esiRows: document.querySelectorAll('.bs-helm-esi-table tbody tr').length,
+      })`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-helm-preset-chip')).find(b => (b.textContent || '').includes('Cyclo(RGDfV)'))?.click(), true`);
+      await settle(160);
+      const pepState = await page.eval(`({
+        helm: document.querySelector('.bs-helm-string-code')?.textContent?.trim() || '',
+        cyclic: document.querySelector('.bs-helm-cyclic-btn')?.getAttribute('aria-checked') === 'true',
+      })`);
+      const nHelm = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-helm-footer button')).find(b => /Insert on Canvas/.test(b.textContent || ''))?.click(), true`);
+      await settle(420);
+      const helmLog = await ipcSince(nHelm);
+      const helmClosed = !(await page.eval(`!!document.querySelector('.bs-helm-dialog')`));
+      R.record(
+        G,
+        'HelmBuilderModal builds oligo (RNA1) & cyclic peptide (PEPTIDE1), displays ESI m/z & inserts via chem_build_helm_biopolymer',
+        helmOpen &&
+          /^RNA1\{/.test(oligoState.helm) &&
+          oligoState.esiRows === 6 &&
+          /^PEPTIDE1\{/.test(pepState.helm) &&
+          pepState.cyclic &&
+          helmLog.some((e) => e.cmd === 'chem_build_helm_biopolymer') &&
+          helmLog.some((e) => e.cmd === 'draw_get_scene_binary') &&
+          helmClosed,
+        `oligo="${oligoState.helm.slice(0, 28)}" pep="${pepState.helm.slice(0, 28)}" esi=${oligoState.esiRows} closed=${helmClosed}`,
+      );
+
+      // 3. ExportOptionsModal v0.5-v1.0 Manuscript & Archives + SupportingInfoModal + preserved Editable SVG
+      await parkMouse();
+      await blur();
+      await page.key('E', { modifiers: Shift | Meta });
+      await settle(220);
+      const archSec = 'section[aria-label="Manuscript and Archives"]';
+      const archCards = await page.eval(`Array.from(document.querySelectorAll('${archSec} .bs-exp-chem-title')).map(e => e.textContent.trim())`);
+
+      const nArch = await ipcLen();
+      for (const title of ['LaTeX chemfig (.tex)', 'Standalone TikZ (.tex)', 'NMReData v2.0 (.sdf)', 'Experimental (.docx)']) {
+        await page.eval(`Array.from(document.querySelectorAll('${archSec} .bs-exp-chem-btn')).find(b => (b.textContent || '').includes(${JSON.stringify(title)}))?.click(), true`);
+        await settle(200);
+      }
+      const archLog = await ipcSince(nArch);
+      const archOk =
+        archLog.some((e) => e.cmd === 'chem_export_chemfig' && e.args?.req?.format === 'chemfig') &&
+        archLog.some((e) => e.cmd === 'chem_export_chemfig' && e.args?.req?.format === 'tikz') &&
+        archLog.some((e) => e.cmd === 'chem_export_nmredata') &&
+        archLog.some((e) => e.cmd === 'chem_export_si_docx');
+
+      // Click Supporting Info PDF card -> closes Export modal & opens SupportingInfoModal
+      await page.eval(`Array.from(document.querySelectorAll('${archSec} .bs-exp-chem-btn')).find(b => (b.textContent || '').includes('Supporting Info PDF'))?.click(), true`);
+      await settle(240);
+      const siOpenedFromExport = await page.eval(`({
+        exportClosed: !document.querySelector('.export-dialog'),
+        siOpen: !!document.querySelector('.bs-si-dialog'),
+        styles: document.querySelectorAll('[aria-label="Supporting Information journal style"] [role="radio"]').length,
+        rows: document.querySelectorAll('.bs-si-compound-row').length,
+      })`);
+
+      // Compile SI PDF & Export Experimental .docx inside SupportingInfoModal
+      const nSi = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-si-footer button')).find(b => /Compile SI PDF/.test(b.textContent || ''))?.click(), true`);
+      await settle(320);
+      const siPdfReceipt = await page.eval(`({
+        text: document.querySelector('.bs-si-receipt')?.textContent?.trim() || '',
+        artifacts: Array.from(document.querySelectorAll('.bs-si-artifact-chip')).map(e => e.textContent.trim()),
+      })`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-si-footer button')).find(b => (b.textContent || '').includes('Export Experimental .docx'))?.click(), true`);
+      await settle(280);
+      const siLog = await ipcSince(nSi);
+      await page.key('Escape');
+      await settle(180);
+      const siClosed = !(await page.eval(`!!document.querySelector('.bs-si-dialog')`));
+
+      // Re-open ExportOptionsModal and verify preserved Export Editable SVG
+      await page.key('E', { modifiers: Shift | Meta });
+      await settle(200);
+      const nSvg = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.export-dialog button')).find(b => /Export Editable SVG/.test(b.textContent || ''))?.click(), true`);
+      await settle(240);
+      const svgPreserved = (await ipcSince(nSvg)).some((e) => e.cmd === 'export_structure_with_options' && e.args?.format === 'svg' && e.args?.outlineText === false);
+
+      R.record(
+        G,
+        'ExportOptionsModal Manuscript & Archives (chemfig, TikZ, NMReData v2.0, .docx, SI PDF) + preserved Editable SVG',
+        archCards.length === 5 &&
+          archOk &&
+          siOpenedFromExport.exportClosed &&
+          siOpenedFromExport.siOpen &&
+          svgPreserved,
+        `cards=${archCards.length} archOk=${archOk} openedSI=${siOpenedFromExport.siOpen} editableSvg=${svgPreserved}`,
+      );
+      R.record(
+        G,
+        'SupportingInfoModal compiles SI PDF + companion .docx/NMReData & exports Experimental .docx cleanly',
+        siOpenedFromExport.styles === 5 &&
+          siOpenedFromExport.rows >= 1 &&
+          siLog.some((e) => e.cmd === 'chem_compile_si_pdf') &&
+          siLog.some((e) => e.cmd === 'chem_export_si_docx') &&
+          siPdfReceipt.artifacts.some((a) => /\.docx$/i.test(a)) &&
+          siPdfReceipt.artifacts.some((a) => /\.sdf$/i.test(a)) &&
+          siClosed,
+        `styles=${siOpenedFromExport.styles} artifacts=[${siPdfReceipt.artifacts.join(', ')}] closed=${siClosed}`,
+      );
+
+      // 4. BatchNmrModal: open from Spectra bar, load demo batch, import & auto-match
+      await page.key('2', { modifiers: Meta });
+      await settle(280);
+      await page.eval(`Array.from(document.querySelectorAll('.tool-options button')).find(b => /Batch NMR/.test(b.textContent || ''))?.click(), true`);
+      await settle(220);
+      const batchOpen = await page.eval(`!!document.querySelector('.bs-bnmr-dialog')`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-bnmr-dialog button')).find(b => /Load Demo Batch/.test(b.textContent || ''))?.click(), true`);
+      await settle(180);
+      const batchLoaded = await page.eval(`({
+        rows: document.querySelectorAll('.bs-bnmr-table tbody tr').length,
+        expChips: document.querySelectorAll('.bs-bnmr-exp-chip').length,
+        impBadges: document.querySelectorAll('.bs-bnmr-imp-badge').length,
+      })`);
+      const nBatch = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-bnmr-footer button')).find(b => /Import & Auto-Match/.test(b.textContent || ''))?.click(), true`);
+      await settle(340);
+      const batchLog = await ipcSince(nBatch);
+      const batchDone = await page.eval(`({
+        receipt: document.querySelector('.bs-bnmr-receipt')?.textContent?.trim() || '',
+        importedCount: Array.from(document.querySelectorAll('.bs-bnmr-status')).filter(e => /Imported/.test(e.textContent || '')).length,
+      })`);
+      await page.key('Escape');
+      await settle(180);
+      const batchClosed = !(await page.eval(`!!document.querySelector('.bs-bnmr-dialog')`));
+      R.record(
+        G,
+        'BatchNmrModal loads grouped multi-nucleus batch, runs nmr_batch_process_folder & marks rows Imported',
+        batchOpen &&
+          batchLoaded.rows === 3 &&
+          batchLoaded.expChips >= 10 &&
+          batchLoaded.impBadges >= 4 &&
+          batchLog.some((e) => e.cmd === 'nmr_batch_process_folder') &&
+          batchDone.importedCount === 3 &&
+          batchClosed,
+        `rows=${batchLoaded.rows} exps=${batchLoaded.expChips} imps=${batchLoaded.impBadges} imported=${batchDone.importedCount} closed=${batchClosed}`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6f-4. StudyTree & DrawToolRail Upgrades
+    // -------------------------------------------------------------------------
+    {
+      const G = 'v0.5-v1.0 Study & Rail';
+      page = await freshPage();
+      page.phase = 'v1-study-rail';
+      await parkMouse();
+      await blur();
+
+      // Add second compound so search + reorder + delete confirmation become active
+      await page.clickSelector('.study-tree .tree-add-btn');
+      await settle(320);
+
+      // Compound search filter
+      const searchVisible = await page.eval(`!!document.querySelector('.study-tree .st-search-input')`);
+      await page.eval(`(() => {
+        const inp = document.querySelector('.study-tree .st-search-input');
+        if (!inp) return false;
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        set.call(inp, 'Acetyl');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(140);
+      const filteredRows = await page.eval(`document.querySelectorAll('.study-tree .st-compound-card').length`);
+      await page.clickSelector('.study-tree .st-search-clear');
+      await settle(140);
+      const unfilteredRows = await page.eval(`document.querySelectorAll('.study-tree .st-compound-card').length`);
+
+      // Multi-spectrum chips in StudyTree -> click HSQC chip opens 2D view
+      const specChips = await page.eval(`Array.from(document.querySelectorAll('.study-tree .st-spectrum-chip')).map(b => b.textContent.trim())`);
+      const nSpecChip = await ipcLen();
+      const clickedHsqc = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.study-tree .st-spectrum-chip')).find(el => /HSQC/i.test(el.textContent || ''));
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(380);
+      const specChipLog = await ipcSince(nSpecChip);
+      const switchedTo2d = await page.eval(`!!document.querySelector('[aria-label="BondSmith 2D NMR Contour Canvas"]')`);
+      await page.key('1', { modifiers: Meta });
+      await settle(220);
+
+      // Inline delete confirmation bar: click trash -> NO immediate delete -> Cancel keeps compound -> Confirm deletes
+      const nDelGuard = await ipcLen();
+      await page.clickSelector('.study-tree button[aria-label="Delete Compound 2"]');
+      await settle(160);
+      const confirmShown = await page.eval(`(document.querySelector('.study-tree .st-confirm-bar .st-confirm-text')?.textContent || '').includes('Delete Compound 2?')`);
+      const notDeletedYet = !(await ipcSince(nDelGuard)).some((e) => e.cmd === 'compound_delete');
+      await page.eval(`Array.from(document.querySelectorAll('.study-tree .st-confirm-bar button')).find(b => b.textContent?.trim() === 'Cancel')?.click(), true`);
+      await settle(160);
+      const stillTwoAfterCancel = (await page.eval(`document.querySelectorAll('.study-tree .st-compound-card').length`)) === 2;
+      const notDeletedAfterCancel = !(await ipcSince(nDelGuard)).some((e) => e.cmd === 'compound_delete');
+
+      await page.clickSelector('.study-tree button[aria-label="Delete Compound 2"]');
+      await settle(160);
+      await page.clickSelector('.study-tree .st-confirm-bar .st-confirm-btn.is-danger');
+      await settle(280);
+      const deletedAfterConfirm = (await ipcSince(nDelGuard)).some((e) => e.cmd === 'compound_delete' && e.args?.id === 'cmpd_002');
+      const oneLeft = (await page.eval(`document.querySelectorAll('.study-tree .st-compound-card').length`)) === 1;
+
+      R.record(
+        G,
+        'StudyTree compound search, multi-spectrum chips (HSQC -> 2D view) & safe inline delete confirmation',
+        searchVisible &&
+          filteredRows === 1 &&
+          unfilteredRows === 2 &&
+          specChips.some((c) => /HSQC/i.test(c)) &&
+          clickedHsqc &&
+          specChipLog.some((e) => e.cmd === 'select_compound_spectrum') &&
+          switchedTo2d &&
+          confirmShown &&
+          notDeletedYet &&
+          stillTwoAfterCancel &&
+          notDeletedAfterCancel &&
+          deletedAfterConfirm &&
+          oneLeft,
+        `search=${filteredRows}/${unfilteredRows} chips=[${specChips.slice(0, 4).join(',')}] hsqc2d=${switchedTo2d} cancelKept=${stillTwoAfterCancel} confirmedDel=${deletedAfterConfirm}`,
+      );
+
+      // DrawToolRail CIP (R/S) & Atom # toggles
+      await parkMouse();
+      await settle(160);
+      const baseHash = (await stats()).hash;
+      const nCip = await ipcLen();
+      const clickedCip = await page.clickSelector('.tool-rail button[aria-label="Toggle CIP (R/S) labels"]');
+      await settle(280);
+      const cipLog = await ipcSince(nCip);
+      const cipPressed = await page.eval(`document.querySelector('.tool-rail button[aria-label="Toggle CIP (R/S) labels"]')?.getAttribute('aria-pressed') === 'true'`);
+      const cipHash = (await stats()).hash;
+
+      const nNum = await ipcLen();
+      const clickedNum = await page.clickSelector('.tool-rail button[aria-label="Toggle Atom # numbering"]');
+      await settle(280);
+      const numLog = await ipcSince(nNum);
+      const numPressed = await page.eval(`document.querySelector('.tool-rail button[aria-label="Toggle Atom # numbering"]')?.getAttribute('aria-pressed') === 'true'`);
+      const numHash = (await stats()).hash;
+
+      // Toggle both back off
+      await page.clickSelector('.tool-rail button[aria-label="Toggle CIP (R/S) labels"]');
+      await settle(180);
+      await page.clickSelector('.tool-rail button[aria-label="Toggle Atom # numbering"]');
+      await settle(180);
+      const bothOff = await page.eval(`document.querySelector('.tool-rail button[aria-label="Toggle CIP (R/S) labels"]')?.getAttribute('aria-pressed') === 'false' && document.querySelector('.tool-rail button[aria-label="Toggle Atom # numbering"]')?.getAttribute('aria-pressed') === 'false'`);
+
+      R.record(
+        G,
+        'DrawToolRail CIP (R/S) & Atom # toggles fire set_layout_annotation_options & re-render canvas',
+        clickedCip &&
+          cipPressed &&
+          cipLog.some((e) => e.cmd === 'set_layout_annotation_options' && (e.args?.showCipLabels ?? e.args?.opts?.showCipLabels) === true) &&
+          cipHash !== baseHash &&
+          clickedNum &&
+          numPressed &&
+          numLog.some((e) => e.cmd === 'set_layout_annotation_options' && (e.args?.showAtomNumbers ?? e.args?.opts?.showAtomNumbers) === true) &&
+          numHash !== cipHash &&
+          bothOff,
+        `cip=${cipPressed} num=${numPressed} hashes=${baseHash}->${cipHash}->${numHash} bothOff=${bothOff}`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6f-5. Conformer3DModal (ETKDGv3 Ensemble + NOE + Measure) & AiAssistantDrawer (MarkdownChem + CASE)
+    // -------------------------------------------------------------------------
+    {
+      const G = 'v0.5-v1.0 3D & AI';
+      page = await freshPage();
+      page.phase = 'v1-3d-ai';
+      await parkMouse();
+      await blur();
+
+      // 1. Conformer3DModal ETKDGv3 ensemble bar, Boltzmann NOE distances & Measure mode
+      await page.clickSelector('button[aria-label="3D Conformer Viewer"]');
+      await settle(340);
+      const modal3dSel = '[role="dialog"][aria-label^="3D Conformer Viewer"]';
+      const hasEnsBar = await page.eval(`!!document.querySelector('${modal3dSel} [aria-label="Conformer ensemble selector"]')`);
+      const nEns = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('${modal3dSel} [aria-label="Conformer ensemble selector"] button')).find(b => /Generate Ensemble/.test(b.textContent || ''))?.click(), true`);
+      await settle(360);
+      const ensLog = await ipcSince(nEns);
+      const ensTabs = await page.eval(`Array.from(document.querySelectorAll('${modal3dSel} [aria-label="Boltzmann-weighted conformers"] [role="tab"]')).map(b => b.textContent.trim())`);
+      const cBeforeSwitch = (await stats(`${modal3dSel} canvas`))?.hash;
+      await page.eval(`document.querySelectorAll('${modal3dSel} [aria-label="Boltzmann-weighted conformers"] [role="tab"]')[1]?.click(), true`);
+      await settle(220);
+      const tab2Selected = await page.eval(`document.querySelectorAll('${modal3dSel} [aria-label="Boltzmann-weighted conformers"] [role="tab"]')[1]?.getAttribute('aria-selected') === 'true'`);
+      const cAfterSwitch = (await stats(`${modal3dSel} canvas`))?.hash;
+
+      // Expand Boltzmann NOE table
+      await page.clickSelector(`${modal3dSel} section[aria-label="Boltzmann NOE distances"] button`);
+      await settle(160);
+      const noeRows = await page.eval(`document.querySelectorAll('${modal3dSel} section[aria-label="Boltzmann NOE distances"] tbody tr').length`);
+
+      // Toggle Measure mode
+      await page.eval(`Array.from(document.querySelectorAll('${modal3dSel} button[role="switch"]')).find(b => /Measure/.test(b.textContent || ''))?.click(), true`);
+      await settle(180);
+      const measureState = await page.eval(`({
+        checked: Array.from(document.querySelectorAll('${modal3dSel} button[role="switch"]')).find(b => /Measure/.test(b.textContent || ''))?.getAttribute('aria-checked') === 'true',
+        hud: !!document.querySelector('${modal3dSel} [aria-label="3D geometry measurement"]'),
+        cursor: getComputedStyle(document.querySelector('${modal3dSel} canvas')).cursor,
+      })`);
+      await page.key('Escape');
+      await settle(180);
+      const closed3d = !(await page.eval(`!!document.querySelector('${modal3dSel}')`));
+
+      R.record(
+        G,
+        'Conformer3DModal ETKDGv3 ensemble bar, conformer switching, Boltzmann NOE table & Measure mode',
+        hasEnsBar &&
+          ensLog.some((e) => e.cmd === 'chem_generate_etkdg_ensemble') &&
+          ensTabs.length >= 3 &&
+          ensTabs.every((t) => /ΔE/.test(t) && /%/.test(t)) &&
+          tab2Selected &&
+          cBeforeSwitch !== cAfterSwitch &&
+          noeRows >= 1 &&
+          measureState.checked &&
+          measureState.hud &&
+          measureState.cursor === 'crosshair' &&
+          closed3d,
+        `confs=${ensTabs.length} tab2=${tab2Selected} noe=${noeRows} measure=${JSON.stringify(measureState)}`,
+      );
+
+      // 2. AiAssistantDrawer: Rank Isomers (CASE) chip & MarkdownChem rendering
+      await page.key('I', { modifiers: Shift | Meta });
+      await settle(280);
+      const nCase = await ipcLen();
+      const clickedCase = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.ai-quick-actions .ai-chip')).find(el => el.textContent?.trim() === 'Rank Isomers (CASE)');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(340);
+      const caseLog = await ipcSince(nCase);
+      const caseStatus = await statusMsg();
+
+      // Trigger assistant reply and verify MarkdownChem (.bs-md-root) mounts cleanly
+      await page.eval(`Array.from(document.querySelectorAll('.ai-quick-actions .ai-chip')).find(el => /Draft Reaction Scheme/.test(el.textContent || ''))?.click(), true`);
+      await settle(520);
+      const mdState = await page.eval(`({
+        hasMdRoot: !!document.querySelector('.ai-msg-assistant .bs-md-root'),
+        innerText: (document.querySelector('.ai-msg-assistant .bs-md-root')?.innerText || '').trim(),
+        errors: document.querySelectorAll('.ai-msg-error').length,
+      })`);
+      await page.key('Escape');
+      await settle(180);
+
+      R.record(
+        G,
+        'AiAssistantDrawer "Rank Isomers (CASE)" chip dispatches ai_rank_regioisomers_case & MarkdownChem renders replies',
+        clickedCase &&
+          caseLog.some((e) => e.cmd === 'ai_rank_regioisomers_case') &&
+          /CASE/i.test(caseStatus) &&
+          mdState.hasMdRoot &&
+          mdState.innerText.length > 10 &&
+          mdState.errors === 0,
+        `caseStatus="${caseStatus.slice(0, 60)}" mdRoot=${mdState.hasMdRoot} errs=${mdState.errors}`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6f-6. CommandPalette v0.5-v1.0 commands discovery & execution
+    // -------------------------------------------------------------------------
+    {
+      const G = 'v0.5-v1.0 Palette';
+      page = await freshPage();
+      page.phase = 'v1-palette';
+      await parkMouse();
+      await blur();
+
+      const runPaletteCmd = async (query, expectTitleRe) => {
+        await parkMouse();
+        await blur();
+        await page.key('k', { modifiers: Meta });
+        await settle(160);
+        await page.eval(`(() => {
+          const inp = document.querySelector('.palette-input');
+          if (!inp) return false;
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(inp, ${JSON.stringify(query)});
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        })()`);
+        await settle(140);
+        const topText = await page.eval(`document.querySelector('.palette-row')?.textContent?.trim() || ''`);
+        const matched = expectTitleRe.test(topText);
+        const n = await ipcLen();
+        await page.key('Enter');
+        await settle(320);
+        const log = await ipcSince(n);
+        return { matched, topText, log };
+      };
+
+      const cmdChecks = [
+        ['Open 2D NMR', /Open 2D NMR Spectrum/i, async (r) => r.log.some((e) => e.cmd === 'nmr_load_2d_spectrum') && await page.eval(`!!document.querySelector('[aria-label="BondSmith 2D NMR Contour Canvas"]')`), null],
+        ['TLC Plate Builder', /TLC Plate Builder/i, async () => await page.eval(`!!document.querySelector('.bs-tlc-dialog')`), '.bs-tlc-dialog'],
+        ['HELM Biopolymer', /HELM Biopolymer Builder/i, async () => await page.eval(`!!document.querySelector('.bs-helm-dialog')`), '.bs-helm-dialog'],
+        ['Supporting Information', /Supporting Information Compiler/i, async () => await page.eval(`!!document.querySelector('.bs-si-dialog')`), '.bs-si-dialog'],
+        ['Batch NMR', /Batch NMR Folder Processor/i, async () => await page.eval(`!!document.querySelector('.bs-bnmr-dialog')`), '.bs-bnmr-dialog'],
+        ['Detect Trace Impurities', /Detect Trace Impurities/i, async (r) => r.log.some((e) => e.cmd === 'nmr_detect_impurities'), null],
+        ['Deconvolve Visible', /Deconvolve Visible NMR Region/i, async (r) => r.log.some((e) => e.cmd === 'nmr_deconvolve_region'), null],
+        ['Toggle CIP', /Toggle CIP/i, async (r) => r.log.some((e) => e.cmd === 'set_layout_annotation_options'), null],
+        ['Toggle Atom Numbers', /Toggle Atom Numbers/i, async (r) => r.log.some((e) => e.cmd === 'set_layout_annotation_options'), null],
+        ['Export LaTeX chemfig', /Export LaTeX chemfig/i, async (r) => r.log.some((e) => e.cmd === 'chem_export_chemfig'), null],
+        ['Export NMReData', /Export NMReData v2\.0/i, async (r) => r.log.some((e) => e.cmd === 'chem_export_nmredata'), null],
+        ['Rank Regioisomers', /Rank Regioisomers \(CASE\)/i, async (r) => r.log.some((e) => e.cmd === 'ai_rank_regioisomers_case'), null],
+      ];
+
+      const passedCmds = [];
+      const failedCmds = [];
+      for (const [query, re, verifyFn, modalSel] of cmdChecks) {
+        const res = await runPaletteCmd(query, re);
+        const ok = res.matched && (await verifyFn(res));
+        if (ok) passedCmds.push(query);
+        else failedCmds.push(`${query} (top="${res.topText.slice(0, 32)}")`);
+        if (modalSel) {
+          await page.key('Escape');
+          await settle(160);
+        }
+      }
+      R.record(
+        G,
+        `CommandPalette discovers & executes all ${cmdChecks.length} new v0.5-v1.0 commands cleanly`,
+        failedCmds.length === 0,
+        failedCmds.length ? `failed: ${failedCmds.join(' ; ')}` : `${passedCmds.length}/${cmdChecks.length} executed`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6f-6. W4-FIX-9 Red-Team Regression Checks (RED-05 / RED-18 / RED-19 / RED-20)
+    // -------------------------------------------------------------------------
+    {
+      const G = 'W4-FIX-9 Regressions';
+      page = await freshPage();
+      page.phase = 'w4-fix-9-regressions';
+      await parkMouse();
+      await blur();
+
+      // 1. RED-18 P0-3 / RED-19 P1-1: TlcPlateModal Escape works when an <input> inside the dialog has focus
+      await page.clickSelector('.tool-rail button[aria-label="TLC Plate"]');
+      await settle(180);
+      const tlcFocusedInput = await page.eval(`(() => {
+        const inp = document.querySelector('.bs-tlc-dialog input');
+        if (!inp) return false;
+        inp.focus();
+        return document.activeElement === inp;
+      })()`);
+      await page.key('Escape');
+      await settle(160);
+      const tlcClosedFromInput = !(await page.eval(`!!document.querySelector('.bs-tlc-dialog')`));
+      R.record(
+        G,
+        'TlcPlateModal Escape closes modal even when focus is inside a dialog input',
+        tlcFocusedInput && tlcClosedFromInput,
+        `focusedInput=${tlcFocusedInput} closed=${tlcClosedFromInput}`,
+      );
+
+      // 2. RED-18 P1-2 / RED-19 P1-2: HelmBuilderModal cyclic toggle on default Ac-RGD-NH2, single H, D-Phe-Gly, RGDdFV
+      await page.clickSelector('.tool-rail button[aria-label="HELM Biopolymer"]');
+      await settle(180);
+      const setHelmSeq = async (val) => {
+        await page.eval(`(() => {
+          const inp = document.querySelector('.bs-helm-input');
+          if (!inp) return;
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(inp, ${JSON.stringify(val)});
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await settle(120);
+      };
+      // Single-letter "H" -> Histidine (1 monomer, valid)
+      await setHelmSeq('H');
+      const helmH = await page.eval(`({
+        err: !!document.querySelector('.bs-helm-error'),
+        helm: document.querySelector('.bs-helm-string-code')?.textContent?.trim() || '',
+      })`);
+      // D-Phe-Gly -> 2-mer [dF].G
+      await setHelmSeq('D-Phe-Gly');
+      const helmDPhe = await page.eval(`({
+        err: !!document.querySelector('.bs-helm-error'),
+        helm: document.querySelector('.bs-helm-string-code')?.textContent?.trim() || '',
+      })`);
+      // RGDdFV -> 5-mer R.G.D.[dF].V
+      await setHelmSeq('RGDdFV');
+      const helmCompactD = await page.eval(`({
+        err: !!document.querySelector('.bs-helm-error'),
+        helm: document.querySelector('.bs-helm-string-code')?.textContent?.trim() || '',
+      })`);
+      // Default Ac-RGD-NH2 + toggle Cyclic ON -> strips caps & inserts cleanly in mock Rust
+      await setHelmSeq('Ac-RGD-NH2');
+      await page.clickSelector('.bs-helm-cyclic-btn');
+      await settle(140);
+      const nHelmCyc = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-helm-footer button')).find(b => /Insert on Canvas/.test(b.textContent || ''))?.click(), true`);
+      await settle(280);
+      const helmCycClosed = !(await page.eval(`!!document.querySelector('.bs-helm-dialog')`));
+      const helmCycLog = await ipcSince(nHelmCyc);
+      R.record(
+        G,
+        'HelmBuilderModal matches helm.rs on H, D-Phe-Gly, RGDdFV & default Ac-RGD-NH2 Cyclic toggle insert',
+        !helmH.err &&
+          helmH.helm === 'PEPTIDE1{H}$$$$' &&
+          !helmDPhe.err &&
+          helmDPhe.helm === 'PEPTIDE1{[dF].G}$$$$' &&
+          !helmCompactD.err &&
+          helmCompactD.helm === 'PEPTIDE1{R.G.D.[dF].V}$$$$' &&
+          helmCycClosed &&
+          helmCycLog.some((e) => e.cmd === 'chem_build_helm_biopolymer'),
+        `H="${helmH.helm}" DPhe="${helmDPhe.helm}" RGDdFV="${helmCompactD.helm}" cycClosed=${helmCycClosed}`,
+      );
+
+      // 3. RED-18 P1-6: SupportingInfoModal native Save cancel does NOT show a green completion receipt
+      await page.key('k', { modifiers: Meta });
+      await settle(140);
+      await page.eval(`(() => {
+        const inp = document.querySelector('.palette-input');
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        set.call(inp, 'Supporting Information');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await settle(120);
+      await page.key('Enter');
+      await settle(180);
+      await page.eval(`window.__mockState.nextDialogCancel = true;`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-si-footer button')).find(b => /Compile SI PDF/.test(b.textContent || ''))?.click(), true`);
+      await settle(260);
+      const siCancelReceipt = await page.eval(`!!document.querySelector('.bs-si-receipt')`);
+      await page.key('Escape');
+      await settle(150);
+      R.record(
+        G,
+        'SupportingInfoModal Save dialog cancel resets cleanly with no green completion receipt',
+        !siCancelReceipt,
+        `receiptShown=${siCancelReceipt}`,
+      );
+
+      // 4. RED-20 P1-7 & RED-18 P0-2: 2D SpectraInspector Export 2D SVG routes to nmr_export_2d_figure & hides 1D-only sections;
+      //    baseline spline knot drag commits ONE IPC on pointerup (not 60Hz on pointermove)
+      await page.key('2', { modifiers: Meta });
+      await settle(260);
+      // Load 1D fixture first and add a baseline spline knot, then switch Auto -> Spline Knots
+      await page.eval(`(() => {
+        const s = document.querySelector('select[aria-label^="Quick-load"]');
+        if (!s || s.options.length < 2) return;
+        const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        set.call(s, s.options[1].value);
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await settle(300);
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Baseline correction mode"] [role="radio"]')).find(b => /Spline/i.test(b.textContent || ''))?.click(), true`);
+      await settle(140);
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Processing and apodization"] button')).find(b => (b.textContent || '').includes('+ Add Knot'))?.click(), true`);
+      await settle(180);
+      // RED-18 P0-2: dragging a spline knot across multiple pointermove events commits <= 1 IPC on pointerup
+      const spRectKnot = await page.eval(`window.__e2e.rect('.viewport-canvas')`);
+      let knotMoveIpcs = 0;
+      if (spRectKnot) {
+        const nDrag = await ipcLen();
+        const startX = spRectKnot.x + spRectKnot.w * 0.42;
+        const startY = spRectKnot.y + spRectKnot.h * 0.72;
+        await page.mouse('mousePressed', startX, startY, { button: 'left', clickCount: 1 });
+        for (let step = 1; step <= 8; step++) {
+          await page.mouse('mouseMoved', startX + step * 6, startY);
+          await sleep(16);
+        }
+        await page.mouse('mouseReleased', startX + 48, startY, { button: 'left' });
+        await settle(180);
+        knotMoveIpcs = (await ipcSince(nDrag)).filter((e) => e.cmd === 'nmr_update_processing_params').length;
+      }
+      // Switch Auto -> Spline Knots and verify knots are re-sent to Rust
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Baseline correction mode"] [role="radio"]')).find(b => /Auto/i.test(b.textContent || ''))?.click(), true`);
+      await settle(160);
+      const nResync = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('[aria-label="Baseline correction mode"] [role="radio"]')).find(b => /Spline/i.test(b.textContent || ''))?.click(), true`);
+      await settle(220);
+      const resyncLog = await ipcSince(nResync);
+      const splineResentKnots = resyncLog.some(
+        (e) =>
+          e.cmd === 'nmr_update_processing_params' &&
+          Array.isArray(e.args?.req?.manual_baseline_knots_ppm) &&
+          e.args.req.manual_baseline_knots_ppm.length >= 1,
+      );
+
+      // Now switch into 2D mode and verify SpectraInspector hides 1D Processing & routes Export 2D SVG to nmr_export_2d_figure
+      await page.eval(`Array.from(document.querySelectorAll('.tool-options button')).find(el => el.textContent?.trim() === 'Load 2D NMR')?.click(), true`);
+      await settle(340);
+      const has1dProcIn2d = await page.eval(`!!document.querySelector('[aria-label="Processing and apodization"]')`);
+      const nInsp2dExp = await ipcLen();
+      const clickedInsp2dSvg = await page.eval(`(() => {
+        const b = Array.from(document.querySelectorAll('.inspector button')).find(el => el.textContent?.trim() === 'Export 2D SVG');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await settle(240);
+      const insp2dLog = await ipcSince(nInsp2dExp);
+      R.record(
+        G,
+        'Baseline knot drag avoids 60Hz IPC storm, Auto->Spline resyncs knots & 2D SpectraInspector hides 1D controls and routes Export SVG to 2D',
+        knotMoveIpcs <= 1 &&
+          splineResentKnots &&
+          !has1dProcIn2d &&
+          clickedInsp2dSvg &&
+          insp2dLog.some((e) => e.cmd === 'nmr_export_2d_figure') &&
+          !insp2dLog.some((e) => e.cmd === 'spectra_export_figure'),
+        `knotMoveIpcs=${knotMoveIpcs} splineResent=${splineResentKnots} procHiddenIn2d=${!has1dProcIn2d} exp2d=${insp2dLog.some((e) => e.cmd === 'nmr_export_2d_figure')}`,
+      );
+
+      // 5. RED-20 P1-2: RichTextToolbar .bs-rtt-popover z-index stays <= 20 (below AI drawer and modals)
+      const rttZOk = await page.eval(`(() => {
+        const probe = document.createElement('div');
+        probe.className = 'bs-rtt-popover';
+        document.body.appendChild(probe);
+        const z = Number(getComputedStyle(probe).zIndex);
+        probe.remove();
+        return Number.isFinite(z) && z <= 20;
+      })()`);
+      R.record(
+        G,
+        'RichTextToolbar .bs-rtt-popover z-index stays <= 20 (below AI drawer and modals)',
+        rttZOk,
+        `rttZOk=${rttZOk}`,
+      );
+
+      // 6. RED-18 P0-1: Pending crash recovery banner prevents debounced write_autosave_snapshot clobber
+      page = await freshPage({
+        extraInit: `window.__mockState.autosaveRecovery = {
+          has_recovery: true,
+          recovery_path: '/tmp/mock-autosave/crashed.chemz',
+          document_name: 'CrashedStudy.chemz',
+          saved_at_iso: new Date().toISOString(),
+          compound_count: 2,
+          byte_size: 8192,
+        };`,
+      });
+      page.phase = 'w4-fix-9-autosave-guard';
+      const bannerVisible = await page.eval(`!!document.querySelector('.recovery-banner')`);
+      const nAuto = await ipcLen();
+      await page.clickSelector('.study-tree .tree-add-btn');
+      await sleep(2750);
+      const autoLog = await ipcSince(nAuto);
+      const clobbered = autoLog.some((e) => e.cmd === 'write_autosave_snapshot');
+      R.record(
+        G,
+        'Pending crash-recovery banner blocks debounced write_autosave_snapshot even after edits',
+        bannerVisible && !clobbered,
+        `bannerVisible=${bannerVisible} writeAutosaveFired=${clobbered}`,
+      );
+
+      // 7. W5-CLEAN-6: HelmBuilderModal 100% helm.rs parity (cyclo(H-G-A), H-ALA-OH, PEPTIDE1{H.G.A}, ASp, c(1)YIQNC(1), H-RGD-NH2, Cyclic toggle on H-A-G)
+      page = await freshPage();
+      page.phase = 'w5-clean-6-helm-tlc-ai';
+      await parkMouse();
+      await page.clickSelector('.tool-rail button[aria-label="HELM Biopolymer"]');
+      await settle(180);
+      const setHelmSeqW5 = async (val) => {
+        await page.eval(`(() => {
+          const inp = document.querySelector('.bs-helm-input');
+          if (!inp) return;
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(inp, ${JSON.stringify(val)});
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await settle(100);
+      };
+      const readHelmW5 = async () =>
+        await page.eval(`({
+          val: document.querySelector('.bs-helm-input')?.value || '',
+          err: !!document.querySelector('.bs-helm-error'),
+          helm: document.querySelector('.bs-helm-string-code')?.textContent?.trim() || '',
+          beads: document.querySelectorAll('.bs-helm-bead').length,
+          cyclic: document.querySelector('.bs-helm-cyclic-btn')?.getAttribute('aria-checked') === 'true',
+        })`);
+
+      await setHelmSeqW5('cyclo(H-G-A)');
+      const w5CycloHGA = await readHelmW5();
+      await setHelmSeqW5('H-ALA-OH');
+      const w5HAlaOh = await readHelmW5();
+      await setHelmSeqW5('H-D-ALA-OH');
+      const w5HDAlaOh = await readHelmW5();
+      await setHelmSeqW5('PEPTIDE1{H.G.A}$$$$');
+      const w5HelmHGA = await readHelmW5();
+      await setHelmSeqW5('PEPTIDE1{H}$$$$');
+      const w5HelmH = await readHelmW5();
+      await setHelmSeqW5('ASp');
+      const w5ASp = await readHelmW5();
+      await setHelmSeqW5('c(1)YIQNC(1)');
+      const w5Disulf = await readHelmW5();
+      await setHelmSeqW5('H-RGD-NH2');
+      const w5HRgd = await readHelmW5();
+      await setHelmSeqW5('AC-NH2');
+      const w5AcNh2 = await readHelmW5();
+      await setHelmSeqW5('H-NH2');
+      const w5HNh2 = await readHelmW5();
+      await setHelmSeqW5('H-A-G');
+      await page.clickSelector('.bs-helm-cyclic-btn');
+      await settle(120);
+      const w5CycHAG = await readHelmW5();
+      await page.key('Escape');
+      await settle(150);
+
+      R.record(
+        G,
+        'HelmBuilderModal matches helm.rs on cyclo(H-G-A), H-ALA-OH, PEPTIDE1{H.G.A}, ASp, c(1)YIQNC(1), H-RGD-NH2 & H-A-G Cyclic toggle',
+        !w5CycloHGA.err &&
+          w5CycloHGA.helm === 'PEPTIDE1{H.G.A}$PEPTIDE1,PEPTIDE1,1:R1-3:R2$$$' &&
+          w5CycloHGA.beads === 3 &&
+          !w5HAlaOh.err &&
+          w5HAlaOh.helm === 'PEPTIDE1{A}$$$$' &&
+          w5HAlaOh.beads === 1 &&
+          !w5HDAlaOh.err &&
+          w5HDAlaOh.helm === 'PEPTIDE1{[dA]}$$$$' &&
+          !w5HelmHGA.err &&
+          w5HelmHGA.helm === 'PEPTIDE1{H.G.A}$$$$' &&
+          !w5HelmH.err &&
+          w5HelmH.helm === 'PEPTIDE1{H}$$$$' &&
+          !w5ASp.err &&
+          w5ASp.helm === 'PEPTIDE1{A.S.[dP]}$$$$' &&
+          w5ASp.beads === 3 &&
+          !w5Disulf.err &&
+          !w5Disulf.cyclic &&
+          w5Disulf.helm === 'PEPTIDE1{[dC].Y.I.Q.N.C}$PEPTIDE1,PEPTIDE1,1:R3-6:R3$$$' &&
+          w5HRgd.err &&
+          !w5AcNh2.err &&
+          w5AcNh2.helm === 'PEPTIDE1{A.C.[am]}$$$$' &&
+          !w5HNh2.err &&
+          w5HNh2.helm === 'PEPTIDE1{H.[am]}$$$$' &&
+          !w5CycHAG.err &&
+          w5CycHAG.val === 'H-A-G' &&
+          w5CycHAG.helm === 'PEPTIDE1{H.A.G}$PEPTIDE1,PEPTIDE1,1:R1-3:R2$$$',
+        `cycloHGA="${w5CycloHGA.helm}" H-ALA-OH="${w5HAlaOh.helm}" ASp="${w5ASp.helm}" disulfCyc=${w5Disulf.cyclic} H-RGD-err=${w5HRgd.err} cycHAG="${w5CycHAG.val}"`,
+      );
+
+      // 8. W5-CLEAN-6: TlcPlateModal desktop Export SVG uses native save dialog, handles cancel honestly & passes output_path
+      await page.clickSelector('.tool-rail button[aria-label="TLC Plate"]');
+      await settle(180);
+      await page.eval(`window.__mockState.nextDialogCancel = true;`);
+      const nTlcExpCancel = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-tlc-footer button')).find(b => /Export SVG/.test(b.textContent || ''))?.click(), true`);
+      await settle(200);
+      const tlcCancelLog = await ipcSince(nTlcExpCancel);
+      const tlcCancelToast = await page.eval(`(document.querySelector('.bs-tlc-toast')?.textContent || '').trim()`);
+      const nTlcExpOk = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-tlc-footer button')).find(b => /Export SVG/.test(b.textContent || ''))?.click(), true`);
+      await settle(220);
+      const tlcOkLog = await ipcSince(nTlcExpOk);
+      const tlcOkRenderCall = tlcOkLog.find((e) => e.cmd === 'chem_render_tlc_svg');
+      const tlcOkStatus = await statusMsg();
+      await page.key('Escape');
+      await settle(150);
+      R.record(
+        G,
+        'TlcPlateModal Export SVG uses native save dialog, cancels cleanly without toast & passes output_path',
+        tlcCancelLog.some((e) => e.cmd === 'export_pick_save_path_dialog') &&
+          !tlcCancelLog.some((e) => e.cmd === 'chem_render_tlc_svg') &&
+          tlcCancelToast === '' &&
+          Boolean(tlcOkRenderCall?.args?.plate?.output_path) &&
+          /Saved TLC plate SVG to \/tmp\/mock-exports\/tlc_plate\.svg/.test(tlcOkStatus),
+        `cancelRender=${tlcCancelLog.some((e) => e.cmd === 'chem_render_tlc_svg')} outPath="${tlcOkRenderCall?.args?.plate?.output_path || ''}" status="${tlcOkStatus}"`,
+      );
+
+      // 9. W5-CLEAN-6: AiAssistantDrawer open-from-untitled isolation (Study A chat does NOT bleed into Study B; Save migrates cleanly)
+      page = await freshPage();
+      page.phase = 'w5-clean-6-ai-isolation';
+      await page.eval(`(() => {
+        for (const k of Object.keys(localStorage)) {
+          if (k.startsWith('bondsmith:ai-chat:v1:')) localStorage.removeItem(k);
+        }
+      })()`);
+      await page.key('I', { modifiers: Shift | Meta });
+      await settle(260);
+      await page.eval(`Array.from(document.querySelectorAll('.ai-quick-actions .ai-chip')).find(el => el.textContent?.trim() === 'Rank Isomers (CASE)')?.click(), true`);
+      await settle(340);
+      const aiCountStudyA = await page.eval(`document.querySelectorAll('.ai-msg-assistant').length`);
+      // Open Study B (Opened.chemz) via Cmd+O from untitled Study A (session:*)
+      await page.key('o', { modifiers: Meta });
+      await settle(360);
+      const aiCountStudyB = await page.eval(`document.querySelectorAll('.ai-msg-assistant').length`);
+      const aiStorageKeysAfterOpen = await page.eval(`Object.keys(localStorage).filter(k => k.startsWith('bondsmith:ai-chat:v1:')).length`);
+
+      // Now verify genuine Save (Cmd+S) on untitled Study C migrates chat without wiping it
+      page = await freshPage();
+      page.phase = 'w5-clean-6-ai-save-migrate';
+      await page.eval(`(() => {
+        for (const k of Object.keys(localStorage)) {
+          if (k.startsWith('bondsmith:ai-chat:v1:')) localStorage.removeItem(k);
+        }
+      })()`);
+      await page.key('I', { modifiers: Shift | Meta });
+      await settle(260);
+      await page.eval(`Array.from(document.querySelectorAll('.ai-quick-actions .ai-chip')).find(el => el.textContent?.trim() === 'Rank Isomers (CASE)')?.click(), true`);
+      await settle(340);
+      const aiCountBeforeSave = await page.eval(`document.querySelectorAll('.ai-msg-assistant').length`);
+      await page.key('s', { modifiers: Meta });
+      await settle(340);
+      const aiCountAfterSave = await page.eval(`document.querySelectorAll('.ai-msg-assistant').length`);
+      const aiBadgeOpacity = await page.eval(`(() => {
+        const b = document.querySelector('.study-tree .st-complete-badge');
+        return b ? getComputedStyle(b).opacity : '';
+      })()`);
+      R.record(
+        G,
+        'AiAssistantDrawer isolates untitled Study A chat on Cmd+O Open, migrates on Cmd+S Save & StudyTree badges have opacity 1',
+        aiCountStudyA >= 1 &&
+          aiCountStudyB === 0 &&
+          aiStorageKeysAfterOpen === 1 &&
+          aiCountBeforeSave >= 1 &&
+          aiCountAfterSave === aiCountBeforeSave &&
+          aiBadgeOpacity === '1',
+        `studyA=${aiCountStudyA} studyB=${aiCountStudyB} storageKeys=${aiStorageKeysAfterOpen} save=${aiCountBeforeSave}->${aiCountAfterSave} badgeOpacity=${aiBadgeOpacity}`,
+      );
+    }
+  }
+
+  // =============================================================================
   // 7. Dead-button sweep (each visible button on a fresh page)
   // =============================================================================
   if (!QUICK) {
@@ -3212,7 +4547,8 @@ try {
         const target = await page.eval(`(() => { const bs = Array.from(document.querySelectorAll('button')).filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
           const b = bs[${i}]; if (!b) return null;
           if (b.matches('.mode-tab.is-active, .rail-btn.is-active, .style-option.is-active, .choice-btn.is-active, [aria-pressed="true"], [aria-checked="true"]') ||
-              (b.closest('.inspector-stack-bar') && b.nextElementSibling?.matches('button[aria-label^="Hide "][aria-pressed="true"]') && !b.parentElement?.querySelector(':scope > button[aria-label^="Remove "]'))) return { skip: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48) };
+              (b.closest('.inspector-stack-bar') && b.nextElementSibling?.matches('button[aria-label^="Hide "][aria-pressed="true"]') && !b.parentElement?.querySelector(':scope > button[aria-label^="Remove "]')) ||
+              (b.disabled && b.matches('.study-tree .compound-action.danger'))) return { skip: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48) };
           b.id ||= 'e2e-btn-${i}';
           window.__mut = 0; new MutationObserver(m => { window.__mut += m.filter(x => !(x.target.closest && x.target.closest('.hz-telemetry'))).length; }).observe(document.body, {subtree: true, childList: true, attributes: true, characterData: true});
           window.__ipc0 = window.__ipcLog.length; window.__cv0 = window.__e2e.canvasStats()?.hash;

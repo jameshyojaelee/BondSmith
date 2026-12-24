@@ -18,9 +18,9 @@
 //! RDKit is not included. Structures from SMILES use the 2D layout of `chem_model::naming`, and
 //! copied SMILES are valid but not canonical. InChIKeys, CIP labels and "Clean up 2D" are missing.
 
+extern crate self as bondsmith_ai;
 #[cfg(target_arch = "wasm32")]
 extern crate bondsmith_memfs as std;
-extern crate self as bondsmith_ai;
 extern crate self as tauri;
 
 #[path = "../../../apps/desktop/src-tauri/src/backend.rs"]
@@ -43,6 +43,8 @@ pub mod scheme_ops;
 pub mod scheme_templates;
 #[path = "../../../apps/desktop/src-tauri/src/v04_dto.rs"]
 pub mod v04_dto;
+#[path = "../../tauri-plugin-bondsmith/src/v05_pure.rs"]
+pub mod v05_pure;
 
 pub mod commands;
 #[cfg(target_arch = "wasm32")]
@@ -173,4 +175,46 @@ pub fn supported_commands() -> String {
 #[must_use]
 pub fn wasm_capabilities() -> String {
     serde_json::json!(WasmCapabilities::current()).to_string()
+}
+
+/// Pure-Rust v0.5 LaTeX `chemfig` / standalone TikZ exporter.
+///
+/// Accepts either `{ "req": { ... } }` or direct [`v05_pure::ExportChemfigRequest`] JSON (empty
+/// string / `"{}"` exports the active canvas with default `chemfig` options).
+#[wasm_bindgen]
+pub fn chemfig(args_json: &str) -> Result<String, JsValue> {
+    with_engine(|engine| commands::run_v05_direct(engine, "chem_export_chemfig", args_json))
+}
+
+/// Pure-Rust v0.5 FAIR NMReData v2.0 `.sdf` exporter.
+///
+/// Accepts either `{ "req": { ... } }` or direct [`v05_pure::ExportNmreDataRequest`] JSON.
+#[wasm_bindgen]
+pub fn nmredata(args_json: &str) -> Result<String, JsValue> {
+    with_engine(|engine| commands::run_v05_direct(engine, "chem_export_nmredata", args_json))
+}
+
+/// Pure-Rust v0.5 Fulmer (2010) 1D NMR trace-impurity detector.
+///
+/// Accepts either `{ "req": { ... } }` or direct [`v05_pure::DetectNmrImpuritiesRequest`] JSON
+/// (uses the loaded 1D spectrum or an explicit `peaks` array).
+#[wasm_bindgen]
+pub fn detect_trace_impurities(args_json: &str) -> Result<String, JsValue> {
+    with_engine(|engine| commands::run_v05_direct(engine, "nmr_detect_impurities", args_json))
+}
+
+/// Pure-Rust v0.5 bounded nonlinear least-squares 1D NMR line-shape deconvolution.
+///
+/// Accepts either `{ "req": { ... } }` or direct [`v05_pure::DeconvolveNmrRegionRequest`] JSON.
+#[wasm_bindgen]
+pub fn deconvolve_region(args_json: &str) -> Result<String, JsValue> {
+    with_engine(|engine| commands::run_v05_direct(engine, "nmr_deconvolve_region", args_json))
+}
+
+/// Pure-Rust v0.5 peptide, DNA, RNA, and modified oligonucleotide (HELM) builder.
+///
+/// Accepts either `{ "req": { ... } }` or direct [`v05_pure::BuildHelmBiopolymerRequest`] JSON.
+#[wasm_bindgen]
+pub fn build_biopolymer_helm(args_json: &str) -> Result<String, JsValue> {
+    with_engine(|engine| commands::run_v05_direct(engine, "chem_build_helm_biopolymer", args_json))
 }

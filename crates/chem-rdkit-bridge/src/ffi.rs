@@ -3,8 +3,9 @@
 //! This is the only module that contains `unsafe` code. Invariants relied upon:
 //! * on desktop, every function pointer is resolved from `RdkitBridge::lib`, which is stored in
 //!   the same struct and therefore outlives the pointers;
-//! * on iOS with `bondsmith_ios_static_rdkit`, the 9 C ABI entry points are statically linked
-//!   from `ChemRdkit.xcframework` (`libchem_rdkit.a`);
+//! * on iOS with `bondsmith_ios_static_rdkit`, the C ABI entry points are statically linked
+//!   from `ChemRdkit.xcframework` (`libchem_rdkit.a`) (with `chem_bridge_embed_conformers_json`
+//!   enabled automatically when `bondsmith_ios_static_etkdg` is detected in the archive);
 //! * every pointer the library hands out is released with the library's own
 //!   `chem_bridge_free_string` / `chem_bridge_free_buffer` (no cross-allocator frees);
 //! * the library catches all C++ exceptions, so no unwinding crosses the boundary.
@@ -16,9 +17,25 @@ pub const EXPECTED_ABI_VERSION: u32 = 1;
 /// Environment variable that overrides library discovery (file or directory).
 pub const LIB_ENV_VAR: &str = "BONDSMITH_RDKIT_LIB";
 
+/// Normalizes a Rust `u32` seed into a strictly positive `c_int` for RDKit ETKDGv3.
+///
+/// RDKit treats negative seeds as unseeded and computes per-conformer seeds as
+/// `(ci + 1) * randomSeed`, which collapses `randomSeed == 0` to a single unique conformer.
+/// Mapping `0` (and `0x8000_0000` after masking) to `0x517c_c1b7` matches `chem_bridge.cpp`
+/// and guarantees strictly positive deterministic multi-conformer sampling.
+#[cfg(any(
+    not(any(target_os = "ios", target_arch = "wasm32")),
+    bondsmith_ios_static_etkdg
+))]
+fn normalize_etkdg_seed(seed: u32) -> std::ffi::c_int {
+    let masked = seed & 0x7fff_ffff;
+    let positive = if masked == 0 { 0x517c_c1b7 } else { masked };
+    positive as std::ffi::c_int
+}
+
 #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
 mod desktop {
-    use std::ffi::{CStr, CString, c_char};
+    use std::ffi::{CStr, CString, c_char, c_int};
     use std::path::{Path, PathBuf};
 
     use libloading::Library;
@@ -33,6 +50,14 @@ mod desktop {
     type JsonFn = unsafe extern "C" fn(*const c_char, *mut *mut c_char, *mut *mut c_char) -> i32;
     type CoordsFn =
         unsafe extern "C" fn(*const c_char, *mut *mut u8, *mut usize, *mut *mut c_char) -> i32;
+    type EmbedConformersFn = unsafe extern "C" fn(
+        *const c_char,
+        c_int,
+        c_int,
+        c_int,
+        *mut *mut c_char,
+        *mut *mut c_char,
+    ) -> i32;
     type FreeStrFn = unsafe extern "C" fn(*mut c_char);
     type FreeBufFn = unsafe extern "C" fn(*mut u8);
 
@@ -97,6 +122,7 @@ mod desktop {
         clean_2d: JsonFn,
         props_from_molblock: JsonFn,
         smiles_coords: CoordsFn,
+        embed_conformers_json: Option<EmbedConformersFn>,
         free_string: FreeStrFn,
         free_buffer: FreeBufFn,
         // Must be declared last so it is dropped after nothing else can use the pointers.
@@ -109,14 +135,19 @@ mod desktop {
                 .field("path", &self.path)
                 .field("rdkit_version", &self.rdkit_version)
                 .field("abi_version", &self.abi_version)
+                .field("has_etkdg_conformers", &self.embed_conformers_json.is_some())
                 .finish_non_exhaustive()
         }
     }
 
-    fn sym<T: Copy>(lib: &Library, path: &Path, name: &'static str) -> Result<T, BridgeError> {
+    /// # Safety
+    ///
+    /// `T` must match the exact `extern "C"` function pointer signature exported as `name`
+    /// in `chem_bridge.h`, and the returned pointer must never be invoked after `lib` is dropped.
+    unsafe fn sym<T: Copy>(lib: &Library, path: &Path, name: &'static str) -> Result<T, BridgeError> {
         let cname = format!("{name}\0");
-        // SAFETY: `T` is the exact `extern "C"` signature declared in chem_bridge.h for
-        // `name`; the pointer is copied out and only used while `lib` is alive.
+        // SAFETY: caller upholds that `T` matches the exact C ABI signature of `name`
+        // and that the copied function pointer does not outlive `lib`.
         unsafe { lib.get::<T>(cname.as_bytes()) }
             .map(|s| *s)
             .map_err(|source| BridgeError::Symbol {
@@ -124,6 +155,17 @@ mod desktop {
                 path: path.to_path_buf(),
                 source,
             })
+    }
+
+    /// # Safety
+    ///
+    /// `T` must match the exact `extern "C"` function pointer signature exported as `name`
+    /// in `chem_bridge.h`, and any returned pointer must never be invoked after `lib` is dropped.
+    unsafe fn opt_sym<T: Copy>(lib: &Library, name: &'static str) -> Option<T> {
+        let cname = format!("{name}\0");
+        // SAFETY: caller upholds that `T` matches the exact C ABI signature of `name`
+        // and that the copied function pointer does not outlive `lib`.
+        unsafe { lib.get::<T>(cname.as_bytes()) }.ok().map(|s| *s)
     }
 
     impl RdkitBridge {
@@ -147,7 +189,8 @@ mod desktop {
                 path: path.clone(),
                 source,
             })?;
-            let abi: AbiFn = sym(&lib, &path, "chem_bridge_abi_version")?;
+            // SAFETY: `AbiFn` matches `chem_bridge_abi_version` in chem_bridge.h; `lib` stays alive.
+            let abi: AbiFn = unsafe { sym(&lib, &path, "chem_bridge_abi_version") }?;
             // SAFETY: no arguments, returns a plain integer.
             let abi_version = unsafe { abi() };
             if abi_version != EXPECTED_ABI_VERSION {
@@ -156,24 +199,41 @@ mod desktop {
                     found: abi_version,
                 });
             }
-            let version: VersionFn = sym(&lib, &path, "chem_bridge_rdkit_version")?;
+            // SAFETY: `VersionFn` matches `chem_bridge_rdkit_version` in chem_bridge.h.
+            let version: VersionFn = unsafe { sym(&lib, &path, "chem_bridge_rdkit_version") }?;
             // SAFETY: returns a static NUL-terminated string owned by the library.
             let rdkit_version = unsafe { CStr::from_ptr(version()) }
                 .to_string_lossy()
                 .into_owned();
-            Ok(Self {
-                rdkit_version,
-                abi_version,
-                build_info: sym(&lib, &path, "chem_bridge_build_info_json")?,
-                from_smiles: sym(&lib, &path, "chem_bridge_from_smiles_json")?,
-                clean_2d: sym(&lib, &path, "chem_bridge_clean_2d_molblock")?,
-                props_from_molblock: sym(&lib, &path, "chem_bridge_mol_properties_from_molblock")?,
-                smiles_coords: sym(&lib, &path, "chem_bridge_smiles_coords_f32")?,
-                free_string: sym(&lib, &path, "chem_bridge_free_string")?,
-                free_buffer: sym(&lib, &path, "chem_bridge_free_buffer")?,
-                path,
-                _lib: lib,
-            })
+            // SAFETY: each symbol type alias matches the exact C ABI declaration in chem_bridge.h
+            // (verified for ABI 1 above), and `_lib` is stored last in `Self` so it outlives all
+            // copied function pointers.
+            unsafe {
+                Ok(Self {
+                    rdkit_version,
+                    abi_version,
+                    build_info: sym(&lib, &path, "chem_bridge_build_info_json")?,
+                    from_smiles: sym(&lib, &path, "chem_bridge_from_smiles_json")?,
+                    clean_2d: sym(&lib, &path, "chem_bridge_clean_2d_molblock")?,
+                    props_from_molblock: sym(
+                        &lib,
+                        &path,
+                        "chem_bridge_mol_properties_from_molblock",
+                    )?,
+                    smiles_coords: sym(&lib, &path, "chem_bridge_smiles_coords_f32")?,
+                    embed_conformers_json: opt_sym(&lib, "chem_bridge_embed_conformers_json"),
+                    free_string: sym(&lib, &path, "chem_bridge_free_string")?,
+                    free_buffer: sym(&lib, &path, "chem_bridge_free_buffer")?,
+                    path,
+                    _lib: lib,
+                })
+            }
+        }
+
+        /// Whether the loaded `libchem_rdkit` exports the optional ETKDGv3 conformer
+        /// embedding symbol (`chem_bridge_embed_conformers_json`).
+        pub fn has_etkdg_conformers(&self) -> bool {
+            self.embed_conformers_json.is_some()
         }
 
         /// Path the library was loaded from.
@@ -312,6 +372,39 @@ mod desktop {
             }
             Ok(coords)
         }
+
+        /// SMILES -> RDKit ETKDGv3 multi-conformer ensemble + MMFF94s/UFF optimization as JSON.
+        ///
+        /// Returns `Ok(None)` when the loaded `libchem_rdkit` binary lacks the additive
+        /// `chem_bridge_embed_conformers_json` symbol so callers can fall back cleanly.
+        pub fn embed_conformers_etkdg(
+            &self,
+            smiles: &str,
+            max_confs: usize,
+            seed: u32,
+            use_mmff94s: bool,
+        ) -> Result<Option<String>, BridgeError> {
+            let Some(f) = self.embed_conformers_json else {
+                return Ok(None);
+            };
+            if max_confs == 0 {
+                return Err(BridgeError::InvalidInput(
+                    "max_confs must be at least 1".into(),
+                ));
+            }
+            let c = CString::new(smiles).map_err(|_| {
+                BridgeError::InvalidInput("input contains an interior NUL byte".into())
+            })?;
+            let max_c = c_int::try_from(max_confs).unwrap_or(c_int::MAX);
+            let seed_c = super::normalize_etkdg_seed(seed);
+            let mmff94s_c = c_int::from(use_mmff94s);
+            let mut out: *mut c_char = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: `c` is a valid NUL-terminated C string for the duration of the call,
+            // and both `out` and `err` point to writable local pointers.
+            let status = unsafe { f(c.as_ptr(), max_c, seed_c, mmff94s_c, &mut out, &mut err) };
+            Ok(Some(self.finish(status, out, err)?))
+        }
     }
 }
 
@@ -324,6 +417,8 @@ mod ios {
 
     #[cfg(bondsmith_ios_static_rdkit)]
     use std::ffi::{CStr, CString, c_char};
+    #[cfg(bondsmith_ios_static_etkdg)]
+    use std::ffi::c_int;
 
     #[cfg(bondsmith_ios_static_rdkit)]
     use super::EXPECTED_ABI_VERSION;
@@ -362,6 +457,15 @@ mod ios {
             out_len: *mut usize,
             out_err: *mut *mut c_char,
         ) -> i32;
+        #[cfg(bondsmith_ios_static_etkdg)]
+        fn chem_bridge_embed_conformers_json(
+            smiles: *const c_char,
+            max_confs: c_int,
+            random_seed: c_int,
+            use_mmff94s: c_int,
+            out_json: *mut *mut c_char,
+            out_err: *mut *mut c_char,
+        ) -> i32;
         fn chem_bridge_free_string(ptr: *mut c_char);
         fn chem_bridge_free_buffer(ptr: *mut u8);
     }
@@ -394,6 +498,7 @@ mod ios {
                 .field("path", &self.path)
                 .field("rdkit_version", &self.rdkit_version)
                 .field("abi_version", &self.abi_version)
+                .field("has_etkdg_conformers", &self.has_etkdg_conformers())
                 .finish_non_exhaustive()
         }
     }
@@ -452,6 +557,59 @@ mod ios {
         /// C ABI revision reported by the library.
         pub fn abi_version(&self) -> u32 {
             self.abi_version
+        }
+
+        /// Whether the statically linked library exposes `chem_bridge_embed_conformers_json`.
+        pub fn has_etkdg_conformers(&self) -> bool {
+            cfg!(bondsmith_ios_static_etkdg)
+        }
+
+        /// SMILES -> RDKit ETKDGv3 multi-conformer ensemble + MMFF94s/UFF optimization as JSON.
+        ///
+        /// Calls the statically linked `chem_bridge_embed_conformers_json` symbol when present
+        /// in `ChemRdkit.xcframework` (`bondsmith_ios_static_etkdg`), or returns `Ok(None)` on
+        /// older static archives / WASM builds so callers fall back cleanly.
+        pub fn embed_conformers_etkdg(
+            &self,
+            smiles: &str,
+            max_confs: usize,
+            seed: u32,
+            use_mmff94s: bool,
+        ) -> Result<Option<String>, BridgeError> {
+            if max_confs == 0 {
+                return Err(BridgeError::InvalidInput(
+                    "max_confs must be at least 1".into(),
+                ));
+            }
+            #[cfg(bondsmith_ios_static_etkdg)]
+            {
+                let c = CString::new(smiles).map_err(|_| {
+                    BridgeError::InvalidInput("input contains an interior NUL byte".into())
+                })?;
+                let max_c = c_int::try_from(max_confs).unwrap_or(c_int::MAX);
+                let seed_c = super::normalize_etkdg_seed(seed);
+                let mmff94s_c = c_int::from(use_mmff94s);
+                let mut out: *mut c_char = std::ptr::null_mut();
+                let mut err: *mut c_char = std::ptr::null_mut();
+                // SAFETY: `c` is a valid NUL-terminated C string for the duration of the call,
+                // and both `out` and `err` point to writable local pointers.
+                let status = unsafe {
+                    chem_bridge_embed_conformers_json(
+                        c.as_ptr(),
+                        max_c,
+                        seed_c,
+                        mmff94s_c,
+                        &mut out,
+                        &mut err,
+                    )
+                };
+                Ok(Some(Self::finish(status, out, err)?))
+            }
+            #[cfg(not(bondsmith_ios_static_etkdg))]
+            {
+                let _ = (smiles, seed, use_mmff94s);
+                Ok(None)
+            }
         }
 
         #[cfg(bondsmith_ios_static_rdkit)]
@@ -627,4 +785,4 @@ pub use ios::{RdkitBridge, candidate_paths, library_file_name};
 
 // `RdkitBridge` is Send + Sync automatically (Library/static symbols, fn pointers, owned strings).
 // That is sound because chem_bridge.h documents every entry point as safe to call concurrently
-// (CoordGen and InChI are serialised inside the library).
+// (CoordGen, InChI, CIP labeling, and 3D conformer embedding/dedup are serialized inside the library).

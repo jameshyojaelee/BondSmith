@@ -72,10 +72,36 @@ import type {
   SpectraOverlayTrace,
   SpectraStackMode,
 } from "../canvas/SpectraCanvas";
+import {
+  NMR2_FLAG_HAS_NEGATIVE,
+  NMR2_HEADER_BYTES,
+  NMR2_LEVEL_DESCRIPTOR_BYTES,
+  NMR2_SEGMENT_BYTES,
+  NMR2_VERSION,
+  decodeNmr2Buffer,
+  type Contour2DFrame,
+  type Contour2DLevel,
+  type CrossPeak2DItem,
+  type Nmr2DExperiment,
+  type Projection1DTrack,
+  type Spectra2DView,
+} from "../canvas/Spectra2DCanvas";
+import type {
+  BatchExperimentKind,
+  BatchNmrExperiment,
+  BatchNmrSampleGroup,
+  FulmerImpurityHit,
+} from "../components/BatchNmrModal";
+import type { SiJournalStyleId } from "../components/SupportingInfoModal";
+
+export { decodeNmr2Buffer };
 
 export type {
   Atom3DDto,
   AutoAssignSuggestion,
+  BatchExperimentKind,
+  BatchNmrExperiment,
+  BatchNmrSampleGroup,
   Bond3DDto,
   ChemicalCopyFormat,
   ChemicalExportFormat,
@@ -83,20 +109,28 @@ export type {
   ConcentrationUnit,
   Conformer3DDto,
   ConformerRenderStyle,
+  Contour2DFrame,
+  Contour2DLevel,
+  CrossPeak2DItem,
   EsiAdduct,
+  FulmerImpurityHit,
   IsotopeEnvelopePointDto,
   IsotopePatternDto,
   IsotopePeakDto,
   LabExampleDescriptor,
   LabExampleId,
+  Nmr2DExperiment,
   PhyschemDescriptorsDto,
   PkaEstimateDto,
   PkaKind,
   PredictedShiftItem,
   PredictedShiftMarker,
+  Projection1DTrack,
   QuickInsertCategory,
   QuickInsertHit,
   QuickInsertMode,
+  SiJournalStyleId,
+  Spectra2DView,
   SpectraOverlayTrace,
   SpectraStackMode,
   StoichCopyFormat,
@@ -211,6 +245,8 @@ export interface SpectraLoadedDto {
   readonly manual_shift_delta_ppm?: number;
   readonly lb_hz?: number;
   readonly zf_factor?: number;
+  readonly manual_baseline_knots_ppm?: readonly number[];
+  readonly manual_peaks?: readonly ManualPeakDto[];
 }
 
 export interface SpectraFrameRequest {
@@ -236,6 +272,8 @@ export interface UpdateRecipeRequest {
   readonly manual_shift_delta_ppm?: number;
   readonly lb_hz?: number;
   readonly zf_factor?: number;
+  readonly manual_baseline_knots_ppm?: readonly number[];
+  readonly manual_peaks?: readonly ManualPeakDto[];
 }
 
 export interface ActionReceipt {
@@ -502,6 +540,8 @@ export interface SceneAtomDto {
   readonly radical_lobe?: RadicalLobeDto | null;
   readonly badge?: AtomBadgeDto | null;
   readonly label_override?: string | null;
+  readonly cip?: string | null;
+  readonly atom_number?: string | null;
 }
 
 export interface SceneBondDto {
@@ -510,6 +550,7 @@ export interface SceneBondDto {
   readonly end: string;
   readonly order: string;
   readonly stereo?: string;
+  readonly cip?: string | null;
   readonly color?: string | null;
   readonly bold?: boolean;
   readonly dashed_highlight?: boolean;
@@ -695,6 +736,45 @@ export function isTauriRuntime(): boolean {
   return hasNativeBondSmithPlugin() || (HAS_WASM_ENGINE && typeof window !== "undefined");
 }
 
+/** Whether the frontend is using the browser WebAssembly engine rather than native Tauri. */
+export function isWasmRuntime(): boolean {
+  return HAS_WASM_ENGINE && typeof window !== "undefined" && !hasNativeBondSmithPlugin();
+}
+
+/**
+ * True inside OpenScienceInfra-iOS or the browser WASM runtime, where desktop-only v0.5
+ * commands (2D NMR, mzML, ETKDG RDKit, native file pickers, autosave, etc.) are absent.
+ */
+export function isDesktopOnlyRestricted(): boolean {
+  return isOsiMobileHost() || isWasmRuntime();
+}
+
+/** True only inside the standalone BondSmith Desktop Tauri app. */
+export function isDesktopNativeRuntime(): boolean {
+  return hasNativeBondSmithPlugin() && !isOsiMobileHost();
+}
+
+const DESKTOP_FEATURE_ONLY = "Available in BondSmith Desktop";
+
+function desktopOnlyError(feature?: string): Error {
+  return new Error(feature ? `${feature}: ${DESKTOP_FEATURE_ONLY}` : DESKTOP_FEATURE_ONLY);
+}
+
+/**
+ * Invokes a desktop-only Tauri command directly on standalone Desktop, blocking iOS OSI Mobile
+ * and browser WASM runtimes cleanly before IPC so unregistered commands are never called.
+ */
+function desktopOnlyInvoke<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  feature?: string,
+): Promise<T> {
+  if (isDesktopOnlyRestricted()) {
+    return Promise.reject(desktopOnlyError(feature));
+  }
+  return invoke<T>(cmd, args);
+}
+
 /**
  * Centralized BondSmith IPC router:
  * - Standalone Desktop: `invoke(cmd, args)` (100% untouched).
@@ -721,7 +801,7 @@ async function writeOsiClipboard(payload: MultiUtiClipboardPayload): Promise<voi
  * download (`shared: false` with a path). Where the file can be shared, that nearly always means
  * cancelled; the exception (sharing failed, so it was downloaded) only leaves the study unsaved.
  */
-function wasDelivered(saved: { path: string; shared: boolean }, name: string, mimeType: string): boolean {
+export function wasDelivered(saved: { path: string; shared: boolean }, name: string, mimeType: string): boolean {
   if (saved.shared) return true;
   if (!saved.path) return false;
   if (getOsiHost()?.runtime !== "pwa") return true;
@@ -961,7 +1041,7 @@ export async function copyToClipboard(profile: CopyProfileId): Promise<ActionRec
       elapsed_ms: performance.now() - t0,
     };
   }
-  if (isTauriRuntime()) {
+  if (isDesktopNativeRuntime()) {
     return studioInvoke<ActionReceipt>("clipboard_copy", { profile });
   }
   throw new Error("Native clipboard copy runs in the BondSmith desktop app (web preview)");
@@ -1057,7 +1137,7 @@ export async function runAutoPhase(): Promise<AutoPhaseResult> {
 }
 
 export async function saveStudyDocument(path: string): Promise<ActionReceipt> {
-  if (isTauriRuntime()) {
+  if (isDesktopNativeRuntime()) {
     return studioInvoke<ActionReceipt>("document_save", { path });
   }
   throw new Error("Saving .chem / .chemz runs in the BondSmith desktop app (web preview)");
@@ -1385,6 +1465,7 @@ export interface CompoundSummary {
   readonly id: string;
   readonly label: string;
   readonly formula: string;
+  readonly smiles?: string | null;
   readonly atoms: number;
   readonly active: boolean;
 }
@@ -1458,7 +1539,7 @@ export async function saveStudyDialog(saveAs: boolean): Promise<DialogOutcome<St
       message: saved.path ? `Saved ${suggestedName}` : `Shared ${suggestedName}`,
     };
   }
-  if (!isTauriRuntime()) throw new Error(`Saving ${DESKTOP_ONLY}`);
+  if (!isDesktopNativeRuntime()) throw new Error(`Saving ${DESKTOP_ONLY}`);
   return studioInvoke<DialogOutcome<StudyState>>("study_save_dialog", { saveAs });
 }
 
@@ -1480,7 +1561,7 @@ export async function openStudyDialog(): Promise<DialogOutcome<StudyState>> {
       message: study.message || `Opened ${file.name}`,
     };
   }
-  if (!isTauriRuntime()) throw new Error(`Opening studies ${DESKTOP_ONLY}`);
+  if (!isDesktopNativeRuntime()) throw new Error(`Opening studies ${DESKTOP_ONLY}`);
   return studioInvoke<DialogOutcome<StudyState>>("study_open_dialog");
 }
 
@@ -1510,7 +1591,7 @@ export async function exportStructureDialog(format: ExportFormat): Promise<Dialo
     };
     return { cancelled: false, result: receipt, message: receipt.message };
   }
-  if (!isTauriRuntime()) throw new Error(`Export ${DESKTOP_ONLY}`);
+  if (!isDesktopNativeRuntime()) throw new Error(`Export ${DESKTOP_ONLY}`);
   return studioInvoke<DialogOutcome<ActionReceipt>>("export_structure_dialog", { format });
 }
 
@@ -1564,7 +1645,7 @@ export async function pickBrukerDialog(folder: boolean): Promise<DialogOutcome<B
       message: `Imported ${imported.name}`,
     };
   }
-  if (!isTauriRuntime()) throw new Error(`Opening Bruker data ${DESKTOP_ONLY}`);
+  if (!isDesktopNativeRuntime()) throw new Error(`Opening Bruker data ${DESKTOP_ONLY}`);
   return studioInvoke<DialogOutcome<BrukerImport>>("spectra_pick_bruker_folder", { folder });
 }
 
@@ -2080,7 +2161,7 @@ export async function exportStructureWithOptions(
       elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
     };
   }
-  if (isTauriRuntime()) {
+  if (isDesktopNativeRuntime()) {
     return studioInvoke<ActionReceipt>("export_structure_with_options", {
       format: req.format,
       path: req.path ?? null,
@@ -3024,7 +3105,7 @@ export async function exportConformerXyz(
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
-  if (isTauriRuntime()) {
+  if (isDesktopNativeRuntime()) {
     return studioInvoke<ChemicalExportDialogResult>("chem_export_xyz_dialog", { includeHydrogens });
   }
   return { ok: false, error: `XYZ file export ${DESKTOP_ONLY}` };
@@ -3057,7 +3138,7 @@ export async function exportChemicalFormatDialog(
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
-  if (isTauriRuntime()) {
+  if (isDesktopNativeRuntime()) {
     return studioInvoke<ChemicalExportDialogResult>("chem_export_format_dialog", { format });
   }
   return { ok: false, error: `Chemical file export (${format}) ${DESKTOP_ONLY}` };
@@ -3182,12 +3263,15 @@ export async function openMultiVendorSpectrumDialog(): Promise<SpectraLoadResult
       message: ("message" in loaded && loaded.message) || `Loaded ${loaded.name}`,
     };
   }
-  if (isTauriRuntime()) {
+  if (isDesktopNativeRuntime()) {
     try {
       return await studioInvoke<SpectraLoadResult | null>("spectra_open_multi_vendor_dialog");
     } catch {
       return null;
     }
+  }
+  if (isWasmRuntime()) {
+    throw desktopOnlyError("Multi-vendor NMR file picker");
   }
   const base = await openBruker1d("preview/sample_1H.jdx");
   return {
@@ -3211,12 +3295,15 @@ export async function loadOverlaySpectrumDialog(): Promise<SpectraOverlayTrace |
     if (trace) void osiPlatform.triggerHaptic("success");
     return trace;
   }
-  if (isTauriRuntime()) {
+  if (isDesktopNativeRuntime()) {
     try {
       return await studioInvoke<SpectraOverlayTrace | null>("spectra_load_overlay_dialog");
     } catch {
       return null;
     }
+  }
+  if (isWasmRuntime()) {
+    throw desktopOnlyError("Overlay spectrum file picker");
   }
   const n = 256;
   const ppmPoints: number[] = [];
@@ -3286,5 +3373,2660 @@ export async function openLabExample(
     spectra,
     open_stoichiometry: exampleId === "suzuki_scheme",
     toast_message: `Opened ${titleMap[exampleId]}`,
+  };
+}
+
+// =============================================================================
+// v0.5 - v1.0 · 2D NMR, Advanced 1D NMR & Batch, LC-MS/HRMS .mzML,
+// 3D ETKDG Conformers, Biopolymers (HELM), Mechanism Checker, TLC Plates,
+// LaTeX/NMReData/SI Publishing, CASE Referee, Layout Annotations & Recovery
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// Shared base64 + NMR2 binary helpers
+// ---------------------------------------------------------------------------
+
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const clean = b64.trim();
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    let part = "";
+    for (let j = 0; j < slice.length; j++) {
+      part += String.fromCharCode(slice[j]!);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
+
+// ---------------------------------------------------------------------------
+// 1. 2D NMR Commands
+// ---------------------------------------------------------------------------
+
+export type Apodization2DDto =
+  | { readonly kind: "none" }
+  | { readonly kind: "em"; readonly lb_hz: number }
+  | { readonly kind: "sine"; readonly shift_deg: number }
+  | { readonly kind: "qsine"; readonly shift_deg: number };
+
+export interface DspRecipe2DDto {
+  readonly f2_apod: Apodization2DDto;
+  readonly f1_apod: Apodization2DDto;
+  readonly f2_zf_size?: number | null;
+  readonly f1_zf_size?: number | null;
+  readonly f1_linear_prediction_points: number;
+  readonly f2_ph0_deg: number;
+  readonly f2_ph1_deg: number;
+  readonly f2_pivot_frac: number;
+  readonly f1_ph0_deg: number;
+  readonly f1_ph1_deg: number;
+  readonly f1_pivot_frac: number;
+  readonly magnitude_mode: boolean;
+  readonly t1_noise_subtract: boolean;
+  readonly symmetrize_homonuclear: boolean;
+  readonly baseline_f2: boolean;
+  readonly baseline_f1: boolean;
+  readonly group_delay_f2: number;
+}
+
+export interface Process2DSpectrumRequest {
+  readonly spectrum_id?: string | null;
+  readonly f2_apod?: Apodization2DDto;
+  readonly f1_apod?: Apodization2DDto;
+  readonly f2_zf_size?: number | null;
+  readonly f1_zf_size?: number | null;
+  readonly f1_linear_prediction_points?: number;
+  readonly f2_ph0_deg?: number;
+  readonly f2_ph1_deg?: number;
+  readonly f2_pivot_frac?: number;
+  readonly f1_ph0_deg?: number;
+  readonly f1_ph1_deg?: number;
+  readonly f1_pivot_frac?: number;
+  readonly magnitude_mode?: boolean;
+  readonly t1_noise_subtract?: boolean;
+  readonly symmetrize_homonuclear?: boolean;
+  readonly baseline_f2?: boolean;
+  readonly baseline_f1?: boolean;
+  readonly group_delay_f2?: number;
+}
+
+export interface Spectrum2DLoadedDto {
+  readonly id: string;
+  readonly loaded_path: string;
+  readonly name: string;
+  readonly experiment: Nmr2DExperiment;
+  readonly vendor: string;
+  readonly f2_nucleus: string;
+  readonly f1_nucleus: string;
+  readonly f2_mhz: number;
+  readonly f1_mhz: number;
+  readonly pulprog: string;
+  readonly solvent: string;
+  readonly rows_f1: number;
+  readonly cols_f2: number;
+  readonly f2_min_ppm: number;
+  readonly f2_max_ppm: number;
+  readonly f1_min_ppm: number;
+  readonly f1_max_ppm: number;
+  readonly noise_sigma: number;
+  readonly is_phase_edited: boolean;
+  readonly base_level: number;
+  readonly has_raw_fid?: boolean;
+  readonly mip_levels?: number;
+  readonly f2_projection?: Projection1DTrack | null;
+  readonly f1_projection?: Projection1DTrack | null;
+  readonly cross_peaks?: readonly CrossPeak2DDto[];
+  readonly recipe: DspRecipe2DDto;
+  readonly warnings?: readonly string[];
+  readonly elapsed_ms: number;
+}
+
+export interface Render2DFrameRequest {
+  readonly spectrum_id?: string | null;
+  readonly experiment?: Nmr2DExperiment;
+  readonly base_level?: number;
+  readonly level_factor?: number;
+  readonly num_levels?: number;
+  readonly include_negative?: boolean;
+  readonly f2_min_ppm?: number;
+  readonly f2_max_ppm?: number;
+  readonly f1_min_ppm?: number;
+  readonly f1_max_ppm?: number;
+  readonly max_segments?: number;
+}
+
+export interface Render2DFrameResult {
+  readonly frame: Contour2DFrame;
+  readonly nmr2_base64: string;
+  readonly byte_length: number;
+  readonly level_count: number;
+  readonly total_segments: number;
+  readonly has_negative: boolean;
+  readonly mip_level: number;
+  readonly ipcMs: number;
+}
+
+export interface Pick2DPeaksRequest {
+  readonly spectrum_id?: string | null;
+  readonly noise_sigma?: number;
+  readonly min_snr?: number;
+  readonly include_negative?: boolean;
+  readonly exclude_diagonal_ppm?: number | null;
+  readonly max_peaks?: number;
+}
+
+export interface CrossPeak2DDto {
+  readonly id: string;
+  readonly f2_ppm: number;
+  readonly f1_ppm: number;
+  readonly intensity: number;
+  readonly volume: number;
+  readonly snr: number;
+  readonly row_f1: number;
+  readonly col_f2: number;
+  readonly is_negative: boolean;
+  readonly label?: string | null;
+  readonly assigned?: boolean;
+}
+
+export interface Pick2DPeaksResult {
+  readonly experiment: Nmr2DExperiment;
+  readonly peaks: readonly CrossPeak2DDto[];
+  readonly positive_count: number;
+  readonly negative_count: number;
+  readonly elapsed_ms: number;
+}
+
+export type NoeIntensityClassDto = "strong" | "medium" | "weak";
+
+export type Experiment2DKindDto =
+  | { readonly type: "hsqc"; readonly is_ch2: boolean | null }
+  | { readonly type: "cosy" }
+  | { readonly type: "hmbc" }
+  | { readonly type: "noesy"; readonly intensity_class: NoeIntensityClassDto }
+  | { readonly type: "roesy"; readonly intensity_class: NoeIntensityClassDto };
+
+export interface ProtonSignalObs1DDto {
+  readonly id: string;
+  readonly ppm: number;
+  readonly integral_h?: number | null;
+  readonly multiplicity?: string | null;
+}
+
+export interface CarbonSignalObs1DDto {
+  readonly id: string;
+  readonly ppm: number;
+  readonly h_count_hint?: number | null;
+  readonly is_ch2?: boolean | null;
+}
+
+export interface CrossPeakObs2DDto {
+  readonly id: string;
+  readonly kind: Experiment2DKindDto;
+  readonly f2_ppm: number;
+  readonly f1_ppm: number;
+  readonly intensity: number;
+  readonly is_negative: boolean;
+}
+
+export interface NoeDistance3DDto {
+  readonly atom_a: number;
+  readonly atom_b: number;
+  readonly effective_dist_angstrom: number;
+}
+
+export interface AutoAssign2DRequest {
+  readonly compound_id?: string | null;
+  readonly proton_1d?: readonly ProtonSignalObs1DDto[];
+  readonly carbon_1d?: readonly CarbonSignalObs1DDto[];
+  readonly cross_peaks_2d?: readonly CrossPeakObs2DDto[];
+  readonly noe_distances_3d?: readonly NoeDistance3DDto[];
+  readonly hsqc_multiplicity_edited?: boolean;
+}
+
+export interface JointAtomAssignmentDto {
+  readonly atom_id: number;
+  readonly element: string;
+  readonly h_count: number;
+  readonly equivalent_group: number;
+  readonly environment: string;
+  readonly predicted_h_ppm: number | null;
+  readonly assigned_h_ppm: number | null;
+  readonly delta_h_ppm: number | null;
+  readonly proton_1d_id: string | null;
+  readonly predicted_c_ppm: number | null;
+  readonly assigned_c_ppm: number | null;
+  readonly delta_c_ppm: number | null;
+  readonly carbon_1d_id: string | null;
+  readonly hsqc_peak_id: string | null;
+  readonly hsqc_ch2_polarity_matched: boolean | null;
+  readonly confidence: number;
+}
+
+export interface CorrelationEvidenceDto {
+  readonly peak_id: string;
+  readonly kind: Experiment2DKindDto;
+  readonly f2_ppm: number;
+  readonly f1_ppm: number;
+  readonly f2_atom_ids: readonly number[];
+  readonly f1_atom_ids: readonly number[];
+  readonly bond_distance: number | null;
+  readonly noe_distance_angstrom: number | null;
+  readonly score_contribution: number;
+  readonly rationale: string;
+}
+
+export interface CorrelationContradictionDto {
+  readonly peak_id: string;
+  readonly kind: Experiment2DKindDto;
+  readonly f2_ppm: number;
+  readonly f1_ppm: number;
+  readonly f2_atom_ids: readonly number[];
+  readonly f1_atom_ids: readonly number[];
+  readonly bond_distance: number | null;
+  readonly noe_distance_angstrom: number | null;
+  readonly penalty: number;
+  readonly reason: string;
+}
+
+export interface JointAssignmentReportDto {
+  readonly atom_assignments: readonly JointAtomAssignmentDto[];
+  readonly satisfied_correlations: readonly CorrelationEvidenceDto[];
+  readonly contradictions: readonly CorrelationContradictionDto[];
+  readonly overall_score: number;
+  readonly consistency_verdict: "strongly_consistent" | "consistent" | "ambiguous" | "inconsistent";
+  readonly elapsed_ms?: number;
+}
+
+export interface Export2DFigureRequest {
+  readonly format: "svg" | "pdf";
+  readonly path?: string | null;
+  readonly title?: string | null;
+  readonly experiment?: Nmr2DExperiment;
+  readonly transparent_bg?: boolean;
+  readonly width_pt?: number;
+  readonly height_pt?: number;
+  readonly include_projections?: boolean;
+  readonly include_cross_peak_labels?: boolean;
+  readonly positive_color?: string;
+  readonly negative_color?: string;
+}
+
+export interface Export2DFigureResult {
+  readonly ok: boolean;
+  readonly message: string;
+  readonly path?: string | null;
+  readonly format: "svg" | "pdf";
+  readonly svg?: string | null;
+  readonly bytes_base64?: string | null;
+  readonly elapsed_ms: number;
+}
+
+const DEFAULT_DSP_RECIPE_2D: DspRecipe2DDto = {
+  f2_apod: { kind: "qsine", shift_deg: 90.0 },
+  f1_apod: { kind: "qsine", shift_deg: 90.0 },
+  f2_zf_size: 1024,
+  f1_zf_size: 512,
+  f1_linear_prediction_points: 0,
+  f2_ph0_deg: 0.0,
+  f2_ph1_deg: 0.0,
+  f2_pivot_frac: 0.5,
+  f1_ph0_deg: 0.0,
+  f1_ph1_deg: 0.0,
+  f1_pivot_frac: 0.5,
+  magnitude_mode: false,
+  t1_noise_subtract: false,
+  symmetrize_homonuclear: false,
+  baseline_f2: true,
+  baseline_f1: false,
+  group_delay_f2: 67.98,
+};
+
+function buildPreviewNmr2Buffer(req: Render2DFrameRequest): ArrayBuffer {
+  const experiment = req.experiment ?? "HSQC";
+  const isHomo =
+    experiment === "COSY" ||
+    experiment === "NOESY" ||
+    experiment === "ROESY" ||
+    experiment === "TOCSY";
+  const f2Min = req.f2_min_ppm ?? 0.0;
+  const f2Max = req.f2_max_ppm ?? 10.0;
+  const f1Min = req.f1_min_ppm ?? (isHomo ? 0.0 : 0.0);
+  const f1Max = req.f1_max_ppm ?? (isHomo ? 10.0 : 160.0);
+  const baseLevel = Math.max(1e-4, req.base_level ?? 0.12);
+  const levelFactor = Math.max(1.1, req.level_factor ?? 1.45);
+  const numLevels = Math.max(1, Math.min(12, Math.round(req.num_levels ?? 6)));
+  const includeNegative = req.include_negative ?? true;
+
+  // Authentic (S)-Ibuprofen in CDCl3 multiplicity-edited HSQC (+ = CH/CH3, - = CH2)
+  // plus trace Ethyl Acetate (EtOAc) CH2 at 4.12 / 60.5 ppm.
+  const peaks: ReadonlyArray<readonly [number, number, number, number, number]> = isHomo
+    ? [
+        [7.22, 7.10, 0.92, 0.07, 0.07],
+        [7.10, 7.22, 0.92, 0.07, 0.07],
+        [3.71, 1.50, 0.88, 0.06, 0.06],
+        [1.50, 3.71, 0.88, 0.06, 0.06],
+        [2.45, 1.85, 0.82, 0.07, 0.07],
+        [1.85, 2.45, 0.82, 0.07, 0.07],
+        [1.85, 0.90, 0.95, 0.07, 0.07],
+        [0.90, 1.85, 0.95, 0.07, 0.07],
+      ]
+    : [
+        [7.22, 127.3, 0.94, 0.075, 1.4], // Ar-CH ortho to propanoic acid (+)
+        [7.10, 129.4, 0.91, 0.075, 1.4], // Ar-CH ortho to isobutyl (+)
+        [3.71, 45.1, 0.86, 0.065, 1.2], // Chiral alpha-CH (+)
+        [2.45, 45.0, -0.92, 0.070, 1.25], // Benzylic CH2 (negative in edited HSQC)
+        [1.85, 30.2, 0.78, 0.070, 1.2], // Isobutyl methine CH (+)
+        [1.50, 18.1, 0.96, 0.065, 1.15], // Alpha-CH3 (+)
+        [0.90, 22.4, 1.0, 0.075, 1.25], // Isobutyl (CH3)2 (+)
+        [4.12, 60.5, -0.52, 0.060, 1.05], // Trace EtOAc CH2 (negative)
+      ];
+
+  const ringSteps = 14;
+  interface BuiltLevel {
+    readonly levelValue: number;
+    readonly isPositive: boolean;
+    readonly segments: number[];
+  }
+  const levels: BuiltLevel[] = [];
+
+  for (let i = 0; i < numLevels; i++) {
+    const mag = Math.fround(baseLevel * Math.pow(levelFactor, i));
+    const segs: number[] = [];
+    for (const [cx, cy, amp, sx, sy] of peaks) {
+      if (amp <= mag) continue;
+      const scale = Math.sqrt(2 * Math.log(amp / mag));
+      const rx = sx * scale;
+      const ry = sy * scale;
+      if (cx + rx < f2Min || cx - rx > f2Max || cy + ry < f1Min || cy - ry > f1Max) continue;
+      for (let k = 0; k < ringSteps; k++) {
+        const a0 = (k * 2 * Math.PI) / ringSteps;
+        const a1 = ((k + 1) * 2 * Math.PI) / ringSteps;
+        segs.push(
+          cx + rx * Math.cos(a0),
+          cy + ry * Math.sin(a0),
+          cx + rx * Math.cos(a1),
+          cy + ry * Math.sin(a1),
+        );
+      }
+    }
+    levels.push({ levelValue: mag, isPositive: true, segments: segs });
+  }
+
+  let hasNegative = false;
+  if (includeNegative) {
+    for (let i = 0; i < numLevels; i++) {
+      const mag = Math.fround(baseLevel * Math.pow(levelFactor, i));
+      const segs: number[] = [];
+      for (const [cx, cy, amp, sx, sy] of peaks) {
+        if (amp >= -mag) continue;
+        const scale = Math.sqrt(2 * Math.log(-amp / mag));
+        const rx = sx * scale;
+        const ry = sy * scale;
+        if (cx + rx < f2Min || cx - rx > f2Max || cy + ry < f1Min || cy - ry > f1Max) continue;
+        for (let k = 0; k < ringSteps; k++) {
+          const a0 = (k * 2 * Math.PI) / ringSteps;
+          const a1 = ((k + 1) * 2 * Math.PI) / ringSteps;
+          segs.push(
+            cx + rx * Math.cos(a0),
+            cy + ry * Math.sin(a0),
+            cx + rx * Math.cos(a1),
+            cy + ry * Math.sin(a1),
+          );
+        }
+      }
+      if (segs.length > 0) hasNegative = true;
+      levels.push({ levelValue: -mag, isPositive: false, segments: segs });
+    }
+  }
+
+  const totalSegments = levels.reduce((acc, l) => acc + l.segments.length / 4, 0);
+  const totalBytes =
+    NMR2_HEADER_BYTES +
+    levels.length * NMR2_LEVEL_DESCRIPTOR_BYTES +
+    totalSegments * NMR2_SEGMENT_BYTES;
+  const buf = new ArrayBuffer(totalBytes);
+  const view = new DataView(buf);
+
+  view.setUint8(0, 0x4e);
+  view.setUint8(1, 0x4d);
+  view.setUint8(2, 0x52);
+  view.setUint8(3, 0x32);
+  view.setUint16(4, NMR2_VERSION, true);
+  view.setUint16(6, hasNegative ? NMR2_FLAG_HAS_NEGATIVE : 0, true);
+  view.setFloat32(8, Math.min(f2Min, f2Max), true);
+  view.setFloat32(12, Math.max(f2Min, f2Max), true);
+  view.setFloat32(16, Math.min(f1Min, f1Max), true);
+  view.setFloat32(20, Math.max(f1Min, f1Max), true);
+  view.setUint32(24, levels.length, true);
+  view.setUint32(28, totalSegments, true);
+
+  let off = NMR2_HEADER_BYTES;
+  for (const lvl of levels) {
+    view.setFloat32(off, lvl.levelValue, true);
+    view.setInt8(off + 4, lvl.isPositive ? 1 : -1);
+    view.setUint8(off + 5, 0);
+    view.setUint8(off + 6, 0);
+    view.setUint8(off + 7, 0);
+    view.setUint32(off + 8, lvl.segments.length / 4, true);
+    off += NMR2_LEVEL_DESCRIPTOR_BYTES;
+  }
+  for (const lvl of levels) {
+    for (let i = 0; i < lvl.segments.length; i++) {
+      view.setFloat32(off, lvl.segments[i]!, true);
+      off += 4;
+    }
+  }
+  return buf;
+}
+
+function extractNmr2Payload(raw: unknown): {
+  readonly buf: ArrayBuffer;
+  readonly base64: string;
+  readonly mipLevel: number;
+} {
+  if (raw instanceof ArrayBuffer) {
+    return { buf: raw, base64: arrayBufferToBase64(raw), mipLevel: 0 };
+  }
+  if (raw instanceof Uint8Array) {
+    const copy = raw.slice().buffer;
+    return { buf: copy, base64: arrayBufferToBase64(copy), mipLevel: 0 };
+  }
+  if (Array.isArray(raw)) {
+    const bytes = Uint8Array.from(raw as number[]);
+    return { buf: bytes.buffer, base64: arrayBufferToBase64(bytes.buffer), mipLevel: 0 };
+  }
+  if (typeof raw === "string") {
+    return { buf: base64ToArrayBuffer(raw), base64: raw.trim(), mipLevel: 0 };
+  }
+  if (typeof raw === "object" && raw !== null) {
+    const obj = raw as Record<string, unknown>;
+    const mipLevel = typeof obj.mip_level === "number" ? obj.mip_level : 0;
+    const b64Field =
+      (typeof obj.nmr2_base64 === "string" && obj.nmr2_base64) ||
+      (typeof obj.bytes_base64 === "string" && obj.bytes_base64) ||
+      (typeof obj.data_base64 === "string" && obj.data_base64) ||
+      (typeof obj.frame_base64 === "string" && obj.frame_base64);
+    if (b64Field) {
+      return { buf: base64ToArrayBuffer(b64Field), base64: b64Field.trim(), mipLevel };
+    }
+    if (obj.buffer instanceof ArrayBuffer) {
+      return { buf: obj.buffer, base64: arrayBufferToBase64(obj.buffer), mipLevel };
+    }
+    if (Array.isArray(obj.bytes)) {
+      const bytes = Uint8Array.from(obj.bytes as number[]);
+      return { buf: bytes.buffer, base64: arrayBufferToBase64(bytes.buffer), mipLevel };
+    }
+  }
+  throw new Error("nmr_render_2d_frame_nmr2 returned an unrecognized NMR2 payload");
+}
+
+export async function pick2DSpectrumPath(folder = true): Promise<string | null> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("2D NMR import");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<string | null>("spectra_pick_2d_dialog", { folder }, "2D NMR import");
+  }
+  return folder ? "preview/ibuprofen_HSQC" : "preview/ibuprofen_HSQC.ft2";
+}
+
+export async function pickBatchFolderPath(): Promise<string | null> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Batch NMR folder processing");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<string | null>(
+      "spectra_pick_batch_folder_dialog",
+      undefined,
+      "Batch NMR folder processing",
+    );
+  }
+  return "/preview/batch-nmr";
+}
+
+export async function pickSavePathDialog(
+  defaultName: string,
+  filterName: string,
+  extensions: readonly string[],
+): Promise<string | null> {
+  if (isDesktopOnlyRestricted() || !isTauriRuntime()) {
+    return null;
+  }
+  return desktopOnlyInvoke<string | null>(
+    "export_pick_save_path_dialog",
+    {
+      defaultName,
+      filterName,
+      extensions: [...extensions],
+    },
+    "Export file dialog",
+  );
+}
+
+export async function load2DSpectrum(path: string): Promise<Spectrum2DLoadedDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("2D NMR");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<Spectrum2DLoadedDto>("nmr_load_2d_spectrum", { path }, "2D NMR");
+  }
+  const upper = path.toUpperCase();
+  const experiment: Nmr2DExperiment = upper.includes("HMBC")
+    ? "HMBC"
+    : upper.includes("COSY")
+      ? "COSY"
+      : upper.includes("NOESY")
+        ? "NOESY"
+        : upper.includes("ROESY")
+          ? "ROESY"
+          : upper.includes("TOCSY")
+            ? "TOCSY"
+            : upper.includes("DOSY")
+              ? "DOSY"
+              : "HSQC";
+  const isHomo =
+    experiment === "COSY" ||
+    experiment === "NOESY" ||
+    experiment === "ROESY" ||
+    experiment === "TOCSY";
+  return {
+    id: "spec2d_preview_1",
+    loaded_path: path,
+    name: path.split("/").pop() ?? `(S)-Ibuprofen ${experiment}`,
+    experiment,
+    vendor: "bruker_2d",
+    f2_nucleus: "1H",
+    f1_nucleus: isHomo ? "1H" : experiment === "DOSY" ? "log D" : "13C",
+    f2_mhz: 500.13,
+    f1_mhz: isHomo ? 500.13 : 125.77,
+    pulprog: experiment === "HSQC" ? "hsqcedetgpsisp2.3" : experiment.toLowerCase(),
+    solvent: "CDCl3",
+    rows_f1: 512,
+    cols_f2: 1024,
+    f2_min_ppm: 0.0,
+    f2_max_ppm: 10.0,
+    f1_min_ppm: 0.0,
+    f1_max_ppm: isHomo ? 10.0 : 160.0,
+    noise_sigma: 0.024,
+    is_phase_edited: experiment === "HSQC" || experiment === "NOESY" || experiment === "ROESY",
+    base_level: 0.12,
+    has_raw_fid: true,
+    mip_levels: 3,
+    f2_projection: null,
+    f1_projection: null,
+    cross_peaks: [],
+    recipe: DEFAULT_DSP_RECIPE_2D,
+    warnings: [],
+    elapsed_ms: 1.8,
+  };
+}
+
+export async function process2DSpectrum(
+  recipe: Process2DSpectrumRequest,
+): Promise<Spectrum2DLoadedDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("2D NMR processing");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<Spectrum2DLoadedDto>(
+      "nmr_process_2d_spectrum",
+      { recipe },
+      "2D NMR processing",
+    );
+  }
+  const base = await load2DSpectrum("preview/ibuprofen_HSQC");
+  return {
+    ...base,
+    is_phase_edited: recipe.magnitude_mode ? false : base.is_phase_edited,
+    recipe: {
+      ...base.recipe,
+      ...recipe,
+      f2_apod: recipe.f2_apod ?? base.recipe.f2_apod,
+      f1_apod: recipe.f1_apod ?? base.recipe.f1_apod,
+    },
+    elapsed_ms: 2.4,
+  };
+}
+
+export async function render2DFrameNmr2(
+  req: Render2DFrameRequest = {},
+): Promise<Render2DFrameResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("2D NMR contour rendering");
+  }
+  const t0 = performance.now();
+  let buf: ArrayBuffer;
+  let base64: string;
+  let mipLevel = 0;
+
+  if (isTauriRuntime()) {
+    const raw = await desktopOnlyInvoke<unknown>(
+      "nmr_render_2d_frame_nmr2",
+      { req },
+      "2D NMR contour rendering",
+    );
+    const extracted = extractNmr2Payload(raw);
+    buf = extracted.buf;
+    base64 = extracted.base64;
+    mipLevel = extracted.mipLevel;
+  } else {
+    buf = buildPreviewNmr2Buffer(req);
+    base64 = arrayBufferToBase64(buf);
+  }
+
+  const frame = decodeNmr2Buffer(buf);
+  return {
+    frame,
+    nmr2_base64: base64,
+    byte_length: frame.byteLength,
+    level_count: frame.levels.length,
+    total_segments: frame.totalSegments,
+    has_negative: frame.hasNegative,
+    mip_level: mipLevel,
+    ipcMs: performance.now() - t0,
+  };
+}
+
+export async function pick2DPeaks(
+  req: Pick2DPeaksRequest = {},
+): Promise<Pick2DPeaksResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("2D NMR peak picking");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<Pick2DPeaksResult>(
+      "nmr_pick_2d_peaks",
+      { req },
+      "2D NMR peak picking",
+    );
+  }
+  const includeNeg = req.include_negative ?? true;
+  const allPeaks: CrossPeak2DDto[] = [
+    { id: "cp_1", f2_ppm: 7.22, f1_ppm: 127.3, intensity: 0.94, volume: 2.18, snr: 39.2, row_f1: 105, col_f2: 285, is_negative: false, label: "Ar-CH (2',6')", assigned: false },
+    { id: "cp_2", f2_ppm: 7.10, f1_ppm: 129.4, intensity: 0.91, volume: 2.09, snr: 37.9, row_f1: 98, col_f2: 297, is_negative: false, label: "Ar-CH (3',5')", assigned: false },
+    { id: "cp_3", f2_ppm: 3.71, f1_ppm: 45.1, intensity: 0.86, volume: 1.54, snr: 35.8, row_f1: 368, col_f2: 644, is_negative: false, label: "alpha-CH (C-2)", assigned: false },
+    { id: "cp_4", f2_ppm: 2.45, f1_ppm: 45.0, intensity: -0.92, volume: -1.88, snr: 38.3, row_f1: 368, col_f2: 773, is_negative: true, label: "Benzylic CH2", assigned: false },
+    { id: "cp_5", f2_ppm: 1.85, f1_ppm: 30.2, intensity: 0.78, volume: 1.32, snr: 32.5, row_f1: 415, col_f2: 835, is_negative: false, label: "iBu-CH", assigned: false },
+    { id: "cp_6", f2_ppm: 1.50, f1_ppm: 18.1, intensity: 0.96, volume: 2.35, snr: 40.0, row_f1: 454, col_f2: 870, is_negative: false, label: "alpha-CH3", assigned: false },
+    { id: "cp_7", f2_ppm: 0.90, f1_ppm: 22.4, intensity: 1.0, volume: 3.92, snr: 41.7, row_f1: 440, col_f2: 932, is_negative: false, label: "iBu-(CH3)2", assigned: false },
+  ];
+  const minSnr = req.min_snr ?? 5.0;
+  const maxPeaks = req.max_peaks ?? 200;
+  const peaks = allPeaks
+    .filter((p) => (includeNeg || !p.is_negative) && p.snr >= minSnr)
+    .slice(0, maxPeaks);
+  return {
+    experiment: "HSQC",
+    peaks,
+    positive_count: peaks.filter((p) => !p.is_negative).length,
+    negative_count: peaks.filter((p) => p.is_negative).length,
+    elapsed_ms: 0.85,
+  };
+}
+
+export async function autoAssign2D(
+  req: AutoAssign2DRequest = {},
+): Promise<JointAssignmentReportDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Joint 1D+2D Auto-Assign");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<JointAssignmentReportDto>(
+      "nmr_auto_assign_2d",
+      { req },
+      "Joint 1D+2D Auto-Assign",
+    );
+  }
+  return {
+    atom_assignments: [
+      { atom_id: 2, element: "C", h_count: 1, equivalent_group: 1, environment: "Chiral alpha-CH", predicted_h_ppm: 3.72, assigned_h_ppm: 3.71, delta_h_ppm: -0.01, proton_1d_id: "H3", predicted_c_ppm: 45.2, assigned_c_ppm: 45.1, delta_c_ppm: -0.1, carbon_1d_id: "C2", hsqc_peak_id: "cp_3", hsqc_ch2_polarity_matched: true, confidence: 0.97 },
+      { atom_id: 9, element: "C", h_count: 2, equivalent_group: 2, environment: "Benzylic CH2 (iBu)", predicted_h_ppm: 2.46, assigned_h_ppm: 2.45, delta_h_ppm: -0.01, proton_1d_id: "H4", predicted_c_ppm: 45.0, assigned_c_ppm: 45.0, delta_c_ppm: 0.0, carbon_1d_id: "C9", hsqc_peak_id: "cp_4", hsqc_ch2_polarity_matched: true, confidence: 0.98 },
+      { atom_id: 10, element: "C", h_count: 1, equivalent_group: 3, environment: "Isobutyl methine CH", predicted_h_ppm: 1.86, assigned_h_ppm: 1.85, delta_h_ppm: -0.01, proton_1d_id: "H5", predicted_c_ppm: 30.1, assigned_c_ppm: 30.2, delta_c_ppm: 0.1, carbon_1d_id: "C10", hsqc_peak_id: "cp_5", hsqc_ch2_polarity_matched: true, confidence: 0.96 },
+    ],
+    satisfied_correlations: [
+      { peak_id: "cp_4", kind: { type: "hsqc", is_ch2: true }, f2_ppm: 2.45, f1_ppm: 45.0, f2_atom_ids: [9], f1_atom_ids: [9], bond_distance: 0, noe_distance_angstrom: null, score_contribution: 1.0, rationale: "Inverted HSQC phase confirms benzylic CH2 at 2.45 / 45.0 ppm" },
+      { peak_id: "cp_3", kind: { type: "hsqc", is_ch2: false }, f2_ppm: 3.71, f1_ppm: 45.1, f2_atom_ids: [2], f1_atom_ids: [2], bond_distance: 0, noe_distance_angstrom: null, score_contribution: 0.98, rationale: "Positive HSQC phase confirms chiral alpha-CH methine at 3.71 / 45.1 ppm" },
+    ],
+    contradictions: [],
+    overall_score: 94.8,
+    consistency_verdict: "strongly_consistent",
+    elapsed_ms: 1.6,
+  };
+}
+
+export async function export2DFigure(
+  req: Export2DFigureRequest,
+): Promise<Export2DFigureResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("2D NMR figure export");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<Export2DFigureResult>(
+      "nmr_export_2d_figure",
+      { req },
+      "2D NMR figure export",
+    );
+  }
+  return {
+    ok: true,
+    message: `Exported 2D ${req.experiment ?? "HSQC"} ${req.format.toUpperCase()} preview`,
+    path: req.path ?? null,
+    format: req.format,
+    svg: req.format === "svg" ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 320"></svg>' : null,
+    bytes_base64: null,
+    elapsed_ms: 0.9,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. 1D Advanced NMR, Manual Editing & Batch
+// ---------------------------------------------------------------------------
+
+export type DeconvLineShapeModel = "lorentzian" | "gaussian" | "pseudo_voigt";
+
+export interface DeconvolveNmrRegionRequest {
+  readonly ppm_high: number;
+  readonly ppm_low: number;
+  readonly model?: DeconvLineShapeModel;
+  readonly max_peaks?: number;
+  readonly min_snr?: number;
+  readonly max_iterations?: number;
+  readonly sfo1_mhz?: number;
+  readonly subtract_windows?: ReadonlyArray<readonly [number, number]>;
+}
+
+export interface DeconvPeakDto {
+  readonly center_ppm: number;
+  readonly amplitude: number;
+  readonly fwhm_ppm: number;
+  readonly fwhm_hz: number;
+  readonly eta: number;
+  readonly analytical_area: number;
+  readonly relative_area_pct: number;
+}
+
+export interface DeconvSubtractionResultDto {
+  readonly cleaned_spectrum: readonly number[];
+  readonly subtracted_curve: readonly number[];
+  readonly retained_components: readonly DeconvPeakDto[];
+  readonly subtracted_components: readonly DeconvPeakDto[];
+}
+
+export interface DeconvResultDto {
+  readonly components: readonly DeconvPeakDto[];
+  readonly ppm_axis?: readonly number[];
+  readonly fitted_curve: readonly number[];
+  readonly residual: readonly number[];
+  readonly residual_rms: number;
+  readonly r_squared: number;
+  readonly iterations: number;
+  readonly converged: boolean;
+  readonly subtraction?: DeconvSubtractionResultDto | null;
+  readonly elapsed_ms?: number;
+}
+
+export interface DetectNmrImpuritiesRequest {
+  readonly solvent?: string | null;
+  readonly nucleus?: string | null;
+  readonly tolerance_ppm?: number;
+  readonly min_confidence?: number;
+}
+
+export interface ImpurityPeakRefDto {
+  readonly compound: string;
+  readonly short_name: string;
+  readonly signal_label: string;
+  readonly nucleus: string;
+  readonly shift_ppm: number;
+  readonly multiplicity: string;
+  readonly j_hz: number | null;
+}
+
+export interface MatchedImpurityPeakDto {
+  readonly reference: ImpurityPeakRefDto;
+  readonly observed_peak_index: number;
+  readonly observed_ppm: number;
+  readonly observed_intensity: number;
+  readonly delta_ppm: number;
+}
+
+export interface ImpurityMatchDto {
+  readonly compound: string;
+  readonly short_name: string;
+  readonly solvent: string;
+  readonly nucleus: string;
+  readonly matched_peaks: readonly MatchedImpurityPeakDto[];
+  readonly matched_signal_count: number;
+  readonly expected_signal_count: number;
+  readonly coverage: number;
+  readonly mean_abs_delta_ppm: number;
+  readonly confidence: number;
+  readonly multi_signal_confirmed: boolean;
+}
+
+export interface DetectNmrImpuritiesResult {
+  readonly solvent: string;
+  readonly nucleus: string;
+  readonly matches: readonly ImpurityMatchDto[];
+  readonly exclusion_windows: ReadonlyArray<readonly [number, number]>;
+  readonly elapsed_ms?: number;
+}
+
+export type QnmrModeDto =
+  | {
+      readonly kind: "internal_standard";
+      readonly std_name: string;
+      readonly std_mass_mg: number;
+      readonly std_mw: number;
+      readonly std_purity_pct: number;
+      readonly std_protons: number;
+      readonly std_integral: number;
+    }
+  | {
+      readonly kind: "external_calibration";
+      readonly calibration_factor_mmol_per_area: number;
+      readonly sample_volume_ml: number;
+    };
+
+export interface QnmrSignalDto {
+  readonly label: string;
+  readonly ppm: number;
+  readonly num_protons: number;
+  readonly integral: number;
+}
+
+export interface QnmrAnalyteInputDto {
+  readonly analyte_name: string;
+  readonly analyte_mass_mg: number;
+  readonly analyte_mw: number;
+  readonly signals: readonly QnmrSignalDto[];
+}
+
+export interface ComputeQnmrRequest {
+  readonly mode: QnmrModeDto;
+  readonly analyte: QnmrAnalyteInputDto;
+}
+
+export interface QnmrSignalResultDto {
+  readonly label: string;
+  readonly ppm: number;
+  readonly analyte_mmol: number;
+  readonly purity_pct: number;
+}
+
+export type QnmrWarningDto =
+  | { readonly kind: "high_rsd"; readonly rsd_pct: number }
+  | { readonly kind: "mean_purity_above_limit"; readonly purity_pct: number }
+  | { readonly kind: "signal_purity_above_limit"; readonly label: string; readonly purity_pct: number }
+  | { readonly kind: "single_signal" };
+
+export interface QnmrResultDto {
+  readonly analyte_name: string;
+  readonly signals: readonly QnmrSignalResultDto[];
+  readonly mean_purity_pct: number;
+  readonly sd_purity_pct: number | null;
+  readonly rsd_pct: number | null;
+  readonly analyte_mmol: number;
+  readonly concentration_mmol_per_l: number | null;
+  readonly warnings: readonly QnmrWarningDto[];
+}
+
+export type DosyNucleusDto = "1H" | "19F";
+
+export interface DosyParamsDto {
+  readonly nucleus: DosyNucleusDto;
+  readonly delta_s: number;
+  readonly big_delta_s: number;
+  readonly eta_pa_s?: number | null;
+  readonly temp_k?: number | null;
+}
+
+export type FitPseudo2DRequest =
+  | { readonly kind: "t1"; readonly delays_s: readonly number[]; readonly intensities: readonly number[] }
+  | { readonly kind: "t2"; readonly echo_times_s: readonly number[]; readonly intensities: readonly number[] }
+  | {
+      readonly kind: "dosy";
+      readonly grad_strengths_t_per_m: readonly number[];
+      readonly intensities: readonly number[];
+      readonly params: DosyParamsDto;
+    }
+  | {
+      readonly kind: "kinetics";
+      readonly times_s: readonly number[];
+      readonly reactant_areas: readonly number[];
+      readonly product_areas: readonly number[];
+    };
+
+export interface T1FitResultDto {
+  readonly kind: "t1";
+  readonly t1_s: number;
+  readonly i0: number;
+  readonly inversion_efficiency_alpha: number;
+  readonly r_squared: number;
+  readonly fitted_curve: readonly number[];
+}
+
+export interface T2FitResultDto {
+  readonly kind: "t2";
+  readonly t2_s: number;
+  readonly i0: number;
+  readonly offset: number;
+  readonly r_squared: number;
+  readonly fitted_curve: readonly number[];
+}
+
+export interface DosyFitResultDto {
+  readonly kind: "dosy";
+  readonly diffusion_m2_per_s: number;
+  readonly log10_d: number;
+  readonly i0: number;
+  readonly hydrodynamic_radius_angstrom: number | null;
+  readonly r_squared: number;
+  readonly b_values_s_per_m2: readonly number[];
+  readonly fitted_curve: readonly number[];
+}
+
+export interface KineticsFitResultDto {
+  readonly kind: "kinetics";
+  readonly conversion_pct: readonly number[];
+  readonly k_per_s: number;
+  readonly t_half_s: number;
+  readonly initial_reactant_fraction: number;
+  readonly r_squared: number;
+  readonly fitted_curve: readonly number[];
+}
+
+export type FitPseudo2DResult =
+  | T1FitResultDto
+  | T2FitResultDto
+  | DosyFitResultDto
+  | KineticsFitResultDto;
+
+export interface BatchProcessNmrFolderRequest {
+  readonly root_folder: string;
+  readonly auto_phase_and_baseline?: boolean;
+  readonly auto_reference_solvent?: boolean;
+  readonly screen_fulmer_impurities?: boolean;
+  readonly auto_link_2d_correlations?: boolean;
+  readonly sample_ids?: readonly string[] | null;
+}
+
+export interface BatchProcessNmrFolderResult {
+  readonly ok: boolean;
+  readonly root_folder: string;
+  readonly samples: readonly BatchNmrSampleGroup[];
+  readonly imported_samples: number;
+  readonly imported_experiments: number;
+  readonly matched_compounds: number;
+  readonly impurities_flagged: number;
+  readonly elapsed_ms: number;
+  readonly message: string;
+}
+
+export interface ManualPeakDto {
+  readonly id: string;
+  readonly ppm: number;
+  readonly intensity: number;
+  readonly label?: string | null;
+  readonly manual: boolean;
+}
+
+export interface EditMultipletRequest {
+  readonly id: string;
+  readonly label?: string | null;
+  readonly ppm_high?: number | null;
+  readonly ppm_low?: number | null;
+  readonly multiplicity?: string | null;
+  readonly j_hz?: readonly number[] | null;
+  readonly normalized_h?: number | null;
+}
+
+export interface UpdateNmrProcessingParamsRequest {
+  readonly apodization?: "none" | "exponential" | "gaussian" | "sine_bell" | "squared_sine_bell" | "traf" | null;
+  readonly lb_hz?: number | null;
+  readonly gb?: number | null;
+  readonly ssb?: number | null;
+  readonly zf_factor?: number | null;
+  readonly zero_fill_size?: number | null;
+  readonly dc_offset?: boolean | null;
+  readonly digital_filter?: "auto" | "conv_dta" | "efp" | "none" | null;
+  readonly ph0_deg?: number | null;
+  readonly ph1_deg?: number | null;
+  readonly pivot_ppm?: number | null;
+  readonly arpls_enabled?: boolean | null;
+  readonly arpls_log10_lambda?: number | null;
+  readonly baseline_method?: "none" | "arpls" | "asls" | "symmetric_arpls" | "spline" | null;
+  readonly manual_baseline_knots_ppm?: readonly number[] | null;
+  readonly manual_shift_delta_ppm?: number | null;
+  readonly auto_reference?: boolean | null;
+}
+
+export async function deconvolveNmrRegion(
+  req: DeconvolveNmrRegionRequest,
+): Promise<DeconvResultDto> {
+  if (isTauriRuntime()) {
+    return studioInvoke<DeconvResultDto>("nmr_deconvolve_region", { req });
+  }
+  const hi = Math.max(req.ppm_high, req.ppm_low);
+  const lo = Math.min(req.ppm_high, req.ppm_low);
+  const mid = 0.5 * (hi + lo);
+  const span = Math.max(0.02, hi - lo);
+  const c1 = Number((mid + span * 0.16).toFixed(4));
+  const c2 = Number((mid - span * 0.16).toFixed(4));
+  const fwhm = Number(Math.max(0.004, span * 0.08).toFixed(5));
+  const sfo1 = req.sfo1_mhz ?? 500.13;
+  const eta = req.model === "lorentzian" ? 1.0 : req.model === "gaussian" ? 0.0 : 0.65;
+  const components: DeconvPeakDto[] = [
+    { center_ppm: c1, amplitude: 0.92, fwhm_ppm: fwhm, fwhm_hz: Number((fwhm * sfo1).toFixed(2)), eta, analytical_area: 0.0124, relative_area_pct: 52.3 },
+    { center_ppm: c2, amplitude: 0.84, fwhm_ppm: fwhm, fwhm_hz: Number((fwhm * sfo1).toFixed(2)), eta, analytical_area: 0.0113, relative_area_pct: 47.7 },
+  ];
+  const n = 32;
+  const ppm_axis: number[] = [];
+  const fitted_curve: number[] = [];
+  const residual: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const x = hi - (i / (n - 1)) * (hi - lo);
+    ppm_axis.push(Number(x.toFixed(4)));
+    let y = 0;
+    for (const p of components) {
+      const g = 0.5 * p.fwhm_ppm;
+      const u = (x - p.center_ppm) / g;
+      y += p.amplitude * (p.eta / (1 + u * u) + (1 - p.eta) * Math.exp(-Math.LN2 * u * u));
+    }
+    fitted_curve.push(Number(y.toFixed(5)));
+    residual.push(0.001);
+  }
+  return {
+    components,
+    ppm_axis,
+    fitted_curve,
+    residual,
+    residual_rms: 0.001,
+    r_squared: 0.9987,
+    iterations: 14,
+    converged: true,
+    elapsed_ms: 1.1,
+  };
+}
+
+export async function detectNmrImpurities(
+  req: DetectNmrImpuritiesRequest = {},
+): Promise<DetectNmrImpuritiesResult> {
+  if (isTauriRuntime()) {
+    return studioInvoke<DetectNmrImpuritiesResult>("nmr_detect_impurities", { req });
+  }
+  const solvent = req.solvent ?? "CDCl3";
+  const nucleus = req.nucleus ?? "1H";
+  return {
+    solvent,
+    nucleus,
+    matches: [
+      {
+        compound: "Ethyl acetate",
+        short_name: "EtOAc",
+        solvent,
+        nucleus,
+        matched_peaks: [
+          { reference: { compound: "Ethyl acetate", short_name: "EtOAc", signal_label: "CH2 (q)", nucleus, shift_ppm: 4.12, multiplicity: "q", j_hz: 7.1 }, observed_peak_index: 4, observed_ppm: 4.122, observed_intensity: 0.14, delta_ppm: 0.002 },
+          { reference: { compound: "Ethyl acetate", short_name: "EtOAc", signal_label: "CH3CO (s)", nucleus, shift_ppm: 2.05, multiplicity: "s", j_hz: null }, observed_peak_index: 8, observed_ppm: 2.048, observed_intensity: 0.22, delta_ppm: -0.002 },
+          { reference: { compound: "Ethyl acetate", short_name: "EtOAc", signal_label: "CH3 (t)", nucleus, shift_ppm: 1.26, multiplicity: "t", j_hz: 7.1 }, observed_peak_index: 11, observed_ppm: 1.261, observed_intensity: 0.21, delta_ppm: 0.001 },
+        ],
+        matched_signal_count: 3,
+        expected_signal_count: 3,
+        coverage: 1.0,
+        mean_abs_delta_ppm: 0.0017,
+        confidence: 0.96,
+        multi_signal_confirmed: true,
+      },
+      {
+        compound: "Water",
+        short_name: "H2O",
+        solvent,
+        nucleus,
+        matched_peaks: [
+          { reference: { compound: "Water", short_name: "H2O", signal_label: "OH (s)", nucleus, shift_ppm: 1.56, multiplicity: "s", j_hz: null }, observed_peak_index: 10, observed_ppm: 1.562, observed_intensity: 0.16, delta_ppm: 0.002 },
+        ],
+        matched_signal_count: 1,
+        expected_signal_count: 1,
+        coverage: 1.0,
+        mean_abs_delta_ppm: 0.002,
+        confidence: 0.78,
+        multi_signal_confirmed: false,
+      },
+    ],
+    exclusion_windows: [
+      [4.07, 4.17],
+      [2.00, 2.10],
+      [1.51, 1.61],
+      [1.21, 1.31],
+    ],
+    elapsed_ms: 0.4,
+  };
+}
+
+export async function computeQnmrPurity(
+  req: ComputeQnmrRequest,
+): Promise<QnmrResultDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("qNMR purity");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<QnmrResultDto>("nmr_compute_qnmr", { req }, "qNMR purity");
+  }
+  const { mode, analyte } = req;
+  const mmolPerArea =
+    mode.kind === "internal_standard"
+      ? ((mode.std_mass_mg / mode.std_mw) * (mode.std_purity_pct / 100) * mode.std_protons) /
+        mode.std_integral
+      : mode.calibration_factor_mmol_per_area;
+  const sampleVolMl = mode.kind === "external_calibration" ? mode.sample_volume_ml : null;
+  const signals: QnmrSignalResultDto[] = analyte.signals.map((s) => {
+    const analyte_mmol = (mmolPerArea * s.integral) / s.num_protons;
+    const purity_pct = (100 * analyte_mmol * analyte.analyte_mw) / analyte.analyte_mass_mg;
+    return { label: s.label, ppm: s.ppm, analyte_mmol, purity_pct };
+  });
+  const n = Math.max(1, signals.length);
+  const mean_purity_pct = signals.reduce((a, s) => a + s.purity_pct, 0) / n;
+  const analyte_mmol = signals.reduce((a, s) => a + s.analyte_mmol, 0) / n;
+  const sd_purity_pct =
+    signals.length > 1
+      ? Math.sqrt(
+          signals.reduce((a, s) => a + (s.purity_pct - mean_purity_pct) ** 2, 0) /
+            (signals.length - 1),
+        )
+      : null;
+  const rsd_pct = sd_purity_pct !== null && mean_purity_pct > 0 ? (100 * sd_purity_pct) / mean_purity_pct : null;
+  const warnings: QnmrWarningDto[] = [];
+  if (rsd_pct === null) warnings.push({ kind: "single_signal" });
+  else if (rsd_pct > 2.0) warnings.push({ kind: "high_rsd", rsd_pct });
+  if (mean_purity_pct > 102.0) warnings.push({ kind: "mean_purity_above_limit", purity_pct: mean_purity_pct });
+  return {
+    analyte_name: analyte.analyte_name,
+    signals,
+    mean_purity_pct,
+    sd_purity_pct,
+    rsd_pct,
+    analyte_mmol,
+    concentration_mmol_per_l: sampleVolMl !== null ? (1000 * analyte_mmol) / sampleVolMl : null,
+    warnings,
+  };
+}
+
+export async function fitPseudo2D(
+  req: FitPseudo2DRequest,
+): Promise<FitPseudo2DResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Pseudo-2D fitting");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<FitPseudo2DResult>("nmr_fit_pseudo2d", { req }, "Pseudo-2D fitting");
+  }
+  if (req.kind === "t1") {
+    const i0 = Math.max(1, ...req.intensities.map((v) => Math.abs(v)));
+    const t1 = 1.42;
+    return {
+      kind: "t1",
+      t1_s: t1,
+      i0,
+      inversion_efficiency_alpha: 0.98,
+      r_squared: 0.9991,
+      fitted_curve: req.delays_s.map((t) => i0 * (1 - 2 * 0.98 * Math.exp(-t / t1))),
+    };
+  }
+  if (req.kind === "t2") {
+    const i0 = Math.max(1, ...req.intensities.map((v) => Math.abs(v)));
+    const t2 = 0.24;
+    return {
+      kind: "t2",
+      t2_s: t2,
+      i0,
+      offset: 0.01 * i0,
+      r_squared: 0.9986,
+      fitted_curve: req.echo_times_s.map((t) => i0 * Math.exp(-t / t2) + 0.01 * i0),
+    };
+  }
+  if (req.kind === "dosy") {
+    const gamma = req.params.nucleus === "19F" ? 2.518148e8 : 2.67522187e8;
+    const effDelay = Math.max(1e-6, req.params.big_delta_s - req.params.delta_s / 3);
+    const bValues = req.grad_strengths_t_per_m.map((g) => (gamma * req.params.delta_s * g) ** 2 * effDelay);
+    const d = 1.18e-9;
+    const i0 = req.intensities[0] ?? 1.0;
+    const radius =
+      req.params.eta_pa_s && req.params.temp_k
+        ? (1e10 * 1.380649e-23 * req.params.temp_k) / (6 * Math.PI * req.params.eta_pa_s * d)
+        : null;
+    return {
+      kind: "dosy",
+      diffusion_m2_per_s: d,
+      log10_d: Math.log10(d),
+      i0,
+      hydrodynamic_radius_angstrom: radius,
+      r_squared: 0.9993,
+      b_values_s_per_m2: bValues,
+      fitted_curve: bValues.map((b) => i0 * Math.exp(-d * b)),
+    };
+  }
+  const conversion_pct = req.reactant_areas.map((r, i) => {
+    const p = req.product_areas[i] ?? 0;
+    const tot = r + p;
+    return tot > 0 ? (100 * p) / tot : 0;
+  });
+  const k = 4.2e-4;
+  return {
+    kind: "kinetics",
+    conversion_pct,
+    k_per_s: k,
+    t_half_s: Math.LN2 / k,
+    initial_reactant_fraction: 1.0,
+    r_squared: 0.9978,
+    fitted_curve: req.times_s.map((t) => 100 * (1 - Math.exp(-k * t))),
+  };
+}
+
+export async function batchProcessNmrFolder(
+  req: BatchProcessNmrFolderRequest,
+): Promise<BatchProcessNmrFolderResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Batch NMR folder processing");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<BatchProcessNmrFolderResult>(
+      "nmr_batch_process_folder",
+      { req },
+      "Batch NMR folder processing",
+    );
+  }
+  const samples: BatchNmrSampleGroup[] = [
+    {
+      id: "grp-ibu-1a",
+      sampleCode: "1a",
+      folderPath: `${req.root_folder}/1a`,
+      solvent: "CDCl3",
+      frequencyMhz: 500,
+      experiments: [
+        { id: "1a-10", kind: "1H", expno: "10", pulseProgram: "zg30", enabled: true },
+        { id: "1a-11", kind: "13C", expno: "11", pulseProgram: "zgpg30", enabled: true },
+        { id: "1a-12", kind: "HSQC", expno: "12", pulseProgram: "hsqcedetgpsisp2.3", enabled: true },
+      ],
+      matchedCompoundId: "cmpd_001",
+      matchConfidence: 0.96,
+      matchSource: "auto",
+      impurities: [
+        { name: "EtOAc", percentLabel: "3.2%", shiftsPpm: [4.12, 2.05, 1.26], severity: "moderate" },
+        { name: "H2O", shiftsPpm: [1.56], severity: "trace" },
+      ],
+      status: "imported",
+      selected: true,
+    },
+  ];
+  return {
+    ok: true,
+    root_folder: req.root_folder,
+    samples,
+    imported_samples: samples.length,
+    imported_experiments: 3,
+    matched_compounds: 1,
+    impurities_flagged: 2,
+    elapsed_ms: 4.2,
+    message: `Processed ${samples.length} sample folder(s) from ${req.root_folder}`,
+  };
+}
+
+export async function addManualPeak(ppm: number): Promise<readonly ManualPeakDto[]> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Manual peak picking");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<ManualPeakDto[]>("nmr_add_manual_peak", { ppm }, "Manual peak picking");
+  }
+  return [{ id: `pk_${Math.round(ppm * 1000)}`, ppm, intensity: 0.85, label: null, manual: true }];
+}
+
+export async function deleteManualPeak(peakId: string): Promise<readonly ManualPeakDto[]> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Manual peak deletion");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<ManualPeakDto[]>(
+      "nmr_delete_manual_peak",
+      { peakId },
+      "Manual peak deletion",
+    );
+  }
+  throw new Error(`manual peak not found: ${peakId}`);
+}
+
+export async function editMultiplet(
+  req: EditMultipletRequest,
+): Promise<readonly MultipletDto[]> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Multiplet editing");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<MultipletDto[]>("nmr_edit_multiplet", { req }, "Multiplet editing");
+  }
+  const hi = req.ppm_high ?? 3.76;
+  const lo = req.ppm_low ?? 3.66;
+  return [
+    {
+      id: req.id,
+      label: req.label ?? req.id,
+      ppm_center: 0.5 * (hi + lo),
+      ppm_high: hi,
+      ppm_low: lo,
+      raw_area: req.normalized_h ?? 1.0,
+      normalized_h: req.normalized_h ?? 1.0,
+      multiplicity: req.multiplicity ?? "q",
+      j_hz: req.j_hz ?? [7.2],
+    },
+  ];
+}
+
+export async function mergeMultiplets(
+  ids: readonly string[],
+): Promise<readonly MultipletDto[]> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Multiplet merging");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<MultipletDto[]>(
+      "nmr_merge_multiplets",
+      { ids: [...ids] },
+      "Multiplet merging",
+    );
+  }
+  return [
+    {
+      id: ids[0] ?? "M1",
+      label: ids[0] ?? "M1",
+      ppm_center: 7.16,
+      ppm_high: 7.30,
+      ppm_low: 7.02,
+      raw_area: 4.0,
+      normalized_h: 4.0,
+      multiplicity: "m",
+      j_hz: [],
+    },
+  ];
+}
+
+export async function splitMultiplet(
+  id: string,
+  splitPpm: number,
+): Promise<readonly MultipletDto[]> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Multiplet splitting");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<MultipletDto[]>(
+      "nmr_split_multiplet",
+      { id, splitPpm },
+      "Multiplet splitting",
+    );
+  }
+  return [
+    { id: `${id}a`, label: `${id}a`, ppm_center: splitPpm + 0.05, ppm_high: splitPpm + 0.1, ppm_low: splitPpm, raw_area: 1.0, normalized_h: 1.0, multiplicity: "d", j_hz: [8.0] },
+    { id: `${id}b`, label: `${id}b`, ppm_center: splitPpm - 0.05, ppm_high: splitPpm, ppm_low: splitPpm - 0.1, raw_area: 1.0, normalized_h: 1.0, multiplicity: "d", j_hz: [8.0] },
+  ];
+}
+
+export async function updateProcessingParams(
+  req: UpdateNmrProcessingParamsRequest,
+): Promise<SpectraLoadedDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Advanced NMR processing");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<SpectraLoadedDto>(
+      "nmr_update_processing_params",
+      { req },
+      "Advanced NMR processing",
+    );
+  }
+  const base = await openBruker1d("preview/ibuprofen_1H");
+  return {
+    ...base,
+    ph0_deg: req.ph0_deg ?? base.ph0_deg,
+    ph1_deg: req.ph1_deg ?? base.ph1_deg,
+    pivot_ppm: req.pivot_ppm ?? base.pivot_ppm,
+    arpls_enabled: req.arpls_enabled ?? base.arpls_enabled,
+    arpls_log10_lambda: req.arpls_log10_lambda ?? base.arpls_log10_lambda,
+    lb_hz: req.lb_hz ?? 0.35,
+    zf_factor: req.zf_factor ?? 2,
+    manual_shift_delta_ppm: req.manual_shift_delta_ppm ?? 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. LC-MS / HRMS .mzML
+// ---------------------------------------------------------------------------
+
+export type MsPolarityDto = "Positive" | "Negative" | "Unknown";
+export type MsRepresentationDto = "Centroid" | "Profile" | "Unknown";
+export type ChromatogramKindDto = "Tic" | "Bpc" | "Eic" | "Sic" | "Other";
+
+export interface ChromatogramPeakDto {
+  readonly rt_start_min: number;
+  readonly rt_end_min: number;
+  readonly apex_rt_min: number;
+  readonly apex_intensity: number;
+  readonly area: number;
+  readonly fwhm_min: number | null;
+}
+
+export interface ChromatogramTraceDto {
+  readonly id: string;
+  readonly kind: ChromatogramKindDto;
+  readonly rt_min: readonly number[];
+  readonly intensities: readonly number[];
+  readonly target_mz: number | null;
+  readonly apex_rt_min: number | null;
+  readonly apex_intensity: number | null;
+  readonly total_area: number;
+}
+
+export interface MsSpectrumDto {
+  readonly id: string;
+  readonly index: number;
+  readonly ms_level: number;
+  readonly retention_time_min: number;
+  readonly polarity: MsPolarityDto;
+  readonly representation: MsRepresentationDto;
+  readonly tic: number;
+  readonly base_peak_mz: number | null;
+  readonly base_peak_intensity: number | null;
+  readonly precursor_mz: number | null;
+  readonly mz: readonly number[];
+  readonly intensities: readonly number[];
+}
+
+export interface MzmlRunSummaryDto {
+  readonly id: string;
+  readonly loaded_path: string;
+  readonly name: string;
+  readonly sha256: string;
+  readonly spectrum_count: number;
+  readonly ms1_count: number;
+  readonly ms2_count: number;
+  readonly polarity: MsPolarityDto;
+  readonly rt_min_start: number;
+  readonly rt_min_end: number;
+  readonly mz_min: number;
+  readonly mz_max: number;
+  readonly tic: ChromatogramTraceDto;
+  readonly bpc: ChromatogramTraceDto;
+  readonly apex_spectrum: MsSpectrumDto;
+  readonly elapsed_ms: number;
+}
+
+export interface ExtractEicRequest {
+  readonly target_mz: number;
+  readonly tolerance_ppm?: number | null;
+  readonly tolerance_da?: number | null;
+  readonly ms_level?: number | null;
+  readonly polarity?: MsPolarityDto | null;
+}
+
+export interface ExtractEicResultDto {
+  readonly trace: ChromatogramTraceDto;
+  readonly main_peak: ChromatogramPeakDto | null;
+  readonly target_mz: number;
+  readonly tolerance_ppm?: number | null;
+  readonly tolerance_da?: number | null;
+  readonly elapsed_ms: number;
+}
+
+export interface MatchHrmsEnvelopeRequest {
+  readonly formula?: string | null;
+  readonly adduct?: EsiAdduct | string | null;
+  readonly theoretical_peaks?: ReadonlyArray<readonly [number, number]>;
+  readonly tolerance_ppm?: number;
+  readonly rt_min?: number | null;
+  readonly scan_index?: number | null;
+}
+
+export interface IsotopePeakMatchDto {
+  readonly theoretical_mz: number;
+  readonly theoretical_intensity: number;
+  readonly observed_mz: number | null;
+  readonly observed_intensity: number;
+  readonly mass_error_ppm: number | null;
+  readonly mass_error_mda: number | null;
+}
+
+export interface HrmsMatchReportDto {
+  readonly tolerance_ppm: number;
+  readonly monoisotopic_error_ppm: number | null;
+  readonly mean_abs_error_ppm: number | null;
+  readonly max_abs_error_ppm: number | null;
+  readonly isotope_cosine: number;
+  readonly matched_peaks: number;
+  readonly total_peaks: number;
+  readonly peak_matches: readonly IsotopePeakMatchDto[];
+  readonly passed: boolean;
+  readonly summary: string;
+  readonly formula?: string | null;
+  readonly adduct?: string | null;
+  readonly elapsed_ms?: number;
+}
+
+export async function loadMzml(path: string): Promise<MzmlRunSummaryDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("LC-MS / mzML import");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<MzmlRunSummaryDto>("ms_load_mzml", { path }, "LC-MS / mzML import");
+  }
+  const rt_min = [0.5, 1.5, 2.5, 3.5, 4.1, 4.28, 4.46, 5.0, 6.0];
+  const ticInt = [1.2e4, 4.5e4, 1.8e4, 2.0e4, 1.6e5, 9.8e5, 1.7e5, 1.5e4, 1.1e4];
+  return {
+    id: "mzml_preview_1",
+    loaded_path: path,
+    name: path.split("/").pop() ?? "ibuprofen_hrms.mzML",
+    sha256: "preview-mzml-sha256",
+    spectrum_count: 180,
+    ms1_count: 150,
+    ms2_count: 30,
+    polarity: "Positive",
+    rt_min_start: 0.5,
+    rt_min_end: 6.0,
+    mz_min: 50.0,
+    mz_max: 600.0,
+    tic: { id: "TIC", kind: "Tic", rt_min, intensities: ticInt, target_mz: null, apex_rt_min: 4.28, apex_intensity: 9.8e5, total_area: 2.34e5 },
+    bpc: { id: "BPC", kind: "Bpc", rt_min, intensities: ticInt.map((v) => v * 0.72), target_mz: null, apex_rt_min: 4.28, apex_intensity: 7.06e5, total_area: 1.68e5 },
+    apex_spectrum: {
+      id: "scan=112",
+      index: 111,
+      ms_level: 1,
+      retention_time_min: 4.28,
+      polarity: "Positive",
+      representation: "Centroid",
+      tic: 9.8e5,
+      base_peak_mz: 207.1381,
+      base_peak_intensity: 7.06e5,
+      precursor_mz: null,
+      mz: [161.1325, 207.1381, 208.1414, 209.1446, 229.1200],
+      intensities: [1.12e5, 7.06e5, 1.01e5, 9.8e3, 8.4e4],
+    },
+    elapsed_ms: 2.1,
+  };
+}
+
+export async function extractEic(req: ExtractEicRequest): Promise<ExtractEicResultDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("LC-MS EIC extraction");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<ExtractEicResultDto>("ms_extract_eic", { req }, "LC-MS EIC extraction");
+  }
+  const rt_min = [3.6, 3.9, 4.1, 4.28, 4.46, 4.7, 5.0];
+  const intensities = [2.1e3, 1.4e4, 1.35e5, 7.06e5, 1.42e5, 1.2e4, 1.8e3];
+  return {
+    trace: {
+      id: `EIC_${req.target_mz.toFixed(4)}`,
+      kind: "Eic",
+      rt_min,
+      intensities,
+      target_mz: req.target_mz,
+      apex_rt_min: 4.28,
+      apex_intensity: 7.06e5,
+      total_area: 1.82e5,
+    },
+    main_peak: {
+      rt_start_min: 3.9,
+      rt_end_min: 4.7,
+      apex_rt_min: 4.28,
+      apex_intensity: 7.06e5,
+      area: 1.81e5,
+      fwhm_min: 0.14,
+    },
+    target_mz: req.target_mz,
+    tolerance_ppm: req.tolerance_ppm ?? 5.0,
+    tolerance_da: req.tolerance_da ?? null,
+    elapsed_ms: 0.6,
+  };
+}
+
+export async function matchHrmsEnvelope(
+  req: MatchHrmsEnvelopeRequest = {},
+): Promise<HrmsMatchReportDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("HRMS envelope matching");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<HrmsMatchReportDto>(
+      "ms_match_hrms_envelope",
+      { req },
+      "HRMS envelope matching",
+    );
+  }
+  const tol = req.tolerance_ppm ?? 5.0;
+  return {
+    tolerance_ppm: tol,
+    monoisotopic_error_ppm: 0.68,
+    mean_abs_error_ppm: 0.72,
+    max_abs_error_ppm: 0.96,
+    isotope_cosine: 0.9994,
+    matched_peaks: 3,
+    total_peaks: 3,
+    peak_matches: [
+      { theoretical_mz: 207.13796, theoretical_intensity: 100.0, observed_mz: 207.13810, observed_intensity: 100.0, mass_error_ppm: 0.68, mass_error_mda: 0.14 },
+      { theoretical_mz: 208.14131, theoretical_intensity: 14.3, observed_mz: 208.14145, observed_intensity: 14.2, mass_error_ppm: 0.67, mass_error_mda: 0.14 },
+      { theoretical_mz: 209.14450, theoretical_intensity: 1.38, observed_mz: 209.14470, observed_intensity: 1.39, mass_error_ppm: 0.96, mass_error_mda: 0.20 },
+    ],
+    passed: true,
+    summary: "HRMS match passed: +0.68 ppm error, isotope cosine 0.9994 (3/3 peaks matched)",
+    formula: req.formula ?? "C13H19O2+",
+    adduct: req.adduct ?? "M+H",
+    elapsed_ms: 0.5,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. 3D Conformers, Biopolymers, Mechanisms, TLC, Publishing, CASE & Study UX
+// ---------------------------------------------------------------------------
+
+export interface Atom3DCoordDto {
+  readonly index: number;
+  readonly atomic_num: number;
+  readonly symbol: string;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export interface Bond3DEdgeDto {
+  readonly begin_idx: number;
+  readonly end_idx: number;
+  readonly order: number;
+}
+
+export interface Conformer3DEntryDto {
+  readonly energy_kcal: number;
+  readonly rel_energy_kcal: number;
+  readonly boltzmann_weight: number;
+  readonly force_field: string;
+  readonly atoms: readonly Atom3DCoordDto[];
+  readonly bonds: readonly Bond3DEdgeDto[];
+}
+
+export interface InterprotonNoeDistanceDto {
+  readonly atom_i: number;
+  readonly atom_j: number;
+  readonly heavy_parent_i: number | null;
+  readonly heavy_parent_j: number | null;
+  readonly r_eff_angstrom: number;
+  readonly min_distance_angstrom: number;
+  readonly max_distance_angstrom: number;
+  readonly relative_intensity: number;
+  readonly intensity_class: "strong" | "medium" | "weak" | "very_weak";
+  readonly bond_separation: number | null;
+}
+
+export interface GenerateEtkdgEnsembleRequest {
+  readonly smiles?: string | null;
+  readonly max_confs?: number;
+  readonly seed?: number;
+  readonly temperature_k?: number;
+  readonly compute_noe_distances?: boolean;
+  readonly noe_cutoff_angstrom?: number;
+}
+
+export interface ConformerEnsembleDto {
+  readonly smiles: string;
+  readonly method: string;
+  readonly temperature_k: number;
+  readonly conformers: readonly Conformer3DEntryDto[];
+  readonly noe_distances?: readonly InterprotonNoeDistanceDto[];
+  readonly elapsed_ms?: number;
+}
+
+export interface Measure3DGeometryRequest {
+  readonly conformer_index?: number;
+  readonly atom_indices: readonly number[];
+  readonly atoms?: ReadonlyArray<{ readonly x: number; readonly y: number; readonly z: number }>;
+}
+
+export interface Measure3DGeometryResultDto {
+  readonly kind: "distance" | "angle" | "dihedral";
+  readonly atom_indices: readonly number[];
+  readonly value: number;
+  readonly unit: "angstrom" | "deg";
+  readonly distance_angstrom?: number | null;
+  readonly angle_deg?: number | null;
+  readonly dihedral_deg?: number | null;
+  readonly conformation_class?: string | null;
+}
+
+export type BiopolymerKindDto = "peptide" | "dna" | "rna" | "modified_oligo";
+export type SugarModificationDto = "none" | "deoxyribose" | "ribose" | "two_prime_o_me" | "two_prime_f" | "lna";
+export type LinkageKindDto = "peptide" | "phosphodiester" | "phosphorothioate" | "disulfide" | "terminal";
+
+export interface MonomerBeadDto {
+  readonly index: number;
+  readonly symbol: string;
+  readonly short_code: string;
+  readonly name: string;
+  readonly is_d_isomer: boolean;
+  readonly sugar: SugarModificationDto;
+  readonly next_linkage: LinkageKindDto;
+  readonly color_hex: string;
+  readonly position: PointDto;
+}
+
+export interface BiopolymerEsiIonDto {
+  readonly label: string;
+  readonly charge: number;
+  readonly mz: number;
+  readonly average_mz: number;
+}
+
+export interface BuildHelmBiopolymerRequest {
+  readonly sequence: string;
+  readonly kind: BiopolymerKindDto;
+  readonly cyclic?: boolean;
+  readonly insert_into_canvas?: boolean;
+}
+
+export interface BiopolymerBuildResultDto {
+  readonly kind: BiopolymerKindDto;
+  readonly normalized_sequence: string;
+  readonly helm: string;
+  readonly cyclic: boolean;
+  readonly smiles: string;
+  readonly scene?: SceneJson | null;
+  readonly beads: readonly MonomerBeadDto[];
+  readonly monomer_count: number;
+  readonly formula: string;
+  readonly element_counts: Readonly<Record<string, number>>;
+  readonly monoisotopic_mass: number;
+  readonly average_mw: number;
+  readonly esi_envelope: readonly BiopolymerEsiIonDto[];
+  readonly disulfide_bridges?: ReadonlyArray<readonly [number, number]>;
+  readonly elapsed_ms?: number;
+}
+
+export type ArrowElectronKindDto = "two_electron" | "one_electron";
+
+export type ElectronSourceDto =
+  | { readonly atom_lone_pair: string }
+  | { readonly bond_pair: string }
+  | { readonly atom_radical: string };
+
+export type ElectronSinkDto =
+  | { readonly atom: string }
+  | { readonly bond_form: { readonly from: string; readonly to: string } };
+
+export interface MechanismArrowDto {
+  readonly kind: ArrowElectronKindDto;
+  readonly source: ElectronSourceDto;
+  readonly sink: ElectronSinkDto;
+}
+
+export interface CheckMechanismStepRequest {
+  readonly arrows: readonly MechanismArrowDto[];
+  readonly apply_to_scene?: boolean;
+}
+
+export interface MechanismStepResultDto {
+  readonly ok: boolean;
+  readonly valid: boolean;
+  readonly next_scene?: SceneJson | null;
+  readonly diagnostics: readonly string[];
+  readonly charge_conserved: boolean;
+  readonly initial_net_charge: number;
+  readonly final_net_charge: number;
+  readonly formed_bonds: readonly string[];
+  readonly cleaved_bonds: readonly string[];
+  readonly updated_bonds: readonly string[];
+  readonly error?: string | null;
+}
+
+export type TlcStainPresetDto =
+  | "uv254"
+  | "kmno4"
+  | "ninhydrin"
+  | "pma"
+  | "anisaldehyde"
+  | "iodine"
+  | "i2"
+  | "cam";
+
+export type TlcSpotShapeDto = "round" | "streak" | "tailing" | "oval" | "fronting";
+
+export interface TlcSpotDto {
+  readonly rf: number;
+  readonly radius_pt?: number;
+  readonly diameter?: number;
+  readonly shape?: TlcSpotShapeDto;
+  readonly color_hex?: string;
+  readonly color?: string;
+  readonly label?: string | null;
+}
+
+export interface TlcLaneDto {
+  readonly id?: string;
+  readonly label: string;
+  readonly spots?: readonly TlcSpotDto[];
+}
+
+export interface TlcPlateDto {
+  readonly title?: string | null;
+  readonly eluent?: string | null;
+  readonly stain?: TlcStainPresetDto;
+  readonly width_pt?: number;
+  readonly height_pt?: number;
+  readonly show_rf_values?: boolean;
+  readonly lanes: readonly TlcLaneDto[];
+  readonly spots?: ReadonlyArray<TlcSpotDto & { readonly laneIndex?: number }>;
+  readonly output_path?: string | null;
+}
+
+export type TlcRenderRequestDto = TlcPlateDto;
+
+export interface RenderTlcSvgResultDto {
+  readonly svg: string;
+  readonly width_pt: number;
+  readonly height_pt: number;
+  readonly lane_count: number;
+  readonly spot_count: number;
+  readonly output_path?: string | null;
+}
+
+export type TlcRenderResponseDto = RenderTlcSvgResultDto;
+
+export interface ExportChemfigRequest {
+  readonly standalone?: boolean;
+  readonly include_settings?: boolean;
+  readonly include_colors?: boolean;
+  readonly format?: "chemfig" | "tikz";
+  readonly copy_to_clipboard?: boolean;
+}
+
+export interface ExportChemfigResultDto {
+  readonly ok: boolean;
+  readonly latex: string;
+  readonly format: "chemfig" | "tikz";
+  readonly standalone: boolean;
+  readonly warnings: readonly string[];
+  readonly elapsed_ms: number;
+}
+
+export interface NmreDataAssignmentDto {
+  readonly label: string;
+  readonly shift_ppm: number;
+  readonly atom_indices_1based: readonly number[];
+  readonly comment?: string | null;
+}
+
+export interface ExportNmreDataRequest {
+  readonly compound_id?: string | null;
+  readonly level?: 0 | 1;
+  readonly ctfile_version?: "Auto" | "V2000" | "V3000";
+  readonly solvent?: string | null;
+  readonly temperature_k?: number | null;
+  readonly include_2d?: boolean;
+  readonly path?: string | null;
+}
+
+export interface ExportNmreDataResultDto {
+  readonly ok: boolean;
+  readonly sdf_text: string;
+  readonly version: string;
+  readonly provenance_id: string;
+  readonly assignment_count: number;
+  readonly path?: string | null;
+  readonly elapsed_ms: number;
+}
+
+export interface ImportNmreDataResultDto {
+  readonly ok: boolean;
+  readonly title: string;
+  readonly version: string;
+  readonly level: 0 | 1;
+  readonly solvent: string | null;
+  readonly temperature_k: number | null;
+  readonly smiles: string | null;
+  readonly formula: string | null;
+  readonly provenance_id: string | null;
+  readonly assignments: readonly NmreDataAssignmentDto[];
+  readonly spectra_1d_count: number;
+  readonly spectra_2d_count: number;
+  readonly study?: StudyState | null;
+  readonly message: string;
+}
+
+export interface CompileSiPdfRequest {
+  readonly manuscript_title: string;
+  readonly authors: string | readonly string[];
+  readonly journal_style: SiJournalStyleId;
+  readonly compound_ids?: readonly string[];
+  readonly include_toc?: boolean;
+  readonly include_hrms_table?: boolean;
+  readonly include_zoom_insets?: boolean;
+  readonly include_experimental_docx?: boolean;
+  readonly include_nmredata_sdf?: boolean;
+  readonly output_path?: string | null;
+}
+
+export interface CompileSiPdfResultDto {
+  readonly ok: boolean;
+  readonly kind: "pdf";
+  readonly output_path: string;
+  readonly summary: string;
+  readonly page_count: number;
+  readonly compound_count: number;
+  readonly bytes_base64?: string | null;
+  readonly bundled_artifacts: readonly string[];
+  readonly warnings: readonly string[];
+  readonly elapsed_ms: number;
+}
+
+export interface ExportSiDocxRequest {
+  readonly manuscript_title: string;
+  readonly authors?: string | readonly string[];
+  readonly journal_style?: SiJournalStyleId;
+  readonly compound_ids?: readonly string[];
+  readonly general_methods?: string | null;
+  readonly include_hrms_table?: boolean;
+  readonly output_path?: string | null;
+}
+
+export interface ExportSiDocxResultDto {
+  readonly ok: boolean;
+  readonly cancelled?: boolean;
+  readonly kind: "docx";
+  readonly output_path: string;
+  readonly summary: string;
+  readonly compound_count: number;
+  readonly bytes_base64?: string | null;
+  readonly warnings: readonly string[];
+  readonly elapsed_ms: number;
+}
+
+export interface CaseCandidateDto {
+  readonly id: string;
+  readonly label: string;
+  readonly smiles: string;
+  readonly noe_distances_3d?: ReadonlyArray<readonly [number, number, number]>;
+}
+
+export interface CaseRefereeRequestDto {
+  readonly candidates: readonly CaseCandidateDto[];
+  readonly observed_1h_ppm?: readonly number[];
+  readonly observed_13c_ppm?: readonly number[];
+  readonly observed_hsqc?: ReadonlyArray<readonly [number, number, boolean]>;
+  readonly observed_hmbc?: ReadonlyArray<readonly [number, number]>;
+  readonly observed_noesy?: ReadonlyArray<readonly [number, number, string]>;
+  readonly observed_hrms_mh?: number | null;
+  readonly hrms_tol_ppm?: number | null;
+}
+
+export type CaseEvidenceKindDto = "hrms" | "proton_1d" | "carbon_1d" | "hsqc" | "hmbc" | "noesy";
+export type CaseEvidenceSupportDto = "supporting" | "neutral" | "contradicting";
+
+export interface CaseEvidenceCitationDto {
+  readonly kind: CaseEvidenceKindDto;
+  readonly support: CaseEvidenceSupportDto;
+  readonly tag: string;
+  readonly detail: string;
+  readonly atom_ids?: readonly string[];
+  readonly observed_ppm?: number | null;
+  readonly observed_secondary_ppm?: number | null;
+  readonly predicted_ppm?: number | null;
+  readonly bond_distance?: number | null;
+  readonly distance_angstrom?: number | null;
+}
+
+export interface CaseHrmsScoreDto {
+  readonly formula: string;
+  readonly neutral_monoisotopic_mass: number;
+  readonly predicted_mh: number;
+  readonly observed_mh?: number | null;
+  readonly error_ppm?: number | null;
+  readonly abs_error_ppm?: number | null;
+  readonly tolerance_ppm: number;
+  readonly within_tolerance?: boolean | null;
+  readonly score?: number | null;
+}
+
+export interface CaseShift1DScoreDto {
+  readonly observed_count: number;
+  readonly predicted_signal_count: number;
+  readonly matched_count: number;
+  readonly excess_observed_count: number;
+  readonly missing_predicted_count: number;
+  readonly mae_ppm: number;
+  readonly rmsd_ppm: number;
+  readonly max_abs_error_ppm: number;
+  readonly score: number;
+}
+
+export interface CaseHsqcScoreDto {
+  readonly total_peaks: number;
+  readonly satisfied_count: number;
+  readonly ch2_phase_mismatches: number;
+  readonly contradictions: number;
+  readonly mean_shift_distance: number;
+  readonly score: number;
+}
+
+export interface CaseHmbcScoreDto {
+  readonly total_peaks: number;
+  readonly satisfied_2_3_bond: number;
+  readonly weak_4_bond: number;
+  readonly contradictions_gt_4_bond: number;
+  readonly score: number;
+}
+
+export interface CaseNoesyScoreDto {
+  readonly total_peaks: number;
+  readonly satisfied_lt_4_5a: number;
+  readonly contradictions_long_range: number;
+  readonly used_3d_distance_count: number;
+  readonly score: number;
+}
+
+export interface CaseCandidateScoreDto {
+  readonly rank: number;
+  readonly id: string;
+  readonly label: string;
+  readonly smiles: string;
+  readonly formula: string;
+  readonly overall_score: number;
+  readonly posterior_probability: number;
+  readonly hrms: CaseHrmsScoreDto;
+  readonly proton_1d?: CaseShift1DScoreDto | null;
+  readonly carbon_13c?: CaseShift1DScoreDto | null;
+  readonly hsqc?: CaseHsqcScoreDto | null;
+  readonly hmbc?: CaseHmbcScoreDto | null;
+  readonly noesy?: CaseNoesyScoreDto | null;
+  readonly supporting_count: number;
+  readonly contradiction_count: number;
+  readonly citations: readonly CaseEvidenceCitationDto[];
+}
+
+export interface CaseRefereeReportDto {
+  readonly winner_id: string;
+  readonly winner_label: string;
+  readonly confidence_margin: number;
+  readonly active_modalities: readonly string[];
+  readonly ranked_candidates: readonly CaseCandidateScoreDto[];
+  readonly citations: readonly CaseEvidenceCitationDto[];
+  readonly markdown_summary: string;
+}
+
+export interface LayoutAnnotationOptionsDto {
+  readonly showCipLabels: boolean;
+  readonly showAtomNumbers: boolean;
+}
+
+export interface LayoutAnnotationOptionsReceipt extends ActionReceipt {
+  readonly show_cip_labels: boolean;
+  readonly show_atom_numbers: boolean;
+}
+
+export interface AutosaveRecoveryInfoDto {
+  readonly has_recovery: boolean;
+  readonly recovery_path: string | null;
+  readonly document_name: string | null;
+  readonly saved_at_iso: string | null;
+  readonly compound_count: number;
+  readonly byte_size: number;
+}
+
+export interface CompoundSpectrumSummaryDto {
+  readonly id: string;
+  readonly compound_id: string;
+  readonly name: string;
+  readonly dimension: "1d" | "2d" | "lcms";
+  readonly nucleus: string;
+  readonly experiment?: Nmr2DExperiment | null;
+  readonly spectrometer_mhz: number;
+  readonly solvent: string | null;
+  readonly pulprog: string | null;
+  readonly vendor: string;
+  readonly source_path?: string | null;
+  readonly active: boolean;
+}
+
+export interface SelectCompoundSpectrumResultDto {
+  readonly ok: boolean;
+  readonly spectrum_id: string;
+  readonly compound_id: string;
+  readonly dimension: "1d" | "2d" | "lcms";
+  readonly experiment?: Nmr2DExperiment | string | null;
+  readonly source_path?: string | null;
+  readonly spectra_1d?: SpectraLoadedDto | null;
+  readonly spectra_2d?: Spectrum2DLoadedDto | null;
+  readonly message: string;
+}
+
+export async function generateEtkdgEnsemble(
+  req: GenerateEtkdgEnsembleRequest = {},
+): Promise<ConformerEnsembleDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("ETKDGv3 conformer ensembles");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<ConformerEnsembleDto>(
+      "chem_generate_etkdg_ensemble",
+      { req },
+      "ETKDGv3 conformer ensembles",
+    );
+  }
+  const smiles = req.smiles ?? "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O";
+  const atoms: Atom3DCoordDto[] = [
+    { index: 0, atomic_num: 6, symbol: "C", x: 0.0, y: 1.39, z: 0.02 },
+    { index: 1, atomic_num: 6, symbol: "C", x: 1.21, y: 0.69, z: -0.04 },
+    { index: 2, atomic_num: 6, symbol: "C", x: 1.21, y: -0.7, z: -0.02 },
+    { index: 3, atomic_num: 6, symbol: "C", x: 0.0, y: -1.39, z: 0.03 },
+    { index: 4, atomic_num: 6, symbol: "C", x: -1.21, y: -0.69, z: 0.06 },
+    { index: 5, atomic_num: 6, symbol: "C", x: -1.21, y: 0.7, z: 0.05 },
+    { index: 6, atomic_num: 6, symbol: "C", x: 2.52, y: -1.46, z: -0.18 },
+    { index: 7, atomic_num: 1, symbol: "H", x: 2.41, y: -2.42, z: -0.68 },
+  ];
+  const bonds: Bond3DEdgeDto[] = [
+    { begin_idx: 0, end_idx: 1, order: 4 },
+    { begin_idx: 1, end_idx: 2, order: 4 },
+    { begin_idx: 2, end_idx: 3, order: 4 },
+    { begin_idx: 3, end_idx: 4, order: 4 },
+    { begin_idx: 4, end_idx: 5, order: 4 },
+    { begin_idx: 5, end_idx: 0, order: 4 },
+    { begin_idx: 2, end_idx: 6, order: 1 },
+    { begin_idx: 6, end_idx: 7, order: 1 },
+  ];
+  return {
+    smiles,
+    method: "etkdgv3_mmff94s",
+    temperature_k: req.temperature_k ?? 298.15,
+    conformers: [
+      { energy_kcal: 14.21, rel_energy_kcal: 0.0, boltzmann_weight: 0.68, force_field: "mmff94s", atoms, bonds },
+      { energy_kcal: 14.66, rel_energy_kcal: 0.45, boltzmann_weight: 0.32, force_field: "mmff94s", atoms, bonds },
+    ],
+    noe_distances: [
+      { atom_i: 7, atom_j: 3, heavy_parent_i: 6, heavy_parent_j: 3, r_eff_angstrom: 2.68, min_distance_angstrom: 2.54, max_distance_angstrom: 2.89, relative_intensity: 0.172, intensity_class: "medium", bond_separation: 4 },
+    ],
+    elapsed_ms: 4.5,
+  };
+}
+
+export async function measure3DGeometry(
+  req: Measure3DGeometryRequest,
+): Promise<Measure3DGeometryResultDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("3D geometry measurements");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<Measure3DGeometryResultDto>(
+      "chem_measure_3d_geometry",
+      { req },
+      "3D geometry measurements",
+    );
+  }
+  const n = req.atom_indices.length;
+  if (n === 2) {
+    return { kind: "distance", atom_indices: req.atom_indices, value: 1.524, unit: "angstrom", distance_angstrom: 1.524, angle_deg: null, dihedral_deg: null, conformation_class: null };
+  }
+  if (n === 3) {
+    return { kind: "angle", atom_indices: req.atom_indices, value: 111.4, unit: "deg", distance_angstrom: null, angle_deg: 111.4, dihedral_deg: null, conformation_class: null };
+  }
+  return { kind: "dihedral", atom_indices: req.atom_indices, value: 174.2, unit: "deg", distance_angstrom: null, angle_deg: null, dihedral_deg: 174.2, conformation_class: "antiperiplanar" };
+}
+
+export async function buildHelmBiopolymer(
+  req: BuildHelmBiopolymerRequest,
+): Promise<BiopolymerBuildResultDto> {
+  if (isTauriRuntime()) {
+    return studioInvoke<BiopolymerBuildResultDto>("chem_build_helm_biopolymer", { req });
+  }
+  const cyclic = Boolean(req.cyclic);
+  return {
+    kind: req.kind,
+    normalized_sequence: req.sequence.trim(),
+    helm: req.kind === "peptide" ? `PEPTIDE1{A.G.S}${cyclic ? "PEPTIDE1,PEPTIDE1,1:R1-3:R2" : ""}$$$` : "RNA1{R(A)P.R(G)P.R(C)P.R(U)}$$$$",
+    cyclic,
+    smiles: "C[C@H](N)C(=O)NCC(=O)N[C@@H](CO)C(=O)O",
+    scene: null,
+    beads: [
+      { index: 1, symbol: "Ala", short_code: "A", name: "L-Alanine", is_d_isomer: false, sugar: "none", next_linkage: "peptide", color_hex: "#2563eb", position: { x: 0, y: 0 } },
+      { index: 2, symbol: "Gly", short_code: "G", name: "Glycine", is_d_isomer: false, sugar: "none", next_linkage: "peptide", color_hex: "#0d9488", position: { x: 36, y: 0 } },
+      { index: 3, symbol: "Ser", short_code: "S", name: "L-Serine", is_d_isomer: false, sugar: "none", next_linkage: "terminal", color_hex: "#7c3aed", position: { x: 72, y: 0 } },
+    ],
+    monomer_count: 3,
+    formula: "C8H15N3O5",
+    element_counts: { C: 8, H: 15, N: 3, O: 5 },
+    monoisotopic_mass: 233.10117,
+    average_mw: 233.222,
+    esi_envelope: [
+      { label: "[M+H]+", charge: 1, mz: 234.10845, average_mz: 234.229 },
+      { label: "[M+2H]2+", charge: 2, mz: 117.55786, average_mz: 117.618 },
+      { label: "[M-H]-", charge: -1, mz: 232.09389, average_mz: 232.214 },
+    ],
+    elapsed_ms: 0.7,
+  };
+}
+
+export async function checkMechanismStep(
+  req: CheckMechanismStepRequest,
+): Promise<MechanismStepResultDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Mechanism step validation");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<MechanismStepResultDto>(
+      "chem_check_mechanism_step",
+      { req },
+      "Mechanism step validation",
+    );
+  }
+  return {
+    ok: true,
+    valid: req.arrows.length > 0,
+    next_scene: null,
+    diagnostics: ["Electron count, octet rules, and net formal charge conserved (0 -> 0)"],
+    charge_conserved: true,
+    initial_net_charge: 0,
+    final_net_charge: 0,
+    formed_bonds: [],
+    cleaved_bonds: [],
+    updated_bonds: [],
+    error: null,
+  };
+}
+
+export async function renderTlcSvg(
+  plate: TlcPlateDto,
+): Promise<RenderTlcSvgResultDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("TLC plate rendering");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<RenderTlcSvgResultDto>(
+      "chem_render_tlc_svg",
+      { plate },
+      "TLC plate rendering",
+    );
+  }
+  const width_pt = plate.width_pt ?? 140;
+  const height_pt = plate.height_pt ?? 180;
+  const spotCount =
+    plate.lanes.reduce((acc, l) => acc + (l.spots?.length ?? 0), 0) + (plate.spots?.length ?? 0);
+  return {
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${width_pt}" height="${height_pt}" viewBox="0 0 ${width_pt} ${height_pt}"><rect x="10" y="10" width="${width_pt - 20}" height="${height_pt - 20}" fill="#dff2d4" stroke="#334155"/></svg>`,
+    width_pt,
+    height_pt,
+    lane_count: plate.lanes.length,
+    spot_count: spotCount,
+    output_path: plate.output_path ?? null,
+  };
+}
+
+export async function exportChemfig(
+  req: ExportChemfigRequest = {},
+): Promise<ExportChemfigResultDto> {
+  if (isTauriRuntime()) {
+    const res = await studioInvoke<ExportChemfigResultDto>("chem_export_chemfig", { req });
+    if (isOsiMobileHost() && req.copy_to_clipboard && res.latex) {
+      await writeOsiClipboard({ plainText: res.latex });
+      void osiPlatform.triggerHaptic("success");
+    }
+    return res;
+  }
+  const format = req.format ?? "chemfig";
+  const body = "\\chemfig{*6(-=-(-[1]CH(CH_3)COOH)=-=(-CH_2CH(CH_3)_2)-)}";
+  const latex = req.standalone
+    ? `\\documentclass[border=4pt]{standalone}\n\\usepackage{chemfig}\n\\begin{document}\n${body}\n\\end{document}\n`
+    : body;
+  return { ok: true, latex, format, standalone: Boolean(req.standalone), warnings: [], elapsed_ms: 0.4 };
+}
+
+export async function exportNmreData(
+  req: ExportNmreDataRequest = {},
+): Promise<ExportNmreDataResultDto> {
+  if (isTauriRuntime()) {
+    return studioInvoke<ExportNmreDataResultDto>("chem_export_nmredata", { req });
+  }
+  const solvent = req.solvent ?? "CDCl3";
+  const sdf_text = [
+    "(S)-Ibuprofen",
+    "  BondSmith 1.0",
+    "",
+    "  0  0  0  0  0  0  0  0  0  0999 V2000",
+    "M  END",
+    ">  <NMREDATA_VERSION>",
+    "2.0",
+    "",
+    ">  <NMREDATA_LEVEL>",
+    String(req.level ?? 0),
+    "",
+    ">  <NMREDATA_SOLVENT>",
+    solvent,
+    "",
+    ">  <NMREDATA_SMILES>",
+    "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O",
+    "",
+    ">  <NMREDATA_FORMULA>",
+    "C13H18O2",
+    "",
+    "$$$$",
+    "",
+  ].join("\n");
+  return {
+    ok: true,
+    sdf_text,
+    version: "2.0",
+    provenance_id: "SHA256=preview00000000000000000000000000000000000000000000000000000000",
+    assignment_count: 7,
+    path: req.path ?? null,
+    elapsed_ms: 0.8,
+  };
+}
+
+export async function importNmreData(
+  sdfText: string,
+): Promise<ImportNmreDataResultDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("NMReData import");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<ImportNmreDataResultDto>(
+      "chem_import_nmredata",
+      { sdfText },
+      "NMReData import",
+    );
+  }
+  const title = sdfText.split(/\r?\n/)[0]?.trim() || "Imported NMReData";
+  return {
+    ok: true,
+    title,
+    version: "2.0",
+    level: 0,
+    solvent: "CDCl3",
+    temperature_k: 298.15,
+    smiles: "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O",
+    formula: "C13H18O2",
+    provenance_id: null,
+    assignments: [],
+    spectra_1d_count: 1,
+    spectra_2d_count: 1,
+    study: null,
+    message: `Imported NMReData record "${title}"`,
+  };
+}
+
+export async function compileSiPdf(
+  req: CompileSiPdfRequest,
+): Promise<CompileSiPdfResultDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Supporting Information PDF compilation");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<CompileSiPdfResultDto>(
+      "chem_compile_si_pdf",
+      { req },
+      "Supporting Information PDF compilation",
+    );
+  }
+  const count = Math.max(1, req.compound_ids?.length ?? 1);
+  return {
+    ok: true,
+    kind: "pdf",
+    output_path: req.output_path ?? "Supporting_Information.pdf",
+    summary: `Compiled ${count} compound(s) into PDF 1.4 (${2 + count * 2} pages)`,
+    page_count: 2 + count * 2,
+    compound_count: count,
+    bytes_base64: null,
+    bundled_artifacts: [],
+    warnings: [],
+    elapsed_ms: 12.0,
+  };
+}
+
+export async function exportSiDocx(
+  req: ExportSiDocxRequest,
+): Promise<ExportSiDocxResultDto> {
+  if (isTauriRuntime()) {
+    const res = await studioInvoke<ExportSiDocxResultDto>("chem_export_si_docx", { req });
+    if (isOsiMobileHost() && !req.output_path && res.bytes_base64) {
+      const base =
+        (req.manuscript_title || "Supporting_Information")
+          .trim()
+          .replace(/[^a-zA-Z0-9._-]+/g, "_")
+          .replace(/^_+|_+$/g, "") || "Supporting_Information";
+      const name = `${base}_Experimental.docx`;
+      const mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      const saved = await osiPlatform.saveOrShareFile(name, res.bytes_base64, mime);
+      if (!wasDelivered(saved, name, mime)) {
+        return {
+          ...res,
+          ok: false,
+          cancelled: true,
+          summary: "Export cancelled",
+        };
+      }
+      void osiPlatform.triggerHaptic("success");
+    }
+    return res;
+  }
+  const count = Math.max(1, req.compound_ids?.length ?? 1);
+  return {
+    ok: true,
+    kind: "docx",
+    output_path: req.output_path ?? "Supporting_Information_Experimental.docx",
+    summary: `Exported OOXML experimental section for ${count} compound(s)`,
+    compound_count: count,
+    bytes_base64: null,
+    warnings: [],
+    elapsed_ms: 5.5,
+  };
+}
+
+export async function rankRegioisomersCase(
+  req: CaseRefereeRequestDto,
+): Promise<CaseRefereeReportDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("CASE Isomer Referee");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<CaseRefereeReportDto>(
+      "ai_rank_regioisomers_case",
+      { req },
+      "CASE Isomer Referee",
+    );
+  }
+  const cands =
+    req.candidates.length > 0
+      ? req.candidates
+      : [
+          { id: "cand_para", label: "4-Isobutyl (para, Ibuprofen)", smiles: "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O" },
+          { id: "cand_meta", label: "3-Isobutyl (meta isomer)", smiles: "CC(C)Cc1cccc(c1)[C@H](C)C(=O)O" },
+        ];
+  const ranked: CaseCandidateScoreDto[] = cands.map((c, idx) => ({
+    rank: idx + 1,
+    id: c.id,
+    label: c.label,
+    smiles: c.smiles,
+    formula: "C13H18O2",
+    overall_score: Number(Math.max(0.35, 0.94 - idx * 0.24).toFixed(3)),
+    posterior_probability: idx === 0 ? 0.87 : Number((0.13 / Math.max(1, cands.length - 1)).toFixed(3)),
+    hrms: { formula: "C13H18O2", neutral_monoisotopic_mass: 206.13068, predicted_mh: 207.13796, observed_mh: req.observed_hrms_mh ?? 207.1381, error_ppm: 0.68, abs_error_ppm: 0.68, tolerance_ppm: req.hrms_tol_ppm ?? 5.0, within_tolerance: true, score: 0.99 },
+    supporting_count: idx === 0 ? 6 : 2,
+    contradiction_count: idx === 0 ? 0 : 2,
+    citations: [
+      { kind: "hsqc", support: idx === 0 ? "supporting" : "contradicting", tag: "[HSQC: dH 2.45 -> dC 45.0 (CH2)]", detail: idx === 0 ? "Para symmetry and benzylic CH2 phase match observed HSQC." : "Aromatic 1H symmetry contradicts observed AA'BB' doublets." },
+    ],
+  }));
+  const winner = ranked[0]!;
+  return {
+    winner_id: winner.id,
+    winner_label: winner.label,
+    confidence_margin: ranked.length > 1 ? Number((winner.overall_score - ranked[1]!.overall_score).toFixed(3)) : winner.overall_score,
+    active_modalities: ["HRMS", "1H NMR", "13C NMR", "HSQC", "HMBC"],
+    ranked_candidates: ranked,
+    citations: winner.citations,
+    markdown_summary: `Top candidate: **${winner.label}** (score ${winner.overall_score.toFixed(2)}, posterior ${(winner.posterior_probability * 100).toFixed(0)}%).`,
+  };
+}
+
+export async function setLayoutAnnotationOptions(opts: {
+  showCipLabels: boolean;
+  showAtomNumbers: boolean;
+}): Promise<LayoutAnnotationOptionsReceipt> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Layout annotation overlays");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<LayoutAnnotationOptionsReceipt>(
+      "set_layout_annotation_options",
+      {
+        showCipLabels: opts.showCipLabels,
+        showAtomNumbers: opts.showAtomNumbers,
+      },
+      "Layout annotation overlays",
+    );
+  }
+  return {
+    ok: true,
+    message: `Updated layout annotations (CIP: ${opts.showCipLabels ? "on" : "off"}, Numbers: ${opts.showAtomNumbers ? "on" : "off"})`,
+    elapsed_ms: 0.1,
+    show_cip_labels: opts.showCipLabels,
+    show_atom_numbers: opts.showAtomNumbers,
+  };
+}
+
+const EMPTY_AUTOSAVE_RECOVERY: AutosaveRecoveryInfoDto = {
+  has_recovery: false,
+  recovery_path: null,
+  document_name: null,
+  saved_at_iso: null,
+  compound_count: 0,
+  byte_size: 0,
+};
+
+export async function writeAutosaveSnapshot(): Promise<AutosaveRecoveryInfoDto> {
+  if (isDesktopOnlyRestricted() || !isTauriRuntime()) {
+    return EMPTY_AUTOSAVE_RECOVERY;
+  }
+  return desktopOnlyInvoke<AutosaveRecoveryInfoDto>("write_autosave_snapshot");
+}
+
+export async function checkAutosaveRecovery(): Promise<AutosaveRecoveryInfoDto> {
+  if (isDesktopOnlyRestricted() || !isTauriRuntime()) {
+    return EMPTY_AUTOSAVE_RECOVERY;
+  }
+  return desktopOnlyInvoke<AutosaveRecoveryInfoDto>("check_autosave_recovery");
+}
+
+export async function restoreAutosaveRecovery(): Promise<StudyState> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Autosave recovery");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<StudyState>("restore_autosave_recovery", undefined, "Autosave recovery");
+  }
+  throw new Error(`Autosave recovery ${DESKTOP_ONLY}`);
+}
+
+export async function discardAutosaveRecovery(): Promise<ActionReceipt> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Autosave recovery");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<ActionReceipt>(
+      "discard_autosave_recovery",
+      undefined,
+      "Autosave recovery",
+    );
+  }
+  return { ok: true, message: "No autosave snapshot to discard", elapsed_ms: 0.05 };
+}
+
+export async function reorderCompounds(order: string[]): Promise<StudyState> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Reordering compounds");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<StudyState>("reorder_compounds", { order }, "Reordering compounds");
+  }
+  throw new Error(`Reordering compounds ${DESKTOP_ONLY}`);
+}
+
+export async function listCompoundSpectra(
+  compoundId?: string,
+): Promise<readonly CompoundSpectrumSummaryDto[]> {
+  if (isDesktopOnlyRestricted()) {
+    return [];
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<CompoundSpectrumSummaryDto[]>("list_compound_spectra", {
+      compoundId: compoundId ?? null,
+    });
+  }
+  return [
+    {
+      id: "spec_1h_1",
+      compound_id: compoundId ?? "cmpd_001",
+      name: "(S)-Ibuprofen 1H (500 MHz)",
+      dimension: "1d",
+      nucleus: "1H",
+      experiment: null,
+      spectrometer_mhz: 500.13,
+      solvent: "CDCl3",
+      pulprog: "zg30",
+      vendor: "bruker",
+      active: true,
+    },
+    {
+      id: "spec_hsqc_1",
+      compound_id: compoundId ?? "cmpd_001",
+      name: "(S)-Ibuprofen HSQC (edited)",
+      dimension: "2d",
+      nucleus: "1H-13C",
+      experiment: "HSQC",
+      spectrometer_mhz: 500.13,
+      solvent: "CDCl3",
+      pulprog: "hsqcedetgpsisp2.3",
+      vendor: "bruker_2d",
+      active: false,
+    },
+  ];
+}
+
+export async function selectCompoundSpectrum(
+  spectrumId: string,
+): Promise<SelectCompoundSpectrumResultDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Multi-spectrum switching");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<SelectCompoundSpectrumResultDto>(
+      "select_compound_spectrum",
+      { spectrumId },
+      "Multi-spectrum switching",
+    );
+  }
+  const is2d = /2d|hsqc|hmbc|cosy|noesy|roesy|tocsy|dosy/i.test(spectrumId);
+  return {
+    ok: true,
+    spectrum_id: spectrumId,
+    compound_id: "cmpd_001",
+    dimension: is2d ? "2d" : "1d",
+    spectra_1d: is2d ? null : await openBruker1d("preview/ibuprofen_1H"),
+    spectra_2d: is2d ? await load2DSpectrum("preview/ibuprofen_HSQC") : null,
+    message: `Selected spectrum ${spectrumId}`,
   };
 }

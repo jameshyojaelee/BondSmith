@@ -2,7 +2,7 @@
   "name": "bondsmith",
   "version": "0.4.0",
   "private": true,
-  "description": "BondSmith — Unified Open-Source Chemical Drawing & NMR Spectroscopy Suite (Bio for Humanity)",
+  "description": "BondSmith - Unified Open-Source Chemical Drawing & NMR Spectroscopy Suite (Bio for Humanity)",
   "license": "MIT",
   "packageManager": "pnpm@10.0.0",
   "engines": {
@@ -12,6 +12,7 @@
   "scripts": {
     "check:rust": "cargo check --workspace",
     "test:model": "cargo test -p chem-model",
+    "test:wasm": "npm --prefix apps/desktop run test:wasm",
     "check:deny": "cargo deny check licenses advisories bans",
     "build:ios-module": "node apps/desktop/scripts/build-ios-module.mjs"
   }

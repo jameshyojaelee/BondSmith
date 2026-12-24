@@ -960,6 +960,7 @@ fn main() {
             LayoutOptions {
                 monochrome: true,
                 padding_pt: 8.0,
+                ..LayoutOptions::default()
             },
         )
         .unwrap_or_else(|e| panic!("{name}: compile failed: {e}"));

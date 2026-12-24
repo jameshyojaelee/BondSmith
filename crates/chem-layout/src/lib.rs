@@ -18,13 +18,14 @@ pub use compiler::{
 };
 pub use display::{
     DisplayGlyphRun, DisplayLine, DisplayPolygon, DisplayScene, DisplayVectorPath, FontFamilyId,
-    HitEntry, HitKind, IndexedHit, LabelBox, LineCap, SemanticGroup, SemanticGroupKind,
-    SpatialHitIndex, VectorPathLayer,
+    HitEntry, HitKind, IndexedHit, LabelBox, LineCap, MIN_LABEL_CLEARANCE_PT, SemanticGroup,
+    SemanticGroupKind, SpatialHitIndex, VectorPathLayer,
 };
 pub use fonts::{FONTS_DIR_ENV_VAR, FontFace, FontRegistry, discover_asset_fonts_dir};
 pub use geom::{
     Rect, RectF, Vec2, point_in_polygon, point_segment_distance, polygon_intersects_rect,
-    segment_intersection, segment_rect_distance, segments_intersect,
+    rect_distance, segment_distance_to_polygon, segment_intersection, segment_rect_distance,
+    segment_segment_distance, segments_intersect,
 };
 pub use rdkit::{median_bond_length_pt, scene_from_molecule_2d};
 pub use rings::{RingCycle, find_small_rings};
@@ -87,6 +88,10 @@ mod tests {
         assert_eq!(invert_formula_rtl("NO2"), "O2N");
         assert_eq!(invert_formula_rtl("CH2OH"), "HOH2C");
         assert_eq!(invert_formula_rtl("COOH"), "HO2C");
+        // VFY-05 P2: parenthesized groups must never reverse parentheses.
+        assert_eq!(invert_formula_rtl("N(Me)2"), "N(Me)2");
+        assert_eq!(invert_formula_rtl("C(CH3)3"), "C(CH3)3");
+        assert_eq!(invert_formula_rtl("CH(CH3)2"), "CH(CH3)2");
     }
 
     #[test]

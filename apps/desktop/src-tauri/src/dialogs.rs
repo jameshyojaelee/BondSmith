@@ -97,21 +97,38 @@ pub fn study_save_dialog(
     })
 }
 
-/// `⌘O`: native Open panel for `.chemz` archives, `.chem` packages, or binary `.cdx` files.
+/// `⌘O`: native Open panel for BondSmith studies (`.chemz`, `.chem`, `.bchem`), chemical
+/// structures & NMReData (`.cdx`, `.cdxml`, `.mol`, `.sdf`), and NMR / LC-MS files
+/// (`.jdx`, `.jdf`, `.ft2`, `.mzml`, `.csv`).
 #[tauri::command(async)]
 pub fn study_open_dialog(
     app: AppHandle,
     state: State<'_, DesktopState>,
+    v05: State<'_, crate::v05_commands::V05SessionState>,
 ) -> Result<DialogOutcome<StudyStateDto>, String> {
     let start_dir = documents_dir();
     let picked = run_on_main(&app, move || {
         let mut d = rfd::FileDialog::new()
-            .set_title("Open BondSmith Study or CDX File")
+            .set_title("Open BondSmith Study, Structure, or Spectral File")
             .add_filter(
-                "BondSmith Study & CDX (.chemz, .chem, .cdx)",
-                &["chemz", "chem", "cdx"],
+                "All Supported (.chemz, .chem, .bchem, .cdx, .cdxml, .mol, .sdf, .jdx, .jdf, .ft2, .mzml, .csv)",
+                &[
+                    "chemz", "chem", "bchem", "cdx", "cdxml", "mol", "sdf", "jdx", "dx", "jcamp",
+                    "jdf", "ft2", "mzml", "csv", "tsv",
+                ],
             )
-            .add_filter("Binary CDX (.cdx)", &["cdx"]);
+            .add_filter(
+                "BondSmith Study (.chemz, .chem, .bchem)",
+                &["chemz", "chem", "bchem"],
+            )
+            .add_filter(
+                "Chemical Structures & NMReData (.cdx, .cdxml, .mol, .sdf)",
+                &["cdx", "cdxml", "mol", "sdf"],
+            )
+            .add_filter(
+                "NMR & LC-MS Spectra (.jdx, .jdf, .ft2, .mzml, .csv)",
+                &["jdx", "dx", "jcamp", "jdf", "ft2", "mzml", "csv", "tsv"],
+            );
         if let Some(dir) = start_dir {
             d = d.set_directory(dir);
         }
@@ -120,19 +137,100 @@ pub fn study_open_dialog(
     let Some(path) = picked else {
         return Ok(DialogOutcome::cancelled("Open"));
     };
-    let mut engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
-    engine.open_document(&path)?;
-    let message = format!(
-        "Opened {} ({} compound{})",
-        engine.document_name(),
-        engine.slots.len(),
-        if engine.slots.len() == 1 { "" } else { "s" }
-    );
-    Ok(DialogOutcome {
-        cancelled: false,
-        message: message.clone(),
-        result: Some(engine.study_state(message)),
-    })
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "cdxml" | "mol" | "sdf" => {
+            let mut engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            let receipt = engine.import_file(&path, true)?;
+            Ok(DialogOutcome {
+                cancelled: false,
+                message: receipt.message.clone(),
+                result: Some(engine.study_state(receipt.message)),
+            })
+        }
+        "jdx" | "dx" | "jcamp" | "jdf" | "csv" | "tsv" => {
+            let spec = crate::multi_spectra_import::load_multi_vendor_1d(&path)?;
+            let mut engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            let res = engine.install_imported_spectrum_1d(&spec, &path, None, true)?;
+            let vendor_label = res
+                .vendor_label
+                .clone()
+                .unwrap_or_else(|| res.vendor.label().to_owned());
+            let msg = format!("Loaded {} ({vendor_label})", res.loaded.name);
+            Ok(DialogOutcome {
+                cancelled: false,
+                message: msg.clone(),
+                result: Some(engine.study_state(msg)),
+            })
+        }
+        "ft2" => {
+            let summary =
+                crate::v05_commands::nmr_load_2d_spectrum_impl(&path.to_string_lossy(), &v05)?;
+            let mut engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            crate::v05_commands::attach_2d_summary_to_engine(&mut engine, &summary);
+            let msg = format!("Loaded 2D NMR {} ({})", summary.name, summary.experiment);
+            Ok(DialogOutcome {
+                cancelled: false,
+                message: msg.clone(),
+                result: Some(engine.study_state(msg)),
+            })
+        }
+        "mzml" => {
+            let summary = crate::v05_commands::ms_load_mzml_impl(&path.to_string_lossy(), &v05)?;
+            let mut engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            crate::v05_commands::attach_mzml_summary_to_engine(&mut engine, &summary);
+            let msg = format!(
+                "Loaded LC-MS/HRMS {} ({} spectra)",
+                summary.name, summary.spectrum_count
+            );
+            Ok(DialogOutcome {
+                cancelled: false,
+                message: msg.clone(),
+                result: Some(engine.study_state(msg)),
+            })
+        }
+        _ => {
+            let (msg, study) = {
+                let mut engine = state
+                    .engine
+                    .lock()
+                    .map_err(|_| "engine lock poisoned".to_owned())?;
+                engine.open_document(&path)?;
+                let msg = format!(
+                    "Opened {} ({} compound{})",
+                    engine.document_name(),
+                    engine.slots.len(),
+                    if engine.slots.len() == 1 { "" } else { "s" }
+                );
+                let study = engine.study_state(msg.clone());
+                (msg, study)
+            };
+            v05.clear_study_session();
+            Ok(DialogOutcome {
+                cancelled: false,
+                message: msg,
+                result: Some(study),
+            })
+        }
+    }
 }
 
 /// Export the active structure as PDF 1.4 / SVG / 600-DPI PNG through a native Save panel.
@@ -203,12 +301,12 @@ pub fn spectra_pick_bruker_folder(
             d = d.set_directory(dir);
         }
         if folder {
-            d.set_title("Open 1D NMR folder (Bruker or Varian .fid)")
+            d.set_title("Open 1D NMR folder (Bruker, Varian .fid, or Magritek)")
                 .pick_folder()
         } else {
             // Do not set an extension filter: macOS NSOpenPanel filters strictly by extension
             // and would grey out real extensionless Bruker/Varian files (`fid`, `acqus`, `procpar`, `1r`, `procs`).
-            d.set_title("Open 1D NMR file (Bruker ZIP/fid/acqus, Varian, JCAMP-DX, CSV/TSV)")
+            d.set_title("Open 1D NMR file (Bruker ZIP/fid/acqus, Varian, JEOL .jdf, JCAMP-DX, CSV/TSV)")
                 .pick_file()
         }
     })?;
@@ -222,6 +320,8 @@ pub fn spectra_pick_bruker_folder(
             crate::multi_spectra_import::DetectedVendorFormat::JcampDx
                 | crate::multi_spectra_import::DetectedVendorFormat::VarianAgilent
                 | crate::multi_spectra_import::DetectedVendorFormat::CsvTsv
+                | crate::multi_spectra_import::DetectedVendorFormat::JeolJdf
+                | crate::multi_spectra_import::DetectedVendorFormat::MagritekSpinsolve
         )
     ) {
         let spec = crate::multi_spectra_import::load_multi_vendor_1d(&path)?;
@@ -441,7 +541,7 @@ pub fn spectra_open_multi_vendor_dialog(
         // Do not set an extension filter: macOS NSOpenPanel filters strictly by extension
         // and would grey out extensionless Varian (`procpar`/`fid`) and Bruker files.
         let mut d = rfd::FileDialog::new()
-            .set_title("Open 1D NMR Spectrum (JCAMP-DX, Varian, Bruker ZIP, CSV/TSV)");
+            .set_title("Open 1D NMR Spectrum (JCAMP-DX, JEOL .jdf, Varian, Magritek, Bruker ZIP, CSV/TSV)");
         if let Some(dir) = start_dir {
             d = d.set_directory(dir);
         }
@@ -500,7 +600,7 @@ pub fn spectra_load_overlay_dialog(
         // Do not set an extension filter: macOS NSOpenPanel filters strictly by extension
         // and would grey out extensionless Varian (`procpar`/`fid`) and Bruker files.
         let mut d = rfd::FileDialog::new()
-            .set_title("Add Overlay 1D NMR Spectrum (JCAMP-DX, Varian, Bruker ZIP, CSV/TSV)");
+            .set_title("Add Overlay 1D NMR Spectrum (JCAMP-DX, JEOL .jdf, Varian, Magritek, Bruker ZIP, CSV/TSV)");
         if let Some(dir) = start_dir {
             d = d.set_directory(dir);
         }
@@ -516,4 +616,102 @@ pub fn spectra_load_overlay_dialog(
         % palette.len()];
     let trace = crate::v04_dto::imported_spectrum_to_overlay_trace(&spec, color)?;
     Ok(Some(trace))
+}
+
+/// Native picker for a 2D NMR dataset: picks a Bruker 2D / Varian 2D folder by default
+/// (`folder` omitted or `Some(true)`), or a 2D NMR file (e.g. NMRPipe `.ft2`/`.ft1`/`.dat`,
+/// Bruker `ser`/`2rr`) when `folder == Some(false)`.
+#[tauri::command(async)]
+pub fn spectra_pick_2d_dialog(
+    folder: Option<bool>,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    let pick_folder = folder.unwrap_or(true);
+    let start_dir = documents_dir();
+    let picked = run_on_main(&app, move || {
+        let mut d = rfd::FileDialog::new();
+        if let Some(dir) = start_dir {
+            d = d.set_directory(dir);
+        }
+        if pick_folder {
+            d.set_title("Open 2D NMR Folder (Bruker 2D or Varian/Agilent 2D)")
+                .pick_folder()
+        } else {
+            // Do not set an extension filter so macOS NSOpenPanel allows extensionless
+            // Bruker/Varian files (`ser`, `2rr`, `fid`) alongside `.ft2`/`.ft1`/`.dat`.
+            d.set_title("Open 2D NMR File (NMRPipe .ft2/.ft1/.dat or Bruker/Varian 2D)")
+                .pick_file()
+        }
+    })?;
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// Native folder picker for selecting the root directory of a batch NMR processing job.
+#[tauri::command(async)]
+pub fn spectra_pick_batch_folder_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let start_dir = documents_dir();
+    let picked = run_on_main(&app, move || {
+        let mut d =
+            rfd::FileDialog::new().set_title("Select Root Folder for Batch NMR Processing");
+        if let Some(dir) = start_dir {
+            d = d.set_directory(dir);
+        }
+        d.pick_folder()
+    })?;
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// Native Save dialog returning a chosen filesystem path for Supporting Information PDF/DOCX,
+/// NMReData `.sdf`, or 2D NMR SVG/PDF exports.
+#[tauri::command(async)]
+pub fn export_pick_save_path_dialog(
+    app: AppHandle,
+    default_name: String,
+    filter_name: String,
+    extensions: Vec<String>,
+) -> Result<Option<String>, String> {
+    let clean_exts: Vec<String> = extensions
+        .into_iter()
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect();
+    let allowed_exts = clean_exts.clone();
+    let safe_name = default_name.trim().to_owned();
+    let safe_filter = if filter_name.trim().is_empty() {
+        "Export File".to_owned()
+    } else {
+        filter_name.trim().to_owned()
+    };
+    let start_dir = documents_dir();
+    let picked = run_on_main(&app, move || {
+        let mut d = rfd::FileDialog::new().set_title(format!("Save {safe_filter}"));
+        if !clean_exts.is_empty() {
+            let ext_refs: Vec<&str> = clean_exts.iter().map(String::as_str).collect();
+            d = d.add_filter(&safe_filter, &ext_refs);
+        }
+        if !safe_name.is_empty() {
+            d = d.set_file_name(safe_name);
+        }
+        if let Some(dir) = start_dir {
+            d = d.set_directory(dir);
+        }
+        d.save_file()
+    })?;
+    let Some(mut path) = picked else {
+        return Ok(None);
+    };
+    if let Some(primary_ext) = allowed_exts.first() {
+        let has_allowed = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|ext| allowed_exts.iter().any(|allowed| allowed == &ext));
+        if !has_allowed {
+            let mut os = path.into_os_string();
+            os.push(".");
+            os.push(primary_ext);
+            path = PathBuf::from(os);
+        }
+    }
+    Ok(Some(path.to_string_lossy().into_owned()))
 }

@@ -465,10 +465,13 @@ fn varian_i32_and_bruker_compat_roundtrip() {
     assert!(!v.is_spectrum);
     assert_eq!(v.sha256, sha256_hex(&fid_bytes));
 
-    // Verify Bruker compatibility bridge for Pipeline1D
+    // Verify Bruker compatibility bridge for Pipeline1D: imaginary sign is conjugated from
+    // Varian's raw sign convention into Bruker's orientation so positive frequency offsets land
+    // at higher ppm.
+    let expected_bruker_fid: Vec<Complex64> = samples.iter().map(Complex64::conj).collect();
     let bruker = v.to_bruker_compat().expect("convert Varian1D to Bruker1D");
-    assert_eq!(bruker.fid, samples);
-    assert_eq!(bruker.fid_td(), samples.as_slice());
+    assert_eq!(bruker.fid, expected_bruker_fid);
+    assert_eq!(bruker.fid_td(), expected_bruker_fid.as_slice());
     assert_eq!(bruker.acqus.nuc1, "1H");
     assert_eq!(bruker.acqus.solvent, "cdcl3");
     assert_eq!(bruker.acqus.pulprog, "s2pul");
@@ -524,6 +527,123 @@ fn varian_f32_s_float_and_i16_modes() {
     assert_eq!(v16.nucleus, "19F");
     assert_eq!(v16.fid, expected_i16);
     assert_eq!(normalize_varian_nucleus("Si29"), "29Si");
+}
+
+#[test]
+fn varian_to_bruker_compat_places_positive_offset_at_higher_ppm() {
+    use std::f64::consts::PI;
+
+    use spectra_io::varian2d::apply_varian_quadrature_sign;
+
+    // 500 MHz 1H spectrum, SW = 6000 Hz (12.0 ppm), rfl = 500 Hz, rfp = 0 Hz:
+    // left_ppm = 11.0 ppm, right_ppm = -1.0 ppm, carrier = 5.0 ppm.
+    let n = 256usize;
+    let sf_mhz = 500.0;
+    let sw_hz = 6000.0;
+    let carrier_ppm = 5.0;
+    let peaks = [(7.26_f64, 1.0_f64), (1.20_f64, 0.6_f64)];
+
+    // Synthesize in Varian raw stored convention: high ppm (positive offset above carrier)
+    // rotates at negative frequency `exp(-i * 2 * pi * nu * t)`.
+    let raw_fid: Vec<Complex64> = (0..n)
+        .map(|k| {
+            let t = k as f64 / sw_hz;
+            let decay = (-PI * 12.0 * t).exp();
+            peaks
+                .iter()
+                .map(|&(ppm, amp)| {
+                    let nu_hz = (ppm - carrier_ppm) * sf_mhz;
+                    Complex64::from_polar(amp * decay, -2.0 * PI * nu_hz * t)
+                })
+                .sum()
+        })
+        .collect();
+
+    let dir = TempDir::new("varian_freq_sign");
+    let np = n * 2;
+    fs::write(
+        dir.path.join("procpar"),
+        build_synthetic_procpar("H1", "cdcl3", np, sf_mhz, sw_hz),
+    )
+    .unwrap();
+    let mut fid_bytes =
+        encode_varian_fid_header(1, 1, np as i32, 4, S_DATA | S_FLOAT | S_COMPLEX, 1);
+    for z in &raw_fid {
+        fid_bytes.extend_from_slice(&(z.re as f32).to_be_bytes());
+        fid_bytes.extend_from_slice(&(z.im as f32).to_be_bytes());
+    }
+    fs::write(dir.path.join("fid"), &fid_bytes).unwrap();
+
+    let v = Varian1D::read(&dir.path).expect("read synthetic Varian frequency-offset fid");
+    let bruker = v.to_bruker_compat().expect("convert Varian1D to Bruker1D");
+
+    // Must match Varian2D's proven `apply_varian_quadrature_sign(..., true)` convention.
+    let mut expected_fid = v.fid.clone();
+    apply_varian_quadrature_sign(&mut expected_fid, true);
+    assert_eq!(bruker.fid, expected_fid);
+
+    // Apply Bruker-order transform: `fftshift(unnormalized_inverse_dft(bruker.fid))`.
+    let mut spec = vec![Complex64::new(0.0, 0.0); n];
+    for (m, slot) in spec.iter_mut().enumerate() {
+        let mut acc = Complex64::new(0.0, 0.0);
+        for (k, &z) in bruker.fid.iter().enumerate() {
+            let angle = 2.0 * PI * (m * k) as f64 / n as f64;
+            acc += z * Complex64::from_polar(1.0, angle);
+        }
+        *slot = acc;
+    }
+    spec.rotate_right(n / 2);
+
+    let (left_ppm, right_ppm) = bruker.acqus.raw_ppm_limits();
+    let sw_ppm = left_ppm - right_ppm;
+    let bin_ppm = sw_ppm / n as f64;
+    let ppm_at = |idx: usize| left_ppm - sw_ppm * idx as f64 / n as f64;
+    let nearest_idx = |target_ppm: f64| -> usize {
+        (0..n)
+            .min_by(|&a, &b| {
+                (ppm_at(a) - target_ppm)
+                    .abs()
+                    .total_cmp(&(ppm_at(b) - target_ppm).abs())
+            })
+            .unwrap()
+    };
+
+    // Strongest peak (positive offset +2.26 ppm above 5.0 ppm carrier) MUST land at 7.26 ppm
+    // (index < n/2, higher ppm), NOT mirrored to 2.74 ppm!
+    let top_idx = (0..n)
+        .max_by(|&a, &b| spec[a].norm().total_cmp(&spec[b].norm()))
+        .unwrap();
+    let top_ppm = ppm_at(top_idx);
+    assert!(
+        top_idx < n / 2 && (top_ppm - 7.26).abs() <= bin_ppm,
+        "positive offset peak landed at {top_ppm:.3} ppm (idx={top_idx}), expected 7.26 ppm"
+    );
+
+    // Mirror position of 7.26 ppm (2.74 ppm) must have negligible signal.
+    let mirror_726 = spec[nearest_idx(2.0 * carrier_ppm - 7.26)].norm();
+    assert!(
+        mirror_726 < 0.05 * spec[top_idx].norm(),
+        "mirrored artifact at 2.74 ppm is too large: {mirror_726} vs {}",
+        spec[top_idx].norm()
+    );
+
+    // Negative-offset peak (-3.80 ppm below carrier) MUST land at 1.20 ppm (idx > n/2),
+    // NOT mirrored to 8.80 ppm!
+    let idx_120 = nearest_idx(1.20);
+    let local_120_idx = (idx_120.saturating_sub(3)..=(idx_120 + 3).min(n - 1))
+        .max_by(|&a, &b| spec[a].norm().total_cmp(&spec[b].norm()))
+        .unwrap();
+    let ppm_120 = ppm_at(local_120_idx);
+    assert!(
+        local_120_idx > n / 2 && (ppm_120 - 1.20).abs() <= bin_ppm,
+        "negative offset peak landed at {ppm_120:.3} ppm (idx={local_120_idx}), expected 1.20 ppm"
+    );
+    let mirror_120 = spec[nearest_idx(2.0 * carrier_ppm - 1.20)].norm();
+    assert!(
+        mirror_120 < 0.05 * spec[local_120_idx].norm(),
+        "mirrored artifact at 8.80 ppm is too large: {mirror_120} vs {}",
+        spec[local_120_idx].norm()
+    );
 }
 
 #[test]
@@ -1015,4 +1135,103 @@ fn bounded_streaming_reads_reject_oversized_jcamp_varian_and_csv() {
         Varian1D::read(&vdir),
         Err(SpectraIoError::TooLarge { max_bytes: MAX_PROCPAR_BYTES, .. })
     ));
+}
+
+#[test]
+fn varian_1d_applies_block_header_power_of_two_scale_for_integer_blocks() {
+    // Regression for AR-V05-2 P2-13: Varian1D::read must scale i16/i32 integer blocks by
+    // 2^(block_header.scale) (matching varian2d.rs), keep S_FLOAT unscaled, and reject
+    // out-of-range integer scale exponents.
+    let encode_hdr = |np: i32, ebytes: i32, status: u16, scale: i16| -> Vec<u8> {
+        let mut hdr = encode_varian_fid_header(1, 1, np, ebytes, status, 1);
+        // Block header starts at byte 32; `scale` is the first big-endian i16 (bytes 32..34).
+        hdr[VARIAN_FILE_HEADER_BYTES..VARIAN_FILE_HEADER_BYTES + 2]
+            .copy_from_slice(&scale.to_be_bytes());
+        hdr
+    };
+
+    // 1. i32 positive scale (+3 -> * 8.0) and negative scale (-2 -> * 0.25)
+    for (tag, scale_exp, factor) in [("i32_pos", 3i16, 8.0_f64), ("i32_neg", -2i16, 0.25_f64)] {
+        let dir = TempDir::new(&format!("varian_scale_{tag}"));
+        let raw_samples = [(100i32, -40i32), (256i32, 12i32)];
+        let np = raw_samples.len() * 2;
+        fs::write(
+            dir.path.join("procpar"),
+            build_synthetic_procpar("H1", "cdcl3", np, 500.0, 6000.0),
+        )
+        .unwrap();
+        let mut fid = encode_hdr(np as i32, 4, S_DATA | S_32 | S_COMPLEX, scale_exp);
+        for &(re, im) in &raw_samples {
+            fid.extend_from_slice(&re.to_be_bytes());
+            fid.extend_from_slice(&im.to_be_bytes());
+        }
+        fs::write(dir.path.join("fid"), &fid).unwrap();
+
+        let v = Varian1D::read(&dir.path).expect("read scaled Varian i32 fid");
+        assert_eq!(v.block_header.scale, scale_exp);
+        let expected: Vec<Complex64> = raw_samples
+            .iter()
+            .map(|&(re, im)| Complex64::new(f64::from(re) * factor, f64::from(im) * factor))
+            .collect();
+        assert_eq!(v.fid, expected, "scaled i32 mismatch for {tag}");
+    }
+
+    // 2. i16 block with scale = 4 (* 16.0)
+    let dir16 = TempDir::new("varian_scale_i16");
+    let raw16 = [(50i16, -25i16), (120i16, 30i16)];
+    let np16 = raw16.len() * 2;
+    fs::write(
+        dir16.path.join("procpar"),
+        build_synthetic_procpar("H1", "cdcl3", np16, 500.0, 6000.0),
+    )
+    .unwrap();
+    let mut fid16 = encode_hdr(np16 as i32, 2, S_DATA | S_COMPLEX, 4);
+    for &(re, im) in &raw16 {
+        fid16.extend_from_slice(&re.to_be_bytes());
+        fid16.extend_from_slice(&im.to_be_bytes());
+    }
+    fs::write(dir16.path.join("fid"), &fid16).unwrap();
+
+    let v16 = Varian1D::read(&dir16.path).expect("read scaled Varian i16 fid");
+    assert_eq!(
+        v16.fid,
+        vec![
+            Complex64::new(800.0, -400.0),
+            Complex64::new(1920.0, 480.0),
+        ]
+    );
+
+    // 3. S_FLOAT (f32) stays unscaled even if header scale != 0
+    let dir_f32 = TempDir::new("varian_scale_f32");
+    fs::write(
+        dir_f32.path.join("procpar"),
+        build_synthetic_procpar("H1", "cdcl3", 4, 500.0, 6000.0),
+    )
+    .unwrap();
+    let mut fid_f32 = encode_hdr(4, 4, S_DATA | S_FLOAT | S_COMPLEX, 5);
+    for val in [1.5f32, -2.5f32, 3.0f32, 4.25f32] {
+        fid_f32.extend_from_slice(&val.to_be_bytes());
+    }
+    fs::write(dir_f32.path.join("fid"), &fid_f32).unwrap();
+    let vf32 = Varian1D::read(&dir_f32.path).expect("read f32 Varian fid");
+    assert_eq!(
+        vf32.fid,
+        vec![Complex64::new(1.5, -2.5), Complex64::new(3.0, 4.25)]
+    );
+
+    // 4. Out-of-range integer scale exponent (|scale| > 30) is rejected
+    let dir_bad = TempDir::new("varian_scale_bad");
+    fs::write(
+        dir_bad.path.join("procpar"),
+        build_synthetic_procpar("H1", "cdcl3", 2, 500.0, 6000.0),
+    )
+    .unwrap();
+    let mut fid_bad = encode_hdr(2, 4, S_DATA | S_32 | S_COMPLEX, 31);
+    fid_bad.extend_from_slice(&1i32.to_be_bytes());
+    fid_bad.extend_from_slice(&2i32.to_be_bytes());
+    fs::write(dir_bad.path.join("fid"), &fid_bad).unwrap();
+    assert!(
+        Varian1D::read(&dir_bad.path).is_err(),
+        "out-of-range integer scale exponent must be rejected"
+    );
 }

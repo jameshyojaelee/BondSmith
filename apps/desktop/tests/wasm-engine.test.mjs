@@ -417,12 +417,61 @@ test("every command the client sends exists in the engine or belongs to the nati
   const native = /^(ai_|app_|mcp_)|_dialog$/;
   // Reached only when no Open Science Infra host is present, or replaced for the browser.
   const replaced = ["clipboard_copy", "document_open", "document_save", "export_structure_with_options", "spectra_pick_bruker_folder"];
+  // Exact set of desktop-only commands invoked via `desktopOnlyInvoke(...)` in `client.ts`
+  // (CASE referee, 2D NMR, mzML, ETKDG RDKit, autosave, desktop dialogs, and desktop-only editors),
+  // kept in sync with `DESKTOP_ONLY` in `crates/tauri-plugin-bondsmith/src/tests.rs`.
+  const desktopOnly = new Set([
+    "ai_rank_regioisomers_case",
+    "check_autosave_recovery",
+    "chem_check_mechanism_step",
+    "chem_compile_si_pdf",
+    "chem_generate_etkdg_ensemble",
+    "chem_import_nmredata",
+    "chem_measure_3d_geometry",
+    "chem_render_tlc_svg",
+    "discard_autosave_recovery",
+    "export_pick_save_path_dialog",
+    "list_compound_spectra",
+    "ms_extract_eic",
+    "ms_load_mzml",
+    "ms_match_hrms_envelope",
+    "nmr_add_manual_peak",
+    "nmr_auto_assign_2d",
+    "nmr_batch_process_folder",
+    "nmr_compute_qnmr",
+    "nmr_delete_manual_peak",
+    "nmr_edit_multiplet",
+    "nmr_export_2d_figure",
+    "nmr_fit_pseudo2d",
+    "nmr_load_2d_spectrum",
+    "nmr_merge_multiplets",
+    "nmr_pick_2d_peaks",
+    "nmr_process_2d_spectrum",
+    "nmr_render_2d_frame_nmr2",
+    "nmr_split_multiplet",
+    "nmr_update_processing_params",
+    "reorder_compounds",
+    "restore_autosave_recovery",
+    "select_compound_spectrum",
+    "set_layout_annotation_options",
+    "spectra_pick_2d_dialog",
+    "spectra_pick_batch_folder_dialog",
+    "write_autosave_snapshot",
+  ]);
   const source = fs.readFileSync(path.join(desktopDir, "src/ipc/client.ts"), "utf8");
-  const sent = new Set([...source.matchAll(/studioInvoke(?:<[^(]*>)?\(\s*"(\w+)"/g)].map((m) => m[1]));
-  assert.ok(sent.size > 80);
+  const sent = new Set(
+    [...source.matchAll(/\b(?:studioInvoke|desktopOnlyInvoke)(?:<[^(]*>)?\(\s*"(\w+)"/g)].map((m) => m[1]),
+  );
+  const desktopOnlySent = new Set(
+    [...source.matchAll(/\bdesktopOnlyInvoke(?:<[^(]*>)?\(\s*"(\w+)"/g)].map((m) => m[1]),
+  );
+  assert.ok(sent.size > 110);
+  assert.deepEqual([...desktopOnly].sort(), [...desktopOnlySent].sort());
   const wasm = await server.ssrLoadModule("@bondsmith/wasm-engine");
   const supported = JSON.parse(wasm.supported_commands());
-  const missing = [...sent].filter((c) => !supported.includes(c) && !native.test(c) && !replaced.includes(c));
+  const overlap = [...desktopOnly].filter((c) => supported.includes(c));
+  assert.deepEqual(overlap, []);
+  const missing = [...sent].filter((c) => !supported.includes(c) && !native.test(c) && !replaced.includes(c) && !desktopOnly.has(c));
   assert.deepEqual(missing, []);
 });
 

@@ -17,6 +17,7 @@
 //! # Ok::<(), chem_rdkit_bridge::BridgeError>(())
 //! ```
 
+pub mod conformer_etkdg;
 pub mod descriptors;
 mod error;
 mod ffi;

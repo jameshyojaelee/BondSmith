@@ -29,7 +29,9 @@ jobs:
         run: |
           test -f docs/site/index.html
           test -f docs/site/download/index.html
+          test -f docs/site/guide/index.html
           test -f docs/site/bondsmith-icon.svg
+          test -f docs/site/og-card.png
           touch docs/site/.nojekyll
 
       - name: Inject Cloudflare Web Analytics (GitHub Pages only)

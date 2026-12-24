@@ -15,6 +15,8 @@ pub mod scheme_ops;
 pub mod scheme_templates;
 pub mod updater;
 pub mod v04_dto;
+pub mod v05_commands;
+pub mod v05_dto;
 #[cfg(test)]
 mod scheme_tests;
 #[cfg(test)]
@@ -83,6 +85,15 @@ const fn hex_val(b: u8) -> Option<u8> {
 pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
     let effective_gpu_mode = linux_guard.effective_mode;
     let state = DesktopState::new(linux_guard);
+    if let Ok(mut engine) = state.engine.lock() {
+        let has_recovery = engine
+            .check_autosave_recovery()
+            .map(|r| r.has_recovery)
+            .unwrap_or(false);
+        engine.set_recovery_pending(has_recovery);
+        engine.set_autosave_enabled(true);
+        engine.set_sync_autosave_on_dirty(false);
+    }
     let smoke_exit = std::env::args().any(|a| a == "--smoke-startup");
 
     // Capture any file paths passed on the CLI (skip flags like `--smoke-startup`, `-psn_*`).
@@ -98,6 +109,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
 
     tauri::Builder::default()
         .manage(state)
+        .manage(v05_commands::V05SessionState::default())
         .setup(move |app| {
             // Native OS menu bar (macOS Help fuzzy search + real native accelerators)
             // Not the predefined Quit item: on macOS that sends `terminate:`, which exits without
@@ -367,7 +379,51 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::nmr_auto_assign,
             dialogs::spectra_open_multi_vendor_dialog,
             dialogs::spectra_load_overlay_dialog,
+            dialogs::spectra_pick_2d_dialog,
+            dialogs::spectra_pick_batch_folder_dialog,
+            dialogs::export_pick_save_path_dialog,
             commands::study_open_lab_example,
+            // v0.5–v1.0 standalone engines (25 commands)
+            v05_commands::nmr_load_2d_spectrum,
+            v05_commands::nmr_process_2d_spectrum,
+            v05_commands::nmr_render_2d_frame_nmr2,
+            v05_commands::nmr_pick_2d_peaks,
+            v05_commands::nmr_auto_assign_2d,
+            v05_commands::nmr_export_2d_figure,
+            v05_commands::nmr_deconvolve_region,
+            v05_commands::nmr_detect_impurities,
+            v05_commands::nmr_compute_qnmr,
+            v05_commands::nmr_fit_pseudo2d,
+            v05_commands::nmr_batch_process_folder,
+            v05_commands::ms_load_mzml,
+            v05_commands::ms_extract_eic,
+            v05_commands::ms_match_hrms_envelope,
+            v05_commands::chem_generate_etkdg_ensemble,
+            v05_commands::chem_measure_3d_geometry,
+            v05_commands::chem_build_helm_biopolymer,
+            v05_commands::chem_check_mechanism_step,
+            v05_commands::chem_render_tlc_svg,
+            v05_commands::chem_export_chemfig,
+            v05_commands::chem_export_nmredata,
+            v05_commands::chem_import_nmredata,
+            v05_commands::chem_compile_si_pdf,
+            v05_commands::chem_export_si_docx,
+            v05_commands::ai_rank_regioisomers_case,
+            // v0.5–v1.0 EngineCore backend wrappers (13 commands)
+            commands::nmr_add_manual_peak,
+            commands::nmr_delete_manual_peak,
+            commands::nmr_edit_multiplet,
+            commands::nmr_merge_multiplets,
+            commands::nmr_split_multiplet,
+            commands::nmr_update_processing_params,
+            commands::set_layout_annotation_options,
+            commands::write_autosave_snapshot,
+            commands::check_autosave_recovery,
+            commands::restore_autosave_recovery,
+            commands::discard_autosave_recovery,
+            commands::reorder_compounds,
+            commands::list_compound_spectra,
+            commands::select_compound_spectrum,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BondSmith Tauri application")
@@ -394,6 +450,9 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                     }
                 }
                 RunEvent::Exit => {
+                    // Materialize any delayed OS clipboard formats (Windows WM_RENDERALLFORMATS)
+                    // before process termination.
+                    chem_clipboard::flush_clipboard();
                     // Stop the Live MCP Bridge, clean up extracted Bruker temp dirs, and clear Linux
                     // crash sentinel on clean exit.
                     linux_guard::mark_launch_healthy(effective_gpu_mode);
@@ -407,6 +466,11 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                             server.stop();
                         }
                         if let Ok(mut engine) = state.engine.lock() {
+                            // Discard this clean session's autosave ONLY when no unacknowledged
+                            // crash recovery is still pending user Restore/Discard.
+                            if engine.autosave_enabled && !engine.is_recovery_pending() {
+                                let _ = engine.discard_autosave_recovery();
+                            }
                             engine.cleanup_bruker_temp_dirs();
                         }
                     }
@@ -414,4 +478,27 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn w5_vfy05_p1_2_exit_flushes_clipboard_and_run_disables_sync_dirty_autosave() {
+        // Smoke-check that `flush_clipboard()` is safe to call on every platform.
+        chem_clipboard::flush_clipboard();
+
+        let src = include_str!("lib.rs");
+        let exit_pos = src
+            .find("RunEvent::Exit =>")
+            .expect("RunEvent::Exit handler present");
+        let exit_body = &src[exit_pos..];
+        assert!(
+            exit_body.contains("chem_clipboard::flush_clipboard();"),
+            "RunEvent::Exit must call chem_clipboard::flush_clipboard()"
+        );
+        assert!(
+            src.contains("engine.set_sync_autosave_on_dirty(false);"),
+            "lib.rs::run must set sync_autosave_on_dirty(false)"
+        );
+    }
 }

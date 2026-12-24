@@ -2,6 +2,7 @@
  * Exits non-zero on the first failed check. Run via ctest or scripts/build.sh. */
 #include "chem_bridge.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,20 @@ static int failures = 0;
       ++failures;                                \
     }                                            \
   } while (0)
+
+static void test_sigint_handler(int sig) { (void)sig; }
+
+static size_t count_occurrences(const char *haystack, const char *needle) {
+  if (haystack == NULL || needle == NULL || *needle == '\0') return 0;
+  size_t count = 0;
+  const size_t nlen = strlen(needle);
+  const char *p = haystack;
+  while ((p = strstr(p, needle)) != NULL) {
+    ++count;
+    p += nlen;
+  }
+  return count;
+}
 
 static void expect_contains(const char *json, const char *needle, const char *label) {
   CHECK(json != NULL && strstr(json, needle) != NULL, "%s: missing %s", label, needle);
@@ -132,6 +147,84 @@ int main(void) {
   st = chem_bridge_smiles_coords_f32("c1ccccc1", &buf, &len, &err);
   CHECK(st == CHEM_BRIDGE_OK && len == 6 * 2 * sizeof(float), "coords_f32 len=%zu", len);
   chem_bridge_free_buffer(buf);
+  chem_bridge_free_string(err);
+
+  /* 3D ETKDGv3 + MMFF94s conformer embedding (ABI 1 additive symbol) + SIGINT hygiene. */
+  void (*prev_sigint)(int) = signal(SIGINT, test_sigint_handler);
+
+  json = NULL;
+  err = NULL;
+  st = chem_bridge_from_smiles_json("CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O", &json, &err);
+  CHECK(st == CHEM_BRIDGE_OK && err == NULL, "from_smiles SIGINT check status %d", (int)st);
+  chem_bridge_free_string(json);
+  chem_bridge_free_string(err);
+  void (*after_cip_sigint)(int) = signal(SIGINT, test_sigint_handler);
+  CHECK(after_cip_sigint == test_sigint_handler,
+        "chem_bridge_from_smiles_json must restore host SIGINT handler");
+
+  /* Large macrocycle (>30 ring atoms -> RDKit Depictor) must also restore host SIGINT handler. */
+  json = NULL;
+  err = NULL;
+  st = chem_bridge_from_smiles_json("C1CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC1", &json, &err);
+  CHECK(st == CHEM_BRIDGE_OK && err == NULL, "macrocycle from_smiles status %d", (int)st);
+  chem_bridge_free_string(json);
+  chem_bridge_free_string(err);
+  void (*after_macro_sigint)(int) = signal(SIGINT, test_sigint_handler);
+  CHECK(after_macro_sigint == test_sigint_handler,
+        "macrocycle depictor path must restore host SIGINT handler");
+
+  json = NULL;
+  err = NULL;
+  st = chem_bridge_embed_conformers_json("CCCC", 8, 42, 1, &json, &err);
+  CHECK(st == CHEM_BRIDGE_OK, "embed_conformers(CCCC) status %d (%s)", (int)st, err ? err : "");
+  CHECK(err == NULL, "embed_conformers err must be NULL on success");
+  expect_contains(json, "\"method\":\"etkdgv3_mmff94s\"", "embed_conformers method");
+  expect_contains(json, "\"force_field\":\"mmff94s\"", "embed_conformers ff");
+  expect_contains(json, "\"conformers\":[", "embed_conformers array");
+  chem_bridge_free_string(json);
+  chem_bridge_free_string(err);
+
+  void (*after_embed_sigint)(int) = signal(SIGINT, prev_sigint);
+  CHECK(after_embed_sigint == test_sigint_handler,
+        "chem_bridge_embed_conformers_json must restore host SIGINT handler");
+
+  /* random_seed == 0 and negative seeds must not collapse multi-conformer ensembles to 1. */
+  json = NULL;
+  err = NULL;
+  st = chem_bridge_embed_conformers_json("CCCC", 16, 0, 1, &json, &err);
+  CHECK(st == CHEM_BRIDGE_OK && err == NULL,
+        "embed_conformers(CCCC, seed=0) status %d (%s)", (int)st, err ? err : "");
+  CHECK(count_occurrences(json, "\"force_field\":\"mmff94s\"") >= 2,
+        "embed_conformers(CCCC, seed=0) collapsed to < 2 conformers");
+  chem_bridge_free_string(json);
+  chem_bridge_free_string(err);
+
+  json = NULL;
+  err = NULL;
+  st = chem_bridge_embed_conformers_json("CCCC", 16, -1, 1, &json, &err);
+  CHECK(st == CHEM_BRIDGE_OK && err == NULL,
+        "embed_conformers(CCCC, seed=-1) status %d (%s)", (int)st, err ? err : "");
+  CHECK(count_occurrences(json, "\"force_field\":\"mmff94s\"") >= 2,
+        "embed_conformers(CCCC, seed=-1) collapsed to < 2 conformers");
+  chem_bridge_free_string(json);
+  chem_bridge_free_string(err);
+
+  /* Conformer embedding rejects invalid arguments and >600-atom molecules. */
+  json = (char *)0x1;
+  err = NULL;
+  st = chem_bridge_embed_conformers_json("CCCC", 0, 42, 1, &json, &err);
+  CHECK(st == CHEM_BRIDGE_ERR_INVALID_ARGUMENT && json == NULL && err != NULL,
+        "embed_conformers max_confs=0 status %d", (int)st);
+  chem_bridge_free_string(err);
+
+  char huge_smiles[602];
+  memset(huge_smiles, 'C', 601);
+  huge_smiles[601] = '\0';
+  json = (char *)0x1;
+  err = NULL;
+  st = chem_bridge_embed_conformers_json(huge_smiles, 4, 42, 1, &json, &err);
+  CHECK(st == CHEM_BRIDGE_ERR_INVALID_ARGUMENT && json == NULL && err != NULL,
+        "embed_conformers >600 atoms status %d", (int)st);
   chem_bridge_free_string(err);
 
   chem_bridge_free_string(NULL);

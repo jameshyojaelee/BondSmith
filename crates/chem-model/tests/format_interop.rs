@@ -13,15 +13,22 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use chem_model::cdx::{MAX_CDX_BYTES, MAX_CDX_DEPTH, export_cdx, import_cdx};
+use chem_model::chem_ext::{
+    BracketKind, CoordinationBond, EnhancedStereoGroup, EnhancedStereoKind, PolymerBracket,
+    PolymerConnectivity, RepeatPattern, ZeroOrderStyle,
+};
 use chem_model::export::{
     ExportError, SdfRecord, export_cdxml, export_mol_v2000, export_mol_v3000, export_sdf,
+    scene_coordination_bonds, scene_enhanced_stereo, scene_polymer_brackets,
+    set_scene_coordination_bonds, set_scene_enhanced_stereo, set_scene_polymer_brackets,
 };
+use chem_model::import::MAX_BRACKETS;
 use chem_model::{
     ArrowId, ArrowKind, AtomId, BondId, BondOrder, BondStereo, DEFAULT_STYLE_ID, DoubleBondOffset,
-    ImportError, Point2D, RichRun, RichText, RingCrossingBond, SceneAtom, SceneBond, SceneError,
-    SceneGraph, SchemeArrow, SuperatomGroup, SuperatomId, SuperatomSubgraph, TextAlign, TextBox,
-    TextBoxId, TextScript, import_cdxml, import_mol, import_mol_v2000, import_mol_v3000,
-    import_sdf,
+    ImportError, Point2D, RichRun, RichText, RingCrossingBond, RingFill, RingFillId, SceneAtom,
+    SceneBond, SceneError, SceneGraph, SchemeArrow, SuperatomGroup, SuperatomId,
+    SuperatomSubgraph, TextAlign, TextBox, TextBoxId, TextScript, import_cdxml, import_mol,
+    import_mol_v2000, import_mol_v3000, import_sdf,
 };
 
 /// Standard bond length; connection tables are rescaled to it on import.
@@ -447,13 +454,11 @@ fn project_atom_common(a: &mut SceneAtom, placeholder: bool) {
     a.badge = None;
 }
 
-/// One display slot per bond: the `bold` / `dashed_highlight` flags become the stereo display, and
-/// the renderer-only undercut is dropped.
+/// One display slot per bond: the `bold` / `dashed_highlight` flags become the stereo display.
 fn project_bond_common(b: &mut SceneBond) {
     b.stereo = match b.stereo {
         BondStereo::None if b.bold => BondStereo::Bold,
         BondStereo::None if b.dashed_highlight => BondStereo::Dashed,
-        BondStereo::FrontUndercut => BondStereo::None,
         other => other,
     };
     b.bold = false;
@@ -486,11 +491,16 @@ fn project_cdx(source: &SceneGraph) -> SceneGraph {
             run.color = normalized_color(run.color.as_deref());
         }
     }
+    for rf in &mut s.ring_fills {
+        rf.fill_hex = rf.fill_hex.to_ascii_lowercase();
+    }
     s
 }
 
-/// `import_cdxml` reads a subset of the format: no colors, CIP labels, double-bond sides, arrow
-/// styling, or non-element details inside superatoms. Condition labels stay free-standing text.
+/// `CDXML` preserves colors, CIP labels, double-bond placement, extended bond styles, curved
+/// arrows, arrow conditions, polymer brackets, and ring fills. Only placeholder node typing,
+/// superatom presentation flags, D/T shorthand normalization, and text-box backgrounds differ
+/// from binary CDX.
 fn project_cdxml(source: &SceneGraph) -> SceneGraph {
     let mut s = project_cdx(source);
     for i in 0..s.atoms.len() {
@@ -501,8 +511,6 @@ fn project_cdxml(source: &SceneGraph) -> SceneGraph {
             .find(|g| g.attachment_atom == s.atoms[i].id)
             .map(|g| g.display_formula.clone());
         let a = &mut s.atoms[i];
-        a.color = None;
-        a.cip = None;
         if is_placeholder(a, bonded) {
             let symbol = std::mem::replace(&mut a.element, "*".into());
             a.label_override = formula.or(a.label_override.take()).or(Some(symbol));
@@ -522,48 +530,17 @@ fn project_cdxml(source: &SceneGraph) -> SceneGraph {
             }
         }
     }
-    for b in &mut s.bonds {
-        b.color = None;
-        b.cip = None;
-        b.double_bond_offset = DoubleBondOffset::Auto;
-    }
     for g in &mut s.superatoms {
         g.collapsed = true;
         g.auto_rtl = true;
         for a in &mut g.internal_subgraph.atoms {
-            a.isotope = None;
-            a.implicit_h = 0;
-            a.radical_electrons = 0;
             a.label_override = None;
         }
-        for b in &mut g.internal_subgraph.bonds {
-            b.stereo = BondStereo::None;
-        }
     }
-    let mut boxes = Vec::new();
-    for a in &mut s.arrows {
-        a.kind = match a.kind {
-            ArrowKind::BlockWide => ArrowKind::Straight,
-            ArrowKind::CurvedByproduct => ArrowKind::CurvedMechanism,
-            other => other,
-        };
-        for label in [a.above_label.take(), a.below_label.take()].into_iter().flatten() {
-            // Placement is asserted separately; NaN marks "position chosen by the exporter".
-            let mut tb = text_box(0, f64::NAN, f64::NAN, label, TextAlign::Center);
-            tb.font_size_pt = 7.0;
-            boxes.push(tb);
-        }
-        *a = arrow(a.id.0, a.kind, (a.start.x, a.start.y), (a.end.x, a.end.y));
-    }
-    boxes.append(&mut s.text_boxes);
-    for tb in &mut boxes {
+    for tb in &mut s.text_boxes {
         tb.bg_fill_hex = None;
         tb.padding_pt = 0.0;
-        for run in &mut tb.content.runs {
-            run.color = None;
-        }
     }
-    s.text_boxes = boxes;
     s
 }
 
@@ -772,6 +749,27 @@ fn assert_scene(ctx: &str, expected: &SceneGraph, actual: &SceneGraph, absolute:
         (want.id, want.pos) = (got.id, got.pos);
         assert_eq!(&want, got, "{ctx}: text box");
     }
+
+    assert_eq!(
+        expected.ring_fills.len(),
+        actual.ring_fills.len(),
+        "{ctx}: ring fills"
+    );
+    for (want, got) in expected.ring_fills.iter().zip(&actual.ring_fills) {
+        let mapped_atoms: Vec<AtomId> = want.atom_ids.iter().map(|aid| ids[aid]).collect();
+        assert_eq!(mapped_atoms, got.atom_ids, "{ctx}: ring fill atoms");
+        assert_eq!(
+            want.fill_hex.to_ascii_lowercase(),
+            got.fill_hex.to_ascii_lowercase(),
+            "{ctx}: ring fill color"
+        );
+        assert!(
+            (want.opacity - got.opacity).abs() <= 1e-3,
+            "{ctx}: ring fill opacity {} vs {}",
+            want.opacity,
+            got.opacity
+        );
+    }
 }
 
 /// Coordinates are exact to 1/65536 pt in the binary format.
@@ -934,6 +932,10 @@ fn bond_display_flags_survive_in_the_drawing_formats() {
     assert_scene("cdxml", &project_cdxml(&s), &cdxml, false, CDXML_TOL);
     assert_eq!(cdx.bonds[0].stereo, BondStereo::Bold);
     assert_eq!(cdx.bonds[1].stereo, BondStereo::Dashed);
+    assert_eq!(cdx.bonds[3].stereo, BondStereo::FrontUndercut);
+    assert_eq!(cdxml.bonds[0].stereo, BondStereo::Bold);
+    assert_eq!(cdxml.bonds[1].stereo, BondStereo::Dashed);
+    assert_eq!(cdxml.bonds[3].stereo, BondStereo::FrontUndercut);
 }
 
 #[test]
@@ -1862,7 +1864,7 @@ fn malformed_property_payloads_are_rejected() {
         assert_invalid(what, &bytes);
     }
     let nodes = [node(1, 0, 0, &[]), node(2, 14, 0, &[])];
-    for order in [0u16, 0x4000] {
+    for order in [0u16, 0x2000, 0x8000] {
         let bad = link(3, 1, 2, &[prop(0x0600, &order.to_le_bytes())]);
         assert_invalid("bond order", &fragment(&[nodes[0].clone(), nodes[1].clone(), bad]));
     }
@@ -2210,4 +2212,907 @@ fn cdxml_emits_d_and_t_labels_for_h_isotopes() {
     assert_eq!(rt.atoms[0].isotope, None);
     assert_eq!(rt.atoms[1].element, "T");
     assert_eq!(rt.atoms[1].isotope, None);
+}
+
+// =================================================================================================
+// Wave 2 publication-grade interop tests: colors, curved arrows & conditions, extended bonds,
+// polymer/Markush brackets & V3000 S-groups, and ring fills
+// =================================================================================================
+
+#[test]
+fn atom_bond_and_rich_text_colors_exact_hex_round_trip_cdxml_and_cdx() {
+    let mut c1 = atom(1, "C", 0.0, 0.0);
+    c1.color = Some("#010203".into());
+    let mut n2 = atom(2, "N", L, 0.0);
+    n2.color = Some("#7C3AED".into());
+    let mut o3 = atom(3, "O", 2.0 * L, 0.0);
+    o3.color = Some("#0F766E".into());
+    let mut s4 = atom(4, "S", 2.0 * L, L);
+    s4.color = Some("#FFFE01".into());
+    let mut cl5 = atom(5, "Cl", 0.0, L);
+    cl5.color = Some("#FFFFFF".into());
+    let mut black_c = atom(6, "C", -L, 0.0);
+    black_c.color = Some("#000000".into());
+
+    let mut b1 = bond(1, 1, 2, BondOrder::Single);
+    b1.color = Some("#C81E32".into());
+    let mut b2 = bond(2, 2, 3, BondOrder::Double);
+    b2.color = Some("#D97706".into());
+    let mut b3 = stereo(3, 3, 4, BondStereo::SolidWedge);
+    b3.color = Some("#1F77B4".into());
+    let mut b4 = stereo(4, 1, 5, BondStereo::Wavy);
+    b4.color = Some("#2CA02C".into());
+    let b5 = bond(5, 6, 1, BondOrder::Single);
+
+    let mut s = scene(vec![c1, n2, o3, s4, cl5, black_c], vec![b1, b2, b3, b4, b5]);
+    let mut rxn = arrow(1, ArrowKind::Straight, (45.0, 6.0), (90.0, 6.0));
+    rxn.color = Some("#B45309".into());
+    rxn.above_label = Some(RichText::from_markup("{#7c3aed|Pd(OAc)_2}, {#0f766e|SPhos}"));
+    s.arrows.push(rxn);
+    s.text_boxes.push(text_box(
+        1,
+        65.0,
+        -20.0,
+        RichText::from_markup("{#c81e32|**94% yield**} ({#1f77b4|dr > 20:1})"),
+        TextAlign::Center,
+    ));
+
+    // Verify CDXML colortable + color attributes and exact hex round-trip.
+    let xml = export_cdxml(&s).expect("export colored CDXML");
+    assert!(xml.contains("<colortable>"), "CDXML must emit <colortable>");
+    assert!(xml.contains("color=\""), "CDXML must emit color attributes");
+    let rt_cdxml = import_cdxml(&xml).expect("import colored CDXML");
+    assert_scene("colors.cdxml", &project_cdxml(&s), &rt_cdxml, false, CDXML_TOL);
+
+    // Verify CDX kCDXProp_ColorTable (0x0300) + kCDXProp_ForegroundColor (0x0301) round-trip.
+    let bytes = export_cdx(&s).expect("export colored CDX");
+    assert!(contains(&bytes, &[0x00, 0x03]), "CDX must emit ColorTable (0x0300)");
+    assert!(contains(&bytes, &[0x01, 0x03]), "CDX must emit ForegroundColor (0x0301)");
+    let rt_cdx = import_cdx(&bytes).expect("import colored CDX");
+    assert_scene("colors.cdx", &project_cdx(&s), &rt_cdx, true, CDX_TOL);
+}
+
+#[test]
+fn curved_arrows_fishhook_and_arrow_conditions_round_trip_without_superseded_duplicates() {
+    let mut s = scene(
+        vec![atom(1, "C", -40.0, 0.0), atom(2, "O", -40.0 + L, 0.0)],
+        vec![bond(1, 1, 2, BondOrder::Double)],
+    );
+
+    let mut rxn = arrow(1, ArrowKind::Straight, (-10.0, 0.0), (50.0, 0.0));
+    rxn.above_label = Some(RichText::from_markup("**Ru(bpy)_3(PF_6)_2** (2 mol%)"));
+    rxn.below_label = Some(RichText::from_markup("MeCN, *hv* (450 nm), 25 °C"));
+    rxn.above_offset_pt = 3.0;
+    rxn.below_offset_pt = 2.0;
+
+    // Asymmetric full-head curved mechanism arrow.
+    let mut mech = arrow(2, ArrowKind::CurvedMechanism, (-40.0, 12.0), (-15.0, 18.0));
+    mech.control = Some(Point2D::new(-32.0, 34.0));
+
+    // Half-head fishhook curving counter-clockwise (HalfLeft) and clockwise (HalfRight).
+    let mut fish_left = arrow(3, ArrowKind::CurvedFishhook, (10.0, -25.0), (45.0, -25.0));
+    fish_left.control = Some(Point2D::new(27.5, -10.0));
+    let mut fish_right = arrow(4, ArrowKind::CurvedFishhook, (10.0, -40.0), (45.0, -40.0));
+    fish_right.control = Some(Point2D::new(27.5, -56.0));
+
+    let mut byp = arrow(5, ArrowKind::CurvedByproduct, (20.0, 0.0), (45.0, -18.0));
+    byp.above_label = Some(RichText::from_markup("–CO_2"));
+
+    s.arrows = vec![rxn, mech, fish_left, fish_right, byp];
+    s.validate().unwrap();
+
+    // CDXML round-trip: exact curved control points, fishhook head styles, and step conditions.
+    let xml = export_cdxml(&s).expect("export arrows CDXML");
+    assert!(xml.contains("ArrowheadHead=\"HalfLeft\""), "{xml}");
+    assert!(xml.contains("ArrowheadHead=\"HalfRight\""), "{xml}");
+    assert!(xml.contains("ReactionStepObjectsAboveArrow="), "{xml}");
+    assert!(xml.contains("ReactionStepObjectsBelowArrow="), "{xml}");
+    let rt_cdxml = import_cdxml(&xml).expect("import arrows CDXML");
+    assert_scene("arrows.cdxml", &project_cdxml(&s), &rt_cdxml, false, CDXML_TOL);
+    assert!(
+        rt_cdxml.text_boxes.is_empty(),
+        "reaction conditions must attach to arrows rather than leaking into text_boxes"
+    );
+
+    // CDX round-trip.
+    let bytes = export_cdx(&s).expect("export arrows CDX");
+    let rt_cdx = import_cdx(&bytes).expect("import arrows CDX");
+    assert_scene("arrows.cdx", &project_cdx(&s), &rt_cdx, true, CDX_TOL);
+    assert!(rt_cdx.text_boxes.is_empty());
+
+    // Foreign CDXML with superseded legacy `<graphic>` arrows must NEVER double-import,
+    // must reconstruct curved control from AngularSize alone, and must follow `<step>`
+    // references pointing to the legacy superseded graphic ID.
+    let foreign_superseded_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CDXML>
+  <page id="1">
+    <graphic id="30" SupersededBy="31" GraphicType="Line" ArrowType="RetroSynthetic" BoundingBox="200 100 140 100"/>
+    <arrow id="31" Head3D="200 100 0" Tail3D="140 100 0" ArrowheadHead="Full" ArrowheadType="Angle" ShaftSpacing="3"/>
+    <graphic id="32" SupersededBy="33" GraphicType="Arc" ArrowType="HalfHead" BoundingBox="180 60 160 80" AngularSize="72"/>
+    <arrow id="33" Head3D="180 60 0" Tail3D="140 60 0" ArrowheadHead="HalfLeft" ArrowheadType="Solid" AngularSize="-72"/>
+    <t id="40" p="170 88"><s size="9">1. NaBH</s><s size="9" face="32">4</s></t>
+    <t id="41" p="170 112"><s size="9">2. H</s><s size="9" face="32">3</s><s size="9">O</s><s size="9" face="64">+</s></t>
+    <scheme id="50">
+      <step id="51" ReactionStepArrows="30" ReactionStepObjectsAboveArrow="40" ReactionStepObjectsBelowArrow="41"/>
+    </scheme>
+  </page>
+</CDXML>"#;
+    let foreign = import_cdxml(foreign_superseded_xml).expect("import foreign superseded CDXML");
+    assert_eq!(
+        foreign.arrows.len(),
+        2,
+        "superseded legacy <graphic> arrows must never be double-imported"
+    );
+    assert_eq!(foreign.arrows[0].kind, ArrowKind::Retrosynthetic);
+    assert_eq!(
+        foreign.arrows[0]
+            .above_label
+            .as_ref()
+            .map(RichText::plain_text)
+            .as_deref(),
+        Some("1. NaBH4")
+    );
+    assert_eq!(
+        foreign.arrows[0]
+            .below_label
+            .as_ref()
+            .map(RichText::plain_text)
+            .as_deref(),
+        Some("2. H3O+")
+    );
+    assert!(foreign.text_boxes.is_empty());
+    assert_eq!(foreign.arrows[1].kind, ArrowKind::CurvedFishhook);
+    let ctrl = foreign.arrows[1]
+        .control
+        .expect("AngularSize must reconstruct curved control point");
+    assert!(
+        (ctrl.y - foreign.arrows[1].start.y).abs() > 2.0,
+        "curved fishhook control point must bulge off the chord: {ctrl:?}"
+    );
+
+    // Direct `conditions_above` / `conditions_below` attributes on CDXML arrows also import.
+    let direct_cond_xml = r#"<CDXML><page id="1">
+      <graphic id="10" GraphicType="Line" ArrowType="FullHead" BoundingBox="200 100 140 100"
+               conditions_above="TFA, DCM" conditions_below="0 to 25 °C, 2 h"/>
+    </page></CDXML>"#;
+    let direct = import_cdxml(direct_cond_xml).expect("import direct conditions attrs");
+    assert_eq!(
+        direct.arrows[0].above_label.as_ref().map(RichText::plain_text).as_deref(),
+        Some("TFA, DCM")
+    );
+    assert_eq!(
+        direct.arrows[0].below_label.as_ref().map(RichText::plain_text).as_deref(),
+        Some("0 to 25 °C, 2 h")
+    );
+}
+
+#[test]
+fn foreign_cdx_reaction_step_conditions_import_cleanly() {
+    // Hand-assembled CDX using standard `OBJ_REACTION_SCHEME` (0x800D) / `OBJ_REACTION_STEP`
+    // (0x800E) with `0x0C04`/`0x0C05`/`0x0C06` and NO BondSmith `Extension::ArrowLabel`.
+    let arrow_box = [100i32 << 16, 200 << 16, 100 << 16, 140 << 16]
+        .map(i32::to_le_bytes)
+        .concat();
+    let legacy_arrow = object(
+        0x8007,
+        30,
+        &[
+            prop(0x0204, &arrow_box),
+            prop(0x0A00, &1u16.to_le_bytes()),
+            prop(0x0A02, &2u16.to_le_bytes()),
+        ],
+    );
+    let above_txt = object(0x8006, 40, &[position(170, 88), prop(0x0700, b"\0\0H2, Pd/C")]);
+    let below_txt = object(0x8006, 41, &[position(170, 112), prop(0x0700, b"\0\0EtOH, rt")]);
+    let step = object(
+        0x800E,
+        51,
+        &[
+            prop(0x0C04, &30u32.to_le_bytes()),
+            prop(0x0C05, &40u32.to_le_bytes()),
+            prop(0x0C06, &41u32.to_le_bytes()),
+        ],
+    );
+    let scheme_obj = object(0x800D, 50, &[step]);
+    let bytes = document(&[legacy_arrow, above_txt, below_txt, scheme_obj]);
+
+    let g = import_cdx(&bytes).expect("import foreign CDX reaction step");
+    assert_eq!(g.arrows.len(), 1);
+    assert!(g.text_boxes.is_empty());
+    assert_eq!(
+        g.arrows[0].above_label.as_ref().map(RichText::plain_text).as_deref(),
+        Some("H2, Pd/C")
+    );
+    assert_eq!(
+        g.arrows[0].below_label.as_ref().map(RichText::plain_text).as_deref(),
+        Some("EtOH, rt")
+    );
+}
+
+#[test]
+fn extended_bonds_wavy_dative_undercut_bold_wedged_hashed_round_trip() {
+    // Organometallic + stereochemical complex exercising every extended bond style.
+    let mut s = scene(
+        vec![
+            atom(1, "Pd", 0.0, 0.0),
+            atom(2, "P", -L, 0.0),
+            atom(3, "N", L, 0.0),
+            atom(4, "C", 0.0, L),
+            atom(5, "C", L, L),
+            atom(6, "C", 2.0 * L, L),
+            atom(7, "C", 2.0 * L, 0.0),
+            atom(8, "O", 3.0 * L, 0.0),
+            atom(9, "H", 3.0 * L, L),
+        ],
+        vec![
+            // Dative P -> Pd backed by an explicit SceneBond (also reversed in SceneBond to test
+            // that CoordinationBond::Dative enforces donor -> metal direction).
+            bond(1, 1, 2, BondOrder::Single),
+            // Solid wedge, hashed wedge, wavy single, wavy double, bold, front undercut.
+            stereo(2, 1, 4, BondStereo::SolidWedge),
+            stereo(3, 4, 5, BondStereo::HashedWedge),
+            stereo(4, 5, 6, BondStereo::Wavy),
+            {
+                let mut db = bond(5, 6, 7, BondOrder::Double);
+                db.stereo = BondStereo::Wavy;
+                db
+            },
+            stereo(6, 7, 8, BondStereo::Bold),
+            stereo(7, 4, 7, BondStereo::FrontUndercut),
+        ],
+    );
+    // Attach two dative bonds (one overlapping SceneBond 1, one standalone N -> Pd) and one
+    // dotted zero-order H-bond O...H.
+    set_scene_coordination_bonds(
+        &mut s,
+        &[
+            CoordinationBond::dative(AtomId(2), AtomId(1)),
+            CoordinationBond::dative(AtomId(3), AtomId(1)),
+            CoordinationBond::zero_order(AtomId(8), AtomId(9), ZeroOrderStyle::Dotted),
+        ],
+    );
+
+    // 1. CDXML round-trip
+    let xml = export_cdxml(&s).expect("export extended bonds CDXML");
+    assert!(xml.contains("Order=\"dative\""), "{xml}");
+    assert!(xml.contains("Display=\"Wavy\""), "{xml}");
+    assert!(xml.contains("Display=\"Bold\""), "{xml}");
+    assert!(xml.contains("Display=\"WedgeBegin\""), "{xml}");
+    assert!(xml.contains("Display=\"WedgedHashBegin\""), "{xml}");
+    assert!(xml.contains("bsDisplay=\"front_undercut\""), "{xml}");
+    let rt_xml = import_cdxml(&xml).expect("import extended bonds CDXML");
+    let xml_coords = scene_coordination_bonds(&rt_xml);
+    assert_eq!(xml_coords.len(), 3, "expected 2 dative + 1 zero-order in CDXML: {xml_coords:?}");
+    let dative_pairs_xml: Vec<(&str, &str)> = xml_coords
+        .iter()
+        .filter_map(|cb| match *cb {
+            CoordinationBond::Dative {
+                from_atom,
+                to_metal,
+            } => Some((
+                rt_xml.atom(from_atom).unwrap().element.as_str(),
+                rt_xml.atom(to_metal).unwrap().element.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dative_pairs_xml, vec![("P", "Pd"), ("N", "Pd")]);
+    assert!(xml_coords.iter().any(|cb| matches!(
+        cb,
+        CoordinationBond::ZeroOrder {
+            style: ZeroOrderStyle::Dotted,
+            ..
+        }
+    )));
+    assert!(rt_xml.bonds.iter().any(|b| b.stereo == BondStereo::FrontUndercut));
+    assert!(rt_xml.bonds.iter().any(|b| b.stereo == BondStereo::Bold));
+    assert!(rt_xml.bonds.iter().any(|b| b.stereo == BondStereo::SolidWedge));
+    assert!(rt_xml.bonds.iter().any(|b| b.stereo == BondStereo::HashedWedge));
+    assert!(
+        rt_xml
+            .bonds
+            .iter()
+            .any(|b| b.order == BondOrder::Single && b.stereo == BondStereo::Wavy)
+    );
+    assert!(
+        rt_xml
+            .bonds
+            .iter()
+            .any(|b| b.order == BondOrder::Double && b.stereo == BondStereo::Wavy)
+    );
+
+    // 2. Binary CDX round-trip
+    let cdx_bytes = export_cdx(&s).expect("export extended bonds CDX");
+    let rt_cdx = import_cdx(&cdx_bytes).expect("import extended bonds CDX");
+    let cdx_coords = scene_coordination_bonds(&rt_cdx);
+    assert_eq!(cdx_coords.len(), 3, "expected 2 dative + 1 zero-order in CDX: {cdx_coords:?}");
+    let dative_pairs_cdx: Vec<(&str, &str)> = cdx_coords
+        .iter()
+        .filter_map(|cb| match *cb {
+            CoordinationBond::Dative {
+                from_atom,
+                to_metal,
+            } => Some((
+                rt_cdx.atom(from_atom).unwrap().element.as_str(),
+                rt_cdx.atom(to_metal).unwrap().element.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dative_pairs_cdx, vec![("P", "Pd"), ("N", "Pd")]);
+    assert!(rt_cdx.bonds.iter().any(|b| b.stereo == BondStereo::FrontUndercut));
+    assert!(rt_cdx.bonds.iter().any(|b| b.stereo == BondStereo::Bold));
+    assert!(rt_cdx.bonds.iter().any(|b| b.stereo == BondStereo::SolidWedge));
+    assert!(rt_cdx.bonds.iter().any(|b| b.stereo == BondStereo::HashedWedge));
+    assert!(
+        rt_cdx
+            .bonds
+            .iter()
+            .any(|b| b.order == BondOrder::Double && b.stereo == BondStereo::Wavy)
+    );
+
+    // 3. MOL V3000 round-trip (dative = bond type 9, zero-order = bond type 10, wedge/hash/wavy)
+    let v3000 = export_mol_v3000(&s).expect("export extended bonds V3000");
+    assert!(v3000.contains("M  V30 1 9 2 1\n"), "expected dative P->Pd type 9:\n{v3000}");
+    assert!(v3000.contains(" 9 3 1\n"), "expected standalone dative N->Pd type 9:\n{v3000}");
+    assert!(v3000.contains(" 10 8 9\n"), "expected zero-order type 10:\n{v3000}");
+    let rt_v3 = import_mol_v3000(&v3000).expect("import extended bonds V3000");
+    let v3_coords = scene_coordination_bonds(&rt_v3);
+    assert_eq!(v3_coords.len(), 3);
+    assert_eq!(
+        v3_coords[0],
+        CoordinationBond::dative(AtomId(2), AtomId(1))
+    );
+    assert_eq!(
+        v3_coords[1],
+        CoordinationBond::dative(AtomId(3), AtomId(1))
+    );
+    assert!(matches!(v3_coords[2], CoordinationBond::ZeroOrder { .. }));
+    assert!(rt_v3.bonds.iter().any(|b| b.stereo == BondStereo::SolidWedge));
+    assert!(rt_v3.bonds.iter().any(|b| b.stereo == BondStereo::HashedWedge));
+    assert!(
+        rt_v3
+            .bonds
+            .iter()
+            .any(|b| b.order == BondOrder::Single && b.stereo == BondStereo::Wavy)
+    );
+    assert!(
+        rt_v3
+            .bonds
+            .iter()
+            .any(|b| b.order == BondOrder::Double && b.stereo == BondStereo::Wavy)
+    );
+
+    // 4. MOL V2000 degrades dative/zero-order cleanly to valid V2000 single bonds while keeping
+    //    wedge, hash, and single/double wavy stereo codes.
+    let v2000 = export_mol_v2000(&s).expect("export extended bonds V2000");
+    let rt_v2 = import_mol_v2000(&v2000).expect("import extended bonds V2000");
+    assert_eq!(rt_v2.atoms.len(), s.atoms.len());
+    assert!(rt_v2.bonds.iter().any(|b| b.stereo == BondStereo::SolidWedge));
+    assert!(rt_v2.bonds.iter().any(|b| b.stereo == BondStereo::HashedWedge));
+    assert!(
+        rt_v2
+            .bonds
+            .iter()
+            .any(|b| b.order == BondOrder::Single && b.stereo == BondStereo::Wavy)
+    );
+    assert!(
+        rt_v2
+            .bonds
+            .iter()
+            .any(|b| b.order == BondOrder::Double && b.stereo == BondStereo::Wavy)
+    );
+
+    // 5. Foreign CDXML `CrossingBonds` attribute maps cleanly to `BondStereo::FrontUndercut`.
+    let crossing_xml = r#"<CDXML><page id="1"><fragment id="2">
+      <n id="1" p="0 0"/><n id="2" p="14.4 14.4"/>
+      <n id="3" p="0 14.4"/><n id="4" p="14.4 0"/>
+      <b id="10" B="1" E="2" CrossingBonds="11"/>
+      <b id="11" B="3" E="4"/>
+    </fragment></page></CDXML>"#;
+    let g_cross = import_cdxml(crossing_xml).expect("import CrossingBonds CDXML");
+    assert_eq!(g_cross.bonds[0].stereo, BondStereo::FrontUndercut);
+    assert_eq!(g_cross.bonds[1].stereo, BondStereo::None);
+}
+
+#[test]
+fn polymer_markush_brackets_and_v3000_sgroups_round_trip() {
+    // HO-[CH2-CH2-O]-H (PEG repeat unit) + Markush curly bracket on second segment.
+    let mut s = scene(
+        vec![
+            atom(1, "O", 0.0, 0.0),
+            atom(2, "C", L, 0.0),
+            atom(3, "C", 2.0 * L, 0.0),
+            atom(4, "O", 3.0 * L, 0.0),
+            atom(5, "C", 4.0 * L, 0.0),
+            atom(6, "H", 5.0 * L, 0.0),
+        ],
+        vec![
+            bond(1, 1, 2, BondOrder::Single),
+            bond(2, 2, 3, BondOrder::Single),
+            bond(3, 3, 4, BondOrder::Single),
+            bond(4, 4, 5, BondOrder::Single),
+            bond(5, 5, 6, BondOrder::Single),
+        ],
+    );
+
+    let peg = PolymerBracket::new(
+        "peg_sru",
+        BracketKind::Square,
+        "n",
+        vec![AtomId(2), AtomId(3), AtomId(4)],
+        vec![BondId(1), BondId(4)],
+    )
+    .with_pattern(RepeatPattern::HeadToTail)
+    .with_repeat_count_hint(15.0);
+
+    let markush = PolymerBracket::new(
+        "mk_cap",
+        BracketKind::Curly,
+        "0-3",
+        vec![AtomId(5)],
+        vec![BondId(4), BondId(5)],
+    )
+    .with_pattern(RepeatPattern::Markush)
+    .with_connectivity(PolymerConnectivity::HeadToHead)
+    .with_superscript("R1");
+
+    let expected_brackets = vec![peg.clone(), markush.clone()];
+    set_scene_polymer_brackets(&mut s, &expected_brackets);
+
+    // 1. MOL V3000 S-group round-trip via chem_ext::{format,parse}_v3000_sgroup_block_for_scene.
+    let v3000 = export_mol_v3000(&s).expect("export polymer V3000");
+    assert!(v3000.contains("M  V30 COUNTS 6 5 2 0 0\n"), "{v3000}");
+    assert!(v3000.contains("M  V30 BEGIN SGROUP\n"), "{v3000}");
+    assert!(v3000.contains("M  V30 END SGROUP\n"), "{v3000}");
+    let rt_v3 = import_mol_v3000(&v3000).expect("import polymer V3000");
+    assert_eq!(scene_polymer_brackets(&rt_v3), expected_brackets);
+
+    // 2. SDF auto-selects V3000 so polymer S-groups survive SDF export/import.
+    let sdf = export_sdf(&[(&s, "PEG_polymer", &[])]).expect("export polymer SDF");
+    assert!(sdf.contains("V3000"), "polymer SDF must upgrade to V3000");
+    let sdf_records = import_sdf(&sdf).expect("import polymer SDF");
+    assert_eq!(sdf_records.len(), 1);
+    assert_eq!(scene_polymer_brackets(&sdf_records[0].1), expected_brackets);
+
+    // 3. CDXML `<bracketedgroup>` + `<graphic GraphicType="Bracket">` round-trip.
+    let xml = export_cdxml(&s).expect("export polymer CDXML");
+    assert!(xml.contains("GraphicType=\"Bracket\""), "{xml}");
+    assert!(xml.contains("BracketType=\"SquarePair\""), "{xml}");
+    assert!(xml.contains("BracketType=\"CurlyPair\""), "{xml}");
+    assert!(xml.contains("<bracketedgroup"), "{xml}");
+    assert!(xml.contains("<crossingbond"), "{xml}");
+    let rt_xml = import_cdxml(&xml).expect("import polymer CDXML");
+    assert_eq!(scene_polymer_brackets(&rt_xml), expected_brackets);
+
+    // 4. Binary CDX `OBJ_BRACKETED_GROUP` round-trip.
+    let cdx_bytes = export_cdx(&s).expect("export polymer CDX");
+    let rt_cdx = import_cdx(&cdx_bytes).expect("import polymer CDX");
+    assert_eq!(scene_polymer_brackets(&rt_cdx), expected_brackets);
+
+    // 5. Foreign standalone CDXML `<graphic GraphicType="Bracket">` (without `<bracketedgroup>`)
+    //    encloses atoms inside its BoundingBox and infers crossing bonds cleanly.
+    let standalone_bracket_xml = r#"<CDXML><page id="1">
+      <fragment id="2">
+        <n id="10" p="0 0" Element="8"/>
+        <n id="11" p="14.4 0"/>
+        <n id="12" p="28.8 0"/>
+        <n id="13" p="43.2 0" Element="8"/>
+        <b id="20" B="10" E="11"/>
+        <b id="21" B="11" E="12"/>
+        <b id="22" B="12" E="13"/>
+      </fragment>
+      <graphic id="30" GraphicType="Bracket" BracketType="RoundPair" BoundingBox="10 -6 33 6" SRULabel="m"/>
+    </page></CDXML>"#;
+    let rt_standalone = import_cdxml(standalone_bracket_xml).expect("import standalone bracket");
+    let sb = scene_polymer_brackets(&rt_standalone);
+    assert_eq!(sb.len(), 1);
+    assert_eq!(sb[0].kind, BracketKind::Round);
+    assert_eq!(sb[0].repeat_label, "m");
+    assert_eq!(sb[0].atom_ids, vec![AtomId(2), AtomId(3)]);
+    assert_eq!(sb[0].crossed_bond_ids, vec![BondId(1), BondId(3)]);
+    assert!(sb[0].validate_against_scene(&rt_standalone).is_ok());
+}
+
+#[test]
+fn ring_fills_and_highlights_round_trip_cdxml_and_cdx() {
+    // Two fused 6-membered rings (naphthalene skeleton) with two translucent ring fills.
+    let mut s = aromatic();
+    s.ring_fills = vec![
+        RingFill {
+            id: RingFillId(1),
+            atom_ids: vec![
+                AtomId(1),
+                AtomId(2),
+                AtomId(3),
+                AtomId(4),
+                AtomId(5),
+                AtomId(6),
+            ],
+            fill_hex: "#7C3AED".into(),
+            opacity: 0.18,
+        },
+        RingFill {
+            id: RingFillId(2),
+            atom_ids: vec![
+                AtomId(7),
+                AtomId(8),
+                AtomId(9),
+                AtomId(10),
+                AtomId(11),
+                AtomId(12),
+            ],
+            fill_hex: "#0F766E".into(),
+            opacity: 0.35,
+        },
+    ];
+    s.validate().unwrap();
+
+    // CDXML round-trip via `<coloredmoleculararea bgcolor="..." BasisObjects="..." bsOpacity="..."/>`.
+    let xml = export_cdxml(&s).expect("export ring fills CDXML");
+    assert!(xml.contains("<coloredmoleculararea"), "{xml}");
+    assert!(xml.contains("BasisObjects="), "{xml}");
+    assert!(xml.contains("bgcolor="), "{xml}");
+    let rt_xml = import_cdxml(&xml).expect("import ring fills CDXML");
+    assert_scene("ring_fills.cdxml", &project_cdxml(&s), &rt_xml, false, CDXML_TOL);
+
+    // Binary CDX round-trip.
+    let cdx_bytes = export_cdx(&s).expect("export ring fills CDX");
+    let rt_cdx = import_cdx(&cdx_bytes).expect("import ring fills CDX");
+    assert_scene("ring_fills.cdx", &project_cdx(&s), &rt_cdx, true, CDX_TOL);
+
+    // Foreign CDXML `<graphic GraphicType="ColoredMolecularArea" BasisObjects="<bond_ids>"/>`
+    // reconstructs the ring atoms in cyclic polygon order.
+    let foreign_area_xml = r#"<CDXML>
+      <colortable>
+        <color r="1" g="1" b="1"/>
+        <color r="0" g="0" b="0"/>
+        <color r="0.4863" g="0.2275" b="0.9294"/>
+      </colortable>
+      <page id="1">
+        <fragment id="2">
+          <n id="101" p="0 0"/>
+          <n id="102" p="14.4 0"/>
+          <n id="103" p="21.6 12.47"/>
+          <n id="104" p="14.4 24.94"/>
+          <n id="105" p="0 24.94"/>
+          <n id="106" p="-7.2 12.47"/>
+          <b id="201" B="101" E="102" Order="2"/>
+          <b id="202" B="102" E="103"/>
+          <b id="203" B="103" E="104" Order="2"/>
+          <b id="204" B="104" E="105"/>
+          <b id="205" B="105" E="106" Order="2"/>
+          <b id="206" B="106" E="101"/>
+        </fragment>
+        <graphic id="300" GraphicType="ColoredMolecularArea" BasisObjects="201 202 203 204 205 206" bgcolor="4"/>
+      </page>
+    </CDXML>"#;
+    let rt_foreign = import_cdxml(foreign_area_xml).expect("import foreign ColoredMolecularArea");
+    assert_eq!(rt_foreign.ring_fills.len(), 1);
+    assert_eq!(rt_foreign.ring_fills[0].fill_hex, "#7c3aed");
+    assert_eq!(
+        rt_foreign.ring_fills[0].atom_ids,
+        vec![AtomId(1), AtomId(2), AtomId(3), AtomId(4), AtomId(5), AtomId(6)]
+    );
+}
+
+#[test]
+fn v3000_enhanced_stereo_collection_round_trip_and_sparse_ids() {
+    let mut s = scene(
+        vec![
+            atom(1, "C", 0.0, 0.0),
+            atom(2, "C", L, 0.0),
+            atom(3, "C", 2.0 * L, 0.0),
+            atom(4, "O", 0.0, L),
+            atom(5, "N", L, L),
+            atom(6, "F", 2.0 * L, L),
+        ],
+        vec![
+            bond(1, 1, 2, BondOrder::Single),
+            bond(2, 2, 3, BondOrder::Single),
+            stereo(3, 1, 4, BondStereo::SolidWedge),
+            stereo(4, 2, 5, BondStereo::HashedWedge),
+            stereo(5, 3, 6, BondStereo::SolidWedge),
+        ],
+    );
+    let groups = vec![
+        EnhancedStereoGroup::abs(vec![AtomId(1)]),
+        EnhancedStereoGroup::or(1, vec![AtomId(2)]),
+        EnhancedStereoGroup::and(2, vec![AtomId(3)]),
+    ];
+    set_scene_enhanced_stereo(&mut s, &groups);
+
+    // 1. MOL V3000 emits standard CTfile STEREL / STERAC collections and round-trips.
+    let v3000 = export_mol_v3000(&s).expect("export V3000 enhanced stereo");
+    assert!(v3000.contains("M  V30 BEGIN COLLECTION\n"), "{v3000}");
+    assert!(v3000.contains("M  V30 MDLV30/STEABS ATOMS=(1 1)\n"), "{v3000}");
+    assert!(v3000.contains("M  V30 MDLV30/STEREL1 ATOMS=(1 2)\n"), "{v3000}");
+    assert!(v3000.contains("M  V30 MDLV30/STERAC2 ATOMS=(1 3)\n"), "{v3000}");
+    assert!(v3000.contains("M  V30 END COLLECTION\n"), "{v3000}");
+    let rt = import_mol_v3000(&v3000).expect("import V3000 enhanced stereo");
+    assert_eq!(scene_enhanced_stereo(&rt), groups);
+
+    // 2. SDF auto-selects V3000 when enhanced stereo is present.
+    let sdf = export_sdf(&[(&s, "chiral_triad", &[])]).expect("export enhanced stereo SDF");
+    assert!(sdf.contains("V3000"), "enhanced stereo SDF must upgrade to V3000");
+    let sdf_rt = import_sdf(&sdf).expect("import enhanced stereo SDF");
+    assert_eq!(scene_enhanced_stereo(&sdf_rt[0].1), groups);
+
+    // 3. Sparse / non-sequential V3000 atom IDs (`10, 20, 30`) and legacy STEOR/STEAND aliases.
+    let sparse_v3000 = "\
+sparse_stereo
+  BondSmit          2D
+
+  0  0  0     0  0            999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 3 2 0 0 0
+M  V30 BEGIN ATOM
+M  V30 10 C 0.0000 0.0000 0 0
+M  V30 20 C 1.5000 0.0000 0 0
+M  V30 30 O 3.0000 0.0000 0 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 100 1 10 20 CFG=1
+M  V30 200 1 20 30 CFG=3
+M  V30 END BOND
+M  V30 BEGIN COLLECTION
+M  V30 MDLV30/STEOR1 ATOMS=(1 10)
+M  V30 MDLV30/STEAND2 ATOMS=(1 20)
+M  V30 END COLLECTION
+M  V30 END CTAB
+M  END
+";
+    let rt_sparse = import_mol_v3000(sparse_v3000).expect("import sparse V3000 stereo");
+    assert_eq!(
+        scene_enhanced_stereo(&rt_sparse),
+        vec![
+            EnhancedStereoGroup {
+                kind: EnhancedStereoKind::Or { group_id: 1 },
+                atom_ids: vec![AtomId(10)],
+            },
+            EnhancedStereoGroup {
+                kind: EnhancedStereoKind::And { group_id: 2 },
+                atom_ids: vec![AtomId(20)],
+            },
+        ]
+    );
+}
+
+#[test]
+fn v3000_sgroup_maps_sparse_atom_ids_and_expands_bracketed_superatoms() {
+    // 1. Sparse/non-sequential V3000 atom & bond indices in BEGIN SGROUP map via atom_id_map.
+    let sparse_sgroup = "\
+sparse_sru
+  BondSmit          2D
+
+  0  0  0     0  0            999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 4 3 1 0 0
+M  V30 BEGIN ATOM
+M  V30 10 O 0.0000 0.0000 0 0
+M  V30 20 C 1.5000 0.0000 0 0
+M  V30 30 C 3.0000 0.0000 0 0
+M  V30 40 O 4.5000 0.0000 0 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 101 1 10 20
+M  V30 102 1 20 30
+M  V30 103 1 30 40
+M  V30 END BOND
+M  V30 BEGIN SGROUP
+M  V30 1 SRU 1 ATOMS=(2 20 30) XBONDS=(2 101 103) CONNECT=HT LABEL=n BRKTYP=BRACKET
+M  V30 END SGROUP
+M  V30 END CTAB
+M  END
+";
+    let rt_sparse = import_mol_v3000(sparse_sgroup).expect("sparse V3000 SGROUP must import");
+    let brackets = scene_polymer_brackets(&rt_sparse);
+    assert_eq!(brackets.len(), 1);
+    assert_eq!(brackets[0].atom_ids, vec![AtomId(20), AtomId(30)]);
+    assert_eq!(brackets[0].crossed_bond_ids, vec![BondId(1), BondId(3)]);
+    brackets[0]
+        .validate_against_scene(&rt_sparse)
+        .expect("sparse SGROUP bracket must validate against imported scene");
+
+    // 2. Bracket enclosing a collapsed superatom expands ALL internal superatom atoms into ATOMS=(...).
+    let mut s = scene(
+        vec![
+            atom(1, "O", 0.0, 0.0),
+            atom(2, "C", L, 0.0),
+            atom(3, "*", L, L), // Collapsed OMe superatom inside the bracket
+            atom(4, "O", 2.0 * L, 0.0),
+        ],
+        vec![
+            bond(1, 1, 2, BondOrder::Single),
+            bond(2, 2, 3, BondOrder::Single),
+            bond(3, 2, 4, BondOrder::Single),
+        ],
+    );
+    s.superatoms.push(SuperatomGroup {
+        id: SuperatomId(1),
+        attachment_atom: AtomId(3),
+        display_formula: "OMe".to_owned(),
+        collapsed: true,
+        auto_rtl: true,
+        internal_subgraph: SuperatomSubgraph {
+            atoms: vec![atom(101, "O", 0.0, 0.0), atom(102, "C", 0.0, L)],
+            bonds: vec![bond(101, 101, 102, BondOrder::Single)],
+            internal_attachment_atom: AtomId(101),
+        },
+    });
+    let bracket = PolymerBracket::new(
+        "sru_sup",
+        BracketKind::Square,
+        "n",
+        vec![AtomId(2), AtomId(3)],
+        vec![BondId(1), BondId(3)],
+    );
+    set_scene_polymer_brackets(&mut s, &[bracket]);
+
+    let v3000 = export_mol_v3000(&s).expect("export bracketed superatom V3000");
+    // Expanded Ctab has 5 atoms: 1=O, 2=C, 3=O(OMe), 4=C(OMe), 5=O.
+    // Bracket must include C (2) AND BOTH expanded OMe atoms (3, 4) -> ATOMS=(3 2 3 4)!
+    assert!(
+        v3000.contains("ATOMS=(3 2 3 4)"),
+        "expected expanded superatom atoms in V3000 SGROUP:\n{v3000}"
+    );
+    let rt_sup = import_mol_v3000(&v3000).expect("re-import bracketed superatom V3000");
+    let rt_brackets = scene_polymer_brackets(&rt_sup);
+    assert_eq!(rt_brackets.len(), 1);
+    assert_eq!(rt_brackets[0].atom_ids, vec![AtomId(2), AtomId(3), AtomId(4)]);
+    rt_brackets[0]
+        .validate_against_scene(&rt_sup)
+        .expect("expanded superatom bracket must validate cleanly");
+}
+
+#[test]
+fn bracket_graphics_count_is_capped_in_cdxml_and_cdx() {
+    assert_eq!(MAX_BRACKETS, 256);
+
+    // 1. CDXML with MAX_BRACKETS + 1 `<graphic GraphicType="Bracket">` elements must fail cleanly.
+    let mut xml = String::from("<CDXML><page id=\"1\"><fragment id=\"2\"><n id=\"3\" p=\"0 0\"/></fragment>");
+    for i in 0..=MAX_BRACKETS {
+        xml.push_str(&format!(
+            "<graphic id=\"{}\" GraphicType=\"Bracket\" BoundingBox=\"-10 -10 10 10\"/>",
+            100 + i
+        ));
+    }
+    xml.push_str("</page></CDXML>");
+    assert!(matches!(
+        import_cdxml(&xml),
+        Err(ImportError::ResourceLimitExceeded(_))
+    ));
+
+    // 2. Binary CDX with MAX_BRACKETS + 1 bracket graphics (`OBJ_GRAPHIC`, `PROP_GRAPHIC_TYPE = 6`).
+    let mut children = Vec::with_capacity(MAX_BRACKETS + 2);
+    children.push(object(0x8003, 2, &[node(3, 0, 0, &[])]));
+    for i in 0..=MAX_BRACKETS {
+        children.push(object(
+            0x8007,
+            (100 + i) as u32,
+            &[prop(0x0A00, &6u16.to_le_bytes())],
+        ));
+    }
+    let cdx_bytes = [&HEADER[..], &object(0x8001, 1, &children), &[0, 0]].concat();
+    assert_limited("excessive CDX bracket graphics", &cdx_bytes);
+}
+
+#[test]
+fn red10_p1_3_cdx_zero_order_hydrogen_bond_exports_and_imports_0x4000() {
+    // 1. Export ZeroOrder (Dashed & Dotted) -> binary CDX must emit `PROP_BOND_ORDER = 0x4000`
+    //    (`kCDXBondOrder_Hydrogen`) and round-trip cleanly.
+    let mut s = SceneGraph::new(DEFAULT_STYLE_ID);
+    s.atoms.extend([
+        atom(1, "O", 0.0, 0.0),
+        atom(2, "H", L, 0.0),
+        atom(3, "O", 2.0 * L, 0.0),
+        atom(4, "H", 3.0 * L, 0.0),
+    ]);
+    s.bonds.extend([
+        bond(1, 1, 2, BondOrder::Single),
+        bond(2, 2, 3, BondOrder::Single),
+        bond(3, 3, 4, BondOrder::Single),
+    ]);
+    set_scene_coordination_bonds(
+        &mut s,
+        &[
+            CoordinationBond::zero_order(AtomId(2), AtomId(3), ZeroOrderStyle::Dashed),
+            CoordinationBond::zero_order(AtomId(3), AtomId(4), ZeroOrderStyle::Dotted),
+        ],
+    );
+
+    let cdx_bytes = export_cdx(&s).expect("export CDX with zero-order bonds");
+    // `PROP_BOND_ORDER` (0x0600 LE), length 2 (0x0002 LE), value `kCDXBondOrder_Hydrogen` (0x4000 LE).
+    let expected_prop = [0x00u8, 0x06, 0x02, 0x00, 0x00, 0x40];
+    let count = cdx_bytes
+        .windows(expected_prop.len())
+        .filter(|w| *w == expected_prop)
+        .count();
+    assert_eq!(count, 2, "both zero-order bonds must emit PROP_BOND_ORDER 0x4000");
+
+    let rt = import_cdx(&cdx_bytes).expect("re-import CDX zero-order bonds");
+    let rt_coords = scene_coordination_bonds(&rt);
+    assert_eq!(rt_coords.len(), 2);
+    assert!(rt_coords.iter().any(|cb| matches!(
+        cb,
+        CoordinationBond::ZeroOrder {
+            style: ZeroOrderStyle::Dashed,
+            ..
+        }
+    )));
+    assert!(rt_coords.iter().any(|cb| matches!(
+        cb,
+        CoordinationBond::ZeroOrder {
+            style: ZeroOrderStyle::Dotted,
+            ..
+        }
+    )));
+
+    // 2. Foreign binary CDX (no BondSmith extension) with `PROP_BOND_ORDER = 0x4000` must import
+    //    cleanly as `CoordinationBond::ZeroOrder` (display 13 -> Dotted, default -> Dashed).
+    let foreign_cdx = fragment(&[
+        node(1, 0, 0, &[]),
+        node(2, 14, 0, &[]),
+        node(3, 28, 0, &[]),
+        link(10, 1, 2, &[prop(0x0600, &0x4000u16.to_le_bytes())]),
+        link(
+            11,
+            2,
+            3,
+            &[
+                prop(0x0600, &0x4000u16.to_le_bytes()),
+                prop(0x0601, &13u16.to_le_bytes()),
+            ],
+        ),
+    ]);
+    let imported = import_cdx(&foreign_cdx).expect("foreign 0x4000 hydrogen bond must import");
+    let coords = scene_coordination_bonds(&imported);
+    assert_eq!(coords.len(), 2);
+    assert_eq!(imported.bonds[0].stereo, BondStereo::Dashed);
+    assert_eq!(imported.bonds[1].stereo, BondStereo::Dashed);
+    assert!(matches!(
+        coords[0],
+        CoordinationBond::ZeroOrder {
+            style: ZeroOrderStyle::Dashed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        coords[1],
+        CoordinationBond::ZeroOrder {
+            style: ZeroOrderStyle::Dotted,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn red10_p1_5_cdx_combined_brackets_past_cap_return_resource_limit() {
+    // 200 OBJ_BRACKETED_GROUPs + 100 unclaimed GRAPHIC_BRACKETs = 300 > MAX_BRACKETS (256),
+    // while each individual vector stays below 256. Must return ResourceLimitExceeded.
+    let mut children = Vec::with_capacity(302);
+    children.push(object(0x8003, 2, &[node(3, 0, 0, &[])]));
+    let enclosed_node = 3u32.to_le_bytes();
+    for i in 0..200u32 {
+        children.push(object(
+            0x8017,
+            1000 + i,
+            &[prop(0x0A27, &enclosed_node)],
+        ));
+    }
+    // BoundingBox (top, left, bottom, right) in 1/65536 pt around origin (0, 0).
+    let mut bbox = Vec::with_capacity(16);
+    bbox.extend((-10 * 65_536i32).to_le_bytes());
+    bbox.extend((-10 * 65_536i32).to_le_bytes());
+    bbox.extend((10 * 65_536i32).to_le_bytes());
+    bbox.extend((10 * 65_536i32).to_le_bytes());
+    for i in 0..100u32 {
+        children.push(object(
+            0x8007,
+            2000 + i,
+            &[prop(0x0A00, &6u16.to_le_bytes()), prop(0x0204, &bbox)],
+        ));
+    }
+    let cdx_bytes = [&HEADER[..], &object(0x8001, 1, &children), &[0, 0]].concat();
+    assert_limited("combined CDX bracketed groups + graphics > 256", &cdx_bytes);
 }

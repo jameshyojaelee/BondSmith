@@ -4,6 +4,7 @@ import {
   isProtonSpectrum,
   multipletDisplayLabel,
   multipletNormalizedH,
+  type ManualPeakDto,
   type MultipletDto,
   type SpectraFrameRequest,
 } from "../ipc/client";
@@ -39,6 +40,25 @@ export interface PredictedShiftMarker {
   readonly multiplicity?: string;
   readonly confidence?: number;
   readonly assignedMultipletId?: string | null;
+}
+
+export interface SpectraDeconvComponent {
+  readonly centerPpm: number;
+  readonly curve: readonly number[];
+}
+
+export interface SpectraDeconvOverlay {
+  readonly ppmAxis: readonly number[];
+  readonly sumCurve: readonly number[];
+  readonly residualCurve?: readonly number[];
+  readonly components: readonly SpectraDeconvComponent[];
+}
+
+export interface SpectraImpurityMarker {
+  readonly ppm: number;
+  readonly label: string;
+  readonly compound: string;
+  readonly confidence: number;
 }
 
 export interface SpectraState {
@@ -121,6 +141,28 @@ export interface SpectraCanvasProps {
   readonly onHoverPredictedAtom?: (atomId: string | null) => void;
   /** Fires when the user clicks a predicted shift stick. */
   readonly onClickPredictedShift?: (atomId: string, shiftPpm: number) => void;
+  /** Click-to-place mode for the interactive PH1 pivot indicator. */
+  readonly pivotPickMode?: boolean;
+  /** Fires live and on commit when the PH1 pivot is dragged or placed. */
+  readonly onPivotPpmChange?: (ppm: number) => void;
+  /** Manual peak pick & delete mode (click snaps to local extremum; Shift+click or right-click deletes). */
+  readonly manualPeakMode?: boolean;
+  /** Manually picked peaks rendered as ticks on the spectrum and hit-testable for deletion. */
+  readonly manualPeaks?: readonly ManualPeakDto[];
+  /** Fires with the snapped local-extremum ppm when adding a manual peak. */
+  readonly onAddManualPeak?: (ppm: number) => void;
+  /** Fires with the target peak/multiplet id when deleting a peak marker. */
+  readonly onDeleteManualPeak?: (peakId: string) => void;
+  /** Optional spline baseline knot positions in ppm. */
+  readonly baselineKnotsPpm?: readonly number[];
+  /** Enables dragging, inserting, and deleting spline baseline diamond anchors. */
+  readonly baselineSplineMode?: boolean;
+  /** Fires when spline baseline knots are dragged, added, or removed. */
+  readonly onBaselineKnotsChange?: (knotsPpm: number[]) => void;
+  /** Optional Voigt/Lorentzian peak deconvolution overlay (components, sum, residual). */
+  readonly deconvOverlay?: SpectraDeconvOverlay;
+  /** Optional Fulmer trace impurity markers rendered as muted non-overlapping pills. */
+  readonly impurityMarkers?: readonly SpectraImpurityMarker[];
 }
 
 const PAD_LEFT = 18;
@@ -187,6 +229,225 @@ interface PredictedStickHit {
   readonly x: number;
   readonly yTop: number;
   readonly yBase: number;
+}
+
+interface PeakMarkerHit {
+  readonly id: string;
+  readonly ppm: number;
+  readonly x: number;
+  readonly labelX: number;
+  readonly labelY: number;
+  readonly labelW: number;
+}
+
+interface ImpurityPillHit {
+  readonly marker: SpectraImpurityMarker;
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly anchorX: number;
+  readonly anchorY: number;
+}
+
+interface BaselineKnotPoint {
+  readonly origIdx: number;
+  readonly ppm: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface PlotMetrics {
+  readonly padTop: number;
+  readonly expPlotBottom: number;
+  readonly expPlotH: number;
+  readonly activeBaselineY: number;
+  readonly activeYRange: number;
+  readonly hasNegativePeaks: boolean;
+}
+
+const OKABE_ITO_DECONV_LIGHT: readonly string[] = [
+  "#0072B2", // blue
+  "#E69F00", // orange
+  "#009E73", // bluish green
+  "#CC79A7", // reddish purple
+  "#56B4E9", // sky blue
+  "#D55E00", // vermilion
+  "#B59F00", // high-contrast yellow-ochre on light paper
+];
+
+const OKABE_ITO_DECONV_DARK: readonly string[] = [
+  "#56B4E9", // sky blue
+  "#E69F00", // orange
+  "#009E73", // bluish green
+  "#CC79A7", // reddish purple
+  "#0072B2", // blue
+  "#D55E00", // vermilion
+  "#F0E442", // yellow
+];
+
+function sampleEnvelopeBaselineValue(env: DecodedNmrEnvelope | null, ppm: number): number {
+  if (!env || env.numBins < 2) return 0;
+  const span = env.ppmLeft - env.ppmRight;
+  if (Math.abs(span) < 1e-6) return 0;
+  const frac = (env.ppmLeft - ppm) / span;
+  if (frac < -0.02 || frac > 1.02) return 0;
+  const centerIdx = Math.max(0, Math.min(env.numBins - 1, Math.round(frac * (env.numBins - 1))));
+  const i0 = Math.max(0, centerIdx - 2);
+  const i1 = Math.min(env.numBins - 1, centerIdx + 2);
+  const vals: number[] = [];
+  for (let i = i0; i <= i1; i++) {
+    const vMin = env.minMaxBins[i * 2] ?? 0;
+    const vMax = env.minMaxBins[i * 2 + 1] ?? 0;
+    const mid = 0.5 * (vMin + vMax);
+    if (Number.isFinite(mid)) vals.push(mid);
+  }
+  if (vals.length === 0) return 0;
+  vals.sort((a, b) => a - b);
+  return vals[vals.length >> 1]!;
+}
+
+function sampleEnvelopeLocalPeakValue(
+  env: DecodedNmrEnvelope | null,
+  ppm: number,
+  radiusBins = 4,
+): number {
+  if (!env || env.numBins < 2) return 0;
+  const span = env.ppmLeft - env.ppmRight;
+  if (Math.abs(span) < 1e-6) return 0;
+  const frac = (env.ppmLeft - ppm) / span;
+  if (frac < 0 || frac > 1) return 0;
+  const centerIdx = Math.max(0, Math.min(env.numBins - 1, Math.round(frac * (env.numBins - 1))));
+  const i0 = Math.max(0, centerIdx - radiusBins);
+  const i1 = Math.min(env.numBins - 1, centerIdx + radiusBins);
+  let best = 0;
+  for (let i = i0; i <= i1; i++) {
+    const vMax = env.minMaxBins[i * 2 + 1] ?? 0;
+    if (Number.isFinite(vMax) && vMax > best) best = vMax;
+  }
+  return best;
+}
+
+function snapToLocalExtremum(
+  env: DecodedNmrEnvelope | null,
+  targetPpm: number,
+  plotW: number,
+  nucleus?: string,
+): { readonly ppm: number; readonly yValue: number; readonly snapped: boolean } {
+  if (!env || env.numBins < 2) {
+    return { ppm: targetPpm, yValue: 0, snapped: false };
+  }
+  const span = env.ppmLeft - env.ppmRight;
+  const absSpan = Math.abs(span);
+  if (absSpan < 1e-6) {
+    return { ppm: targetPpm, yValue: 0, snapped: false };
+  }
+  const n = env.numBins;
+  const binStep = absSpan / Math.max(1, n - 1);
+  const maxHalfPpm = isProtonSpectrum(nucleus) ? 0.15 : 1.5;
+  const halfPpm = Math.max(binStep * 2, Math.min(maxHalfPpm, (16 / Math.max(1, plotW)) * absSpan));
+  const binRadius = Math.max(2, Math.round((halfPpm / absSpan) * (n - 1)));
+  const centerFrac = Math.max(0, Math.min(1, (env.ppmLeft - targetPpm) / span));
+  const centerIdx = Math.round(centerFrac * (n - 1));
+  const i0 = Math.max(0, centerIdx - binRadius);
+  const i1 = Math.min(n - 1, centerIdx + binRadius);
+
+  const hasNeg = env.yMin < -0.25 * Math.max(1e-6, env.yMax);
+  let bestIdx = centerIdx;
+  let bestScore = -Infinity;
+  let bestYVal = 0;
+
+  for (let i = i0; i <= i1; i++) {
+    const vMin = env.minMaxBins[i * 2] ?? 0;
+    const vMax = env.minMaxBins[i * 2 + 1] ?? 0;
+    const distBias = 1e-7 * Math.abs(i - centerIdx);
+    let score: number;
+    let yVal: number;
+    if (hasNeg) {
+      const aMin = Math.abs(vMin);
+      const aMax = Math.abs(vMax);
+      if (aMin > aMax) {
+        score = aMin - distBias;
+        yVal = vMin;
+      } else {
+        score = aMax - distBias;
+        yVal = vMax;
+      }
+    } else {
+      score = vMax - distBias;
+      yVal = vMax;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+      bestYVal = yVal;
+    }
+  }
+
+  const bestPpm = env.ppmLeft - (bestIdx / Math.max(1, n - 1)) * span;
+  return { ppm: bestPpm, yValue: bestYVal, snapped: true };
+}
+
+function sortBaselineKnots(knots: readonly number[], reference?: readonly number[]): number[] {
+  const clean = knots.filter((v) => Number.isFinite(v));
+  const ascending =
+    reference !== undefined && reference.length >= 2 && reference[0]! < reference[reference.length - 1]!;
+  return clean.sort((a, b) => (ascending ? a - b : b - a));
+}
+
+function drawMonotoneCubicSpline(
+  ctx: CanvasRenderingContext2D,
+  pts: ReadonlyArray<{ readonly x: number; readonly y: number }>,
+): void {
+  const n = pts.length;
+  if (n < 2) return;
+  if (n === 2) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0]!.x, pts[0]!.y);
+    ctx.lineTo(pts[1]!.x, pts[1]!.y);
+    ctx.stroke();
+    return;
+  }
+
+  const dx = new Float64Array(n - 1);
+  const slopes = new Float64Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    const d = Math.max(1e-3, pts[i + 1]!.x - pts[i]!.x);
+    dx[i] = d;
+    slopes[i] = (pts[i + 1]!.y - pts[i]!.y) / d;
+  }
+
+  const tangents = new Float64Array(n);
+  tangents[0] = slopes[0]!;
+  tangents[n - 1] = slopes[n - 2]!;
+  for (let i = 1; i < n - 1; i++) {
+    const s0 = slopes[i - 1]!;
+    const s1 = slopes[i]!;
+    if (s0 * s1 <= 0) {
+      tangents[i] = 0;
+    } else {
+      const w1 = 2 * dx[i]! + dx[i - 1]!;
+      const w2 = dx[i]! + 2 * dx[i - 1]!;
+      tangents[i] = (w1 + w2) / (w1 / s0 + w2 / s1);
+    }
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(pts[0]!.x, pts[0]!.y);
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = pts[i]!;
+    const p1 = pts[i + 1]!;
+    const step = dx[i]! / 3;
+    ctx.bezierCurveTo(
+      p0.x + step,
+      p0.y + tangents[i]! * step,
+      p1.x - step,
+      p1.y - tangents[i + 1]! * step,
+      p1.x,
+      p1.y,
+    );
+  }
+  ctx.stroke();
 }
 
 interface TraceAmplitudeStats {
@@ -388,6 +649,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   highlightedAtomId = null,
   onHoverPredictedAtom,
   onClickPredictedShift,
+  pivotPickMode = false,
+  onPivotPpmChange,
+  manualPeakMode = false,
+  manualPeaks,
+  onAddManualPeak,
+  onDeleteManualPeak,
+  baselineKnotsPpm,
+  baselineSplineMode = false,
+  onBaselineKnotsChange,
+  deconvOverlay,
+  impurityMarkers,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -406,13 +678,28 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const layer0CanvasRef = useRef<HTMLCanvasElement | null>(null);
   const layer0DirtyRef = useRef<boolean>(true);
   const integralBoxesRef = useRef<IntegralBadgeBox[]>([]);
+  const peakMarkerHitsRef = useRef<PeakMarkerHit[]>([]);
+  const impurityPillHitsRef = useRef<ImpurityPillHit[]>([]);
   const predictedStickHitsRef = useRef<PredictedStickHit[]>([]);
+  const plotMetricsRef = useRef<PlotMetrics>({
+    padTop: 44,
+    expPlotBottom: 360,
+    expPlotH: 316,
+    activeBaselineY: 310,
+    activeYRange: 220,
+    hasNegativePeaks: false,
+  });
   const ghostBoundsRef = useRef<{ top: number; bottom: number; active: boolean }>({
     top: 0,
     bottom: 0,
     active: false,
   });
   const hoveredPredictedAtomRef = useRef<string | null>(null);
+  const hoveredImpurityIdxRef = useRef<number | null>(null);
+  const hoveredPivotRef = useRef<boolean>(false);
+  const hoveredBaselineKnotRef = useRef<number | null>(null);
+  const hoveredPeakMarkerRef = useRef<PeakMarkerHit | null>(null);
+  const shiftHeldRef = useRef<boolean>(false);
 
   const schedulerRef = useRef<DemandScheduler | null>(null);
 
@@ -446,11 +733,43 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   predictedShiftsRef.current = predictedShifts;
   const highlightedAtomIdRef = useRef<string | null>(highlightedAtomId);
   highlightedAtomIdRef.current = highlightedAtomId;
+  const pivotPickModeRef = useRef<boolean>(pivotPickMode);
+  pivotPickModeRef.current = pivotPickMode;
+  const manualPeakModeRef = useRef<boolean>(manualPeakMode);
+  manualPeakModeRef.current = manualPeakMode;
+  const manualPeaksRef = useRef<readonly ManualPeakDto[] | undefined>(manualPeaks);
+  manualPeaksRef.current = manualPeaks;
+  const baselineKnotsPpmRef = useRef<readonly number[] | undefined>(baselineKnotsPpm);
+  baselineKnotsPpmRef.current = baselineKnotsPpm;
+  const baselineSplineModeRef = useRef<boolean>(baselineSplineMode);
+  baselineSplineModeRef.current = baselineSplineMode;
+  const deconvOverlayRef = useRef<SpectraDeconvOverlay | undefined>(deconvOverlay);
+  deconvOverlayRef.current = deconvOverlay;
+  const impurityMarkersRef = useRef<readonly SpectraImpurityMarker[] | undefined>(impurityMarkers);
+  impurityMarkersRef.current = impurityMarkers;
 
   const envelopeRef = useRef<DecodedNmrEnvelope | null>(null);
   const cursorPxRef = useRef<{ x: number; y: number } | null>(null);
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const activePenIdRef = useRef<number | null>(null);
   const lastPenActiveMsRef = useRef<number>(0);
+  const pivotPreviewPpmRef = useRef<number | null>(null);
+  const pivotDragRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    origPivotPpm: number;
+    currentPpm: number;
+    lastEmittedPpm: number;
+  } | null>(null);
+  const baselineKnotDragRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    knotIndex: number;
+    origKnots: number[];
+    currentKnots: number[];
+    moved: boolean;
+  } | null>(null);
+  const lastRightClickActionMsRef = useRef<number>(0);
   const boxZoomDragRef = useRef<{
     pointerId: number;
     pointerType: string;
@@ -461,6 +780,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const panDragRef = useRef<{
     pointerId: number;
     pointerType: string;
+    button: number;
     startX: number;
     startY: number;
     origLeft: number;
@@ -504,6 +824,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onHoverMultiplet,
     onHoverPredictedAtom,
     onClickPredictedShift,
+    onPivotPpmChange,
+    onAddManualPeak,
+    onDeleteManualPeak,
+    onBaselineKnotsChange,
   });
   callbacksRef.current = {
     onUpdateState,
@@ -520,12 +844,18 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onHoverMultiplet,
     onHoverPredictedAtom,
     onClickPredictedShift,
+    onPivotPpmChange,
+    onAddManualPeak,
+    onDeleteManualPeak,
+    onBaselineKnotsChange,
   };
 
   const requestBinaryFrame = useRef<() => void>(() => {});
 
   useEffect(() => {
+    let disposed = false;
     const fetchLatest = async (): Promise<void> => {
+      if (disposed) return;
       if (inFlightRef.current) {
         queuedRequestRef.current = true;
         return;
@@ -553,6 +883,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           dragging_phase: draggingPhaseRef.current,
         };
         const { envelope, ipcMs } = await fetchSpectraFrameBinary(req);
+        if (disposed) return;
         envelopeRef.current = envelope;
         layer0DirtyRef.current = true;
         setLastIpcMs(ipcMs);
@@ -562,9 +893,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
         callbacksRef.current.onRustFrameTiming?.(ipcMs, envelope.byteLength);
         schedulerRef.current?.markDirty();
+      } catch {
+        // Ignore transient binary frame errors (e.g. during rapid spectrum switch or unmount)
       } finally {
         inFlightRef.current = false;
-        if (queuedRequestRef.current) {
+        if (!disposed && queuedRequestRef.current) {
           queuedRequestRef.current = false;
           void fetchLatest();
         }
@@ -572,10 +905,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     };
 
     requestBinaryFrame.current = () => {
-      void fetchLatest();
+      if (!disposed) void fetchLatest();
     };
 
     void fetchLatest();
+    return () => {
+      disposed = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -627,6 +963,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     printPreviewLock,
     theme,
     multiplets,
+    manualPeaks,
     armedMultipletId,
     highlightedMultipletIds,
     assignedMultipletIds,
@@ -636,16 +973,25 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     overlayTraces,
     showPredictedShifts,
     predictedShifts,
+    deconvOverlay,
+    impurityMarkers,
   ]);
 
-  // Structure-to-spectrum predicted shift highlighting renders in Layer 1 without re-rasterizing Layer 0.
+  // Layer-1-only overlays & interactive modes redraw without re-rasterizing Layer 0.
   useEffect(() => {
     schedulerRef.current?.markDirty();
-  }, [highlightedAtomId]);
+  }, [
+    highlightedAtomId,
+    pivotPickMode,
+    manualPeakMode,
+    baselineKnotsPpm,
+    baselineSplineMode,
+    state.pivotPpm,
+  ]);
 
   useEffect(() => {
     const finishSliders = (): void => {
-      if (draggingPhaseRef.current && !phaseDragRef.current) {
+      if (draggingPhaseRef.current && !phaseDragRef.current && !pivotDragRef.current) {
         draggingPhaseRef.current = false;
         const s = stateRef.current;
         callbacksRef.current.onCommitPhase(s.ph0Deg, s.ph1Deg);
@@ -840,6 +1186,140 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       ctx.stroke();
     };
 
+    const drawDeconvCurve = (
+      ctx: CanvasRenderingContext2D,
+      ppmAxis: readonly number[],
+      values: readonly number[],
+      ppmL: number,
+      ppmR: number,
+      plotW: number,
+      baseY: number,
+      yPxPerUnit: number,
+      opts: {
+        readonly strokeStyle: string;
+        readonly lineWidth: number;
+        readonly alpha: number;
+        readonly dash?: readonly number[];
+        readonly fillAlpha?: number;
+      },
+    ): void => {
+      const len = Math.min(ppmAxis.length, values.length);
+      if (len < 2) return;
+      const span = Math.max(MIN_BOX_ZOOM_SPAN_PPM, ppmL - ppmR);
+      const order = detectMonotonicOrder(ppmAxis, len);
+      let startIdx = 0;
+      let endIdx = len - 1;
+      if (order === "desc") {
+        const range = binarySearchDescendingRange(ppmAxis, len, ppmL, ppmR);
+        startIdx = range.start;
+        endIdx = range.end;
+      } else if (order === "asc") {
+        const range = binarySearchAscendingRange(ppmAxis, len, ppmL, ppmR);
+        startIdx = range.start;
+        endIdx = range.end;
+      }
+      const visibleCount = endIdx - startIdx + 1;
+      if (visibleCount < 2) return;
+
+      const nCols = Math.max(1, Math.ceil(plotW));
+      const useDecimation = order !== "none" && visibleCount > nCols * 2.5;
+
+      const buildPolyline = (): { firstX: number; lastX: number; hasPoints: boolean } => {
+        let firstX = PAD_LEFT;
+        let lastX = PAD_LEFT;
+        let started = false;
+        ctx.beginPath();
+
+        if (useDecimation) {
+          if (bucketMin.length < nCols) {
+            bucketMin = new Float32Array(nCols);
+            bucketMax = new Float32Array(nCols);
+            bucketHas = new Uint8Array(nCols);
+          }
+          bucketHas.fill(0, 0, nCols);
+          for (let i = startIdx; i <= endIdx; i++) {
+            const ppm = ppmAxis[i]!;
+            const val = values[i]!;
+            if (!Number.isFinite(ppm) || !Number.isFinite(val)) continue;
+            const col = Math.floor(((ppmL - ppm) / span) * nCols);
+            if (col < 0 || col >= nCols) continue;
+            if (bucketHas[col] === 0) {
+              bucketHas[col] = 1;
+              bucketMin[col] = val;
+              bucketMax[col] = val;
+            } else {
+              if (val < bucketMin[col]!) bucketMin[col] = val;
+              if (val > bucketMax[col]!) bucketMax[col] = val;
+            }
+          }
+          for (let col = 0; col < nCols; col++) {
+            if (bucketHas[col] === 0) continue;
+            const x = PAD_LEFT + col + 0.5;
+            const yLow = baseY - bucketMin[col]! * yPxPerUnit;
+            const yHigh = baseY - bucketMax[col]! * yPxPerUnit;
+            if (!started) {
+              firstX = x;
+              ctx.moveTo(x, yLow);
+              ctx.lineTo(x, yHigh);
+              started = true;
+            } else {
+              ctx.lineTo(x, yLow);
+              ctx.lineTo(x, yHigh);
+            }
+            lastX = x;
+          }
+        } else {
+          for (let i = startIdx; i <= endIdx; i++) {
+            const ppm = ppmAxis[i]!;
+            const val = values[i]!;
+            if (!Number.isFinite(ppm) || !Number.isFinite(val)) {
+              started = false;
+              continue;
+            }
+            const x = PAD_LEFT + ((ppmL - ppm) / span) * plotW;
+            const y = baseY - val * yPxPerUnit;
+            if (!started) {
+              firstX = x;
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+            lastX = x;
+          }
+        }
+        return { firstX, lastX, hasPoints: started };
+      };
+
+      if (opts.fillAlpha && opts.fillAlpha > 0) {
+        ctx.save();
+        const bounds = buildPolyline();
+        if (bounds.hasPoints) {
+          ctx.lineTo(bounds.lastX, baseY);
+          ctx.lineTo(bounds.firstX, baseY);
+          ctx.closePath();
+          ctx.fillStyle = opts.strokeStyle;
+          ctx.globalAlpha = opts.fillAlpha;
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      ctx.save();
+      const bounds = buildPolyline();
+      if (bounds.hasPoints) {
+        ctx.strokeStyle = opts.strokeStyle;
+        ctx.lineWidth = opts.lineWidth;
+        ctx.lineJoin = "bevel";
+        ctx.globalAlpha = opts.alpha;
+        if (opts.dash && opts.dash.length > 0) {
+          ctx.setLineDash([...opts.dash]);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
     // ---------------------------------------------------------------------------------------
     // Layer 0: Offscreen NMR grid + trace(s) + multiplet bands + integral curves + ghost track
     // ---------------------------------------------------------------------------------------
@@ -908,6 +1388,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const activeBaselineY = isStacked
         ? expPlotBottom - laneH * (hasNegativePeaks ? 0.44 : 0.14)
         : padTop + expPlotH * (hasNegativePeaks ? 0.56 : 0.84);
+      const primaryActiveYRange = isStacked
+        ? laneH * (hasNegativePeaks ? 0.40 : 0.78) * s.yScale
+        : expPlotH * (hasNegativePeaks ? 0.42 : 0.72) * s.yScale;
+      plotMetricsRef.current = {
+        padTop,
+        expPlotBottom,
+        expPlotH,
+        activeBaselineY,
+        activeYRange: primaryActiveYRange,
+        hasNegativePeaks,
+      };
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -967,6 +1458,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       // Draw multiplet bands, peak ticks, brackets & integral step curves with greedy horizontal de-overlapping
       const isProton = isProtonSpectrum(s.nucleus);
       const boxes: IntegralBadgeBox[] = [];
+      const peakHits: PeakMarkerHit[] = [];
       if (mults.length > 0 && !isPrint) {
         const armedId = armedMultipletRef.current;
         const hlSet = highlightedMultipletsRef.current;
@@ -1041,6 +1533,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.textAlign = "center";
           ctx.textBaseline = "top";
           ctx.fillText(ppmText, labelX, labelY);
+          peakHits.push({
+            id: m.id,
+            ppm: m.ppm_center,
+            x: xMid,
+            labelX,
+            labelY,
+            labelW,
+          });
 
           if (!isProton) continue;
 
@@ -1101,22 +1601,77 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           boxes.push({ id: m.id, label: displayLabel, x: bx, y: by, w: bw, h: 13, currentH: rawNormH ?? 1.0 });
         }
       }
-      integralBoxesRef.current = boxes;
+      // Render manually picked peak ticks & register hit targets so Shift+click / right-click can delete them
+      const manPeaks = manualPeaksRef.current;
+      if (manPeaks && manPeaks.length > 0) {
+        const visibleManual = manPeaks
+          .filter((pk) => Number.isFinite(pk.ppm))
+          .map((pk) => ({ pk, x: ppmToX(pk.ppm, cssW, ppmL, ppmR) }))
+          .filter((item) => item.x >= PAD_LEFT && item.x <= cssW - PAD_RIGHT)
+          .sort((a, b) => a.x - b.x);
+        const manualRowEndX = [-Infinity, -Infinity];
+        const manualColor = isPrint ? "#000000" : pal.accent;
+        const baseLabelTop = padTop + (mults.length > 0 && !isPrint ? 42 : 2);
 
-      if (!assignModeRef.current && s.activeHud === "phase" && !isPrint) {
-        const pivotX = ppmToX(s.pivotPpm, cssW, ppmL, ppmR);
-        if (pivotX >= PAD_LEFT && pivotX <= cssW - PAD_RIGHT) {
-          ctx.save();
-          ctx.strokeStyle = pal.accent;
-          ctx.setLineDash([4, 4]);
+        ctx.save();
+        ctx.font = '600 9.5px "JetBrains Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+
+        for (const { pk, x } of visibleManual) {
+          const ppmText = pk.ppm.toFixed(2);
+          const labelW = Math.ceil(ppmText.length * 6.0 + 8);
+          const halfW = labelW * 0.5;
+          let labelX = Math.max(PAD_LEFT + halfW, Math.min(cssW - PAD_RIGHT - halfW, x));
+          let chosenRow = -1;
+          for (let r = 0; r < manualRowEndX.length; r++) {
+            if (labelX - halfW >= manualRowEndX[r]! + 4) {
+              chosenRow = r;
+              break;
+            }
+          }
+          if (chosenRow === -1) {
+            chosenRow = manualRowEndX[1]! < manualRowEndX[0]! ? 1 : 0;
+            labelX = Math.min(
+              cssW - PAD_RIGHT - halfW,
+              Math.max(labelX, manualRowEndX[chosenRow]! + 4 + halfW),
+            );
+          }
+          manualRowEndX[chosenRow] = labelX + halfW;
+          const labelY = baseLabelTop + chosenRow * 12;
+
+          ctx.strokeStyle = manualColor;
           ctx.lineWidth = 1.25;
           ctx.beginPath();
-          ctx.moveTo(pivotX, padTop);
-          ctx.lineTo(pivotX, expPlotBottom);
+          ctx.moveTo(labelX, labelY + 11);
+          ctx.lineTo(x, labelY + 20);
           ctx.stroke();
-          ctx.restore();
+
+          const py = labelY + 21;
+          ctx.fillStyle = manualColor;
+          ctx.beginPath();
+          ctx.moveTo(x, py - 2.5);
+          ctx.lineTo(x + 2.5, py);
+          ctx.lineTo(x, py + 2.5);
+          ctx.lineTo(x - 2.5, py);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillText(ppmText, labelX, labelY);
+          peakHits.push({
+            id: pk.id,
+            ppm: pk.ppm,
+            x,
+            labelX,
+            labelY,
+            labelW,
+          });
         }
+        ctx.restore();
       }
+
+      integralBoxesRef.current = boxes;
+      peakMarkerHitsRef.current = peakHits;
 
       // Render experimental spectrum trace(s): single, overlay, or vertically stacked lanes
       const useDarkOverlay = !isPrint && resolvedTheme === "dark";
@@ -1247,7 +1802,300 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
 
+      // Voigt / Lorentzian Deconvolution Overlay (Okabe-Ito components + fit sum + optional residual)
+      const deconv = deconvOverlayRef.current;
+      if (deconv && deconv.ppmAxis.length >= 2) {
+        let fallbackDeconvMax = computeTraceAmplitudeStats(deconv.sumCurve).maxAbs;
+        if (deconv.sumCurve.length === 0) {
+          for (let ci = 0; ci < deconv.components.length; ci++) {
+            const cMax = computeTraceAmplitudeStats(deconv.components[ci]!.curve).maxAbs;
+            if (cMax > fallbackDeconvMax) fallbackDeconvMax = cMax;
+          }
+        }
+        const deconvMaxAbs =
+          env && env.numBins > 0
+            ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin))
+            : fallbackDeconvMax;
+        const deconvYPxPerUnit = primaryActiveYRange / deconvMaxAbs;
+        const compPalette = useDarkOverlay ? OKABE_ITO_DECONV_DARK : OKABE_ITO_DECONV_LIGHT;
+
+        // 1. Optional residual curve near baseline
+        if (deconv.residualCurve && deconv.residualCurve.length >= 2) {
+          drawDeconvCurve(
+            ctx,
+            deconv.ppmAxis,
+            deconv.residualCurve,
+            ppmL,
+            ppmR,
+            plotW,
+            activeBaselineY,
+            deconvYPxPerUnit,
+            {
+              strokeStyle: isPrint
+                ? "rgba(0, 0, 0, 0.45)"
+                : useDarkOverlay
+                  ? "rgba(148, 163, 184, 0.72)"
+                  : "rgba(100, 116, 139, 0.72)",
+              lineWidth: 1.0,
+              alpha: 0.78,
+              dash: [2, 2],
+            },
+          );
+        }
+
+        // 2. Individual Voigt/Lorentzian component peaks (translucent Okabe-Ito fill + dashed stroke)
+        for (let ci = 0; ci < deconv.components.length; ci++) {
+          const comp = deconv.components[ci]!;
+          if (comp.curve.length < 2) continue;
+          const compColor = isPrint ? "#333333" : compPalette[ci % compPalette.length]!;
+          drawDeconvCurve(
+            ctx,
+            deconv.ppmAxis,
+            comp.curve,
+            ppmL,
+            ppmR,
+            plotW,
+            activeBaselineY,
+            deconvYPxPerUnit,
+            {
+              strokeStyle: compColor,
+              lineWidth: isPrint ? 0.9 : 1.25,
+              alpha: isPrint ? 0.75 : 0.84,
+              dash: [4, 3],
+              fillAlpha: isPrint ? 0.06 : useDarkOverlay ? 0.16 : 0.12,
+            },
+          );
+
+          // Subtle center tick beneath baseline at component centerPpm
+          if (Number.isFinite(comp.centerPpm)) {
+            const cx = ppmToX(comp.centerPpm, cssW, ppmL, ppmR);
+            if (cx >= PAD_LEFT && cx <= cssW - PAD_RIGHT) {
+              ctx.save();
+              ctx.strokeStyle = compColor;
+              ctx.globalAlpha = 0.85;
+              ctx.lineWidth = 1.25;
+              ctx.beginPath();
+              ctx.moveTo(cx, activeBaselineY);
+              ctx.lineTo(cx, Math.min(expPlotBottom - 1, activeBaselineY + 4));
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        }
+
+        // 3. Total fit sum curve
+        if (deconv.sumCurve.length >= 2) {
+          drawDeconvCurve(
+            ctx,
+            deconv.ppmAxis,
+            deconv.sumCurve,
+            ppmL,
+            ppmR,
+            plotW,
+            activeBaselineY,
+            deconvYPxPerUnit,
+            {
+              strokeStyle: isPrint ? "#000000" : "#D55E00",
+              lineWidth: isPrint ? 1.1 : 1.5,
+              alpha: 0.92,
+            },
+          );
+        }
+      }
+
       ctx.restore();
+
+      // Compact deconvolution micro-legend (upper-left inside plot, below multiplet labels)
+      if (deconv && deconv.ppmAxis.length >= 2 && !isPrint) {
+        const nComp = deconv.components.length;
+        const hasRes = Boolean(deconv.residualCurve && deconv.residualCurve.length >= 2);
+        const legendText = hasRes
+          ? `Voigt fit · ${nComp} ${nComp === 1 ? "peak" : "peaks"} + residual`
+          : `Voigt fit · ${nComp} ${nComp === 1 ? "peak" : "peaks"}`;
+        const chipW = Math.min(Math.floor(plotW * 0.45), Math.ceil(legendText.length * 5.7 + 22));
+        const chipH = 16;
+        const chipX = PAD_LEFT + 6;
+        const chipY = padTop + (mults.length > 0 ? 38 : 6);
+        ctx.save();
+        traceRoundedRectPath(ctx, chipX, chipY, chipW, chipH, 4);
+        ctx.fillStyle =
+          resolvedTheme === "dark" ? "rgba(16, 18, 24, 0.84)" : "rgba(255, 255, 255, 0.88)";
+        ctx.fill();
+        ctx.strokeStyle =
+          resolvedTheme === "dark" ? "rgba(236, 238, 242, 0.14)" : "rgba(17, 18, 20, 0.12)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#D55E00";
+        ctx.fillRect(chipX + 6, chipY + 6.5, 8, 3);
+        ctx.fillStyle = pal.ink;
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(legendText, chipX + 18, chipY + chipH * 0.5);
+        ctx.restore();
+      }
+
+      // Fulmer Trace Impurity Badges (subtle non-overlapping muted amber/gray pills above impurity peaks)
+      const impurityHits: ImpurityPillHit[] = [];
+      const rawImpurities = impurityMarkersRef.current;
+      if (!isPrint && rawImpurities && rawImpurities.length > 0) {
+        const isDark = resolvedTheme === "dark";
+        const envMaxAbs = env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1;
+        const visibleImpurities = rawImpurities
+          .filter((m) => Number.isFinite(m.ppm))
+          .map((m) => ({ m, x: ppmToX(m.ppm, cssW, ppmL, ppmR) }))
+          .filter((item) => item.x >= PAD_LEFT + 2 && item.x <= cssW - PAD_RIGHT - 2)
+          .sort((a, b) => a.x - b.x);
+
+        const pillH = 14;
+        const minTopY = padTop + (mults.length > 0 ? 40 : 6);
+        const maxBottomY = Math.max(minTopY + pillH, activeBaselineY - 12);
+        const placedRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+
+        const overlapsAny = (x1: number, y1: number, x2: number, y2: number): boolean => {
+          for (let r = 0; r < placedRects.length; r++) {
+            const box = placedRects[r]!;
+            if (x1 < box.x2 + 4 && x2 + 4 > box.x1 && y1 < box.y2 + 3 && y2 + 3 > box.y1) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        ctx.save();
+        ctx.font = '600 8.8px "JetBrains Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        for (let i = 0; i < visibleImpurities.length; i++) {
+          const { m, x } = visibleImpurities[i]!;
+          const peakVal = sampleEnvelopeLocalPeakValue(env, m.ppm, 4);
+          const rawPeakY = activeBaselineY - peakVal * (primaryActiveYRange / envMaxAbs);
+          const anchorY = Math.max(minTopY + 10, Math.min(activeBaselineY, rawPeakY));
+
+          const displayTag = truncateLabel(m.label || m.compound, 16);
+          const pillW = Math.max(26, Math.ceil(displayTag.length * 5.4 + 10));
+          let px = Math.max(PAD_LEFT + 2, Math.min(cssW - PAD_RIGHT - pillW - 2, x - pillW * 0.5));
+          let py = Math.max(minTopY, Math.min(maxBottomY - pillH, anchorY - pillH - 8));
+
+          // Resolve collisions by stepping upward first, then downward, then horizontal nudge
+          let attempts = 0;
+          while (overlapsAny(px, py, px + pillW, py + pillH) && attempts < 8) {
+            if (py - (pillH + 3) >= minTopY) {
+              py -= pillH + 3;
+            } else {
+              break;
+            }
+            attempts++;
+          }
+          if (overlapsAny(px, py, px + pillW, py + pillH)) {
+            let downY = Math.min(maxBottomY - pillH, anchorY - pillH - 8);
+            for (let step = 1; step <= 6; step++) {
+              const candY = downY + step * (pillH + 3);
+              if (candY + pillH <= maxBottomY && !overlapsAny(px, candY, px + pillW, candY + pillH)) {
+                py = candY;
+                break;
+              }
+            }
+          }
+          if (overlapsAny(px, py, px + pillW, py + pillH)) {
+            const offsets = [16, -16, 30, -30];
+            for (let oi = 0; oi < offsets.length; oi++) {
+              const candX = Math.max(
+                PAD_LEFT + 2,
+                Math.min(cssW - PAD_RIGHT - pillW - 2, px + offsets[oi]!),
+              );
+              if (!overlapsAny(candX, py, candX + pillW, py + pillH)) {
+                px = candX;
+                break;
+              }
+            }
+          }
+
+          placedRects.push({ x1: px, y1: py, x2: px + pillW, y2: py + pillH });
+
+          const confNorm = Number.isFinite(m.confidence)
+            ? m.confidence > 1
+              ? Math.min(1, m.confidence / 100)
+              : Math.max(0, m.confidence)
+            : 1;
+          const highConf = confNorm >= 0.65;
+          const leaderColor = isDark
+            ? highConf
+              ? "rgba(217, 170, 92, 0.36)"
+              : "rgba(156, 163, 175, 0.28)"
+            : highConf
+              ? "rgba(161, 114, 48, 0.38)"
+              : "rgba(107, 114, 128, 0.32)";
+          const pillFill = isDark
+            ? highConf
+              ? "rgba(42, 36, 26, 0.88)"
+              : "rgba(32, 34, 40, 0.86)"
+            : highConf
+              ? "rgba(250, 245, 235, 0.92)"
+              : "rgba(243, 244, 246, 0.90)";
+          const pillStroke = isDark
+            ? highConf
+              ? "rgba(217, 170, 92, 0.42)"
+              : "rgba(156, 163, 175, 0.32)"
+            : highConf
+              ? "rgba(180, 128, 56, 0.44)"
+              : "rgba(120, 126, 136, 0.36)";
+          const pillText = isDark
+            ? highConf
+              ? "#d8bc86"
+              : "#a5acb8"
+            : highConf
+              ? "#7a5824"
+              : "#5c626e";
+
+          // Subtle dashed vertical leader down to impurity peak
+          if (anchorY > py + pillH + 1) {
+            ctx.save();
+            ctx.strokeStyle = leaderColor;
+            ctx.lineWidth = 0.95;
+            ctx.setLineDash([2, 2]);
+            ctx.beginPath();
+            ctx.moveTo(px + pillW * 0.5, py + pillH);
+            ctx.lineTo(x, anchorY);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          ctx.fillStyle = pillStroke;
+          ctx.beginPath();
+          ctx.arc(x, anchorY, 2, 0, Math.PI * 2);
+          ctx.fill();
+
+          traceRoundedRectPath(ctx, px, py, pillW, pillH, 3.5);
+          ctx.fillStyle = pillFill;
+          ctx.fill();
+          ctx.strokeStyle = pillStroke;
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+
+          ctx.fillStyle = pillText;
+          ctx.fillText(displayTag, px + pillW * 0.5, py + pillH * 0.5 + 0.5);
+
+          impurityHits.push({
+            marker: m,
+            x: px,
+            y: py,
+            w: pillW,
+            h: pillH,
+            anchorX: x,
+            anchorY,
+          });
+        }
+        ctx.restore();
+      }
+      impurityPillHitsRef.current = impurityHits;
+      if (
+        hoveredImpurityIdxRef.current !== null &&
+        hoveredImpurityIdxRef.current >= impurityHits.length
+      ) {
+        hoveredImpurityIdxRef.current = null;
+      }
 
       // Overlay mode: sleek subtle color legend chip in upper-right corner
       if (isOverlay) {
@@ -1665,6 +2513,327 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
 
+      const metrics = plotMetricsRef.current;
+      const isDark = resolvedTheme === "dark";
+
+      // Manual Spline Baseline Curve & Draggable Diamond Anchors (Layer 1 for 120fps dragging)
+      const activeBaselineKnots = baselineKnotDragRef.current
+        ? baselineKnotDragRef.current.currentKnots
+        : baselineKnotsPpmRef.current;
+      if (!isPrint && activeBaselineKnots && activeBaselineKnots.length > 0) {
+        const splineEditing = !assignModeRef.current && baselineSplineModeRef.current;
+        const envMaxAbs = env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1;
+        const knotPts: BaselineKnotPoint[] = [];
+        for (let i = 0; i < activeBaselineKnots.length; i++) {
+          const ppmVal = activeBaselineKnots[i];
+          if (ppmVal === undefined || !Number.isFinite(ppmVal)) continue;
+          const kx = ppmToX(ppmVal, cssW, ppmL, ppmR);
+          const baseVal = sampleEnvelopeBaselineValue(env, ppmVal);
+          const rawKy = metrics.activeBaselineY - baseVal * (metrics.activeYRange / envMaxAbs);
+          const ky = Math.max(metrics.padTop + 8, Math.min(metrics.expPlotBottom - 8, rawKy));
+          knotPts.push({ origIdx: i, ppm: ppmVal, x: kx, y: ky });
+        }
+        knotPts.sort((a, b) => a.x - b.x);
+
+        const knotColor = isDark ? "#2dd4bf" : "#009E73";
+        if (knotPts.length >= 2) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(PAD_LEFT, metrics.padTop, plotW, metrics.expPlotH);
+          ctx.clip();
+          ctx.strokeStyle = knotColor;
+          ctx.lineWidth = splineEditing ? 1.75 : 1.25;
+          ctx.globalAlpha = splineEditing ? 0.88 : 0.62;
+          if (!splineEditing) ctx.setLineDash([5, 3]);
+          drawMonotoneCubicSpline(ctx, knotPts);
+          ctx.restore();
+        }
+
+        const draggedIdx = baselineKnotDragRef.current?.knotIndex ?? null;
+        const hoveredIdx = hoveredBaselineKnotRef.current;
+        for (let i = 0; i < knotPts.length; i++) {
+          const kp = knotPts[i]!;
+          if (kp.x < PAD_LEFT - 6 || kp.x > cssW - PAD_RIGHT + 6) continue;
+          const isDragged = draggedIdx === kp.origIdx;
+          const isHovered = splineEditing && hoveredIdx === kp.origIdx;
+          const isDeletePreview = isHovered && shiftHeldRef.current && !isDragged;
+          const r = isDragged || isHovered ? 6.5 : splineEditing ? 5.2 : 4.0;
+          const strokeCol = isDeletePreview
+            ? pal.danger
+            : isDragged
+              ? pal.selection
+              : knotColor;
+
+          ctx.save();
+          if (isDragged || isHovered) {
+            ctx.beginPath();
+            ctx.arc(kp.x, kp.y, r + 4.5, 0, Math.PI * 2);
+            ctx.fillStyle = isDeletePreview
+              ? pal.dangerSoft
+              : isDark
+                ? "rgba(45, 212, 191, 0.22)"
+                : "rgba(0, 158, 115, 0.18)";
+            ctx.fill();
+          }
+
+          ctx.beginPath();
+          ctx.moveTo(kp.x, kp.y - r);
+          ctx.lineTo(kp.x + r, kp.y);
+          ctx.lineTo(kp.x, kp.y + r);
+          ctx.lineTo(kp.x - r, kp.y);
+          ctx.closePath();
+          ctx.fillStyle = isDragged || isHovered ? strokeCol : pal.paper;
+          ctx.globalAlpha = splineEditing || isDragged ? 0.96 : 0.72;
+          ctx.fill();
+          ctx.strokeStyle = isDragged || isHovered ? pal.paper : strokeCol;
+          ctx.lineWidth = isDragged || isHovered ? 1.5 : 1.4;
+          ctx.stroke();
+
+          if (isDragged || isHovered) {
+            const label = isDeletePreview
+              ? `Remove knot ${kp.ppm.toFixed(2)} ppm`
+              : `Knot δ ${kp.ppm.toFixed(2)} ppm`;
+            const pw = Math.ceil(label.length * 5.8 + 12);
+            const ph = 16;
+            const px = Math.max(PAD_LEFT + 2, Math.min(cssW - PAD_RIGHT - pw - 2, kp.x - pw * 0.5));
+            const py = Math.max(metrics.padTop + 2, kp.y - r - ph - 5);
+            traceRoundedRectPath(ctx, px, py, pw, ph, 4);
+            ctx.fillStyle = isDeletePreview ? pal.danger : pal.pillBg;
+            ctx.globalAlpha = 0.96;
+            ctx.fill();
+            ctx.fillStyle = isDeletePreview ? "#ffffff" : pal.pillText;
+            ctx.font = '600 9.5px "JetBrains Mono", monospace';
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(label, px + pw * 0.5, py + ph * 0.5);
+          }
+          ctx.restore();
+        }
+      }
+
+      // Interactive PH1 Pivot Indicator + Draggable Handle + Click-to-Place Live Preview
+      if (!assignModeRef.current && !isPrint && (s.activeHud === "phase" || pivotPickModeRef.current || pivotDragRef.current !== null)) {
+        const displayPivotPpm = pivotPreviewPpmRef.current ?? s.pivotPpm;
+        const pivotX = ppmToX(displayPivotPpm, cssW, ppmL, ppmR);
+        const pivotDragging = pivotDragRef.current !== null;
+        const pivotHot = pivotDragging || hoveredPivotRef.current;
+
+        if (pivotX >= PAD_LEFT && pivotX <= cssW - PAD_RIGHT) {
+          ctx.save();
+          if (pivotHot) {
+            ctx.fillStyle = pal.accentFaint;
+            ctx.fillRect(pivotX - 4, metrics.padTop, 8, metrics.expPlotBottom - metrics.padTop);
+          }
+          ctx.strokeStyle = pal.accent;
+          ctx.setLineDash(pivotDragging ? [] : [4, 4]);
+          ctx.lineWidth = pivotHot ? 1.85 : 1.25;
+          ctx.beginPath();
+          ctx.moveTo(pivotX, metrics.padTop);
+          ctx.lineTo(pivotX, metrics.expPlotBottom);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Top draggable handle pill + downward pointer diamond
+          const pivotLabel = `PH1 ${displayPivotPpm.toFixed(2)} ppm`;
+          const handleW = Math.ceil(pivotLabel.length * 5.8 + 14);
+          const handleH = 16;
+          const hx = Math.max(
+            PAD_LEFT + 2,
+            Math.min(cssW - PAD_RIGHT - handleW - 2, pivotX - handleW * 0.5),
+          );
+          const hy = metrics.padTop + 2;
+
+          traceRoundedRectPath(ctx, hx, hy, handleW, handleH, 4);
+          ctx.fillStyle = pivotHot ? pal.accent : pal.pillBg;
+          ctx.fill();
+          ctx.strokeStyle = pal.accent;
+          ctx.lineWidth = pivotHot ? 1.4 : 1.0;
+          ctx.stroke();
+
+          ctx.fillStyle = pivotHot ? "#ffffff" : pal.pillText;
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(pivotLabel, hx + handleW * 0.5, hy + handleH * 0.5);
+
+          // Diamond grab marker on the pivot axis
+          const dy = hy + handleH + 5;
+          const dr = pivotHot ? 5.0 : 4.0;
+          ctx.beginPath();
+          ctx.moveTo(pivotX, dy - dr);
+          ctx.lineTo(pivotX + dr, dy);
+          ctx.lineTo(pivotX, dy + dr);
+          ctx.lineTo(pivotX - dr, dy);
+          ctx.closePath();
+          ctx.fillStyle = pal.accent;
+          ctx.fill();
+          ctx.strokeStyle = pal.paper;
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Click-to-place ghost guide in pivotPickMode when hovering away from the active handle
+        if (pivotPickModeRef.current && !pivotDragging && !hoveredPivotRef.current && cursorPxRef.current) {
+          const { x, y } = cursorPxRef.current;
+          if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= metrics.padTop && y <= metrics.expPlotBottom) {
+            const hoverPpm = ppmL - ((x - PAD_LEFT) / plotW) * (ppmL - ppmR);
+            ctx.save();
+            ctx.strokeStyle = pal.accent;
+            ctx.globalAlpha = 0.52;
+            ctx.setLineDash([2, 3]);
+            ctx.lineWidth = 1.15;
+            ctx.beginPath();
+            ctx.moveTo(x, metrics.padTop);
+            ctx.lineTo(x, metrics.expPlotBottom);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            const ghostText = `Place pivot δ ${hoverPpm.toFixed(2)} ppm`;
+            const gw = Math.ceil(ghostText.length * 5.7 + 12);
+            const gh = 16;
+            const gx = Math.max(PAD_LEFT + 2, Math.min(cssW - PAD_RIGHT - gw - 2, x + 8));
+            const gy = Math.max(metrics.padTop + 22, Math.min(metrics.expPlotBottom - gh - 4, y - 22));
+            traceRoundedRectPath(ctx, gx, gy, gw, gh, 4);
+            ctx.globalAlpha = 0.92;
+            ctx.fillStyle = pal.accent;
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.font = '600 9.5px "JetBrains Mono", monospace';
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(ghostText, gx + gw * 0.5, gy + gh * 0.5);
+            ctx.restore();
+          }
+        }
+      }
+
+      // Manual Peak Pick & Delete Mode Live Snap Preview
+      if (
+        !assignModeRef.current &&
+        !isPrint &&
+        manualPeakModeRef.current &&
+        s.activeHud === "none" &&
+        !s.boxZoomActive &&
+        !s.integrateActive &&
+        !s.manualRefActive &&
+        !pivotPickModeRef.current &&
+        cursorPxRef.current &&
+        !panDragRef.current &&
+        !pivotDragRef.current &&
+        !baselineKnotDragRef.current &&
+        !boxZoomDragRef.current
+      ) {
+        const { x, y } = cursorPxRef.current;
+        if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= metrics.padTop && y <= metrics.expPlotBottom) {
+          const hoveredPeak = hoveredPeakMarkerRef.current;
+          if (hoveredPeak && shiftHeldRef.current) {
+            ctx.save();
+            ctx.strokeStyle = pal.danger;
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([3, 2]);
+            ctx.beginPath();
+            ctx.moveTo(hoveredPeak.x, metrics.padTop);
+            ctx.lineTo(hoveredPeak.x, metrics.expPlotBottom);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            const delLabel = `Delete peak δ ${hoveredPeak.ppm.toFixed(2)} ppm`;
+            const dw = Math.ceil(delLabel.length * 5.8 + 12);
+            const dh = 16;
+            const dx = Math.max(
+              PAD_LEFT + 2,
+              Math.min(cssW - PAD_RIGHT - dw - 2, hoveredPeak.x - dw * 0.5),
+            );
+            const dy = Math.max(metrics.padTop + 2, Math.min(metrics.expPlotBottom - dh - 4, y - 22));
+            traceRoundedRectPath(ctx, dx, dy, dw, dh, 4);
+            ctx.fillStyle = pal.danger;
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.font = '600 9.5px "JetBrains Mono", monospace';
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(delLabel, dx + dw * 0.5, dy + dh * 0.5);
+            ctx.restore();
+          } else {
+            const rawPpm = ppmL - ((x - PAD_LEFT) / plotW) * (ppmL - ppmR);
+            const snap = snapToLocalExtremum(env, rawPpm, plotW, s.nucleus);
+            const snapX = ppmToX(snap.ppm, cssW, ppmL, ppmR);
+            const envMaxAbs = env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1;
+            const rawSnapY = metrics.activeBaselineY - snap.yValue * (metrics.activeYRange / envMaxAbs);
+            const snapY = Math.max(metrics.padTop + 4, Math.min(metrics.expPlotBottom - 4, rawSnapY));
+
+            ctx.save();
+            ctx.strokeStyle = pal.selection;
+            ctx.globalAlpha = 0.55;
+            ctx.lineWidth = 1.1;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(snapX, metrics.padTop);
+            ctx.lineTo(snapX, metrics.expPlotBottom);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            ctx.globalAlpha = 1;
+            ctx.beginPath();
+            ctx.arc(snapX, snapY, 6.5, 0, Math.PI * 2);
+            ctx.fillStyle = pal.selectionSoft;
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(snapX, snapY, 3.0, 0, Math.PI * 2);
+            ctx.fillStyle = pal.selection;
+            ctx.fill();
+            ctx.strokeStyle = pal.paper;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+
+            const pickText = `+ Peak δ ${snap.ppm.toFixed(3)} ppm`;
+            const pw = Math.ceil(pickText.length * 5.8 + 12);
+            const ph = 16;
+            const px = Math.max(PAD_LEFT + 2, Math.min(cssW - PAD_RIGHT - pw - 2, snapX + 9));
+            const py = Math.max(metrics.padTop + 4, Math.min(metrics.expPlotBottom - ph - 4, snapY - 22));
+            traceRoundedRectPath(ctx, px, py, pw, ph, 4);
+            ctx.fillStyle = pal.pillBg;
+            ctx.fill();
+            ctx.fillStyle = pal.pillText;
+            ctx.font = '600 9.5px "JetBrains Mono", monospace';
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(pickText, px + pw * 0.5, py + ph * 0.5);
+            ctx.restore();
+          }
+        }
+      }
+
+      // Hovered Fulmer Trace Impurity Badge detail callout (Layer 1)
+      if (!isPrint && hoveredImpurityIdxRef.current !== null) {
+        const hit = impurityPillHitsRef.current[hoveredImpurityIdxRef.current];
+        if (hit) {
+          const m = hit.marker;
+          const confNorm = Number.isFinite(m.confidence)
+            ? m.confidence > 1
+              ? Math.min(1, m.confidence / 100)
+              : Math.max(0, m.confidence)
+            : null;
+          const pct = confNorm !== null ? `${Math.round(confNorm * 100)}%` : "";
+          const tip = `${m.compound} · ${m.ppm.toFixed(2)} ppm${pct ? ` (${pct})` : ""}`;
+          const tw = Math.ceil(tip.length * 5.7 + 12);
+          const th = 16;
+          const tx = Math.max(PAD_LEFT + 2, Math.min(cssW - PAD_RIGHT - tw - 2, hit.x + hit.w * 0.5 - tw * 0.5));
+          const ty = Math.max(metrics.padTop + 2, hit.y - th - 4);
+          ctx.save();
+          traceRoundedRectPath(ctx, tx, ty, tw, th, 4);
+          ctx.fillStyle = pal.pillBg;
+          ctx.fill();
+          ctx.fillStyle = pal.pillText;
+          ctx.font = '600 9.2px "JetBrains Mono", monospace';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(tip, tx + tw * 0.5, ty + th * 0.5);
+          ctx.restore();
+        }
+      }
+
       if (boxZoomDragRef.current) {
         const drag = boxZoomDragRef.current;
         const xA = Math.min(drag.startX, drag.currentX);
@@ -1830,6 +2999,138 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       return best;
     };
 
+    const isHitOnPivot = (xCss: number, yCss: number, cssW: number, touchOrPen: boolean): boolean => {
+      const s = stateRef.current;
+      if (assignModeRef.current || printLockRef.current) return false;
+      if (s.activeHud !== "phase" && !pivotPickModeRef.current) return false;
+      const metrics = plotMetricsRef.current;
+      if (yCss < metrics.padTop - 4 || yCss > metrics.expPlotBottom + 4) return false;
+      const env = envelopeRef.current;
+      const ppmL = env?.ppmLeft ?? s.ppmLeft;
+      const ppmR = env?.ppmRight ?? s.ppmRight;
+      const displayPivotPpm = pivotPreviewPpmRef.current ?? s.pivotPpm;
+      const pivotX = ppmToX(displayPivotPpm, cssW, ppmL, ppmR);
+      if (pivotX < PAD_LEFT - 4 || pivotX > cssW - PAD_RIGHT + 4) return false;
+      const tolX = touchOrPen ? 16 : 9;
+      if (Math.abs(xCss - pivotX) <= tolX) return true;
+      // Also hit-test the top handle pill
+      const pivotLabel = `PH1 ${displayPivotPpm.toFixed(2)} ppm`;
+      const handleW = Math.ceil(pivotLabel.length * 5.8 + 14);
+      const hx = Math.max(
+        PAD_LEFT + 2,
+        Math.min(cssW - PAD_RIGHT - handleW - 2, pivotX - handleW * 0.5),
+      );
+      const hy = metrics.padTop + 2;
+      const pad = touchOrPen ? 6 : 2;
+      return xCss >= hx - pad && xCss <= hx + handleW + pad && yCss >= hy - pad && yCss <= hy + 24 + pad;
+    };
+
+    const findBaselineKnotAt = (xCss: number, yCss: number, cssW: number, touchOrPen: boolean): number | null => {
+      if (assignModeRef.current || printLockRef.current || !baselineSplineModeRef.current) return null;
+      const knots = baselineKnotDragRef.current?.currentKnots ?? baselineKnotsPpmRef.current;
+      if (!knots || knots.length === 0) return null;
+      const s = stateRef.current;
+      const env = envelopeRef.current;
+      const ppmL = env?.ppmLeft ?? s.ppmLeft;
+      const ppmR = env?.ppmRight ?? s.ppmRight;
+      const metrics = plotMetricsRef.current;
+      const envMaxAbs = env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1;
+      const maxDist = touchOrPen ? 18 : 11;
+      let bestIdx: number | null = null;
+      let bestDist = maxDist;
+      for (let i = 0; i < knots.length; i++) {
+        const ppmVal = knots[i];
+        if (ppmVal === undefined || !Number.isFinite(ppmVal)) continue;
+        const kx = ppmToX(ppmVal, cssW, ppmL, ppmR);
+        if (kx < PAD_LEFT - 8 || kx > cssW - PAD_RIGHT + 8) continue;
+        const baseVal = sampleEnvelopeBaselineValue(env, ppmVal);
+        const rawKy = metrics.activeBaselineY - baseVal * (metrics.activeYRange / envMaxAbs);
+        const ky = Math.max(metrics.padTop + 8, Math.min(metrics.expPlotBottom - 8, rawKy));
+        const d = Math.hypot(xCss - kx, yCss - ky);
+        if (d <= bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    };
+
+    const findPeakMarkerNear = (xCss: number, yCss: number, touchOrPen: boolean): PeakMarkerHit | null => {
+      const metrics = plotMetricsRef.current;
+      if (yCss < metrics.padTop - 6 || yCss > metrics.expPlotBottom + 6) return null;
+      const hits = peakMarkerHitsRef.current;
+      if (hits.length === 0) return null;
+      const pad = touchOrPen ? 8 : 4;
+      // Direct hit on top ppm label first (reverse order so manual peaks win ties/overlaps over auto-multiplets)
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const h = hits[i]!;
+        if (
+          xCss >= h.labelX - h.labelW * 0.5 - pad &&
+          xCss <= h.labelX + h.labelW * 0.5 + pad &&
+          yCss >= h.labelY - pad &&
+          yCss <= h.labelY + 18 + pad
+        ) {
+          return h;
+        }
+      }
+      // Horizontal proximity to peak center line (reverse order with strict `<` so manual peaks win ties)
+      const maxDx = touchOrPen ? 18 : 13;
+      let best: PeakMarkerHit | null = null;
+      let bestDx = maxDx;
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const h = hits[i]!;
+        const dx = Math.abs(xCss - h.x);
+        if (dx < bestDx || (best === null && dx <= bestDx)) {
+          bestDx = dx;
+          best = h;
+        }
+      }
+      return best;
+    };
+
+    const findImpurityPillAt = (xCss: number, yCss: number): number | null => {
+      const hits = impurityPillHitsRef.current;
+      for (let i = 0; i < hits.length; i++) {
+        const h = hits[i]!;
+        if (xCss >= h.x - 2 && xCss <= h.x + h.w + 2 && yCss >= h.y - 2 && yCss <= h.y + h.h + 2) {
+          return i;
+        }
+      }
+      return null;
+    };
+
+    const updateDynamicCursor = (): void => {
+      const s = stateRef.current;
+      let next = "default";
+      if (pivotDragRef.current || hoveredPivotRef.current) {
+        next = "ew-resize";
+      } else if (baselineKnotDragRef.current) {
+        next = "grabbing";
+      } else if (hoveredBaselineKnotRef.current !== null && !assignModeRef.current && baselineSplineModeRef.current) {
+        next = "ew-resize";
+      } else if (!assignModeRef.current && pivotPickModeRef.current) {
+        next = "crosshair";
+      } else if (!assignModeRef.current && (manualPeakModeRef.current || baselineSplineModeRef.current)) {
+        next = "crosshair";
+      } else if (!assignModeRef.current && s.activeHud === "phase") {
+        next = "ns-resize";
+      } else if (!assignModeRef.current && (s.boxZoomActive || s.manualRefActive || s.integrateActive)) {
+        next = "crosshair";
+      } else if (assignModeRef.current) {
+        next = "pointer";
+      }
+      if (canvas.style.cursor !== next) {
+        canvas.style.cursor = next;
+      }
+    };
+
+    const clampPivotPpm = (rawPpm: number): number => {
+      const s = stateRef.current;
+      const minFull = Math.min(s.fullPpmLeft, s.fullPpmRight);
+      const maxFull = Math.max(s.fullPpmLeft, s.fullPpmRight);
+      return Math.max(minFull, Math.min(maxFull, rawPpm));
+    };
+
     const activeTouches = activeTouchesRef.current;
     const rejectedTouchIds = new Set<number>();
     let pinchState: {
@@ -1904,25 +3205,75 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     };
 
     const onContextMenu = (e: MouseEvent): void => {
-      if (!assignModeRef.current && stateRef.current.activeHud === "phase") {
+      if (assignModeRef.current) return;
+      const s = stateRef.current;
+      if (s.activeHud === "phase") {
         e.preventDefault();
+        return;
+      }
+      if (manualPeakModeRef.current) {
+        e.preventDefault();
+        const rect = cachedRectRef.current;
+        const hitPeak = findPeakMarkerNear(e.clientX - rect.left, e.clientY - rect.top, false);
+        if (hitPeak) {
+          lastRightClickActionMsRef.current = performance.now();
+          callbacksRef.current.onDeleteManualPeak?.(hitPeak.id);
+        }
+        return;
+      }
+      if (baselineSplineModeRef.current) {
+        e.preventDefault();
+        const rect = cachedRectRef.current;
+        const knotIdx = findBaselineKnotAt(e.clientX - rect.left, e.clientY - rect.top, rect.width, false);
+        if (knotIdx !== null && baselineKnotsPpmRef.current) {
+          lastRightClickActionMsRef.current = performance.now();
+          const nextKnots = baselineKnotsPpmRef.current.filter((_, idx) => idx !== knotIdx);
+          callbacksRef.current.onBaselineKnotsChange?.(sortBaselineKnots(nextKnots, baselineKnotsPpmRef.current));
+        }
       }
     };
 
     const onPointerDown = (e: PointerEvent): void => {
       setRefPopover(null);
       setCalPopover(null);
+      shiftHeldRef.current = e.shiftKey;
 
       if (e.pointerType === "pen") {
+        activePenIdRef.current = e.pointerId;
         lastPenActiveMsRef.current = performance.now();
+        for (const tid of activeTouches.keys()) rejectedTouchIds.add(tid);
+        activeTouches.clear();
+        pinchState = null;
+        cancelLongPress();
+        pendingTouchBadge = null;
+        lastTouchTap = null;
         if (panDragRef.current?.pointerType === "touch") {
-          cancelLongPress();
           panDragRef.current = null;
+        }
+        if (boxZoomDragRef.current?.pointerType === "touch") {
+          boxZoomDragRef.current = null;
+        }
+        if (phaseDragRef.current?.pointerType === "touch") {
+          phaseDragRef.current = null;
+          draggingPhaseRef.current = false;
+          requestBinaryFrame.current();
+        }
+        if (pivotDragRef.current?.pointerType === "touch") {
+          const orig = pivotDragRef.current.origPivotPpm;
+          pivotDragRef.current = null;
+          pivotPreviewPpmRef.current = null;
+          draggingPhaseRef.current = false;
+          callbacksRef.current.onUpdateState({ pivotPpm: orig });
+          callbacksRef.current.onPivotPpmChange?.(orig);
+          requestBinaryFrame.current();
+        }
+        if (baselineKnotDragRef.current?.pointerType === "touch") {
+          baselineKnotDragRef.current = null;
         }
       }
 
       if (e.pointerType === "touch") {
-        if (isLargePalmContact(e)) {
+        if (activePenIdRef.current !== null || isLargePalmContact(e)) {
           rejectedTouchIds.add(e.pointerId);
           return;
         }
@@ -1939,6 +3290,18 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           lastTouchTap = null;
           panDragRef.current = null;
           boxZoomDragRef.current = null;
+          if (pivotDragRef.current) {
+            const orig = pivotDragRef.current.origPivotPpm;
+            pivotDragRef.current = null;
+            pivotPreviewPpmRef.current = null;
+            draggingPhaseRef.current = false;
+            callbacksRef.current.onUpdateState({ pivotPpm: orig });
+            callbacksRef.current.onPivotPpmChange?.(orig);
+            requestBinaryFrame.current();
+          }
+          if (baselineKnotDragRef.current) {
+            baselineKnotDragRef.current = null;
+          }
           if (phaseDragRef.current) {
             phaseDragRef.current = null;
             draggingPhaseRef.current = false;
@@ -1961,7 +3324,86 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         s.activeHud === "none" &&
         !s.manualRefActive &&
         !s.boxZoomActive &&
-        !s.integrateActive;
+        !s.integrateActive &&
+        !pivotPickModeRef.current &&
+        !manualPeakModeRef.current &&
+        !baselineSplineModeRef.current;
+
+      // Right-click deletion is handled exclusively in `onContextMenu` so long holds or
+      // mouseup-contextmenu platforms never trigger duplicate deletions.
+      if (!assignModeRef.current && e.button === 2 && (manualPeakModeRef.current || baselineSplineModeRef.current)) {
+        return;
+      }
+
+      // Interactive PH1 Pivot drag (when Phase HUD or pivotPickMode is active) OR click-to-place in pivotPickMode
+      if (
+        !assignModeRef.current &&
+        e.button === 0 &&
+        (pivotPickModeRef.current || (s.activeHud === "phase" && isHitOnPivot(xCss, yCss, rect.width, touchOrPen)))
+      ) {
+        const onExistingPivot = isHitOnPivot(xCss, yCss, rect.width, touchOrPen);
+        if (onExistingPivot || pivotPickModeRef.current) {
+          const origPivotPpm = s.pivotPpm;
+          const nextPpm = onExistingPivot ? origPivotPpm : clampPivotPpm(xToPpm(xCss, rect.width));
+          canvas.setPointerCapture(e.pointerId);
+          draggingPhaseRef.current = true;
+          pivotPreviewPpmRef.current = nextPpm;
+          pivotDragRef.current = {
+            pointerId: e.pointerId,
+            pointerType,
+            origPivotPpm,
+            currentPpm: nextPpm,
+            lastEmittedPpm: nextPpm,
+          };
+          if (!onExistingPivot) {
+            callbacksRef.current.onUpdateState({ pivotPpm: nextPpm });
+            callbacksRef.current.onPivotPpmChange?.(nextPpm);
+            if (touchOrPen) triggerOsiHaptic("selection");
+          }
+          updateDynamicCursor();
+          scheduler.markDirty();
+          return;
+        }
+      }
+
+      // Manual Spline Baseline Knot Editing: drag or Shift+click delete an existing diamond anchor
+      if (!assignModeRef.current && baselineSplineModeRef.current && e.button === 0) {
+        const knotIdx = findBaselineKnotAt(xCss, yCss, rect.width, touchOrPen);
+        if (knotIdx !== null && baselineKnotsPpmRef.current) {
+          if (e.shiftKey) {
+            const nextKnots = baselineKnotsPpmRef.current.filter((_, idx) => idx !== knotIdx);
+            callbacksRef.current.onBaselineKnotsChange?.(sortBaselineKnots(nextKnots, baselineKnotsPpmRef.current));
+            if (touchOrPen) triggerOsiHaptic("light");
+            scheduler.markDirty();
+            return;
+          }
+          canvas.setPointerCapture(e.pointerId);
+          const origKnots = [...baselineKnotsPpmRef.current];
+          baselineKnotDragRef.current = {
+            pointerId: e.pointerId,
+            pointerType,
+            knotIndex: knotIdx,
+            origKnots,
+            currentKnots: [...origKnots],
+            moved: false,
+          };
+          if (touchOrPen) triggerOsiHaptic("selection");
+          updateDynamicCursor();
+          scheduler.markDirty();
+          return;
+        }
+      }
+
+      // Manual Peak Pick & Delete Mode: Shift+click near a peak marker deletes immediately
+      if (!assignModeRef.current && manualPeakModeRef.current && e.button === 0 && e.shiftKey) {
+        const hitPeak = findPeakMarkerNear(xCss, yCss, touchOrPen);
+        if (hitPeak) {
+          callbacksRef.current.onDeleteManualPeak?.(hitPeak.id);
+          if (touchOrPen) triggerOsiHaptic("light");
+          scheduler.markDirty();
+          return;
+        }
+      }
 
       // Predicted shift stick click (works in both Spectra and Assign modes when not in a drag/ref tool)
       if (e.button === 0 && (assignModeRef.current || isNeutralMode)) {
@@ -2055,6 +3497,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         panDragRef.current = {
           pointerId: e.pointerId,
           pointerType,
+          button: e.button,
           startX: e.clientX,
           startY: e.clientY,
           origLeft: envelopeRef.current?.ppmLeft ?? s.ppmLeft,
@@ -2178,10 +3621,39 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const xCss = e.clientX - rect.left;
       const yCss = e.clientY - rect.top;
       cursorPxRef.current = { x: xCss, y: yCss };
+      shiftHeldRef.current = e.shiftKey;
 
       const ppm = xToPpm(xCss, rect.width);
       if (!assignModeRef.current) setEphemeralCursorPpm(ppm);
       callbacksRef.current.onCursorPpm?.(ppm);
+
+      if (pivotDragRef.current) {
+        const drag = pivotDragRef.current;
+        if (drag.pointerId !== e.pointerId) return;
+        const nextPpm = clampPivotPpm(xToPpm(xCss, rect.width));
+        drag.currentPpm = nextPpm;
+        pivotPreviewPpmRef.current = nextPpm;
+        if (Math.abs(nextPpm - drag.lastEmittedPpm) > 1e-6) {
+          drag.lastEmittedPpm = nextPpm;
+          callbacksRef.current.onUpdateState({ pivotPpm: nextPpm });
+          callbacksRef.current.onPivotPpmChange?.(nextPpm);
+        }
+        scheduler.markDirty();
+        return;
+      }
+
+      if (baselineKnotDragRef.current) {
+        const drag = baselineKnotDragRef.current;
+        if (drag.pointerId !== e.pointerId) return;
+        const nextPpm = clampPivotPpm(xToPpm(xCss, rect.width));
+        if (Math.abs(nextPpm - (drag.currentKnots[drag.knotIndex] ?? nextPpm)) > 1e-6) {
+          drag.moved = true;
+          drag.currentKnots[drag.knotIndex] = nextPpm;
+        }
+        // Pure 120fps local preview during drag; commit ONE IPC call on pointerup.
+        scheduler.markDirty();
+        return;
+      }
 
       const isDragging = Boolean(phaseDragRef.current || boxZoomDragRef.current || panDragRef.current);
       let hoverChanged = false;
@@ -2193,6 +3665,30 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           callbacksRef.current.onHoverPredictedAtom?.(nextAtomId);
           hoverChanged = true;
         }
+        const nextPivotHover = isHitOnPivot(xCss, yCss, rect.width, isTouchOrPen(e.pointerType || "mouse"));
+        if (hoveredPivotRef.current !== nextPivotHover) {
+          hoveredPivotRef.current = nextPivotHover;
+          hoverChanged = true;
+        }
+        const nextKnotHover = findBaselineKnotAt(xCss, yCss, rect.width, isTouchOrPen(e.pointerType || "mouse"));
+        if (hoveredBaselineKnotRef.current !== nextKnotHover) {
+          hoveredBaselineKnotRef.current = nextKnotHover;
+          hoverChanged = true;
+        }
+        const nextPeakHover =
+          !assignModeRef.current && manualPeakModeRef.current
+            ? findPeakMarkerNear(xCss, yCss, isTouchOrPen(e.pointerType || "mouse"))
+            : null;
+        if (hoveredPeakMarkerRef.current?.id !== nextPeakHover?.id) {
+          hoveredPeakMarkerRef.current = nextPeakHover;
+          hoverChanged = true;
+        }
+        const nextImpurityHover = findImpurityPillAt(xCss, yCss);
+        if (hoveredImpurityIdxRef.current !== nextImpurityHover) {
+          hoveredImpurityIdxRef.current = nextImpurityHover;
+          hoverChanged = true;
+        }
+        updateDynamicCursor();
         if (assignModeRef.current) {
           if (hitStick) {
             callbacksRef.current.onHoverMultiplet?.(hitStick.assignedMultipletId ?? null);
@@ -2278,7 +3774,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         return;
       }
 
-      if (hoverChanged || stateRef.current.crosshairEnabled) {
+      if (
+        hoverChanged ||
+        stateRef.current.crosshairEnabled ||
+        (!assignModeRef.current && (pivotPickModeRef.current || manualPeakModeRef.current))
+      ) {
         scheduler.markDirty();
       }
     };
@@ -2286,6 +3786,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     const finishPointer = (e: PointerEvent, cancelled: boolean): void => {
       if (canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
+      }
+      if (e.pointerType === "pen" && activePenIdRef.current === e.pointerId) {
+        activePenIdRef.current = null;
+        lastPenActiveMsRef.current = performance.now();
       }
       if (e.pointerType === "touch") {
         if (rejectedTouchIds.delete(e.pointerId)) return;
@@ -2304,11 +3808,75 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         return;
       }
 
+      if (pivotDragRef.current && pivotDragRef.current.pointerId === e.pointerId) {
+        const drag = pivotDragRef.current;
+        pivotDragRef.current = null;
+        pivotPreviewPpmRef.current = null;
+        draggingPhaseRef.current = false;
+        const finalPpm = cancelled ? drag.origPivotPpm : drag.currentPpm;
+        if (Math.abs(finalPpm - drag.lastEmittedPpm) > 1e-6) {
+          callbacksRef.current.onUpdateState({ pivotPpm: finalPpm });
+          callbacksRef.current.onPivotPpmChange?.(finalPpm);
+        }
+        requestBinaryFrame.current();
+        if (!cancelled && isTouchOrPen(drag.pointerType)) {
+          triggerOsiHaptic("light");
+        }
+        updateDynamicCursor();
+        scheduler.markDirty();
+        return;
+      }
+
+      if (baselineKnotDragRef.current && baselineKnotDragRef.current.pointerId === e.pointerId) {
+        const drag = baselineKnotDragRef.current;
+        baselineKnotDragRef.current = null;
+        if (!cancelled && drag.moved) {
+          const finalKnots = sortBaselineKnots(drag.currentKnots, baselineKnotsPpmRef.current);
+          callbacksRef.current.onBaselineKnotsChange?.(finalKnots);
+          if (isTouchOrPen(drag.pointerType)) {
+            triggerOsiHaptic("light");
+          }
+        }
+        updateDynamicCursor();
+        scheduler.markDirty();
+        return;
+      }
+
       const activePan = panDragRef.current;
       if (activePan && activePan.pointerId === e.pointerId) {
         panDragRef.current = null;
         const badgeTap = pendingTouchBadge?.pointerId === e.pointerId ? pendingTouchBadge.box : null;
         if (pendingTouchBadge?.pointerId === e.pointerId) pendingTouchBadge = null;
+
+        // Click-without-drag in manualPeakMode or baselineSplineMode (primary button / pen / touch only)
+        if (!cancelled && !activePan.moved && activePan.button === 0 && !assignModeRef.current && !e.shiftKey) {
+          const rect = cachedRectRef.current;
+          const xCss = e.clientX - rect.left;
+          const yCss = e.clientY - rect.top;
+          const metrics = plotMetricsRef.current;
+          const inPlot =
+            xCss >= PAD_LEFT && xCss <= rect.width - PAD_RIGHT && yCss >= metrics.padTop && yCss <= metrics.expPlotBottom;
+          if (manualPeakModeRef.current && inPlot) {
+            const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
+            const rawPpm = xToPpm(xCss, rect.width);
+            const snapped = snapToLocalExtremum(envelopeRef.current, rawPpm, plotW, stateRef.current.nucleus);
+            callbacksRef.current.onAddManualPeak?.(snapped.ppm);
+            if (isTouchOrPen(activePan.pointerType)) triggerOsiHaptic("selection");
+            lastTouchTap = null;
+            scheduler.markDirty();
+            return;
+          }
+          if (baselineSplineModeRef.current && inPlot) {
+            const newPpm = clampPivotPpm(xToPpm(xCss, rect.width));
+            const existing = baselineKnotsPpmRef.current ?? [];
+            const nextKnots = sortBaselineKnots([...existing, newPpm], existing);
+            callbacksRef.current.onBaselineKnotsChange?.(nextKnots);
+            if (isTouchOrPen(activePan.pointerType)) triggerOsiHaptic("selection");
+            lastTouchTap = null;
+            scheduler.markDirty();
+            return;
+          }
+        }
 
         if (!cancelled && !activePan.moved && isTouchOrPen(activePan.pointerType)) {
           const rect = cachedRectRef.current;
@@ -2404,11 +3972,45 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         callbacksRef.current.onHoverPredictedAtom?.(null);
         hoverCleared = true;
       }
-      if (hoverCleared || stateRef.current.crosshairEnabled) {
+      if (hoveredPivotRef.current) {
+        hoveredPivotRef.current = false;
+        hoverCleared = true;
+      }
+      if (hoveredBaselineKnotRef.current !== null) {
+        hoveredBaselineKnotRef.current = null;
+        hoverCleared = true;
+      }
+      if (hoveredPeakMarkerRef.current !== null) {
+        hoveredPeakMarkerRef.current = null;
+        hoverCleared = true;
+      }
+      if (hoveredImpurityIdxRef.current !== null) {
+        hoveredImpurityIdxRef.current = null;
+        hoverCleared = true;
+      }
+      updateDynamicCursor();
+      if (
+        hoverCleared ||
+        stateRef.current.crosshairEnabled ||
+        (!assignModeRef.current && (pivotPickModeRef.current || manualPeakModeRef.current))
+      ) {
         scheduler.markDirty();
       }
     };
 
+    const onShiftKeyChange = (e: KeyboardEvent): void => {
+      if (e.key !== "Shift") return;
+      const next = e.type === "keydown";
+      if (shiftHeldRef.current !== next) {
+        shiftHeldRef.current = next;
+        if (!assignModeRef.current && (manualPeakModeRef.current || baselineSplineModeRef.current)) {
+          scheduler.markDirty();
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onShiftKeyChange);
+    window.addEventListener("keyup", onShiftKeyChange);
     canvas.addEventListener("contextmenu", onContextMenu);
     canvas.addEventListener("pointerdown", onPointerDown);
     canvas.addEventListener("pointermove", onPointerMove);
@@ -2420,6 +4022,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       resizeObserver.disconnect();
       dockResizeObserver.disconnect();
       window.removeEventListener("resize", onWindowResize);
+      window.removeEventListener("keydown", onShiftKeyChange);
+      window.removeEventListener("keyup", onShiftKeyChange);
       detachTrackpad();
       canvas.removeEventListener("contextmenu", onContextMenu);
       canvas.removeEventListener("pointerdown", onPointerDown);
@@ -2450,13 +4054,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         style={{
           touchAction: "none",
           cursor:
-            !assignMode && state.activeHud === "phase"
-              ? "ns-resize"
-              : !assignMode && (state.boxZoomActive || state.manualRefActive || state.integrateActive)
-                ? "crosshair"
-                : assignMode
-                  ? "pointer"
-                  : "default",
+            !assignMode && (pivotPickMode || manualPeakMode || baselineSplineMode)
+              ? "crosshair"
+              : !assignMode && state.activeHud === "phase"
+                ? "ns-resize"
+                : !assignMode && (state.boxZoomActive || state.manualRefActive || state.integrateActive)
+                  ? "crosshair"
+                  : assignMode
+                    ? "pointer"
+                    : "default",
         }}
       />
 
@@ -2586,7 +4192,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             <div className="spectra-floating-hud">
               <div className="hud-header">
                 <strong>Phase</strong>
-                <span className="hud-hint">Drag: PH0 · ⌥/Right-drag: PH1</span>
+                <span className="hud-hint">Drag: PH0 · ⌥/Right-drag: PH1 · Drag pivot line</span>
                 <span className="hud-metric">Rust: {lastIpcMs.toFixed(2)} ms</span>
               </div>
               <div className="hud-controls">

@@ -15,7 +15,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read as _};
 #[cfg(not(target_os = "ios"))]
 use std::io::Write as _;
-use std::net::IpAddr;
 #[cfg(not(target_os = "ios"))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -36,6 +35,9 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::async_stream::{
+    MAX_TOTAL_STREAM_BYTES, is_loopback_url, validate_http_endpoint_url,
+};
 #[cfg(not(target_os = "ios"))]
 use crate::config::default_config_dir;
 use crate::config::{
@@ -654,17 +656,50 @@ pub fn find_executable(name_or_path: &str) -> Option<PathBuf> {
     }
 }
 
-fn probe_ollama_models(base_url: &str, timeout: Duration) -> Option<Vec<String>> {
-    let client = reqwest::blocking::Client::builder()
+fn build_blocking_http_client(
+    timeout: Duration,
+    no_proxy: bool,
+) -> Result<reqwest::blocking::Client, AiError> {
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .redirect(Policy::none())
+        .redirect(Policy::none());
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
-        .ok()?;
+        .map_err(|e| AiError::Http(format!("failed to build HTTP client: {e}")))
+}
+
+fn read_bounded_json(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<Value, AiError> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    resp.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| AiError::Http(format!("{context} read failed: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(AiError::Http(format!(
+            "{context} exceeded maximum response size of {max_bytes} bytes"
+        )));
+    }
+    serde_json::from_slice::<Value>(&buf)
+        .map_err(|e| AiError::Http(format!("{context} parse failed: {e}")))
+}
+
+fn probe_ollama_models(base_url: &str, timeout: Duration) -> Option<Vec<String>> {
+    let is_loopback = reqwest::Url::parse(base_url)
+        .ok()
+        .is_some_and(|u| is_loopback_url(&u));
+    let client = build_blocking_http_client(timeout, is_loopback).ok()?;
     let resp = client.get(format!("{base_url}/api/tags")).send().ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let json: Value = resp.json().ok()?;
+    let json = read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "Ollama /api/tags response").ok()?;
     let models = json
         .get("models")
         .and_then(Value::as_array)
@@ -678,11 +713,10 @@ fn probe_ollama_models(base_url: &str, timeout: Duration) -> Option<Vec<String>>
 }
 
 fn probe_openai_models(base_url: &str, timeout: Duration) -> Option<Vec<String>> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .redirect(Policy::none())
-        .build()
-        .ok()?;
+    let is_loopback = reqwest::Url::parse(base_url)
+        .ok()
+        .is_some_and(|u| is_loopback_url(&u));
+    let client = build_blocking_http_client(timeout, is_loopback).ok()?;
     let resp = client
         .get(format!("{}/models", base_url.trim_end_matches('/')))
         .send()
@@ -690,7 +724,7 @@ fn probe_openai_models(base_url: &str, timeout: Duration) -> Option<Vec<String>>
     if !resp.status().is_success() {
         return None;
     }
-    let json: Value = resp.json().ok()?;
+    let json = read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "OpenAI /models response").ok()?;
     let models = json
         .get("data")
         .and_then(Value::as_array)
@@ -728,6 +762,7 @@ impl AiClient {
         let http_local = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(300))
             .redirect(Policy::none())
+            .no_proxy()
             .build()
             .expect("blocking local reqwest client");
         Self {
@@ -920,11 +955,16 @@ impl AiClient {
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
-        let base = resolve_anthropic_base_url(settings)?;
+        let (base, is_loopback) = resolve_anthropic_base_url_with_loopback(settings)?;
         let api_key = settings.resolve_anthropic_key().ok_or_else(|| {
             AiError::Config("Anthropic API key not configured (set in settings or ANTHROPIC_API_KEY)".to_owned())
         })?;
         let url = format!("{base}/v1/messages");
+        let http_client = if is_loopback {
+            &self.http_local
+        } else {
+            &self.http
+        };
 
         let tools: Vec<Value> = self
             .engine
@@ -963,8 +1003,7 @@ impl AiClient {
                 "tools": tools,
                 "messages": convo,
             });
-            let resp = self
-                .http
+            let resp = http_client
                 .post(&url)
                 .header("x-api-key", &api_key)
                 .header("anthropic-version", "2023-06-01")
@@ -979,9 +1018,7 @@ impl AiClient {
                     message: format_http_status_error(status, &err_body),
                 });
             }
-            let payload: Value = resp.json().map_err(|e| {
-                AiError::Http(format!("Anthropic response parse failed: {}", e.without_url()))
-            })?;
+            let payload = read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "Anthropic response")?;
 
             let content_blocks = payload
                 .get("content")
@@ -1118,9 +1155,7 @@ impl AiClient {
                     message: format_http_status_error(status, &err_body),
                 });
             }
-            let payload: Value = resp.json().map_err(|e| {
-                AiError::Http(format!("OpenAI response parse failed: {}", e.without_url()))
-            })?;
+            let payload = read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "OpenAI response")?;
 
             let msg = payload
                 .get("choices")
@@ -1200,7 +1235,7 @@ impl AiClient {
         ctx: &mut ToolContext,
         max_rounds: usize,
     ) -> Result<ChatResponse, AiError> {
-        let base = resolve_gemini_base_url(settings)?;
+        let (base, is_loopback) = resolve_gemini_base_url_with_loopback(settings)?;
         let api_key = settings.resolve_gemini_key().ok_or_else(|| {
             AiError::Config(
                 "Gemini API key not configured (set in settings or GEMINI_API_KEY)".to_owned(),
@@ -1210,6 +1245,11 @@ impl AiClient {
         let stripped_model = raw_model.strip_prefix("models/").unwrap_or(raw_model);
         let encoded_model = percent_encode_path_segment(stripped_model);
         let url = format!("{base}/v1beta/models/{encoded_model}:generateContent");
+        let http_client = if is_loopback {
+            &self.http_local
+        } else {
+            &self.http
+        };
 
         let declarations: Vec<Value> = self
             .engine
@@ -1250,8 +1290,7 @@ impl AiClient {
                 "tools": [{ "functionDeclarations": declarations }],
                 "contents": contents,
             });
-            let resp = self
-                .http
+            let resp = http_client
                 .post(&url)
                 .header("x-goog-api-key", &api_key)
                 .json(&body)
@@ -1265,9 +1304,7 @@ impl AiClient {
                     message: format_http_status_error(status, &err_body),
                 });
             }
-            let payload: Value = resp.json().map_err(|e| {
-                AiError::Http(format!("Gemini response parse failed: {}", e.without_url()))
-            })?;
+            let payload = read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "Gemini response")?;
 
             let parts = payload
                 .get("candidates")
@@ -1390,9 +1427,7 @@ impl AiClient {
                     message: format_http_status_error(status, &err_text),
                 });
             }
-            let payload: Value = resp.json().map_err(|e| {
-                AiError::Http(format!("Ollama response parse failed: {}", e.without_url()))
-            })?;
+            let payload = read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "Ollama response")?;
 
             let msg = payload.get("message").cloned().unwrap_or_else(|| json!({}));
             let tool_calls = msg
@@ -1493,9 +1528,7 @@ impl AiClient {
                     message: format_http_status_error(status, &err_body),
                 });
             }
-            let payload: Value = resp.json().map_err(|e| {
-                AiError::Http(format!("Ollama response parse failed: {}", e.without_url()))
-            })?;
+            let payload = read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "Ollama response")?;
 
             let raw_text = payload
                 .get("message")
@@ -2093,152 +2126,138 @@ impl AiClient {
                 "tools": tools,
                 "messages": convo,
             });
-            let resp = self
-                .http
-                .post(&url)
-                .header("x-api-key", &api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send()
-                .map_err(format_http_transport_error)?;
-            let status = resp.status();
-            if !status.is_success() {
-                let err_body = read_bounded_error_body(resp, Some(&api_key));
-                return Err(AiError::Provider {
-                    provider: "anthropic".to_owned(),
-                    message: format_http_status_error(status, &err_body),
-                });
+            let headers = vec![
+                ("x-api-key".to_owned(), api_key.clone()),
+                ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
+            ];
+
+            #[derive(Default)]
+            struct BlockAccum {
+                kind: String,
+                text: String,
+                id: String,
+                name: String,
+                input_json: String,
+                initial_input: Option<Value>,
             }
-
-            let is_sse = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-
             let mut text_out = String::new();
             let mut content_blocks: Vec<Value> = Vec::new();
             let mut tool_uses: Vec<(String, String, Value)> = Vec::new();
+            let mut blocks: BTreeMap<usize, BlockAccum> = BTreeMap::new();
+            let mut collector = SseOrJsonCollector::new();
+            let mut finished_early = false;
 
-            if is_sse {
-                #[derive(Default)]
-                struct BlockAccum {
-                    kind: String,
-                    text: String,
-                    id: String,
-                    name: String,
-                    input_json: String,
-                    initial_input: Option<Value>,
+            let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
+                let data = raw_data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    return Ok(());
                 }
-                let mut blocks: BTreeMap<usize, BlockAccum> = BTreeMap::new();
-                let mut reader = BufReader::new(resp);
-                while let Some(raw_data) = read_next_sse_event(&mut reader, cancel)? {
-                    let data = raw_data.trim();
-                    if data.is_empty() || data == "[DONE]" {
-                        continue;
-                    }
-                    let Ok(ev) = serde_json::from_str::<Value>(data) else {
-                        continue;
-                    };
-                    match ev.get("type").and_then(Value::as_str) {
-                        Some("content_block_start") => {
-                            let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            if let Some(cb) = ev.get("content_block") {
-                                let kind = cb
-                                    .get("type")
+                let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                    return Ok(());
+                };
+                match ev.get("type").and_then(Value::as_str) {
+                    Some("content_block_start") => {
+                        let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        if let Some(cb) = ev.get("content_block") {
+                            let kind = cb
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let mut acc = BlockAccum {
+                                kind: kind.clone(),
+                                ..Default::default()
+                            };
+                            if kind == "text" {
+                                if let Some(t) = cb.get("text").and_then(Value::as_str)
+                                    && !t.is_empty()
+                                {
+                                    acc.text.push_str(t);
+                                    text_out.push_str(t);
+                                    on_event(StreamEvent::Delta {
+                                        text: t.to_owned(),
+                                    });
+                                }
+                            } else if kind == "tool_use" {
+                                acc.id = cb
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool_call")
+                                    .to_owned();
+                                acc.name = cb
+                                    .get("name")
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_owned();
-                                let mut acc = BlockAccum {
-                                    kind: kind.clone(),
-                                    ..Default::default()
-                                };
-                                if kind == "text" {
-                                    if let Some(t) = cb.get("text").and_then(Value::as_str)
+                                if let Some(inp) = cb.get("input")
+                                    && inp.as_object().is_some_and(|m| !m.is_empty())
+                                {
+                                    acc.initial_input = Some(inp.clone());
+                                }
+                            }
+                            blocks.insert(idx, acc);
+                        }
+                    }
+                    Some("content_block_delta") => {
+                        let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let entry = blocks.entry(idx).or_default();
+                        if let Some(delta) = ev.get("delta") {
+                            match delta.get("type").and_then(Value::as_str) {
+                                Some("text_delta") => {
+                                    if let Some(t) = delta.get("text").and_then(Value::as_str)
                                         && !t.is_empty()
                                     {
-                                        acc.text.push_str(t);
+                                        entry.kind = "text".to_owned();
+                                        entry.text.push_str(t);
                                         text_out.push_str(t);
                                         on_event(StreamEvent::Delta {
                                             text: t.to_owned(),
                                         });
                                     }
-                                } else if kind == "tool_use" {
-                                    acc.id = cb
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("tool_call")
-                                        .to_owned();
-                                    acc.name = cb
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_owned();
-                                    if let Some(inp) = cb.get("input")
-                                        && inp.as_object().is_some_and(|m| !m.is_empty())
+                                }
+                                Some("input_json_delta") => {
+                                    if let Some(pj) =
+                                        delta.get("partial_json").and_then(Value::as_str)
                                     {
-                                        acc.initial_input = Some(inp.clone());
+                                        entry.input_json.push_str(pj);
                                     }
                                 }
-                                blocks.insert(idx, acc);
+                                _ => {}
                             }
                         }
-                        Some("content_block_delta") => {
-                            let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            let entry = blocks.entry(idx).or_default();
-                            if let Some(delta) = ev.get("delta") {
-                                match delta.get("type").and_then(Value::as_str) {
-                                    Some("text_delta") => {
-                                        if let Some(t) = delta.get("text").and_then(Value::as_str)
-                                            && !t.is_empty()
-                                        {
-                                            entry.kind = "text".to_owned();
-                                            entry.text.push_str(t);
-                                            text_out.push_str(t);
-                                            on_event(StreamEvent::Delta {
-                                                text: t.to_owned(),
-                                            });
-                                        }
-                                    }
-                                    Some("input_json_delta") => {
-                                        if let Some(pj) =
-                                            delta.get("partial_json").and_then(Value::as_str)
-                                        {
-                                            entry.input_json.push_str(pj);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Some("message_stop") => break,
-                        _ => {}
                     }
+                    Some("message_stop") => {
+                        finished_early = true;
+                        return Err(AiError::Cancelled);
+                    }
+                    _ => {}
                 }
+                Ok(())
+            };
 
-                for (_, acc) in blocks {
-                    if acc.kind == "text" {
-                        content_blocks.push(json!({ "type": "text", "text": acc.text }));
-                    } else if acc.kind == "tool_use" {
-                        let input = if !acc.input_json.trim().is_empty() {
-                            serde_json::from_str::<Value>(&acc.input_json)
-                                .unwrap_or_else(|_| json!({}))
-                        } else {
-                            acc.initial_input.unwrap_or_else(|| json!({}))
-                        };
-                        content_blocks.push(json!({
-                            "type": "tool_use",
-                            "id": acc.id,
-                            "name": acc.name,
-                            "input": input,
-                        }));
-                        tool_uses.push((acc.id, acc.name, input));
-                    }
-                }
-            } else {
+            let stream_res = crate::async_stream::post_json_stream_cancellable(
+                &url,
+                &headers,
+                &body,
+                Duration::from_secs(120),
+                Arc::clone(cancel),
+                |line| collector.feed_line(line, &mut handle_sse_event),
+            );
+            match stream_res {
+                Ok(_) => match collector.flush_trailing_sse(&mut handle_sse_event) {
+                    Ok(()) => {}
+                    Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
+                    Err(err) => return Err(map_async_stream_error("anthropic", err)),
+                },
+                Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
+                Err(err) => return Err(map_async_stream_error("anthropic", err)),
+            }
+
+            if collector.is_plain_json() {
                 // Plain JSON fallback for proxies that ignore `stream: true`.
-                let payload: Value = resp.json().map_err(|e| {
-                    AiError::Http(format!("Anthropic response parse failed: {}", e.without_url()))
+                let raw_json = collector.take_plain_json();
+                let payload: Value = serde_json::from_str(&raw_json).map_err(|e| {
+                    AiError::Http(format!("Anthropic response parse failed: {e}"))
                 })?;
                 content_blocks = payload
                     .get("content")
@@ -2273,6 +2292,26 @@ impl AiClient {
                             tool_uses.push((id, name, input));
                         }
                         _ => {}
+                    }
+                }
+            } else {
+                for (_, acc) in blocks {
+                    if acc.kind == "text" {
+                        content_blocks.push(json!({ "type": "text", "text": acc.text }));
+                    } else if acc.kind == "tool_use" {
+                        let input = if !acc.input_json.trim().is_empty() {
+                            serde_json::from_str::<Value>(&acc.input_json)
+                                .unwrap_or_else(|_| json!({}))
+                        } else {
+                            acc.initial_input.unwrap_or_else(|| json!({}))
+                        };
+                        content_blocks.push(json!({
+                            "type": "tool_use",
+                            "id": acc.id,
+                            "name": acc.name,
+                            "input": input,
+                        }));
+                        tool_uses.push((acc.id, acc.name, input));
                     }
                 }
             }
@@ -2340,10 +2379,10 @@ impl AiClient {
             ));
         }
         let url = format!("{normalized_base}/chat/completions");
-        let http_client = if is_loopback {
-            &self.http_local
+        let stream_timeout = if is_loopback {
+            Duration::from_secs(300)
         } else {
-            &self.http
+            Duration::from_secs(120)
         };
 
         let tools: Vec<Value> = self
@@ -2379,20 +2418,9 @@ impl AiClient {
                 "messages": convo,
                 "tools": tools,
             });
-            let mut req = http_client.post(&url).json(&body);
+            let mut headers = Vec::new();
             if let Some(ref key) = api_key {
-                req = req.bearer_auth(key);
-            }
-            let resp = req
-                .send()
-                .map_err(format_http_transport_error)?;
-            let status = resp.status();
-            if !status.is_success() {
-                let err_body = read_bounded_error_body(resp, api_key.as_deref());
-                return Err(AiError::Provider {
-                    provider: "openai_compatible".to_owned(),
-                    message: format_http_status_error(status, &err_body),
-                });
+                headers.push(("authorization".to_owned(), format!("Bearer {key}")));
             }
 
             #[derive(Default)]
@@ -2402,21 +2430,89 @@ impl AiClient {
                 arguments: String,
             }
 
-            let is_non_sse_json = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| {
-                    let lower = ct.to_ascii_lowercase();
-                    lower.contains("application/json") && !lower.contains("text/event-stream")
-                });
-
             let mut text_out = String::new();
             let mut tool_map: BTreeMap<usize, AccToolCall> = BTreeMap::new();
-            if is_non_sse_json {
+            let mut collector = SseOrJsonCollector::new();
+            let mut finished_early = false;
+
+            let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
+                let data = raw_data.trim();
+                if data.is_empty() {
+                    return Ok(());
+                }
+                if data == "[DONE]" {
+                    finished_early = true;
+                    return Err(AiError::Cancelled);
+                }
+                let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                    return Ok(());
+                };
+                let Some(delta) = chunk
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("delta"))
+                else {
+                    return Ok(());
+                };
+
+                if let Some(t) = delta.get("content").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    text_out.push_str(t);
+                    on_event(StreamEvent::Delta {
+                        text: t.to_owned(),
+                    });
+                }
+
+                if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tc_arr {
+                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let acc = tool_map.entry(idx).or_default();
+                        if let Some(id) = tc.get("id").and_then(Value::as_str)
+                            && !id.is_empty()
+                        {
+                            acc.id = id.to_owned();
+                        }
+                        if let Some(func) = tc.get("function") {
+                            if let Some(name) = func.get("name").and_then(Value::as_str)
+                                && !name.is_empty()
+                                && name != acc.name
+                            {
+                                acc.name.push_str(name);
+                            }
+                            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                acc.arguments.push_str(args);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+            let stream_res = crate::async_stream::post_json_stream_cancellable(
+                &url,
+                &headers,
+                &body,
+                stream_timeout,
+                Arc::clone(cancel),
+                |line| collector.feed_line(line, &mut handle_sse_event),
+            );
+            match stream_res {
+                Ok(_) => match collector.flush_trailing_sse(&mut handle_sse_event) {
+                    Ok(()) => {}
+                    Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
+                    Err(err) => return Err(map_async_stream_error("openai_compatible", err)),
+                },
+                Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
+                Err(err) => return Err(map_async_stream_error("openai_compatible", err)),
+            }
+
+            if collector.is_plain_json() {
                 // Plain JSON fallback for OpenAI-compatible proxies that ignore `stream: true`.
-                let payload: Value = resp.json().map_err(|e| {
-                    AiError::Http(format!("OpenAI response parse failed: {}", e.without_url()))
+                let raw_json = collector.take_plain_json();
+                let payload: Value = serde_json::from_str(&raw_json).map_err(|e| {
+                    AiError::Http(format!("OpenAI response parse failed: {e}"))
                 })?;
                 if let Some(msg) = payload
                     .get("choices")
@@ -2451,60 +2547,6 @@ impl AiClient {
                                 None => "{}".to_owned(),
                             };
                             tool_map.insert(idx, AccToolCall { id, name, arguments });
-                        }
-                    }
-                }
-            } else {
-                let mut reader = BufReader::new(resp);
-                while let Some(raw_data) = read_next_sse_event(&mut reader, cancel)? {
-                    let data = raw_data.trim();
-                    if data.is_empty() {
-                        continue;
-                    }
-                    if data == "[DONE]" {
-                        break;
-                    }
-                    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-                        continue;
-                    };
-                    let Some(delta) = chunk
-                        .get("choices")
-                        .and_then(Value::as_array)
-                        .and_then(|c| c.first())
-                        .and_then(|c| c.get("delta"))
-                    else {
-                        continue;
-                    };
-
-                    if let Some(t) = delta.get("content").and_then(Value::as_str)
-                        && !t.is_empty()
-                    {
-                        text_out.push_str(t);
-                        on_event(StreamEvent::Delta {
-                            text: t.to_owned(),
-                        });
-                    }
-
-                    if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
-                        for tc in tc_arr {
-                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            let acc = tool_map.entry(idx).or_default();
-                            if let Some(id) = tc.get("id").and_then(Value::as_str)
-                                && !id.is_empty()
-                            {
-                                acc.id = id.to_owned();
-                            }
-                            if let Some(func) = tc.get("function") {
-                                if let Some(name) = func.get("name").and_then(Value::as_str)
-                                    && !name.is_empty()
-                                    && name != acc.name
-                                {
-                                    acc.name.push_str(name);
-                                }
-                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                                    acc.arguments.push_str(args);
-                                }
-                            }
                         }
                     }
                 }
@@ -2645,34 +2687,12 @@ impl AiClient {
                 "tools": [{ "functionDeclarations": declarations }],
                 "contents": contents,
             });
-            let resp = self
-                .http
-                .post(&url)
-                .header("x-goog-api-key", &api_key)
-                .json(&body)
-                .send()
-                .map_err(format_http_transport_error)?;
-            let status = resp.status();
-            if !status.is_success() {
-                let err_body = read_bounded_error_body(resp, Some(&api_key));
-                return Err(AiError::Provider {
-                    provider: "gemini".to_owned(),
-                    message: format_http_status_error(status, &err_body),
-                });
-            }
-
-            let is_non_sse_json = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| {
-                    let lower = ct.to_ascii_lowercase();
-                    lower.contains("application/json") && !lower.contains("text/event-stream")
-                });
+            let headers = vec![("x-goog-api-key".to_owned(), api_key.clone())];
 
             let mut text_out = String::new();
             let mut model_parts: Vec<Value> = Vec::new();
             let mut fn_calls: Vec<(String, Value)> = Vec::new();
+            let mut collector = SseOrJsonCollector::new();
 
             let mut consume_gemini_chunk = |chunk: &Value| {
                 let parts = chunk
@@ -2706,10 +2726,40 @@ impl AiClient {
                 }
             };
 
-            if is_non_sse_json {
+            let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
+                let data = raw_data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    return Ok(());
+                }
+                let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                    return Ok(());
+                };
+                consume_gemini_chunk(&chunk);
+                Ok(())
+            };
+
+            let stream_res = crate::async_stream::post_json_stream_cancellable(
+                &url,
+                &headers,
+                &body,
+                Duration::from_secs(120),
+                Arc::clone(cancel),
+                |line| collector.feed_line(line, &mut handle_sse_event),
+            );
+            match stream_res {
+                Ok(_) => {
+                    if let Err(err) = collector.flush_trailing_sse(&mut handle_sse_event) {
+                        return Err(map_async_stream_error("gemini", err));
+                    }
+                }
+                Err(err) => return Err(map_async_stream_error("gemini", err)),
+            }
+
+            if collector.is_plain_json() {
                 // Plain JSON fallback for proxies returning application/json (object or array).
-                let payload: Value = resp.json().map_err(|e| {
-                    AiError::Http(format!("Gemini response parse failed: {}", e.without_url()))
+                let raw_json = collector.take_plain_json();
+                let payload: Value = serde_json::from_str(&raw_json).map_err(|e| {
+                    AiError::Http(format!("Gemini response parse failed: {e}"))
                 })?;
                 if let Some(arr) = payload.as_array() {
                     for chunk in arr {
@@ -2717,18 +2767,6 @@ impl AiClient {
                     }
                 } else {
                     consume_gemini_chunk(&payload);
-                }
-            } else {
-                let mut reader = BufReader::new(resp);
-                while let Some(raw_data) = read_next_sse_event(&mut reader, cancel)? {
-                    let data = raw_data.trim();
-                    if data.is_empty() || data == "[DONE]" {
-                        continue;
-                    }
-                    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-                        continue;
-                    };
-                    consume_gemini_chunk(&chunk);
                 }
             }
 
@@ -2817,73 +2855,56 @@ impl AiClient {
                 "messages": convo,
                 "tools": tools,
             });
-            let resp = self
-                .http_local
-                .post(&url)
-                .json(&body)
-                .send()
-                .map_err(format_http_transport_error)?;
-            let status = resp.status();
-            if !status.is_success() {
-                let err_body = read_bounded_error_body(resp, None);
-                if status.as_u16() == 400
-                    && err_body
-                        .to_ascii_lowercase()
-                        .contains("does not support tools")
+            let mut text_out = String::new();
+            let mut tool_calls: Vec<Value> = Vec::new();
+            let mut finished_early = false;
+
+            let stream_res = crate::async_stream::post_json_stream_cancellable(
+                &url,
+                &[],
+                &body,
+                Duration::from_secs(300),
+                Arc::clone(cancel),
+                |line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        return Ok(());
+                    }
+                    let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
+                        return Ok(());
+                    };
+                    if let Some(msg) = chunk.get("message") {
+                        if let Some(t) = msg.get("content").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            text_out.push_str(t);
+                            on_event(StreamEvent::Delta {
+                                text: t.to_owned(),
+                            });
+                        }
+                        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                            tool_calls.extend(tcs.iter().cloned());
+                        }
+                    }
+                    if chunk.get("done").and_then(Value::as_bool) == Some(true) {
+                        finished_early = true;
+                        return Err(AiError::Cancelled);
+                    }
+                    Ok(())
+                },
+            );
+            match stream_res {
+                Ok(_) => {}
+                Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
+                Err(AiError::Http(ref msg))
+                    if msg.starts_with("HTTP 400")
+                        && msg.to_ascii_lowercase().contains("does not support tools") =>
                 {
                     return self.chat_ollama_fenced_fallback_stream(
                         &url, settings, messages, ctx, max_rounds, cancel, on_event,
                     );
                 }
-                return Err(AiError::Provider {
-                    provider: "ollama".to_owned(),
-                    message: format_http_status_error(status, &err_body),
-                });
-            }
-
-            let mut text_out = String::new();
-            let mut tool_calls: Vec<Value> = Vec::new();
-            let mut reader = BufReader::new(resp);
-            let mut line_bytes = Vec::new();
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(AiError::Cancelled);
-                }
-                let (n, oversized) =
-                    read_bounded_bytes_line(&mut reader, &mut line_bytes, MAX_SSE_LINE_BYTES)
-                        .map_err(|e| AiError::Http(format!("Ollama stream read failed: {e}")))?;
-                if oversized {
-                    return Err(AiError::Http(format!(
-                        "Ollama stream line exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
-                    )));
-                }
-                if n == 0 {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&line_bytes);
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-                if let Some(msg) = chunk.get("message") {
-                    if let Some(t) = msg.get("content").and_then(Value::as_str)
-                        && !t.is_empty()
-                    {
-                        text_out.push_str(t);
-                        on_event(StreamEvent::Delta {
-                            text: t.to_owned(),
-                        });
-                    }
-                    if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
-                        tool_calls.extend(tcs.iter().cloned());
-                    }
-                }
-                if chunk.get("done").and_then(Value::as_bool) == Some(true) {
-                    break;
-                }
+                Err(err) => return Err(map_async_stream_error("ollama", err)),
             }
 
             if tool_calls.is_empty() {
@@ -2981,60 +3002,43 @@ impl AiClient {
                 "stream": true,
                 "messages": convo,
             });
-            let resp = self
-                .http_local
-                .post(url)
-                .json(&body)
-                .send()
-                .map_err(format_http_transport_error)?;
-            let status = resp.status();
-            if !status.is_success() {
-                let err_body = read_bounded_error_body(resp, None);
-                return Err(AiError::Provider {
-                    provider: "ollama".to_owned(),
-                    message: format_http_status_error(status, &err_body),
-                });
-            }
-
             let mut raw_text = String::new();
-            let mut reader = BufReader::new(resp);
-            let mut line_bytes = Vec::new();
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(AiError::Cancelled);
-                }
-                let (n, oversized) =
-                    read_bounded_bytes_line(&mut reader, &mut line_bytes, MAX_SSE_LINE_BYTES)
-                        .map_err(|e| AiError::Http(format!("Ollama stream read failed: {e}")))?;
-                if oversized {
-                    return Err(AiError::Http(format!(
-                        "Ollama stream line exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
-                    )));
-                }
-                if n == 0 {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&line_bytes);
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(chunk) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(t) = chunk
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .and_then(Value::as_str)
-                        && !t.is_empty()
-                    {
-                        raw_text.push_str(t);
-                        on_event(StreamEvent::Delta {
-                            text: t.to_owned(),
-                        });
+            let mut finished_early = false;
+            let stream_res = crate::async_stream::post_json_stream_cancellable(
+                url,
+                &[],
+                &body,
+                Duration::from_secs(300),
+                Arc::clone(cancel),
+                |line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        return Ok(());
                     }
-                    if chunk.get("done").and_then(Value::as_bool) == Some(true) {
-                        break;
+                    if let Ok(chunk) = serde_json::from_str::<Value>(trimmed) {
+                        if let Some(t) = chunk
+                            .get("message")
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            raw_text.push_str(t);
+                            on_event(StreamEvent::Delta {
+                                text: t.to_owned(),
+                            });
+                        }
+                        if chunk.get("done").and_then(Value::as_bool) == Some(true) {
+                            finished_early = true;
+                            return Err(AiError::Cancelled);
+                        }
                     }
-                }
+                    Ok(())
+                },
+            );
+            match stream_res {
+                Ok(_) => {}
+                Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
+                Err(err) => return Err(map_async_stream_error("ollama", err)),
             }
 
             let outcome = self.execute_cli_tool_blocks_with_results(&raw_text, ctx);
@@ -4142,15 +4146,12 @@ where
 /// - `GeminiApi`: queries `GET /v1beta/models` (using `x-goog-api-key` header) when authenticated, falling back to curated Gemini models
 /// - Subscription CLIs: returns curated subscription CLI model entries
 pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(Policy::none())
-        .build()
-        .map_err(|e| AiError::Http(e.to_string()))?;
+    let timeout = Duration::from_secs(5);
 
     match settings.active_provider {
         ProviderKind::OllamaLocal => {
-            let base = resolve_ollama_base_url(settings)?;
+            let (base, is_loopback) = resolve_ollama_base_url_with_loopback(settings)?;
+            let client = build_blocking_http_client(timeout, is_loopback)?;
             let url = format!("{base}/api/tags");
             let resp = client
                 .get(&url)
@@ -4163,9 +4164,8 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
                     message: format_http_status_error(status, "from /api/tags"),
                 });
             }
-            let payload: Value = resp
-                .json()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let payload =
+                read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "Ollama /api/tags response")?;
             let models = payload
                 .get("models")
                 .and_then(Value::as_array)
@@ -4193,6 +4193,7 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
                         .to_owned(),
                 ));
             }
+            let client = build_blocking_http_client(timeout, is_loopback)?;
             let url = format!("{normalized_base}/models");
             let mut req = client.get(&url);
             if let Some(ref key) = api_key {
@@ -4208,9 +4209,8 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
                     message: format_http_status_error(status, "from /models"),
                 });
             }
-            let payload: Value = resp
-                .json()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+            let payload =
+                read_bounded_json(resp, MAX_TOTAL_STREAM_BYTES, "OpenAI /models response")?;
             let mut models: Vec<ModelInfo> = payload
                 .get("data")
                 .and_then(Value::as_array)
@@ -4230,8 +4230,9 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
             Ok(models)
         }
         ProviderKind::AnthropicApi => {
-            let base = resolve_anthropic_base_url(settings)?;
+            let (base, is_loopback) = resolve_anthropic_base_url_with_loopback(settings)?;
             if let Some(api_key) = settings.resolve_anthropic_key() {
+                let client = build_blocking_http_client(timeout, is_loopback)?;
                 let url = format!("{base}/v1/models");
                 if let Ok(resp) = client
                     .get(&url)
@@ -4239,7 +4240,11 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
                     .header("anthropic-version", "2023-06-01")
                     .send()
                     && resp.status().is_success()
-                    && let Ok(payload) = resp.json::<Value>()
+                    && let Ok(payload) = read_bounded_json(
+                        resp,
+                        MAX_TOTAL_STREAM_BYTES,
+                        "Anthropic /v1/models response",
+                    )
                     && let Some(arr) = payload.get("data").and_then(Value::as_array)
                 {
                     let live: Vec<ModelInfo> = arr
@@ -4266,15 +4271,20 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
             Ok(curated_anthropic_models())
         }
         ProviderKind::GeminiApi => {
-            let base = resolve_gemini_base_url(settings)?;
+            let (base, is_loopback) = resolve_gemini_base_url_with_loopback(settings)?;
             if let Some(api_key) = settings.resolve_gemini_key() {
+                let client = build_blocking_http_client(timeout, is_loopback)?;
                 let url = format!("{base}/v1beta/models");
                 if let Ok(resp) = client
                     .get(&url)
                     .header("x-goog-api-key", &api_key)
                     .send()
                     && resp.status().is_success()
-                    && let Ok(payload) = resp.json::<Value>()
+                    && let Ok(payload) = read_bounded_json(
+                        resp,
+                        MAX_TOTAL_STREAM_BYTES,
+                        "Gemini /v1beta/models response",
+                    )
                 {
                     let live = parse_gemini_models_response(&payload);
                     if !live.is_empty() {
@@ -4385,8 +4395,8 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
             }
         }
         ProviderKind::OllamaLocal => {
-            let base = match resolve_ollama_base_url(settings) {
-                Ok(b) => b,
+            let (base, is_loopback) = match resolve_ollama_base_url_with_loopback(settings) {
+                Ok(pair) => pair,
                 Err(e) => {
                     return ConnectionTestResult {
                         ok: false,
@@ -4397,11 +4407,7 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                     };
                 }
             };
-            let client = match reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(4))
-                .redirect(Policy::none())
-                .build()
-            {
+            let client = match build_blocking_http_client(Duration::from_secs(4), is_loopback) {
                 Ok(c) => c,
                 Err(e) => {
                     return ConnectionTestResult {
@@ -4418,7 +4424,9 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                 .send()
                 .ok()
                 .filter(|r| r.status().is_success())
-                .and_then(|r| r.json::<Value>().ok())
+                .and_then(|r| {
+                    read_bounded_json(r, MAX_TOTAL_STREAM_BYTES, "Ollama /api/version response").ok()
+                })
                 .and_then(|v| v.get("version").and_then(Value::as_str).map(ToOwned::to_owned));
 
             match list_models(settings) {
@@ -4441,29 +4449,30 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                 },
             }
         }
-        ProviderKind::OpenAiCompatibleApi => match list_models(settings) {
-            Ok(models) => ConnectionTestResult {
-                ok: true,
-                latency_ms: elapsed_ms(started),
-                summary: format!(
-                    "Connected to {} ({} model(s))",
-                    settings.openai_base_url,
-                    models.len()
-                ),
-                detected_version: None,
-                models,
-            },
-            Err(e) => ConnectionTestResult {
-                ok: false,
-                latency_ms: elapsed_ms(started),
-                summary: e.to_string(),
-                detected_version: None,
-                models: Vec::new(),
-            },
-        },
+        ProviderKind::OpenAiCompatibleApi => {
+            let display_base = normalize_openai_base_url(&settings.openai_base_url)
+                .map(|(b, _)| b)
+                .unwrap_or_else(|_| "OpenAI-compatible endpoint".to_owned());
+            match list_models(settings) {
+                Ok(models) => ConnectionTestResult {
+                    ok: true,
+                    latency_ms: elapsed_ms(started),
+                    summary: format!("Connected to {display_base} ({} model(s))", models.len()),
+                    detected_version: None,
+                    models,
+                },
+                Err(e) => ConnectionTestResult {
+                    ok: false,
+                    latency_ms: elapsed_ms(started),
+                    summary: e.to_string(),
+                    detected_version: None,
+                    models: Vec::new(),
+                },
+            }
+        }
         ProviderKind::AnthropicApi => {
-            let base = match resolve_anthropic_base_url(settings) {
-                Ok(b) => b,
+            let (base, is_loopback) = match resolve_anthropic_base_url_with_loopback(settings) {
+                Ok(pair) => pair,
                 Err(e) => {
                     return ConnectionTestResult {
                         ok: false,
@@ -4483,17 +4492,13 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                     models: curated_anthropic_models(),
                 };
             };
-            let client = match reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .redirect(Policy::none())
-                .build()
-            {
+            let client = match build_blocking_http_client(Duration::from_secs(5), is_loopback) {
                 Ok(c) => c,
                 Err(e) => {
                     return ConnectionTestResult {
                         ok: false,
                         latency_ms: elapsed_ms(started),
-                        summary: format!("failed to build HTTP client: {e}"),
+                        summary: e.to_string(),
                         detected_version: None,
                         models: curated_anthropic_models(),
                     };
@@ -4506,29 +4511,32 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                 .send()
             {
                 Ok(resp) if resp.status().is_success() => {
-                    let models = resp
-                        .json::<Value>()
-                        .ok()
-                        .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| {
-                                    let id = m.get("id").and_then(Value::as_str)?;
-                                    let label = m
-                                        .get("display_name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(id);
-                                    Some(ModelInfo {
-                                        id: id.to_owned(),
-                                        label: label.to_owned(),
-                                        supports_vision: true,
-                                        local: false,
-                                    })
+                    let models = read_bounded_json(
+                        resp,
+                        MAX_TOTAL_STREAM_BYTES,
+                        "Anthropic /v1/models response",
+                    )
+                    .ok()
+                    .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                let id = m.get("id").and_then(Value::as_str)?;
+                                let label = m
+                                    .get("display_name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(id);
+                                Some(ModelInfo {
+                                    id: id.to_owned(),
+                                    label: label.to_owned(),
+                                    supports_vision: true,
+                                    local: false,
                                 })
-                                .collect::<Vec<_>>()
-                        })
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(curated_anthropic_models);
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(curated_anthropic_models);
                     ConnectionTestResult {
                         ok: true,
                         latency_ms: elapsed_ms(started),
@@ -4560,8 +4568,8 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
             }
         }
         ProviderKind::GeminiApi => {
-            let base = match resolve_gemini_base_url(settings) {
-                Ok(b) => b,
+            let (base, is_loopback) = match resolve_gemini_base_url_with_loopback(settings) {
+                Ok(pair) => pair,
                 Err(e) => {
                     return ConnectionTestResult {
                         ok: false,
@@ -4581,17 +4589,13 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                     models: curated_gemini_models(),
                 };
             };
-            let client = match reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .redirect(Policy::none())
-                .build()
-            {
+            let client = match build_blocking_http_client(Duration::from_secs(5), is_loopback) {
                 Ok(c) => c,
                 Err(e) => {
                     return ConnectionTestResult {
                         ok: false,
                         latency_ms: elapsed_ms(started),
-                        summary: format!("failed to build HTTP client: {e}"),
+                        summary: e.to_string(),
                         detected_version: None,
                         models: curated_gemini_models(),
                     };
@@ -4603,12 +4607,15 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                 .send()
             {
                 Ok(resp) if resp.status().is_success() => {
-                    let models = resp
-                        .json::<Value>()
-                        .ok()
-                        .map(|payload| parse_gemini_models_response(&payload))
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(curated_gemini_models);
+                    let models = read_bounded_json(
+                        resp,
+                        MAX_TOTAL_STREAM_BYTES,
+                        "Gemini /v1beta/models response",
+                    )
+                    .ok()
+                    .map(|payload| parse_gemini_models_response(&payload))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(curated_gemini_models);
                     ConnectionTestResult {
                         ok: true,
                         latency_ms: elapsed_ms(started),
@@ -4827,39 +4834,32 @@ pub fn infer_vision_support(model_id: &str) -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "ios")))]
-#[allow(unsafe_code)]
 mod unix_pgid {
     use std::os::unix::process::CommandExt as _;
-    use std::process::{Child, Command};
-
-    const SIGKILL: i32 = 9;
-
-    unsafe extern "C" {
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
 
     pub(super) fn configure_process_group(cmd: &mut Command) {
-        // SAFETY: `setpgid(0, 0)` is POSIX async-signal-safe and isolates the spawned CLI
-        // (and any Node/MCP grandchildren it creates) in its own process group.
-        unsafe {
-            cmd.pre_exec(|| {
-                if setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // Safe stdlib process-group isolation (Rust 1.64+): places the spawned CLI
+        // and any Node/MCP grandchildren in their own process group without `unsafe`.
+        cmd.process_group(0);
     }
 
     pub(super) fn kill_process_group(child: &mut Child) {
         let pid = child.id();
-        if pid > 0 && pid <= i32::MAX as u32 {
-            // SAFETY: `pid` is the process group leader created by `setpgid(0, 0)` above;
-            // signaling `-pgid` kills the entire subprocess tree cleanly.
-            unsafe {
-                let _ = kill(-(pid as i32), SIGKILL);
-            }
+        if pid > 1 && pid <= i32::MAX as u32 {
+            let kill_bin = if Path::new("/bin/kill").is_file() {
+                "/bin/kill"
+            } else {
+                "kill"
+            };
+            let pgid_arg = format!("-{pid}");
+            let _ = Command::new(kill_bin)
+                .args(["-9", "--", &pgid_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -4944,8 +4944,144 @@ fn read_bounded_bytes_line<R: BufRead>(
     Ok((n, false))
 }
 
+enum SseOrJsonMode {
+    Unknown,
+    Sse,
+    PlainJson,
+}
+
+/// Line-oriented SSE event accumulator with transparent plain-JSON fallback for proxies
+/// that ignore `stream: true`, driven by [`crate::async_stream::post_json_stream_cancellable`].
+struct SseOrJsonCollector {
+    mode: SseOrJsonMode,
+    sse_data_buf: String,
+    has_sse_data: bool,
+    json_buf: String,
+}
+
+impl SseOrJsonCollector {
+    fn new() -> Self {
+        Self {
+            mode: SseOrJsonMode::Unknown,
+            sse_data_buf: String::new(),
+            has_sse_data: false,
+            json_buf: String::new(),
+        }
+    }
+
+    fn feed_line<F>(&mut self, line: &str, on_sse_event: &mut F) -> Result<(), AiError>
+    where
+        F: FnMut(&str) -> Result<(), AiError>,
+    {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if matches!(self.mode, SseOrJsonMode::Unknown) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            if line.starts_with("data:")
+                || line.starts_with("event:")
+                || line.starts_with("id:")
+                || line.starts_with("retry:")
+                || line.starts_with(':')
+            {
+                self.mode = SseOrJsonMode::Sse;
+            } else {
+                self.mode = SseOrJsonMode::PlainJson;
+            }
+        }
+
+        match self.mode {
+            SseOrJsonMode::Unknown => Ok(()),
+            SseOrJsonMode::Sse => {
+                if line.is_empty() {
+                    if self.has_sse_data {
+                        let payload = std::mem::take(&mut self.sse_data_buf);
+                        self.has_sse_data = false;
+                        on_sse_event(&payload)?;
+                    }
+                    return Ok(());
+                }
+                if line.starts_with(':') {
+                    return Ok(());
+                }
+                if let Some(value) = crate::async_stream::parse_sse_data_line(line) {
+                    if self.has_sse_data {
+                        if self.sse_data_buf.len() + 1 + value.len() > MAX_SSE_LINE_BYTES {
+                            return Err(AiError::Http(format!(
+                                "SSE event payload exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+                            )));
+                        }
+                        self.sse_data_buf.push('\n');
+                    } else if value.len() > MAX_SSE_LINE_BYTES {
+                        return Err(AiError::Http(format!(
+                            "SSE event payload exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+                        )));
+                    }
+                    self.sse_data_buf.push_str(value);
+                    self.has_sse_data = true;
+                }
+                Ok(())
+            }
+            SseOrJsonMode::PlainJson => {
+                if !self.json_buf.is_empty() {
+                    if self.json_buf.len() + 1 + line.len() > MAX_SSE_LINE_BYTES {
+                        return Err(AiError::Http(format!(
+                            "JSON response exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+                        )));
+                    }
+                    self.json_buf.push('\n');
+                } else if line.len() > MAX_SSE_LINE_BYTES {
+                    return Err(AiError::Http(format!(
+                        "JSON response exceeded maximum size of {MAX_SSE_LINE_BYTES} bytes"
+                    )));
+                }
+                self.json_buf.push_str(line);
+                Ok(())
+            }
+        }
+    }
+
+    fn flush_trailing_sse<F>(&mut self, on_sse_event: &mut F) -> Result<(), AiError>
+    where
+        F: FnMut(&str) -> Result<(), AiError>,
+    {
+        if matches!(self.mode, SseOrJsonMode::Sse) && self.has_sse_data {
+            let payload = std::mem::take(&mut self.sse_data_buf);
+            self.has_sse_data = false;
+            on_sse_event(&payload)?;
+        }
+        Ok(())
+    }
+
+    fn is_plain_json(&self) -> bool {
+        matches!(self.mode, SseOrJsonMode::PlainJson)
+    }
+
+    fn take_plain_json(&mut self) -> String {
+        std::mem::take(&mut self.json_buf)
+    }
+}
+
+fn map_async_stream_error(provider: &str, err: AiError) -> AiError {
+    match err {
+        AiError::Http(msg)
+            if msg.starts_with("HTTP ")
+                || msg.starts_with("Invalid or unauthorized API key")
+                || msg.starts_with("Rate limited by provider") =>
+        {
+            AiError::Provider {
+                provider: provider.to_owned(),
+                message: msg,
+            }
+        }
+        other => other,
+    }
+}
+
 /// Reads the next Server-Sent Event payload, buffering multi-line `data:` fields (joined by
 /// `'\n'`) until a blank line or EOF, while enforcing a 4 MiB line/event cap and cancellation.
+#[allow(dead_code)]
 pub(crate) fn read_next_sse_event<R: BufRead>(
     reader: &mut R,
     cancel: &AtomicBool,
@@ -5070,7 +5206,7 @@ fn read_bounded_error_body(
 }
 
 /// Runs a CLI subprocess streaming stdout lines incrementally to `on_line` while polling
-/// `cancel` every ~50 ms and enforcing `timeout`; kills the child process group immediately
+/// `cancel` every ~5 ms and enforcing `timeout`; kills the child process group immediately
 /// on cancel or timeout so Node/MCP grandchildren never leak.
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn run_command_streaming_with_cancel<F>(
@@ -5136,11 +5272,11 @@ where
     };
 
     let deadline = Instant::now() + timeout;
-    let poll_step = Duration::from_millis(50);
+    let poll_step = Duration::from_millis(5);
 
     let status = loop {
         while let Ok(line) = rx.try_recv() {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 kill_child_process_group(&mut child);
                 return Err(AiError::Cancelled);
             }
@@ -5150,7 +5286,7 @@ where
             }
             on_line(&line);
         }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             kill_child_process_group(&mut child);
             return Err(AiError::Cancelled);
         }
@@ -5165,7 +5301,7 @@ where
                 let wait_dur = poll_step.min(deadline.saturating_duration_since(now));
                 match rx.recv_timeout(wait_dur) {
                     Ok(line) => {
-                        if cancel.load(Ordering::Relaxed) {
+                        if cancel.load(Ordering::Acquire) {
                             kill_child_process_group(&mut child);
                             return Err(AiError::Cancelled);
                         }
@@ -5216,60 +5352,58 @@ fn validate_provider_base_url(
     raw: &str,
     provider_label: &str,
 ) -> Result<(reqwest::Url, bool), AiError> {
-    let trimmed = raw.trim();
-    let url = reqwest::Url::parse(trimmed).map_err(|e| {
-        AiError::Config(format!("invalid {provider_label} base_url `{trimmed}`: {e}"))
-    })?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(AiError::Config(format!(
-            "{provider_label} base_url must not contain embedded credentials"
-        )));
-    }
-    let is_loopback = is_loopback_url(&url);
-    match url.scheme() {
-        "https" => Ok((url, is_loopback)),
-        "http" if is_loopback => Ok((url, true)),
-        "http" => Err(AiError::Config(format!(
-            "refusing insecure non-loopback `http://` base_url for {provider_label}: `{trimmed}` (use `https://` for remote hosts)"
-        ))),
-        other => Err(AiError::Config(format!(
-            "unsupported scheme `{other}` in {provider_label} base_url `{trimmed}` (expected `https` or loopback `http`)"
-        ))),
-    }
+    let label = format!("{provider_label} base_url");
+    let (mut url, is_loopback) = validate_http_endpoint_url(raw, &label)?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok((url, is_loopback))
 }
 
-fn resolve_anthropic_base_url(settings: &AiSettings) -> Result<String, AiError> {
+fn resolve_anthropic_base_url_with_loopback(settings: &AiSettings) -> Result<(String, bool), AiError> {
     let raw = settings
         .anthropic_base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("https://api.anthropic.com");
-    let (url, _) = validate_provider_base_url(raw, "Anthropic")?;
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+    let (url, is_loopback) = validate_provider_base_url(raw, "Anthropic")?;
+    Ok((url.as_str().trim_end_matches('/').to_owned(), is_loopback))
 }
 
-fn resolve_gemini_base_url(settings: &AiSettings) -> Result<String, AiError> {
+fn resolve_anthropic_base_url(settings: &AiSettings) -> Result<String, AiError> {
+    resolve_anthropic_base_url_with_loopback(settings).map(|(url, _)| url)
+}
+
+fn resolve_gemini_base_url_with_loopback(settings: &AiSettings) -> Result<(String, bool), AiError> {
     let raw = settings
         .gemini_base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("https://generativelanguage.googleapis.com");
-    let (url, _) = validate_provider_base_url(raw, "Gemini")?;
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+    let (url, is_loopback) = validate_provider_base_url(raw, "Gemini")?;
+    Ok((url.as_str().trim_end_matches('/').to_owned(), is_loopback))
+}
+
+fn resolve_gemini_base_url(settings: &AiSettings) -> Result<String, AiError> {
+    resolve_gemini_base_url_with_loopback(settings).map(|(url, _)| url)
+}
+
+fn resolve_ollama_base_url_with_loopback(settings: &AiSettings) -> Result<(String, bool), AiError> {
+    let (url, is_loopback) = validate_provider_base_url(&settings.ollama_base_url, "Ollama")?;
+    Ok((url.as_str().trim_end_matches('/').to_owned(), is_loopback))
 }
 
 fn resolve_ollama_base_url(settings: &AiSettings) -> Result<String, AiError> {
-    let (url, _) = validate_provider_base_url(&settings.ollama_base_url, "Ollama")?;
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+    resolve_ollama_base_url_with_loopback(settings).map(|(url, _)| url)
 }
 
 /// Normalizes an OpenAI-compatible `base_url` using `reqwest::Url::parse`:
-/// - Rejects non-loopback `http://`, embedded credentials, and non-HTTP(S) schemes.
-/// - Detects loopback hosts (`localhost`, `127.0.0.1`/127.x, `::1`), strictly rejecting spoofs
-///   like `localhost.evil.com`.
-/// - Strips a pasted trailing `/chat/completions`.
+/// - Rejects non-loopback `http://`, embedded credentials, SSRF link-local/unspecified IPs,
+///   and non-HTTP(S) schemes.
+/// - Detects loopback hosts (`localhost`, `localhost.`, `127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`),
+///   strictly rejecting spoofs like `localhost.evil.com`.
+/// - Strips query strings, fragments, and a pasted trailing `/chat/completions`.
 /// - Maps bare `https://openrouter.ai` (empty or `/` path) to `https://openrouter.ai/api/v1`.
 /// - Appends `/v1` when the URL path is empty or `/` for other hosts.
 pub(crate) fn normalize_openai_base_url(raw: &str) -> Result<(String, bool), AiError> {
@@ -5296,17 +5430,6 @@ pub(crate) fn normalize_openai_base_url(raw: &str) -> Result<(String, bool), AiE
 
     let normalized = url.as_str().trim_end_matches('/').to_owned();
     Ok((normalized, is_loopback))
-}
-
-fn is_loopback_url(url: &reqwest::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn percent_encode_path_segment(input: &str) -> String {
@@ -5581,5 +5704,46 @@ mod tests {
         let (openai_url, _) =
             normalize_openai_base_url("https://api.openai.com").expect("bare openai");
         assert_eq!(openai_url, "https://api.openai.com/v1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w4_fix6_red14_p1_6_cli_streaming_cancellation_under_50ms() {
+        // RED-14 P1 #6: polling at 5 ms (with Acquire/Release) cancels quiet CLI subprocesses
+        // well within the < 50 ms cancellation budget (compared to the previous 50 ms step).
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let fired_at: Arc<std::sync::OnceLock<Instant>> = Arc::new(std::sync::OnceLock::new());
+        let fired_at_setter = Arc::clone(&fired_at);
+
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let _ = fired_at_setter.set(Instant::now());
+            cancel_trigger.store(true, Ordering::Release);
+        });
+
+        let err = run_command_streaming_with_cancel(
+            cmd,
+            None,
+            Duration::from_secs(10),
+            "test_cli_cancel_budget",
+            &cancel,
+            |_line| {},
+        )
+        .expect_err("cancelled subprocess must return Err(Cancelled)");
+        let latency = fired_at
+            .get()
+            .expect("trigger thread must have fired")
+            .elapsed();
+        let _ = trigger.join();
+
+        assert!(matches!(err, AiError::Cancelled), "expected Cancelled, got {err:?}");
+        assert!(
+            latency < Duration::from_millis(50),
+            "CLI streaming cancellation latency was {latency:?}, exceeding < 50 ms budget"
+        );
     }
 }

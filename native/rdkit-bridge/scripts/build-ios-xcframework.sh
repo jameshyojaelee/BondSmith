@@ -94,6 +94,7 @@ expected_symbols=(
   _chem_bridge_clean_2d_molblock
   _chem_bridge_mol_properties_from_molblock
   _chem_bridge_smiles_coords_f32
+  _chem_bridge_embed_conformers_json
 )
 
 required_archive_names=(
@@ -102,6 +103,16 @@ required_archive_names=(
   libRDKitInchi.a
   libRDKitCIPLabeler.a
   libRDKitDescriptors.a
+  libRDKitDistGeomHelpers.a
+  libRDKitDistGeometry.a
+  libRDKitForceFieldHelpers.a
+  libRDKitForceField.a
+  libRDKitOptimizer.a
+  libRDKitMolAlign.a
+  libRDKitAlignment.a
+  libRDKitMolTransforms.a
+  libRDKitEigenSolvers.a
+  libRDKitSubstructMatch.a
   libRDKitFileParsers.a
   libRDKitDepictor.a
   libRDKitcoordgen.a
@@ -245,7 +256,7 @@ verify_slice() {
 
   local size_bytes
   size_bytes="$(wc -c < "$combined_lib" | tr -d ' ')"
-  echo "== [$slice_label] OK: ${#archives[@]} archives merged, 9/9 chem_bridge_* symbols exported, ${size_bytes} bytes"
+  echo "== [$slice_label] OK: ${#archives[@]} archives merged, ${#expected_symbols[@]}/${#expected_symbols[@]} chem_bridge_* symbols exported, ${size_bytes} bytes"
 }
 
 if [[ "$mode" == "dry-run" || "$mode" == "check" ]]; then

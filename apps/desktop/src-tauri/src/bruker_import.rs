@@ -36,7 +36,7 @@ pub struct ResolvedBrukerImport {
 /// for uppercase `FID`/`ACQUS`/`PROCS`/`1R` on case-sensitive Linux/APFS/SMB volumes).
 fn find_child_ci(dir: &Path, target: &str) -> Option<PathBuf> {
     let exact = dir.join(target);
-    if path_exists(&exact) {
+    if path_exists(&exact) && !is_symlink_path(&exact) {
         return Some(exact);
     }
     let rd = fs::read_dir(dir).ok()?;
@@ -46,21 +46,27 @@ fn find_child_ci(dir: &Path, target: &str) -> Option<PathBuf> {
             .to_str()
             .is_some_and(|n| n.eq_ignore_ascii_case(target))
         {
-            return Some(entry.path());
+            let p = entry.path();
+            if !is_symlink_path(&p) {
+                return Some(p);
+            }
         }
     }
     None
 }
 
 fn has_file_ci(dir: &Path, target: &str) -> bool {
-    find_child_ci(dir, target).is_some_and(|p| path_is_file(&p))
+    find_child_ci(dir, target).is_some_and(|p| !is_symlink_path(&p) && path_is_file(&p))
 }
 
 fn has_processed_1r(dir: &Path) -> bool {
-    let Some(pdata) = find_child_ci(dir, "pdata").filter(|p| path_is_dir(p)) else {
+    let Some(pdata) =
+        find_child_ci(dir, "pdata").filter(|p| !is_symlink_path(p) && path_is_dir(p))
+    else {
         return false;
     };
-    if let Some(p1) = find_child_ci(&pdata, "1").filter(|p| path_is_dir(p))
+    if let Some(p1) =
+        find_child_ci(&pdata, "1").filter(|p| !is_symlink_path(p) && path_is_dir(p))
         && has_file_ci(&p1, "1r")
         && has_file_ci(&p1, "procs")
     {
@@ -71,7 +77,7 @@ fn has_processed_1r(dir: &Path) -> bool {
     };
     rd.filter_map(Result::ok).any(|e| {
         let p = e.path();
-        path_is_dir(&p) && has_file_ci(&p, "1r") && has_file_ci(&p, "procs")
+        !is_symlink_path(&p) && path_is_dir(&p) && has_file_ci(&p, "1r") && has_file_ci(&p, "procs")
     })
 }
 
@@ -98,10 +104,24 @@ pub fn read_nucleus(exp: &Path) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
-fn climb_to_experiment(start: &Path) -> Option<PathBuf> {
+fn is_symlink_path(p: &Path) -> bool {
+    fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+}
+
+fn climb_to_experiment(start: &Path, canon_confinement: Option<&Path>) -> Option<PathBuf> {
     let mut cur = Some(start);
     for _ in 0..4 {
         let p = cur?;
+        if let Some(conf_root) = canon_confinement {
+            let Ok(canon_p) = fs::canonicalize(p) else {
+                return None;
+            };
+            if !canon_p.starts_with(conf_root) {
+                return None;
+            }
+        }
         if path_is_dir(p) && is_experiment_dir(p) {
             return Some(p.to_path_buf());
         }
@@ -161,6 +181,9 @@ fn discover(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > MAX_DEPTH || out.len() > 256 {
         return;
     }
+    if depth > 0 && is_symlink_path(root) {
+        return;
+    }
     if is_experiment_dir(root) {
         out.push(root.to_path_buf());
         return;
@@ -172,7 +195,8 @@ fn discover(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            path_is_dir(p)
+            !is_symlink_path(p)
+                && path_is_dir(p)
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| !n.starts_with('.') && n != "pdata" && n != "__MACOSX")
@@ -199,6 +223,7 @@ pub fn extract_zip(zip_path: &Path) -> Result<PathBuf, String> {
         ));
     }
     let dest = std::env::temp_dir().join(format!("bondsmith-bruker-{}", uuid::Uuid::now_v7()));
+    #[allow(unused_mut)]
     let mut dir_builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -266,7 +291,8 @@ fn dir_contains_hint(root: &Path, name: &str, depth: usize) -> bool {
     };
     for entry in rd.filter_map(Result::ok).take(32) {
         let p = entry.path();
-        if path_is_dir(&p)
+        if !is_symlink_path(&p)
+            && path_is_dir(&p)
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.starts_with('.') && n != "__MACOSX")
@@ -342,9 +368,36 @@ fn unsupported(original: &Path, inspected: &Path) -> String {
 /// Resolves any dropped / picked path into `(effective_root, experiments, temp_dir)` (`1H` first,
 /// natural numeric expno sort). On error, any extracted temp dir is removed automatically.
 pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<ResolvedBrukerImport, String> {
+    resolve_bruker_1d_experiments_confined(path, None)
+}
+
+/// Like [`resolve_bruker_1d_experiments`], but when `confinement_root` is `Some(root)`, bounds
+/// both input resolution and parent-directory climbing strictly inside `root` (and never follows
+/// child symlinks inside discovered folders).
+pub fn resolve_bruker_1d_experiments_confined(
+    path: &Path,
+    confinement_root: Option<&Path>,
+) -> Result<ResolvedBrukerImport, String> {
     if !path_exists(path) {
         return Err(format!("`{}` does not exist", path.display()));
     }
+    let canon_confinement = match confinement_root {
+        Some(root) => {
+            let canon_root = fs::canonicalize(root)
+                .map_err(|e| format!("invalid confinement root `{}`: {e}", root.display()))?;
+            let canon_input = fs::canonicalize(path)
+                .map_err(|e| format!("cannot resolve `{}`: {e}", path.display()))?;
+            if !canon_input.starts_with(&canon_root) {
+                return Err(format!(
+                    "`{}` escapes confinement root `{}`",
+                    path.display(),
+                    root.display()
+                ));
+            }
+            Some(canon_root)
+        }
+        None => None,
+    };
     let is_zip = path
         .extension()
         .and_then(|e| e.to_str())
@@ -354,9 +407,20 @@ pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<ResolvedBrukerImport
         let dir = extract_zip(path)?;
         (dir.clone(), Some(dir))
     } else if path_is_file(path) {
-        let exp = climb_to_experiment(path.parent().unwrap_or(path))
+        let exp = climb_to_experiment(path.parent().unwrap_or(path), canon_confinement.as_deref())
             .ok_or_else(|| unsupported(path, path))?;
-        let effective_root = exp.parent().unwrap_or(&exp).to_path_buf();
+        let effective_root = match exp.parent() {
+            Some(parent)
+                if canon_confinement.as_deref().is_none_or(|conf| {
+                    fs::canonicalize(parent)
+                        .map(|cp| cp.starts_with(conf))
+                        .unwrap_or(false)
+                }) =>
+            {
+                parent.to_path_buf()
+            }
+            _ => exp.clone(),
+        };
         return Ok(ResolvedBrukerImport {
             effective_root,
             experiments: vec![exp],
@@ -366,7 +430,12 @@ pub fn resolve_bruker_1d_experiments(path: &Path) -> Result<ResolvedBrukerImport
         (path.to_path_buf(), None)
     };
 
-    if let Some(exp) = climb_to_experiment(&root) {
+    let direct_exp = if temp_dir.is_some() {
+        is_experiment_dir(&root).then(|| root.clone())
+    } else {
+        climb_to_experiment(&root, canon_confinement.as_deref())
+    };
+    if let Some(exp) = direct_exp {
         return Ok(ResolvedBrukerImport {
             effective_root: root,
             experiments: vec![exp],
@@ -452,5 +521,166 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w4_red15_p1_9_zip_never_climbs_out_of_extracted_temp_dir() {
+        use std::io::Write as _;
+
+        let scratch = std::env::temp_dir().join(format!(
+            "bondsmith-bruker-zip-noclimb-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        fs::create_dir_all(&scratch).unwrap();
+
+        // Build a ZIP with a nested Bruker experiment (`dataset/10/{acqus,fid}`) NOT at ZIP root.
+        let zip_path = scratch.join("nested_bruker.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("dataset/10/acqus", opts).unwrap();
+            w.write_all(b"##$NUC1= <1H>\n").unwrap();
+            w.start_file("dataset/10/fid", opts).unwrap();
+            w.write_all(&[0u8; 32]).unwrap();
+            w.finish().unwrap();
+        }
+
+        let resolved =
+            resolve_bruker_1d_experiments(&zip_path).expect("resolve nested Bruker ZIP");
+        let td = resolved
+            .temp_dir
+            .as_ref()
+            .expect("ZIP import creates temp_dir");
+        assert_eq!(resolved.experiments.len(), 1);
+        assert!(
+            resolved.experiments[0].starts_with(td),
+            "resolved experiment {} must stay strictly inside extracted temp_dir {}",
+            resolved.experiments[0].display(),
+            td.display()
+        );
+        let _ = fs::remove_dir_all(td);
+
+        // An empty/non-Bruker ZIP must return Err and never climb to parent/TMPDIR.
+        let empty_zip = scratch.join("not_bruker.zip");
+        {
+            let f = fs::File::create(&empty_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("readme.txt", opts).unwrap();
+            w.write_all(b"hello").unwrap();
+            w.finish().unwrap();
+        }
+        assert!(resolve_bruker_1d_experiments(&empty_zip).is_err());
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn w5_vfy08_p1_1_discover_skips_child_symlinks_and_confined_climb_never_escapes() {
+        let scratch = std::env::temp_dir().join(format!(
+            "bondsmith-bruker-vfy08-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        fs::create_dir_all(&scratch).unwrap();
+
+        let write_exp = |dir: &Path, nuc: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("acqus"), format!("##$NUC1= <{nuc}>\n")).unwrap();
+            fs::write(dir.join("fid"), [0u8; 32]).unwrap();
+        };
+
+        // 1. Child symlink inside a Bruker sample folder (`sample/10 -> /outside/secret_nmr`)
+        //    must NEVER be traversed or returned by `discover`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside_secret = scratch.join("outside_secret_nmr");
+            write_exp(&outside_secret, "1H");
+
+            let sample_dir = scratch.join("sample_with_symlink");
+            fs::create_dir_all(&sample_dir).unwrap();
+            symlink(&outside_secret, sample_dir.join("10")).expect("create child symlink 10");
+            write_exp(&sample_dir.join("20"), "13C");
+
+            let resolved =
+                resolve_bruker_1d_experiments(&sample_dir).expect("resolve real child 20");
+            assert_eq!(
+                resolved.experiments,
+                vec![sample_dir.join("20")],
+                "child symlink `10 -> outside_secret_nmr` must be skipped"
+            );
+
+            // Folder containing ONLY a child symlink must fail rather than traverse outside.
+            let only_symlink_dir = scratch.join("only_symlink_sample");
+            fs::create_dir_all(&only_symlink_dir).unwrap();
+            symlink(&outside_secret, only_symlink_dir.join("10")).unwrap();
+            assert!(
+                resolve_bruker_1d_experiments(&only_symlink_dir).is_err(),
+                "folder containing only symlinked experiment must not succeed"
+            );
+
+            // Direct input symlink escaping confinement_root must be rejected.
+            let conf_root = scratch.join("confined_sym_root");
+            fs::create_dir_all(&conf_root).unwrap();
+            let escape_link = conf_root.join("escape_exp");
+            symlink(&outside_secret, &escape_link).unwrap();
+            assert!(
+                resolve_bruker_1d_experiments_confined(&escape_link, Some(&conf_root)).is_err(),
+                "input symlink pointing outside confinement_root must be rejected"
+            );
+        }
+
+        // 2. Confined parent climb must NEVER climb above `confinement_root` into a parent
+        //    directory that happens to be a Bruker experiment.
+        let parent_exp = scratch.join("outer_parent_exp");
+        write_exp(&parent_exp, "1H");
+        let confined_root = parent_exp.join("allowed_sandbox");
+        let nested_sub = confined_root.join("sub");
+        fs::create_dir_all(&nested_sub).unwrap();
+        let nested_file = nested_sub.join("notes.txt");
+        fs::write(&nested_file, b"not a bruker experiment").unwrap();
+
+        // Unconfined call climbs up to `parent_exp` (backwards-compatible behavior).
+        let unconfined =
+            resolve_bruker_1d_experiments(&nested_file).expect("unconfined climb finds parent");
+        assert_eq!(unconfined.experiments, vec![parent_exp.clone()]);
+
+        // Confined calls (directory and file) must NOT climb out of `confined_root`.
+        assert!(
+            resolve_bruker_1d_experiments_confined(&nested_sub, Some(&confined_root)).is_err(),
+            "confined dir climb must never escape confinement_root"
+        );
+        assert!(
+            resolve_bruker_1d_experiments_confined(&nested_file, Some(&confined_root)).is_err(),
+            "confined file climb must never escape confinement_root"
+        );
+
+        // An experiment strictly INSIDE `confined_root` resolves cleanly.
+        let inner_exp = confined_root.join("exp_inside");
+        write_exp(&inner_exp, "1H");
+        let ok_inner =
+            resolve_bruker_1d_experiments_confined(&inner_exp.join("fid"), Some(&confined_root))
+                .expect("experiment inside confinement_root resolves");
+        assert_eq!(ok_inner.experiments, vec![inner_exp.clone()]);
+        assert!(
+            fs::canonicalize(&ok_inner.effective_root)
+                .unwrap()
+                .starts_with(fs::canonicalize(&confined_root).unwrap())
+        );
+
+        // An experiment AT `confined_root` keeps `effective_root` inside `confined_root`.
+        let direct_confined = scratch.join("direct_confined_exp");
+        write_exp(&direct_confined, "1H");
+        let ok_direct = resolve_bruker_1d_experiments_confined(
+            &direct_confined.join("fid"),
+            Some(&direct_confined),
+        )
+        .expect("experiment at confinement_root resolves");
+        assert_eq!(ok_direct.experiments, vec![direct_confined.clone()]);
+        assert_eq!(ok_direct.effective_root, direct_confined);
+
+        let _ = fs::remove_dir_all(&scratch);
     }
 }

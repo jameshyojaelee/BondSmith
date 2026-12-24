@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import type { DrawSelection } from "../canvas/DrawCanvas";
 import {
   SCHEME_TEMPLATES,
@@ -10,6 +10,11 @@ import {
   type SchemeTemplateInfo,
   type StylePatch,
 } from "../ipc/client";
+import {
+  RichTextToolbar,
+  type RichTextFontFamily,
+  type TextSelectionRange,
+} from "./RichTextToolbar";
 
 /** 7 Swiss / publication swatches (`""` = default ink). */
 export const PUBLICATION_SWATCHES: ReadonlyArray<{ readonly hex: string; readonly name: string }> = [
@@ -61,137 +66,524 @@ export interface SchemeStylePanelProps {
   readonly onShadeRing: (fillHex: string) => void;
   readonly onAlign: (mode: AlignMode) => void;
   readonly onDuplicate: () => void;
+  /** Optional rich-text font family control (wired into RichTextToolbar). */
+  readonly fontFamily?: RichTextFontFamily;
+  readonly onFontFamilyChange?: (fontFamily: RichTextFontFamily) => void;
+  /** Optional font size override/callback (Text boxes also wire directly to `onStyle({ font_size_pt })`). */
+  readonly fontSizePt?: number;
+  readonly onFontSizeChange?: (fontSizePt: number) => void;
 }
 
-/** Inline markup field that commits on ↩ / ⌘↩ / blur (⇧↩ inserts newline, Esc reverts). */
-const MarkupField: React.FC<{
+const SCOPED_STYLES = `
+.ssp-rich-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ssp-rich-target-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ssp-rich-target-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ssp-rich-target-pill {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ssp-rich-target-pill:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.ssp-rich-target-pill.is-active {
+  background: var(--bg-active);
+  border-color: rgba(var(--accent-rgb), 0.4);
+  color: var(--accent-ink);
+}
+
+.ssp-rtt.bs-rtt-root .bs-rtt-anchor {
+  position: static;
+}
+
+.ssp-rtt.bs-rtt-root .bs-rtt-popover,
+.ssp-rtt.bs-rtt-root .bs-rtt-popover.is-right {
+  left: 0;
+  right: 0;
+  min-width: 0;
+  max-width: 100%;
+  top: calc(100% + 4px);
+}
+
+.style-field.is-rich-target > span {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+`;
+
+interface MarkupFieldHandle {
+  readonly applyToolbarEdit: (nextValue: string, nextRange?: TextSelectionRange) => void;
+}
+
+interface MarkupFieldProps {
   readonly label: string;
   readonly value: string;
   readonly placeholder: string;
   readonly multiline?: boolean;
   readonly onCommit: (value: string) => void | boolean | Promise<void | boolean>;
-}> = ({ label, value, placeholder, multiline = false, onCommit }) => {
-  const [draft, setDraft] = useState(value);
-  const lastCommittedRef = useRef(value);
-  const inFlightRef = useRef<string | null>(null);
-  const generationRef = useRef(0);
-  const skipBlurCommitRef = useRef(false);
+  /** Optional ref mirror to the underlying input/textarea for RichTextToolbar cursor operations. */
+  readonly inputRef?: React.MutableRefObject<HTMLInputElement | HTMLTextAreaElement | null>;
+  /** Optional callback notifying parent toolbar of live draft text and selection range. */
+  readonly onDraftSync?: (draft: string, selection: TextSelectionRange) => void;
+  /** Optional focus notification for multi-field rich markup sections (e.g. arrow Above/Below). */
+  readonly onFieldFocus?: () => void;
+  /** Highlights label when this field is the active target of a shared RichTextToolbar. */
+  readonly isRichTarget?: boolean;
+}
 
-  useEffect(() => {
-    generationRef.current += 1;
-    inFlightRef.current = null;
-    skipBlurCommitRef.current = false;
-    setDraft(value);
-    lastCommittedRef.current = value;
-  }, [value]);
+/** Inline markup field that commits on ↩ / ⌘↩ / blur (⇧↩ inserts newline, Esc reverts). */
+const MarkupField = forwardRef<MarkupFieldHandle, MarkupFieldProps>(
+  (
+    {
+      label,
+      value,
+      placeholder,
+      multiline = false,
+      onCommit,
+      inputRef,
+      onDraftSync,
+      onFieldFocus,
+      isRichTarget = false,
+    },
+    ref,
+  ) => {
+    const [draft, setDraft] = useState(value);
+    const [selectionRange, setSelectionRange] = useState<TextSelectionRange>({
+      start: value.length,
+      end: value.length,
+    });
+    const draftRef = useRef(value);
+    const lastCommittedRef = useRef(value);
+    const inFlightRef = useRef<string | null>(null);
+    const generationRef = useRef(0);
+    const skipBlurCommitRef = useRef(false);
 
-  const commitOnce = () => {
-    const candidate = draft;
-    if (candidate === lastCommittedRef.current || candidate === inFlightRef.current) {
-      return;
-    }
-    const gen = generationRef.current;
-    let result: void | boolean | Promise<void | boolean>;
-    try {
-      result = onCommit(candidate);
-    } catch {
-      // Refused synchronously: keep lastCommittedRef unchanged so a subsequent ⌘Q/⌘S retries.
-      return;
-    }
-    if (
-      result !== null &&
-      typeof result === "object" &&
-      "then" in result &&
-      typeof result.then === "function"
-    ) {
-      inFlightRef.current = candidate;
-      result.then(
-        (outcome) => {
-          if (inFlightRef.current === candidate) inFlightRef.current = null;
-          if (generationRef.current === gen && outcome !== false) {
-            lastCommittedRef.current = candidate;
-          }
-        },
-        () => {
-          if (inFlightRef.current === candidate) inFlightRef.current = null;
-          // Rejected: keep lastCommittedRef unchanged so refused text is not silently dropped.
-        },
-      );
-    } else if (result !== false) {
-      lastCommittedRef.current = candidate;
-    }
-  };
-
-  const revertAndBlur = (el: HTMLInputElement | HTMLTextAreaElement) => {
-    generationRef.current += 1;
-    inFlightRef.current = null;
-    skipBlurCommitRef.current = true;
-    setDraft(lastCommittedRef.current);
-    el.blur();
-  };
-
-  const handleBlur = () => {
-    if (skipBlurCommitRef.current) {
+    useEffect(() => {
+      generationRef.current += 1;
+      inFlightRef.current = null;
       skipBlurCommitRef.current = false;
-      return;
-    }
-    commitOnce();
-  };
+      draftRef.current = value;
+      setDraft(value);
+      setSelectionRange({ start: value.length, end: value.length });
+      lastCommittedRef.current = value;
+    }, [value]);
+
+    useEffect(() => {
+      onDraftSync?.(draft, selectionRange);
+    }, [draft, selectionRange, onDraftSync]);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        applyToolbarEdit(nextValue: string, nextRange?: TextSelectionRange) {
+          skipBlurCommitRef.current = false;
+          draftRef.current = nextValue;
+          setDraft(nextValue);
+          setSelectionRange(nextRange ?? { start: nextValue.length, end: nextValue.length });
+        },
+      }),
+      [],
+    );
+
+    const bindInputNode = (node: HTMLInputElement | HTMLTextAreaElement | null) => {
+      if (inputRef) {
+        inputRef.current = node;
+      }
+    };
+
+    const syncSelectionFromEl = (el: HTMLInputElement | HTMLTextAreaElement) => {
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? start;
+      setSelectionRange((prev) =>
+        prev.start === start && prev.end === end ? prev : { start, end },
+      );
+    };
+
+    const commitOnce = () => {
+      const candidate = draftRef.current;
+      if (candidate === lastCommittedRef.current || candidate === inFlightRef.current) {
+        return;
+      }
+      const gen = generationRef.current;
+      let result: void | boolean | Promise<void | boolean>;
+      try {
+        result = onCommit(candidate);
+      } catch {
+        // Refused synchronously: keep lastCommittedRef unchanged so a subsequent ⌘Q/⌘S retries.
+        return;
+      }
+      if (
+        result !== null &&
+        typeof result === "object" &&
+        "then" in result &&
+        typeof result.then === "function"
+      ) {
+        inFlightRef.current = candidate;
+        result.then(
+          (outcome) => {
+            if (inFlightRef.current === candidate) inFlightRef.current = null;
+            if (generationRef.current === gen && outcome !== false) {
+              lastCommittedRef.current = candidate;
+            }
+          },
+          () => {
+            if (inFlightRef.current === candidate) inFlightRef.current = null;
+            // Rejected: keep lastCommittedRef unchanged so refused text is not silently dropped.
+          },
+        );
+      } else if (result !== false) {
+        lastCommittedRef.current = candidate;
+      }
+    };
+
+    const revertAndBlur = (el: HTMLInputElement | HTMLTextAreaElement) => {
+      generationRef.current += 1;
+      inFlightRef.current = null;
+      skipBlurCommitRef.current = true;
+      const reverted = lastCommittedRef.current;
+      draftRef.current = reverted;
+      setDraft(reverted);
+      setSelectionRange({ start: reverted.length, end: reverted.length });
+      el.blur();
+    };
+
+    const handleBlur = () => {
+      if (skipBlurCommitRef.current) {
+        skipBlurCommitRef.current = false;
+        return;
+      }
+      commitOnce();
+    };
+
+    return (
+      <label className={`style-field ${isRichTarget ? "is-rich-target" : ""}`}>
+        <span>{label}</span>
+        {multiline ? (
+          <textarea
+            ref={bindInputNode}
+            rows={2}
+            className="mono-input style-textarea"
+            value={draft}
+            placeholder={placeholder}
+            spellCheck={false}
+            onFocus={(e) => {
+              onFieldFocus?.();
+              syncSelectionFromEl(e.currentTarget);
+            }}
+            onSelect={(e) => syncSelectionFromEl(e.currentTarget)}
+            onKeyUp={(e) => syncSelectionFromEl(e.currentTarget)}
+            onMouseUp={(e) => syncSelectionFromEl(e.currentTarget)}
+            onChange={(e) => {
+              skipBlurCommitRef.current = false;
+              draftRef.current = e.target.value;
+              setDraft(e.target.value);
+              syncSelectionFromEl(e.currentTarget);
+            }}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                revertAndBlur(e.currentTarget);
+                return;
+              }
+              if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                commitOnce();
+              }
+            }}
+            onBlur={handleBlur}
+          />
+        ) : (
+          <input
+            ref={bindInputNode}
+            className="mono-input"
+            value={draft}
+            placeholder={placeholder}
+            spellCheck={false}
+            onFocus={(e) => {
+              onFieldFocus?.();
+              syncSelectionFromEl(e.currentTarget);
+            }}
+            onSelect={(e) => syncSelectionFromEl(e.currentTarget)}
+            onKeyUp={(e) => syncSelectionFromEl(e.currentTarget)}
+            onMouseUp={(e) => syncSelectionFromEl(e.currentTarget)}
+            onChange={(e) => {
+              skipBlurCommitRef.current = false;
+              draftRef.current = e.target.value;
+              setDraft(e.target.value);
+              syncSelectionFromEl(e.currentTarget);
+            }}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                revertAndBlur(e.currentTarget);
+                return;
+              }
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitOnce();
+              }
+            }}
+            onBlur={handleBlur}
+          />
+        )}
+      </label>
+    );
+  },
+);
+
+/** Single caption/text MarkupField paired directly beneath RichTextToolbar. */
+const RichMarkupField: React.FC<{
+  readonly label: string;
+  readonly value: string;
+  readonly placeholder: string;
+  readonly multiline?: boolean;
+  readonly onCommit: (value: string) => void | boolean | Promise<void | boolean>;
+  readonly toolbarAriaLabel: string;
+  readonly color?: string;
+  readonly colorMode?: "auto" | "inline" | "block";
+  readonly onColorChange?: (hex: string) => void;
+  readonly fontFamily?: RichTextFontFamily;
+  readonly onFontFamilyChange?: (fontFamily: RichTextFontFamily) => void;
+  readonly fontSizePt?: number;
+  readonly onFontSizeChange?: (fontSizePt: number) => void;
+  readonly showTypographyControls?: boolean;
+}> = ({
+  label,
+  value,
+  placeholder,
+  multiline = false,
+  onCommit,
+  toolbarAriaLabel,
+  color,
+  colorMode = "auto",
+  onColorChange,
+  fontFamily,
+  onFontFamilyChange,
+  fontSizePt,
+  onFontSizeChange,
+  showTypographyControls = true,
+}) => {
+  const fieldRef = useRef<MarkupFieldHandle | null>(null);
+  const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const [liveDraft, setLiveDraft] = useState(value);
+  const [liveSelection, setLiveSelection] = useState<TextSelectionRange>({
+    start: value.length,
+    end: value.length,
+  });
+
+  const handleDraftSync = useCallback((nextDraft: string, nextSelection: TextSelectionRange) => {
+    setLiveDraft(nextDraft);
+    setLiveSelection(nextSelection);
+  }, []);
+
+  const handleToolbarChange = useCallback((nextValue: string, nextRange?: TextSelectionRange) => {
+    fieldRef.current?.applyToolbarEdit(nextValue, nextRange);
+  }, []);
 
   return (
-    <label className="style-field">
-      <span>{label}</span>
-      {multiline ? (
-        <textarea
-          rows={2}
-          className="mono-input style-textarea"
-          value={draft}
-          placeholder={placeholder}
-          spellCheck={false}
-          onChange={(e) => {
-            skipBlurCommitRef.current = false;
-            setDraft(e.target.value);
-          }}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Escape") {
-              e.preventDefault();
-              revertAndBlur(e.currentTarget);
-              return;
-            }
-            if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              commitOnce();
-            }
-          }}
-          onBlur={handleBlur}
-        />
-      ) : (
-        <input
-          className="mono-input"
-          value={draft}
-          placeholder={placeholder}
-          spellCheck={false}
-          onChange={(e) => {
-            skipBlurCommitRef.current = false;
-            setDraft(e.target.value);
-          }}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Escape") {
-              e.preventDefault();
-              revertAndBlur(e.currentTarget);
-              return;
-            }
-            if (e.key === "Enter") {
-              e.preventDefault();
-              commitOnce();
-            }
-          }}
-          onBlur={handleBlur}
-        />
-      )}
-    </label>
+    <div className="ssp-rich-block">
+      <RichTextToolbar
+        compact
+        className="ssp-rtt"
+        ariaLabel={toolbarAriaLabel}
+        value={liveDraft}
+        onChange={handleToolbarChange}
+        inputRef={inputRef}
+        selection={liveSelection}
+        color={color}
+        colorMode={colorMode}
+        onColorChange={onColorChange}
+        fontFamily={fontFamily}
+        onFontFamilyChange={onFontFamilyChange}
+        fontSizePt={fontSizePt}
+        onFontSizeChange={onFontSizeChange}
+        showTypographyControls={showTypographyControls}
+      />
+      <MarkupField
+        ref={fieldRef}
+        inputRef={inputRef}
+        label={label}
+        value={value}
+        placeholder={placeholder}
+        multiline={multiline}
+        onCommit={onCommit}
+        onDraftSync={handleDraftSync}
+      />
+    </div>
+  );
+};
+
+/** Shared RichTextToolbar targeting a reaction arrow's Above or Below condition markup field. */
+const ArrowMarkupEditor: React.FC<{
+  readonly arrowId: string;
+  readonly aboveValue: string;
+  readonly belowValue: string;
+  readonly onCommitAbove: (value: string) => void | boolean | Promise<void | boolean>;
+  readonly onCommitBelow: (value: string) => void | boolean | Promise<void | boolean>;
+  readonly color?: string;
+  readonly fontFamily?: RichTextFontFamily;
+  readonly onFontFamilyChange?: (fontFamily: RichTextFontFamily) => void;
+  readonly fontSizePt?: number;
+  readonly onFontSizeChange?: (fontSizePt: number) => void;
+  readonly showTypographyControls?: boolean;
+}> = ({
+  arrowId,
+  aboveValue,
+  belowValue,
+  onCommitAbove,
+  onCommitBelow,
+  color,
+  fontFamily,
+  onFontFamilyChange,
+  fontSizePt,
+  onFontSizeChange,
+  showTypographyControls = false,
+}) => {
+  const [target, setTarget] = useState<"above" | "below">("above");
+  const aboveFieldRef = useRef<MarkupFieldHandle | null>(null);
+  const belowFieldRef = useRef<MarkupFieldHandle | null>(null);
+  const aboveInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const belowInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+
+  const [aboveState, setAboveState] = useState<{ draft: string; selection: TextSelectionRange }>({
+    draft: aboveValue,
+    selection: { start: aboveValue.length, end: aboveValue.length },
+  });
+  const [belowState, setBelowState] = useState<{ draft: string; selection: TextSelectionRange }>({
+    draft: belowValue,
+    selection: { start: belowValue.length, end: belowValue.length },
+  });
+
+  useEffect(() => {
+    setTarget("above");
+  }, [arrowId]);
+
+  const syncAbove = useCallback((draft: string, selection: TextSelectionRange) => {
+    setAboveState({ draft, selection });
+  }, []);
+
+  const syncBelow = useCallback((draft: string, selection: TextSelectionRange) => {
+    setBelowState({ draft, selection });
+  }, []);
+
+  const focusAbove = useCallback(() => setTarget("above"), []);
+  const focusBelow = useCallback(() => setTarget("below"), []);
+
+  const activeState = target === "above" ? aboveState : belowState;
+  const activeInputRef = target === "above" ? aboveInputRef : belowInputRef;
+
+  const handleToolbarChange = useCallback(
+    (nextValue: string, nextRange?: TextSelectionRange) => {
+      if (target === "above") {
+        aboveFieldRef.current?.applyToolbarEdit(nextValue, nextRange);
+      } else {
+        belowFieldRef.current?.applyToolbarEdit(nextValue, nextRange);
+      }
+    },
+    [target],
+  );
+
+  return (
+    <div className="ssp-rich-block">
+      <div className="ssp-rich-target-bar">
+        <span className="style-label">Format</span>
+        <div className="ssp-rich-target-pills" role="group" aria-label="Active arrow label field">
+          <button
+            type="button"
+            className={`ssp-rich-target-pill ${target === "above" ? "is-active" : ""}`}
+            aria-pressed={target === "above"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setTarget("above");
+              aboveInputRef.current?.focus();
+            }}
+          >
+            Above
+          </button>
+          <button
+            type="button"
+            className={`ssp-rich-target-pill ${target === "below" ? "is-active" : ""}`}
+            aria-pressed={target === "below"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setTarget("below");
+              belowInputRef.current?.focus();
+            }}
+          >
+            Below
+          </button>
+        </div>
+      </div>
+
+      <RichTextToolbar
+        compact
+        className="ssp-rtt"
+        ariaLabel={`Rich text formatting for arrow ${target} label`}
+        value={activeState.draft}
+        onChange={handleToolbarChange}
+        inputRef={activeInputRef}
+        selection={activeState.selection}
+        color={color}
+        colorMode="inline"
+        fontFamily={fontFamily}
+        onFontFamilyChange={onFontFamilyChange}
+        fontSizePt={fontSizePt}
+        onFontSizeChange={onFontSizeChange}
+        showTypographyControls={showTypographyControls}
+      />
+
+      <MarkupField
+        ref={aboveFieldRef}
+        inputRef={aboveInputRef}
+        label="Above"
+        value={aboveValue}
+        placeholder="*dialkylaniline* (⇧↩ newline)"
+        multiline
+        isRichTarget={target === "above"}
+        onFieldFocus={focusAbove}
+        onDraftSync={syncAbove}
+        onCommit={onCommitAbove}
+      />
+      <MarkupField
+        ref={belowFieldRef}
+        inputRef={belowInputRef}
+        label="Below"
+        value={belowValue}
+        placeholder="–CO_2, MeCN (⇧↩ newline)"
+        multiline
+        isRichTarget={target === "below"}
+        onFieldFocus={focusBelow}
+        onDraftSync={syncBelow}
+        onCommit={onCommitBelow}
+      />
+    </div>
   );
 };
 
@@ -269,6 +661,10 @@ export const SchemeStylePanel: React.FC<SchemeStylePanelProps> = ({
   onShadeRing,
   onAlign,
   onDuplicate,
+  fontFamily,
+  onFontFamilyChange,
+  fontSizePt,
+  onFontSizeChange,
 }) => {
   const [lobeAngle, setLobeAngle] = useState<number>(90);
   const [lobeColor, setLobeColor] = useState<string>("#7c3aed");
@@ -301,6 +697,7 @@ export const SchemeStylePanel: React.FC<SchemeStylePanelProps> = ({
   const currentColor =
     firstBond?.color ?? firstAtom?.color ?? arrow?.color ?? stamp?.color ?? (shape?.kind.kind !== "header_bar" ? shape?.kind.stroke_hex : null) ?? "";
   const ringAnchor = selection.atoms.length > 0 || selection.bonds.length > 0;
+  const hasExternalTypography = Boolean(onFontFamilyChange || onFontSizeChange);
 
   const parts: string[] = [];
   if (selection.atoms.length) parts.push(`${selection.atoms.length} atom${selection.atoms.length > 1 ? "s" : ""}`);
@@ -312,6 +709,7 @@ export const SchemeStylePanel: React.FC<SchemeStylePanelProps> = ({
 
   return (
     <section className="inspector-section style-panel" aria-label="Selection style">
+      <style>{SCOPED_STYLES}</style>
       <div className="panel-section-title">Style · {parts.join(" · ")}</div>
       <div className="swatch-row" role="group" aria-label="Colour">
         {PUBLICATION_SWATCHES.map((sw) => {
@@ -491,22 +889,23 @@ export const SchemeStylePanel: React.FC<SchemeStylePanelProps> = ({
               </button>
             ))}
           </div>
-          <MarkupField
-            label="Above"
-            value={richTextToMarkup(arrow.above_label)}
-            placeholder="*dialkylaniline* (⇧↩ newline)"
-            multiline
-            onCommit={(v) => onStyle({ above: v })}
-          />
-          <MarkupField
-            label="Below"
-            value={richTextToMarkup(arrow.below_label)}
-            placeholder="–CO_2, MeCN (⇧↩ newline)"
-            multiline
-            onCommit={(v) => onStyle({ below: v })}
+          <ArrowMarkupEditor
+            key={arrow.id}
+            arrowId={arrow.id}
+            aboveValue={richTextToMarkup(arrow.above_label)}
+            belowValue={richTextToMarkup(arrow.below_label)}
+            onCommitAbove={(v) => onStyle({ above: v })}
+            onCommitBelow={(v) => onStyle({ below: v })}
+            color={arrow.color ?? ""}
+            fontFamily={fontFamily}
+            onFontFamilyChange={onFontFamilyChange}
+            fontSizePt={fontSizePt}
+            onFontSizeChange={onFontSizeChange}
+            showTypographyControls={hasExternalTypography}
           />
           {arrow.kind === "block_wide" && (
             <MarkupField
+              key={`${arrow.id}-fill`}
               label="Fill"
               value={arrow.fill_hex ?? ""}
               placeholder="#dbeafe"
@@ -517,24 +916,49 @@ export const SchemeStylePanel: React.FC<SchemeStylePanelProps> = ({
       )}
 
       {text && (
-        <MarkupField
+        <RichMarkupField
+          key={text.id}
           label="Text"
           value={richTextToMarkup(text.content)}
           placeholder="**bold** *italic* CO_2"
           multiline
+          toolbarAriaLabel="Rich text formatting for text box"
+          color={currentColor}
+          colorMode="auto"
+          onColorChange={(hex) => {
+            void onStyle({ color: hex });
+          }}
+          fontFamily={fontFamily}
+          onFontFamilyChange={onFontFamilyChange}
+          fontSizePt={fontSizePt ?? text.font_size_pt}
+          onFontSizeChange={(sz) => {
+            onFontSizeChange?.(sz);
+            void onStyle({ font_size_pt: sz });
+          }}
+          showTypographyControls
           onCommit={(v) => onStyle({ markup: v })}
         />
       )}
 
       {shape && shape.kind.kind === "callout_box" && (
         <>
-          <MarkupField
+          <RichMarkupField
+            key={`${shape.id}-callout`}
             label="Title Badge"
             value={richTextToMarkup(shape.kind.top_badge)}
             placeholder="**e.** This work"
+            toolbarAriaLabel="Rich text formatting for callout title badge"
+            color=""
+            colorMode="inline"
+            fontFamily={fontFamily}
+            onFontFamilyChange={onFontFamilyChange}
+            fontSizePt={fontSizePt}
+            onFontSizeChange={onFontSizeChange}
+            showTypographyControls={hasExternalTypography}
             onCommit={(v) => onStyle({ title: v })}
           />
           <MarkupField
+            key={`${shape.id}-callout-fill`}
             label="Fill"
             value={shape.kind.fill_hex ?? ""}
             placeholder="#eff6ff (empty = none)"
@@ -544,17 +968,36 @@ export const SchemeStylePanel: React.FC<SchemeStylePanelProps> = ({
       )}
       {shape && shape.kind.kind === "header_bar" && (
         <>
-          <MarkupField
+          <RichMarkupField
+            key={`${shape.id}-header`}
             label="Header"
             value={richTextToMarkup(shape.kind.text)}
             placeholder="**Scope**"
+            toolbarAriaLabel="Rich text formatting for header bar"
+            color={currentColor}
+            colorMode="auto"
+            onColorChange={(hex) => {
+              void onStyle({ color: hex });
+            }}
+            fontFamily={fontFamily}
+            onFontFamilyChange={onFontFamilyChange}
+            fontSizePt={fontSizePt}
+            onFontSizeChange={onFontSizeChange}
+            showTypographyControls={hasExternalTypography}
             onCommit={(v) => onStyle({ title: v })}
           />
-          <MarkupField label="Fill" value={shape.kind.fill_hex} placeholder="#e5e7eb" onCommit={(v) => onStyle({ fill_hex: v })} />
+          <MarkupField
+            key={`${shape.id}-header-fill`}
+            label="Fill"
+            value={shape.kind.fill_hex}
+            placeholder="#e5e7eb"
+            onCommit={(v) => onStyle({ fill_hex: v })}
+          />
         </>
       )}
       {stamp && (
         <MarkupField
+          key={`${stamp.id}-label`}
           label="Label"
           value={stamp.label ?? ""}
           placeholder="[Ir], 450 nm"

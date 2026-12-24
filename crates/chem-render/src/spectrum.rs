@@ -8,6 +8,9 @@
 //! - Peak shift callout markers with greedy horizontal collision avoidance
 //! - Cumulative integral step curves with normalized `nH` labels
 //! - Optional zoomed region inset box (e.g., aromatic expansion) with its own reversed mini-axis
+//! - Any number of additional zoom insets, each tied to its source region by a callout bracket
+//! - Superimposed (`Overlay`) or lane-separated (`Stacked`) multi-spectrum figures
+//! - Dashed ghost ticks for solvent / impurity shifts, visually distinct from analyte peaks
 
 use std::fmt::Write as _;
 
@@ -33,6 +36,9 @@ const COLOR_MUTED: u32 = 0x4B55_63FF;
 const COLOR_INSET_BG: u32 = 0xFFFF_FFFF;
 const COLOR_INSET_BORDER: u32 = 0x3741_51FF;
 const COLOR_CONNECTOR: u32 = 0x9CA3_AFFF;
+const COLOR_IMPURITY_TICK: u32 = 0x9CA3_AFFF;
+const COLOR_IMPURITY_TAG: u32 = 0x6B72_80FF;
+const COLOR_OVERLAY_DEFAULT: u32 = 0x0072_B2FF;
 
 /// Annotated 1D NMR peak shift callout.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,8 +64,62 @@ pub struct SpectrumInsetSpec {
     pub ppm_max: f64,
     pub title: Option<String>,
     /// Optional placement inside the main plot area in normalized `[0, 1]` coordinates
-    /// `[x, y, width, height]`. Defaults to `[0.04, 0.04, 0.42, 0.44]` when `None`.
+    /// `[x, y, width, height]`. When `None`, the [`SpectrumExportSpec::zoom_inset`] of a
+    /// single-trace figure uses `[0.04, 0.04, 0.42, 0.44]`, and every other inset is placed near its
+    /// source region where it hides no signal. An explicit box is used as is.
     pub box_norm: Option<[f64; 4]>,
+}
+
+/// How [`SpectrumExportSpec::overlay_traces`] are combined with the primary spectrum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SpectrumStackExportMode {
+    /// Primary spectrum only; `overlay_traces` are ignored.
+    #[default]
+    Single,
+    /// All traces share one baseline, with a color legend in the upper-right corner.
+    Overlay,
+    /// One evenly spaced horizontal lane per trace on a shared ppm axis. The primary spectrum is
+    /// the bottom lane and `overlay_traces` follow upwards in order.
+    Stacked,
+}
+
+/// One additional spectrum drawn in the `Overlay` and `Stacked` modes.
+///
+/// Every trace is normalized to its own tallest signal inside the plotted window, so spectra with
+/// unrelated receiver gains stay comparable; `y_scale` is applied after that normalization.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpectrumOverlayExportTrace {
+    /// Legend / lane label. Blank labels fall back to `Trace N`.
+    pub label: String,
+    /// Stroke color as `0xRRGGBBAA`. A fully transparent color (`AA == 0`) hides the trace.
+    pub color_rgba: u32,
+    pub ppm_axis: Vec<f64>,
+    pub intensities: Vec<f64>,
+    /// Added to every `ppm_axis` value before plotting (positive moves the trace downfield, left).
+    pub ppm_offset: f64,
+    /// Vertical magnification relative to the normalized height; negative values mirror the trace.
+    pub y_scale: f64,
+}
+
+impl Default for SpectrumOverlayExportTrace {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            color_rgba: COLOR_OVERLAY_DEFAULT,
+            ppm_axis: Vec::new(),
+            intensities: Vec::new(),
+            ppm_offset: 0.0,
+            y_scale: 1.0,
+        }
+    }
+}
+
+/// Known solvent, water, or impurity shift marked with a dashed ghost tick and a gray tag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpectrumImpurityMark {
+    pub ppm: f64,
+    /// Tag text; blank labels fall back to the shift value.
+    pub label: String,
 }
 
 /// Complete specification for exporting a publication-grade 1D NMR spectrum figure.
@@ -79,6 +139,43 @@ pub struct SpectrumExportSpec {
     pub width_pt: f64,
     pub height_pt: f64,
     pub transparent_bg: bool,
+    /// Combination mode for `overlay_traces`.
+    pub stack_mode: SpectrumStackExportMode,
+    /// Additional spectra for the `Overlay` and `Stacked` modes.
+    pub overlay_traces: Vec<SpectrumOverlayExportTrace>,
+    /// Further zoom insets drawn alongside `zoom_inset`.
+    pub extra_insets: Vec<SpectrumInsetSpec>,
+    /// Solvent / impurity shifts drawn as ghost ticks.
+    pub impurity_marks: Vec<SpectrumImpurityMark>,
+}
+
+/// An empty 520 x 240 pt, 0-10 ppm, single-trace proton figure on a white background.
+///
+/// Intended for functional-update syntax (`..SpectrumExportSpec::default()`): `ppm_axis` and
+/// `intensity` start empty and must be filled before rendering.
+impl Default for SpectrumExportSpec {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            nucleus: "1H".to_owned(),
+            spectrometer_mhz: 400.0,
+            solvent: None,
+            ppm_axis: Vec::new(),
+            intensity: Vec::new(),
+            ppm_min: 0.0,
+            ppm_max: 10.0,
+            peaks: Vec::new(),
+            integrals: Vec::new(),
+            zoom_inset: None,
+            width_pt: 520.0,
+            height_pt: 240.0,
+            transparent_bg: false,
+            stack_mode: SpectrumStackExportMode::Single,
+            overlay_traces: Vec::new(),
+            extra_insets: Vec::new(),
+            impurity_marks: Vec::new(),
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -127,20 +224,45 @@ struct PlotOps {
 }
 
 #[derive(Clone, Debug)]
-struct InsetDrawOps {
-    connectors: Vec<PolylineOp>,
-    frame: RectOp,
-    title: Option<LabelOp>,
-    plot: PlotOps,
+enum DrawOp {
+    Rect(RectOp),
+    Line(PolylineOp),
+    Label(LabelOp),
 }
 
+/// One `<g id="...">` in SVG; a consecutive run of drawing operations in PDF.
+#[derive(Clone, Debug)]
+struct DrawGroup {
+    id: String,
+    ops: Vec<DrawOp>,
+}
+
+impl DrawGroup {
+    fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            ops: Vec::new(),
+        }
+    }
+
+    fn with(mut self, lines: Vec<PolylineOp>, labels: Vec<LabelOp>) -> Self {
+        self.ops.extend(lines.into_iter().map(DrawOp::Line));
+        self.ops.extend(labels.into_iter().map(DrawOp::Label));
+        self
+    }
+
+    fn with_rect(mut self, rect: RectOp) -> Self {
+        self.ops.push(DrawOp::Rect(rect));
+        self
+    }
+}
+
+/// Complete figure as groups in back-to-front paint order. Both backends walk this one list, so
+/// the SVG and PDF paint order cannot diverge.
 struct SpectrumDrawList {
     width: f64,
     height: f64,
-    background: Option<RectOp>,
-    header_labels: Vec<LabelOp>,
-    main_plot: PlotOps,
-    inset: Option<InsetDrawOps>,
+    groups: Vec<DrawGroup>,
 }
 
 fn validate_spec(spec: &SpectrumExportSpec) -> Result<(), RenderError> {
@@ -179,24 +301,51 @@ fn validate_spec(spec: &SpectrumExportSpec) -> Result<(), RenderError> {
             spec.intensity.len()
         )));
     }
-    if let Some(ref inset) = spec.zoom_inset {
-        if !inset.ppm_min.is_finite()
-            || !inset.ppm_max.is_finite()
-            || !(inset.ppm_max - inset.ppm_min).is_finite()
-            || inset.ppm_max <= inset.ppm_min
-        {
-            return Err(RenderError::Svg(format!(
-                "invalid zoom inset ppm range [{}, {}]",
-                inset.ppm_min, inset.ppm_max
-            )));
+    for inset in spec.zoom_inset.iter().chain(&spec.extra_insets) {
+        validate_inset(inset)?;
+    }
+    if spec.stack_mode != SpectrumStackExportMode::Single {
+        for (idx, trace) in spec.overlay_traces.iter().enumerate() {
+            validate_overlay(idx, trace)?;
         }
-        if let Some(bn) = inset.box_norm
-            && !bn.iter().all(|v| v.is_finite())
-        {
-            return Err(RenderError::Svg(format!(
-                "non-finite zoom inset box_norm {bn:?}"
-            )));
-        }
+    }
+    Ok(())
+}
+
+fn validate_inset(inset: &SpectrumInsetSpec) -> Result<(), RenderError> {
+    if !inset.ppm_min.is_finite()
+        || !inset.ppm_max.is_finite()
+        || !(inset.ppm_max - inset.ppm_min).is_finite()
+        || inset.ppm_max <= inset.ppm_min
+    {
+        return Err(RenderError::Svg(format!(
+            "invalid zoom inset ppm range [{}, {}]",
+            inset.ppm_min, inset.ppm_max
+        )));
+    }
+    if let Some(bn) = inset.box_norm
+        && !bn.iter().all(|v| v.is_finite())
+    {
+        return Err(RenderError::Svg(format!(
+            "non-finite zoom inset box_norm {bn:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_overlay(idx: usize, trace: &SpectrumOverlayExportTrace) -> Result<(), RenderError> {
+    if trace.ppm_axis.len() != trace.intensities.len() || trace.ppm_axis.len() < 2 {
+        return Err(RenderError::Svg(format!(
+            "overlay trace {idx}: ppm_axis ({}) and intensities ({}) must have identical length >= 2",
+            trace.ppm_axis.len(),
+            trace.intensities.len()
+        )));
+    }
+    if !trace.ppm_offset.is_finite() || !trace.y_scale.is_finite() {
+        return Err(RenderError::Svg(format!(
+            "overlay trace {idx}: non-finite ppm_offset {} or y_scale {}",
+            trace.ppm_offset, trace.y_scale
+        )));
     }
     Ok(())
 }
@@ -295,69 +444,126 @@ fn decimate_trace(pts: &[(f64, f64)], max_buckets: usize) -> Vec<(f64, f64)> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_trace_and_annotations(
-    out: &mut PlotOps,
-    window_pts: &[(f64, f64)],
-    ppm_min: f64,
-    ppm_max: f64,
+/// Drawing rectangle (pt) together with the reversed ppm window it displays.
+#[derive(Clone, Copy, Debug)]
+struct PlotFrame {
     left: f64,
     top: f64,
     w: f64,
     h: f64,
-    peaks: &[SpectrumPeakMark],
-    integrals: &[SpectrumIntegralMark],
+    ppm_min: f64,
+    ppm_max: f64,
+    /// Baseline position as a fraction of `h` from the top.
+    baseline_frac: f64,
+    /// Fraction of `h` kept free above the tallest signal for peak labels.
+    headroom_frac: f64,
     is_inset: bool,
-    bottom_pad_pt: f64,
-) {
-    let span = ppm_max - ppm_min;
-    let x_of = |ppm: f64| -> f64 { left + ((ppm_max - ppm) / span) * w };
+}
 
-    // Determine intensity scale robustly without overflow even near f64::MAX (e.g. 1e308).
-    let mut y_max = 0.0_f64;
-    let mut y_min = 0.0_f64;
-    for &(_, y) in window_pts {
-        y_max = y_max.max(y);
-        y_min = y_min.min(y);
+impl PlotFrame {
+    fn x_of(&self, ppm: f64) -> f64 {
+        self.left + ((self.ppm_max - ppm) / (self.ppm_max - self.ppm_min)) * self.w
     }
-    let y_abs_max = y_max.abs().max(y_min.abs());
-    let y_norm = if y_abs_max.is_finite() && y_abs_max > 1e-12 {
-        y_abs_max
-    } else {
-        1.0
-    };
-    let y_pos_norm = (y_max / y_norm).max(0.0);
-    let y_neg_norm = (-y_min / y_norm).max(0.0);
-    let denom_norm = y_pos_norm.max(y_neg_norm * 4.0).max(1e-12);
 
-    let baseline_frac = if is_inset { 0.84 } else { 0.83 };
-    let peak_headroom = if is_inset { 0.22 } else { 0.16 };
-    let y_base = top + h * baseline_frac;
-    let trace_h = h * (baseline_frac - peak_headroom).max(0.2);
-    let y_lo = (top + 2.0).min(top + h);
-    let y_hi = (top + h - 2.0).max(y_lo);
-    let y_of = |val: f64| -> f64 {
-        let scaled = (val / y_norm) * (trace_h / denom_norm);
-        (y_base - scaled).clamp(y_lo, y_hi)
-    };
+    fn y_base(&self) -> f64 {
+        self.top + self.h * self.baseline_frac
+    }
+}
 
-    // 1. Spectrum trace polyline (decimated cleanly to ~2 pts/pt).
-    let max_buckets = (w * 2.5).round().clamp(120.0, 2000.0) as usize;
+/// Maps intensities to page y coordinates inside one [`PlotFrame`].
+#[derive(Clone, Copy, Debug)]
+struct IntensityScale {
+    y_norm: f64,
+    pt_per_norm: f64,
+    y_scale: f64,
+    y_base: f64,
+    y_lo: f64,
+    y_hi: f64,
+}
+
+impl IntensityScale {
+    fn new(frame: &PlotFrame, window_pts: &[(f64, f64)], y_scale: f64) -> Self {
+        // Determine intensity scale robustly without overflow even near f64::MAX (e.g. 1e308).
+        let mut y_max = 0.0_f64;
+        let mut y_min = 0.0_f64;
+        for &(_, y) in window_pts {
+            y_max = y_max.max(y);
+            y_min = y_min.min(y);
+        }
+        let y_abs_max = y_max.abs().max(y_min.abs());
+        let y_norm = if y_abs_max.is_finite() && y_abs_max > 1e-12 {
+            y_abs_max
+        } else {
+            1.0
+        };
+        let y_pos_norm = (y_max / y_norm).max(0.0);
+        let y_neg_norm = (-y_min / y_norm).max(0.0);
+        let denom_norm = y_pos_norm.max(y_neg_norm * 4.0).max(1e-12);
+
+        let trace_h = frame.h * (frame.baseline_frac - frame.headroom_frac).max(0.2);
+        let y_lo = (frame.top + 2.0).min(frame.top + frame.h);
+        Self {
+            y_norm,
+            pt_per_norm: trace_h / denom_norm,
+            y_scale,
+            y_base: frame.y_base(),
+            y_lo,
+            y_hi: (frame.top + frame.h - 2.0).max(y_lo),
+        }
+    }
+
+    fn y_of(&self, val: f64) -> f64 {
+        let scaled = (val / self.y_norm) * self.pt_per_norm * self.y_scale;
+        (self.y_base - scaled).clamp(self.y_lo, self.y_hi)
+    }
+}
+
+/// Spectrum trace polyline (decimated cleanly to ~2 pts/pt).
+fn push_trace(
+    lines: &mut Vec<PolylineOp>,
+    frame: &PlotFrame,
+    scale: &IntensityScale,
+    window_pts: &[(f64, f64)],
+    color_rgba: u32,
+) {
+    let max_buckets = (frame.w * 2.5).round().clamp(120.0, 2000.0) as usize;
     let trace_pts = decimate_trace(window_pts, max_buckets);
     if trace_pts.len() >= 2 {
-        let mapped: Vec<(f64, f64)> = trace_pts
-            .iter()
-            .map(|&(p, y)| (x_of(p), y_of(y)))
-            .collect();
-        out.trace_lines.push(PolylineOp {
-            points: mapped,
-            stroke_rgba: COLOR_TRACE,
-            stroke_width_pt: if is_inset { 0.55 } else { 0.65 },
+        lines.push(PolylineOp {
+            points: trace_pts
+                .iter()
+                .map(|&(p, y)| (frame.x_of(p), scale.y_of(y)))
+                .collect(),
+            stroke_rgba: color_rgba,
+            stroke_width_pt: if frame.is_inset { 0.55 } else { 0.65 },
             dashed: false,
         });
     }
+}
 
-    // 2. Integral step curves + normalized H labels.
+/// Integral step curves with normalized H labels, then peak shift callouts.
+fn push_annotations(
+    out: &mut PlotOps,
+    frame: &PlotFrame,
+    scale: &IntensityScale,
+    window_pts: &[(f64, f64)],
+    peaks: &[SpectrumPeakMark],
+    integrals: &[SpectrumIntegralMark],
+) {
+    let PlotFrame {
+        left,
+        top,
+        w,
+        h,
+        ppm_min,
+        ppm_max,
+        is_inset,
+        ..
+    } = *frame;
+    let span = ppm_max - ppm_min;
+    let y_base = scale.y_base;
+
+    // 1. Integral step curves + normalized H labels.
     let int_step_h = (h * if is_inset { 0.14 } else { 0.16 }).clamp(4.0, 36.0).min(h * 0.5);
     let int_base_y = (y_base - h * 0.03).clamp(top + int_step_h, top + h);
     for integ in integrals {
@@ -377,8 +583,8 @@ fn draw_trace_and_annotations(
             .copied()
             .filter(|&(p, _)| p <= hi && p >= lo)
             .collect();
-        let x_left = x_of(hi.min(ppm_max));
-        let x_right = x_of(lo.max(ppm_min));
+        let x_left = frame.x_of(hi.min(ppm_max));
+        let x_right = frame.x_of(lo.max(ppm_min));
         let mut curve = Vec::new();
         if sub.len() >= 2 {
             // Normalize intensities by max finite positive value (fallback `y_norm`) and `dp` by
@@ -389,7 +595,7 @@ fn draw_trace_and_annotations(
             let int_norm = if sub_max.is_finite() && sub_max > 0.0 {
                 sub_max
             } else {
-                y_norm
+                scale.y_norm
             };
             let mut cum = Vec::with_capacity(sub.len());
             let mut acc = 0.0_f64;
@@ -412,7 +618,7 @@ fn draw_trace_and_annotations(
                     } else {
                         0.0
                     };
-                    curve.push((x_of(p), int_base_y - frac * int_step_h));
+                    curve.push((frame.x_of(p), int_base_y - frac * int_step_h));
                 }
             }
         } else {
@@ -443,7 +649,7 @@ fn draw_trace_and_annotations(
         });
     }
 
-    // 3. Peak shift callouts with greedy horizontal spacing.
+    // 2. Peak shift callouts with greedy horizontal spacing.
     let mut visible_peaks: Vec<(f64, f64, String)> = peaks
         .iter()
         .filter(|pk| {
@@ -457,7 +663,7 @@ fn draw_trace_and_annotations(
                 .label
                 .clone()
                 .unwrap_or_else(|| format!("{:.2}", pk.ppm));
-            (x_of(pk.ppm), y_of(pk.intensity), text)
+            (frame.x_of(pk.ppm), scale.y_of(pk.intensity), text)
         })
         .collect();
     visible_peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -499,9 +705,20 @@ fn draw_trace_and_annotations(
             color_rgba: COLOR_PEAK,
         });
     }
+}
 
-    // 4. Reversed ppm bottom axis with major & minor ticks.
-    let axis_y = top + h;
+/// Reversed ppm bottom axis with major & minor ticks.
+fn push_ppm_axis(out: &mut PlotOps, frame: &PlotFrame, bottom_pad_pt: f64) {
+    let PlotFrame {
+        left,
+        w,
+        ppm_min,
+        ppm_max,
+        is_inset,
+        ..
+    } = *frame;
+    let span = ppm_max - ppm_min;
+    let axis_y = frame.top + frame.h;
     out.axes_lines.push(PolylineOp {
         points: vec![(left, axis_y), (left + w, axis_y)],
         stroke_rgba: COLOR_AXIS,
@@ -524,7 +741,7 @@ fn draw_trace_and_annotations(
             if ppm < ppm_min - span * 1e-9 || ppm > ppm_max + span * 1e-9 {
                 continue;
             }
-            let tx = x_of(ppm);
+            let tx = frame.x_of(ppm);
             let is_major = (k_f.round() as i64).rem_euclid(5) == 0;
             let tlen = if is_major { major_len } else { minor_len };
             out.axes_lines.push(PolylineOp {
@@ -552,6 +769,655 @@ fn draw_trace_and_annotations(
     }
 }
 
+/// An overlay trace reduced to its labelled, ppm-shifted points inside the plotted window.
+struct WindowedOverlay {
+    label: String,
+    color_rgba: u32,
+    y_scale: f64,
+    pts: Vec<(f64, f64)>,
+}
+
+/// Overlay traces that are drawn under the current mode, clipped to `[ppm_min, ppm_max]`.
+fn visible_overlays(spec: &SpectrumExportSpec, ppm_min: f64, ppm_max: f64) -> Vec<WindowedOverlay> {
+    if spec.stack_mode == SpectrumStackExportMode::Single {
+        return Vec::new();
+    }
+    spec.overlay_traces
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.color_rgba & 0xFF != 0)
+        .map(|(idx, t)| {
+            let shifted: Vec<f64> = t.ppm_axis.iter().map(|p| p + t.ppm_offset).collect();
+            WindowedOverlay {
+                label: non_blank_line(&t.label).unwrap_or_else(|| format!("Trace {}", idx + 1)),
+                color_rgba: t.color_rgba,
+                y_scale: t.y_scale,
+                pts: collect_window_points(&shifted, &t.intensities, ppm_min, ppm_max),
+            }
+        })
+        .collect()
+}
+
+/// Collapses whitespace runs (including line breaks) to single spaces; `None` when blank.
+fn non_blank_line(text: &str) -> Option<String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then_some(line)
+}
+
+fn text_width(shaper: &mut TextShaper, text: &str, size_pt: f64) -> f64 {
+    let ext = shaper
+        .shape(&RichText::plain(text), &RichTextStyle::arimo(size_pt))
+        .extent();
+    if ext.is_empty() {
+        0.0
+    } else {
+        ext.max_x - ext.min_x
+    }
+}
+
+/// Shortens `text` with an ellipsis until it fits `max_w`; returns it with its shaped width.
+fn fit_text(shaper: &mut TextShaper, text: &str, size_pt: f64, max_w: f64) -> (String, f64) {
+    const MAX_CHARS: usize = 120;
+    let mut chars: Vec<char> = text.chars().take(MAX_CHARS + 1).collect();
+    let mut out = text.to_owned();
+    if chars.len() > MAX_CHARS {
+        chars.pop();
+        out = format!("{}\u{2026}", chars.iter().collect::<String>());
+    }
+    let mut width = text_width(shaper, &out, size_pt);
+    while width > max_w && chars.len() > 1 {
+        chars.pop();
+        out = format!("{}\u{2026}", chars.iter().collect::<String>().trim_end());
+        width = text_width(shaper, &out, size_pt);
+    }
+    (out, width)
+}
+
+/// Nudges sorted, centered labels of the given widths apart while staying inside `[lo, hi]`.
+/// Labels that cannot fit side by side are compressed evenly rather than dropped.
+fn spread_centered(xs: &mut [f64], widths: &[f64], gap: f64, lo: f64, hi: f64) {
+    let n = xs.len();
+    if n == 0 {
+        return;
+    }
+    let total: f64 = widths.iter().sum::<f64>() + gap * (n - 1) as f64;
+    let squeeze = ((hi - lo) / total.max(1e-9)).min(1.0);
+    let pitch = |i: usize| (0.5 * (widths[i - 1] + widths[i]) + gap) * squeeze;
+    xs[0] = xs[0].max(lo + 0.5 * widths[0] * squeeze);
+    for i in 1..n {
+        xs[i] = xs[i].max(xs[i - 1] + pitch(i));
+    }
+    xs[n - 1] = xs[n - 1].min(hi - 0.5 * widths[n - 1] * squeeze);
+    for i in (1..n).rev() {
+        xs[i - 1] = xs[i - 1].min(xs[i] - pitch(i));
+    }
+}
+
+/// Impurity marks inside the frame's window as `(x, label)`, sorted left to right.
+fn visible_impurities(marks: &[SpectrumImpurityMark], frame: &PlotFrame) -> Vec<(f64, String)> {
+    let mut visible: Vec<(f64, String)> = marks
+        .iter()
+        .filter(|m| m.ppm.is_finite() && m.ppm >= frame.ppm_min && m.ppm <= frame.ppm_max)
+        .map(|m| {
+            let label = non_blank_line(&m.label).unwrap_or_else(|| format!("{:.2}", m.ppm));
+            (frame.x_of(m.ppm), label)
+        })
+        .collect();
+    visible.sort_by(|a, b| a.0.total_cmp(&b.0));
+    visible
+}
+
+fn ghost_tick(points: Vec<(f64, f64)>) -> PolylineOp {
+    PolylineOp {
+        points,
+        stroke_rgba: COLOR_IMPURITY_TICK,
+        stroke_width_pt: 0.4,
+        dashed: true,
+    }
+}
+
+/// Dashed ghost ticks from `y_top` down to tags that sit directly above the ppm axis.
+fn tagged_impurities(
+    shaper: &mut TextShaper,
+    marks: &[SpectrumImpurityMark],
+    frame: &PlotFrame,
+    y_top: f64,
+) -> (Vec<PolylineOp>, Vec<LabelOp>) {
+    const TAG_SIZE: f64 = 5.5;
+    let mut visible = visible_impurities(marks, frame);
+    let mut widths = Vec::with_capacity(visible.len());
+    for (_, label) in &mut visible {
+        let (fitted, width) = fit_text(shaper, label, TAG_SIZE, frame.w * 0.3);
+        *label = fitted;
+        widths.push(width);
+    }
+    let mut tag_x: Vec<f64> = visible.iter().map(|v| v.0).collect();
+    spread_centered(&mut tag_x, &widths, 3.0, frame.left, frame.left + frame.w);
+
+    let tag_y = frame.top + frame.h - 2.5;
+    let tag_top = tag_y - TAG_SIZE;
+    let elbow = (tag_top - 4.0).max(y_top);
+    let mut ticks = Vec::with_capacity(visible.len());
+    let mut tags = Vec::with_capacity(visible.len());
+    for ((x, text), lx) in visible.into_iter().zip(tag_x) {
+        ticks.push(ghost_tick(vec![(x, y_top), (x, elbow), (lx, tag_top)]));
+        tags.push(LabelOp {
+            x: lx,
+            y: tag_y,
+            text,
+            size_pt: TAG_SIZE,
+            bold: false,
+            align: TextAlign::Center,
+            color_rgba: COLOR_IMPURITY_TAG,
+        });
+    }
+    (ticks, tags)
+}
+
+/// Upper-right color legend for the `Overlay` mode.
+struct Legend {
+    frame: RectOp,
+    swatches: Vec<PolylineOp>,
+    labels: Vec<LabelOp>,
+}
+
+fn build_legend(shaper: &mut TextShaper, entries: &[(String, u32)], plot: &PlotFrame) -> Legend {
+    const SIZE: f64 = 6.5;
+    const ROW_H: f64 = 9.0;
+    const PAD: f64 = 4.0;
+    const SWATCH_W: f64 = 11.0;
+    const SWATCH_GAP: f64 = 4.0;
+
+    let max_rows = (((plot.h * 0.45 - 2.0 * PAD) / ROW_H).floor().max(2.0)) as usize;
+    let mut rows: Vec<(String, Option<u32>)> = entries
+        .iter()
+        .map(|(label, color)| (label.clone(), Some(*color)))
+        .collect();
+    if rows.len() > max_rows {
+        let hidden = rows.len() - (max_rows - 1);
+        rows.truncate(max_rows - 1);
+        rows.push((format!("+{hidden} more"), None));
+    }
+
+    let max_text_w = (plot.w * 0.44 - 2.0 * PAD - SWATCH_W - SWATCH_GAP).max(8.0);
+    let mut text_w = 0.0_f64;
+    for (label, _) in &mut rows {
+        let (fitted, width) = fit_text(shaper, label, SIZE, max_text_w);
+        *label = fitted;
+        text_w = text_w.max(width);
+    }
+
+    let w = 2.0 * PAD + SWATCH_W + SWATCH_GAP + text_w;
+    let h = 2.0 * PAD + ROW_H * rows.len() as f64;
+    let x = plot.left + plot.w - w - 2.0;
+    let y = plot.top + 2.0;
+    let mut swatches = Vec::new();
+    let mut labels = Vec::new();
+    for (i, (text, color)) in rows.into_iter().enumerate() {
+        let mid_y = y + PAD + ROW_H * (i as f64 + 0.5);
+        if let Some(stroke_rgba) = color {
+            swatches.push(PolylineOp {
+                points: vec![(x + PAD, mid_y), (x + PAD + SWATCH_W, mid_y)],
+                stroke_rgba,
+                stroke_width_pt: 1.2,
+                dashed: false,
+            });
+        }
+        labels.push(LabelOp {
+            x: x + PAD + SWATCH_W + SWATCH_GAP,
+            y: mid_y + SIZE * 0.36,
+            text,
+            size_pt: SIZE,
+            bold: false,
+            align: TextAlign::Left,
+            color_rgba: COLOR_AXIS,
+        });
+    }
+    Legend {
+        frame: RectOp {
+            x,
+            y,
+            w,
+            h,
+            fill_rgba: Some(COLOR_INSET_BG),
+            stroke_rgba: Some(COLOR_CONNECTOR),
+            stroke_width_pt: 0.4,
+        },
+        swatches,
+        labels,
+    }
+}
+
+/// `true` when any trace segment or peak callout reaches into `r`.
+fn artwork_enters_rect(plot: &PlotOps, overlay_lines: &[PolylineOp], r: &RectOp) -> bool {
+    let (x0, y0, x1, y1) = (r.x - 1.5, r.y - 1.5, r.x + r.w + 1.5, r.y + r.h + 1.5);
+    let hits = |ax: f64, ay: f64, bx: f64, by: f64| {
+        ax.min(bx) <= x1 && ax.max(bx) >= x0 && ay.min(by) <= y1 && ay.max(by) >= y0
+    };
+    let line_hits = plot
+        .trace_lines
+        .iter()
+        .chain(&plot.peak_lines)
+        .chain(overlay_lines)
+        .any(|l| {
+            l.points
+                .windows(2)
+                .any(|s| hits(s[0].0, s[0].1, s[1].0, s[1].1))
+        });
+    line_hits
+        || plot.peak_labels.iter().any(|l| {
+            let half_w = 0.28 * l.size_pt * l.text.chars().count() as f64;
+            hits(l.x - half_w, l.y - l.size_pt, l.x + half_w, l.y)
+        })
+}
+
+/// Everything drawn for the main plot, before it is split into paint-ordered groups.
+struct MainPlot {
+    ops: PlotOps,
+    overlay_lines: Vec<PolylineOp>,
+    lane_ops: DrawGroup,
+    legend: Option<Legend>,
+    impurities: (Vec<PolylineOp>, Vec<LabelOp>),
+    /// Baseline of the primary spectrum, where inset callouts start.
+    primary_base_y: f64,
+}
+
+fn primary_label(spec: &SpectrumExportSpec) -> String {
+    non_blank_line(&spec.title)
+        .or_else(|| non_blank_line(&format!("{} NMR", spec.nucleus)))
+        .unwrap_or_default()
+}
+
+fn build_main_plot(spec: &SpectrumExportSpec, full: &PlotFrame, bottom_pad: f64) -> MainPlot {
+    let main_pts =
+        collect_window_points(&spec.ppm_axis, &spec.intensity, spec.ppm_min, spec.ppm_max);
+    let overlays = visible_overlays(spec, spec.ppm_min, spec.ppm_max);
+    let has_impurities = spec
+        .impurity_marks
+        .iter()
+        .any(|m| m.ppm.is_finite() && m.ppm >= spec.ppm_min && m.ppm <= spec.ppm_max);
+    // Fonts are only needed for the figure elements whose size depends on the text.
+    let mut shaper = (has_impurities || !overlays.is_empty()).then(TextShaper::new);
+
+    let mut plot = if spec.stack_mode == SpectrumStackExportMode::Stacked && !overlays.is_empty() {
+        let shaper = shaper.get_or_insert_with(TextShaper::new);
+        build_stacked_lanes(shaper, spec, full, &main_pts, &overlays, has_impurities)
+    } else {
+        let draw = |frame: &PlotFrame| {
+            let mut ops = PlotOps::default();
+            let mut overlay_lines = Vec::new();
+            for o in &overlays {
+                let scale = IntensityScale::new(frame, &o.pts, o.y_scale);
+                push_trace(&mut overlay_lines, frame, &scale, &o.pts, o.color_rgba);
+            }
+            let scale = IntensityScale::new(frame, &main_pts, 1.0);
+            push_trace(&mut ops.trace_lines, frame, &scale, &main_pts, COLOR_TRACE);
+            push_annotations(&mut ops, frame, &scale, &main_pts, &spec.peaks, &spec.integrals);
+            (ops, overlay_lines)
+        };
+        let mut frame = *full;
+        let (mut ops, mut overlay_lines) = draw(&frame);
+        let mut legend = None;
+        if !overlays.is_empty() {
+            let shaper = shaper.get_or_insert_with(TextShaper::new);
+            let mut entries = vec![(primary_label(spec), COLOR_TRACE)];
+            entries.extend(overlays.iter().map(|o| (o.label.clone(), o.color_rgba)));
+            let lg = build_legend(shaper, &entries, full);
+            // Lower the traces below the legend only when it would otherwise hide signal, and
+            // never by more than half the plot height.
+            let lowered = lg.frame.h + 3.0;
+            if artwork_enters_rect(&ops, &overlay_lines, &lg.frame) && lowered <= full.h * 0.5 {
+                frame.top += lowered;
+                frame.h -= lowered;
+                (ops, overlay_lines) = draw(&frame);
+            }
+            legend = Some(lg);
+        }
+        MainPlot {
+            ops,
+            overlay_lines,
+            lane_ops: DrawGroup::new("nmr-lane-labels"),
+            legend,
+            impurities: (Vec::new(), Vec::new()),
+            primary_base_y: frame.y_base(),
+        }
+    };
+
+    push_ppm_axis(&mut plot.ops, full, bottom_pad);
+    if has_impurities {
+        let y_top = if spec.stack_mode == SpectrumStackExportMode::Stacked && !overlays.is_empty() {
+            full.top
+        } else {
+            plot.primary_base_y - full.h * 0.2
+        };
+        let shaper = shaper.get_or_insert_with(TextShaper::new);
+        plot.impurities = tagged_impurities(shaper, &spec.impurity_marks, full, y_top);
+    }
+    plot
+}
+
+/// Evenly spaced lanes: the primary spectrum at the bottom, overlay traces stacked upwards. Each
+/// lane keeps a strip at its top for the right-aligned label, so labels never cover signal.
+fn build_stacked_lanes(
+    shaper: &mut TextShaper,
+    spec: &SpectrumExportSpec,
+    full: &PlotFrame,
+    main_pts: &[(f64, f64)],
+    overlays: &[WindowedOverlay],
+    has_impurities: bool,
+) -> MainPlot {
+    let tag_strip = if has_impurities { (full.h * 0.2).min(9.5) } else { 0.0 };
+    let lane_count = overlays.len() + 1;
+    let lane_h = (full.h - tag_strip) / lane_count as f64;
+    let label_strip = (lane_h * 0.3).min(9.0);
+    let label_size = (label_strip * 0.76).max(0.5);
+
+    // Deepest and highest excursion of a trace from its baseline.
+    let extent = |pts: &[(f64, f64)], y_scale: f64| {
+        let (lo, hi) = pts
+            .iter()
+            .fold((0.0_f64, 0.0_f64), |(lo, hi), &(_, y)| (lo.min(y), hi.max(y)));
+        if y_scale < 0.0 { (hi, -lo) } else { (-lo, hi) }
+    };
+    // All lanes leave the same room below the baseline, which spaces the baselines evenly. Only
+    // mostly negative traces get a centered baseline of their own.
+    let dips = |(down, up): (f64, f64)| down > up * 0.03 && down <= up;
+    let needs_room_below = !spec.integrals.is_empty()
+        || dips(extent(main_pts, 1.0))
+        || overlays.iter().any(|o| dips(extent(&o.pts, o.y_scale)));
+
+    let lane_top = |lane: usize| full.top + (lane_count - 1 - lane) as f64 * lane_h;
+    let lane_frame = |lane: usize, pts: &[(f64, f64)], y_scale: f64, annotated: bool| {
+        let h = lane_h - label_strip;
+        let (down, up) = extent(pts, y_scale);
+        let has_peaks = annotated && !spec.peaks.is_empty();
+        PlotFrame {
+            top: lane_top(lane) + label_strip,
+            h,
+            baseline_frac: if down > up {
+                0.45
+            } else if needs_room_below {
+                0.78
+            } else {
+                0.94
+            },
+            headroom_frac: if has_peaks {
+                (18.0 / h).clamp(0.16, 0.45)
+            } else {
+                0.04
+            },
+            ..*full
+        }
+    };
+
+    let mut lane_ops = DrawGroup::new("nmr-lane-labels");
+    let mut label_lane = |shaper: &mut TextShaper, lane: usize, text: &str, color: u32| {
+        let right = full.left + full.w - 2.0;
+        let y = lane_top(lane) + label_strip * 0.84;
+        let (text, width) = fit_text(shaper, text, label_size, full.w * 0.6);
+        let swatch_y = y - label_size * 0.36;
+        lane_ops.ops.push(DrawOp::Line(PolylineOp {
+            points: vec![
+                (right - width - 13.0, swatch_y),
+                (right - width - 4.0, swatch_y),
+            ],
+            stroke_rgba: color,
+            stroke_width_pt: 1.2,
+            dashed: false,
+        }));
+        lane_ops.ops.push(DrawOp::Label(LabelOp {
+            x: right,
+            y,
+            text,
+            size_pt: label_size,
+            bold: false,
+            align: TextAlign::Right,
+            color_rgba: COLOR_AXIS,
+        }));
+    };
+
+    let mut ops = PlotOps::default();
+    let primary = lane_frame(0, main_pts, 1.0, true);
+    let scale = IntensityScale::new(&primary, main_pts, 1.0);
+    push_trace(&mut ops.trace_lines, &primary, &scale, main_pts, COLOR_TRACE);
+    push_annotations(&mut ops, &primary, &scale, main_pts, &spec.peaks, &spec.integrals);
+    label_lane(shaper, 0, &primary_label(spec), COLOR_TRACE);
+
+    let mut overlay_lines = Vec::new();
+    for (i, o) in overlays.iter().enumerate() {
+        let frame = lane_frame(i + 1, &o.pts, o.y_scale, false);
+        let scale = IntensityScale::new(&frame, &o.pts, o.y_scale);
+        push_trace(&mut overlay_lines, &frame, &scale, &o.pts, o.color_rgba);
+        label_lane(shaper, i + 1, &o.label, o.color_rgba);
+    }
+
+    MainPlot {
+        ops,
+        overlay_lines,
+        lane_ops,
+        legend: None,
+        impurities: (Vec::new(), Vec::new()),
+        primary_base_y: primary.y_base(),
+    }
+}
+
+/// Page rectangle of an inset whose normalized box is `[x, y, width, height]`.
+fn inset_rect(full: &PlotFrame, [nx, ny, nw, nh]: [f64; 4]) -> RectOp {
+    let ix = full.left + nx.clamp(0.0, 0.8) * full.w;
+    let iy = full.top + ny.clamp(0.0, 0.8) * full.h;
+    RectOp {
+        x: ix,
+        y: iy,
+        w: (nw.clamp(0.15, 0.92) * full.w).min(full.left + full.w - ix),
+        h: (nh.clamp(0.15, 0.85) * full.h).min(full.top + full.h - iy),
+        fill_rgba: Some(COLOR_INSET_BG),
+        stroke_rgba: Some(COLOR_INSET_BORDER),
+        stroke_width_pt: 0.6,
+    }
+}
+
+/// Page x-range of the source region of `inset`; `None` if it lies outside the main window.
+fn inset_source_span(full: &PlotFrame, inset: &SpectrumInsetSpec) -> Option<(f64, f64)> {
+    (inset.ppm_max >= full.ppm_min && inset.ppm_min <= full.ppm_max).then(|| {
+        (
+            full.x_of(inset.ppm_max.clamp(full.ppm_min, full.ppm_max)),
+            full.x_of(inset.ppm_min.clamp(full.ppm_min, full.ppm_max)),
+        )
+    })
+}
+
+fn dashed_connector(from: (f64, f64), to: (f64, f64)) -> PolylineOp {
+    PolylineOp {
+        points: vec![from, to],
+        stroke_rgba: COLOR_CONNECTOR,
+        stroke_width_pt: 0.5,
+        dashed: true,
+    }
+}
+
+/// Callout of an extra inset: a bracket under the source region joined to the box corners.
+fn callout_bracket(full: &PlotFrame, inset: &SpectrumInsetSpec, rect: &RectOp, base_y: f64) -> Vec<PolylineOp> {
+    let Some((zx_l, zx_r)) = inset_source_span(full, inset) else {
+        return Vec::new();
+    };
+    let (y0, y1) = (base_y + 1.0, base_y + 3.5);
+    // Join the box edge that faces the bracket.
+    let box_y = if rect.y > y1 { rect.y } else { rect.y + rect.h };
+    vec![
+        dashed_connector((zx_l, y0), (rect.x, box_y)),
+        dashed_connector((zx_r, y0), (rect.x + rect.w, box_y)),
+        PolylineOp {
+            points: vec![(zx_l, y0), (zx_l, y1), (zx_r, y1), (zx_r, y0)],
+            stroke_rgba: COLOR_INSET_BORDER,
+            stroke_width_pt: 0.6,
+            dashed: false,
+        },
+    ]
+}
+
+/// Opaque inset box with title, reversed mini-axis, traces, and annotations.
+fn inset_group(
+    mut group: DrawGroup,
+    spec: &SpectrumExportSpec,
+    inset_spec: &SpectrumInsetSpec,
+    rect: RectOp,
+) -> DrawGroup {
+    let RectOp {
+        x: ix,
+        y: iy,
+        w: iw,
+        h: ih,
+        ..
+    } = rect;
+    let inner_pad_x = (iw * 0.08).clamp(2.0, 6.0);
+    let inner_pad_top = (ih * 0.16).clamp(3.0, 12.0);
+    let inner_pad_bot = (ih * 0.22).clamp(4.0, 14.0);
+
+    let title = inset_spec
+        .title
+        .as_ref()
+        .filter(|t| !t.trim().is_empty() && inner_pad_top >= 8.0)
+        .map(|t| LabelOp {
+            x: ix + 4.0,
+            y: iy + 9.0,
+            text: t.clone(),
+            size_pt: 6.5,
+            bold: true,
+            align: TextAlign::Left,
+            color_rgba: COLOR_AXIS,
+        });
+
+    let frame = PlotFrame {
+        left: ix + inner_pad_x,
+        top: iy + inner_pad_top,
+        w: (iw - 2.0 * inner_pad_x).max(1.0),
+        h: (ih - inner_pad_top - inner_pad_bot).max(1.0),
+        ppm_min: inset_spec.ppm_min,
+        ppm_max: inset_spec.ppm_max,
+        baseline_frac: 0.84,
+        headroom_frac: 0.22,
+        is_inset: true,
+    };
+    let pts = collect_window_points(
+        &spec.ppm_axis,
+        &spec.intensity,
+        inset_spec.ppm_min,
+        inset_spec.ppm_max,
+    );
+    let mut plot = PlotOps::default();
+    if spec.stack_mode == SpectrumStackExportMode::Overlay {
+        for o in visible_overlays(spec, inset_spec.ppm_min, inset_spec.ppm_max) {
+            let scale = IntensityScale::new(&frame, &o.pts, o.y_scale);
+            push_trace(&mut plot.trace_lines, &frame, &scale, &o.pts, o.color_rgba);
+        }
+    }
+    let scale = IntensityScale::new(&frame, &pts, 1.0);
+    push_trace(&mut plot.trace_lines, &frame, &scale, &pts, COLOR_TRACE);
+    push_annotations(&mut plot, &frame, &scale, &pts, &spec.peaks, &spec.integrals);
+    push_ppm_axis(&mut plot, &frame, inner_pad_bot);
+
+    group = group
+        .with_rect(rect)
+        .with(Vec::new(), title.into_iter().collect())
+        .with(plot.axes_lines, plot.axes_labels);
+    // Ticks only: the tag row of an inset is occupied by its integral labels, and the same marks
+    // are tagged on the main axis.
+    let tick_top = frame.y_base() - frame.h * 0.2;
+    let ghost_ticks = visible_impurities(&spec.impurity_marks, &frame)
+        .into_iter()
+        .map(|(x, _)| ghost_tick(vec![(x, tick_top), (x, frame.top + frame.h)]))
+        .collect();
+    group = group.with(ghost_ticks, Vec::new());
+    group
+        .with(plot.trace_lines, Vec::new())
+        .with(plot.integral_lines, plot.integral_labels)
+        .with(plot.peak_lines, plot.peak_labels)
+}
+
+/// Boxes `[x0, y0, x1, y1]` of everything in the main plot that an inset should not hide: signal
+/// (but not flat baseline, which stacked lanes have everywhere), peak labels, and lane labels.
+fn artwork_boxes(main: &MainPlot) -> Vec<[f64; 4]> {
+    const FLAT_PT: f64 = 1.5;
+    let mut boxes = Vec::new();
+    for line in main.ops.trace_lines.iter().chain(&main.overlay_lines) {
+        let mut ys: Vec<f64> = line.points.iter().map(|p| p.1).collect();
+        ys.sort_by(f64::total_cmp);
+        let Some(&baseline) = ys.get(ys.len() / 2) else {
+            continue;
+        };
+        boxes.extend(line.points.windows(2).filter_map(|s| {
+            let ((ax, ay), (bx, by)) = (s[0], s[1]);
+            let is_signal = (ay - baseline).abs().max((by - baseline).abs()) > FLAT_PT;
+            is_signal.then(|| [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)])
+        }));
+    }
+    let lane_labels = main.lane_ops.ops.iter().filter_map(|op| match op {
+        DrawOp::Label(l) => Some(l),
+        _ => None,
+    });
+    for l in main.ops.peak_labels.iter().chain(lane_labels) {
+        let w = 0.56 * l.size_pt * l.text.chars().count() as f64;
+        let x0 = match l.align {
+            TextAlign::Left => l.x,
+            TextAlign::Center => l.x - 0.5 * w,
+            // Lane labels are preceded by their color swatch.
+            TextAlign::Right => l.x - w - 13.0,
+        };
+        boxes.push([x0, l.y - l.size_pt, l.x.max(x0 + w), l.y]);
+    }
+    boxes
+}
+
+/// Normalized box for an inset without an explicit placement. It never overlaps the already `taken`
+/// rectangles, hides as little `artwork` as possible, and otherwise trades a large box against one
+/// close to page x `near_x`.
+fn free_inset_box(
+    full: &PlotFrame,
+    taken: &[RectOp],
+    artwork: &[[f64; 4]],
+    near_x: f64,
+) -> [f64; 4] {
+    const GAP: f64 = 3.0;
+    const FALLBACK: [f64; 4] = [0.54, 0.50, 0.42, 0.30];
+    const WIDTHS: [f64; 4] = [0.42, 0.32, 0.24, 0.18];
+    // Top edge and height.
+    const ROWS: [(f64, f64); 5] =
+        [(0.04, 0.44), (0.04, 0.30), (0.20, 0.30), (0.35, 0.30), (0.50, 0.30)];
+    let is_free = |r: &RectOp| {
+        taken.iter().all(|t| {
+            r.x >= t.x + t.w + GAP
+                || t.x >= r.x + r.w + GAP
+                || r.y >= t.y + t.h + GAP
+                || t.y >= r.y + r.h + GAP
+        })
+    };
+    let hidden = |r: &RectOp| {
+        let (x0, y0, x1, y1) = (r.x - 1.5, r.y - 1.5, r.x + r.w + 1.5, r.y + r.h + 1.5);
+        artwork.iter().filter(|a| a[0] < x1 && a[2] > x0 && a[1] < y1 && a[3] > y0).count()
+    };
+    let mut best: Option<(usize, f64, [f64; 4])> = None;
+    for (ny, nh) in ROWS {
+        for nw in WIDTHS {
+            let steps = ((0.92 - nw) / 0.02_f64).round() as usize;
+            for i in 0..=steps {
+                let candidate = [0.04 + 0.02 * i as f64, ny, nw, nh];
+                let rect = inset_rect(full, candidate);
+                if !is_free(&rect) {
+                    continue;
+                }
+                let distance = (rect.x + 0.5 * rect.w - near_x).abs() / full.w;
+                let cost =
+                    distance + 0.6 * (0.42 - nw) + 0.5 * (0.44 - nh) + 0.1 * (ny - 0.04);
+                let hides = hidden(&rect);
+                if best.is_none_or(|(n, c, _)| hides < n || (hides == n && cost < c)) {
+                    best = Some((hides, cost, candidate));
+                }
+            }
+        }
+    }
+    best.map_or(FALLBACK, |(_, _, candidate)| candidate)
+}
+
 fn build_draw_list(spec: &SpectrumExportSpec) -> Result<SpectrumDrawList, RenderError> {
     validate_spec(spec)?;
 
@@ -561,20 +1427,33 @@ fn build_draw_list(spec: &SpectrumExportSpec) -> Result<SpectrumDrawList, Render
     let margin_right = 18.0;
     let margin_top = 24.0;
     let margin_bottom = 30.0;
-    let plot_w = w - margin_left - margin_right;
-    let plot_h = h - margin_top - margin_bottom;
+    let full = PlotFrame {
+        left: margin_left,
+        top: margin_top,
+        w: w - margin_left - margin_right,
+        h: h - margin_top - margin_bottom,
+        ppm_min: spec.ppm_min,
+        ppm_max: spec.ppm_max,
+        baseline_frac: 0.83,
+        headroom_frac: 0.16,
+        is_inset: false,
+    };
 
-    let background = (!spec.transparent_bg).then_some(RectOp {
-        x: 0.0,
-        y: 0.0,
-        w,
-        h,
-        fill_rgba: Some(0xFFFF_FFFF),
-        stroke_rgba: None,
-        stroke_width_pt: 0.0,
-    });
+    // 1. Canvas background rect first.
+    let mut frames = DrawGroup::new("nmr-frames");
+    if !spec.transparent_bg {
+        frames = frames.with_rect(RectOp {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            fill_rgba: Some(0xFFFF_FFFF),
+            stroke_rgba: None,
+            stroke_width_pt: 0.0,
+        });
+    }
 
-    // Header title + acquisition subtitle.
+    // 2. Header title + acquisition subtitle.
     let mut header_labels = Vec::new();
     if !spec.title.trim().is_empty() {
         header_labels.push(LabelOp {
@@ -604,28 +1483,11 @@ fn build_draw_list(spec: &SpectrumExportSpec) -> Result<SpectrumDrawList, Render
         color_rgba: COLOR_MUTED,
     });
 
-    // Main spectrum plot.
-    let mut main_plot = PlotOps::default();
-    let main_pts =
-        collect_window_points(&spec.ppm_axis, &spec.intensity, spec.ppm_min, spec.ppm_max);
-    draw_trace_and_annotations(
-        &mut main_plot,
-        &main_pts,
-        spec.ppm_min,
-        spec.ppm_max,
-        margin_left,
-        margin_top,
-        plot_w,
-        plot_h,
-        &spec.peaks,
-        &spec.integrals,
-        false,
-        margin_bottom,
-    );
-
-    // Bottom axis title.
-    main_plot.axes_labels.push(LabelOp {
-        x: margin_left + 0.5 * plot_w,
+    // 3. Main plot: axes -> ghost ticks -> overlays -> trace -> integrals -> peaks -> labels.
+    let mut main = build_main_plot(spec, &full, margin_bottom);
+    let artwork = artwork_boxes(&main);
+    main.ops.axes_labels.push(LabelOp {
+        x: margin_left + 0.5 * full.w,
         y: h - 5.5,
         text: "Chemical Shift (ppm)".to_owned(),
         size_pt: 8.0,
@@ -633,105 +1495,86 @@ fn build_draw_list(spec: &SpectrumExportSpec) -> Result<SpectrumDrawList, Render
         align: TextAlign::Center,
         color_rgba: COLOR_AXIS,
     });
-
-    // Optional zoomed region inset box (painted strictly last over main plot).
-    let inset = spec.zoom_inset.as_ref().map(|inset_spec| {
-        let [nx, ny, nw, nh] = inset_spec.box_norm.unwrap_or([0.04, 0.04, 0.42, 0.44]);
-        let ix = margin_left + nx.clamp(0.0, 0.8) * plot_w;
-        let iy = margin_top + ny.clamp(0.0, 0.8) * plot_h;
-        let iw = (nw.clamp(0.15, 0.92) * plot_w).min(margin_left + plot_w - ix);
-        let ih = (nh.clamp(0.15, 0.85) * plot_h).min(margin_top + plot_h - iy);
-
-        // Omit connectors if the inset window is disjoint from `[ppm_min, ppm_max]`.
-        let mut connectors = Vec::new();
-        let overlaps_main =
-            inset_spec.ppm_max >= spec.ppm_min && inset_spec.ppm_min <= spec.ppm_max;
-        if overlaps_main {
-            let main_x_of = |ppm: f64| {
-                margin_left + ((spec.ppm_max - ppm) / (spec.ppm_max - spec.ppm_min)) * plot_w
-            };
-            let zx_l = main_x_of(inset_spec.ppm_max.clamp(spec.ppm_min, spec.ppm_max));
-            let zx_r = main_x_of(inset_spec.ppm_min.clamp(spec.ppm_min, spec.ppm_max));
-            let main_base_y = margin_top + plot_h * 0.83;
-            connectors.push(PolylineOp {
-                points: vec![(zx_l, main_base_y), (ix, iy + ih)],
-                stroke_rgba: COLOR_CONNECTOR,
-                stroke_width_pt: 0.5,
-                dashed: true,
-            });
-            connectors.push(PolylineOp {
-                points: vec![(zx_r, main_base_y), (ix + iw, iy + ih)],
-                stroke_rgba: COLOR_CONNECTOR,
-                stroke_width_pt: 0.5,
-                dashed: true,
-            });
-        }
-
-        let frame = RectOp {
-            x: ix,
-            y: iy,
-            w: iw,
-            h: ih,
-            fill_rgba: Some(COLOR_INSET_BG),
-            stroke_rgba: Some(COLOR_INSET_BORDER),
-            stroke_width_pt: 0.6,
-        };
-
-        let inner_pad_x = (iw * 0.08).clamp(2.0, 6.0);
-        let inner_pad_top = (ih * 0.16).clamp(3.0, 12.0);
-        let inner_pad_bot = (ih * 0.22).clamp(4.0, 14.0);
-
-        let title = inset_spec
-            .title
-            .as_ref()
-            .filter(|t| !t.trim().is_empty() && inner_pad_top >= 8.0)
-            .map(|t| LabelOp {
-                x: ix + 4.0,
-                y: iy + 9.0,
-                text: t.clone(),
-                size_pt: 6.5,
-                bold: true,
-                align: TextAlign::Left,
-                color_rgba: COLOR_AXIS,
-            });
-
-        let inset_pts = collect_window_points(
-            &spec.ppm_axis,
-            &spec.intensity,
-            inset_spec.ppm_min,
-            inset_spec.ppm_max,
+    let mut groups = vec![
+        frames,
+        DrawGroup::new("nmr-header").with(Vec::new(), header_labels),
+        DrawGroup::new("nmr-axes").with(main.ops.axes_lines, main.ops.axes_labels),
+        DrawGroup::new("nmr-impurities").with(main.impurities.0, main.impurities.1),
+        DrawGroup::new("nmr-overlays").with(main.overlay_lines, Vec::new()),
+        DrawGroup::new("nmr-trace").with(main.ops.trace_lines, Vec::new()),
+        DrawGroup::new("nmr-integrals").with(main.ops.integral_lines, main.ops.integral_labels),
+        DrawGroup::new("nmr-peaks").with(main.ops.peak_lines, main.ops.peak_labels),
+        main.lane_ops,
+    ];
+    let mut taken = Vec::new();
+    if let Some(legend) = main.legend {
+        taken.push(legend.frame.clone());
+        groups.push(
+            DrawGroup::new("nmr-legend")
+                .with_rect(legend.frame)
+                .with(legend.swatches, legend.labels),
         );
-        let mut inset_plot = PlotOps::default();
-        draw_trace_and_annotations(
-            &mut inset_plot,
-            &inset_pts,
-            inset_spec.ppm_min,
-            inset_spec.ppm_max,
-            ix + inner_pad_x,
-            iy + inner_pad_top,
-            (iw - 2.0 * inner_pad_x).max(1.0),
-            (ih - inner_pad_top - inner_pad_bot).max(1.0),
-            &spec.peaks,
-            &spec.integrals,
-            true,
-            inner_pad_bot,
-        );
+    }
 
-        InsetDrawOps {
-            connectors,
-            frame,
-            title,
-            plot: inset_plot,
+    // 4. Zoom insets last. Callouts of the extra insets go below every inset box, so that no
+    //    connector crosses the content of another inset.
+    let place = |inset: &SpectrumInsetSpec, taken: &[RectOp]| {
+        let near_x = inset_source_span(&full, inset)
+            .map_or(full.left + 0.5 * full.w, |(l, r)| 0.5 * (l + r));
+        inset_rect(&full, free_inset_box(&full, taken, &artwork, near_x))
+    };
+    taken.extend(
+        spec.extra_insets
+            .iter()
+            .filter_map(|i| Some(inset_rect(&full, i.box_norm?))),
+    );
+    let primary_rect = spec.zoom_inset.as_ref().map(|i| match i.box_norm {
+        Some(bn) => inset_rect(&full, bn),
+        None if spec.stack_mode == SpectrumStackExportMode::Single => {
+            inset_rect(&full, [0.04, 0.04, 0.42, 0.44])
         }
+        None => place(i, &taken),
     });
+    taken.extend(primary_rect.clone());
+    let mut callouts = DrawGroup::new("nmr-inset-callouts");
+    let mut extra_groups = Vec::new();
+    for (idx, inset) in spec.extra_insets.iter().enumerate() {
+        let rect = match inset.box_norm {
+            Some(bn) => inset_rect(&full, bn),
+            None => {
+                let rect = place(inset, &taken);
+                taken.push(rect.clone());
+                rect
+            }
+        };
+        callouts = callouts.with(
+            callout_bracket(&full, inset, &rect, main.primary_base_y),
+            Vec::new(),
+        );
+        let group = DrawGroup::new(format!("nmr-inset-{}", idx + 2));
+        extra_groups.push(inset_group(group, spec, inset, rect));
+    }
+    groups.push(callouts);
+    if let (Some(inset), Some(rect)) = (&spec.zoom_inset, primary_rect) {
+        // Connectors are omitted if the inset window is disjoint from `[ppm_min, ppm_max]`.
+        let mut connectors = Vec::new();
+        if let Some((zx_l, zx_r)) = inset_source_span(&full, inset) {
+            let box_y = rect.y + rect.h;
+            connectors.push(dashed_connector((zx_l, main.primary_base_y), (rect.x, box_y)));
+            connectors.push(dashed_connector(
+                (zx_r, main.primary_base_y),
+                (rect.x + rect.w, box_y),
+            ));
+        }
+        let group = DrawGroup::new("nmr-inset").with(connectors, Vec::new());
+        groups.push(inset_group(group, spec, inset, rect));
+    }
+    groups.extend(extra_groups);
 
     Ok(SpectrumDrawList {
         width: w,
         height: h,
-        background,
-        header_labels,
-        main_plot,
-        inset,
+        groups,
     })
 }
 
@@ -740,8 +1583,14 @@ fn write_svg_rect(svg: &mut String, r: &RectOp) {
     let stroke = r.stroke_rgba.map_or_else(|| "none".to_owned(), rgba_hex);
     let _ = writeln!(
         svg,
-        "    <rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"/>",
-        r.x, r.y, r.w, r.h, r.stroke_width_pt
+        "    <rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"{}{}/>",
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        r.stroke_width_pt,
+        opacity_attr("fill-opacity", r.fill_rgba),
+        opacity_attr("stroke-opacity", r.stroke_rgba)
     );
 }
 
@@ -762,8 +1611,9 @@ fn write_svg_polyline(svg: &mut String, p: &PolylineOp) {
     };
     let _ = writeln!(
         svg,
-        "    <path d=\"{d}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dash}/>",
-        p.stroke_width_pt
+        "    <path d=\"{d}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dash}{}/>",
+        p.stroke_width_pt,
+        opacity_attr("stroke-opacity", Some(p.stroke_rgba))
     );
 }
 
@@ -778,23 +1628,20 @@ fn write_svg_label(svg: &mut String, lbl: &LabelOp) {
     let text = escape_xml(&lbl.text);
     let _ = writeln!(
         svg,
-        "    <text x=\"{:.2}\" y=\"{:.2}\" font-family=\"Arimo, 'Liberation Sans', sans-serif, 'STIX Two Math'\" font-size=\"{:.2}\" font-weight=\"{weight}\" text-anchor=\"{anchor}\" fill=\"{color}\">{text}</text>",
-        lbl.x, lbl.y, lbl.size_pt
+        "    <text x=\"{:.2}\" y=\"{:.2}\" font-family=\"Arimo, 'Liberation Sans', sans-serif, 'STIX Two Math'\" font-size=\"{:.2}\" font-weight=\"{weight}\" text-anchor=\"{anchor}\" fill=\"{color}\"{}>{text}</text>",
+        lbl.x,
+        lbl.y,
+        lbl.size_pt,
+        opacity_attr("fill-opacity", Some(lbl.color_rgba))
     );
 }
 
-fn write_svg_group(svg: &mut String, id: &str, lines: &[PolylineOp], labels: &[LabelOp]) {
-    if lines.is_empty() && labels.is_empty() {
-        return;
+/// ` name="0.50"` for translucent colors; empty for opaque or absent ones.
+fn opacity_attr(name: &str, rgba: Option<u32>) -> String {
+    match rgba.map(|c| c & 0xFF) {
+        None | Some(0xFF) => String::new(),
+        Some(alpha) => format!(" {name}=\"{:.3}\"", f64::from(alpha) / 255.0),
     }
-    let _ = writeln!(svg, "  <g id=\"{id}\">");
-    for p in lines {
-        write_svg_polyline(svg, p);
-    }
-    for lbl in labels {
-        write_svg_label(svg, lbl);
-    }
-    svg.push_str("  </g>\n");
 }
 
 /// Renders a publication-grade 1D NMR spectrum figure as a standalone SVG string.
@@ -806,73 +1653,17 @@ pub fn render_spectrum_svg(spec: &SpectrumExportSpec) -> Result<String, RenderEr
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.2}pt\" height=\"{:.2}pt\" viewBox=\"0 0 {:.2} {:.2}\">",
         dl.width, dl.height, dl.width, dl.height
     );
-
-    // 1. Canvas background rect first.
-    if let Some(ref bg) = dl.background {
-        svg.push_str("  <g id=\"nmr-frames\">\n");
-        write_svg_rect(&mut svg, bg);
-        svg.push_str("  </g>\n");
-    }
-
-    // 2. Header labels.
-    write_svg_group(&mut svg, "nmr-header", &[], &dl.header_labels);
-
-    // 3. Main plot: axes -> trace -> integrals -> peaks.
-    write_svg_group(
-        &mut svg,
-        "nmr-axes",
-        &dl.main_plot.axes_lines,
-        &dl.main_plot.axes_labels,
-    );
-    write_svg_group(&mut svg, "nmr-trace", &dl.main_plot.trace_lines, &[]);
-    write_svg_group(
-        &mut svg,
-        "nmr-integrals",
-        &dl.main_plot.integral_lines,
-        &dl.main_plot.integral_labels,
-    );
-    write_svg_group(
-        &mut svg,
-        "nmr-peaks",
-        &dl.main_plot.peak_lines,
-        &dl.main_plot.peak_labels,
-    );
-
-    // 4. ENTIRE zoom inset LAST: connectors -> opaque white rect -> title -> axes -> trace ->
-    //    integrals -> peaks, all wrapped inside `<g id="nmr-inset">`.
-    if let Some(ref inset) = dl.inset {
-        svg.push_str("  <g id=\"nmr-inset\">\n");
-        for conn in &inset.connectors {
-            write_svg_polyline(&mut svg, conn);
-        }
-        write_svg_rect(&mut svg, &inset.frame);
-        if let Some(ref title) = inset.title {
-            write_svg_label(&mut svg, title);
-        }
-        for p in &inset.plot.axes_lines {
-            write_svg_polyline(&mut svg, p);
-        }
-        for lbl in &inset.plot.axes_labels {
-            write_svg_label(&mut svg, lbl);
-        }
-        for p in &inset.plot.trace_lines {
-            write_svg_polyline(&mut svg, p);
-        }
-        for p in &inset.plot.integral_lines {
-            write_svg_polyline(&mut svg, p);
-        }
-        for lbl in &inset.plot.integral_labels {
-            write_svg_label(&mut svg, lbl);
-        }
-        for p in &inset.plot.peak_lines {
-            write_svg_polyline(&mut svg, p);
-        }
-        for lbl in &inset.plot.peak_labels {
-            write_svg_label(&mut svg, lbl);
+    for group in dl.groups.iter().filter(|g| !g.ops.is_empty()) {
+        let _ = writeln!(svg, "  <g id=\"{}\">", group.id);
+        for op in &group.ops {
+            match op {
+                DrawOp::Rect(r) => write_svg_rect(&mut svg, r),
+                DrawOp::Line(p) => write_svg_polyline(&mut svg, p),
+                DrawOp::Label(l) => write_svg_label(&mut svg, l),
+            }
         }
         svg.push_str("  </g>\n");
     }
-
     svg.push_str("</svg>\n");
     Ok(svg)
 }
@@ -958,30 +1749,6 @@ fn draw_pdf_label(surface: &mut Surface<'_>, shaper: &mut TextShaper, lbl: &Labe
     draw_outlines(surface, &shaped.outlines);
 }
 
-fn draw_pdf_plot(surface: &mut Surface<'_>, shaper: &mut TextShaper, plot: &PlotOps) {
-    for p in &plot.axes_lines {
-        draw_pdf_polyline(surface, p);
-    }
-    for lbl in &plot.axes_labels {
-        draw_pdf_label(surface, shaper, lbl);
-    }
-    for p in &plot.trace_lines {
-        draw_pdf_polyline(surface, p);
-    }
-    for p in &plot.integral_lines {
-        draw_pdf_polyline(surface, p);
-    }
-    for lbl in &plot.integral_labels {
-        draw_pdf_label(surface, shaper, lbl);
-    }
-    for p in &plot.peak_lines {
-        draw_pdf_polyline(surface, p);
-    }
-    for lbl in &plot.peak_labels {
-        draw_pdf_label(surface, shaper, lbl);
-    }
-}
-
 /// Renders a publication-grade 1D NMR spectrum figure as a strict **PDF 1.4** (`%PDF-1.4`)
 /// vector document via `krilla` and `chem-layout`'s bundled-font `parley` + `swash` shaper.
 pub fn render_spectrum_pdf(spec: &SpectrumExportSpec) -> Result<Vec<u8>, RenderError> {
@@ -1015,30 +1782,12 @@ pub fn render_spectrum_pdf(spec: &SpectrumExportSpec) -> Result<Vec<u8>, RenderE
     let mut surface = page.surface();
     let mut shaper = TextShaper::new();
 
-    // Exact matching draw order with SVG:
-    // 1. Canvas background rect first.
-    if let Some(ref bg) = dl.background {
-        draw_pdf_rect(&mut surface, bg);
-    }
-
-    // 2. Header labels.
-    for lbl in &dl.header_labels {
-        draw_pdf_label(&mut surface, &mut shaper, lbl);
-    }
-
-    // 3. Main plot: axes -> trace -> integrals -> peaks.
-    draw_pdf_plot(&mut surface, &mut shaper, &dl.main_plot);
-
-    // 4. ENTIRE zoom inset LAST: connectors -> opaque white rect -> title -> inset plot.
-    if let Some(ref inset) = dl.inset {
-        for conn in &inset.connectors {
-            draw_pdf_polyline(&mut surface, conn);
+    for op in dl.groups.iter().flat_map(|g| &g.ops) {
+        match op {
+            DrawOp::Rect(r) => draw_pdf_rect(&mut surface, r),
+            DrawOp::Line(p) => draw_pdf_polyline(&mut surface, p),
+            DrawOp::Label(l) => draw_pdf_label(&mut surface, &mut shaper, l),
         }
-        draw_pdf_rect(&mut surface, &inset.frame);
-        if let Some(ref title) = inset.title {
-            draw_pdf_label(&mut surface, &mut shaper, title);
-        }
-        draw_pdf_plot(&mut surface, &mut shaper, &inset.plot);
     }
 
     surface.finish();
@@ -1210,6 +1959,7 @@ mod tests {
             width_pt: 480.0,
             height_pt: 220.0,
             transparent_bg: false,
+            ..SpectrumExportSpec::default()
         }
     }
 

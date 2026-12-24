@@ -431,9 +431,9 @@ fn full_mcp_stdio_round_trip_covering_all_tools_resources_prompts_and_live_bridg
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "bondsmith-mcp");
 
-    // 3. tools/list -> all 16 tools (including v0.4.0 offline chemistry & NMR engines)
+    // 3. tools/list -> all 23 tools (including v0.4.0–v1.0 offline chemistry & NMR engines)
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 23);
     assert!(tools.iter().any(|t| t["name"] == "validate_structure"));
     assert!(tools.iter().any(|t| t["name"] == "resolve_name_or_cas"));
     assert!(tools.iter().any(|t| t["name"] == "predict_nmr_shifts"));
@@ -793,7 +793,7 @@ fn compiled_bondsmith_mcp_binary_speaks_stdio_jsonrpc() {
         .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 23);
 }
 
 #[test]
@@ -4313,14 +4313,14 @@ fn r3_reagent_chemistry_dtt_ir_photocatalyst_and_hydrate_salt_splits() {
 fn validate_structure_tool_mcp_smiles_scene_json_and_live_bridge_warnings() {
     use chem_model::{StructureWarning, WarningCategory, WarningSeverity};
 
-    // 1. `tools/list` exposes 16 tools including `validate_structure` with expected schema.
+    // 1. `tools/list` exposes 23 tools including `validate_structure` with expected schema.
     let mut server = McpServer::new(ToolContext::new());
     let list_raw = server
         .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
         .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 23);
     let val_spec = tools
         .iter()
         .find(|t| t["name"] == "validate_structure")
@@ -5282,13 +5282,13 @@ fn build_reaction_scene_for_stoich() -> SceneGraph {
 fn v040_all_16_mcp_tools_registered_and_five_new_offline_engines_work_end_to_end() {
     let mut server = McpServer::new(ToolContext::new().with_scene(build_ethanol_scene()));
 
-    // 1. Verify exact 16-tool registry via MCP `tools/list`
+    // 1. Verify exact 23-tool registry via MCP `tools/list`
     let list_raw = server
         .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
         .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16, "BondSmith v0.4.0 must expose exactly 16 MCP tools");
+    assert_eq!(tools.len(), 23, "BondSmith v1.0 must expose exactly 23 MCP tools");
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().unwrap())
@@ -6606,7 +6606,7 @@ fn p0_bs_4_closed_schema_rejects_unknown_args_with_did_you_mean_and_annotations_
         .expect("tools/list reply");
     let list_val: Value = serde_json::from_str(&list_line).unwrap();
     let tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 23);
 
     let read_only_names = [
         "analyze_molecule",
@@ -6621,12 +6621,19 @@ fn p0_bs_4_closed_schema_rejects_unknown_args_with_did_you_mean_and_annotations_
         "check_nmr_structure_consistency",
         "draft_experimental_section",
         "auto_assign_nmr",
+        "process_2d_nmr",
+        "rank_regioisomers_case",
+        "deconvolve_nmr_region",
+        "detect_nmr_impurities",
+        "compute_qnmr_purity",
     ];
     let mutating_names = [
         "add_molecule_to_canvas",
         "build_reaction_scheme",
         "style_and_annotate_scene",
         "export_publication_figure",
+        "compile_supporting_info",
+        "build_biopolymer_helm",
     ];
 
     for t in tools {
@@ -7665,5 +7672,2390 @@ fn expanded_claude_5_5_and_cli_model_selection_catalog_and_compat() {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn v10_all_23_mcp_tools_closed_schemas_and_seven_new_offline_engines() {
+    use spectra_io::bruker::ByteOrder;
+    use spectra_io::bruker2d::Processed2DMatrix;
+    use spectra_io::nmrpipe2d::{NmrPipe2D, NmrPipeAxis, NmrPipeHeader};
+
+    let ws_root = temp_dir("v10-tools-23");
+    let mut server = McpServer::new(
+        ToolContext::new()
+            .with_workspace_root(ws_root.clone())
+            .with_allowed_export_dir(ws_root.clone())
+            .with_scene(build_ethanol_scene()),
+    );
+
+    // 1. Initialize + tools/list: verify 23 tools & recursive `additionalProperties: false` on new 7
+    let init_line = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let init_val: Value = serde_json::from_str(&init_line).unwrap();
+    assert!(
+        init_val["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("23 deterministic offline tools")
+    );
+
+    let list_line = server
+        .handle_line(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string())
+        .unwrap();
+    let list_val: Value = serde_json::from_str(&list_line).unwrap();
+    let tools = list_val["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 23);
+
+    let new_seven = [
+        "process_2d_nmr",
+        "rank_regioisomers_case",
+        "deconvolve_nmr_region",
+        "detect_nmr_impurities",
+        "compute_qnmr_purity",
+        "compile_supporting_info",
+        "build_biopolymer_helm",
+    ];
+    for name in new_seven {
+        let spec = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing new tool `{name}`"));
+        assert_eq!(
+            spec["inputSchema"]["additionalProperties"],
+            json!(false),
+            "tool `{name}` top-level inputSchema must set additionalProperties: false"
+        );
+    }
+
+    // Closed nested schema rejects unknown nested keys
+    let bad_nested = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "rank_regioisomers_case",
+                    "arguments": {
+                        "candidates": [{ "smiles": "CCO", "sneaky_extra_field": 123 }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let bad_nested_val: Value = serde_json::from_str(&bad_nested).unwrap();
+    assert_eq!(bad_nested_val["result"]["isError"], true);
+
+    // 2. Tool #17: `process_2d_nmr` (Bruker 2D processed 2rr + Bruker 2D raw ser + NMRPipe 2D + traversal guard)
+    let bruker_dir = ws_root.join("hsqc_2d");
+    let pdata_dir = bruker_dir.join("pdata").join("1");
+    fs::create_dir_all(&pdata_dir).unwrap();
+    let rows_f1 = 32usize;
+    let cols_f2 = 32usize;
+    fs::write(
+        bruker_dir.join("acqus"),
+        "##TITLE= Synthetic Edited HSQC\n##$TD= 32\n##$DTYPA= 0\n##$BYTORDA= 0\n##$NC= 0\n\
+         ##$SW= 10.0\n##$SW_h= 5000.0\n##$SFO1= 500.0\n##$BF1= 500.0\n##$O1= 2500.0\n\
+         ##$NUC1= <1H>\n##$PULPROG= <hsqcedetgpsisp2.3>\n##$SOLVENT= <CDCl3>\n##END=\n",
+    )
+    .unwrap();
+    fs::write(
+        bruker_dir.join("acqu2s"),
+        "##TITLE= Synthetic Edited HSQC F1\n##$TD= 16\n##$SW= 160.0\n##$SW_h= 20000.0\n\
+         ##$SFO1= 125.0\n##$BF1= 125.0\n##$O1= 10000.0\n##$NUC1= <13C>\n##$FnMODE= 4\n##END=\n",
+    )
+    .unwrap();
+    fs::write(
+        pdata_dir.join("procs"),
+        format!(
+            "##TITLE= Procs\n##$SI= {cols_f2}\n##$XDIM= {cols_f2}\n##$DTYPP= 0\n##$BYTORDP= 0\n\
+             ##$NC_proc= 0\n##$SW_p= 5000.0\n##$SF= 500.0\n##$OFFSET= 10.0\n##$AXNUC= <1H>\n##END=\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pdata_dir.join("proc2s"),
+        format!(
+            "##TITLE= Proc2s\n##$SI= {rows_f1}\n##$XDIM= {rows_f1}\n##$DTYPP= 0\n##$BYTORDP= 0\n\
+             ##$NC_proc= 0\n##$SW_p= 20000.0\n##$SF= 125.0\n##$OFFSET= 160.0\n##$AXNUC= <13C>\n##END=\n"
+        ),
+    )
+    .unwrap();
+    // Build 2rr plane: 1 positive CH peak at (r=10, c=8) and 1 negative CH2 peak at (r=22, c=20)
+    let mut plane_2rr = vec![0i32; rows_f1 * cols_f2];
+    for r in 0..rows_f1 {
+        for c in 0..cols_f2 {
+            let dr1 = (r as f64) - 10.0;
+            let dc1 = (c as f64) - 8.0;
+            let p1 = 10_000.0 * (-(dr1 * dr1 + dc1 * dc1) / 3.0).exp();
+            let dr2 = (r as f64) - 22.0;
+            let dc2 = (c as f64) - 20.0;
+            let p2 = -7_500.0 * (-(dr2 * dr2 + dc2 * dc2) / 3.0).exp();
+            let noise = if (r + c) % 2 == 0 { 5.0 } else { -5.0 };
+            plane_2rr[r * cols_f2 + c] = (p1 + p2 + noise).round() as i32;
+        }
+    }
+    let mut bytes_2rr = Vec::with_capacity(plane_2rr.len() * 4);
+    for v in plane_2rr {
+        bytes_2rr.extend_from_slice(&v.to_le_bytes());
+    }
+    fs::write(pdata_dir.join("2rr"), &bytes_2rr).unwrap();
+
+    // Also write raw `ser` (16 rows of 16 complex i32 pairs padded to 1024 bytes per row)
+    let mut ser_bytes = Vec::new();
+    for r in 0..16usize {
+        let t1 = (r / 2) as f64 / 20_000.0;
+        let is_sin = r % 2 == 1;
+        let mut row_bytes = Vec::with_capacity(1024);
+        for c in 0..16usize {
+            let t2 = c as f64 / 5_000.0;
+            let env = (-40.0 * t2 - 40.0 * t1).exp();
+            let phase2 = std::f64::consts::TAU * 500.0 * t2;
+            let phase1 = std::f64::consts::TAU * 2_000.0 * t1;
+            let f1_mod = if is_sin { phase1.sin() } else { phase1.cos() };
+            let re = (20_000.0 * env * f1_mod * phase2.cos()).round() as i32;
+            let im = (20_000.0 * env * f1_mod * phase2.sin()).round() as i32;
+            row_bytes.extend_from_slice(&re.to_le_bytes());
+            row_bytes.extend_from_slice(&im.to_le_bytes());
+        }
+        row_bytes.resize(1024, 0);
+        ser_bytes.extend_from_slice(&row_bytes);
+    }
+    fs::write(bruker_dir.join("ser"), &ser_bytes).unwrap();
+
+    // 2a. Bruker 2D processed 2rr
+    let p2d_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 17,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "process_2d_nmr",
+                        "arguments": { "path": "hsqc_2d", "max_peaks": 10 }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p2d_reply["result"]["isError"], false, "p2d err: {p2d_reply}");
+    let p2d = mcp_tool_json(&p2d_reply);
+    assert_eq!(p2d["vendor_format"], "bruker_2d");
+    assert_eq!(p2d["processing_source"], "processed_2rr");
+    assert_eq!(p2d["experiment_type"], "MultiplicityEditedHSQC");
+    assert_eq!(p2d["is_phase_edited"], true);
+    let peaks_2d = p2d["cross_peaks"].as_array().unwrap();
+    assert!(peaks_2d.len() >= 2, "expected positive + negative peaks: {peaks_2d:?}");
+    assert!(peaks_2d.iter().any(|p| p["polarity"] == "positive"));
+    assert!(peaks_2d.iter().any(|p| p["polarity"] == "negative"));
+
+    // 2b. Bruker 2D raw `ser` via Pipeline2D FFT
+    let p2d_fft_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 18,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "process_2d_nmr",
+                        "arguments": {
+                            "path": "hsqc_2d",
+                            "prefer_processed": false,
+                            "magnitude_mode": true,
+                            "f2_zf_size": 32,
+                            "f1_zf_size": 32
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p2d_fft_reply["result"]["isError"], false, "p2d fft err: {p2d_fft_reply}");
+    let p2d_fft = mcp_tool_json(&p2d_fft_reply);
+    assert_eq!(p2d_fft["processing_source"], "pipeline2d_fft");
+    assert!(p2d_fft["cross_peak_count"].as_u64().unwrap() >= 1);
+
+    // 2c. NMRPipe 2D file
+    let f2_axis = NmrPipeAxis {
+        label: "1H".to_owned(),
+        sw_hz: 5000.0,
+        obs_mhz: 500.0,
+        orig_hz: 0.0,
+        is_complex: false,
+        is_frequency: true,
+    };
+    let f1_axis = NmrPipeAxis {
+        label: "13C".to_owned(),
+        sw_hz: 20000.0,
+        obs_mhz: 125.0,
+        orig_hz: 0.0,
+        is_complex: false,
+        is_frequency: true,
+    };
+    let mut pipe_data = vec![0.0f64; 16 * 16];
+    for r in 0..16usize {
+        for c in 0..16usize {
+            let dr = r as f64 - 8.0;
+            let dc = c as f64 - 6.0;
+            pipe_data[r * 16 + c] = 500.0 * (-(dr * dr + dc * dc) / 2.5).exp();
+        }
+    }
+    let pipe_obj = NmrPipe2D {
+        header: NmrPipeHeader {
+            byte_order: ByteOrder::Little,
+            fd_size: 16,
+            fd_spec_num: 16,
+            fd_quad_flag: 1.0,
+            transposed: false,
+            f2: f2_axis.clone(),
+            f1: f1_axis.clone(),
+        },
+        matrix: Processed2DMatrix {
+            rows_f1: 16,
+            cols_f2: 16,
+            f2_ppm_axis: f2_axis.ppm_axis(16),
+            f1_ppm_axis: f1_axis.ppm_axis(16),
+            data: pipe_data,
+            f2_nucleus: "1H".to_owned(),
+            f1_nucleus: "13C".to_owned(),
+            is_phase_edited: false,
+        },
+        imag: None,
+    };
+    let pipe_file = ws_root.join("test_hsqc.ft2");
+    fs::write(&pipe_file, pipe_obj.to_bytes().expect("nmrpipe to_bytes")).unwrap();
+    let pipe_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 19,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "process_2d_nmr",
+                        "arguments": { "path": "test_hsqc.ft2" }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pipe_reply["result"]["isError"], false, "pipe err: {pipe_reply}");
+    let pipe_res = mcp_tool_json(&pipe_reply);
+    assert_eq!(pipe_res["vendor_format"], "nmrpipe_2d");
+    assert_eq!(pipe_res["processing_source"], "nmrpipe_matrix");
+    assert!(pipe_res["cross_peak_count"].as_u64().unwrap() >= 1);
+
+    // 2d. Path traversal blocked on `process_2d_nmr`
+    let trav_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "process_2d_nmr",
+                        "arguments": { "path": "../../../etc/passwd" }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trav_reply["result"]["isError"], true);
+    assert!(
+        trav_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("PATH_TRAVERSAL")
+    );
+
+    // 3. Tool #18: `rank_regioisomers_case`
+    let case_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rank_regioisomers_case",
+                        "arguments": {
+                            "candidates": [
+                                { "id": "ortho", "label": "2-Bromoanisole", "smiles": "COc1ccccc1Br" },
+                                { "id": "para", "label": "4-Bromoanisole", "smiles": "COc1ccc(Br)cc1" }
+                            ],
+                            "observed_1h_ppm": [7.37, 6.79, 3.78],
+                            "observed_13c_ppm": [158.9, 132.3, 115.7, 112.9, 55.4],
+                            "observed_hrms_mh": 186.9755,
+                            "hrms_tol_ppm": 5.0
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(case_reply["result"]["isError"], false, "case err: {case_reply}");
+    let case_res = mcp_tool_json(&case_reply);
+    assert_eq!(case_res["winner_id"], "para");
+    assert!(case_res["confidence_margin"].as_f64().unwrap() > 0.05);
+    assert!(case_res["confidence_score"].as_f64().unwrap() > 0.5);
+    assert!(!case_res["citations"].as_array().unwrap().is_empty());
+
+    // 4. Tool #19: `deconvolve_nmr_region`
+    let n_pts = 400usize;
+    let ppm_axis: Vec<f64> = (0..n_pts)
+        .map(|i| 8.0 - (i as f64) * 2.0 / (n_pts as f64))
+        .collect();
+    let lorentz = |x: f64, x0: f64, amp: f64, gamma: f64| -> f64 {
+        amp / (1.0 + ((x - x0) / gamma).powi(2))
+    };
+    let intensity: Vec<f64> = ppm_axis
+        .iter()
+        .map(|&x| lorentz(x, 7.36, 100.0, 0.015) + lorentz(x, 7.28, 70.0, 0.015))
+        .collect();
+    let deconv_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "deconvolve_nmr_region",
+                        "arguments": {
+                            "lo_ppm": 7.15,
+                            "hi_ppm": 7.50,
+                            "ppm_axis": ppm_axis,
+                            "intensity": intensity,
+                            "model": "pseudo_voigt",
+                            "sfo1_mhz": 500.0
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(deconv_reply["result"]["isError"], false, "deconv err: {deconv_reply}");
+    let deconv = mcp_tool_json(&deconv_reply);
+    assert_eq!(deconv["component_count"], 2);
+    assert!(deconv["r_squared"].as_f64().unwrap() > 0.99);
+    assert!(deconv["total_analytical_area"].as_f64().unwrap() > 0.0);
+
+    // 5. Tool #20: `detect_nmr_impurities`
+    let imp_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 23,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "detect_nmr_impurities",
+                        "arguments": {
+                            "solvent": "CDCl3",
+                            "nucleus": "1H",
+                            "peaks": [
+                                { "ppm": 5.30, "intensity": 0.4 },
+                                { "ppm": 4.12, "intensity": 0.6 },
+                                { "ppm": 2.05, "intensity": 0.9 },
+                                { "ppm": 1.26, "intensity": 0.8 },
+                                { "ppm": 0.07, "intensity": 0.2 }
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(imp_reply["result"]["isError"], false, "imp err: {imp_reply}");
+    let imp = mcp_tool_json(&imp_reply);
+    let matches = imp["matches"].as_array().unwrap();
+    assert!(
+        matches
+            .iter()
+            .any(|m| m["short_name"] == "EtOAc" && m["multi_signal_confirmed"] == true),
+        "expected confirmed EtOAc match: {matches:?}"
+    );
+    assert!(matches.iter().any(|m| m["short_name"] == "DCM"));
+    assert!(!imp["exclusion_windows"].as_array().unwrap().is_empty());
+
+    // 6. Tool #21: `compute_qnmr_purity` (internal standard + external calibration)
+    let qnmr_int_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 24,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "compute_qnmr_purity",
+                        "arguments": {
+                            "mode": "internal_standard",
+                            "analyte_name": "4-Bromoanisole",
+                            "analyte_mass_mg": 18.70,
+                            "analyte_mw": 187.03,
+                            "std_name": "1,3,5-Trimethoxybenzene",
+                            "std_mass_mg": 16.82,
+                            "std_mw": 168.19,
+                            "std_purity_pct": 99.5,
+                            "std_protons": 3.0,
+                            "std_integral": 3.00,
+                            "signals": [
+                                { "label": "H-2,6", "ppm": 7.37, "num_protons": 2.0, "integral": 1.96 },
+                                { "label": "OMe", "ppm": 3.78, "num_protons": 3.0, "integral": 2.95 }
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(qnmr_int_reply["result"]["isError"], false, "qnmr int err: {qnmr_int_reply}");
+    let qint = mcp_tool_json(&qnmr_int_reply);
+    let purity = qint["mean_purity_pct"].as_f64().unwrap();
+    assert!((purity - 97.7).abs() < 1.0, "unexpected qNMR purity {purity}");
+    assert!(qint["rsd_pct"].as_f64().unwrap() < 1.0);
+    assert!(qint["warnings"].as_array().unwrap().is_empty());
+
+    let qnmr_ext_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 25,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "compute_qnmr_purity",
+                        "arguments": {
+                            "mode": "external_calibration",
+                            "analyte_name": "Ethanol",
+                            "analyte_mass_mg": 4.607,
+                            "analyte_smiles": "CCO",
+                            "calibration_factor_mmol_per_area": 0.05,
+                            "sample_volume_ml": 0.6,
+                            "signals": [
+                                { "label": "CH2", "ppm": 3.72, "num_protons": 2.0, "integral": 3.8 }
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(qnmr_ext_reply["result"]["isError"], false, "qnmr ext err: {qnmr_ext_reply}");
+    let qext = mcp_tool_json(&qnmr_ext_reply);
+    assert!(qext["concentration_mmol_per_l"].as_f64().unwrap() > 100.0);
+    assert!(
+        qext["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "single_signal")
+    );
+
+    // 7. Tool #22: `compile_supporting_info` (PDF 1.4, DOCX OOXML, NMReData v2.0 SDF + overwrite/traversal guards)
+    let si_compounds = json!([
+        {
+            "code": "1a",
+            "name": "4-Bromoanisole",
+            "smiles": "COc1ccc(Br)cc1",
+            "formula": "C7H7BrO",
+            "hrms_calcd": 186.9753,
+            "hrms_found": 186.9755,
+            "mp_c": "11-12",
+            "rf": "0.45 (10% EtOAc/hexanes)",
+            "ir_cm1": "2956, 1590, 1487, 1248",
+            "solvent": "CDCl3",
+            "experimental_paragraph": "Prepared according to General Procedure A as a colorless oil (168 mg, 90%).",
+            "nmr_1h_peaks": [
+                { "ppm": 7.37, "multiplicity": "d", "integral": 2.0, "j_hz": [9.0] },
+                { "ppm": 6.79, "multiplicity": "d", "integral": 2.0, "j_hz": [9.0] },
+                { "ppm": 3.78, "multiplicity": "s", "integral": 3.0 }
+            ],
+            "nmr_13c_peaks": [
+                { "ppm": 158.9 },
+                { "ppm": 132.3 },
+                { "ppm": 115.7 },
+                { "ppm": 112.9 },
+                { "ppm": 55.4 }
+            ]
+        },
+        {
+            "code": "1b",
+            "name": "4-Methoxybiphenyl",
+            "smiles": "COc1ccc(-c2ccccc2)cc1",
+            "formula": "C13H12O",
+            "hrms_calcd": 185.0961,
+            "hrms_found": 185.0963,
+            "experimental_paragraph": "Isolated as a white solid (165 mg, 90%)."
+        }
+    ]);
+
+    for (req_id, fmt, fname, magic_check) in [
+        (26, "pdf", "si_bundle.pdf", b"%PDF-1.4".as_slice()),
+        (27, "docx", "si_experimental.docx", b"PK\x03\x04".as_slice()),
+        (28, "nmredata_sdf", "si_archive.sdf", b"".as_slice()),
+    ] {
+        let rep: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "compile_supporting_info",
+                            "arguments": {
+                                "format": fmt,
+                                "output_path": fname,
+                                "manuscript_title": "Cross-Coupling Supporting Information",
+                                "authors": ["A. Chemist", "B. Spectroscopist"],
+                                "journal": "jacs_acs",
+                                "compounds": si_compounds
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rep["result"]["isError"], false, "compile SI {fmt} failed: {rep}");
+        let res = mcp_tool_json(&rep);
+        assert_eq!(res["compound_count"], 2);
+        let written = fs::read(ws_root.join(fname)).expect("read compiled SI file");
+        assert!(written.len() > 100);
+        if !magic_check.is_empty() {
+            assert!(
+                written.starts_with(magic_check),
+                "{fmt} missing expected magic header"
+            );
+        } else {
+            let text = String::from_utf8(written).expect("UTF-8 NMReData SDF");
+            assert!(text.contains("NMREDATA_VERSION"));
+            assert!(text.contains("2.0"));
+            assert!(text.contains("NMREDATA_1D_1H"));
+        }
+    }
+
+    // Overwrite false refuses existing file; overwrite true succeeds
+    let no_ov: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 29,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "compile_supporting_info",
+                        "arguments": {
+                            "format": "pdf",
+                            "output_path": "si_bundle.pdf",
+                            "compounds": si_compounds
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(no_ov["result"]["isError"], true);
+
+    // 8. Tool #23: `build_biopolymer_helm` (peptide + modified oligo + canvas insertion)
+    let pep_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "build_biopolymer_helm",
+                        "arguments": {
+                            "sequence": "Ac-GGRGDS-NH2",
+                            "kind": "peptide",
+                            "insert_to_canvas": false
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pep_reply["result"]["isError"], false, "peptide err: {pep_reply}");
+    let pep = mcp_tool_json(&pep_reply);
+    assert_eq!(pep["kind"], "peptide");
+    assert_eq!(pep["monomer_count"], 6);
+    assert!(pep["monoisotopic_mass"].as_f64().unwrap() > 500.0);
+    assert!(!pep["esi_envelope"].as_array().unwrap().is_empty());
+    assert!(pep["helm"].as_str().unwrap().contains("PEPTIDE1"));
+    assert_eq!(pep["inserted_to_canvas"], false);
+
+    let oligo_reply: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "build_biopolymer_helm",
+                        "arguments": {
+                            "sequence": "5'-mA*mG*C*U-3'",
+                            "insert_to_canvas": true
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(oligo_reply["result"]["isError"], false, "oligo err: {oligo_reply}");
+    let oligo = mcp_tool_json(&oligo_reply);
+    assert_eq!(oligo["kind"], "modified_oligo");
+    assert_eq!(oligo["monomer_count"], 4);
+    assert_eq!(oligo["inserted_to_canvas"], true);
+    assert!(
+        server.context().active_scene.as_ref().unwrap().atoms.len() > 3,
+        "canvas should be updated with generated biopolymer scene"
+    );
+
+    let _ = fs::remove_dir_all(&ws_root);
+}
+
+#[test]
+fn v10_export_publication_figure_supports_chemfig_tikz_and_nmredata_sdf() {
+    let ws_root = temp_dir("v10-export-latex-nmredata");
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new()
+        .with_workspace_root(ws_root.clone())
+        .with_allowed_export_dir(ws_root.clone())
+        .with_scene(build_ethanol_scene());
+
+    assert_eq!(ExportFormat::parse("chemfig").unwrap(), ExportFormat::Chemfig);
+    assert_eq!(ExportFormat::parse("tikz").unwrap(), ExportFormat::Tikz);
+    assert_eq!(
+        ExportFormat::parse("nmredata_sdf").unwrap(),
+        ExportFormat::NmreDataSdf
+    );
+
+    // 1. chemfig fragment + standalone .tex file
+    let cf = engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "chemfig",
+                "chemfig_standalone": true,
+                "output_path": "ethanol_chemfig.tex"
+            }),
+            &mut ctx,
+        )
+        .expect("chemfig export");
+    let cf_text = cf.result["content_text"].as_str().expect("inline chemfig text");
+    assert!(cf_text.contains("\\chemfig{"));
+    assert!(cf_text.contains("\\documentclass"));
+    assert_eq!(
+        fs::read_to_string(ws_root.join("ethanol_chemfig.tex")).unwrap(),
+        cf_text
+    );
+
+    // 2. standalone TikZ .tex file
+    let tk = engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "tikz",
+                "output_path": "ethanol_tikz.tex"
+            }),
+            &mut ctx,
+        )
+        .expect("tikz export");
+    let tk_text = tk.result["content_text"].as_str().expect("inline tikz text");
+    assert!(tk_text.contains("\\begin{tikzpicture}"));
+    assert_eq!(
+        fs::read_to_string(ws_root.join("ethanol_tikz.tex")).unwrap(),
+        tk_text
+    );
+
+    // 3. NMReData v2.0 SDF
+    let nd = engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "nmredata_sdf",
+                "title": "Ethanol",
+                "output_path": "ethanol_nmredata.sdf"
+            }),
+            &mut ctx,
+        )
+        .expect("nmredata_sdf export");
+    let nd_text = nd.result["content_text"].as_str().expect("inline nmredata text");
+    assert!(nd_text.contains("NMREDATA_VERSION"));
+    assert!(nd_text.contains("2.0"));
+    assert!(nd_text.contains("NMREDATA_ID"));
+    assert_eq!(
+        fs::read_to_string(ws_root.join("ethanol_nmredata.sdf")).unwrap(),
+        nd_text
+    );
+
+    // Extension mismatch guard still enforced
+    let bad_ext = engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "chemfig",
+                "output_path": "wrong_ext.svg"
+            }),
+            &mut ctx,
+        )
+        .expect_err("chemfig must require .tex extension");
+    assert!(bad_ext.to_string().contains(".tex"));
+
+    let _ = fs::remove_dir_all(&ws_root);
+}
+
+#[test]
+fn v10_live_bridge_study_compounds_switch_and_spectra_summary() {
+    use bondsmith_ai::tools::{
+        fetch_live_compounds, fetch_live_spectra_summary, switch_live_compound,
+    };
+
+    // Dedicated study endpoints + fallback behavior + auth token verification
+    let srv = MockHttpServer::start(vec![
+        // 1. GET /api/study/compounds -> direct list
+        (
+            200,
+            json!({
+                "compounds": [
+                    { "id": "cmpd_001", "label": "1a" },
+                    { "id": "cmpd_002", "label": "1b" }
+                ]
+            }),
+        ),
+        // 2. POST /api/study/active-compound -> switch to cmpd_002
+        (
+            200,
+            json!({ "ok": true, "active_compound_id": "cmpd_002" }),
+        ),
+        // 3. GET /api/study/spectra -> 404 triggers fallback to GET /api/study!
+        (404, json!({ "ok": false, "error": "not found" })),
+        // 4. Fallback GET /api/study
+        (
+            200,
+            json!({
+                "compound_id": "cmpd_002",
+                "compound_count": 2,
+                "multiplets_count": 5,
+                "assignments_count": 4,
+                "nmr_experiment": { "nucleus": "1H", "mhz": 500.0 }
+            }),
+        ),
+    ]);
+
+    let info = LiveBridgeInfo {
+        url: srv.base_url.clone(),
+        token: SecretString::new("study-bridge-tok"),
+        pid: Some(std::process::id()),
+    };
+
+    let compounds = fetch_live_compounds(&info).expect("fetch_live_compounds");
+    assert_eq!(compounds.len(), 2);
+    assert_eq!(compounds[1]["id"], "cmpd_002");
+
+    let switched = switch_live_compound(&info, "cmpd_002").expect("switch_live_compound");
+    assert_eq!(switched["active_compound_id"], "cmpd_002");
+
+    let spectra = fetch_live_spectra_summary(&info).expect("fetch_live_spectra_summary fallback");
+    assert_eq!(spectra["source"], "api_study_fallback");
+    assert_eq!(spectra["active_compound_id"], "cmpd_002");
+    assert_eq!(spectra["multiplets_count"], 5);
+
+    let reqs = srv.finish();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[0].0.starts_with("GET /api/study/compounds "));
+    assert!(reqs[1].0.starts_with("POST /api/study/active-compound "));
+    assert!(reqs[1].1.contains("authorization: bearer study-bridge-tok"));
+    assert!(reqs[1].2.contains("\"compound_id\":\"cmpd_002\""));
+    assert!(reqs[2].0.starts_with("GET /api/study/spectra "));
+    assert!(reqs[3].0.starts_with("GET /api/study "));
+
+    // Dead PID guard prevents sending bearer token on switch_live_compound
+    let stale_info = LiveBridgeInfo {
+        url: "http://127.0.0.1:9".to_owned(),
+        token: SecretString::new("dead-pid-secret"),
+        pid: Some(999_999),
+    };
+    assert!(switch_live_compound(&stale_info, "cmpd_001").is_err());
+    assert!(fetch_live_compounds(&stale_info).is_none());
+    assert!(fetch_live_spectra_summary(&stale_info).is_none());
+}
+
+#[test]
+fn v10_providers_async_stream_cancels_ttfb_and_mid_stream_stalls_promptly() {
+    use bondsmith_ai::{AiError, StreamEvent, chat_stream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    // 1. Anthropic TTFB stall: accepts TCP, never sends headers -> cancel aborts well under 50ms of trigger
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let srv_release = Arc::clone(&release);
+        let srv_thread = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = sock.read(&mut buf);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !srv_release.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let trigger_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let triggered_at = Instant::now();
+            cancel_trigger.store(true, Ordering::Release);
+            triggered_at
+        });
+
+        let settings = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new("sk-ant-cancel-test")),
+            anthropic_base_url: Some(format!("http://{addr}")),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let err = chat_stream(
+            &settings,
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "hello".into(),
+            }],
+            &mut ctx,
+            cancel,
+            |_| {},
+        )
+        .expect_err("stalled TTFB must abort on cancel");
+        let abort_latency = trigger_handle.join().unwrap().elapsed();
+        release.store(true, Ordering::Release);
+        let _ = srv_thread.join();
+
+        assert!(matches!(err, AiError::Cancelled), "expected Cancelled, got {err:?}");
+        assert!(
+            abort_latency < Duration::from_millis(150),
+            "Anthropic TTFB cancel took {abort_latency:?}, expected prompt async abort"
+        );
+    }
+
+    // 2. OpenAI-compatible mid-stream SSE stall after delivering first delta -> cancel aborts immediately
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let srv_release = Arc::clone(&release);
+        let srv_thread = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let first_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"Part1\"}}]}\n\n";
+                let chunk = format!("{:x}\r\n{}\r\n", first_ev.len(), first_ev);
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(chunk.as_bytes());
+                let _ = sock.flush();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !srv_release.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_delta = Arc::clone(&cancel);
+        let mut cancel_started: Option<Instant> = None;
+        let mut seen_deltas = Vec::new();
+
+        let settings = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_api_key: Some(SecretString::new("sk-openai-cancel-test")),
+            openai_base_url: format!("http://{addr}/v1"),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let err = chat_stream(
+            &settings,
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "stream".into(),
+            }],
+            &mut ctx,
+            cancel,
+            |ev| {
+                if let StreamEvent::Delta { text } = ev {
+                    seen_deltas.push(text);
+                    cancel_started = Some(Instant::now());
+                    cancel_on_delta.store(true, Ordering::Release);
+                }
+            },
+        )
+        .expect_err("mid-stream stall must abort on cancel");
+        let abort_latency = cancel_started
+            .expect("first delta should arrive before cancel")
+            .elapsed();
+        release.store(true, Ordering::Release);
+        let _ = srv_thread.join();
+
+        assert_eq!(seen_deltas, vec!["Part1"]);
+        assert!(matches!(err, AiError::Cancelled), "expected Cancelled, got {err:?}");
+        assert!(
+            abort_latency < Duration::from_millis(150),
+            "OpenAI mid-stream cancel took {abort_latency:?}, expected prompt async abort"
+        );
+    }
+
+    // 3. Gemini TTFB stall -> cancel aborts promptly
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let srv_release = Arc::clone(&release);
+        let srv_thread = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = sock.read(&mut buf);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !srv_release.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let trigger_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let triggered_at = Instant::now();
+            cancel_trigger.store(true, Ordering::Release);
+            triggered_at
+        });
+
+        let settings = AiSettings {
+            active_provider: ProviderKind::GeminiApi,
+            gemini_api_key: Some(SecretString::new("gem-cancel-test")),
+            gemini_base_url: Some(format!("http://{addr}")),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let err = chat_stream(
+            &settings,
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "hello".into(),
+            }],
+            &mut ctx,
+            cancel,
+            |_| {},
+        )
+        .expect_err("stalled Gemini TTFB must abort on cancel");
+        let abort_latency = trigger_handle.join().unwrap().elapsed();
+        release.store(true, Ordering::Release);
+        let _ = srv_thread.join();
+
+        assert!(matches!(err, AiError::Cancelled), "expected Cancelled, got {err:?}");
+        assert!(
+            abort_latency < Duration::from_millis(150),
+            "Gemini TTFB cancel took {abort_latency:?}, expected prompt async abort"
+        );
+    }
+}
+
+#[test]
+fn w3_fix3_summary_only_redacts_absolute_paths_in_inner_nmr_deconv_and_si_errors() {
+    use bondsmith_ai::PrivacyTier;
+
+    let base = temp_dir("w3-p2-3-secret-host-lab-99");
+    let ws_root = base.join("ws");
+    fs::create_dir_all(&ws_root).unwrap();
+
+    // Create incomplete dataset folders inside workspace so inner readers emit SpectraIoError::Io
+    // containing full canonical host paths.
+    let broken_b2d = ws_root.join("broken_b2d");
+    fs::create_dir_all(&broken_b2d).unwrap();
+    fs::write(
+        broken_b2d.join("acqus"),
+        "##$TD= 8\n##$DTYPA= 0\n##$BYTORDA= 0\n##$SW= 10.0\n##$SW_h= 5000.0\n\
+         ##$SFO1= 500.0\n##$BF1= 500.0\n##$O1= 0.0\n##$NUC1= <1H>\n##END=\n",
+    )
+    .unwrap();
+    // Missing acqu2s/ser -> Bruker2D::read returns SpectraIoError::Io with full host path!
+
+    let broken_v2d = ws_root.join("broken_v2d");
+    fs::create_dir_all(&broken_v2d).unwrap();
+    // Missing procpar/fid -> Varian2D::read returns SpectraIoError::Io with full host path!
+
+    let broken_pipe = ws_root.join("broken_pipe_dir");
+    fs::create_dir_all(&broken_pipe).unwrap();
+    // Directory passed as nmrpipe_2d -> NmrPipe2D::read returns SpectraIoError::Io with full host path!
+
+    let broken_b1d = ws_root.join("broken_b1d");
+    fs::create_dir_all(&broken_b1d).unwrap();
+    // Missing acqus/fid -> Bruker1D::read returns SpectraIoError::Io with full host path!
+
+    let corrupt_study = ws_root.join("corrupt.chemz");
+    fs::write(&corrupt_study, b"not-a-valid-zip").unwrap();
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new()
+        .with_workspace_root(ws_root.clone())
+        .with_privacy_tier(PrivacyTier::SummaryOnly);
+
+    let host_marker = "w3-p2-3-secret-host-lab-99";
+    let abs_root_str = fs::canonicalize(&ws_root)
+        .unwrap_or_else(|_| ws_root.clone())
+        .display()
+        .to_string();
+
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "process_2d_nmr",
+            json!({ "path": "broken_b2d", "format": "bruker_2d" }),
+        ),
+        (
+            "process_2d_nmr",
+            json!({ "path": "broken_v2d", "format": "varian_2d" }),
+        ),
+        (
+            "process_2d_nmr",
+            json!({ "path": "broken_pipe_dir", "format": "nmrpipe_2d" }),
+        ),
+        (
+            "deconvolve_nmr_region",
+            json!({ "bruker_path": "broken_b1d", "range_ppm": [0.0, 10.0] }),
+        ),
+        (
+            "process_bruker_1d_nmr",
+            json!({ "bruker_path": "broken_b1d" }),
+        ),
+        (
+            "compile_supporting_info",
+            json!({ "format": "pdf", "output_path": "out.pdf", "study_path": "corrupt.chemz" }),
+        ),
+    ];
+
+    for (tool_name, args) in cases {
+        let err = engine
+            .execute(tool_name, args, &mut ctx)
+            .expect_err(&format!("{tool_name} should error on broken fixture"));
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(host_marker) && !msg.contains(&abs_root_str),
+            "{tool_name} leaked raw host path under PrivacyTier::SummaryOnly: {msg}"
+        );
+    }
+
+    // Even when no workspace root is configured, PrivacyTier::SummaryOnly must still redact
+    // absolute host paths from inner errors!
+    let mut ctx_no_root = ToolContext::new().with_privacy_tier(PrivacyTier::SummaryOnly);
+    let err_no_root = engine
+        .execute(
+            "deconvolve_nmr_region",
+            json!({
+                "bruker_path": broken_b1d.to_string_lossy(),
+                "range_ppm": [0.0, 10.0]
+            }),
+            &mut ctx_no_root,
+        )
+        .expect_err("broken Bruker dir without workspace root must error");
+    let msg_no_root = err_no_root.to_string();
+    assert!(
+        !msg_no_root.contains(host_marker),
+        "deconvolve_nmr_region leaked host path without workspace root: {msg_no_root}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn w3_fix3_dataset_dir_child_symlink_escape_is_rejected_with_path_traversal() {
+    use bondsmith_ai::PrivacyTier;
+    use bondsmith_ai::tools::validate_path_within_workspace;
+    use std::os::unix::fs::symlink;
+
+    let base = temp_dir("w3-p2-4-child-symlink");
+    let ws_root = base.join("ws");
+    let outside = base.join("outside_secret_vault");
+    fs::create_dir_all(&ws_root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    fs::write(
+        outside.join("secret_acqus"),
+        "##$TD= 8\n##$DTYPA= 0\n##$BYTORDA= 0\n##$SW= 10.0\n##$SW_h= 5000.0\n\
+         ##$SFO1= 500.0\n##$BF1= 500.0\n##$O1= 0.0\n##$NUC1= <1H>\n##END=\n",
+    )
+    .unwrap();
+    fs::write(outside.join("secret_2rr"), vec![0u8; 64]).unwrap();
+    fs::write(outside.join("secret_procpar"), b"sfrq 1 1 0 0 0 0 0 0 0 0\n1 500\n0\n").unwrap();
+
+    // 1. Escaping `acqus` symlink inside an otherwise legitimate workspace dataset directory.
+    let exp_acqus = ws_root.join("exp_acqus_escape");
+    fs::create_dir_all(&exp_acqus).unwrap();
+    symlink(outside.join("secret_acqus"), exp_acqus.join("acqus")).unwrap();
+
+    // 2. Escaping `pdata/1/2rr` symlink inside a Bruker 2D dataset directory.
+    let exp_2rr = ws_root.join("exp_2rr_escape");
+    fs::create_dir_all(exp_2rr.join("pdata/1")).unwrap();
+    symlink(outside.join("secret_2rr"), exp_2rr.join("pdata/1/2rr")).unwrap();
+
+    // 3. Escaping `procpar` symlink inside a Varian dataset directory.
+    let exp_procpar = ws_root.join("exp_varian_escape");
+    fs::create_dir_all(&exp_procpar).unwrap();
+    symlink(outside.join("secret_procpar"), exp_procpar.join("procpar")).unwrap();
+
+    // 4. Dangling `fid` symlink targeting outside the workspace.
+    let exp_dangling = ws_root.join("exp_dangling_fid");
+    fs::create_dir_all(&exp_dangling).unwrap();
+    symlink(outside.join("nonexistent_fid"), exp_dangling.join("fid")).unwrap();
+
+    for dir_name in [
+        "exp_acqus_escape",
+        "exp_2rr_escape",
+        "exp_varian_escape",
+        "exp_dangling_fid",
+    ] {
+        let err = validate_path_within_workspace(&ws_root, Path::new(dir_name), true)
+            .expect_err(&format!("{dir_name} must be rejected by workspace validation"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("PATH_TRAVERSAL"),
+            "expected PATH_TRAVERSAL for {dir_name}, got: {msg}"
+        );
+        assert!(
+            !msg.contains("outside_secret_vault"),
+            "PATH_TRAVERSAL must not leak outside host path: {msg}"
+        );
+    }
+
+    // End-to-end tool calls must also block escaping child symlinks before reading data.
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new()
+        .with_workspace_root(ws_root.clone())
+        .with_privacy_tier(PrivacyTier::SummaryOnly);
+
+    let b1d_err = engine
+        .execute(
+            "process_bruker_1d_nmr",
+            json!({ "bruker_path": "exp_acqus_escape" }),
+            &mut ctx,
+        )
+        .expect_err("process_bruker_1d_nmr must block escaping child symlink");
+    assert!(b1d_err.to_string().contains("PATH_TRAVERSAL"));
+
+    let b2d_err = engine
+        .execute(
+            "process_2d_nmr",
+            json!({ "path": "exp_2rr_escape", "format": "bruker_2d" }),
+            &mut ctx,
+        )
+        .expect_err("process_2d_nmr must block escaping pdata/1/2rr symlink");
+    assert!(b2d_err.to_string().contains("PATH_TRAVERSAL"));
+
+    // Positive control: an in-workspace child symlink stays inside workspace root and is allowed.
+    let shared = ws_root.join("shared_params");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("acqus"), b"##END=\n").unwrap();
+    let exp_in_ws = ws_root.join("exp_in_workspace_symlink");
+    fs::create_dir_all(&exp_in_ws).unwrap();
+    symlink(shared.join("acqus"), exp_in_ws.join("acqus")).unwrap();
+    assert!(
+        validate_path_within_workspace(&ws_root, Path::new("exp_in_workspace_symlink"), true)
+            .is_ok(),
+        "in-workspace child symlink should remain permitted"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn w3_fix3_compile_supporting_info_enforces_max_si_compounds_on_study_path() {
+    use chem_model::save_chem_dir;
+
+    let ws_root = temp_dir("w3-p2-5-si-study-cap");
+    let study_dir = ws_root.join("too_many.chem");
+
+    let mut study = Study::new("Oversized SI Study");
+    let mut base_scene = SceneGraph::new("acs_journal_14_4pt");
+    base_scene
+        .atoms
+        .push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    for i in 0..129usize {
+        let id = format!("cmpd_{i:03}");
+        let label = format!("C{i}");
+        let cmpd = Compound::new(id, label, base_scene.clone());
+        study.insert_compound(cmpd);
+    }
+    save_chem_dir(&study, &study_dir).expect("save oversized study dir");
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new()
+        .with_workspace_root(ws_root.clone())
+        .with_allowed_export_dir(ws_root.clone());
+
+    let err = engine
+        .execute(
+            "compile_supporting_info",
+            json!({
+                "format": "pdf",
+                "output_path": "oversized_si.pdf",
+                "study_path": "too_many.chem"
+            }),
+            &mut ctx,
+        )
+        .expect_err("compile_supporting_info must reject >128 compounds via study_path");
+
+    assert!(
+        matches!(err, bondsmith_ai::AiError::InvalidArgs { .. }),
+        "expected InvalidArgs, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("128"),
+        "error should mention MAX_SI_COMPOUNDS (128), got: {err}"
+    );
+    assert!(
+        !ws_root.join("oversized_si.pdf").exists(),
+        "oversized SI output file must not be created"
+    );
+
+    let _ = fs::remove_dir_all(&ws_root);
+}
+
+#[cfg(unix)]
+#[test]
+fn w4_fix6_red14_p0_workspace_confinement_blocks_pdata_plus1_cap_overflow_and_io_errors() {
+    use bondsmith_ai::tools::validate_path_within_workspace;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let base = temp_dir("w4-fix6-red14-p0");
+    let ws_root = base.join("ws");
+    let outside = base.join("outside_secret");
+    fs::create_dir_all(&ws_root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(ws_root.join(".osi")).unwrap();
+
+    fs::write(outside.join("secret_2rr"), vec![0u8; 64]).unwrap();
+    fs::write(outside.join("secret_acqus"), b"##END=\n").unwrap();
+    fs::write(ws_root.join(".osi/hidden_1r"), vec![0u8; 32]).unwrap();
+
+    // 1. `pdata/+1` symlink escaping workspace root ("+1".parse::<u32>() == Ok(1)).
+    let exp_plus1_dir_link = ws_root.join("exp_plus1_dir_escape");
+    fs::create_dir_all(exp_plus1_dir_link.join("pdata")).unwrap();
+    symlink(&outside, exp_plus1_dir_link.join("pdata/+1")).unwrap();
+    let err = validate_path_within_workspace(&ws_root, Path::new("exp_plus1_dir_escape"), true)
+        .expect_err("pdata/+1 escaping symlink must be blocked");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+    // 2. Real `pdata/+1` directory containing escaping `2rr` symlink.
+    let exp_plus1_child = ws_root.join("exp_plus1_child_escape");
+    fs::create_dir_all(exp_plus1_child.join("pdata/+1")).unwrap();
+    symlink(
+        outside.join("secret_2rr"),
+        exp_plus1_child.join("pdata/+1/2rr"),
+    )
+    .unwrap();
+    let err = validate_path_within_workspace(&ws_root, Path::new("exp_plus1_child_escape"), true)
+        .expect_err("pdata/+1/2rr escaping symlink must be blocked");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+    // 3. `pdata/+1` symlink targeting hidden `.osi` inside workspace.
+    let exp_plus1_osi = ws_root.join("exp_plus1_osi_escape");
+    fs::create_dir_all(exp_plus1_osi.join("pdata/+1")).unwrap();
+    symlink(
+        ws_root.join(".osi/hidden_1r"),
+        exp_plus1_osi.join("pdata/+1/1r"),
+    )
+    .unwrap();
+    let err = validate_path_within_workspace(&ws_root, Path::new("exp_plus1_osi_escape"), true)
+        .expect_err("pdata/+1/1r targeting .osi must be blocked");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+    // 4. Exceeding top-level cap (> 512 entries) must fail closed instead of silently truncating.
+    let exp_over_top = ws_root.join("exp_over_top_cap");
+    fs::create_dir_all(&exp_over_top).unwrap();
+    for i in 0..513usize {
+        fs::write(exp_over_top.join(format!("pad_{i:04}.txt")), b"x").unwrap();
+    }
+    symlink(outside.join("secret_acqus"), exp_over_top.join("ACQUS")).unwrap();
+    let err = validate_path_within_workspace(&ws_root, Path::new("exp_over_top_cap"), true)
+        .expect_err("> 512 entries must fail closed with PATH_TRAVERSAL");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+    // 5. Exceeding `pdata` cap (> 64 entries) must fail closed.
+    let exp_over_pdata = ws_root.join("exp_over_pdata_cap");
+    fs::create_dir_all(exp_over_pdata.join("pdata")).unwrap();
+    for i in 0..65usize {
+        fs::write(exp_over_pdata.join("pdata").join(format!("p_{i:03}")), b"x").unwrap();
+    }
+    let err = validate_path_within_workspace(&ws_root, Path::new("exp_over_pdata_cap"), true)
+        .expect_err("> 64 pdata entries must fail closed");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+    // 6. Exceeding `pdata/1` cap (> 64 entries) must fail closed.
+    let exp_over_proc = ws_root.join("exp_over_proc_cap");
+    fs::create_dir_all(exp_over_proc.join("pdata/1")).unwrap();
+    for i in 0..65usize {
+        fs::write(exp_over_proc.join("pdata/1").join(format!("f_{i:03}")), b"x").unwrap();
+    }
+    let err = validate_path_within_workspace(&ws_root, Path::new("exp_over_proc_cap"), true)
+        .expect_err("> 64 pdata/1 entries must fail closed");
+    assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+
+    // 7. Unreadable `pdata` directory must fail closed on `read_dir` error (non-root check).
+    let exp_unreadable = ws_root.join("exp_unreadable_pdata");
+    let unreadable_pdata = exp_unreadable.join("pdata");
+    fs::create_dir_all(&unreadable_pdata).unwrap();
+    fs::set_permissions(&unreadable_pdata, fs::Permissions::from_mode(0o000)).unwrap();
+    // Only assert if the OS actually denies read_dir (e.g., not running as root).
+    let os_denies_read = fs::read_dir(&unreadable_pdata).is_err();
+    if os_denies_read {
+        let err = validate_path_within_workspace(&ws_root, Path::new("exp_unreadable_pdata"), true)
+            .expect_err("unreadable pdata directory must fail closed");
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+    }
+    let _ = fs::set_permissions(&unreadable_pdata, fs::Permissions::from_mode(0o755));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn w4_fix6_red14_p1_non_streaming_ssrf_and_no_raw_url_secret_leak() {
+    use bondsmith_ai::providers::{list_models, test_connection};
+
+    let client = AiClient::new();
+    let msg = vec![ChatMessage {
+        role: ChatRole::User,
+        content: "hello".to_owned(),
+    }];
+
+    // 1. All non-streaming provider paths must reject link-local, unspecified, IPv4-mapped,
+    //    IPv4-compatible, and NAT64 SSRF addresses without attempting network I/O.
+    let ssrf_urls = [
+        "https://169.254.169.254",
+        "https://[fe80::1]",
+        "https://0.0.0.0",
+        "https://[::]",
+        "https://[::ffff:169.254.169.254]",
+        "https://[::ffff:0.0.0.0]",
+        "https://[::169.254.169.254]",
+        "https://[64:ff9b::169.254.169.254]",
+        "https://[64:ff9b::0.0.0.0]",
+    ];
+
+    for bad_url in ssrf_urls {
+        let mut ctx = ToolContext::new();
+
+        let anth = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new("sk-ant-test-ssrf")),
+            anthropic_base_url: Some(bad_url.to_owned()),
+            ..AiSettings::default()
+        };
+        assert!(
+            matches!(client.chat(&anth, &msg, &mut ctx), Err(bondsmith_ai::AiError::Config(_))),
+            "Anthropic chat must reject SSRF URL {bad_url}"
+        );
+        assert!(matches!(list_models(&anth), Err(bondsmith_ai::AiError::Config(_))));
+        assert!(!test_connection(&anth).ok);
+
+        let oai = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_api_key: Some(SecretString::new("sk-oai-test-ssrf")),
+            openai_base_url: bad_url.to_owned(),
+            ..AiSettings::default()
+        };
+        assert!(
+            matches!(client.chat(&oai, &msg, &mut ctx), Err(bondsmith_ai::AiError::Config(_))),
+            "OpenAI chat must reject SSRF URL {bad_url}"
+        );
+        assert!(matches!(list_models(&oai), Err(bondsmith_ai::AiError::Config(_))));
+        assert!(!test_connection(&oai).ok);
+
+        let gem = AiSettings {
+            active_provider: ProviderKind::GeminiApi,
+            gemini_api_key: Some(SecretString::new("gm-test-ssrf")),
+            gemini_base_url: Some(bad_url.to_owned()),
+            ..AiSettings::default()
+        };
+        assert!(
+            matches!(client.chat(&gem, &msg, &mut ctx), Err(bondsmith_ai::AiError::Config(_))),
+            "Gemini chat must reject SSRF URL {bad_url}"
+        );
+        assert!(matches!(list_models(&gem), Err(bondsmith_ai::AiError::Config(_))));
+        assert!(!test_connection(&gem).ok);
+
+        let oll = AiSettings {
+            active_provider: ProviderKind::OllamaLocal,
+            ollama_base_url: bad_url.to_owned(),
+            ..AiSettings::default()
+        };
+        assert!(
+            matches!(client.chat(&oll, &msg, &mut ctx), Err(bondsmith_ai::AiError::Config(_))),
+            "Ollama chat must reject SSRF URL {bad_url}"
+        );
+        assert!(matches!(list_models(&oll), Err(bondsmith_ai::AiError::Config(_))));
+        assert!(!test_connection(&oll).ok);
+        let detected = detect_available_providers(Some(&oll));
+        let oll_det = detected
+            .iter()
+            .find(|p| p.kind == ProviderKind::OllamaLocal)
+            .expect("Ollama entry");
+        assert!(!oll_det.available);
+    }
+
+    // 2. Malformed / disallowed URLs containing embedded credentials or query secrets must NEVER
+    //    leak the raw URL or secret substrings into AiError::Config messages.
+    let secret_cases = [
+        (
+            "http://alice:SUPER_SECRET_PASS_1@remote.example.com?api_key=LEAK_KEY_1",
+            &["SUPER_SECRET_PASS_1", "LEAK_KEY_1"][..],
+        ),
+        (
+            "http://remote.example.com?api_key=LEAK_KEY_2",
+            &["LEAK_KEY_2"][..],
+        ),
+        (
+            "ftp://remote.example.com?token=LEAK_KEY_3",
+            &["LEAK_KEY_3"][..],
+        ),
+        (
+            "not a valid url user:SECRET_PASS_4@host?secret=LEAK_KEY_4",
+            &["SECRET_PASS_4", "LEAK_KEY_4"][..],
+        ),
+    ];
+    for (raw_url, forbidden_tokens) in secret_cases {
+        let cfg = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_api_key: Some(SecretString::new("sk-test")),
+            openai_base_url: raw_url.to_owned(),
+            ..AiSettings::default()
+        };
+        let err = list_models(&cfg).expect_err("disallowed/malformed URL must error");
+        let text = err.to_string();
+        for tok in forbidden_tokens {
+            assert!(
+                !text.contains(tok),
+                "Config error leaked secret `{tok}` from raw URL: {text}"
+            );
+        }
+    }
+
+    // 3. Query strings and fragments on provider base URLs are stripped before path concatenation
+    //    and never leaked in `test_connection` summaries.
+    let srv = MockHttpServer::start(vec![
+        (200, json!({ "version": "0.6.0" })),
+        (200, json!({ "models": [{ "name": "qwen2.5:7b" }] })),
+    ]);
+    let oll_with_query = AiSettings {
+        active_provider: ProviderKind::OllamaLocal,
+        ollama_base_url: format!("{}?secret_q=HIDE_ME_777#frag_888", srv.base_url),
+        ..AiSettings::default()
+    };
+    let res = test_connection(&oll_with_query);
+    assert!(res.ok, "Ollama query-stripped base URL must succeed: {res:?}");
+    assert!(!res.summary.contains("HIDE_ME_777") && !res.summary.contains("frag_888"));
+    let reqs = srv.finish();
+    assert!(
+        reqs.iter().any(|(line, _, _)| line.contains("GET /api/version HTTP/")),
+        "expected clean /api/version path without query: {reqs:?}"
+    );
+    assert!(
+        reqs.iter().any(|(line, _, _)| line.contains("GET /api/tags HTTP/")),
+        "expected clean /api/tags path without query: {reqs:?}"
+    );
+}
+
+#[test]
+fn w4_fix6_red14_p1_all_23_mcp_tools_closed_schemas_and_nested_additional_properties() {
+    let engine = ToolEngine::new();
+    let specs = engine.tool_specs();
+    assert_eq!(specs.len(), 23);
+
+    // 1. Every single one of the 23 MCP tools must advertise `"additionalProperties": false`
+    //    at its top-level `inputSchema`.
+    for spec in &specs {
+        assert_eq!(
+            spec.input_schema
+                .get("additionalProperties")
+                .and_then(Value::as_bool),
+            Some(false),
+            "tool `{}` is missing top-level `additionalProperties: false`",
+            spec.name
+        );
+    }
+
+    // 2. Runtime rejection of unknown nested keys across tools 1-16.
+    let mut ctx = ToolContext::new();
+    let mut base_scene = SceneGraph::new("acs_journal_14_4pt");
+    base_scene
+        .atoms
+        .push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    ctx.active_scene = Some(base_scene);
+
+    let nested_bad_cases: Vec<(&str, Value)> = vec![
+        (
+            "build_reaction_scheme",
+            json!({
+                "rows": [{ "items": [{ "type": "text", "markup": "hi", "bogus_item_key": 1 }] }]
+            }),
+        ),
+        (
+            "style_and_annotate_scene",
+            json!({
+                "add_text_boxes": [{ "x": 0.0, "y": 0.0, "markup": "hi", "bogus_tb_key": true }]
+            }),
+        ),
+        (
+            "style_and_annotate_scene",
+            json!({
+                "add_arrows": [{
+                    "start": { "x": 0.0, "y": 0.0, "z": 9.0 },
+                    "end": { "x": 10.0, "y": 0.0 }
+                }]
+            }),
+        ),
+        (
+            "check_nmr_structure_consistency",
+            json!({
+                "smiles": "CCO",
+                "peaks": [{ "ppm": 3.65, "bogus_peak_key": 42 }]
+            }),
+        ),
+        (
+            "draft_experimental_section",
+            json!({
+                "smiles": "CCO",
+                "compound_name": "Ethanol",
+                "peaks": [{ "ppm": 3.65, "bogus_draft_key": "nope" }]
+            }),
+        ),
+        (
+            "auto_assign_nmr",
+            json!({
+                "smiles": "CCO",
+                "multiplets": [{ "ppm": 3.65, "bogus_mult_key": 123 }]
+            }),
+        ),
+        (
+            "calculate_stoichiometry",
+            json!({
+                "rows": [{ "name": "EtOH", "role": "reactant", "mw": 46.07, "bogus_row_key": true }]
+            }),
+        ),
+    ];
+
+    for (tool_name, args) in nested_bad_cases {
+        let err = engine
+            .execute(tool_name, args, &mut ctx)
+            .expect_err(&format!("{tool_name} must reject unknown nested key"));
+        assert!(
+            matches!(err, bondsmith_ai::AiError::InvalidArgs { .. }),
+            "expected InvalidArgs for {tool_name}, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("unexpected argument key"),
+            "expected nested unknown key error for {tool_name}, got: {err}"
+        );
+    }
+
+    // 3. Valid extended properties (`align`, `control` on `style_and_annotate_scene`, and
+    //    `length_pt`, `font_size_pt`, `scale` on `build_reaction_scheme`) must remain accepted.
+    engine
+        .execute(
+            "style_and_annotate_scene",
+            json!({
+                "add_text_boxes": [{ "x": 0.0, "y": 0.0, "markup": "Note", "align": "center" }],
+                "add_arrows": [{
+                    "start": { "x": 0.0, "y": 0.0 },
+                    "end": { "x": 40.0, "y": 0.0 },
+                    "control": { "x": 20.0, "y": 10.0 }
+                }]
+            }),
+            &mut ctx,
+        )
+        .expect("valid align/control properties must be accepted");
+
+    if require_rdkit_or_skip() {
+        engine
+            .execute(
+                "build_reaction_scheme",
+                json!({
+                    "rows": [{
+                        "items": [
+                            { "type": "molecule", "smiles": "CCO", "highlight_atoms": [0], "highlight_color": "#c81e32" },
+                            { "type": "arrow", "length_pt": 55.0, "above": "cat." },
+                            { "type": "text", "markup": "Product", "font_size_pt": 11.0, "padding_pt": 3.0 }
+                        ]
+                    }]
+                }),
+                &mut ctx,
+            )
+            .expect("valid SchemeItemSpec properties must be accepted");
+    }
+}
+
+#[test]
+fn w4_fix6_red14_p1_summary_only_redacts_2d_warnings_and_space_and_double_slash_paths() {
+    use bondsmith_ai::PrivacyTier;
+
+    // Include spaces AND a distinctive host marker in the workspace path!
+    let base = temp_dir("w4-fix6-secret-host-91");
+    let ws_root = base.join("My Secret Lab Drive").join("ws");
+    let exp_dir = ws_root.join("hsqc_warn_exp");
+    fs::create_dir_all(exp_dir.join("pdata/1")).unwrap();
+
+    // Valid Bruker 2D raw `ser` + `acqus` + `acqu2s`, paired with a truncated/broken `pdata/1/2rr`
+    // so `Bruker2D::read` succeeds via raw `ser` and records a `b2d.warnings` entry containing the
+    // full canonical host path from `SpectraIoError`!
+    fs::write(
+        exp_dir.join("acqus"),
+        "##$TD= 16\n##$DTYPA= 0\n##$BYTORDA= 0\n##$NC= 0\n##$SW= 10.0\n##$SW_h= 5000.0\n\
+         ##$SFO1= 500.0\n##$BF1= 500.0\n##$O1= 2500.0\n##$NUC1= <1H>\n##$PULPROG= <hsqcetgp>\n\
+         ##$GRPDLY= 0\n##END=\n",
+    )
+    .unwrap();
+    fs::write(
+        exp_dir.join("acqu2s"),
+        "##$TD= 8\n##$FnMODE= 4\n##$SW= 100.0\n##$SW_h= 12500.0\n\
+         ##$SFO1= 125.0\n##$BF1= 125.0\n##$O1= 8750.0\n##$NUC1= <13C>\n##END=\n",
+    )
+    .unwrap();
+    // Bruker `ser` pads each F2 row to a 1024-byte block boundary (256 i32 words).
+    let mut ser_bytes = vec![0u8; 8 * 1024];
+    for r in 0..8usize {
+        let row_off = r * 1024;
+        for c in 0..8usize {
+            let amp = if r == 0 && c == 0 { 10_000i32 } else { 100i32 };
+            let off = row_off + c * 8;
+            ser_bytes[off..off + 4].copy_from_slice(&amp.to_le_bytes());
+        }
+    }
+    fs::write(exp_dir.join("ser"), &ser_bytes).unwrap();
+    // Broken `pdata/1/procs` + `proc2s` + truncated `2rr` triggers a warning containing host path!
+    fs::write(
+        exp_dir.join("pdata/1/procs"),
+        "##$SI= 16\n##$XDIM= 16\n##$BYTORDP= 0\n##$DTYPP= 0\n##$NC_proc= 0\n##$OFFSET= 10.0\n\
+         ##$SW_p= 5000.0\n##$SF= 500.0\n##END=\n",
+    )
+    .unwrap();
+    fs::write(
+        exp_dir.join("pdata/1/proc2s"),
+        "##$SI= 16\n##$XDIM= 16\n##$BYTORDP= 0\n##$DTYPP= 0\n##$NC_proc= 0\n##$OFFSET= 120.0\n\
+         ##$SW_p= 12500.0\n##$SF= 125.0\n##END=\n",
+    )
+    .unwrap();
+    fs::write(exp_dir.join("pdata/1/2rr"), [0u8; 4]).unwrap();
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new()
+        .with_workspace_root(ws_root.clone())
+        .with_privacy_tier(PrivacyTier::SummaryOnly);
+
+    let out = engine
+        .execute(
+            "process_2d_nmr",
+            json!({
+                "path": "hsqc_warn_exp",
+                "format": "bruker_2d",
+                "prefer_processed": false,
+                "f2_zf_size": 16,
+                "f1_zf_size": 16
+            }),
+            &mut ctx,
+        )
+        .expect("process_2d_nmr should succeed via raw ser while emitting a warning");
+
+    let warnings = out.result["warnings"].as_array().expect("warnings array");
+    assert!(
+        !warnings.is_empty(),
+        "expected Bruker2D::read warning for truncated 2rr"
+    );
+    for w in warnings {
+        let ws = w.as_str().unwrap_or("");
+        assert!(
+            !ws.contains("w4-fix6-secret-host-91") && !ws.contains("My Secret Lab Drive"),
+            "SummaryOnly leaked raw host path in process_2d_nmr warning: {ws}"
+        );
+    }
+
+    // Also test SummaryOnly sweep without workspace root on space-containing & `//`-prefixed paths.
+    let mut ctx_no_root = ToolContext::new().with_privacy_tier(PrivacyTier::SummaryOnly);
+    let broken_space = base.join("My Secret Lab Drive").join("missing_b1d");
+    fs::create_dir_all(&broken_space).unwrap();
+    let err_space = engine
+        .execute(
+            "process_bruker_1d_nmr",
+            json!({ "bruker_path": broken_space.to_string_lossy() }),
+            &mut ctx_no_root,
+        )
+        .expect_err("broken space-containing path must error");
+    let msg_space = err_space.to_string();
+    assert!(
+        !msg_space.contains("w4-fix6-secret-host-91") && !msg_space.contains("My Secret Lab Drive"),
+        "SummaryOnly leaked space-containing host path: {msg_space}"
+    );
+
+    let double_slash = format!("/{}", broken_space.to_string_lossy());
+    let err_dslash = engine
+        .execute(
+            "process_bruker_1d_nmr",
+            json!({ "bruker_path": double_slash }),
+            &mut ctx_no_root,
+        )
+        .expect_err("broken //-prefixed path must error");
+    let msg_dslash = err_dslash.to_string();
+    assert!(
+        !msg_dslash.contains("w4-fix6-secret-host-91")
+            && !msg_dslash.contains("My Secret Lab Drive"),
+        "SummaryOnly leaked //-prefixed host path: {msg_dslash}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn w4_fix6_red14_p1_loopback_clients_bypass_http_proxy_and_bounded_json_reads() {
+    use bondsmith_ai::async_stream::MAX_TOTAL_STREAM_BYTES;
+    use bondsmith_ai::providers::list_models;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. RED-14 P1 #5: Spawn compiled `bondsmith-mcp` with poisoned HTTP_PROXY & ALL_PROXY and
+    //    verify BOTH `tools.rs::live_bridge_http_client()` (`inspect_study`) and
+    //    `mcp_server.rs::McpServer::new()` (`add_molecule_to_canvas` pushing scene) bypass the
+    //    proxy and talk directly to the loopback Live Bridge (zero `unsafe` env mutation!).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy trap");
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_bg = Arc::clone(&proxy_hits);
+    let proxy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy_stop_bg = Arc::clone(&proxy_stop);
+    proxy_listener.set_nonblocking(true).unwrap();
+
+    let proxy_thread = thread::spawn(move || {
+        while !proxy_stop_bg.load(Ordering::Acquire) {
+            match proxy_listener.accept() {
+                Ok((mut stream, _)) => {
+                    proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Proxy Trap\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrap",
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut seed_scene = SceneGraph::new("acs_journal_14_4pt");
+    seed_scene
+        .atoms
+        .push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    let bridge_srv = MockHttpServer::start(vec![
+        // inspect_study: GET /api/study, GET /api/scene, GET /api/selection
+        (200, json!({ "study_id": "proxy-test", "title": "Clean Direct Loopback" })),
+        (200, json!({ "scene": seed_scene })),
+        (200, json!({ "selection": [] })),
+        // style_and_annotate_scene: GET /api/scene (fresh fetch) + POST /api/scene (McpServer push!)
+        (200, json!({ "scene": seed_scene })),
+        (200, json!({ "ok": true })),
+    ]);
+    let mcp_bin = env!("CARGO_BIN_EXE_bondsmith-mcp");
+    let mut child = Command::new(mcp_bin)
+        .env("HTTP_PROXY", format!("http://{proxy_addr}"))
+        .env("http_proxy", format!("http://{proxy_addr}"))
+        .env("ALL_PROXY", format!("http://{proxy_addr}"))
+        .env("all_proxy", format!("http://{proxy_addr}"))
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("BONDSMITH_BRIDGE_URL", &bridge_srv.base_url)
+        .env("BONDSMITH_BRIDGE_TOKEN", "proxy-bypass-token-999")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bondsmith-mcp");
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let reqs = [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "inspect_study", "arguments": {} } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "style_and_annotate_scene",
+                "arguments": { "add_text_boxes": [{ "x": 10.0, "y": 10.0, "markup": "ProxySafe" }] }
+            } }),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().expect("wait bondsmith-mcp");
+    proxy_stop.store(true, Ordering::Release);
+    let _ = proxy_thread.join();
+    let bridge_reqs = bridge_srv.finish();
+
+    assert!(out.status.success(), "bondsmith-mcp failed: {:?}", out.stderr);
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "loopback Live Bridge request MUST NOT route through HTTP_PROXY/ALL_PROXY!"
+    );
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout_str.contains("Clean Direct Loopback"),
+        "expected direct live study response, got: {stdout_str}"
+    );
+    assert!(
+        stdout_str.contains("pushed_to_live_window"),
+        "expected McpServer POST /api/scene to succeed directly bypassing proxy, got: {stdout_str}"
+    );
+    assert!(
+        bridge_reqs
+            .iter()
+            .any(|(line, _, _)| line.starts_with("POST /api/scene ")),
+        "expected POST /api/scene directly on bridge server: {bridge_reqs:?}"
+    );
+
+    // 2. RED-14 P2 #9: non-streaming HTTP JSON responses exceeding MAX_TOTAL_STREAM_BYTES (32 MiB)
+    //    must be rejected with a bounded size error rather than unbounded `resp.json()`.
+    let big_listener = TcpListener::bind("127.0.0.1:0").expect("bind oversized json server");
+    let big_addr = big_listener.local_addr().unwrap();
+    let big_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = big_listener.accept() {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let total_body = MAX_TOTAL_STREAM_BYTES + 1024;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {total_body}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(header.as_bytes()).is_ok() {
+                let prefix = b"{\"models\":[{\"name\":\"";
+                let _ = stream.write_all(prefix);
+                let chunk = vec![b'a'; 65_536];
+                let mut sent = prefix.len();
+                while sent + 16 < total_body {
+                    let take = chunk.len().min(total_body - sent - 4);
+                    if stream.write_all(&chunk[..take]).is_err() {
+                        break;
+                    }
+                    sent += take;
+                }
+                let _ = stream.write_all(b"\"}]}");
+            }
+        }
+    });
+
+    let cfg = AiSettings {
+        active_provider: ProviderKind::OllamaLocal,
+        ollama_base_url: format!("http://{big_addr}"),
+        ..AiSettings::default()
+    };
+    let err = list_models(&cfg).expect_err("oversized > 32 MiB non-streaming JSON must error");
+    let _ = big_thread.join();
+    assert!(
+        err.to_string().contains("exceeded maximum response size"),
+        "expected bounded response size error, got: {err}"
+    );
+}
+
+#[test]
+fn w4_fix6_red02_p1_5_varian_2d_single_phase_qf_preserves_f1_orientation() {
+    // RED-02 P1-5: Varian 2D `SinglePhase` QF (`gHMBC`/`gCOSY`) must pass unconjugated `v2d.data`
+    // with `f2.reversed = true` (NOT `v2d.bruker_sign_data()`), so an off-carrier cross-peak lands
+    // at its TRUE F1 chemical shift rather than being mirrored about the F1 carrier!
+    let ws_root = temp_dir("w4-fix6-varian-qf");
+    let v_dir = ws_root.join("ghmbc_qf.fid");
+    fs::create_dir_all(&v_dir).unwrap();
+
+    // Parameters:
+    //   F2 (1H): sfrq = 400 MHz, sw = 4000 Hz (10 ppm), carrier = 5.0 ppm (left = 10.0 ppm)
+    //   F1 (13C): dfrq = 100 MHz, sw1 = 10000 Hz (100 ppm), carrier = 70.0 ppm (left = 120.0 ppm)
+    //   SinglePhase QF: phase = 1, array = "", ni = 32, cols = 32 (np = 64)
+    let ni = 32usize;
+    let cols = 32usize;
+    let np = cols * 2;
+    let procpar_entries: &[(&str, &str)] = &[
+        ("seqfil", "\"gHMBC\""),
+        ("tn", "\"H1\""),
+        ("dn", "\"C13\""),
+        ("sfrq", "400.0"),
+        ("dfrq", "100.0"),
+        ("reffrq", "400.0"),
+        ("reffrq1", "100.0"),
+        ("refsource1", "\"dfrq\""),
+        ("sw", "4000.0"),
+        ("sw1", "10000.0"),
+        ("rfl", "2000.0"),
+        ("rfp", "2000.0"),
+        ("rfl1", "5000.0"),
+        ("rfp1", "7000.0"),
+        ("np", "64"),
+        ("ni", "32"),
+        ("phase", "1"),
+        ("array", "\"\""),
+        ("rp", "0.0"),
+        ("lp", "0.0"),
+    ];
+    let mut procpar = String::new();
+    for (k, v) in procpar_entries {
+        let is_text = v.starts_with('"');
+        let kind = if is_text { 2 } else { 1 };
+        procpar.push_str(&format!(
+            "{k} {kind} {kind} 1e+18 -1e+18 0 2 1 0 1 64\n1 {v} \n0 \n"
+        ));
+    }
+    fs::write(v_dir.join("procpar"), procpar.as_bytes()).unwrap();
+
+    // Place a single synthetic resonance clearly downfield of carrier in BOTH axes:
+    //   F2 = carrier + 2.5 ppm = 7.50 ppm -> b2 = +8 bins (sw = 10 ppm over 32 pts = 0.3125 ppm/bin)
+    //   F1 = carrier + 31.25 ppm = 101.25 ppm -> b1 = +10 bins (sw1 = 100 ppm over 32 pts = 3.125 ppm/bin)
+    //   (If wrongly conjugated via `bruker_sign_data()`, F1 would mirror to 70 - 31.25 = 38.75 ppm!)
+    let b2 = 8.0_f64;
+    let b1 = 10.0_f64;
+    let two_pi = std::f64::consts::TAU;
+
+    let status: u16 = 0x01 | 0x08; // S_DATA | S_FLOAT
+    let ebytes = 4usize;
+    let tbytes = np * ebytes;
+    let bbytes = 28 + tbytes;
+    let mut fid = Vec::new();
+    for v in [ni, 1usize, np, ebytes, tbytes, bbytes] {
+        fid.extend_from_slice(&(v as i32).to_be_bytes());
+    }
+    fid.extend_from_slice(&0i16.to_be_bytes());
+    fid.extend_from_slice(&status.to_be_bytes());
+    fid.extend_from_slice(&1i32.to_be_bytes());
+
+    for t1 in 0..ni {
+        let mut head = [0u8; 28];
+        head[2..4].copy_from_slice(&status.to_be_bytes());
+        head[4..6].copy_from_slice(&((t1 + 1) as i16).to_be_bytes());
+        head[8..12].copy_from_slice(&1i32.to_be_bytes());
+        fid.extend_from_slice(&head);
+        let w1 = two_pi * b1 * (t1 as f64) / (ni as f64);
+        for t2 in 0..cols {
+            let w2 = two_pi * b2 * (t2 as f64) / (cols as f64);
+            // Varian SinglePhase QF: F2 rotates as exp(-i w2 t2), F1 rotates as exp(+i w1 t1).
+            let phase = w1 - w2;
+            let amp = 1000.0 * (-(t1 as f64) * 0.03 - (t2 as f64) * 0.03).exp();
+            fid.extend_from_slice(&((amp * phase.cos()) as f32).to_be_bytes());
+            fid.extend_from_slice(&((amp * phase.sin()) as f32).to_be_bytes());
+        }
+    }
+    fs::write(v_dir.join("fid"), &fid).unwrap();
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new().with_workspace_root(ws_root.clone());
+    let out = engine
+        .execute(
+            "process_2d_nmr",
+            json!({
+                "path": "ghmbc_qf.fid",
+                "format": "varian_2d",
+                "f2_zf_size": 32,
+                "f1_zf_size": 32,
+                "max_peaks": 5
+            }),
+            &mut ctx,
+        )
+        .expect("process_2d_nmr Varian 2D SinglePhase QF must succeed");
+
+    assert_eq!(out.result["vendor_format"], "varian_2d");
+    let peaks = out.result["cross_peaks"].as_array().expect("cross_peaks");
+    assert!(!peaks.is_empty(), "expected picked cross-peak");
+    let top = &peaks[0];
+    let f2_ppm = top["f2_ppm"].as_f64().unwrap();
+    let f1_ppm = top["f1_ppm"].as_f64().unwrap();
+    assert!(
+        (f2_ppm - 7.50).abs() < 0.5,
+        "expected F2 ~7.50 ppm, got {f2_ppm} (peak: {top})"
+    );
+    assert!(
+        (f1_ppm - 101.25).abs() < 4.0,
+        "expected TRUE F1 ~101.25 ppm (NOT mirrored ~38.75 ppm!), got {f1_ppm} (peak: {top})"
+    );
+
+    let _ = fs::remove_dir_all(&ws_root);
+}
+
+#[test]
+fn w4_fix6_red14_p2_export_atomic_sidecar_tool_name_and_si_non_array_compounds() {
+    let ws_root = temp_dir("w4-fix6-red14-p2");
+    let engine = ToolEngine::new();
+    let mut scene = SceneGraph::new("acs_journal_14_4pt");
+    scene.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    scene.atoms.push(SceneAtom::new(AtomId(2), "O", 14.4, 0.0));
+    scene
+        .bonds
+        .push(SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Single));
+
+    let mut ctx = ToolContext::new()
+        .with_workspace_root(ws_root.clone())
+        .with_allowed_export_dir(ws_root.clone())
+        .with_exporter(Arc::new(ChemRenderExporter::new()));
+    ctx.active_scene = Some(scene);
+
+    // 1. RED-14 P2 #8: Pre-existing OSI sidecar with `overwrite: false` must fail BEFORE writing
+    //    the primary SVG (transactional sidecar pre-check).
+    let svg_path = ws_root.join("transactional.svg");
+    let sidecar_path = ws_root.join("transactional.osi-molecule.json");
+    fs::write(&sidecar_path, b"existing-sidecar").unwrap();
+
+    let err = engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "svg",
+                "output_path": "transactional.svg",
+                "emit_osi_sidecar": true,
+                "overwrite": false
+            }),
+            &mut ctx,
+        )
+        .expect_err("existing sidecar without overwrite=true must error");
+    assert!(err.to_string().contains("overwrite"), "got: {err}");
+    assert!(
+        !svg_path.exists(),
+        "primary SVG must NOT be written when sidecar pre-check fails!"
+    );
+
+    // Clean atomic `!overwrite` export leaves no temp files behind.
+    let fresh_svg = ws_root.join("fresh_atomic.svg");
+    engine
+        .execute(
+            "export_publication_figure",
+            json!({
+                "format": "svg",
+                "output_path": "fresh_atomic.svg",
+                "overwrite": false
+            }),
+            &mut ctx,
+        )
+        .expect("fresh atomic !overwrite export must succeed");
+    assert!(fresh_svg.exists());
+    let leftover_tmps: Vec<_> = fs::read_dir(&ws_root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".bondsmith-tmp-"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "leftover temp files: {leftover_tmps:?}");
+
+    // 2. RED-14 P2 #8: `compile_supporting_info` overwrite error reports tool="compile_supporting_info"
+    //    (not hardcoded "export_publication_figure").
+    fs::write(ws_root.join("existing_si.pdf"), b"%PDF-1.4\n").unwrap();
+    let si_err = engine
+        .execute(
+            "compile_supporting_info",
+            json!({
+                "format": "pdf",
+                "output_path": "existing_si.pdf",
+                "overwrite": false
+            }),
+            &mut ctx,
+        )
+        .expect_err("existing SI PDF without overwrite=true must fail");
+    match si_err {
+        bondsmith_ai::AiError::InvalidArgs { tool, message } => {
+            assert_eq!(tool, "compile_supporting_info");
+            assert!(message.contains("overwrite"), "got: {message}");
+        }
+        other => panic!("expected InvalidArgs for compile_supporting_info, got: {other:?}"),
+    }
+
+    // 3. RED-14 P2 #11: non-array `compounds` must error instead of silently falling through to active_scene.
+    let bad_cmpds_err = engine
+        .execute(
+            "compile_supporting_info",
+            json!({
+                "format": "pdf",
+                "output_path": "should_not_create.pdf",
+                "compounds": "not-an-array"
+            }),
+            &mut ctx,
+        )
+        .expect_err("non-array compounds must be rejected");
+    assert!(matches!(bad_cmpds_err, bondsmith_ai::AiError::InvalidArgs { .. }));
+    assert!(!ws_root.join("should_not_create.pdf").exists());
+
+    let _ = fs::remove_dir_all(&ws_root);
+}
+
+#[test]
+fn w5_clean2_vfy06_p1_1_full_seven_field_nmr_peak_chaining_across_all_four_tools() {
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new();
+
+    // Build full 7-field `NmrPeak` items (every Option populated) so serde emits all 7 keys:
+    // `ppm`, `rel_intensity`, `polarity`, `multiplicity`, `integral`, `j_hz`, `ppm_range`.
+    let full_peaks = vec![
+        NmrPeak {
+            ppm: 3.72,
+            rel_intensity: 0.82,
+            polarity: "positive".to_owned(),
+            multiplicity: Some("q".to_owned()),
+            integral: Some(2.0),
+            j_hz: Some(vec![7.0]),
+            ppm_range: Some([3.76, 3.68]),
+        },
+        NmrPeak {
+            ppm: 1.25,
+            rel_intensity: 1.0,
+            polarity: "positive".to_owned(),
+            multiplicity: Some("t".to_owned()),
+            integral: Some(3.0),
+            j_hz: Some(vec![7.0]),
+            ppm_range: Some([1.28, 1.22]),
+        },
+    ];
+    let peaks_json = serde_json::to_value(&full_peaks).expect("serialize full 7-field NmrPeak");
+    let first_obj = peaks_json[0].as_object().expect("NmrPeak object");
+    for key in [
+        "ppm",
+        "rel_intensity",
+        "polarity",
+        "multiplicity",
+        "integral",
+        "j_hz",
+        "ppm_range",
+    ] {
+        assert!(
+            first_obj.contains_key(key),
+            "serialized full NmrPeak must include `{key}`"
+        );
+    }
+
+    // 1. `detect_nmr_impurities` accepts full 7-field `NmrPeak` items cleanly under additionalProperties: false.
+    let imp_out = engine
+        .execute(
+            "detect_nmr_impurities",
+            json!({
+                "solvent": "CDCl3",
+                "nucleus": "1H",
+                "peaks": peaks_json.clone()
+            }),
+            &mut ctx,
+        )
+        .expect("detect_nmr_impurities must accept full 7-field NmrPeak items");
+    assert_eq!(imp_out.result["input_peak_count"], 2);
+    assert!(
+        imp_out.result["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .any(|m| m["compound"].as_str().unwrap_or("").to_ascii_lowercase().contains("ethanol")),
+        "expected ethanol impurity match in CDCl3 from 3.72 & 1.25 ppm: {}",
+        imp_out.result
+    );
+
+    // Unknown nested key on `detect_nmr_impurities` is STILL rejected.
+    let bad_imp = engine
+        .execute(
+            "detect_nmr_impurities",
+            json!({
+                "solvent": "CDCl3",
+                "peaks": [{ "ppm": 3.72, "bogus_imp_key": 1 }]
+            }),
+            &mut ctx,
+        )
+        .expect_err("detect_nmr_impurities must still reject unknown nested keys");
+    assert!(bad_imp.to_string().contains("unexpected argument key"));
+
+    // 2. `auto_assign_nmr` accepts full 7-field `NmrPeak` items (including `rel_intensity`).
+    let mut etoh_scene = SceneGraph::new("acs_journal_14_4pt");
+    etoh_scene.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    etoh_scene.atoms.push(SceneAtom::new(AtomId(2), "C", 14.4, 0.0));
+    etoh_scene.atoms.push(SceneAtom::new(AtomId(3), "O", 28.8, 0.0));
+    etoh_scene
+        .bonds
+        .push(SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Single));
+    etoh_scene
+        .bonds
+        .push(SceneBond::new(BondId(2), AtomId(2), AtomId(3), BondOrder::Single));
+    let assign_out = engine
+        .execute(
+            "auto_assign_nmr",
+            json!({
+                "scene_json": serde_json::to_value(&etoh_scene).unwrap(),
+                "nucleus": "1H",
+                "multiplets": peaks_json.clone()
+            }),
+            &mut ctx,
+        )
+        .expect("auto_assign_nmr must accept full 7-field NmrPeak items");
+    assert!(
+        assign_out.result["matched_count"].as_u64().unwrap_or(0) >= 2,
+        "expected >=2 matched multiplets: {}",
+        assign_out.result
+    );
+
+    if !require_rdkit_or_skip() {
+        return;
+    }
+
+    // 3. `check_nmr_structure_consistency` accepts full 7-field `NmrPeak` items.
+    let chk_out = engine
+        .execute(
+            "check_nmr_structure_consistency",
+            json!({
+                "smiles": "CCO",
+                "nucleus": "1H",
+                "solvent": "CDCl3",
+                "peaks": peaks_json.clone()
+            }),
+            &mut ctx,
+        )
+        .expect("check_nmr_structure_consistency must accept full 7-field NmrPeak items");
+    assert_eq!(chk_out.result["observed_peak_count"], 2);
+    assert_eq!(chk_out.result["formula"], "C2H6O");
+
+    // 4. `draft_experimental_section` accepts BOTH raw full 7-field `NmrPeak` arrays AND a
+    //    directly serialized `ExperimentalDraftRequest`.
+    let draft_req = ExperimentalDraftRequest {
+        smiles: "CCO".to_owned(),
+        compound_name: "Ethanol (1a)".to_owned(),
+        journal: ExperimentalJournalStyle::Acs,
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: 500.0,
+        solvent: "CDCl3".to_owned(),
+        peaks: full_peaks,
+        yield_text: Some("95%".to_owned()),
+        appearance: Some("colorless liquid".to_owned()),
+    };
+    let draft_out = engine
+        .execute(
+            "draft_experimental_section",
+            serde_json::to_value(&draft_req).expect("serialize ExperimentalDraftRequest"),
+            &mut ctx,
+        )
+        .expect("draft_experimental_section must accept serialized ExperimentalDraftRequest");
+    let plain = draft_out.result["plain_text"].as_str().unwrap_or("");
+    assert!(plain.contains("3.72"), "expected 3.72 ppm in draft: {plain}");
+    assert!(plain.contains("1.25"), "expected 1.25 ppm in draft: {plain}");
+
+    // 5. Real end-to-end tool chaining: pipe `process_bruker_1d_nmr` output (`peaks` and
+    //    `multiplets`) directly into all 4 downstream tools without stripping any fields.
+    let bmrb_1h = workspace_root().join("tests/oracle/fixtures/bmrb/bmse000427_1H");
+    if bmrb_1h.is_dir() {
+        let proc_out = engine
+            .execute(
+                "process_bruker_1d_nmr",
+                json!({ "bruker_path": bmrb_1h.to_string_lossy() }),
+                &mut ctx,
+            )
+            .expect("process_bruker_1d_nmr on BMRB 1H");
+        let proc_peaks = proc_out.result["peaks"].clone();
+        let proc_multiplets = if proc_out.result["multiplets"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            proc_out.result["multiplets"].clone()
+        } else {
+            proc_peaks.clone()
+        };
+
+        engine
+            .execute(
+                "check_nmr_structure_consistency",
+                json!({ "smiles": "CCO", "nucleus": "1H", "solvent": "D2O", "peaks": proc_peaks.clone() }),
+                &mut ctx,
+            )
+            .expect("chain process_bruker_1d_nmr -> check_nmr_structure_consistency");
+        engine
+            .execute(
+                "draft_experimental_section",
+                json!({
+                    "smiles": "CCO",
+                    "compound_name": "BMRB Chained Sample",
+                    "journal": "acs",
+                    "nucleus": "1H",
+                    "solvent": "D2O",
+                    "peaks": proc_multiplets.clone()
+                }),
+                &mut ctx,
+            )
+            .expect("chain process_bruker_1d_nmr -> draft_experimental_section");
+        engine
+            .execute(
+                "auto_assign_nmr",
+                json!({ "smiles": "CCO", "nucleus": "1H", "multiplets": proc_multiplets.clone() }),
+                &mut ctx,
+            )
+            .expect("chain process_bruker_1d_nmr -> auto_assign_nmr");
+        engine
+            .execute(
+                "detect_nmr_impurities",
+                json!({ "solvent": "D2O", "nucleus": "1H", "peaks": proc_peaks }),
+                &mut ctx,
+            )
+            .expect("chain process_bruker_1d_nmr -> detect_nmr_impurities");
     }
 }

@@ -7,14 +7,22 @@
 //! drag-phase + min-max `NMR1` Tier-2 binary viewport streaming.
 
 pub mod apodize;
+pub mod assign2d;
 pub mod baseline;
+pub mod contour2d;
+pub mod deconv;
 pub mod digital_filter;
 pub mod error;
 pub mod fft;
+pub mod heteronuclei;
+pub mod impurities;
 pub mod multiplet;
 pub mod phase;
 pub mod pipeline;
+pub mod pipeline2d;
 pub mod predict;
+pub mod pseudo2d;
+pub mod qnmr;
 pub mod reference;
 
 pub use apodize::{Apodization, DcOffsetReport, apply_apodization, apply_first_point_scale, remove_dc_offset};

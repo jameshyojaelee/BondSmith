@@ -43,6 +43,7 @@ pub mod ai;
 pub mod commands;
 pub mod payload;
 pub mod state;
+pub mod v05_pure;
 
 #[cfg(test)]
 mod tests;
@@ -118,6 +119,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::assign_delete_link,
             commands::nmr_predict_shifts,
             commands::nmr_auto_assign,
+            commands::nmr_detect_impurities,
+            commands::nmr_deconvolve_region,
             commands::chem_search_names,
             commands::chem_resolve_name,
             commands::chem_structure_to_name,
@@ -128,6 +131,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::chem_compute_stoichiometry,
             commands::chem_generate_conformer_3d,
             commands::chem_copy_format_text,
+            commands::chem_export_chemfig,
+            commands::chem_export_nmredata,
+            commands::chem_export_si_docx,
+            commands::chem_build_helm_biopolymer,
             ai::ai_detect_providers,
             ai::ai_save_settings,
             ai::ai_chat,
@@ -155,9 +162,11 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         .on_event(|app, event| {
             if matches!(event, RunEvent::Exit)
                 && let Some(state) = app.try_state::<BondSmithState>()
-                && let Ok(mut engine) = state.engine.lock()
             {
-                engine.cleanup_bruker_temp_dirs();
+                if let Ok(mut engine) = state.engine.lock() {
+                    engine.cleanup_bruker_temp_dirs();
+                }
+                state.clear_bruker_experiment_grants();
             }
         })
         .build()

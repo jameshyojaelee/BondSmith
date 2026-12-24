@@ -1441,3 +1441,89 @@ fn fix4_fulmer_solvents_doublet_cap_dept_pulprog_and_gm_guard() {
         "extreme lb_hz in Gm must stay finite"
     );
 }
+
+/// RED-06 P0-1, P0-2, P2-2, P2-3: Non-finite / unphysical `temp_k` for `D2O`, `±Inf` samples
+/// in `spec`, `13C{1H}` / Unicode nucleus normalization, and `propagate_iupac_xi_sf` validation.
+#[test]
+fn red06_reference_non_finite_temp_inf_samples_and_xi_guards() {
+    use nmr_dsp::reference::{
+        auto_reference_solvent_with_window, d2o_hod_ppm, iupac_xi_ratio, propagate_iupac_xi_sf,
+    };
+
+    let n = 4096usize;
+    let sw_hz = 6000.0;
+    let sf = 500.0;
+    let offset = 10.0;
+    let sw_ppm = sw_hz / sf;
+    let ppm_per_bin = sw_ppm / n as f64;
+    let hod_298 = d2o_hod_ppm(298.15);
+
+    let mut d2o_spec = vec![0.0_f64; n];
+    let ck = ((offset - hod_298) / ppm_per_bin).round() as usize;
+    for (k, dst) in d2o_spec.iter_mut().enumerate() {
+        let x = (k as f64 - ck as f64) / 4.0;
+        *dst = 100.0 / (1.0 + x * x);
+    }
+
+    // P0-1 & P2-3: NaN, +Inf, -Inf, and unphysical 0.0 K must fall back cleanly to 298.15 K.
+    for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -50.0, 900.0] {
+        let res = auto_reference_solvent_with_window(
+            &d2o_spec,
+            offset,
+            sw_hz,
+            sf,
+            "1H",
+            "D2O",
+            Some(bad_t),
+            Some(0.20),
+        )
+        .unwrap_or_else(|| panic!("D2O with bad temp {bad_t} should fall back to 298.15 K"));
+        assert!(res.target_ppm.is_finite());
+        assert!(res.observed_ppm.is_finite());
+        assert!(res.delta_ppm.is_finite());
+        assert!((res.target_ppm - hod_298).abs() < 1e-12);
+        assert!(res.delta_ppm.abs() < 0.01);
+    }
+
+    // P0-2: +Inf spike inside search window must NOT hijack referencing.
+    let mut inf_spike = d2o_spec.clone();
+    let bogus_k = ((offset - (hod_298 + 0.15)) / ppm_per_bin).round() as usize;
+    inf_spike[bogus_k] = f64::INFINITY;
+    let res_inf = auto_reference_solvent(&inf_spike, offset, sw_hz, sf, "1H", "D2O", Some(298.15))
+        .expect("real HOD peak should still win over +Inf spike");
+    assert!(res_inf.observed_ppm.is_finite() && res_inf.delta_ppm.is_finite());
+    assert!((res_inf.observed_ppm - hod_298).abs() < 0.01);
+
+    // P0-2: Finite peak adjacent to -Inf must never produce NaN observed_ppm / delta_ppm.
+    let mut neg_inf_adj = vec![0.0_f64; n];
+    neg_inf_adj[ck] = 100.0;
+    neg_inf_adj[ck - 1] = f64::NEG_INFINITY;
+    let res_adj = auto_reference_solvent(&neg_inf_adj, offset, sw_hz, sf, "1H", "D2O", Some(298.15));
+    if let Some(r) = res_adj {
+        assert!(r.observed_ppm.is_finite() && r.delta_ppm.is_finite());
+    }
+
+    // P2-3 & P2-7: Decoupled "13C{1H}" and Unicode "¹³C" / "¹⁹F" work in reference helpers.
+    let mut c13_spec = vec![0.0_f64; n];
+    let sf_c = 125.76;
+    let sw_c = 25_000.0;
+    let off_c = 150.0;
+    let ppb_c = (sw_c / sf_c) / n as f64;
+    let ck_c = ((off_c - 77.16) / ppb_c).round() as usize;
+    let j_bins = (32.0 / (sw_c / n as f64)).round() as usize;
+    for center in [ck_c - j_bins, ck_c, ck_c + j_bins] {
+        for (k, dst) in c13_spec.iter_mut().enumerate() {
+            let x = (k as f64 - center as f64) / 2.0;
+            *dst += 100.0 / (1.0 + x * x);
+        }
+    }
+    assert!(auto_reference_solvent(&c13_spec, off_c, sw_c, sf_c, "13C{1H}", "CDCl3", None).is_some());
+    assert!(auto_reference_solvent(&c13_spec, off_c, sw_c, sf_c, "¹³C", "CDCl3", None).is_some());
+    assert!(iupac_xi_ratio("¹⁹F").is_some());
+    assert!(iupac_xi_ratio("¹³C{¹H}").is_some());
+
+    // P2-2: propagate_iupac_xi_sf rejects non-finite and non-positive sf_1h_mhz.
+    for bad_sf in [0.0, -500.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(propagate_iupac_xi_sf(bad_sf, "13C"), None);
+    }
+}

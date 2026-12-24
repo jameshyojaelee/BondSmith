@@ -64,6 +64,9 @@
     "assign_delete_link",
     "nmr_predict_shifts",
     "nmr_auto_assign",
+    // v0.5 pure-compute NMR analysis
+    "nmr_detect_impurities",
+    "nmr_deconvolve_region",
     // Naming, templates, med-chem, MS, stoichiometry, 3D
     "chem_search_names",
     "chem_resolve_name",
@@ -75,6 +78,11 @@
     "chem_compute_stoichiometry",
     "chem_generate_conformer_3d",
     "chem_copy_format_text",
+    // v0.5 pure-compute publishing & biopolymers
+    "chem_export_chemfig",
+    "chem_export_nmredata",
+    "chem_export_si_docx",
+    "chem_build_helm_biopolymer",
     // BYO-key AI (direct HTTPS / local server)
     "ai_detect_providers",
     "ai_save_settings",

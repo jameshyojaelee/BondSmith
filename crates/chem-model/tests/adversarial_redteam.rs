@@ -1044,4 +1044,53 @@ fn save_chemz_and_save_chem_dir_refuse_symlinks() {
         save_chem_dir(&study, &leaf_dir_link),
         Err(PackageError::UnsafeArchiveEntry(_))
     ));
+
+    // RED-17 P1-2: `nonexistent/../escape_link/out.chemz` traversal bypass must be rejected
+    // BEFORE creating `nonexistent` or following `escape_link`.
+    let outside_dir = dir.join("outside_escape");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let escape_link = dir.join("escape_link");
+    symlink(&outside_dir, &escape_link).unwrap();
+    let traversal_zip = dir
+        .join("nonexistent")
+        .join("..")
+        .join("escape_link")
+        .join("out.chemz");
+    let traversal_dir = dir
+        .join("nonexistent")
+        .join("..")
+        .join("escape_link")
+        .join("out.chem");
+    assert!(matches!(
+        save_chemz(&study, &traversal_zip),
+        Err(PackageError::UnsafeArchiveEntry(_))
+    ));
+    assert!(matches!(
+        save_chem_dir(&study, &traversal_dir),
+        Err(PackageError::UnsafeArchiveEntry(_))
+    ));
+    assert!(
+        !dir.join("nonexistent").exists(),
+        "must not create intermediate nonexistent directory"
+    );
+    assert!(
+        !outside_dir.join("out.chemz").exists() && !outside_dir.join("out.chem").exists(),
+        "must not write through symlink escape"
+    );
+
+    // Leaf root-owned system symlink (e.g. `/tmp` on macOS) must also be rejected as the leaf
+    // target, while saving inside `/tmp/<subdir>` remains allowed.
+    let tmp_path = std::path::Path::new("/tmp");
+    if std::fs::symlink_metadata(tmp_path)
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        assert!(matches!(
+            save_chemz(&study, tmp_path),
+            Err(PackageError::UnsafeArchiveEntry(_))
+        ));
+        assert!(matches!(
+            save_chem_dir(&study, tmp_path),
+            Err(PackageError::UnsafeArchiveEntry(_))
+        ));
+    }
 }

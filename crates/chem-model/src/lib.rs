@@ -6,20 +6,26 @@
 extern crate bondsmith_memfs as std;
 
 pub mod cdx;
+pub mod chem_ext;
 pub mod conformer;
 pub mod export;
+pub mod helm;
 pub mod ids;
 pub mod import;
 pub mod keymap;
 pub mod lint;
+pub mod mechanism;
 pub mod naming;
+pub mod nmredata;
 pub mod package;
 pub mod scene;
 pub mod scheme;
+pub mod si_docx;
 pub mod stoich;
 pub mod style;
 pub mod study;
 pub mod templates;
+pub mod tlc;
 
 pub use ids::{
     ArrowId, AssignmentLink, AssignmentProvenance, AtomId, BondId, ChemTargetId, HSlot,

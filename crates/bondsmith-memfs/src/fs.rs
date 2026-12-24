@@ -191,6 +191,32 @@ pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
     Ok(())
 }
 
+/// Minimal `std::fs::DirBuilder` stand-in for `wasm32-unknown-unknown`.
+#[derive(Clone, Debug, Default)]
+pub struct DirBuilder {
+    recursive: bool,
+}
+
+impl DirBuilder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { recursive: false }
+    }
+
+    pub fn recursive(&mut self, recursive: bool) -> &mut Self {
+        self.recursive = recursive;
+        self
+    }
+
+    pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+        if self.recursive {
+            create_dir_all(path)
+        } else {
+            create_dir(path)
+        }
+    }
+}
+
 pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = absolute(path.as_ref());
     let mut tree = tree();
@@ -573,5 +599,26 @@ mod tests {
         assert_eq!(absolute(Path::new("a/./b/../c")), Path::new("/a/c"));
         assert_eq!(absolute(Path::new("/../x")), Path::new("/x"));
         assert_eq!(canonicalize(".").unwrap(), Path::new("/"));
+    }
+
+    #[test]
+    fn dir_builder_handles_non_recursive_and_recursive_creation() {
+        let root = dir("dir-builder");
+        assert_eq!(
+            kind(DirBuilder::new().create(root.join("missing/leaf"))),
+            ErrorKind::NotFound
+        );
+        DirBuilder::new().create(root.join("single")).unwrap();
+        assert!(metadata(root.join("single")).unwrap().is_dir());
+        assert_eq!(
+            kind(DirBuilder::new().create(root.join("single"))),
+            ErrorKind::AlreadyExists
+        );
+
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        builder.create(root.join("deep/a/b")).unwrap();
+        assert!(metadata(root.join("deep/a/b")).unwrap().is_dir());
+        builder.create(root.join("deep/a/b")).unwrap();
     }
 }

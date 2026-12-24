@@ -188,6 +188,9 @@ impl AcquisitionParams {
         let bf1 = req_pos_f("BF1")?;
         let sw_ppm = req_pos_f("SW")?;
         let sw_hz = req_pos_f("SW_h")?;
+        if !(((sfo1 - bf1) * 1e6) / bf1).is_finite() || !(sw_hz / bf1).is_finite() {
+            return Err(SpectraIoError::missing("acqus", "BF1"));
+        }
         let o1 = match p.get_f64("O1") {
             Some(v) if v.is_finite() => v,
             Some(_) => return Err(SpectraIoError::missing("acqus", "O1")),

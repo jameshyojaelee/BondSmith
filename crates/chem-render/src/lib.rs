@@ -3,10 +3,13 @@
 //! - Standalone SVG 1.1/2.0 (outlined `<path>` or editable `<text>`, explicit `pt`, `<metadata>`) + `< 30 KB` `.chem/preview.svg`
 //! - 600-DPI PNG via `resvg` + `tiny-skia` with exact `pHYs` (`23,622 px/m`) + zstd `iTXt` (`BioForHumanityChemScene`)
 
+pub mod chemfig;
 pub mod metadata;
 pub mod pdf;
 pub mod png;
+pub mod si_pdf;
 pub mod spectrum;
+pub mod spectrum2d;
 pub mod svg;
 
 use chem_layout::{DisplayScene, FontRegistry, LayoutError, LayoutOptions, compile_scene};

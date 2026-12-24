@@ -9,19 +9,27 @@
 
 #include "chem_bridge.h"
 
+#include <Geometry/Transform3D.h>
 #include <GraphMol/CIPLabeler/CIPLabeler.h>
 #include <GraphMol/Chirality.h>
 #include <GraphMol/CoordGen.h>
 #include <GraphMol/Depictor/RDDepictor.h>
 #include <GraphMol/Descriptors/MolDescriptors.h>
+#include <GraphMol/DistGeomHelpers/Embedder.h>
 #include <GraphMol/FileParsers/FileParsers.h>
 #include <GraphMol/FileParsers/FileWriters.h>
+#include <GraphMol/ForceFieldHelpers/MMFF/MMFF.h>
+#include <GraphMol/ForceFieldHelpers/UFF/AtomTyper.h>
+#include <GraphMol/ForceFieldHelpers/UFF/UFF.h>
 #include <GraphMol/GraphMol.h>
+#include <GraphMol/MolAlign/AlignMolecules.h>
 #include <GraphMol/MolOps.h>
 #include <GraphMol/SanitException.h>
 #include <GraphMol/SmilesParse/SmilesParse.h>
 #include <GraphMol/SmilesParse/SmilesWrite.h>
+#include <GraphMol/Substruct/SubstructMatch.h>
 #include <GraphMol/inchi.h>
+#include <RDGeneral/ControlCHandler.h>
 #include <RDGeneral/FileParseException.h>
 #include <RDGeneral/RDLog.h>
 #include <RDGeneral/versions.h>
@@ -62,8 +70,11 @@ struct BridgeError : std::runtime_error {
   BridgeError(int32_t s, const std::string &msg) : std::runtime_error(msg), status(s) {}
 };
 
-std::mutex g_coordgen_mutex;  // CoordGen is not documented as reentrant
-std::mutex g_inchi_mutex;     // the IUPAC InChI library uses global state
+// RDKit global state lock: serializes CoordGen (not documented as reentrant),
+// IUPAC InChI (global state + rCleanUp SubstructMatch), CIP labeling, RDKit Depictor,
+// and 3D conformer embedding/deduplication (ControlCHandler SIGINT/d_gotSignal,
+// RDLog::LogStateSetter, and MolAlign::details::symmetrizeTerminalAtoms).
+std::mutex g_rdkit_global_mutex;
 std::once_flag g_log_once;
 
 void quiet_rdkit_logs() {
@@ -71,6 +82,20 @@ void quiet_rdkit_logs() {
   // caller instead.
   std::call_once(g_log_once, [] { boost::logging::disable_logs("rdApp.*"); });
 }
+
+// Serializes RDKit calls that touch unsynchronized process-global state
+// (ControlCHandler's SIGINT handler & d_gotSignal, RDLog::LogStateSetter, and
+// MolAlign::details::symmetrizeTerminalAtoms) and restores both the host's
+// SIGINT handler and quiet log settings on scope exit.
+// Member destruction order: ~RdkitGlobalGuard() body -> ~sigint_guard -> ~lock.
+struct RdkitGlobalGuard {
+  std::lock_guard<std::mutex> lock;
+  RDKit::ControlCHandler sigint_guard;
+  RdkitGlobalGuard() : lock(g_rdkit_global_mutex) {}
+  ~RdkitGlobalGuard() { boost::logging::disable_logs("rdApp.*"); }
+  RdkitGlobalGuard(const RdkitGlobalGuard &) = delete;
+  RdkitGlobalGuard &operator=(const RdkitGlobalGuard &) = delete;
+};
 
 char *dup_cstr_n(const char *s, size_t len) noexcept {
   if (s == nullptr) return nullptr;
@@ -383,7 +408,7 @@ LayoutEngine coordgen_layout(RDKit::RWMol &mol) {
   const LayoutEngine engine = largest_sssr_ring(mol) > kMaxCoordGenRingSize
                                   ? LayoutEngine::RdkitDepictor
                                   : LayoutEngine::CoordGen;
-  std::lock_guard<std::mutex> lock(g_coordgen_mutex);
+  RdkitGlobalGuard global_guard;
   mol.clearConformers();
   if (engine == LayoutEngine::CoordGen) {
     RDKit::CoordGen::CoordGenParams params;  // Schrodinger CoordGen (BSD-3)
@@ -449,7 +474,7 @@ InchiResult compute_inchi(const RDKit::ROMol &mol) {
   RDKit::ExtraInchiReturnValues rv;
   InchiResult out;
   {
-    std::lock_guard<std::mutex> lock(g_inchi_mutex);
+    RdkitGlobalGuard global_guard;
     out.inchi = RDKit::MolToInchi(mol, rv);
     if (!out.inchi.empty()) out.inchikey = RDKit::InchiToInchiKey(out.inchi);
   }
@@ -461,7 +486,11 @@ InchiResult compute_inchi(const RDKit::ROMol &mol) {
 std::string molecule_json(RDKit::RWMol &mol, Layout layout,
                           const InchiResult *precomputed_inchi = nullptr) {
   // 1. IUPAC 2013 CIP labels (new CIPLabeler; overwrites legacy _CIPCode).
-  RDKit::CIPLabeler::assignCIPLabels(mol);
+  //    assignCIPLabels invokes RDKit::ControlCHandler::reset(), so serialize and restore SIGINT.
+  {
+    RdkitGlobalGuard global_guard;
+    RDKit::CIPLabeler::assignCIPLabels(mol);
+  }
 
   // 2. Identifiers on the sanitized, aromatic form.
   //    When CoordGen replaces 2D coordinates, callers pass `precomputed_inchi` computed
@@ -565,6 +594,202 @@ std::string molecule_json(RDKit::RWMol &mol, Layout layout,
   out.push_back(']');
 
   top.str("molblock_v3000", molblock);
+  top.close();
+  return out;
+}
+
+int bond_order_3d(const RDKit::Bond *bond) {
+  if (bond->getIsAromatic()) return 4;
+  switch (bond->getBondType()) {
+    case RDKit::Bond::SINGLE: return 1;
+    case RDKit::Bond::DOUBLE: return 2;
+    case RDKit::Bond::TRIPLE: return 3;
+    case RDKit::Bond::AROMATIC: return 4;
+    default: return 1;
+  }
+}
+
+struct RankedConformer {
+  const RDKit::Conformer *conf;
+  double energy_kcal;
+  size_t original_idx;
+};
+
+constexpr unsigned int kMaxConformerAtoms = 600;
+constexpr double kPostMinRmsdThresh = 0.25;  // Angstrom, heavy-atom proper-rotation aligned
+
+std::vector<RDKit::MatchVectType> build_heavy_atom_align_maps(const RDKit::ROMol &mol) {
+  std::vector<RDKit::MatchVectType> maps;
+  RDKit::RWMol heavy_mol(mol);
+  for (unsigned i = 0; i < heavy_mol.getNumAtoms(); ++i) {
+    heavy_mol.getAtomWithIdx(i)->setProp<int>("_bs_orig_idx", static_cast<int>(i));
+  }
+  RDKit::MolOps::RemoveHsParameters rhp;
+  RDKit::MolOps::removeHs(heavy_mol, rhp, /*sanitize=*/false);
+
+  if (heavy_mol.getNumAtoms() >= 2) {
+    RDKit::RWMol query_mol(heavy_mol);
+    RDKit::MolAlign::details::symmetrizeTerminalAtoms(query_mol);
+    RDKit::SubstructMatchParameters sssps;
+    sssps.maxMatches = 256;
+    sssps.uniquify = false;
+    sssps.useChirality = false;
+    const auto raw_matches = RDKit::SubstructMatch(heavy_mol, query_mol, sssps);
+    maps.reserve(raw_matches.size());
+    for (const auto &m : raw_matches) {
+      if (m.size() != heavy_mol.getNumAtoms()) continue;
+      RDKit::MatchVectType mapped;
+      mapped.reserve(m.size());
+      for (const auto &pair : m) {
+        const int q_orig =
+            heavy_mol.getAtomWithIdx(static_cast<unsigned>(pair.first))
+                ->getProp<int>("_bs_orig_idx");
+        const int t_orig =
+            heavy_mol.getAtomWithIdx(static_cast<unsigned>(pair.second))
+                ->getProp<int>("_bs_orig_idx");
+        mapped.emplace_back(q_orig, t_orig);
+      }
+      maps.push_back(std::move(mapped));
+    }
+  }
+
+  if (maps.empty()) {
+    RDKit::MatchVectType fallback;
+    const bool only_heavy = heavy_mol.getNumAtoms() >= 2;
+    for (unsigned i = 0; i < mol.getNumAtoms(); ++i) {
+      if (only_heavy && mol.getAtomWithIdx(i)->getAtomicNum() == 1) {
+        continue;
+      }
+      fallback.emplace_back(static_cast<int>(i), static_cast<int>(i));
+    }
+    if (!fallback.empty()) {
+      maps.push_back(std::move(fallback));
+    }
+  }
+  return maps;
+}
+
+std::vector<RankedConformer> deduplicate_conformers_post_min(
+    const RDKit::ROMol &mol, const std::vector<RankedConformer> &sorted_ranked,
+    double rmsd_thresh) {
+  if (sorted_ranked.size() <= 1 || mol.getNumAtoms() < 2) {
+    return sorted_ranked;
+  }
+  const auto align_maps = build_heavy_atom_align_maps(mol);
+  if (align_maps.empty()) {
+    return sorted_ranked;
+  }
+
+  RDKit::MolAlign::BestAlignmentParams align_params;
+  align_params.map = align_maps;
+  align_params.numThreads = 1;
+  align_params.ignoreHs = false;  // `align_maps` already selects heavy atoms only
+
+  std::vector<RankedConformer> kept;
+  kept.reserve(sorted_ranked.size());
+  for (const auto &cand : sorted_ranked) {
+    const int prb_cid = static_cast<int>(cand.conf->getId());
+    bool is_duplicate = false;
+    for (const auto &ref : kept) {
+      const int ref_cid = static_cast<int>(ref.conf->getId());
+      try {
+        RDGeom::Transform3D trans;
+        RDKit::MatchVectType best_match;
+        const double rmsd = RDKit::MolAlign::getBestAlignmentTransform(
+            mol, mol, trans, best_match, align_params, prb_cid, ref_cid,
+            /*reflect=*/false);
+        if (std::isfinite(rmsd) && rmsd < rmsd_thresh) {
+          is_duplicate = true;
+          break;
+        }
+      } catch (const RDKit::MolAlign::MolAlignException &) {
+        // Treat alignment failure conservatively as non-duplicate so valid embeddings survive.
+      }
+    }
+    if (!is_duplicate) {
+      kept.push_back(cand);
+    }
+  }
+  return kept;
+}
+
+constexpr double kBoltzmannTempK = 298.15;
+// Exact CODATA gas constant R = 8.31446261815324 J/(mol*K) / 4184 J/kcal.
+constexpr double kGasConstantKcalMolK = 0.0019872042586408316;
+
+std::string conformer_ensemble_json(const RDKit::ROMol &mol,
+                                    const std::vector<RankedConformer> &ranked,
+                                    const std::string &method,
+                                    const std::string &force_field) {
+  const double rt = kGasConstantKcalMolK * kBoltzmannTempK;
+  const double min_energy = ranked.front().energy_kcal;
+
+  std::vector<double> rel_energies(ranked.size(), 0.0);
+  std::vector<double> weights(ranked.size(), 0.0);
+  double weight_sum = 0.0;
+  for (size_t i = 0; i < ranked.size(); ++i) {
+    const double rel = std::max(0.0, ranked[i].energy_kcal - min_energy);
+    rel_energies[i] = rel;
+    const double w = std::exp(-rel / rt);
+    weights[i] = w;
+    weight_sum += w;
+  }
+  if (weight_sum > 0.0 && std::isfinite(weight_sum)) {
+    for (double &w : weights) w /= weight_sum;
+  } else if (!weights.empty()) {
+    const double uniform = 1.0 / static_cast<double>(weights.size());
+    std::fill(weights.begin(), weights.end(), uniform);
+  }
+
+  std::string out;
+  out.reserve(1024 + ranked.size() * (256 + 96 * mol.getNumAtoms()));
+  JsonObj top(out);
+  top.str("method", method);
+  top.fixed("temperature_k", kBoltzmannTempK, 2);
+  top.key("conformers");
+  out.push_back('[');
+  for (size_t ci = 0; ci < ranked.size(); ++ci) {
+    if (ci > 0) out.push_back(',');
+    const RDKit::Conformer &conf = *ranked[ci].conf;
+    JsonObj cobj(out);
+    cobj.fixed("energy_kcal", ranked[ci].energy_kcal, 6);
+    cobj.fixed("rel_energy_kcal", rel_energies[ci], 6);
+    cobj.fixed("boltzmann_weight", weights[ci], 10);
+    cobj.str("force_field", force_field);
+
+    cobj.key("atoms");
+    out.push_back('[');
+    for (unsigned ai = 0; ai < mol.getNumAtoms(); ++ai) {
+      if (ai > 0) out.push_back(',');
+      const RDKit::Atom *atom = mol.getAtomWithIdx(ai);
+      const auto &p = conf.getAtomPos(ai);
+      JsonObj aobj(out);
+      aobj.num("index", ai);
+      aobj.num("atomic_num", atom->getAtomicNum());
+      aobj.str("symbol", atom->getSymbol());
+      aobj.fixed("x", std::isfinite(p.x) ? p.x : 0.0, 6);
+      aobj.fixed("y", std::isfinite(p.y) ? p.y : 0.0, 6);
+      aobj.fixed("z", std::isfinite(p.z) ? p.z : 0.0, 6);
+      aobj.close();
+    }
+    out.push_back(']');
+
+    cobj.key("bonds");
+    out.push_back('[');
+    bool first_bond = true;
+    for (const auto bond : mol.bonds()) {
+      if (!first_bond) out.push_back(',');
+      first_bond = false;
+      JsonObj bobj(out);
+      bobj.num("begin_idx", bond->getBeginAtomIdx());
+      bobj.num("end_idx", bond->getEndAtomIdx());
+      bobj.num("order", bond_order_3d(bond));
+      bobj.close();
+    }
+    out.push_back(']');
+    cobj.close();
+  }
+  out.push_back(']');
   top.close();
   return out;
 }
@@ -733,6 +958,159 @@ CHEM_BRIDGE_API int32_t chem_bridge_smiles_coords_f32(const char *smiles, uint8_
     *out_buf = buf;
     *out_len = bytes;
   });
+}
+
+CHEM_BRIDGE_API int32_t chem_bridge_embed_conformers_json(const char *smiles, int max_confs,
+                                                          int random_seed, int use_mmff94s,
+                                                          char **out_json, char **out_err) {
+  if (!init_outs(out_json, out_err)) return CHEM_BRIDGE_ERR_INVALID_ARGUMENT;
+  if (max_confs <= 0) {
+    set_err(out_err, "max_confs must be at least 1");
+    return CHEM_BRIDGE_ERR_INVALID_ARGUMENT;
+  }
+  std::string json;
+  const int32_t st = guarded(out_err, [&] {
+    auto work_mol = parse_smiles(smiles);
+    if (work_mol->getNumAtoms() == 0) {
+      throw BridgeError(CHEM_BRIDGE_ERR_PARSE, "molecule has no atoms");
+    }
+    if (work_mol->getNumAtoms() > kMaxConformerAtoms) {
+      throw BridgeError(CHEM_BRIDGE_ERR_INVALID_ARGUMENT,
+                        "molecule exceeds 600-atom limit for 3D conformer embedding");
+    }
+    const unsigned int target_confs = static_cast<unsigned int>(std::min(max_confs, 256));
+    std::string force_field;
+    std::string method;
+    std::vector<RankedConformer> ranked;
+
+    {
+      // Serialize RDKit embedding, force-field setup, and post-minimization RMSD
+      // deduplication (symmetrizeTerminalAtoms + SubstructMatch) because RDKit mutates
+      // unsynchronized globals (ControlCHandler, LogStateSetter, static SmartsParserParams),
+      // and restore the host process's SIGINT handler on scope exit.
+      RdkitGlobalGuard global_guard;
+
+      RDKit::MolOps::addHs(*work_mol);
+      if (work_mol->getNumAtoms() > kMaxConformerAtoms) {
+        throw BridgeError(
+            CHEM_BRIDGE_ERR_INVALID_ARGUMENT,
+            "molecule with explicit hydrogens exceeds 600-atom limit for 3D conformer embedding");
+      }
+
+      if (work_mol->getNumAtoms() == 1) {
+        auto *conf = new RDKit::Conformer(1);
+        conf->set3D(true);
+        conf->setAtomPos(0, RDGeom::Point3D(0.0, 0.0, 0.0));
+        work_mol->addConformer(conf, true);
+      } else {
+        RDKit::DGeomHelpers::EmbedParameters params = RDKit::DGeomHelpers::ETKDGv3;
+        // RDKit computes per-conformer seeds as `(ci + 1) * params.randomSeed` when
+        // `enableSequentialRandomSeeds` is false; `randomSeed == 0` collapses every
+        // conformer to seed 0 (1 unique conformer). Normalize non-positive seeds to
+        // strictly positive deterministic defaults while keeping overflow-safe folding.
+        params.randomSeed =
+            random_seed > 0 ? random_seed : (random_seed == 0 ? 0x517cc1b7 : 1);
+        params.numThreads = 1;
+        params.pruneRmsThresh = 0.35;
+        params.clearConfs = true;
+        params.enforceChirality = true;
+
+        RDKit::INT_VECT conf_ids;
+        RDKit::DGeomHelpers::EmbedMultipleConfs(*work_mol, conf_ids, target_confs, params);
+        if (conf_ids.empty()) {
+          params.useRandomCoords = true;
+          params.ignoreSmoothingFailures = true;
+          RDKit::DGeomHelpers::EmbedMultipleConfs(*work_mol, conf_ids, target_confs, params);
+        }
+        if (conf_ids.empty() || work_mol->getNumConformers() == 0) {
+          throw BridgeError(CHEM_BRIDGE_ERR_CHEMISTRY, "ETKDGv3 failed to embed any conformer");
+        }
+      }
+
+      std::vector<std::pair<int, double>> ff_res;
+
+      if (work_mol->getNumAtoms() == 1) {
+        ff_res.emplace_back(0, 0.0);
+        force_field = use_mmff94s != 0 ? "mmff94s" : "mmff94";
+        method = use_mmff94s != 0 ? "etkdgv3_mmff94s" : "etkdgv3_mmff94";
+      } else {
+        // RDKit's MMFFMolProperties checks `mmffVariant == "MMFF94s"` (case-sensitive lowercase `s`).
+        const std::string mmff_variant = use_mmff94s != 0 ? "MMFF94s" : "MMFF94";
+        RDKit::MMFF::MMFFOptimizeMoleculeConfs(*work_mol, ff_res, /*numThreads=*/1,
+                                               /*maxIters=*/1000, mmff_variant);
+        const bool mmff_ok =
+            !ff_res.empty() && ff_res.size() == work_mol->getNumConformers() &&
+            std::all_of(ff_res.begin(), ff_res.end(), [](const std::pair<int, double> &p) {
+              return p.first != -1 && std::isfinite(p.second);
+            });
+        if (mmff_ok) {
+          force_field = use_mmff94s != 0 ? "mmff94s" : "mmff94";
+          method = use_mmff94s != 0 ? "etkdgv3_mmff94s" : "etkdgv3_mmff94";
+        } else {
+          ff_res.clear();
+          const auto uff_types = RDKit::UFF::getAtomTypes(*work_mol);
+          bool uff_ok = false;
+          if (uff_types.second) {
+            RDKit::UFF::UFFOptimizeMoleculeConfs(*work_mol, ff_res, /*numThreads=*/1,
+                                                 /*maxIters=*/1000);
+            uff_ok =
+                !ff_res.empty() && ff_res.size() == work_mol->getNumConformers() &&
+                std::all_of(ff_res.begin(), ff_res.end(), [](const std::pair<int, double> &p) {
+                  return p.first != -1 && std::isfinite(p.second);
+                });
+          }
+          if (uff_ok) {
+            force_field = "uff";
+            method = "etkdgv3_uff";
+          } else {
+            ff_res.assign(work_mol->getNumConformers(), std::make_pair(0, 0.0));
+            force_field = "etkdgv3_unoptimized";
+            method = "etkdgv3_unoptimized";
+          }
+        }
+      }
+
+      ranked.reserve(work_mol->getNumConformers());
+      size_t idx = 0;
+      for (auto cit = work_mol->beginConformers(); cit != work_mol->endConformers();
+           ++cit, ++idx) {
+        const RDKit::Conformer *conf = cit->get();
+        bool all_finite = true;
+        for (unsigned ai = 0; ai < work_mol->getNumAtoms(); ++ai) {
+          const auto &p = conf->getAtomPos(ai);
+          if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            all_finite = false;
+            break;
+          }
+        }
+        if (!all_finite) continue;
+        const double e = idx < ff_res.size() && std::isfinite(ff_res[idx].second)
+                             ? ff_res[idx].second
+                             : 0.0;
+        ranked.push_back(RankedConformer{conf, e, idx});
+      }
+      if (ranked.empty()) {
+        throw BridgeError(CHEM_BRIDGE_ERR_INTERNAL, "no finite 3D conformers produced");
+      }
+
+      std::sort(ranked.begin(), ranked.end(),
+                [](const RankedConformer &a, const RankedConformer &b) {
+                  if (a.energy_kcal != b.energy_kcal) return a.energy_kcal < b.energy_kcal;
+                  return a.original_idx < b.original_idx;
+                });
+
+      // Post-minimization heavy-atom aligned RMSD deduplication (proper rotation only, det=+1)
+      // so conformers that relax into the same minimum do not inflate Boltzmann populations.
+      ranked = deduplicate_conformers_post_min(*work_mol, ranked, kPostMinRmsdThresh);
+      if (ranked.size() > target_confs) {
+        ranked.resize(target_confs);
+      }
+    }
+
+    json = conformer_ensemble_json(*work_mol, ranked, method, force_field);
+  });
+  if (st != CHEM_BRIDGE_OK) return st;
+  return emit_json(out_json, out_err, json);
 }
 
 }  // extern "C"

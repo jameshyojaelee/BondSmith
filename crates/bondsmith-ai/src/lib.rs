@@ -2,6 +2,8 @@
 //! tool engine, declarative multi-panel reaction scheme compiler, and standards-compliant
 //! `bondsmith-mcp` stdio server.
 
+pub mod async_stream;
+pub mod case_referee;
 pub mod config;
 pub mod error;
 pub mod mcp_configs;

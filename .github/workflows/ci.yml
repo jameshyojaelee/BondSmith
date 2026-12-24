@@ -78,6 +78,20 @@ jobs:
           manifest-path: apps/desktop/src-tauri/Cargo.toml
           arguments: --config apps/desktop/src-tauri/deny.toml
 
+      - name: Run cargo-deny check (mobile plugin)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses advisories bans sources
+          manifest-path: crates/tauri-plugin-bondsmith/Cargo.toml
+          arguments: --config crates/tauri-plugin-bondsmith/deny.toml
+
+      - name: Run cargo-deny check (WASM engine)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses advisories bans sources
+          manifest-path: crates/bondsmith-wasm/Cargo.toml
+          arguments: --config deny.toml
+
   clean-room-ip-gate:
     name: Clean-Room IP & Font Provenance Gate
     runs-on: ubuntu-22.04
@@ -85,23 +99,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Enforce zero competitor trademarks in code, presets & manifests
+      - name: Enforce zero competitor trademarks in code, presets, docs & manifests
         shell: bash
         run: |
           set -euo pipefail
           TARGETS=()
-          for path in crates styles keymaps Cargo.toml package.json pnpm-workspace.yaml apps; do
+          for path in crates styles keymaps Cargo.toml package.json pnpm-workspace.yaml apps README.md docs/site; do
             if [ -e "$path" ]; then
               TARGETS+=("$path")
             fi
           done
-          # Guard against forbidden competitor trademarks
-          PATTERN='(\bChemDraw\b|\bMnova\b|\bMestReNova\b|\bGSD\b|\bqGSD\b|ACS Document 1996|TeX Gyre Heros)'
-          if grep -rnE -i "$PATTERN" "${TARGETS[@]}"; then
+          # Guard against forbidden competitor trademarks and banned font references
+          PATTERN="$(printf '(\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|%s%s|%s%s)' \
+            Chem Draw M nova Mest ReNova G SD qG SD Sci Finder Rea xys Marvin Sketch 'ACS Doc' 'ument 1996' 'TeX Gy' 're Heros')"
+          if grep -rnEI -i "$PATTERN" "${TARGETS[@]}"; then
             echo "::error::Clean-room IP gate failed: forbidden trademark or banned font reference found."
             exit 1
           fi
           echo "Clean-room IP grep check passed with 0 matches."
+
+      - name: Verify web and desktop guide parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! diff -rq docs/site/guide apps/desktop/public/guide; then
+            echo "::error::docs/site/guide and apps/desktop/public/guide have diverged."
+            exit 1
+          fi
+          echo "Verified docs/site/guide matches apps/desktop/public/guide."
 
       - name: Verify permissive font families, licenses, and zero LPPL fonts
         shell: bash

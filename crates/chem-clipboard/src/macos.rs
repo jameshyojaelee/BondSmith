@@ -15,7 +15,8 @@ use objc2_foundation::{NSArray, NSData, NSObject, NSObjectProtocol, NSString};
 
 use crate::types::{
     ClipboardError, ClipboardPayload, ClipboardReadResult, CopyProfile, UTI_PDF, UTI_PLAIN_TEXT,
-    UTI_PNG, UTI_SCENE, UTI_SVG,
+    UTI_PNG, UTI_SCENE, UTI_SVG, pdf_has_bondsmith_metadata, png_has_bondsmith_metadata,
+    svg_has_bondsmith_metadata,
 };
 
 /// Tracks how many times AppKit invoked `pasteboard:item:provideDataForType:` lazily.
@@ -205,61 +206,6 @@ fn read_type_on(pb: &NSPasteboard, uti: &str) -> Option<Vec<u8>> {
     Some(data.to_vec())
 }
 
-const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-const PNG_SCENE_ITXT_KEYWORD: &[u8] = b"BioForHumanityChemScene";
-const PDF_SCENE_MARKER: &[u8] = b"BioForHumanityChemScene:";
-const SVG_SCENE_TAG_PREFIX: &[u8] = b"<bondsmith:scene";
-
-fn svg_has_bondsmith_metadata(bytes: &[u8]) -> bool {
-    let n = SVG_SCENE_TAG_PREFIX.len();
-    bytes.windows(n).enumerate().any(|(i, w)| {
-        w == SVG_SCENE_TAG_PREFIX
-            && matches!(
-                bytes.get(i + n).copied(),
-                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
-            )
-    })
-}
-
-fn pdf_has_bondsmith_metadata(bytes: &[u8]) -> bool {
-    bytes
-        .windows(PDF_SCENE_MARKER.len())
-        .any(|w| w == PDF_SCENE_MARKER)
-}
-
-fn png_has_bondsmith_metadata(bytes: &[u8]) -> bool {
-    if bytes.len() < 8 || &bytes[..8] != PNG_SIGNATURE {
-        return false;
-    }
-    let mut pos = 8usize;
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes")) as usize;
-        let ctype = &bytes[pos + 4..pos + 8];
-        let Some(data_end) = (pos + 8).checked_add(len) else {
-            return false;
-        };
-        let Some(crc_end) = data_end.checked_add(4) else {
-            return false;
-        };
-        if crc_end > bytes.len() {
-            return false;
-        }
-        if ctype == b"iTXt" {
-            let data = &bytes[pos + 8..data_end];
-            if data.starts_with(PNG_SCENE_ITXT_KEYWORD)
-                && data.get(PNG_SCENE_ITXT_KEYWORD.len()) == Some(&0)
-            {
-                return true;
-            }
-        }
-        pos = crc_end;
-        if ctype == b"IEND" {
-            break;
-        }
-    }
-    false
-}
-
 fn read_smart_paste_on(pb: &NSPasteboard) -> Result<ClipboardReadResult, ClipboardError> {
     if let Some(bytes) = read_type_on(pb, UTI_SCENE)
         && !bytes.is_empty()
@@ -416,6 +362,7 @@ impl Drop for MacPasteboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{PNG_SCENE_ITXT_KEYWORD, PNG_SIGNATURE};
 
     fn write_multi_types(pb: &MacPasteboard, entries: &[(&str, &[u8])], plain_text: Option<&str>) {
         let item = NSPasteboardItem::new();

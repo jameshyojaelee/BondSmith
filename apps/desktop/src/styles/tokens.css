@@ -94,6 +94,7 @@
 
   --accent: #c81e32;
   --accent-strong: #a3172a;
+  --accent-hover: #a3172a;
   --accent-ink: #a3172a;
   --accent-rgb: 200, 30, 50;
   --accent-tint: rgba(200, 30, 50, 0.1);
@@ -150,6 +151,7 @@
 
   --accent: #d92d3a;
   --accent-strong: #f25562;
+  --accent-hover: #b71f2c;
   --accent-ink: #ff7a85;
   --accent-rgb: 217, 45, 58;
   --accent-tint: rgba(217, 45, 58, 0.16);

@@ -263,3 +263,73 @@ M  END
     assert!((m.atoms[0].x - 1.0e15).abs() < 1.0, "x={}", m.atoms[0].x);
     assert!((m.atoms[0].y - (-1.0e15)).abs() < 1.0, "y={}", m.atoms[0].y);
 }
+
+/// RED-09 P1: Concurrent `embed_conformers_etkdg` and `from_smiles` (CIPLabeler) calls
+/// must be race-free across RDKit globals (`ControlCHandler`, `RDLog::LogStateSetter`,
+/// `MolAlign::details::symmetrizeTerminalAtoms`) and produce valid deterministic ensembles.
+#[test]
+fn concurrent_native_etkdg_and_from_smiles_stress() {
+    let Some(rd) = rd() else { return };
+    if !rd.has_etkdg_conformers() {
+        assert!(
+            std::env::var("BONDSMITH_REQUIRE_RDKIT").as_deref() != Ok("1"),
+            "BONDSMITH_REQUIRE_RDKIT=1 but libchem_rdkit lacks chem_bridge_embed_conformers_json"
+        );
+        return;
+    }
+
+    let embed_inputs = [
+        "CCCC",
+        "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O",
+        "C[C@H]1CCCC[C@@H]1C",
+        "OB(O)c1ccccc1",
+    ];
+    let smiles_inputs = [
+        "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O",
+        "C[C@H](N)C(=O)O",
+        "F/C=C/F",
+        "CC(=O)Oc1ccccc1C(=O)O",
+    ];
+
+    let mut handles = Vec::new();
+    for t in 0..8usize {
+        handles.push(thread::spawn(move || {
+            for round in 0..3usize {
+                let s = embed_inputs[(t + round) % embed_inputs.len()];
+                let seed = if round == 0 { 0 } else { (t as u32) + 1 };
+                let json = rd
+                    .embed_conformers_etkdg(s, 6, seed, true)
+                    .unwrap_or_else(|e| panic!("thread {t} embed({s}): {e}"))
+                    .expect("native symbol available");
+                let ens = chem_rdkit_bridge::conformer_etkdg::parse_native_conformer_json(s, &json)
+                    .unwrap_or_else(|e| panic!("thread {t} parse({s}): {e}"));
+                assert!(!ens.conformers.is_empty(), "thread {t} {s}: empty ensemble");
+                for conf in &ens.conformers {
+                    assert!(
+                        conf.atoms
+                            .iter()
+                            .all(|a| a.x.is_finite() && a.y.is_finite() && a.z.is_finite()),
+                        "thread {t} {s}: non-finite 3D coords"
+                    );
+                }
+            }
+        }));
+    }
+    for t in 0..4usize {
+        handles.push(thread::spawn(move || {
+            for round in 0..6usize {
+                let s = smiles_inputs[(t + round) % smiles_inputs.len()];
+                let m = rd
+                    .from_smiles(s)
+                    .unwrap_or_else(|e| panic!("2D thread {t} ({s}): {e}"));
+                assert!(m.atoms.iter().all(|a| a.x.is_finite() && a.y.is_finite()));
+            }
+        }));
+    }
+
+    bounded("concurrent native ETKDG + CIP stress", move || {
+        for h in handles {
+            h.join().expect("concurrent native thread panicked");
+        }
+    });
+}

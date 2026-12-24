@@ -132,4 +132,16 @@ fn emf_walk_and_inject_never_panic_on_malformed_streams() {
     let mut full = emf.clone();
     full[48..52].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(inject_scene_comment_into_emf(&full, scene).is_none());
+
+    // 32-bit `usize` wrap vectors: `rec_size = 0xFFFF_FFFC` (4-byte aligned, wraps `offset + rec_size`
+    // on 32-bit targets) and `data_size = 0xFFFF_FFF8` (wraps `12 + data_size` on 32-bit targets).
+    let mut wrap_rec = minimal_emf();
+    wrap_rec[88..92].copy_from_slice(&0x0000_0046u32.to_le_bytes()); // EMR_COMMENT at offset 88
+    wrap_rec[92..96].copy_from_slice(&0xFFFF_FFFCu32.to_le_bytes());
+    assert!(extract_scene_from_emf_bytes(&wrap_rec).is_none());
+    assert!(inject_scene_comment_into_emf(&wrap_rec, scene).is_none());
+
+    let mut wrap_data = encode_emr_comment_record(scene);
+    wrap_data[8..12].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
+    assert!(extract_scene_from_emf_bytes(&wrap_data).is_none());
 }

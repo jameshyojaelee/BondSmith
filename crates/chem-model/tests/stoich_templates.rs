@@ -6,8 +6,10 @@ use chem_model::scene::{
 };
 use chem_model::scheme::{ArrowKind, RichText, SchemeArrow, TextAlign, TextBox};
 use chem_model::stoich::{
-    StoichRole, StoichRowInput, calculate_component_formula, calculate_scene_formula,
-    compute_stoichiometry, extract_arrow_conditions, extract_reaction_components,
+    BenchRowInput, SaltFormulaError, SchemeStepInput, StoichRole, StoichRowInput,
+    calculate_component_formula, calculate_scene_formula, compute_bench_stoichiometry,
+    compute_multi_step_yield, compute_stoichiometry, extract_arrow_conditions,
+    extract_reaction_components, parse_salt_formula, solvent_volume_ml,
 };
 use chem_model::templates::{
     all_templates, get_template, search_templates, template_categories, templates_by_category,
@@ -989,5 +991,600 @@ fn aromatic_five_ring_nh_and_ion_electron_mass() {
         (ion_sum.exact_mass - expected_nh4_plus).abs() < 1e-6,
         "NH4+ exact_mass={}, expected={expected_nh4_plus}",
         ion_sum.exact_mass
+    );
+}
+
+fn assert_close(actual: f64, expected: f64, tol: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() <= tol,
+        "{what}: got {actual}, expected {expected} (tolerance {tol})"
+    );
+}
+
+/// Bench row for `formula`, whose MW is left at 0 so it is resolved from the formula.
+fn bench_row(id: &str, role: StoichRole, formula: &str, equivalents: f64) -> BenchRowInput {
+    BenchRowInput::from(StoichRowInput {
+        component_id: id.to_owned(),
+        name: id.to_owned(),
+        role,
+        formula: formula.to_owned(),
+        mw: 0.0,
+        equivalents,
+        density_g_ml: None,
+        molarity_m: None,
+        purity_pct: 100.0,
+        is_limiting: false,
+    })
+}
+
+#[test]
+fn salts_hydrates_and_solvates_have_correct_formula_and_mw() {
+    // Expected weights are hand-summed from IUPAC atomic weights, not produced by the parser.
+    let cases: &[(&str, &str, f64)] = &[
+        ("C10H15N·HCl", "C10H16ClN", 185.695),
+        ("CuSO4·5H2O", "CuH10O9S", 249.677),
+        ("C12H18N2O·2TFA", "C16H20F6N2O5", 434.333),
+        ("C8H10O·0.5Et2O", "C10H15O1.5", 159.2285),
+        ("Na2CO3·10H2O", "CH20Na2O13", 286.138),
+        ("Pd2(dba)3·CHCl3", "C52H43Cl3O3Pd2", 1035.103),
+        ("Pd(dppf)Cl2·DCM", "C35H30Cl4FeP2Pd", 816.638),
+        ("Al(NO3)3·9H2O", "AlH18N3O18", 375.129),
+        ("Bu4NF·3H2O", "C16H42FNO3", 315.514),
+        ("TsOH·H2O", "C7H10O4S", 190.213),
+        // Formate salt (all-uppercase HCOOH) and peroxide (HOOH).
+        ("C10H15N·HCOOH", "C11H17NO2", 195.262),
+        ("HOOH", "H2O2", 34.014),
+        // A leading coefficient is also valid on the first component (sodium percarbonate).
+        ("2Na2CO3·3H2O2", "C2H6Na4O12", 314.018),
+        // An undotted formula is a single component.
+        ("C7H7BrO", "C7H7BrO", 187.036),
+    ];
+    for &(input, hill, mw) in cases {
+        let salt = parse_salt_formula(input).unwrap_or_else(|e| panic!("`{input}`: {e}"));
+        assert_eq!(salt.formula, input, "normalized notation");
+        assert_eq!(salt.hill_formula, hill, "Hill formula of `{input}`");
+        assert_close(salt.average_mw, mw, 1e-6, input);
+    }
+
+    // Monoisotopic mass: hand-summed from isotope masses.
+    let hcl_salt = parse_salt_formula("C10H15N·HCl").expect("HCl salt");
+    assert_close(hcl_salt.exact_mass, 185.097_127_198, 1e-6, "HCl salt exact mass");
+    // The parent (free base) stays available for MS, separate from the salt.
+    assert_eq!(hcl_salt.fragments.len(), 2);
+    assert_eq!(hcl_salt.fragments[0].label, "C10H15N");
+    assert_close(
+        hcl_salt.fragments[0].summary.exact_mass,
+        149.120_449_484,
+        1e-6,
+        "free base exact mass",
+    );
+    let pentahydrate = parse_salt_formula("CuSO4·5H2O").expect("pentahydrate");
+    assert_close(pentahydrate.exact_mass, 248.934_150_785, 1e-6, "pentahydrate exact mass");
+    assert_eq!(pentahydrate.fragments[1].coefficient, 5.0);
+    assert_eq!(pentahydrate.element_counts["O"], 9.0);
+}
+
+#[test]
+fn salt_separators_coefficients_and_common_solvates() {
+    // `.` separates components, and is a decimal point only inside a leading coefficient.
+    for (alternate, canonical) in [
+        ("CuSO4.5H2O", "CuSO4·5H2O"),
+        ("CuSO4*5H2O", "CuSO4·5H2O"),
+        ("CuSO4 • 5 H2O", "CuSO4·5H2O"),
+        ("CuSO₄·5H₂O", "CuSO4·5H2O"),
+        ("C10H15N.HCl", "C10H15N·HCl"),
+        ("C8H10O.0.5Et2O", "C8H10O·0.5Et2O"),
+        ("C8H10O*0.5Et2O", "C8H10O·0.5Et2O"),
+        ("C8H10O·1/2Et2O", "C8H10O·0.5Et2O"),
+        ("C8H10O·½Et2O", "C8H10O·0.5Et2O"),
+        ("C8H10O·1½H2O", "C8H10O·1.5H2O"),
+        ("C8H10O.1.5H2O", "C8H10O·1.5H2O"),
+    ] {
+        assert_eq!(
+            parse_salt_formula(alternate),
+            parse_salt_formula(canonical),
+            "`{alternate}` must equal `{canonical}`"
+        );
+        assert!(parse_salt_formula(canonical).is_ok());
+    }
+
+    // Every requested counterion/solvate, checked against its independent molecular formula.
+    let components: &[(&str, &str, f64)] = &[
+        ("HCl", "ClH", 36.458),
+        ("HBr", "BrH", 80.912),
+        ("TFA", "C2HF3O2", 114.022),
+        ("AcOH", "C2H4O2", 60.052),
+        ("MsOH", "CH4O3S", 96.100),
+        ("TsOH", "C7H8O3S", 172.198),
+        ("TfOH", "CHF3O3S", 150.070),
+        ("H2O", "H2O", 18.015),
+        ("MeOH", "CH4O", 32.042),
+        ("EtOH", "C2H6O", 46.069),
+        ("Et2O", "C4H10O", 74.123),
+        ("THF", "C4H8O", 72.107),
+        ("CHCl3", "CHCl3", 119.369),
+        ("DCM", "CH2Cl2", 84.927),
+        ("DMF", "C3H7NO", 73.095),
+        ("EtOAc", "C4H8O2", 88.106),
+        ("MeCN", "C2H3N", 41.053),
+        ("Toluene", "C7H8", 92.141),
+        ("Hexane", "C6H14", 86.178),
+    ];
+    for &(name, hill, mw) in components {
+        let salt = parse_salt_formula(&format!("C10H15N·2{name}"))
+            .unwrap_or_else(|e| panic!("`{name}`: {e}"));
+        let component = &salt.fragments[1];
+        assert_eq!(component.summary.formula, hill, "formula of `{name}`");
+        assert_close(component.summary.average_mw, mw, 1e-6, name);
+        assert_close(salt.average_mw, 149.237 + 2.0 * mw, 1e-6, name);
+    }
+
+    // Aliases also resolve as ligands: THF here must not become tritium + H + F.
+    let ticl4 = parse_salt_formula("TiCl4(THF)2").expect("TiCl4(THF)2");
+    assert_eq!(ticl4.hill_formula, "C8H16Cl4O2Ti");
+}
+
+#[test]
+fn malformed_or_ambiguous_salt_formulas_are_rejected() {
+    use SaltFormulaError as E;
+
+    assert_eq!(parse_salt_formula(""), Err(E::Empty));
+    assert_eq!(parse_salt_formula(" · "), Err(E::Empty));
+    assert_eq!(parse_salt_formula(&"C".repeat(513)), Err(E::TooLong));
+    for input in ["·HCl", "C10H15N·", "C10H15N··HCl", "CuSO4·5"] {
+        assert_eq!(parse_salt_formula(input), Err(E::EmptyFragment), "`{input}`");
+    }
+    for input in ["CuSO4·0H2O", "CuSO4·0.00001H2O", "CuSO4·1/0H2O", "CuSO4·99999H2O", "CuSO4·1/H2O"] {
+        assert!(
+            matches!(parse_salt_formula(input), Err(E::InvalidCoefficient(_))),
+            "`{input}` -> {:?}",
+            parse_salt_formula(input)
+        );
+    }
+    for input in [
+        "C10H15N·Xyz",
+        "CuSO4·xH2O",
+        "Pd2(dba3·CHCl3",
+        "C10H15N)·HCl",
+        "C0H4",
+        "C10H15N+·HCl",
+        "C99999H4",
+        // Reagent acronyms and aryl shorthand spell element symbols (N+B+S, D+B+U, argon, ...).
+        "NBS",
+        "DBU·HCl",
+        "DCC",
+        "ArB(OH)2",
+    ] {
+        assert!(
+            matches!(parse_salt_formula(input), Err(E::UnrecognizedFragment(_))),
+            "`{input}` -> {:?}",
+            parse_salt_formula(input)
+        );
+    }
+    // Genuine all-caps formulas are still accepted.
+    assert_close(parse_salt_formula("KOH").expect("KOH").average_mw, 56.105, 1e-6, "KOH");
+}
+
+#[test]
+fn drawn_dotted_labels_are_not_merged_into_one_formula() {
+    let formula_of = |label: &str| {
+        let mut scene = SceneGraph::default();
+        scene.atoms.push(SceneAtom::new(AtomId(1), label, 0.0, 0.0));
+        calculate_scene_formula(&scene)
+    };
+    let hydrate = formula_of("CuSO4·5H2O");
+    assert_eq!(hydrate.formula, "CuH10O9S");
+    assert_close(hydrate.average_mw, 249.677, 1e-6, "drawn pentahydrate");
+    assert_eq!(formula_of("CuSO4.5H2O").formula, "CuH10O9S");
+    assert_eq!(formula_of("CuSO4*5H2O").formula, "CuH10O9S");
+    assert_eq!(formula_of("BH3·THF").formula, "C4H11BO");
+    // A radical/attachment dot is not a salt separator.
+    assert_eq!(formula_of("·CH3").formula, "CH3");
+}
+
+#[test]
+fn stock_solutions_by_molarity_and_weight_percent() {
+    let mut substrate = bench_row("substrate", StoichRole::Reactant, "C7H7BrO", 1.0);
+    substrate.row.is_limiting = true;
+
+    let mut n_buli = bench_row("n-BuLi", StoichRole::Reagent, "nBuLi", 1.1);
+    n_buli.molarity_mol_per_l = Some(2.5);
+    let mut tbaf = bench_row("TBAF", StoichRole::Reagent, "Bu4NF", 1.2);
+    tbaf.molarity_mol_per_l = Some(1.0);
+    let mut h2o2 = bench_row("H2O2", StoichRole::Reagent, "H2O2", 1.0);
+    h2o2.wt_percent = Some(30.0);
+    h2o2.density_g_per_ml = Some(1.11);
+    let mut hcl = bench_row("HCl", StoichRole::Reagent, "HCl", 1.0);
+    hcl.wt_percent = Some(37.0);
+    hcl.density_g_per_ml = Some(1.18);
+    let mut nah = bench_row("NaH", StoichRole::Reagent, "NaH", 1.0);
+    nah.wt_percent = Some(60.0);
+
+    let rows = [substrate, n_buli, tbaf, h2o2, hcl, nah];
+    let bench = compute_bench_stoichiometry(&rows, 10.0, None, Some(0.2));
+    assert!(bench.warnings.is_empty(), "{:?}", bench.warnings);
+    assert_eq!(bench.dispensing.len(), bench.table.rows.len());
+    let [_, n_buli, tbaf, h2o2, hcl, nah] = &bench.dispensing[..] else {
+        panic!("one dispensing entry per row");
+    };
+
+    // 2.5 M n-BuLi: 11 mmol / 2.5 mmol/mL = 4.4 mL
+    assert_close(n_buli.volume_ml.expect("mL"), 4.4, 1e-9, "n-BuLi mL");
+    assert_close(n_buli.volume_ul.expect("uL"), 4400.0, 1e-6, "n-BuLi uL");
+    assert_close(n_buli.active_mass_mg, 704.616, 1e-6, "n-BuLi active mass");
+    assert_eq!(n_buli.gross_mass_mg, None);
+    // 1.0 M TBAF: 12 mmol = 12 mL
+    assert_close(tbaf.volume_ml.expect("mL"), 12.0, 1e-9, "TBAF mL");
+
+    // 30% H2O2: 340.14 mg / 0.30 = 1133.8 mg; / 1.11 g/mL = 1.02144 mL
+    assert_close(h2o2.active_mass_mg, 340.14, 1e-6, "H2O2 active mass");
+    assert_close(h2o2.gross_mass_mg.expect("gross"), 1133.8, 1e-6, "H2O2 gross mass");
+    assert_close(h2o2.volume_ml.expect("mL"), 1.021_441, 1e-6, "H2O2 mL");
+    // 37% HCl: 10 mmol in 0.83504 mL, i.e. the familiar ~12 M concentrated acid.
+    let hcl_ml = hcl.volume_ml.expect("mL");
+    assert_close(hcl_ml, 0.835_043, 1e-6, "HCl mL");
+    assert_close(10.0 / hcl_ml, 12.0, 0.05, "HCl molarity");
+    // 60% NaH: 239.98 mg / 0.60 = 399.97 mg. No density, so there is no volume to report.
+    assert_close(nah.gross_mass_mg.expect("gross"), 399.966_667, 1e-6, "NaH gross mass");
+    assert_eq!(nah.volume_ml, None);
+
+    // The core table agrees, so existing consumers and exports show the amount to weigh out.
+    assert_close(bench.table.rows[5].mass_mg, 399.966_667, 1e-6, "core NaH mass");
+    assert!(bench.table.markdown.contains("| 399.97 |"));
+
+    // 10 mmol at 0.2 M needs 50 mL of solvent.
+    assert_close(bench.solvent_volume_ml.expect("solvent"), 50.0, 1e-9, "solvent mL");
+    assert!(bench.table.markdown.contains("Solvent: 50.000 mL (0.2 M"));
+}
+
+#[test]
+fn bench_rows_match_core_calculation_and_guard_bad_inputs() {
+    // Rows without stock-solution data reproduce `compute_stoichiometry` exactly.
+    let core = [
+        StoichRowInput {
+            component_id: "a".to_owned(),
+            name: "A".to_owned(),
+            role: StoichRole::Reactant,
+            formula: "C7H7BrO".to_owned(),
+            mw: 187.036,
+            equivalents: 1.0,
+            density_g_ml: Some(1.494),
+            molarity_m: None,
+            purity_pct: 98.0,
+            is_limiting: true,
+        },
+        StoichRowInput {
+            component_id: "p".to_owned(),
+            name: "P".to_owned(),
+            role: StoichRole::Product,
+            formula: "C13H12O".to_owned(),
+            mw: 184.238,
+            equivalents: 1.0,
+            density_g_ml: None,
+            molarity_m: None,
+            purity_pct: 100.0,
+            is_limiting: false,
+        },
+    ];
+    let bench_rows: Vec<BenchRowInput> = core.iter().cloned().map(Into::into).collect();
+    let bench = compute_bench_stoichiometry(&bench_rows, 0.5, Some(80.0), None);
+    assert_eq!(bench.table, compute_stoichiometry(&core, 0.5, Some(80.0)));
+    assert_eq!(bench.solvent_volume_ml, None);
+
+    // JSON written for the original row type still loads, with the new fields absent.
+    let json = serde_json::to_string(&core[0]).expect("serialize");
+    let loaded: BenchRowInput = serde_json::from_str(&json).expect("legacy row JSON");
+    assert_eq!(loaded, BenchRowInput::from(core[0].clone()));
+
+    // Populated BenchRowInput round-trips cleanly through JSON, and zero-scale wt% gives 0 mg.
+    let mut wt_row = bench_row("h2o2", StoichRole::Reagent, "H2O2", 1.0);
+    wt_row.wt_percent = Some(30.0);
+    wt_row.density_g_per_ml = Some(1.11);
+    let wt_json = serde_json::to_string(&wt_row).expect("serialize bench row");
+    let wt_back: BenchRowInput = serde_json::from_str(&wt_json).expect("deserialize bench row");
+    assert_eq!(wt_back, wt_row);
+    let zero_scale = compute_bench_stoichiometry(&[wt_row], 0.0, None, Some(0.2));
+    assert_eq!(zero_scale.dispensing[0].gross_mass_mg, Some(0.0));
+    assert_eq!(zero_scale.dispensing[0].volume_ml, Some(0.0));
+    assert_eq!(zero_scale.solvent_volume_ml, Some(0.0));
+
+    // Invalid stock data is ignored and reported, never turned into a dose.
+    for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+        let mut row = bench_rows[0].clone();
+        row.molarity_mol_per_l = Some(bad);
+        row.wt_percent = Some(bad);
+        row.density_g_per_ml = Some(bad);
+        let table = compute_bench_stoichiometry(&[row], 0.5, None, Some(bad));
+        assert_eq!(table.warnings.len(), 4, "{:?}", table.warnings);
+        assert_eq!(table.solvent_volume_ml, None);
+        assert_eq!(table.dispensing[0].wt_percent, None);
+        assert_eq!(table.table.rows[0], bench.table.rows[0]);
+    }
+    let mut over = bench_rows[0].clone();
+    over.wt_percent = Some(300.0);
+    let over = compute_bench_stoichiometry(&[over], 0.5, None, None);
+    assert_eq!(over.dispensing[0].wt_percent, None);
+    assert_eq!(over.warnings.len(), 1);
+
+    // Unknown MW: a molar solution still has a volume, and the missing mass is reported.
+    let mut unknown = bench_row("mystery", StoichRole::Reactant, "", 1.0);
+    unknown.molarity_mol_per_l = Some(0.5);
+    let unknown = compute_bench_stoichiometry(&[unknown], 1.0, None, None);
+    assert_close(unknown.dispensing[0].volume_ml.expect("mL"), 2.0, 1e-9, "unknown MW mL");
+    assert_eq!(unknown.warnings.len(), 1);
+
+    assert_eq!(solvent_volume_ml(0.5, 0.1), Some(5.0));
+    assert_eq!(solvent_volume_ml(0.0, 0.1), Some(0.0));
+    for (mmol, molarity) in [(1.0, 0.0), (1.0, -0.2), (1.0, f64::NAN), (f64::NAN, 0.2), (-1.0, 0.2)]
+    {
+        assert_eq!(solvent_volume_ml(mmol, molarity), None, "{mmol} mmol at {molarity} M");
+    }
+
+    let empty = compute_bench_stoichiometry(&[], 1.0, None, Some(0.2));
+    assert!(empty.dispensing.is_empty() && empty.solvent_volume_ml.is_none());
+}
+
+/// 4-bromoanisole -> 4-methoxybiphenyl -> 4-phenylphenol -> 4-biphenylyl triflate.
+fn three_step_scheme() -> [SchemeStepInput; 3] {
+    let step = |name: &str, start: &str, reagent: BenchRowInput, product: &str| SchemeStepInput {
+        name: name.to_owned(),
+        rows: vec![
+            bench_row("start", StoichRole::Reactant, start, 1.0),
+            reagent,
+            bench_row("product", StoichRole::Product, product, 1.0),
+        ],
+        isolated_product_mg: None,
+        yield_pct: None,
+        target_concentration_m: None,
+    };
+    let mut bbr3 = bench_row("BBr3", StoichRole::Reagent, "BBr3", 1.5);
+    bbr3.molarity_mol_per_l = Some(1.0);
+
+    let mut steps = [
+        step(
+            "Suzuki coupling",
+            "C7H7BrO",
+            bench_row("PhB(OH)2", StoichRole::Reactant, "PhB(OH)2", 1.2),
+            "C13H12O",
+        ),
+        step("Demethylation", "C13H12O", bbr3, "C12H10O"),
+        step(
+            "Triflation",
+            "C12H10O",
+            bench_row("Tf2O", StoichRole::Reagent, "Tf2O", 1.2),
+            "C13H9F3O3S",
+        ),
+    ];
+    // 10 mmol x 184.238 = 1842.38 mg theoretical; 90% isolated.
+    steps[0].isolated_product_mg = Some(1658.142);
+    // 9 mmol x 170.211 = 1531.899 mg theoretical; 80% isolated.
+    steps[1].isolated_product_mg = Some(1225.5192);
+    // Final step has only a reported yield.
+    steps[2].yield_pct = Some(50.0);
+    steps[2].target_concentration_m = Some(0.2);
+    steps
+}
+
+#[test]
+fn three_step_scheme_propagates_amounts_and_overall_yield() {
+    let scheme = compute_multi_step_yield(&three_step_scheme(), 10.0);
+    assert!(scheme.warnings.is_empty(), "{:?}", scheme.warnings);
+    let [s1, s2, s3] = &scheme.steps[..] else {
+        panic!("three steps");
+    };
+
+    assert_close(s1.limiting_mmol, 10.0, 1e-9, "step 1 scale");
+    assert_close(s1.limiting_mass_mg, 1870.36, 1e-6, "step 1 limiting mass");
+    assert_close(s1.theoretical_product_mg, 1842.38, 1e-6, "step 1 theoretical");
+    assert_close(s1.step_yield_pct.expect("yield"), 90.0, 1e-9, "step 1 yield");
+    assert_close(s1.actual_product_mmol.expect("mmol"), 9.0, 1e-9, "step 1 product");
+
+    // The 9.0 mmol actually isolated, not the 10 mmol theoretical, sets the scale of step 2.
+    assert_close(s2.limiting_mmol, 9.0, 1e-9, "step 2 scale");
+    assert_close(s2.limiting_mass_mg, 1658.142, 1e-6, "step 2 uses the step 1 isolate");
+    assert_close(s2.theoretical_product_mg, 1531.899, 1e-6, "step 2 theoretical");
+    // 1.5 equiv BBr3 (1.0 M) on 9.0 mmol = 13.5 mL
+    let bbr3 = &s2.stoichiometry.dispensing[1];
+    assert_close(bbr3.volume_ml.expect("mL"), 13.5, 1e-9, "BBr3 mL");
+    assert_close(s2.cumulative_yield_pct.expect("cumulative"), 72.0, 1e-9, "after step 2");
+
+    assert_close(s3.limiting_mmol, 7.2, 1e-9, "step 3 scale");
+    assert_close(s3.theoretical_product_mg, 2176.3152, 1e-6, "step 3 theoretical");
+    assert_close(s3.stoichiometry.solvent_volume_ml.expect("mL"), 36.0, 1e-9, "step 3 solvent");
+
+    // 0.90 x 0.80 x 0.50 = 36%, which must equal final / initial moles.
+    let final_mmol = scheme.final_product_mmol.expect("final mmol");
+    assert_close(final_mmol, 3.6, 1e-9, "final mmol");
+    assert_close(scheme.final_product_mg.expect("final mg"), 1088.1576, 1e-6, "final mg");
+    let overall = scheme.overall_yield_pct.expect("overall yield");
+    assert_close(overall, 36.0, 1e-9, "overall yield");
+    assert_close(overall, 100.0 * final_mmol / 10.0, 1e-9, "overall yield by moles");
+    assert!(scheme.markdown.contains("Overall yield: 36.0% over 3 step(s)"));
+}
+
+#[test]
+fn multi_step_edge_cases_do_not_invent_a_yield() {
+    // Missing yield mid-scheme: plan with the theoretical amount, but report no overall yield.
+    let mut unknown = three_step_scheme();
+    unknown[1].isolated_product_mg = None;
+    let scheme = compute_multi_step_yield(&unknown, 10.0);
+    assert_close(scheme.steps[2].limiting_mmol, 9.0, 1e-9, "theoretical carry-over");
+    assert_eq!(scheme.steps[1].actual_product_mg, None);
+    assert_eq!(scheme.steps[2].cumulative_yield_pct, None);
+    assert_eq!(scheme.overall_yield_pct, None);
+    assert!(!scheme.markdown.contains("Overall yield"));
+    assert_eq!(scheme.warnings.len(), 1, "{:?}", scheme.warnings);
+
+    // Moles, not mass, are carried when an amine is isolated as its HCl salt and used as such or
+    // as the free base; the MW change is flagged for the chemist to confirm.
+    let salt_step = SchemeStepInput {
+        name: "Deprotection".to_owned(),
+        rows: vec![
+            bench_row("carbamate", StoichRole::Reactant, "C15H23NO2", 1.0),
+            bench_row("amine salt", StoichRole::Product, "C10H15N·HCl", 1.0),
+        ],
+        isolated_product_mg: Some(1856.95),
+        yield_pct: None,
+        target_concentration_m: None,
+    };
+    let base_step = SchemeStepInput {
+        name: "Acylation".to_owned(),
+        rows: vec![
+            bench_row("amine", StoichRole::Reactant, "C10H15N", 1.0),
+            bench_row("amide", StoichRole::Product, "C12H17NO", 1.0),
+        ],
+        isolated_product_mg: None,
+        yield_pct: Some(100.0),
+        target_concentration_m: None,
+    };
+    let scheme = compute_multi_step_yield(&[salt_step, base_step], 10.0);
+    assert_close(scheme.steps[1].limiting_mmol, 10.0, 1e-9, "moles carried");
+    assert_close(scheme.steps[1].limiting_mass_mg, 1492.37, 1e-6, "free base mass");
+    assert_eq!(scheme.warnings.len(), 1, "{:?}", scheme.warnings);
+    assert!(scheme.warnings[0].starts_with("Step 2: limiting reagent `amine`"));
+
+    // Convergent stoichiometry: 2 equiv of limiting reagent per product halves the moles.
+    let mut dimerization = three_step_scheme();
+    dimerization[0].rows[0].row.equivalents = 2.0;
+    dimerization[0].isolated_product_mg = None;
+    dimerization[0].yield_pct = Some(100.0);
+    let scheme = compute_multi_step_yield(&dimerization[..1], 10.0);
+    assert_close(scheme.final_product_mmol.expect("mmol"), 5.0, 1e-9, "dimer mmol");
+    assert_close(scheme.overall_yield_pct.expect("yield"), 100.0, 1e-9, "dimer yield");
+
+    // Genuine >100% yield warns the chemist, and huge finite yields cannot overflow to Inf.
+    let mut over_yield = three_step_scheme();
+    over_yield[0].isolated_product_mg = None;
+    over_yield[0].yield_pct = Some(105.0);
+    let over = compute_multi_step_yield(&over_yield[..1], 10.0);
+    assert!(
+        over.warnings.iter().any(|w| w.contains("exceeds 100%")),
+        "expected >100% warning, got {:?}",
+        over.warnings
+    );
+
+    let mut huge_yield = three_step_scheme();
+    huge_yield[0].isolated_product_mg = None;
+    huge_yield[0].yield_pct = Some(f64::MAX);
+    let huge = compute_multi_step_yield(&huge_yield[..2], 10.0);
+    assert!(!huge.markdown.contains("NaN") && !huge.markdown.contains("inf"));
+
+    // MultiStepSchemeTable serializes and deserializes cleanly.
+    let canonical_scheme = compute_multi_step_yield(&three_step_scheme(), 10.0);
+    let scheme_json = serde_json::to_string(&canonical_scheme).expect("serialize scheme");
+    let scheme_back: chem_model::stoich::MultiStepSchemeTable =
+        serde_json::from_str(&scheme_json).expect("deserialize scheme");
+    assert_eq!(scheme_back.steps.len(), canonical_scheme.steps.len());
+    assert_eq!(scheme_back.markdown, canonical_scheme.markdown);
+    assert_eq!(scheme_back.warnings, canonical_scheme.warnings);
+    assert_close(
+        scheme_back.overall_yield_pct.expect("overall yield"),
+        canonical_scheme.overall_yield_pct.expect("overall yield"),
+        1e-12,
+        "round-trip overall yield",
+    );
+    assert_close(
+        scheme_back.final_product_mg.expect("final mg"),
+        canonical_scheme.final_product_mg.expect("final mg"),
+        1e-9,
+        "round-trip final mg",
+    );
+
+    // Hostile and empty inputs stay finite and never panic.
+    assert_eq!(compute_multi_step_yield(&[], 10.0).overall_yield_pct, None);
+    let no_product = SchemeStepInput {
+        name: "Broken".to_owned(),
+        rows: Vec::new(),
+        isolated_product_mg: Some(f64::NAN),
+        yield_pct: Some(f64::INFINITY),
+        target_concentration_m: Some(-1.0),
+    };
+    for scale in [f64::NAN, -1.0, f64::INFINITY, 1.0] {
+        let scheme = compute_multi_step_yield(&[no_product.clone(), no_product.clone()], scale);
+        assert_eq!(scheme.overall_yield_pct, None);
+        assert_eq!(scheme.steps[1].limiting_mmol, 0.0);
+        assert!(!scheme.markdown.contains("NaN") && !scheme.markdown.contains("inf"));
+    }
+}
+
+#[test]
+fn red11_p1_7_multi_step_yield_handles_unknown_product_mw_and_zero_yield_propagation() {
+    // Helper row with unknown MW (empty formula, mw = 0.0).
+    let unknown_mw_product = bench_row("mystery product", StoichRole::Product, "", 1.0);
+
+    // (a1) Unknown product MW + explicit yield_pct (80%): actual_product_mg must be None (not Some(0.0)).
+    let step_yield_only = SchemeStepInput {
+        name: "Unknown MW step".to_owned(),
+        rows: vec![
+            bench_row("SM", StoichRole::Reactant, "C6H6", 1.0),
+            unknown_mw_product.clone(),
+        ],
+        isolated_product_mg: None,
+        yield_pct: Some(80.0),
+        target_concentration_m: None,
+    };
+    let res_a1 = compute_multi_step_yield(&[step_yield_only], 10.0);
+    assert_close(res_a1.steps[0].step_yield_pct.expect("step yield"), 80.0, 1e-9, "step yield");
+    assert_close(res_a1.final_product_mmol.expect("mmol"), 8.0, 1e-9, "actual mmol");
+    assert_eq!(
+        res_a1.steps[0].actual_product_mg, None,
+        "missing MW must not fabricate actual_product_mg = Some(0.0)"
+    );
+    assert_eq!(res_a1.final_product_mg, None);
+
+    // (a2) Unknown product MW + BOTH isolated_product_mg (500 mg) and yield_pct (80%):
+    //      isolated_product_mg priority must NOT silently fall back to yield_pct.
+    let step_both = SchemeStepInput {
+        name: "Unknown MW with isolated mass".to_owned(),
+        rows: vec![
+            bench_row("SM", StoichRole::Reactant, "C6H6", 1.0),
+            unknown_mw_product,
+        ],
+        isolated_product_mg: Some(500.0),
+        yield_pct: Some(80.0),
+        target_concentration_m: None,
+    };
+    let res_a2 = compute_multi_step_yield(&[step_both], 10.0);
+    assert_eq!(res_a2.steps[0].step_yield_pct, None);
+    assert_eq!(res_a2.steps[0].actual_product_mg, None);
+    assert_eq!(res_a2.overall_yield_pct, None);
+    assert!(
+        res_a2.warnings.iter().any(|w| w.contains("MW is unknown")),
+        "expected unknown MW warning, got {:?}",
+        res_a2.warnings
+    );
+
+    // (b1) Step 1 has 0% yield (isolated = 0.0 mg) and Step 2 records isolated = 0.0 mg:
+    //      overall yield must stay Some(0.0) (not wiped to None) with zero spurious warnings.
+    let mut zero_steps = three_step_scheme()[..2].to_vec();
+    zero_steps[0].isolated_product_mg = Some(0.0);
+    zero_steps[0].yield_pct = None;
+    zero_steps[1].isolated_product_mg = Some(0.0);
+    zero_steps[1].yield_pct = None;
+    let res_b1 = compute_multi_step_yield(&zero_steps, 10.0);
+    assert_eq!(res_b1.steps[0].step_yield_pct, Some(0.0));
+    assert_eq!(res_b1.steps[1].step_yield_pct, Some(0.0));
+    assert_eq!(res_b1.steps[1].cumulative_yield_pct, Some(0.0));
+    assert_eq!(res_b1.steps[1].actual_product_mmol, Some(0.0));
+    assert_eq!(res_b1.steps[1].actual_product_mg, Some(0.0));
+    assert_eq!(res_b1.overall_yield_pct, Some(0.0));
+    assert_eq!(res_b1.final_product_mmol, Some(0.0));
+    assert_eq!(res_b1.final_product_mg, Some(0.0));
+    assert!(
+        !res_b1.warnings.iter().any(|w| w.contains("overall yield is unknown")),
+        "unexpected unknown-yield warning: {:?}",
+        res_b1.warnings
+    );
+
+    // (b2) Step 1 has 0% yield (theoretical Step 2 = 0.0 mg), Step 2 claims +25 mg isolated:
+    //      must emit an impossible-mass warning and leave overall yield None.
+    let mut impossible_steps = zero_steps;
+    impossible_steps[1].isolated_product_mg = Some(25.0);
+    let res_b2 = compute_multi_step_yield(&impossible_steps, 10.0);
+    assert_eq!(res_b2.overall_yield_pct, None);
+    assert!(
+        res_b2.warnings.iter().any(|w| w.contains("exceeds 0.00 mg theoretical")),
+        "expected impossible-mass warning, got {:?}",
+        res_b2.warnings
     );
 }

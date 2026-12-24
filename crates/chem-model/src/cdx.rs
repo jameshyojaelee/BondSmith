@@ -26,25 +26,33 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::export::{
-    ColorTable, DEFAULT_COLOR_INDEX, ExportError, FACE_BOLD, FACE_FORMULA, FACE_ITALIC,
-    FACE_SUBSCRIPT, FACE_SUPERSCRIPT, FONT_ID, FONT_NAME, LABEL_SIZE_PT, LabelSide, NodeKind,
-    OuterBond, PageFrame, arc_geometry, arrow_label_boxes, atomic_number, bonded_atoms,
-    bulge_from_sweep, check_exportable, chord_frame, connected_components,
-    control_from_chord_frame, describe_node, effective_stereo, element_symbol, face_bits,
-    internal_position, is_curved, label_anchor, outer_bonds_by_atom, superatoms_by_atom,
-    sweep_from_bulge,
+use crate::chem_ext::{
+    BracketKind, CoordinationBond, PolymerBracket, PolymerConnectivity, RepeatPattern,
+    ZeroOrderStyle,
 };
-use crate::ids::{ArrowId, AtomId, BondId, SuperatomId, TextBoxId};
+use crate::export::{
+    ColorTable, DEFAULT_COLOR_INDEX, ExportBond, ExportError, FACE_BOLD, FACE_FORMULA,
+    FACE_ITALIC, FACE_SUBSCRIPT, FACE_SUPERSCRIPT, FONT_ID, FONT_NAME, LABEL_SIZE_PT, LabelSide,
+    NodeKind, OuterBond, PageFrame, arc_geometry, arrow_label_boxes, atomic_number, bonded_atoms,
+    bulge_from_sweep, check_exportable, chord_frame, connected_components,
+    control_from_chord_frame, describe_node, effective_scene_bonds, effective_stereo,
+    element_symbol, face_bits, internal_position, is_curved, label_anchor, outer_bonds_by_atom,
+    scene_polymer_brackets, set_scene_coordination_bonds, set_scene_polymer_brackets,
+    superatoms_by_atom, sweep_from_bulge,
+};
+use crate::ids::{ArrowId, AtomId, BondId, RingFillId, SuperatomId, TextBoxId};
 use crate::import::{
-    DEFAULT_IMPORT_BOND_LENGTH_PT, ImportError, MAX_IMPORT_ARROWS, MAX_IMPORT_ATOMS,
-    MAX_IMPORT_BONDS, MAX_IMPORT_TEXT_BOXES,
+    DEFAULT_IMPORT_BOND_LENGTH_PT, ImportError, MAX_BRACKETS, MAX_IMPORT_ARROWS, MAX_IMPORT_ATOMS,
+    MAX_IMPORT_BONDS, MAX_IMPORT_BRACKETS, MAX_IMPORT_RING_FILLS, MAX_IMPORT_TEXT_BOXES,
+    ordered_atoms_from_bonds,
 };
 use crate::scene::{
     BondOrder, BondStereo, DEFAULT_STYLE_ID, DoubleBondOffset, Point2D, SceneAtom, SceneBond,
     SceneGraph, SuperatomGroup, SuperatomSubgraph,
 };
-use crate::scheme::{ArrowKind, RichRun, RichText, SchemeArrow, TextAlign, TextBox, TextScript};
+use crate::scheme::{
+    ArrowKind, RichRun, RichText, RingFill, SchemeArrow, TextAlign, TextBox, TextScript,
+};
 
 /// Maximum input size accepted by [`import_cdx`] (`16 MiB`).
 pub const MAX_CDX_BYTES: usize = 16 * 1024 * 1024;
@@ -70,8 +78,12 @@ const OBJ_BOND: u16 = 0x8005;
 const OBJ_TEXT: u16 = 0x8006;
 const OBJ_GRAPHIC: u16 = 0x8007;
 const OBJ_ALTERNATIVE_GROUP: u16 = 0x800A;
+const OBJ_REACTION_SCHEME: u16 = 0x800D;
+const OBJ_REACTION_STEP: u16 = 0x800E;
 const OBJ_TABLE: u16 = 0x8016;
 const OBJ_BRACKETED_GROUP: u16 = 0x8017;
+const OBJ_BRACKET_ATTACHMENT: u16 = 0x8018;
+const OBJ_CROSSING_BOND: u16 = 0x8019;
 const OBJ_ARROW: u16 = 0x8021;
 /// Arrow tag listed in the published object table but not used by observed files.
 const OBJ_ARROW_DOCUMENTED: u16 = 0x8027;
@@ -89,6 +101,7 @@ const PROP_MAJOR_AXIS_3D: u16 = 0x020E;
 const PROP_MINOR_AXIS_3D: u16 = 0x020F;
 const PROP_COLOR_TABLE: u16 = 0x0300;
 const PROP_FOREGROUND_COLOR: u16 = 0x0301;
+const PROP_BACKGROUND_COLOR: u16 = 0x0302;
 const PROP_NODE_TYPE: u16 = 0x0400;
 const PROP_ELEMENT: u16 = 0x0402;
 const PROP_ISOTOPE: u16 = 0x0420;
@@ -104,6 +117,7 @@ const PROP_BOND_DISPLAY: u16 = 0x0601;
 const PROP_DOUBLE_POSITION: u16 = 0x0603;
 const PROP_BOND_BEGIN: u16 = 0x0604;
 const PROP_BOND_END: u16 = 0x0605;
+const PROP_BOND_CROSSING_BONDS: u16 = 0x0609;
 const PROP_BOND_CIP: u16 = 0x060A;
 const PROP_TEXT: u16 = 0x0700;
 const PROP_JUSTIFICATION: u16 = 0x0701;
@@ -119,8 +133,17 @@ const PROP_LABEL_STYLE: u16 = 0x080A;
 const PROP_CAPTION_STYLE: u16 = 0x080B;
 const PROP_GRAPHIC_TYPE: u16 = 0x0A00;
 const PROP_ARROW_TYPE: u16 = 0x0A02;
+const PROP_BRACKET_TYPE: u16 = 0x0A06;
 const PROP_HEAD_SIZE: u16 = 0x0A20;
 const PROP_ANGULAR_SIZE: u16 = 0x0A21;
+const PROP_BRACKET_USAGE: u16 = 0x0A24;
+const PROP_POLYMER_REPEAT_PATTERN: u16 = 0x0A25;
+const PROP_BRACKETED_OBJECTS: u16 = 0x0A27;
+const PROP_BRACKET_REPEAT_COUNT: u16 = 0x0A28;
+const PROP_BRACKET_SRU_LABEL: u16 = 0x0A2A;
+const PROP_BRACKET_GRAPHIC_ID: u16 = 0x0A2B;
+const PROP_BRACKET_BOND_ID: u16 = 0x0A2C;
+const PROP_BRACKET_INNER_ATOM_ID: u16 = 0x0A2D;
 const PROP_HEAD_TYPE: u16 = 0x0A2F;
 const PROP_HEAD_CENTER_SIZE: u16 = 0x0A30;
 const PROP_HEAD_WIDTH: u16 = 0x0A31;
@@ -128,6 +151,10 @@ const PROP_SHAFT_SPACING: u16 = 0x0A33;
 const PROP_HEAD_STYLE: u16 = 0x0A35;
 const PROP_TAIL_STYLE: u16 = 0x0A36;
 const PROP_FILL_TYPE: u16 = 0x0A37;
+const PROP_BASIS_OBJECTS: u16 = 0x0B82;
+const PROP_REACTION_STEP_ARROWS: u16 = 0x0C04;
+const PROP_REACTION_STEP_OBJECTS_ABOVE: u16 = 0x0C05;
+const PROP_REACTION_STEP_OBJECTS_BELOW: u16 = 0x0C06;
 /// User-defined property (bit 14 set) holding [`Extension`] data.
 const PROP_EXTENSION: u16 = 0x4253;
 const EXTENSION_PREFIX: &[u8] = b"BondSmith1:";
@@ -140,6 +167,22 @@ const NODE_EXTERNAL_POINT: i64 = 12;
 
 const GRAPHIC_LINE: i64 = 1;
 const GRAPHIC_ARC: i64 = 2;
+const GRAPHIC_BRACKET: i64 = 6;
+
+const BRACKET_TYPE_ROUND_PAIR: u16 = 0;
+const BRACKET_TYPE_SQUARE_PAIR: u16 = 1;
+const BRACKET_TYPE_CURLY_PAIR: u16 = 2;
+
+const BRACKET_USAGE_SRU: u8 = 16;
+const BRACKET_USAGE_COPOLYMER: u8 = 18;
+const BRACKET_USAGE_COPOLYMER_ALT: u8 = 19;
+const BRACKET_USAGE_COPOLYMER_RAN: u8 = 20;
+const BRACKET_USAGE_COPOLYMER_BLOCK: u8 = 21;
+const BRACKET_USAGE_GENERIC: u8 = 24;
+
+const POLYMER_PATTERN_HEAD_TO_TAIL: u8 = 0;
+const POLYMER_PATTERN_HEAD_TO_HEAD: u8 = 1;
+const POLYMER_PATTERN_EITHER_UNKNOWN: u8 = 2;
 
 const ARROW_HALF_HEAD: i64 = 1;
 const ARROW_FULL_HEAD: i64 = 2;
@@ -183,6 +226,27 @@ enum Extension {
     },
     /// Superatom presentation flags.
     Superatom { collapsed: bool, auto_rtl: bool },
+    /// Extended bond styles that have no dedicated CDX enum code.
+    Bond {
+        #[serde(default)]
+        front_undercut: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zero_order: Option<ZeroOrderStyle>,
+    },
+    /// Exact polymer/Markush bracket metadata.
+    Bracket {
+        id: String,
+        kind: BracketKind,
+        repeat_label: String,
+        connectivity: PolymerConnectivity,
+        repeat_pattern: RepeatPattern,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superscript_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_count_hint: Option<f64>,
+    },
+    /// Translucent ring-fill highlight opacity.
+    RingFill { opacity: f32 },
 }
 
 // =================================================================================================
@@ -330,11 +394,11 @@ impl SceneWriter {
         }
     }
 
-    fn text_box(&mut self, tb: &TextBox, ext: Option<&Extension>) -> Result<(), ExportError> {
+    fn text_box(&mut self, tb: &TextBox, ext: Option<&Extension>) -> Result<Option<u32>, ExportError> {
         if tb.content.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        self.begin(OBJ_TEXT);
+        let id = self.begin(OBJ_TEXT);
         self.position(self.frame.to_page(tb.pos))?;
         self.tags.u8(
             PROP_JUSTIFICATION,
@@ -360,7 +424,7 @@ impl SceneWriter {
             self.tags.extension(ext)?;
         }
         self.tags.end();
-        Ok(())
+        Ok(Some(id))
     }
 
     fn node(
@@ -505,29 +569,71 @@ impl SceneWriter {
     }
 
     fn bond(&mut self, bond: &SceneBond, id: u32, begin: u32, end: u32) -> Result<(), ExportError> {
+        self.bond_ext(
+            &ExportBond {
+                bond: bond.clone(),
+                dative: false,
+                zero_order: None,
+            },
+            id,
+            begin,
+            end,
+        )
+    }
+
+    fn bond_ext(
+        &mut self,
+        eb: &ExportBond,
+        id: u32,
+        begin: u32,
+        end: u32,
+    ) -> Result<(), ExportError> {
+        let bond = &eb.bond;
         self.tags.begin(OBJ_BOND, id);
         self.tags.prop(PROP_BOND_BEGIN, &begin.to_le_bytes())?;
         self.tags.prop(PROP_BOND_END, &end.to_le_bytes())?;
-        let order: u16 = match bond.order {
-            BondOrder::Single => 0x0001,
-            BondOrder::Double => 0x0002,
-            BondOrder::Triple => 0x0004,
-            BondOrder::Quadruple => 0x0008,
-            BondOrder::Aromatic => 0x0080,
-        };
-        if order != 1 {
-            self.tags.u16(PROP_BOND_ORDER, order)?;
-        }
-        let display = match effective_stereo(bond) {
-            BondStereo::None | BondStereo::FrontUndercut => 0,
-            BondStereo::Dashed => 1,
-            BondStereo::HashedWedge => 3,
-            BondStereo::Bold => 5,
-            BondStereo::SolidWedge => 6,
-            BondStereo::Wavy => 8,
-        };
-        if display != 0 {
+        if eb.dative {
+            self.tags.u16(PROP_BOND_ORDER, 0x1000)?;
+        } else if let Some(style) = eb.zero_order {
+            self.tags.u16(PROP_BOND_ORDER, 0x4000)?;
+            let display = match style {
+                ZeroOrderStyle::Dashed => 1u16,
+                ZeroOrderStyle::Dotted => 13u16,
+            };
             self.tags.u16(PROP_BOND_DISPLAY, display)?;
+            self.tags.extension(&Extension::Bond {
+                front_undercut: false,
+                zero_order: Some(style),
+            })?;
+        } else {
+            let order: u16 = match bond.order {
+                BondOrder::Single => 0x0001,
+                BondOrder::Double => 0x0002,
+                BondOrder::Triple => 0x0004,
+                BondOrder::Quadruple => 0x0008,
+                BondOrder::Aromatic => 0x0080,
+            };
+            if order != 1 {
+                self.tags.u16(PROP_BOND_ORDER, order)?;
+            }
+            let stereo = effective_stereo(bond);
+            let display = match stereo {
+                BondStereo::None | BondStereo::FrontUndercut => 0,
+                BondStereo::Dashed => 1,
+                BondStereo::HashedWedge => 3,
+                BondStereo::Bold => 5,
+                BondStereo::SolidWedge => 6,
+                BondStereo::Wavy => 8,
+            };
+            if display != 0 {
+                self.tags.u16(PROP_BOND_DISPLAY, display)?;
+            }
+            if stereo == BondStereo::FrontUndercut {
+                self.tags.extension(&Extension::Bond {
+                    front_undercut: true,
+                    zero_order: None,
+                })?;
+            }
         }
         // Values from 256 mean "positioned manually", so readers must not re-place the bar.
         match bond.double_bond_offset {
@@ -546,7 +652,7 @@ impl SceneWriter {
         Ok(())
     }
 
-    fn arrow(&mut self, arrow: &SchemeArrow) -> Result<(), ExportError> {
+    fn arrow(&mut self, arrow: &SchemeArrow) -> Result<Option<CdxArrowStepLink>, ExportError> {
         let (tail, head) = (self.frame.to_page(arrow.start), self.frame.to_page(arrow.end));
         let arc = is_curved(arrow.kind)
             .then(|| arc_geometry(arrow, self.frame))
@@ -613,11 +719,230 @@ impl SceneWriter {
             below_offset_pt: arrow.below_offset_pt,
         })?;
         self.tags.end();
+
+        let mut above_ids = Vec::new();
+        let mut below_ids = Vec::new();
         for (side, label) in arrow_label_boxes(arrow) {
-            self.text_box(&label, Some(&Extension::ArrowLabel { arrow: id, side }))?;
+            if let Some(tid) = self.text_box(&label, Some(&Extension::ArrowLabel { arrow: id, side }))? {
+                match side {
+                    LabelSide::Above => above_ids.push(tid),
+                    LabelSide::Below => below_ids.push(tid),
+                }
+            }
         }
+        if above_ids.is_empty() && below_ids.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(CdxArrowStepLink {
+                arrow_id: id,
+                above_ids,
+                below_ids,
+            }))
+        }
+    }
+
+    fn reaction_scheme(&mut self, links: &[CdxArrowStepLink]) -> Result<(), ExportError> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        self.begin(OBJ_REACTION_SCHEME);
+        for link in links {
+            self.begin(OBJ_REACTION_STEP);
+            self.tags
+                .object_ids(PROP_REACTION_STEP_ARROWS, std::iter::once(link.arrow_id))?;
+            if !link.above_ids.is_empty() {
+                self.tags.object_ids(
+                    PROP_REACTION_STEP_OBJECTS_ABOVE,
+                    link.above_ids.iter().copied(),
+                )?;
+            }
+            if !link.below_ids.is_empty() {
+                self.tags.object_ids(
+                    PROP_REACTION_STEP_OBJECTS_BELOW,
+                    link.below_ids.iter().copied(),
+                )?;
+            }
+            self.tags.end();
+        }
+        self.tags.end();
         Ok(())
     }
+
+    fn polymer_bracket(
+        &mut self,
+        scene: &SceneGraph,
+        bracket: &PolymerBracket,
+        atom_obj_ids: &BTreeMap<AtomId, u32>,
+        bond_obj_ids: &BTreeMap<BondId, u32>,
+    ) -> Result<(), ExportError> {
+        let enclosed: Vec<u32> = bracket
+            .atom_ids
+            .iter()
+            .filter_map(|aid| atom_obj_ids.get(aid).copied())
+            .collect();
+        if enclosed.is_empty() {
+            return Ok(());
+        }
+        let inside_set: BTreeSet<AtomId> = bracket.atom_ids.iter().copied().collect();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &aid in &bracket.atom_ids {
+            if let Some(atom) = scene.atom(aid) {
+                let p = self.frame.to_page(atom.position);
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+        }
+        if !min_x.is_finite() {
+            (min_x, min_y, max_x, max_y) = (0.0, 0.0, 14.4, 14.4);
+        }
+        let pad = 4.0;
+        let gfx_id = self.begin(OBJ_GRAPHIC);
+        self.tags.coords(
+            PROP_BOUNDING_BOX,
+            &[min_y - pad, min_x - pad, max_y + pad, max_x + pad],
+        )?;
+        self.tags.u16(PROP_GRAPHIC_TYPE, GRAPHIC_BRACKET as u16)?;
+        self.tags.u16(
+            PROP_BRACKET_TYPE,
+            match bracket.kind {
+                BracketKind::Round => BRACKET_TYPE_ROUND_PAIR,
+                BracketKind::Square => BRACKET_TYPE_SQUARE_PAIR,
+                BracketKind::Curly => BRACKET_TYPE_CURLY_PAIR,
+            },
+        )?;
+        self.tags.end();
+
+        self.begin(OBJ_BRACKETED_GROUP);
+        let usage = match bracket.repeat_pattern {
+            RepeatPattern::Sru | RepeatPattern::HeadToTail | RepeatPattern::HeadToHead => {
+                BRACKET_USAGE_SRU
+            }
+            RepeatPattern::Random => BRACKET_USAGE_COPOLYMER_RAN,
+            RepeatPattern::Alternating => BRACKET_USAGE_COPOLYMER_ALT,
+            RepeatPattern::Block => BRACKET_USAGE_COPOLYMER_BLOCK,
+            RepeatPattern::Markush => BRACKET_USAGE_GENERIC,
+        };
+        self.tags.u8(PROP_BRACKET_USAGE, usage)?;
+        self.tags.u8(
+            PROP_POLYMER_REPEAT_PATTERN,
+            match bracket.connectivity {
+                PolymerConnectivity::HeadToTail => POLYMER_PATTERN_HEAD_TO_TAIL,
+                PolymerConnectivity::HeadToHead => POLYMER_PATTERN_HEAD_TO_HEAD,
+                PolymerConnectivity::EitherUnknown => POLYMER_PATTERN_EITHER_UNKNOWN,
+            },
+        )?;
+        self.tags
+            .object_ids(PROP_BRACKETED_OBJECTS, enclosed.into_iter())?;
+        if let Some(hint) = bracket.repeat_count_hint
+            && hint.is_finite()
+            && hint >= 0.0
+        {
+            self.tags
+                .prop(PROP_BRACKET_REPEAT_COUNT, &hint.to_le_bytes())?;
+        }
+        if !bracket.repeat_label.is_empty() {
+            let mut label_bytes = vec![0u8, 0u8];
+            label_bytes.extend_from_slice(bracket.repeat_label.as_bytes());
+            self.tags.prop(PROP_BRACKET_SRU_LABEL, &label_bytes)?;
+        }
+        self.tags.extension(&Extension::Bracket {
+            id: bracket.id.clone(),
+            kind: bracket.kind,
+            repeat_label: bracket.repeat_label.clone(),
+            connectivity: bracket.connectivity,
+            repeat_pattern: bracket.repeat_pattern,
+            superscript_label: bracket.superscript_label.clone(),
+            repeat_count_hint: bracket.repeat_count_hint,
+        })?;
+
+        self.begin(OBJ_BRACKET_ATTACHMENT);
+        self.tags
+            .prop(PROP_BRACKET_GRAPHIC_ID, &gfx_id.to_le_bytes())?;
+        for &bid in &bracket.crossed_bond_ids {
+            let Some(&bond_obj_id) = bond_obj_ids.get(&bid) else {
+                continue;
+            };
+            self.begin(OBJ_CROSSING_BOND);
+            self.tags
+                .prop(PROP_BRACKET_BOND_ID, &bond_obj_id.to_le_bytes())?;
+            if let Some(bond) = scene.bond(bid) {
+                let inner_atom = if inside_set.contains(&bond.begin) {
+                    Some(bond.begin)
+                } else if inside_set.contains(&bond.end) {
+                    Some(bond.end)
+                } else {
+                    None
+                };
+                if let Some(inner_id) = inner_atom.and_then(|aid| atom_obj_ids.get(&aid)) {
+                    self.tags
+                        .prop(PROP_BRACKET_INNER_ATOM_ID, &inner_id.to_le_bytes())?;
+                }
+            }
+            self.tags.end();
+        }
+        self.tags.end();
+        self.tags.end();
+        Ok(())
+    }
+
+    fn ring_fill(
+        &mut self,
+        scene: &SceneGraph,
+        rf: &RingFill,
+        atom_obj_ids: &BTreeMap<AtomId, u32>,
+    ) -> Result<(), ExportError> {
+        let basis: Vec<u32> = rf
+            .atom_ids
+            .iter()
+            .filter_map(|aid| atom_obj_ids.get(aid).copied())
+            .collect();
+        if basis.len() < 3 {
+            return Ok(());
+        }
+        let Some(bg_idx) = self.colors.index_of_any(&rf.fill_hex) else {
+            return Ok(());
+        };
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &aid in &rf.atom_ids {
+            if let Some(atom) = scene.atom(aid) {
+                let p = self.frame.to_page(atom.position);
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+        }
+        self.begin(OBJ_GRAPHIC);
+        if min_x.is_finite() {
+            self.tags
+                .coords(PROP_BOUNDING_BOX, &[min_y, min_x, max_y, max_x])?;
+        }
+        self.tags.u16(PROP_BACKGROUND_COLOR, bg_idx)?;
+        self.tags
+            .object_ids(PROP_BASIS_OBJECTS, basis.into_iter())?;
+        self.tags
+            .extension(&Extension::RingFill { opacity: rf.opacity })?;
+        self.tags.end();
+        Ok(())
+    }
+}
+
+struct CdxArrowStepLink {
+    arrow_id: u32,
+    above_ids: Vec<u32>,
+    below_ids: Vec<u32>,
 }
 
 const fn straight_arrow_code(kind: ArrowKind) -> i64 {
@@ -668,33 +993,51 @@ pub fn export_cdx(scene: &SceneGraph) -> Result<Vec<u8>, ExportError> {
         y: frame.origin.y,
     })?;
 
+    let export_bonds = effective_scene_bonds(scene);
+    let plain_bonds: Vec<SceneBond> = export_bonds.iter().map(|eb| eb.bond.clone()).collect();
     let superatoms = superatoms_by_atom(scene);
-    let first_bond = w.reserve_ids(scene.bonds.len());
-    let outer = outer_bonds_by_atom(&scene.bonds, first_bond);
-    for component in connected_components(&scene.atoms, &scene.bonds) {
+    let first_bond = w.reserve_ids(export_bonds.len());
+    let outer = outer_bonds_by_atom(&plain_bonds, first_bond);
+    let mut all_atom_obj_ids: BTreeMap<AtomId, u32> = BTreeMap::new();
+    let mut all_bond_obj_ids: BTreeMap<BondId, u32> = BTreeMap::new();
+    for component in connected_components(&scene.atoms, &plain_bonds) {
         w.begin(OBJ_FRAGMENT);
         let mut ids = BTreeMap::new();
         for &i in &component.atoms {
             let atom = &scene.atoms[i];
             let bonds = outer.get(&atom.id).map_or(&[][..], Vec::as_slice);
             let sup = superatoms.get(&atom.id).map(|&sup| (sup, bonds));
-            ids.insert(atom.id, w.node(atom, atom.position, !bonds.is_empty(), sup)?);
+            let obj_id = w.node(atom, atom.position, !bonds.is_empty(), sup)?;
+            ids.insert(atom.id, obj_id);
+            all_atom_obj_ids.insert(atom.id, obj_id);
         }
         for &i in &component.bonds {
-            let bond = &scene.bonds[i];
-            w.bond(bond, first_bond + i as u32, ids[&bond.begin], ids[&bond.end])?;
+            let eb = &export_bonds[i];
+            let bond_obj_id = first_bond + i as u32;
+            w.bond_ext(eb, bond_obj_id, ids[&eb.bond.begin], ids[&eb.bond.end])?;
+            all_bond_obj_ids.insert(eb.bond.id, bond_obj_id);
         }
         w.tags.end();
     }
+    let mut step_links = Vec::new();
     for arrow in &scene.arrows {
-        w.arrow(arrow)?;
+        if let Some(link) = w.arrow(arrow)? {
+            step_links.push(link);
+        }
     }
     for tb in &scene.text_boxes {
         let ext = (tb.bg_fill_hex.is_some() || tb.padding_pt != 0.0).then(|| Extension::Text {
             bg_fill_hex: tb.bg_fill_hex.clone(),
             padding_pt: tb.padding_pt,
         });
-        w.text_box(tb, ext.as_ref())?;
+        let _ = w.text_box(tb, ext.as_ref())?;
+    }
+    w.reaction_scheme(&step_links)?;
+    for bracket in &scene_polymer_brackets(scene) {
+        w.polymer_bracket(scene, bracket, &all_atom_obj_ids, &all_bond_obj_ids)?;
+    }
+    for rf in &scene.ring_fills {
+        w.ring_fill(scene, rf, &all_atom_obj_ids)?;
     }
     w.tags.end();
 
@@ -803,6 +1146,23 @@ impl<'a> Object<'a> {
                 _ => Err(self.malformed(tag)),
             })
             .transpose()
+    }
+
+    /// Sequence of little-endian 32-bit object IDs (`CDXObjectIDArray`).
+    fn object_id_array(&self, tag: u16) -> Result<Option<Vec<u32>>, ImportError> {
+        let Some(data) = self.prop(tag) else {
+            return Ok(None);
+        };
+        if !data.len().is_multiple_of(4) {
+            return Err(self.malformed(tag));
+        }
+        Ok(Some(
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect(),
+        ))
     }
 
     /// `N` consecutive fixed-point coordinates in points.
@@ -966,18 +1326,57 @@ pub fn import_cdx(bytes: &[u8]) -> Result<SceneGraph, ImportError> {
     reader.finish()
 }
 
+struct CdxReactionStep {
+    arrow_ids: Vec<u32>,
+    above_ids: Vec<u32>,
+    below_ids: Vec<u32>,
+}
+
+struct CdxBracketGraphic {
+    obj_id: u32,
+    kind: BracketKind,
+    bbox_yup: Option<(f64, f64, f64, f64)>,
+}
+
+struct PendingBracketGroup {
+    enclosed_obj_ids: Vec<u32>,
+    graphic_ids: Vec<u32>,
+    crossing_bond_ids: Vec<u32>,
+    usage: Option<i64>,
+    repeat_pattern_code: Option<i64>,
+    repeat_count: Option<f64>,
+    sru_label: Option<String>,
+    ext: Option<Extension>,
+}
+
+struct PendingRingFill {
+    basis_obj_ids: Vec<u32>,
+    fill_hex: String,
+    opacity: f32,
+}
+
 struct SceneReader {
     scene: SceneGraph,
     /// Node ids of each fragment, in traversal order. Ids only need to be unique per container.
     fragment_nodes: Vec<BTreeMap<u32, AtomId>>,
     /// First node carrying each id anywhere in the document.
     all_nodes: BTreeMap<u32, AtomId>,
+    /// First bond carrying each id anywhere in the document.
+    all_bonds: BTreeMap<u32, BondId>,
     bond_pairs: BTreeSet<(AtomId, AtomId)>,
+    coordination_bonds: Vec<CoordinationBond>,
     arrow_objects: BTreeSet<u32>,
     /// Arrow type of the legacy graphic replaced by each arrow object.
     superseded_types: BTreeMap<u32, i64>,
+    /// Maps legacy superseded graphic id -> replacing arrow object id.
+    superseded_redirect: BTreeMap<u32, u32>,
     arrow_index: BTreeMap<u32, usize>,
     pending_labels: Vec<(u32, LabelSide, TextBox)>,
+    pending_text_boxes: Vec<(u32, TextBox)>,
+    reaction_steps: Vec<CdxReactionStep>,
+    bracket_graphics: Vec<CdxBracketGraphic>,
+    pending_brackets: Vec<PendingBracketGroup>,
+    pending_ring_fills: Vec<PendingRingFill>,
     fonts: Fonts,
     colors: Vec<[u8; 3]>,
     page_origin: Option<Point2D>,
@@ -999,11 +1398,19 @@ impl SceneReader {
             scene: SceneGraph::new(DEFAULT_STYLE_ID),
             fragment_nodes: Vec::new(),
             all_nodes: BTreeMap::new(),
+            all_bonds: BTreeMap::new(),
             bond_pairs: BTreeSet::new(),
+            coordination_bonds: Vec::new(),
             arrow_objects: BTreeSet::new(),
             superseded_types: BTreeMap::new(),
+            superseded_redirect: BTreeMap::new(),
             arrow_index: BTreeMap::new(),
             pending_labels: Vec::new(),
+            pending_text_boxes: Vec::new(),
+            reaction_steps: Vec::new(),
+            bracket_graphics: Vec::new(),
+            pending_brackets: Vec::new(),
+            pending_ring_fills: Vec::new(),
             fonts: table(PROP_FONT_TABLE).map_or_else(|| Ok(Fonts::default()), Fonts::parse)?,
             colors: table(PROP_COLOR_TABLE).map_or_else(|| Ok(Vec::new()), parse_color_table)?,
             page_origin: None,
@@ -1022,6 +1429,19 @@ impl SceneReader {
         let [r, g, b] = *self.colors.get(slot)?;
         (index != i64::from(DEFAULT_COLOR_INDEX) && [r, g, b] != [0, 0, 0])
             .then(|| format!("#{r:02x}{g:02x}{b:02x}"))
+    }
+
+    /// Hex color for any explicit background/fill palette index, preserving black and white.
+    fn color_hex_any(&self, index: i64) -> Option<String> {
+        match index {
+            0 => Some("#000000".to_owned()),
+            1 => Some("#ffffff".to_owned()),
+            n => {
+                let slot = usize::try_from(n).ok()?.checked_sub(2)?;
+                let [r, g, b] = *self.colors.get(slot)?;
+                Some(format!("#{r:02x}{g:02x}{b:02x}"))
+            }
+        }
     }
 
     // --- Pass 1: atoms ---------------------------------------------------------------------------
@@ -1229,7 +1649,8 @@ impl SceneReader {
                         )));
                     };
                     let id = BondId(bonds.len() as u64 + 1);
-                    bonds.push(self.read_bond(child, id, a, b, &mut pairs)?);
+                    let (bond, _) = self.read_bond(child, id, a, b, &mut pairs)?;
+                    bonds.push(bond);
                 }
             }
         }
@@ -1256,6 +1677,9 @@ impl SceneReader {
                     if let Some(target) = superseded_by(child)? {
                         let code = child.int(PROP_ARROW_TYPE)?.unwrap_or(0);
                         self.superseded_types.insert(target, code);
+                        if child.id != 0 {
+                            self.superseded_redirect.insert(child.id, target);
+                        }
                     }
                 }
                 tag if is_container(tag) => self.collect_supersessions(child)?,
@@ -1294,16 +1718,169 @@ impl SceneReader {
                     }
                 }
                 OBJ_GRAPHIC => {
-                    let duplicate =
-                        superseded_by(child)?.is_some_and(|id| self.arrow_objects.contains(&id));
-                    if !duplicate && let Some(arrow) = read_arrow_graphic(child)? {
-                        self.push_arrow(child, arrow)?;
+                    if child.int(PROP_GRAPHIC_TYPE)? == Some(GRAPHIC_BRACKET) {
+                        if self.bracket_graphics.len() >= MAX_BRACKETS {
+                            return Err(limit(format!(
+                                "bracket graphic count exceeds {MAX_BRACKETS}"
+                            )));
+                        }
+                        let kind = match child.int(PROP_BRACKET_TYPE)? {
+                            Some(0) => BracketKind::Round,
+                            Some(2) => BracketKind::Curly,
+                            _ => BracketKind::Square,
+                        };
+                        let bbox_yup = child.coords(PROP_BOUNDING_BOX)?.map(
+                            |[top, left, bottom, right]| {
+                                (
+                                    left.min(right),
+                                    (-top).min(-bottom),
+                                    left.max(right),
+                                    (-top).max(-bottom),
+                                )
+                            },
+                        );
+                        self.bracket_graphics.push(CdxBracketGraphic {
+                            obj_id: child.id,
+                            kind,
+                            bbox_yup,
+                        });
+                    } else if child.prop(PROP_BASIS_OBJECTS).is_some()
+                        && child.prop(PROP_ARROW_TYPE).is_none()
+                        && (child.prop(PROP_BACKGROUND_COLOR).is_some()
+                            || matches!(child.extension(), Some(Extension::RingFill { .. })))
+                    {
+                        self.import_ring_fill_object(child)?;
+                    } else {
+                        let duplicate =
+                            superseded_by(child)?.is_some_and(|id| self.arrow_objects.contains(&id));
+                        if !duplicate && let Some(arrow) = read_arrow_graphic(child)? {
+                            self.push_arrow(child, arrow)?;
+                        }
                     }
+                }
+                OBJ_REACTION_SCHEME => {
+                    for step in &child.children {
+                        if step.tag == OBJ_REACTION_STEP {
+                            self.import_reaction_step(step)?;
+                        }
+                    }
+                }
+                OBJ_REACTION_STEP => self.import_reaction_step(child)?,
+                OBJ_BRACKETED_GROUP => {
+                    self.import_bracketed_group(child)?;
+                    self.collect_rest(child, fragment, next_fragment)?;
                 }
                 tag if is_container(tag) => self.collect_rest(child, fragment, next_fragment)?,
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn import_reaction_step(&mut self, obj: &Object<'_>) -> Result<(), ImportError> {
+        let arrow_ids = obj.object_id_array(PROP_REACTION_STEP_ARROWS)?.unwrap_or_default();
+        let above_ids = obj
+            .object_id_array(PROP_REACTION_STEP_OBJECTS_ABOVE)?
+            .unwrap_or_default();
+        let below_ids = obj
+            .object_id_array(PROP_REACTION_STEP_OBJECTS_BELOW)?
+            .unwrap_or_default();
+        if !arrow_ids.is_empty() && (!above_ids.is_empty() || !below_ids.is_empty()) {
+            self.reaction_steps.push(CdxReactionStep {
+                arrow_ids,
+                above_ids,
+                below_ids,
+            });
+        }
+        Ok(())
+    }
+
+    fn import_bracketed_group(&mut self, obj: &Object<'_>) -> Result<(), ImportError> {
+        if self.pending_brackets.len() >= MAX_IMPORT_BRACKETS {
+            return Err(limit(format!(
+                "bracketed group count exceeds {MAX_IMPORT_BRACKETS}"
+            )));
+        }
+        let enclosed_obj_ids = obj
+            .object_id_array(PROP_BRACKETED_OBJECTS)?
+            .unwrap_or_default();
+        let mut graphic_ids = Vec::new();
+        let mut crossing_bond_ids = Vec::new();
+        for child in &obj.children {
+            if child.tag == OBJ_BRACKET_ATTACHMENT {
+                if let Some(gid) = child.object_ref(PROP_BRACKET_GRAPHIC_ID)? {
+                    graphic_ids.push(gid);
+                }
+                for cb in &child.children {
+                    if cb.tag == OBJ_CROSSING_BOND
+                        && let Some(bid) = cb.object_ref(PROP_BRACKET_BOND_ID)?
+                    {
+                        crossing_bond_ids.push(bid);
+                    }
+                }
+            }
+        }
+        let usage = obj.int(PROP_BRACKET_USAGE)?;
+        let repeat_pattern_code = obj.int(PROP_POLYMER_REPEAT_PATTERN)?;
+        let repeat_count = obj.prop(PROP_BRACKET_REPEAT_COUNT).and_then(|d| {
+            let arr: [u8; 8] = d.try_into().ok()?;
+            let val = f64::from_le_bytes(arr);
+            (val.is_finite() && val >= 0.0).then_some(val)
+        });
+        let sru_label = obj
+            .prop(PROP_BRACKET_SRU_LABEL)
+            .and_then(|d| self.fonts.decode_plain(d).ok())
+            .filter(|s| !s.is_empty());
+        let ext = obj
+            .extension()
+            .filter(|e| matches!(e, Extension::Bracket { .. }));
+        self.pending_brackets.push(PendingBracketGroup {
+            enclosed_obj_ids,
+            graphic_ids,
+            crossing_bond_ids,
+            usage,
+            repeat_pattern_code,
+            repeat_count,
+            sru_label,
+            ext,
+        });
+        Ok(())
+    }
+
+    fn import_ring_fill_object(&mut self, obj: &Object<'_>) -> Result<(), ImportError> {
+        if self.pending_ring_fills.len() >= MAX_IMPORT_RING_FILLS {
+            return Err(limit(format!(
+                "ring fill count exceeds {MAX_IMPORT_RING_FILLS}"
+            )));
+        }
+        let Some(basis_obj_ids) = obj.object_id_array(PROP_BASIS_OBJECTS)? else {
+            return Ok(());
+        };
+        let fill_hex = obj
+            .int(PROP_BACKGROUND_COLOR)?
+            .and_then(|idx| self.color_hex_any(idx))
+            .or_else(|| {
+                obj.int(PROP_FOREGROUND_COLOR)
+                    .ok()
+                    .flatten()
+                    .and_then(|idx| self.color_hex_any(idx))
+            });
+        let Some(fill_hex) = fill_hex else {
+            return Ok(());
+        };
+        let opacity = match obj.extension() {
+            Some(Extension::RingFill { opacity })
+                if opacity.is_finite() && (0.0..=1.0).contains(&opacity) =>
+            {
+                opacity
+            }
+            _ => 0.25,
+        };
+        self.pending_ring_fills.push(PendingRingFill {
+            basis_obj_ids,
+            fill_hex,
+            opacity,
+        });
         Ok(())
     }
 
@@ -1322,9 +1899,16 @@ impl SceneReader {
         let (a, b) = (resolve(begin)?, resolve(end)?);
         let id = BondId(self.scene.bonds.len() as u64 + 1);
         let mut pairs = std::mem::take(&mut self.bond_pairs);
-        let bond = self.read_bond(obj, id, a, b, &mut pairs);
+        let res = self.read_bond(obj, id, a, b, &mut pairs);
         self.bond_pairs = pairs;
-        self.scene.bonds.push(bond?);
+        let (bond, coord) = res?;
+        if obj.id != 0 {
+            self.all_bonds.entry(obj.id).or_insert(id);
+        }
+        if let Some(cb) = coord {
+            self.coordination_bonds.push(cb);
+        }
+        self.scene.bonds.push(bond);
         Ok(())
     }
 
@@ -1335,29 +1919,65 @@ impl SceneReader {
         a: AtomId,
         b: AtomId,
         pairs: &mut BTreeSet<(AtomId, AtomId)>,
-    ) -> Result<SceneBond, ImportError> {
+    ) -> Result<(SceneBond, Option<CoordinationBond>), ImportError> {
         if a == b {
             return Err(invalid(format!("bond {} connects a node to itself", obj.id)));
         }
         if !pairs.insert((a.min(b), a.max(b))) {
             return Err(invalid(format!("bond {} duplicates an existing bond", obj.id)));
         }
-        let order = bond_order(obj)?;
+        let (order, bond_kind) = bond_order(obj)?;
+        let is_dative = bond_kind == CdxBondKind::Dative;
         let mut side = match obj.int(PROP_DOUBLE_POSITION)? {
             Some(256) => DoubleBondOffset::Center,
             Some(257) => DoubleBondOffset::Right,
             Some(258) => DoubleBondOffset::Left,
             _ => DoubleBondOffset::Auto,
         };
-        let (stereo, reversed) = match obj.int(PROP_BOND_DISPLAY)? {
-            Some(1 | 13 | 14) => (BondStereo::Dashed, false),
-            Some(2 | 3) => (BondStereo::HashedWedge, false),
-            Some(4) => (BondStereo::HashedWedge, true),
-            Some(5) => (BondStereo::Bold, false),
-            Some(6) => (BondStereo::SolidWedge, false),
-            Some(7) => (BondStereo::SolidWedge, true),
-            Some(8) => (BondStereo::Wavy, false),
-            _ => (BondStereo::None, false),
+        let bond_ext = obj.extension();
+        let (ext_undercut, ext_zero_order) = match bond_ext {
+            Some(Extension::Bond {
+                front_undercut,
+                zero_order,
+            }) => (front_undercut, zero_order),
+            _ => (false, None),
+        };
+        let display_prop = obj.int(PROP_BOND_DISPLAY)?;
+        let zero_order = ext_zero_order.or_else(|| {
+            (bond_kind == CdxBondKind::ZeroOrder).then(|| {
+                if display_prop == Some(13) {
+                    ZeroOrderStyle::Dotted
+                } else {
+                    ZeroOrderStyle::Dashed
+                }
+            })
+        });
+        let (stereo, reversed) = if is_dative {
+            (BondStereo::None, false)
+        } else if zero_order.is_some() {
+            (BondStereo::Dashed, false)
+        } else {
+            match display_prop {
+                Some(1 | 13 | 14) => (BondStereo::Dashed, false),
+                Some(2 | 3) => (BondStereo::HashedWedge, false),
+                Some(4) => (BondStereo::HashedWedge, true),
+                Some(5) => (BondStereo::Bold, false),
+                Some(6 | 9) => (BondStereo::SolidWedge, false),
+                Some(7 | 10) => (BondStereo::SolidWedge, true),
+                Some(8 | 11) => (BondStereo::Wavy, false),
+                Some(12) => (BondStereo::Wavy, true),
+                None | Some(0) => {
+                    let has_crossing = obj
+                        .prop(PROP_BOND_CROSSING_BONDS)
+                        .is_some_and(|d| !d.is_empty());
+                    if ext_undercut || has_crossing {
+                        (BondStereo::FrontUndercut, false)
+                    } else {
+                        (BondStereo::None, false)
+                    }
+                }
+                _ => (BondStereo::None, false),
+            }
         };
         // Scene wedges always start at their narrow end; reversing a bond also mirrors its sides.
         let (begin, end) = if reversed { (b, a) } else { (a, b) };
@@ -1377,7 +1997,15 @@ impl SceneReader {
             _ => None,
         };
         bond.color = self.color(obj)?;
-        Ok(bond)
+        let coord = if is_dative {
+            Some(CoordinationBond::Dative {
+                from_atom: a,
+                to_metal: b,
+            })
+        } else {
+            zero_order.map(|style| CoordinationBond::ZeroOrder { a, b, style })
+        };
+        Ok((bond, coord))
     }
 
     fn import_text(&mut self, obj: &Object<'_>) -> Result<(), ImportError> {
@@ -1393,7 +2021,7 @@ impl SceneReader {
         let Some(pos) = pos.filter(|_| !content.is_empty()) else {
             return Ok(());
         };
-        if self.scene.text_boxes.len() + self.pending_labels.len() >= MAX_IMPORT_TEXT_BOXES {
+        if self.pending_text_boxes.len() + self.pending_labels.len() >= MAX_IMPORT_TEXT_BOXES {
             return Err(limit(format!("text box count exceeds {MAX_IMPORT_TEXT_BOXES}")));
         }
         let mut tb = TextBox {
@@ -1423,7 +2051,7 @@ impl SceneReader {
             }
             _ => {}
         }
-        self.scene.text_boxes.push(tb);
+        self.pending_text_boxes.push((obj.id, tb));
         Ok(())
     }
 
@@ -1579,8 +2207,243 @@ impl SceneReader {
                 _ => self.scene.text_boxes.push(label),
             }
         }
+
+        // Attach foreign `OBJ_REACTION_STEP` condition texts that were not already claimed by
+        // `Extension::ArrowLabel`.
+        let pending_texts = std::mem::take(&mut self.pending_text_boxes);
+        let mut text_by_obj_id: BTreeMap<u32, usize> = BTreeMap::new();
+        for (idx, &(obj_id, _)) in pending_texts.iter().enumerate() {
+            if obj_id != 0 {
+                text_by_obj_id.entry(obj_id).or_insert(idx);
+            }
+        }
+        let mut claimed_texts: BTreeSet<usize> = BTreeSet::new();
+        for step in std::mem::take(&mut self.reaction_steps) {
+            let arrow_idx = step.arrow_ids.iter().find_map(|raw_id| {
+                self.arrow_index.get(raw_id).copied().or_else(|| {
+                    self.superseded_redirect
+                        .get(raw_id)
+                        .and_then(|target| self.arrow_index.get(target).copied())
+                })
+            });
+            let Some(arrow_idx) = arrow_idx else {
+                continue;
+            };
+            for tid in step.above_ids {
+                if let Some(&t_idx) = text_by_obj_id.get(&tid)
+                    && claimed_texts.insert(t_idx)
+                {
+                    append_cdx_rich_text(
+                        &mut self.scene.arrows[arrow_idx].above_label,
+                        pending_texts[t_idx].1.content.clone(),
+                    );
+                }
+            }
+            for tid in step.below_ids {
+                if let Some(&t_idx) = text_by_obj_id.get(&tid)
+                    && claimed_texts.insert(t_idx)
+                {
+                    append_cdx_rich_text(
+                        &mut self.scene.arrows[arrow_idx].below_label,
+                        pending_texts[t_idx].1.content.clone(),
+                    );
+                }
+            }
+        }
+        for (idx, (_, tb)) in pending_texts.into_iter().enumerate() {
+            if !claimed_texts.contains(&idx) {
+                self.scene.text_boxes.push(tb);
+            }
+        }
         for (i, tb) in self.scene.text_boxes.iter_mut().enumerate() {
             tb.id = TextBoxId(i as u64 + 1);
+        }
+
+        if !self.coordination_bonds.is_empty() {
+            set_scene_coordination_bonds(&mut self.scene, &self.coordination_bonds);
+        }
+
+        // Resolve polymer / Markush brackets before scene coordinate transform.
+        let mut brackets = Vec::new();
+        let gfx_by_id: BTreeMap<u32, &CdxBracketGraphic> = self
+            .bracket_graphics
+            .iter()
+            .filter(|g| g.obj_id != 0)
+            .map(|g| (g.obj_id, g))
+            .collect();
+        let mut claimed_gfx: BTreeSet<u32> = BTreeSet::new();
+        for (idx, pb) in self.pending_brackets.iter().enumerate() {
+            let mut atom_ids = Vec::new();
+            let mut seen_atoms = BTreeSet::new();
+            for obj_id in &pb.enclosed_obj_ids {
+                if let Some(&aid) = self.all_nodes.get(obj_id)
+                    && seen_atoms.insert(aid)
+                {
+                    atom_ids.push(aid);
+                }
+            }
+            if atom_ids.is_empty() {
+                continue;
+            }
+            let mut crossed_bond_ids = Vec::new();
+            let mut seen_bonds = BTreeSet::new();
+            for b_obj_id in &pb.crossing_bond_ids {
+                if let Some(&bid) = self.all_bonds.get(b_obj_id)
+                    && seen_bonds.insert(bid)
+                {
+                    crossed_bond_ids.push(bid);
+                }
+            }
+            let mut kind = BracketKind::Square;
+            for &gid in &pb.graphic_ids {
+                claimed_gfx.insert(gid);
+                if let Some(gfx) = gfx_by_id.get(&gid) {
+                    kind = gfx.kind;
+                }
+            }
+            let bracket = if let Some(Extension::Bracket {
+                id,
+                kind: ext_kind,
+                repeat_label,
+                connectivity,
+                repeat_pattern,
+                superscript_label,
+                repeat_count_hint,
+            }) = pb.ext.clone()
+            {
+                PolymerBracket {
+                    id,
+                    kind: ext_kind,
+                    repeat_label,
+                    connectivity,
+                    repeat_pattern,
+                    superscript_label,
+                    crossed_bond_ids,
+                    atom_ids,
+                    repeat_count_hint: repeat_count_hint.filter(|v| v.is_finite() && *v >= 0.0),
+                }
+            } else {
+                let repeat_pattern = match pb.usage {
+                    Some(x) if x == i64::from(BRACKET_USAGE_GENERIC) => RepeatPattern::Markush,
+                    Some(x) if x == i64::from(BRACKET_USAGE_COPOLYMER_ALT) => {
+                        RepeatPattern::Alternating
+                    }
+                    Some(x)
+                        if x == i64::from(BRACKET_USAGE_COPOLYMER_RAN)
+                            || x == i64::from(BRACKET_USAGE_COPOLYMER) =>
+                    {
+                        RepeatPattern::Random
+                    }
+                    Some(x) if x == i64::from(BRACKET_USAGE_COPOLYMER_BLOCK) => {
+                        RepeatPattern::Block
+                    }
+                    _ => RepeatPattern::Sru,
+                };
+                let connectivity = match pb.repeat_pattern_code {
+                    Some(x) if x == i64::from(POLYMER_PATTERN_HEAD_TO_TAIL) => {
+                        PolymerConnectivity::HeadToTail
+                    }
+                    Some(x) if x == i64::from(POLYMER_PATTERN_HEAD_TO_HEAD) => {
+                        PolymerConnectivity::HeadToHead
+                    }
+                    Some(x) if x == i64::from(POLYMER_PATTERN_EITHER_UNKNOWN) => {
+                        PolymerConnectivity::EitherUnknown
+                    }
+                    _ => repeat_pattern.default_connectivity(),
+                };
+                let repeat_label = pb.sru_label.clone().unwrap_or_else(|| {
+                    if repeat_pattern == RepeatPattern::Markush {
+                        String::new()
+                    } else {
+                        "n".to_owned()
+                    }
+                });
+                PolymerBracket {
+                    id: format!("sru_{}", idx + 1),
+                    kind,
+                    repeat_label,
+                    connectivity,
+                    repeat_pattern,
+                    superscript_label: None,
+                    crossed_bond_ids,
+                    atom_ids,
+                    repeat_count_hint: pb.repeat_count,
+                }
+            };
+            brackets.push(bracket);
+        }
+        // Unclaimed standalone bracket graphics enclose atoms within their bounding box.
+        for gfx in &self.bracket_graphics {
+            if gfx.obj_id != 0 && claimed_gfx.contains(&gfx.obj_id) {
+                continue;
+            }
+            let Some((min_x, min_y, max_x, max_y)) = gfx.bbox_yup else {
+                continue;
+            };
+            let atom_ids: Vec<AtomId> = self
+                .scene
+                .atoms
+                .iter()
+                .filter(|a| {
+                    a.position.x >= min_x
+                        && a.position.x <= max_x
+                        && a.position.y >= min_y
+                        && a.position.y <= max_y
+                })
+                .map(|a| a.id)
+                .collect();
+            if atom_ids.is_empty() {
+                continue;
+            }
+            if brackets.len() >= MAX_IMPORT_BRACKETS {
+                return Err(limit(format!(
+                    "bracket count exceeds {MAX_IMPORT_BRACKETS}"
+                )));
+            }
+            let mut bracket = PolymerBracket::new(
+                format!("sru_{}", brackets.len() + 1),
+                gfx.kind,
+                "n",
+                atom_ids,
+                Vec::new(),
+            );
+            bracket.crossed_bond_ids = bracket
+                .infer_crossing_bonds(&self.scene)
+                .into_iter()
+                .map(|c| c.bond_id)
+                .collect();
+            brackets.push(bracket);
+        }
+        if !brackets.is_empty() {
+            set_scene_polymer_brackets(&mut self.scene, &brackets);
+        }
+
+        // Resolve ring fills from `PROP_BASIS_OBJECTS` (atom or bond IDs).
+        for rf in std::mem::take(&mut self.pending_ring_fills) {
+            let mut atom_ids = Vec::new();
+            let mut seen_atoms = BTreeSet::new();
+            let mut bond_ids = Vec::new();
+            for obj_id in rf.basis_obj_ids {
+                if let Some(&aid) = self.all_nodes.get(&obj_id) {
+                    if seen_atoms.insert(aid) {
+                        atom_ids.push(aid);
+                    }
+                } else if let Some(&bid) = self.all_bonds.get(&obj_id) {
+                    bond_ids.push(bid);
+                }
+            }
+            if atom_ids.len() < 3 && !bond_ids.is_empty() {
+                atom_ids = ordered_atoms_from_bonds(&self.scene, &bond_ids);
+            }
+            if atom_ids.len() >= 3 && self.scene.ring_fills.len() < MAX_IMPORT_RING_FILLS {
+                let id = RingFillId(self.scene.ring_fills.len() as u64 + 1);
+                self.scene.ring_fills.push(RingFill {
+                    id,
+                    atom_ids,
+                    fill_hex: rf.fill_hex,
+                    opacity: rf.opacity,
+                });
+            }
         }
 
         if let Some(origin) = self.page_origin {
@@ -1599,6 +2462,21 @@ impl SceneReader {
         }
         self.scene.validate()?;
         Ok(self.scene)
+    }
+}
+
+fn append_cdx_rich_text(slot: &mut Option<RichText>, next: RichText) {
+    if next.is_empty() {
+        return;
+    }
+    match slot {
+        None => *slot = Some(next),
+        Some(existing) => {
+            if !existing.is_empty() {
+                existing.runs.push(RichRun::plain("\n"));
+            }
+            existing.runs.extend(next.runs);
+        }
     }
 }
 
@@ -1729,21 +2607,30 @@ fn bond_endpoints(obj: &Object<'_>) -> Result<(u32, u32), ImportError> {
     }
 }
 
-fn bond_order(obj: &Object<'_>) -> Result<BondOrder, ImportError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CdxBondKind {
+    Standard,
+    Dative,
+    ZeroOrder,
+}
+
+fn bond_order(obj: &Object<'_>) -> Result<(BondOrder, CdxBondKind), ImportError> {
     let Some(raw) = obj.int(PROP_BOND_ORDER)? else {
-        return Ok(BondOrder::Single);
+        return Ok((BondOrder::Single, CdxBondKind::Standard));
     };
     // Bit mask; several bits together form a query bond ("single or double").
     let bits = raw as u16;
     Ok(match bits {
-        0xFFFF => BondOrder::Single,
-        _ if bits & 0x0080 != 0 => BondOrder::Aromatic,
-        _ if bits & 0x0001 != 0 => BondOrder::Single,
-        _ if bits & 0x0002 != 0 => BondOrder::Double,
-        _ if bits & 0x0004 != 0 => BondOrder::Triple,
-        _ if bits & 0x0008 != 0 => BondOrder::Quadruple,
-        // Dative bonds are drawn as single bonds in the scene model.
-        _ if bits & 0x1000 != 0 => BondOrder::Single,
+        0xFFFF => (BondOrder::Single, CdxBondKind::Standard),
+        _ if bits & 0x0080 != 0 => (BondOrder::Aromatic, CdxBondKind::Standard),
+        _ if bits & 0x0001 != 0 => (BondOrder::Single, CdxBondKind::Standard),
+        _ if bits & 0x0002 != 0 => (BondOrder::Double, CdxBondKind::Standard),
+        _ if bits & 0x0004 != 0 => (BondOrder::Triple, CdxBondKind::Standard),
+        _ if bits & 0x0008 != 0 => (BondOrder::Quadruple, CdxBondKind::Standard),
+        // Dative bonds are drawn as single bonds and recorded as `CoordinationBond::Dative`.
+        _ if bits & 0x1000 != 0 => (BondOrder::Single, CdxBondKind::Dative),
+        // Hydrogen / zero-order bonds (`kCDXBondOrder_Hydrogen`, 0x4000).
+        _ if bits & 0x4000 != 0 => (BondOrder::Single, CdxBondKind::ZeroOrder),
         _ => {
             return Err(invalid(format!(
                 "unsupported bond order 0x{bits:04X} on bond {}",

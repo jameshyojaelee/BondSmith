@@ -601,11 +601,29 @@ impl Varian1D {
             &fid_bytes[VARIAN_FILE_HEADER_BYTES..VARIAN_FILE_HEADER_BYTES + VARIAN_BLOCK_HEADER_BYTES],
         )?;
 
+        let scale = match sample_kind {
+            VarianSampleKind::I16 | VarianSampleKind::I32 => {
+                // Largest |scale| accepted (matching varian2d.rs; VNMR evaluates `1 << |scale|` in i32).
+                const MAX_BLOCK_SCALE: u16 = 30;
+                if block_header.scale.unsigned_abs() > MAX_BLOCK_SCALE {
+                    return Err(SpectraIoError::MissingParameter {
+                        file: "varian fid",
+                        key: format!(
+                            "block 1 has out-of-range scale exponent {}",
+                            block_header.scale
+                        ),
+                    });
+                }
+                2.0_f64.powi(i32::from(block_header.scale))
+            }
+            VarianSampleKind::F32 => 1.0,
+        };
+
         let trace_slice = &fid_bytes[data_start..data_end];
         let fid = if is_real_spectrum {
             let mut samples = Vec::with_capacity(np);
             for elem in trace_slice.chunks_exact(width) {
-                let re = sample_kind.decode_one(elem)?;
+                let re = sample_kind.decode_one(elem)? * scale;
                 samples.push(Complex64::new(re, 0.0));
             }
             samples
@@ -613,14 +631,23 @@ impl Varian1D {
             let pair_w = width * 2;
             let mut samples = Vec::with_capacity(np / 2);
             for pair in trace_slice.chunks_exact(pair_w) {
-                let re = sample_kind.decode_one(&pair[..width])?;
-                let im = sample_kind.decode_one(&pair[width..pair_w])?;
+                let re = sample_kind.decode_one(&pair[..width])? * scale;
+                let im = sample_kind.decode_one(&pair[width..pair_w])? * scale;
                 samples.push(Complex64::new(re, im));
             }
             samples
         };
 
-        let (offset_ppm, _sf_mhz) = compute_varian_referencing(&params);
+        let (offset_ppm, sf_mhz) = compute_varian_referencing(&params);
+        let sw_ppm = params.sw / sf_mhz;
+        let carrier_ppm = offset_ppm - 0.5 * sw_ppm;
+        if !(offset_ppm.is_finite() && sw_ppm.is_finite() && sw_ppm > 0.0 && carrier_ppm.is_finite())
+        {
+            return Err(SpectraIoError::missing(
+                "procpar",
+                "non-finite chemical shift referencing",
+            ));
+        }
 
         Ok(Self {
             dir,
@@ -675,6 +702,10 @@ impl Varian1D {
 
     /// Convert this [`Varian1D`] into a [`Bruker1D`] container so `nmr-dsp`'s `Pipeline1D` can
     /// process Varian `.fid` directories directly.
+    ///
+    /// For time-domain FIDs (`!self.is_spectrum`), conjugates the complex imaginary components to
+    /// convert from Varian's high-ppm-at-negative-frequency sign convention into Bruker's
+    /// orientation (matching [`crate::varian2d::Varian2D::bruker_sign_data`]).
     ///
     /// # Errors
     /// Returns [`SpectraIoError`] if temporary bridge serialization fails.
@@ -761,6 +792,11 @@ impl Varian1D {
         bruker.dir = self.dir.clone();
         bruker.acqus = acq;
         bruker.fid = self.fid.clone();
+        if !self.is_spectrum {
+            // Varian raw FIDs store high ppm at negative frequency (opposite to Bruker);
+            // conjugate imaginary components to match Bruker's fftshift(ifft(fid)) orientation.
+            crate::varian2d::apply_varian_quadrature_sign(&mut bruker.fid, true);
+        }
         let combined = format!("{}{}", self.sha256, self.procpar_sha256);
         bruker.digests = RawDigests {
             fid_sha256: self.sha256.clone(),

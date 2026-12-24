@@ -28,6 +28,10 @@ use crate::v04_dto::{
     ChemicalCopyTextResult, OVERLAY_TRACE_PALETTE, QuickInsertPayloadDto, SpectraLoadResultDto,
     StoichRowInputDto, imported_spectrum_to_overlay_trace,
 };
+use crate::v05_pure::{
+    self, BuildHelmBiopolymerRequest, DeconvolveNmrRegionRequest, DetectNmrImpuritiesRequest,
+    ExportChemfigRequest, ExportNmreDataRequest, ExportSiDocxRequest,
+};
 
 /// Commands answered by [`run_json`]. `tests` checks that each one has a match arm.
 pub const JSON_COMMANDS: &[&str] = &[
@@ -88,6 +92,9 @@ pub const JSON_COMMANDS: &[&str] = &[
     "assign_delete_link",
     "nmr_predict_shifts",
     "nmr_auto_assign",
+    // v0.5 pure-compute NMR analysis
+    "nmr_detect_impurities",
+    "nmr_deconvolve_region",
     // Naming, templates, med-chem, MS, stoichiometry, 3D
     "chem_search_names",
     "chem_resolve_name",
@@ -99,6 +106,11 @@ pub const JSON_COMMANDS: &[&str] = &[
     "chem_compute_stoichiometry",
     "chem_generate_conformer_3d",
     "chem_copy_format_text",
+    // v0.5 pure-compute publishing & biopolymers
+    "chem_export_chemfig",
+    "chem_export_nmredata",
+    "chem_export_si_docx",
+    "chem_build_helm_biopolymer",
 ];
 
 /// Commands answered by [`run_binary`].
@@ -156,7 +168,10 @@ impl Args {
             return Err("path is empty".to_owned());
         }
         let Some(encoded) = self.opt::<String>("bytesBase64")? else {
-            return Ok(InputFile { path, mounted: None });
+            return Ok(InputFile {
+                path,
+                mounted: None,
+            });
         };
         let bytes = BASE64
             .decode(encoded.trim())
@@ -219,11 +234,29 @@ pub fn run_json(engine: &mut EngineCore, cmd: &str, args_json: &str) -> Result<S
     Ok(reply.to_string())
 }
 
-pub fn run_binary(
+/// Runs a direct v0.5 WASM helper accepting either `{ "req": { ... } }` or top-level request
+/// fields directly (empty string or `"{}"` maps to `{ "req": {} }`).
+pub fn run_v05_direct(
     engine: &mut EngineCore,
     cmd: &str,
     args_json: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<String, String> {
+    let trimmed = args_json.trim();
+    let wrapped = if trimmed.is_empty() {
+        r#"{"req":{}}"#.to_owned()
+    } else {
+        match serde_json::from_str::<Value>(trimmed)
+            .map_err(|e| format!("invalid arguments: {e}"))?
+        {
+            Value::Null => r#"{"req":{}}"#.to_owned(),
+            Value::Object(ref map) if map.contains_key("req") => trimmed.to_owned(),
+            other => json!({ "req": other }).to_string(),
+        }
+    };
+    run_json(engine, cmd, &wrapped)
+}
+
+pub fn run_binary(engine: &mut EngineCore, cmd: &str, args_json: &str) -> Result<Vec<u8>, String> {
     let mut args = Args::parse(args_json)?;
     match cmd {
         "draw_get_scene_binary" => {
@@ -326,11 +359,25 @@ fn import_spectrum(engine: &mut EngineCore, path: &Path) -> Result<SpectraLoadRe
         Some(
             DetectedVendorFormat::JcampDx
             | DetectedVendorFormat::VarianAgilent
-            | DetectedVendorFormat::CsvTsv,
+            | DetectedVendorFormat::CsvTsv
+            | DetectedVendorFormat::JeolJdf
+            | DetectedVendorFormat::MagritekSpinsolve,
         ) => {
             let spectrum = load_multi_vendor_1d(path)?;
             engine.install_imported_spectrum_1d(&spectrum, path, Some(Vec::new()), true)
         }
+        Some(
+            vendor @ (DetectedVendorFormat::Bruker2D
+            | DetectedVendorFormat::Varian2D
+            | DetectedVendorFormat::NmrPipe2D),
+        ) => Err(format!(
+            "{} is a 2D NMR dataset and is not supported by the 1D spectrum importer",
+            vendor.label()
+        )),
+        Some(DetectedVendorFormat::MzmlLcMs) => Err(
+            "LC-MS / HRMS (.mzML) files are not supported by the 1D NMR spectrum importer"
+                .to_owned(),
+        ),
         Some(DetectedVendorFormat::Bruker) | None => {
             let prepared = prepare_bruker_import(&path.to_string_lossy())?;
             let imported = engine.finish_bruker_import(prepared)?;
@@ -429,9 +476,10 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         "scheme_list_templates" => reply(TEMPLATES),
 
         // Clipboard + export payloads
-        "clipboard_serialize_ios" => {
-            reply(payload::clipboard_payload(e, &args.req::<String>("profile")?)?)
-        }
+        "clipboard_serialize_ios" => reply(payload::clipboard_payload(
+            e,
+            &args.req::<String>("profile")?,
+        )?),
         "export_payload_bytes" => {
             let kind = args.req("kind")?;
             reply(payload::export_bytes(e, &export_request(kind, args)?)?)
@@ -460,9 +508,7 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         "study_state" => reply(e.study_state("")),
         "study_open_path" => reply(payload::open_study(e, args.file()?.path())?),
         "study_export_bytes" => reply(payload::study_bytes(e)?),
-        "study_open_lab_example" => {
-            reply(e.open_lab_example(&args.req::<String>("exampleId")?)?)
-        }
+        "study_open_lab_example" => reply(e.open_lab_example(&args.req::<String>("exampleId")?)?),
         "compound_new" => reply(e.new_compound()),
         "compound_select" => reply(e.select_compound(&args.req::<String>("id")?)?),
         "compound_rename" => {
@@ -485,9 +531,7 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         "spectra_load_overlay_path" => load_overlay(args.file()?.path()),
         "spectra_update_recipe" => reply(e.reprocess_bruker_recipe(args.req("req")?)?),
         "spectra_auto_phase" => reply(e.run_auto_phase()?),
-        "spectra_analyze_multiplets" => {
-            reply(e.analyze_multiplets(args.opt("expectedTotalH")?)?)
-        }
+        "spectra_analyze_multiplets" => reply(e.analyze_multiplets(args.opt("expectedTotalH")?)?),
         "spectra_get_multiplets" => reply(e.get_multiplets()),
         "spectra_add_integral_region" => {
             reply(e.add_integral_region(args.req("ppmHigh")?, args.req("ppmLow")?)?)
@@ -498,9 +542,7 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             reply(e.calibrate_integral(&args.req::<String>("id")?, reference_h)?)
         }
         // The caller copies the text itself (`copyToClipboard` is a desktop feature).
-        "spectra_draft_experimental" => {
-            reply(e.draft_experimental(&args.req::<String>("style")?)?)
-        }
+        "spectra_draft_experimental" => reply(e.draft_experimental(&args.req::<String>("style")?)?),
         "spectra_export_figure" => {
             let request = export_request("spectrum".to_owned(), args)?;
             reply(payload::export_bytes(e, &request)?)
@@ -519,6 +561,14 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         "assign_delete_link" => reply(e.delete_assignment_link(&args.req::<String>("id")?)?),
         "nmr_predict_shifts" => reply(e.predict_nmr_shifts()),
         "nmr_auto_assign" => reply(e.auto_assign_nmr()),
+        "nmr_detect_impurities" => {
+            let req: DetectNmrImpuritiesRequest = args.opt("req")?.unwrap_or_default();
+            reply(v05_pure::run_detect_impurities(e, &req)?)
+        }
+        "nmr_deconvolve_region" => {
+            let req: DeconvolveNmrRegionRequest = args.req("req")?;
+            reply(v05_pure::run_deconvolve_region(e, &req)?)
+        }
 
         // Naming, templates, med-chem, MS, stoichiometry, 3D
         "chem_search_names" => {
@@ -559,6 +609,23 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 text,
                 error,
             })
+        }
+        "chem_export_chemfig" => {
+            let req: ExportChemfigRequest = args.opt("req")?.unwrap_or_default();
+            reply(v05_pure::run_export_chemfig(e, &req)?)
+        }
+        "chem_export_nmredata" => {
+            let req: ExportNmreDataRequest = args.opt("req")?.unwrap_or_default();
+            reply(v05_pure::run_export_nmredata(e, &req)?)
+        }
+        "chem_export_si_docx" => {
+            let req: ExportSiDocxRequest = args.opt("req")?.unwrap_or_default();
+            let (dto, _bytes) = v05_pure::run_export_si_docx(e, &req)?;
+            reply(dto)
+        }
+        "chem_build_helm_biopolymer" => {
+            let req: BuildHelmBiopolymerRequest = args.req("req")?;
+            reply(v05_pure::run_build_helm_biopolymer(e, &req)?)
         }
 
         _ => Err(unknown(cmd)),
@@ -608,5 +675,111 @@ mod tests {
 
         let direct: Value = serde_json::from_str(&crate::wasm_capabilities()).unwrap();
         assert_eq!(direct, expected);
+    }
+
+    #[test]
+    fn v05_pure_rust_wasm_commands_and_direct_helpers_work() {
+        let mut engine = EngineCore::new();
+
+        // 1. chemfig (direct + dispatch_json)
+        let cf: Value = serde_json::from_str(
+            &run_v05_direct(&mut engine, "chem_export_chemfig", "{}").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cf["ok"], true);
+        assert!(cf["latex"].as_str().unwrap().contains("\\chemfig{"));
+
+        // 2. nmredata (direct + provenance check)
+        let nmre: Value = serde_json::from_str(
+            &run_v05_direct(
+                &mut engine,
+                "chem_export_nmredata",
+                r#"{"solvent":"CDCl3"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nmre["ok"], true);
+        let sdf = nmre["sdf_text"].as_str().unwrap();
+        assert!(sdf.contains("NMREDATA_VERSION"));
+        assert!(chem_model::nmredata::verify_nmredata_provenance(sdf).unwrap());
+
+        // 3. SI DOCX (via dispatch_json)
+        let docx: Value = serde_json::from_str(
+            &run_json(
+                &mut engine,
+                "chem_export_si_docx",
+                r#"{"req":{"manuscript_title":"WASM SI","journal_style":"jacs_acs"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(docx["ok"], true);
+        let docx_bytes = BASE64
+            .decode(docx["bytes_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(docx_bytes.starts_with(b"PK\x03\x04"));
+
+        // 4. HELM biopolymer builder
+        let helm: Value = serde_json::from_str(
+            &run_v05_direct(
+                &mut engine,
+                "chem_build_helm_biopolymer",
+                r#"{"sequence":"AGS","kind":"peptide","cyclic":false}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(helm["formula"], "C8H15N3O5");
+        assert_eq!(helm["monomer_count"], 3);
+
+        // 5. Fulmer (2010) trace-impurity detector
+        let imp: Value = serde_json::from_str(
+            &run_v05_direct(
+                &mut engine,
+                "nmr_detect_impurities",
+                r#"{"solvent":"CDCl3","nucleus":"1H","peaks":[
+                    {"ppm":4.12,"intensity":0.5},
+                    {"ppm":2.05,"intensity":0.8},
+                    {"ppm":1.26,"intensity":0.7}
+                ]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let matches = imp["matches"].as_array().unwrap();
+        assert!(
+            matches
+                .iter()
+                .any(|m| m["short_name"] == "EtOAc" && m["multi_signal_confirmed"] == true)
+        );
+
+        // 6. 1D line-shape deconvolution
+        let n = 401;
+        let axis: Vec<f64> = (0..n).map(|i| 4.0 - i as f64 * 0.005).collect();
+        let spec: Vec<f64> = axis
+            .iter()
+            .map(|&x| {
+                let d1 = (x - 3.10) / 0.015;
+                let d2 = (x - 2.95) / 0.015;
+                1.0 / (1.0 + d1 * d1) + 0.8 / (1.0 + d2 * d2)
+            })
+            .collect();
+        let deconv_args = json!({
+            "ppm_axis": axis,
+            "spectrum": spec,
+            "ppm_high": 3.4,
+            "ppm_low": 2.6,
+            "model": "lorentzian",
+            "sfo1_mhz": 500.0
+        })
+        .to_string();
+        let deconv: Value = serde_json::from_str(
+            &run_v05_direct(&mut engine, "nmr_deconvolve_region", &deconv_args).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(deconv["converged"], true);
+        assert_eq!(deconv["components"].as_array().unwrap().len(), 2);
+        assert!(deconv["r_squared"].as_f64().unwrap() > 0.99);
     }
 }

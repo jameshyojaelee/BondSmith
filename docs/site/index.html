@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BondSmith v0.4.0 — Open Software for Modern Chemistry</title>
+    <title>BondSmith v0.4.0 - Open Software for Modern Chemistry</title>
     <meta
       name="description"
-      content="BondSmith v0.4.0: local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, 3D Conformer XYZ export, offline Name/CAS-to-Structure, multi-vendor 120fps 1D NMR with shift prediction &amp; Hungarian auto-assign, med-chem &amp; stoichiometry tools, and 16 local MCP tools."
+      content="BondSmith v0.4.0: local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, SI PDF/.docx/NMReData v2.0/chemfig exports, CASE referee, and 23 local MCP tools."
     />
     <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/" />
     <meta property="og:type" content="website" />
@@ -14,7 +14,7 @@
     <meta property="og:title" content="BondSmith v0.4.0 - Open Software for Modern Chemistry" />
     <meta
       property="og:description"
-      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, 3D Conformer XYZ export, offline Name/CAS-to-Structure, multi-vendor 120fps 1D NMR with shift prediction and Hungarian auto-assign, med-chem and stoichiometry tools, and 16 local MCP tools."
+      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, SI PDF/.docx/NMReData v2.0/chemfig exports, CASE referee, and 23 local MCP tools."
     />
     <meta property="og:url" content="https://jameshyojaelee.github.io/BondSmith/" />
     <meta property="og:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
@@ -28,7 +28,7 @@
     <meta name="twitter:title" content="BondSmith v0.4.0 - Open Software for Modern Chemistry" />
     <meta
       name="twitter:description"
-      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, 3D Conformer XYZ export, offline Name/CAS-to-Structure, multi-vendor 120fps 1D NMR, and 16 local MCP tools."
+      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, qNMR, ETKDGv3 3D conformers, SI PDF/.docx/NMReData v2.0/chemfig, CASE referee, and 23 local MCP tools."
     />
     <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="./bondsmith-icon.svg" />
@@ -197,6 +197,8 @@
         display: flex;
         flex-direction: column;
         gap: 5px;
+        min-width: 0;
+        overflow-wrap: anywhere;
       }
       .feature-head {
         display: flex;
@@ -285,10 +287,10 @@
       <h1>BondSmith<span style="color: var(--accent)">.</span></h1>
       <p class="lead">
         One local-first native studio from bench to manuscript. Publication chemical drawing, bidirectional
-        <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code> interop, 3D Conformer
-        <code>.xyz</code> export, offline Name/CAS-to-Structure, multi-vendor 120&nbsp;fps 1D NMR with ¹H/¹³C shift
-        prediction &amp; Hungarian auto-assign, med-chem &amp; stoichiometry tools, and 16 local
-        <code>bondsmith-mcp</code> tools.
+        <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code> interop, ETKDGv3 3D conformers,
+        TLC/HELM/mechanism tools, multi-vendor 120&nbsp;fps 1D &amp; 2D NMR + <code>.mzML</code> LC-MS/HRMS, Voigt
+        deconvolution, Fulmer impurities, qNMR, heteronuclei, SI PDF/<code>.docx</code>/NMReData v2.0/<code>chemfig</code>,
+        CASE regioisomer ranking, and 23 local <code>bondsmith-mcp</code> tools.
       </p>
       <div class="actions">
         <a class="btn-primary" href="./download/">Download v0.4.0 →</a>
@@ -296,70 +298,73 @@
         <a class="btn-secondary" href="https://github.com/jameshyojaelee/BondSmith">GitHub Repository</a>
       </div>
 
-      <div class="highlights-title">What’s New in BondSmith v0.4.0</div>
+      <div class="highlights-title">Capabilities in BondSmith v0.4.0</div>
       <section class="feature-grid" aria-label="BondSmith v0.4.0 capabilities">
         <article class="feature">
           <div class="feature-head">
-            <h2>Bidirectional Chemical Interop</h2>
-            <span class="feature-tag">.cdx · .mol · 3D .xyz</span>
+            <h2>1D &amp; 2D NMR + .mzML LC-MS/HRMS</h2>
+            <span class="feature-tag">120 fps · Multi-Vendor</span>
           </div>
           <p>
-            Full read &amp; write for binary <code>.cdx</code>, <code>.cdxml</code>, CTfile <code>.mol</code>
-            (V2000 &amp; V3000), and multi-record <code>.sdf</code>, plus 3D Conformer <code>.xyz</code> export,
-            editable Illustrator/FigSmith SVG, strict PDF 1.4, and 600-DPI PNG with embedded round-trip metadata.
+            Zero-DLL readers for Bruker 1D/2D (<code>fid</code>/<code>ser</code>/<code>2rr</code>), Varian 1D/2D,
+            JEOL <code>.jdf</code>, Magritek Spinsolve, NMRPipe 2D, JCAMP-DX, CSV/TSV, and <code>.mzML</code>
+            LC-MS/HRMS, with 2D <code>HSQC</code>/<code>HMBC</code>/<code>COSY</code>/<code>NOESY</code>/<code>ROESY</code>/<code>TOCSY</code>/<code>DOSY</code>
+            contours and 1D Overlay/Stacked modes.
           </p>
         </article>
         <article class="feature">
           <div class="feature-head">
-            <h2>Offline Name/CAS &amp; 64 Templates</h2>
-            <span class="feature-tag">⇧⌘N · 1,000+</span>
+            <h2>Voigt Deconv, Fulmer, qNMR &amp; Heteronuclei</h2>
+            <span class="feature-tag">¹⁹F · ³¹P · ¹¹B · ¹⁵N · ²⁹Si</span>
           </div>
           <p>
-            Pure-Rust offline IUPAC parser plus 1,000+ curated drugs, amino acids, heterocycles, solvents,
-            reagents &amp; verified CAS numbers, Structure-to-Name, 64 instant-stamp templates, and a 1-click
-            Lab Examples Gallery.
+            Pseudo-Voigt/Lorentzian/Gaussian peak deconvolution, Fulmer (2010) trace impurity detection (22 contaminants
+            across 10 solvents), internal/external-standard qNMR purity, pseudo-2D <code>T1</code>/<code>T2</code>/<code>DOSY</code>
+            fits, and IUPAC <code>Ξ</code> heteronuclear NMR.
           </p>
         </article>
         <article class="feature">
           <div class="feature-head">
-            <h2>Multi-Vendor 1D NMR &amp; Stacking</h2>
-            <span class="feature-tag">120 fps · 4 Formats</span>
+            <h2>Shift Predictor, Auto-Assign &amp; CASE Referee</h2>
+            <span class="feature-tag">¹H / ¹³C · ⌘3 Assign</span>
           </div>
           <p>
-            Native Bruker (<code>fid</code>/<code>acqus</code>/<code>.zip</code>), JCAMP-DX
-            (<code>.jdx</code>/<code>.dx</code>), Varian/Agilent (<code>fid</code>+<code>procpar</code>), and
-            CSV/TSV — with interactive phasing, <code>arPLS</code> baseline, Overlay, and Vertical Stacked modes.
+            Predict ¹H and ¹³C shifts offline, run 1-click optimal <code>O(N³)</code> Hungarian matching against
+            experimental multiplets &amp; DEPT-135, and deterministically rank regioisomers/diastereomers via the
+            multimodal offline CASE referee (HRMS + 1D + HSQC + HMBC + 3D NOESY).
           </p>
         </article>
         <article class="feature">
           <div class="feature-head">
-            <h2>Shift Predictor &amp; Hungarian Auto-Assign</h2>
-            <span class="feature-tag">¹H / ¹³C · ⌘3</span>
+            <h2>SI PDF, .docx, NMReData v2.0 &amp; LaTeX</h2>
+            <span class="feature-tag">chemfig · TikZ · FAIR</span>
           </div>
           <p>
-            Predict ¹H and ¹³C shifts locally in pure Rust and optimally match them in one click against real
-            experimental Bruker, JCAMP-DX, or Varian multiplets and DEPT-135 inside <code>⌘3 Assign</code>.
+            Compile multi-page Supporting Information PDF 1.4 and OOXML Experimental <code>.docx</code> across 5 journal
+            presets, export FAIR NMReData v2.0 <code>.sdf</code> and LaTeX <code>chemfig</code>/TikZ, alongside
+            bidirectional <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code> and lossless round-trip SVG/PDF/PNG.
           </p>
         </article>
         <article class="feature">
           <div class="feature-head">
-            <h2>Med-Chem, Isotopes, Stoich &amp; 3D</h2>
-            <span class="feature-tag">Live Bench Suite</span>
+            <h2>TLC, HELM, Mechanism &amp; Organometallics</h2>
+            <span class="feature-tag">⇧⌘N · 64 Templates</span>
           </div>
           <p>
-            Wildman–Crippen cLogP, Ertl TPSA, QED, Lipinski/Veber, pKa estimates &amp; structural alerts; high-res
-            ESI <code>[M+H]⁺</code>/<code>[M+Na]⁺</code>/<code>[M−H]⁻</code>/<code>[M+Cl]⁻</code> isotope envelopes;
-            live stoichiometry (Markdown/CSV/TSV); and zero-idle-power 3D conformers.
+            Offline Name/CAS + IUPAC parser, 64 templates, organometallics &amp; polymers/S-groups/Markush, interactive
+            TLC plate builder (7 stain presets), HELM 1.0 peptide/DNA/RNA/modified-oligo builder, and a deterministic
+            curved-arrow electron-pushing mechanism checker.
           </p>
         </article>
         <article class="feature">
           <div class="feature-head">
-            <h2>BYO AI &amp; 16 Local MCP Tools</h2>
+            <h2>ETKDGv3 3D, Med-Chem &amp; 23 Local MCP Tools</h2>
             <span class="feature-tag">Zero Cloud Lock-In</span>
           </div>
           <p>
-            Connect Claude, Codex, Gemini, Ollama, or Cursor via bundled <code>bondsmith-mcp</code> with 16 local
-            chemistry, NMR shift prediction, auto-assign, med-chem, and stoichiometry tools plus Live Canvas Sync.
+            ETKDGv3/MMFF94s 3D conformer ensembles with geometry measurement, Boltzmann <code>r⁻⁶</code> NOE distances,
+            and <code>.xyz</code> export; live Med-Chem/ESI/stoichiometry analytics; and 23 deterministic local
+            <code>bondsmith-mcp</code> tools with Live Canvas Sync.
           </p>
         </article>
       </section>

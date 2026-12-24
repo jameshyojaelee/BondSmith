@@ -688,6 +688,7 @@ fn journal_benchmark_schemes_stay_under_400_svg_primitives_with_semantic_groups(
             LayoutOptions {
                 monochrome: true,
                 padding_pt: 8.0,
+                ..LayoutOptions::default()
             },
         )
         .unwrap_or_else(|e| panic!("{name}: compile failed: {e}"));

@@ -1022,12 +1022,12 @@ export const IsotopeSparkline: React.FC<IsotopeSparklineProps> = React.memo(
         : `Ro5 ${descriptors.lipinski_violations} viol.`
       : "";
     const lipinskiTitle = descriptors
-      ? `Lipinski Rule of 5 (MW ≤ 500, cLogP ≤ 5, HBD ≤ 5, HBA ≤ 10) — ${descriptors.lipinski_violations} violation${descriptors.lipinski_violations === 1 ? "" : "s"}${descriptors.mw !== undefined ? `, MW ${descriptors.mw.toFixed(1)}` : ""}`
+      ? `Lipinski Rule of 5 (MW ≤ 500, cLogP ≤ 5, HBD ≤ 5, HBA ≤ 10): ${descriptors.lipinski_violations} violation${descriptors.lipinski_violations === 1 ? "" : "s"}${descriptors.mw !== undefined ? `, MW ${descriptors.mw.toFixed(1)}` : ""}`
       : "";
 
     const veberLabel = descriptors ? (descriptors.veber_pass ? "Veber Pass" : "Veber Warn") : "";
     const veberTitle = descriptors
-      ? `Veber oral bioavailability (TPSA ≤ 140 Å², RotB ≤ 10) — TPSA ${formatNum(descriptors.tpsa, 1)} Å², RotB ${descriptors.rot_bonds}`
+      ? `Veber oral bioavailability (TPSA ≤ 140 Å², RotB ≤ 10): TPSA ${formatNum(descriptors.tpsa, 1)} Å², RotB ${descriptors.rot_bonds}`
       : "";
 
     const pkaList = descriptors?.pka_estimates ?? [];

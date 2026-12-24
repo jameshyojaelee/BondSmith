@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-deconvolve-region"
+description = "Enables the nmr_deconvolve_region command without any pre-configured scope."
+commands.allow = ["nmr_deconvolve_region"]
+
+[[permission]]
+identifier = "deny-nmr-deconvolve-region"
+description = "Denies the nmr_deconvolve_region command without any pre-configured scope."
+commands.deny = ["nmr_deconvolve_region"]

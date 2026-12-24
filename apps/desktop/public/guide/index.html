@@ -3,18 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BondSmith v0.4.0 Guide Book — Chemical Drawing, Multi-Vendor 1D NMR &amp; AI Handbook</title>
+    <title>BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D/2D NMR, LC-MS &amp; AI Handbook</title>
     <meta
       name="description"
-      content="Complete offline handbook for BondSmith v0.4.0: speed-of-thought structure drawing, offline Name/CAS-to-Structure &amp; 64 templates, bidirectional CDX/CDXML/MOL/SDF interop &amp; 3D XYZ export, publication reaction schemes &amp; stoichiometry, multi-vendor 120fps 1D NMR &amp; stacking, offline 1H/13C shift prediction + Hungarian auto-assign, med-chem &amp; 3D conformers, 16 local bondsmith-mcp tools, and a 1-page printable lab cheat sheet."
+      content="Complete offline handbook for BondSmith v0.4.0: hover-key structure drawing, offline Name/CAS &amp; 64 templates, organometallics/polymers, TLC &amp; HELM builders, curved-arrow mechanism checker, ETKDGv3 3D conformers &amp; Boltzmann NOEs, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, CASE regioisomer referee, SI PDF/.docx/NMReData v2.0/chemfig exports, 23 local bondsmith-mcp tools, and a 1-page printable lab cheat sheet."
     />
     <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/guide/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="BondSmith" />
-    <meta property="og:title" content="BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D NMR &amp; MCP Handbook" />
+    <meta property="og:title" content="BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D/2D NMR &amp; MCP Handbook" />
     <meta
       property="og:description"
-      content="Complete offline handbook for BondSmith v0.4.0: hover-key structure drawing, offline Name/CAS-to-Structure and 64 templates, bidirectional CDX/CDXML/MOL/SDF interop and 3D Conformer XYZ export, multi-vendor 120fps 1D NMR, shift prediction + Hungarian auto-assign, and 16 local bondsmith-mcp tools."
+      content="Complete offline handbook for BondSmith v0.4.0: hover-key structure drawing, TLC &amp; HELM builders, mechanism checker, ETKDGv3 3D conformers, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, CASE referee, SI PDF/.docx/NMReData v2.0/chemfig, and 23 local bondsmith-mcp tools."
     />
     <meta property="og:url" content="https://jameshyojaelee.github.io/BondSmith/guide/" />
     <meta property="og:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
@@ -25,10 +25,10 @@
       content="BondSmith v0.4.0 showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D NMR &amp; MCP Handbook" />
+    <meta name="twitter:title" content="BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D/2D NMR &amp; MCP Handbook" />
     <meta
       name="twitter:description"
-      content="Complete offline handbook for BondSmith v0.4.0: hover-key drawing, offline Name/CAS-to-Structure, bidirectional CDX/CDXML/MOL/SDF interop, multi-vendor 120fps 1D NMR, shift prediction, and 16 local MCP tools."
+      content="Complete offline handbook for BondSmith v0.4.0: hover-key drawing, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, ETKDGv3 conformers, TLC/HELM/mechanism tools, SI PDF/.docx/NMReData v2.0/chemfig, CASE referee, and 23 local MCP tools."
     />
     <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="./assets/bondsmith-icon.svg" />
@@ -141,13 +141,13 @@
             <li>
               <a class="bs-toc-link" href="#ch-nmr">
                 <span class="bs-toc-num">05</span>
-                <span>Multi-Vendor 1D NMR &amp; Stacking</span>
+                <span>Multi-Vendor 1D/2D NMR, LC-MS &amp; DSP</span>
               </a>
             </li>
             <li>
               <a class="bs-toc-link" href="#ch-assign">
                 <span class="bs-toc-num">06</span>
-                <span>Shift Prediction, Auto-Assign &amp; SI Drafting</span>
+                <span>Shift Prediction, CASE Referee &amp; SI</span>
               </a>
             </li>
             <li>
@@ -192,17 +192,17 @@
           <h1>BondSmith Guide Book<span style="color: var(--accent)">.</span></h1>
           <p class="bs-hero-lead">
             A concise, bench-ready manual for modern synthetic and analytical chemists. Master hover-key structure drawing,
-            instant offline Name/CAS-to-Structure (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd>) &amp; 64 curated templates,
-            bidirectional <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code> interop &amp; 3D <code>.xyz</code> export,
-            multi-panel reaction schemes &amp; live stoichiometry, multi-vendor 120&nbsp;fps 1D NMR with stacking,
-            offline ¹H/¹³C shift prediction + Hungarian auto-assign, med-chem &amp; 3D conformers, and 16 local
-            <code>bondsmith-mcp</code> tools — all offline in one native studio.
+            offline Name/CAS-to-Structure (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd>) &amp; 64 curated templates, organometallics,
+            polymers, TLC plates, HELM biopolymers, curved-arrow mechanism checking, ETKDGv3/MMFF94s 3D conformers &amp;
+            Boltzmann NOEs, multi-vendor 120&nbsp;fps 1D &amp; 2D NMR + <code>.mzML</code> LC-MS/HRMS, Voigt deconvolution,
+            Fulmer trace impurities, qNMR, heteronuclei, CASE regioisomer ranking, SI PDF/<code>.docx</code>/NMReData v2.0/<code>chemfig</code>
+            exports, and 23 local <code>bondsmith-mcp</code> tools, all offline in one native studio.
           </p>
           <div class="bs-hero-meta">
             <span class="bs-pill"><strong>v0.4.0</strong> · 8 Chapters</span>
-            <span class="bs-pill"><strong>16</strong> Local MCP Tools</span>
+            <span class="bs-pill"><strong>23</strong> Local MCP Tools</span>
             <span class="bs-pill"><strong>64</strong> Templates · <strong>1,000+</strong> Compounds</span>
-            <span class="bs-pill"><strong>4</strong> 1D NMR Formats</span>
+            <span class="bs-pill"><strong>1D &amp; 2D NMR</strong> + <strong>.mzML</strong></span>
             <span class="bs-pill"><strong>6,589 / 6,589</strong> PubChem Zero-Overlap</span>
             <span class="bs-pill"><strong>45 / 45</strong> Real CC0 BMRB Bruker 1D</span>
             <span class="bs-pill">Press <kbd>/</kbd> to Search</span>
@@ -243,9 +243,10 @@
             <h3>Installing on macOS, Windows &amp; Linux</h3>
             <p>
               Every BondSmith v0.4.0 installer is self-contained: it bundles <code>libchem_rdkit</code> (RDKit + CoordGen + InChI 1.07),
-              the <code>bondsmith-mcp</code> server (16 local MCP tools), a pure-Rust offline IUPAC parser + 1,000+ curated compound &amp; CAS
+              the <code>bondsmith-mcp</code> server (23 local MCP tools), a pure-Rust offline IUPAC parser + 1,000+ curated compound &amp; CAS
               dictionary, 64 curated templates, five permissive <code>OFL-1.1</code> font families, five publisher stylesheets,
-              four CC0 Bruker 1D NMR sample datasets, and a 1-click Lab Examples Gallery. Zero accounts, zero license servers, and zero telemetry.
+              four CC0 Bruker 1D NMR sample datasets, pure-Rust 1D/2D NMR &amp; <code>.mzML</code> readers, SI PDF/<code>.docx</code>/NMReData v2.0/LaTeX
+              compilers, and a 1-click Lab Examples Gallery. Zero accounts, zero license servers, and zero telemetry.
             </p>
             <div class="bs-grid-3">
               <div class="bs-card">
@@ -318,8 +319,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                 </div>
                 <p>
                   Publication CAD canvas with hover-atom and hover-bond hotkeys, <kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd>
-                  offline Name/CAS &amp; 64 templates, reaction schemes, live stoichiometry, med-chem scorecard, high-res
-                  ESI isotopes, 3D conformers, and 5-journal style switching.
+                  offline Name/CAS &amp; 64 templates, organometallics &amp; polymers, TLC plate &amp; HELM biopolymer builders,
+                  curved-arrow mechanism checker, reaction schemes, live stoichiometry, med-chem scorecard, high-res ESI
+                  isotopes, ETKDGv3 3D conformers, and 5-journal style switching.
                 </p>
               </div>
               <div class="bs-card">
@@ -328,9 +330,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   <span class="bs-card-tag"><kbd>⌘</kbd><kbd>2</kbd></span>
                 </div>
                 <p>
-                  120&nbsp;fps pure-Rust <code>f64</code> multi-vendor 1D NMR processor for Bruker, JCAMP-DX, Varian/Agilent,
-                  and CSV/TSV — with Overlay &amp; Vertical Stacked modes, drag phasing, <code>arPLS</code> baseline, and
-                  Fulmer (2010) solvent lock referencing.
+                  120&nbsp;fps pure-Rust <code>f64</code> multi-vendor 1D &amp; 2D NMR + <code>.mzML</code> LC-MS/HRMS engine
+                  (Bruker 1D/2D, Varian 1D/2D, JEOL <code>.jdf</code>, Magritek, NMRPipe 2D, JCAMP-DX, CSV/TSV), with 2D contours,
+                  Overlay/Stacked 1D, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, and spline/<code>arPLS</code> baselines.
                 </p>
               </div>
               <div class="bs-card">
@@ -339,8 +341,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   <span class="bs-card-tag"><kbd>⌘</kbd><kbd>3</kbd></span>
                 </div>
                 <p>
-                  Bidirectional structure–spectrum workspace combining offline ¹H/¹³C shift prediction, 1-click optimal
-                  Hungarian auto-assign against real multiplets &amp; DEPT-135, and 1-click journal experimental paragraphs.
+                  Bidirectional structure-spectrum workspace combining offline ¹H/¹³C shift prediction, 1-click optimal
+                  Hungarian &amp; 2D auto-assign, the offline multimodal CASE regioisomer referee, and 1-click journal
+                  experimental paragraphs, SI PDF, <code>.docx</code>, and NMReData v2.0 exports.
                 </p>
               </div>
             </div>
@@ -519,7 +522,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <div class="bs-callout tip">
               <div class="bs-callout-title">Try Pasting a Complex SMILES Instantly</div>
               <p>
-                Copy any SMILES below and press <kbd>⌘</kbd><kbd>V</kbd> (<kbd>Ctrl</kbd>+<kbd>V</kbd>) on the Draw canvas —
+                Copy any SMILES below and press <kbd>⌘</kbd><kbd>V</kbd> (<kbd>Ctrl</kbd>+<kbd>V</kbd>) on the Draw canvas;
                 Smart Paste runs RDKit CoordGen automatically and centers the publication structure:
               </p>
               <p style="margin-top: 8px">
@@ -537,8 +540,8 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <h3>Offline Name / CAS-to-Structure (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd>), Structure-to-Name &amp; 64 Templates</h3>
             <p>
               Press <kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd>) anywhere in Draw Mode
-              to launch the <strong>Quick-Insert Omnibar</strong> — 100% offline, powered by a pure-Rust IUPAC parser and curated
-              chemical libraries with zero internet requests:
+              to launch the <strong>Quick-Insert Omnibar</strong> (100% offline, powered by a pure-Rust IUPAC parser and curated
+              chemical libraries with zero internet requests):
             </p>
             <div class="bs-grid-2">
               <div class="bs-card">
@@ -570,9 +573,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
           </section>
 
           <section class="bs-section" id="sec-medchem-3d">
-            <h3>Med-Chem Scorecard, High-Res Isotope Simulator, Stoichiometry &amp; 3D Conformers</h3>
+            <h3>Med-Chem Scorecard, High-Res Isotope Simulator, Stoichiometry &amp; ETKDGv3 3D Conformers</h3>
             <p>
-              Every molecule and reaction scheme on your canvas feeds BondSmith's live bench-chemistry analytics — updated
+              Every molecule and reaction scheme on your canvas feeds BondSmith's live bench-chemistry analytics, updated
               locally as you draw with zero cloud latency:
             </p>
             <div class="bs-grid-2">
@@ -582,7 +585,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   <span class="bs-card-tag">Inspector</span>
                 </div>
                 <p>
-                  Computes <strong>Wildman–Crippen cLogP</strong>, <strong>Ertl TPSA</strong> (Å²), <strong>QED</strong>
+                  Computes <strong>Wildman-Crippen cLogP</strong>, <strong>Ertl TPSA</strong> (Å²), <strong>QED</strong>
                   drug-likeness, <strong>Lipinski Rule of 5</strong> &amp; <strong>Veber</strong> compliance, HBD/HBA,
                   rotatable bonds, ionizable motif <strong>pKa estimates</strong>, and <strong>structural alerts</strong>
                   (PAINS / Brenk / reactive motifs) with clickable atom cross-highlighting.
@@ -595,7 +598,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                 </div>
                 <p>
                   Interactive sparkline and peak table for <code>[M+H]⁺</code>, <code>[M+Na]⁺</code>,
-                  <code>[M−H]⁻</code>, and <code>[M+Cl]⁻</code> adducts — showing exact monoisotopic mass and fine-structure
+                  <code>[M−H]⁻</code>, and <code>[M+Cl]⁻</code> adducts, showing exact monoisotopic mass and fine-structure
                   isotope distributions for halogen, sulfur, boron, and silicon compounds.
                 </p>
               </div>
@@ -613,16 +616,92 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               </div>
               <div class="bs-card">
                 <div class="bs-card-head">
-                  <span class="bs-card-title">Instant Interactive 3D Conformer</span>
-                  <span class="bs-card-tag">0% Idle Power</span>
+                  <span class="bs-card-title">ETKDGv3 / MMFF94s 3D Conformer Ensemble &amp; Geometry</span>
+                  <span class="bs-card-tag">Boltzmann NOEs · .xyz</span>
                 </div>
                 <p>
-                  Generate an RDKit 3D conformer in one click with <strong>Ball-and-Stick</strong>, <strong>Stick</strong>,
-                  and <strong>Space-Fill</strong> modes, CPK coloring, CIP stereocenter callouts, and direct 3D <code>.xyz</code>
-                  export — using event-driven rendering with zero idle CPU/GPU drain.
+                  Generates RDKit <strong>ETKDGv3 + MMFF94s</strong> (with automatic UFF fallback for boron/metals and pure-Rust
+                  torsion fallback) multi-conformer ensembles ranked by relative energy (<code>kcal/mol</code>) and Boltzmann
+                  weights at <code>298.15 K</code>. Switch between <strong>Ball-and-Stick</strong>, <strong>Stick</strong>,
+                  and <strong>Space-Fill</strong>, click atoms to measure exact 3D distances (<code>Å</code>), bond angles
+                  (<code>°</code>), and dihedral torsions (<code>°</code>), inspect Boltzmann <code>r⁻⁶</code>-averaged interproton
+                  NOE tables (<code>&lt; 2.5 Å</code> strong, <code>2.5-3.5 Å</code> medium, <code>3.5-5.0 Å</code> weak) for
+                  NOESY/ROESY confirmation, and export 3D <code>.xyz</code> coordinates with 0% idle power draw.
                 </p>
               </div>
             </div>
+          </section>
+
+          <section class="bs-section" id="sec-organometallics-tlc-helm">
+            <h3>Organometallics, Polymers, TLC Plate Builder &amp; HELM Biopolymers</h3>
+            <p>
+              Beyond small organic molecules, BondSmith includes dedicated local builders and validators for coordination
+              complexes, macromolecules, chromatographic bench tracking, and biopolymers:
+            </p>
+            <div class="bs-grid-2">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Organometallics &amp; Coordination Chemistry</span>
+                  <span class="bs-card-tag">η²-η⁸ · Catalysts</span>
+                </div>
+                <p>
+                  Draw dative coordination bonds, hapticity annotations (<code>η²</code>-<code>η⁸</code>) and sandwich complexes
+                  (e.g., ferrocene, Pd/Rh/Ru catalysts), front crossing undercut bonds (<kbd>f</kbd>), and wavy stereobonds
+                  (<kbd>y</kbd>), backed by transition-metal-aware valence checking.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Polymers, S-Groups &amp; Enhanced Stereochemistry</span>
+                  <span class="bs-card-tag">V3000 · Markush</span>
+                </div>
+                <p>
+                  Define repeat-unit polymer brackets with repeat-unit MW calculation and V3000 <code>SGROUP</code> round-trip,
+                  build Markush R-group tables with bounded enumeration (up to 512 products), and annotate V3000 enhanced
+                  stereochemistry groups (<code>ABS</code>, <code>OR</code>, <code>AND</code>).
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Interactive TLC Plate Builder</span>
+                  <span class="bs-card-tag">7 Stains · SVG</span>
+                </div>
+                <p>
+                  Design publication-ready Thin-Layer Chromatography plates with 2-8 sample lanes, eluent captions, and 7
+                  authentic stain presets (<strong>UV254</strong>, <strong>KMnO₄</strong>, <strong>Ninhydrin</strong>,
+                  <strong>PMA</strong>, <strong>I₂</strong>, <strong>CAM</strong>, and <strong>Anisaldehyde</strong>). Drag
+                  spots directly to set <code>R_f</code> (<code>0.00</code>-<code>1.00</code>), diameter, shape
+                  (<code>round</code>, <code>oval</code>, <code>tailing</code>, <code>fronting</code>), optical intensity,
+                  and labels, then insert onto the canvas or export standalone SVG.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">HELM 1.0 Biopolymer, Peptide &amp; Oligo Builder</span>
+                  <span class="bs-card-tag">Peptides · DNA/RNA</span>
+                </div>
+                <p>
+                  Build peptides (20 L-amino acids, D-variants, N/C-terminal caps like <code>Ac-GGRGDS-NH2</code>, head-to-tail
+                  cyclization, Cys-Cys disulfide bridges), DNA, RNA, modified oligonucleotides (<code>2'-OMe</code>,
+                  <code>2'-F</code>, <code>LNA</code>, phosphorothioate <code>*</code> linkages such as <code>5'-mA*mG*C*U-3'</code>),
+                  and HELM 1.0 strings (<code>PEPTIDE1{A.G.S.K}$$$$</code>, <code>RNA1{R(A)P.R(G)P.R(U)}$$$$</code>) offline,
+                  with Hill formula, exact/average MW, multi-charge ESI <code>m/z</code> envelopes (<code>[M+H]⁺</code> to
+                  <code>[M+4H]⁴⁺</code>, <code>[M−H]⁻</code> to <code>[M−3H]³⁻</code>), bead views, and 2D atomic scenes.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-mechanism-checker">
+            <h3>Deterministic Electron-Pushing Mechanism Checker</h3>
+            <p>
+              Validate organic reaction mechanisms directly on your drawn <code>SceneGraph</code> without external servers:
+            </p>
+            <ul>
+              <li><strong>Two-Electron &amp; Radical Fishhook Arrows:</strong> Supports both full-barb heterolytic arrows (<code>2 e⁻</code>) from lone pairs or bond pairs and balanced single-barbed fishhook arrows (<code>1 e⁻</code>) for homolytic cleavage and radical bond formation, with curved-arrow endpoint snapping.</li>
+              <li><strong>Strict Physical Conservation:</strong> Enforces exact electron and formal-charge conservation (<code>initial_net_charge == final_net_charge</code>), strict octet rules for 2nd-period elements (<code>B</code>, <code>C</code>, <code>N</code>, <code>O</code>, <code>F</code>), duet rules for <code>H</code>/<code>D</code>/<code>T</code>, and non-negative lone pairs/valences on heavier main-group atoms (<code>Si</code>, <code>P</code>, <code>S</code>, <code>Se</code>, <code>Cl</code>, <code>Br</code>, <code>I</code>).</li>
+              <li><strong>Deterministic Intermediate Generation:</strong> Applies validated electron-pushing steps cleanly to preview or stamp the resulting reaction intermediate with updated bond orders and formal charges.</li>
+            </ul>
           </section>
 
           <section class="bs-section" id="sec-structure-check">
@@ -636,7 +715,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               <li><strong>On-Canvas Warning Halos:</strong> Subtle dashed halos highlight offending atoms and bonds in crimson (errors), amber (warnings), or slate-blue (notes). Hover any flagged atom or bond to read the exact reason in the hover chip and StatusBar. Halos are <strong>never</strong> painted in Print Preview Lock (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>P</kbd>) or exported figures.</li>
               <li><strong>StatusBar Pill &amp; Inspector Card:</strong> The StatusBar shows <code>✓ Valid</code> (click to toggle halos) or live error/warning counts (click to jump straight to the Inspector's <strong>Structure Check</strong> card, or <kbd>⌥</kbd>-click to toggle halos). Clicking any warning row pans the camera to the offending atoms/bonds.</li>
               <li><strong>Deterministic 1-Click Fixes:</strong> Warnings with a safe deterministic repair show a <strong>Fix</strong> button (fully reversible with <kbd>⌘</kbd><kbd>Z</kbd>).</li>
-              <li><strong>Seamless "Ask My AI" Review:</strong> Click <strong>Ask My AI</strong> on any warning (or <strong>Ask My AI to Review All</strong> / <kbd>⌘</kbd><kbd>K</kbd> → <em>Ask My AI to Review Structure</em>) to open the BYO AI drawer (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd>) and send a grounded prompt with the compound's SMILES, formula, CIP labels, and exact warning codes to your own Claude, Codex, Gemini, Ollama, or API key — zero BondSmith cloud.</li>
+              <li><strong>Seamless "Ask My AI" Review:</strong> Click <strong>Ask My AI</strong> on any warning (or <strong>Ask My AI to Review All</strong> / <kbd>⌘</kbd><kbd>K</kbd> → <em>Ask My AI to Review Structure</em>) to open the BYO AI drawer (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd>) and send a grounded prompt with the compound's SMILES, formula, CIP labels, and exact warning codes to your own Claude, Codex, Gemini, Ollama, or API key (zero BondSmith cloud).</li>
             </ul>
           </section>
         </article>
@@ -660,7 +739,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
           <section class="bs-section" id="sec-artboard">
             <h3>Multi-Molecule Artboard, Alignment &amp; Duplication</h3>
             <ul>
-              <li><strong>Double-Click Molecule Select:</strong> With Select (<kbd>Space</kbd>), double-click any atom or bond to select its entire connected molecule — no tedious marquee dragging around crowded schemes.</li>
+              <li><strong>Double-Click Molecule Select:</strong> With Select (<kbd>Space</kbd>), double-click any atom or bond to select its entire connected molecule, avoiding tedious marquee dragging around crowded schemes.</li>
               <li><strong>Fast Duplication:</strong> Hold <kbd>⌥</kbd> (<kbd>Alt</kbd>) while dragging any selection, or press <kbd>⌘</kbd><kbd>D</kbd> (<kbd>Ctrl</kbd>+<kbd>D</kbd>), to clone molecules, arrows, or labels with fresh IDs.</li>
               <li><strong>Smart 4&nbsp;pt Alignment Guides:</strong> Dragging a molecule or text block snaps its center horizontally or vertically to neighboring scheme units within <code>4 pt</code>, displaying crisp cobalt-blue alignment hairlines.</li>
               <li><strong>Align &amp; Distribute Toolbar:</strong> Select two or more scheme units to align centers/edges or evenly distribute reactants, arrows, and products from the Scheme Style Inspector. Any drawn reaction scheme also feeds BondSmith's live <strong>Stoichiometry Calculator</strong> with 1-click Markdown, CSV, and TSV ELN table export.</li>
@@ -764,7 +843,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <h3>7 Publication Swatches, Atom Badges &amp; Translucent Ring Fills</h3>
             <p>
               Select any atoms, bonds, arrows, or captions to apply color-blind-conscious publication accents from the
-              Scheme Style Panel — ideal for tracking migrating bonds, protecting groups, and aromatic scaffolds:
+              Scheme Style Panel, ideal for tracking migrating bonds, protecting groups, and aromatic scaffolds:
             </p>
             <div class="bs-swatch-row" aria-label="7 publication swatches">
               <span class="bs-swatch-chip"><span class="bs-swatch-dot" style="background:#0f1116"></span>Default Ink</span>
@@ -777,7 +856,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             </div>
             <ul>
               <li><strong>Circular Atom Badges:</strong> Attach clean spherical markers directly onto reactive atoms or protecting-group anchors (<strong>Mint Sphere</strong>, <strong>Blue <code>PG</code></strong>, <strong>Navy <code>R</code></strong>, or custom labels).</li>
-              <li><strong>Translucent Ring Fills:</strong> Shade aromatic or heterocyclic cores with pre-tinted pastel swatches at 90% opacity — <strong>Sky</strong> (<code>#dbeafe</code>), <strong>Mint</strong> (<code>#dcfce7</code>), or <strong>Lilac</strong> (<code>#ede9fe</code>) — painted cleanly underneath the bonds.</li>
+              <li><strong>Translucent Ring Fills:</strong> Shade aromatic or heterocyclic cores with pre-tinted pastel swatches at 90% opacity (<strong>Sky</strong> <code>#dbeafe</code>, <strong>Mint</strong> <code>#dcfce7</code>, or <strong>Lilac</strong> <code>#ede9fe</code>), painted cleanly underneath the bonds.</li>
             </ul>
           </section>
 
@@ -858,8 +937,10 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <h2>Bidirectional File Interop, Vector Export &amp; FigSmith / Illustrator Handoff</h2>
             <p class="bs-chapter-lead">
               Full read &amp; write interoperability for binary <code>.cdx</code>, <code>.cdxml</code>, CTfile <code>.mol</code>
-              (V2000 &amp; V3000), and multi-record <code>.sdf</code>, plus 3D Conformer <code>.xyz</code> export — alongside editable Illustrator/FigSmith
-              SVG, strict PDF 1.4, and 600&nbsp;DPI PNG with lossless embedded <code>SceneIR</code> round-trip metadata.
+              (V2000 &amp; V3000), and multi-record <code>.sdf</code>, plus ETKDGv3 3D <code>.xyz</code> export, LaTeX
+              <code>chemfig</code> &amp; standalone TikZ, FAIR NMReData v2.0 <code>.sdf</code>, multi-page Supporting Info PDF 1.4,
+              OOXML Experimental <code>.docx</code>, editable Illustrator/FigSmith SVG, and 600&nbsp;DPI PNG with lossless embedded
+              <code>SceneIR</code> round-trip metadata.
             </p>
           </header>
 
@@ -942,7 +1023,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                 </div>
                 <p>
                   Every molecule, reaction arrow, caption, stamp, and callout box is wrapped in clean semantic <code>&lt;g&gt;</code>
-                  layers with crisp strokes — ready for multi-panel layout in <strong>FigSmith</strong>, <strong>Adobe Illustrator</strong>, or Inkscape.
+                  layers with crisp strokes, ready for multi-panel layout in <strong>FigSmith</strong>, <strong>Adobe Illustrator</strong>, or Inkscape.
                 </p>
               </div>
               <div class="bs-card">
@@ -965,9 +1046,69 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               <p>
                 Every BondSmith PNG, SVG, and PDF 1.4 export embeds the canonical <code>SceneIR</code> JSON payload inside
                 standards-compliant metadata chunks (verified <code>550 / 550</code> across all 5 journal styles). Six months later,
-                drag that exact PNG, SVG, or PDF from your manuscript folder back onto the BondSmith canvas — or copy &amp; paste it
-                from a slide deck — to immediately edit every bond, stereocenter, and reagent label losslessly.
+                drag that exact PNG, SVG, or PDF from your manuscript folder back onto the BondSmith canvas (or copy &amp; paste it
+                from a slide deck) to immediately edit every bond, stereocenter, and reagent label losslessly.
               </p>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-manuscript-archives">
+            <h3>Supporting Info PDF, Experimental <code>.docx</code>, NMReData v2.0 &amp; LaTeX (<code>chemfig</code> / TikZ)</h3>
+            <p>
+              Open <strong>Export Options</strong> (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd>) to access BondSmith's complete
+              manuscript and FAIR data export hub, all compiled natively in pure Rust with zero external LaTeX or Office installs:
+            </p>
+            <div class="bs-grid-2">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Multi-Page Supporting Information PDF 1.4</span>
+                  <span class="bs-card-tag">5 Journal Presets</span>
+                </div>
+                <p>
+                  Compiles a complete multi-compound Supporting Information document with outlined fonts, auto-numbered
+                  <code>S1...</code> Table of Contents with clickable page links, an HRMS Summary Table, formatted experimental
+                  procedures, and full-page 1D/2D NMR spectrum plates tailored to <strong>JACS / ACS</strong>,
+                  <strong>Org. Lett.</strong>, <strong>Angew. Chem. / Wiley</strong>, <strong>RSC</strong>, or
+                  <strong>Nature Chem.</strong> page dimensions.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Experimental Section Word Document (<code>.docx</code>)</span>
+                  <span class="bs-card-tag">ECMA-376 OOXML</span>
+                </div>
+                <p>
+                  Generates a clean Microsoft Word <code>.docx</code> archive in memory featuring General Methods, bold
+                  compound headers, italic <em>J</em> and <em>m</em>/<em>z</em>, true OOXML superscripts &amp; subscripts
+                  (<code>¹H</code>, <code>¹³C</code>, <code>¹⁹F</code>, <code>³¹P</code>, <code>CDCl₃</code>, <code>[M+H]⁺</code>,
+                  <code>R_f</code>, <code>[α]_D</code>), physical characterization fields, and a booktabs-styled HRMS Summary Table.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">FAIR NMReData v2.0 Archive (<code>.sdf</code>)</span>
+                  <span class="bs-card-tag">Read &amp; Write</span>
+                </div>
+                <p>
+                  Exports and imports standards-compliant <strong>NMReData v2.0</strong> (also accepting v1.1 imports) bundling
+                  V2000/V3000 molecular structures with canonical <code>NMREDATA_*</code> tags (<code>VERSION</code>,
+                  <code>LEVEL</code>, <code>SOLVENT</code>, <code>TEMPERATURE</code>, <code>ASSIGNMENT</code>,
+                  <code>1D_1H</code>/<code>13C</code>/<code>19F</code>/<code>31P</code>, 2D <code>HSQC</code>/<code>HMBC</code>/<code>COSY</code>/<code>NOESY</code>,
+                  <code>J</code>, <code>SMILES</code>, <code>FORMULA</code>, and SHA-256 <code>NMREDATA_ID</code> provenance).
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">LaTeX <code>chemfig</code> &amp; Standalone TikZ (<code>.tex</code>)</span>
+                  <span class="bs-card-tag">Editable Source</span>
+                </div>
+                <p>
+                  Exports editable <code>\chemfig{...}</code> macros and <code>\schemestart...\schemestop</code> reaction
+                  schemes preserving exact bond angles, ring closure hooks, and stereochemical wedges (<code>&lt;</code>,
+                  <code>&lt;:</code>, <code>&gt;</code>, <code>&gt;:</code>), or standalone <strong>TikZ</strong> source that
+                  draws curved electron arrows, callouts, stamps, and ring fills verbatim.
+                </p>
+              </div>
             </div>
           </section>
 
@@ -1019,80 +1160,128 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             </div>
             <p>
               <strong>Importing &amp; Exporting Existing Libraries:</strong> Drag and drop (or open via <kbd>⌘</kbd><kbd>O</kbd>) binary <code>.cdx</code>, <code>.cdxml</code>,
-              CTfile <code>.mol</code> (V2000/V3000), multi-record <code>.sdf</code>, <code>.chemz</code>, or
-              previously exported BondSmith <code>.svg</code> / <code>.pdf</code> / <code>.png</code> files directly onto the canvas (and Bruker, JCAMP-DX <code>.jdx</code>/<code>.dx</code>, Varian <code>.fid</code>, or <code>.csv</code>/<code>.tsv</code> in Spectra Mode) —
-              and export cleanly to <code>.cdx</code>, <code>.cdxml</code>, <code>.mol</code>, <code>.sdf</code>, 3D Conformer <code>.xyz</code>, or publication vectors via <kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd> without losing stereochemistry.
+              CTfile <code>.mol</code> (V2000/V3000), multi-record <code>.sdf</code>, NMReData <code>.sdf</code>, <code>.chemz</code>, or
+              previously exported BondSmith <code>.svg</code> / <code>.pdf</code> / <code>.png</code> files directly onto the canvas (and Bruker 1D/2D, Varian 1D/2D, JEOL <code>.jdf</code>, Magritek Spinsolve, NMRPipe 2D, JCAMP-DX <code>.jdx</code>/<code>.dx</code>, <code>.csv</code>/<code>.tsv</code>, or <code>.mzML</code> in Spectra Mode),
+              and export cleanly to <code>.cdx</code>, <code>.cdxml</code>, <code>.mol</code>, <code>.sdf</code>, 3D Conformer <code>.xyz</code>, LaTeX <code>chemfig</code>/TikZ, NMReData v2.0, SI PDF, Experimental <code>.docx</code>, or publication vectors via <kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd> without losing stereochemistry.
             </p>
           </section>
         </article>
 
         <!-- ================================================================
-             CHAPTER 5: MULTI-VENDOR 1D NMR PROCESSING & STACKING
+             CHAPTER 5: MULTI-VENDOR 1D & 2D NMR, LC-MS/HRMS & ADVANCED DSP
              ================================================================ -->
         <article class="bs-chapter" id="ch-nmr" data-chapter-num="05">
           <header class="bs-chapter-head">
             <div class="bs-chapter-eyebrow">
-              <span class="bs-chapter-num">Chapter 05 · Pure-Rust Multi-Vendor 1D Spectroscopy</span>
-              <span class="bs-read-time">6 min read</span>
+              <span class="bs-chapter-num">Chapter 05 · Pure-Rust 1D/2D Spectroscopy &amp; LC-MS</span>
+              <span class="bs-read-time">8 min read</span>
             </div>
-            <h2>Multi-Vendor 1D NMR Processing &amp; Stacking</h2>
+            <h2>Multi-Vendor 1D &amp; 2D NMR, LC-MS/HRMS &amp; Advanced DSP</h2>
             <p class="bs-chapter-lead">
-              Zero vendor DLLs, native decoding for <strong>Bruker</strong>, <strong>JCAMP-DX</strong>,
-              <strong>Varian / Agilent</strong>, and <strong>CSV / TSV</strong>, 120&nbsp;fps Overlay &amp; Vertical Stacked
-              comparison, and verified bit-exact parity across 45 real CC0 BMRB experimental datasets.
+              Zero vendor DLLs, native decoding for <strong>Bruker 1D/2D</strong>, <strong>Varian / Agilent 1D/2D</strong>,
+              <strong>JEOL <code>.jdf</code></strong>, <strong>Magritek Spinsolve</strong>, <strong>NMRPipe 2D</strong>,
+              <strong>JCAMP-DX</strong>, <strong>CSV / TSV</strong>, and <strong>HUPO-PSI <code>.mzML</code> LC-MS/HRMS</strong>,
+              with 120&nbsp;fps 2D contour viewports, manual peak/pivot/spline tools, Voigt deconvolution, Fulmer impurities,
+              qNMR purity, heteronuclear NMR, and verified bit-exact parity across 45 real CC0 BMRB experimental datasets.
             </p>
           </header>
 
           <section class="bs-section" id="sec-nmr-import">
-            <h3>Multi-Vendor Drag-and-Drop Import (4 Native Formats)</h3>
+            <h3>Multi-Vendor Drag-and-Drop Import (1D NMR, 2D NMR &amp; <code>.mzML</code> LC-MS/HRMS)</h3>
             <p>
-              Switch to Spectra Mode (<kbd>⌘</kbd><kbd>2</kbd>) and drop raw spectrometer data or open exchange files anywhere on the window:
+              Switch to Spectra Mode (<kbd>⌘</kbd><kbd>2</kbd>) and drop raw spectrometer data, core-facility archives, or
+              LC-MS runs anywhere on the window (or use <strong>Batch NMR Import</strong> to group multi-experiment folders,
+              auto-match study compounds, run batch auto-phase/baseline/referencing, and screen Fulmer impurities together):
             </p>
             <div class="bs-grid-2">
               <div class="bs-card">
                 <div class="bs-card-head">
-                  <span class="bs-card-title">Bruker TopSpin</span>
-                  <span class="bs-card-tag">fid · acqus · .zip</span>
+                  <span class="bs-card-title">Bruker TopSpin (1D &amp; 2D)</span>
+                  <span class="bs-card-tag">fid · ser · 1r · 2rr · .zip</span>
                 </div>
                 <p>
-                  Drop a single experiment folder (<code>10/</code>), a parent sample folder with multiple numbered experiments,
-                  an individual <code>fid</code> / <code>acqus</code> / <code>pdata/1/1r</code> file, or a <code>.zip</code>
-                  archive from a core facility. Supports <code>DTYPA 0/1/2</code>, mixed endianness, <code>DSPFVS 10–13</code>,
-                  and <code>baseopt</code> (<code>DIGMOD=3</code>) with automatic impulse-location guard.
+                  Drop a single 1D or 2D experiment folder (<code>10/</code>), a parent sample folder with multiple numbered
+                  experiments, an individual <code>fid</code> / <code>ser</code> / <code>acqus</code> / <code>acqu2s</code> /
+                  <code>pdata/1/1r</code> / <code>2rr</code> file, or a <code>.zip</code> archive. Supports
+                  <code>DTYPA 0/1/2</code>, mixed endianness, <code>DSPFVS 10-13</code>, <code>baseopt</code>
+                  (<code>DIGMOD=3</code>), 1024-byte aligned <code>ser</code> rows, tiled <code>XDIM</code> <code>2rr</code>
+                  matrices, and <code>2^NC_proc</code> scaling.
                 </p>
               </div>
               <div class="bs-card">
                 <div class="bs-card-head">
-                  <span class="bs-card-title">JCAMP-DX</span>
-                  <span class="bs-card-tag">.jdx · .dx</span>
-                </div>
-                <p>
-                  Native pure-Rust parser for standard IUPAC JCAMP-DX 1D NMR spectra (including compressed DIFDUP/SQZ/DIF
-                  arrays, XYDATA, and NTUPLES), extracting spectrometer frequency, nucleus, and solvent metadata automatically.
-                </p>
-              </div>
-              <div class="bs-card">
-                <div class="bs-card-head">
-                  <span class="bs-card-title">Varian / Agilent</span>
+                  <span class="bs-card-title">Varian / Agilent (1D &amp; 2D)</span>
                   <span class="bs-card-tag">fid + procpar</span>
                 </div>
                 <p>
-                  Drop or open (<kbd>⌘</kbd><kbd>O</kbd>) a Varian/Agilent <code>.fid</code> directory (containing <code>fid</code> + <code>procpar</code>) or
-                  zipped archive. Decodes 32-bit/64-bit integer and floating-point binary blocks, spectral width, and carrier
-                  frequency straight into the 120&nbsp;fps DSP pipeline.
+                  Drop or open (<kbd>⌘</kbd><kbd>O</kbd>) a Varian/Agilent 1D or 2D <code>.fid</code> directory
+                  (<code>fid</code> + <code>procpar</code>) or zipped archive. Decodes 32-bit/64-bit integer and floating-point
+                  blocks and handles 2D SinglePhase, TPPI, States / States-TPPI, and Echo-Antiecho indirect quadrature cleanly.
                 </p>
               </div>
               <div class="bs-card">
                 <div class="bs-card-head">
-                  <span class="bs-card-title">CSV / TSV Tables</span>
-                  <span class="bs-card-tag">.csv · .tsv</span>
+                  <span class="bs-card-title">JEOL Delta &amp; Magritek Spinsolve</span>
+                  <span class="bs-card-tag">.jdf · acqu.par · .1d</span>
                 </div>
                 <p>
-                  Import two-column <code>(ppm, intensity)</code> tabular 1D spectra exported from any instrument, benchtop NMR,
-                  ELN, or custom Python/MATLAB script with automatic delimiter and header detection.
+                  Native pure-Rust readers for <strong>JEOL Delta <code>.jdf</code></strong> (big-endian 1360-byte header with
+                  endian-aware parameter tables and non-interleaved complex blocks) and benchtop <strong>Magritek Spinsolve</strong>
+                  experiment folders (<code>acqu.par</code>, <code>data.1d</code>/<code>fid.1d</code>, <code>spectrum.1d</code>,
+                  plus JCAMP-DX fallback).
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">NMRPipe 2D, JCAMP-DX &amp; CSV/TSV</span>
+                  <span class="bs-card-tag">.ft2 · .jdx · .csv</span>
+                </div>
+                <p>
+                  Reads <strong>NMRPipe 2D</strong> (<code>.ft2</code>, <code>.ft1</code>, <code>.fid</code> with automatic
+                  byte-order detection and <code>FDTRANSPOSED</code> correction), standard IUPAC <strong>JCAMP-DX</strong>
+                  (<code>.jdx</code>/<code>.dx</code> DIFDUP/SQZ/DIF/XYDATA/NTUPLES), and two-column <code>(ppm, intensity)</code>
+                  <strong>CSV / TSV</strong> tables.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">HUPO-PSI <code>.mzML</code> LC-MS / HRMS</span>
+                  <span class="bs-card-tag">Zero-C · Bounded</span>
+                </div>
+                <p>
+                  Pure-Rust streaming reader for <code>.mzML</code> and <code>&lt;indexedmzML&gt;</code> LC-MS and HRMS runs
+                  (TIC/BPC chromatograms and exact-mass spectra) with zero C XML dependencies, strict XXE/DTD rejection, and
+                  bounded zlib decompression for instant comparison against calculated ESI isotope envelopes.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Batch Multi-Folder NMR Import</span>
+                  <span class="bs-card-tag">Auto-Match · Fulmer</span>
+                </div>
+                <p>
+                  Scan an entire synthesis sample folder containing multiple 1D/2D experiments (<code>1H</code>, <code>13C</code>,
+                  <code>DEPT</code>, <code>19F</code>, <code>31P</code>, <code>HSQC</code>, <code>HMBC</code>, <code>COSY</code>,
+                  <code>NOESY</code>), match each sample to study compounds, apply batch auto-phase/baseline/referencing, and
+                  flag Fulmer trace impurities in one pass.
                 </p>
               </div>
             </div>
+          </section>
+
+          <section class="bs-section" id="sec-nmr-2d">
+            <h3>120&nbsp;fps 2D NMR Contour Workspace &amp; Pseudo-2D Kinetics</h3>
+            <p>
+              Inspect homonuclear and heteronuclear 2D correlations smoothly at 120&nbsp;fps with zero idle redraw
+              (<code>0 Hz</code> when stationary), powered by BondSmith's BLAKE3-cached <code>Pipeline2D</code> and
+              zero-copy binary <code>NMR2</code> contour streaming:
+            </p>
+            <ul>
+              <li><strong>Supported 2D Experiments:</strong> Automatic pulse-program classification and display for <strong>COSY</strong>, <strong>HSQC</strong> (including multiplicity-edited positive <code>CH</code>/<code>CH₃</code> vs. negative <code>CH₂</code> two-color contours), <strong>HMBC</strong>, <strong>NOESY</strong>, <strong>ROESY</strong>, <strong>TOCSY</strong>, and <strong>DOSY</strong>.</li>
+              <li><strong>Pure-Rust <code>Pipeline2D</code> Processing:</strong> Handles direct <code>F2</code> and indirect <code>F1</code> FFT, indirect quadrature recombination (States / States-TPPI / Echo-Antiecho / TPPI / QF), apodization, Burg linear prediction, clean-up filters, and docked <code>F2</code>/<code>F1</code> 1D projection tracks.</li>
+              <li><strong>Interactive Contour Canvas &amp; Cross-Peak Picking:</strong> Follows standard NMR axis convention (<code>F2</code> descending left-to-right, <code>F1</code> descending bottom-to-top) with offscreen bitmap blitting during pan/zoom, live crosshair ppm readouts, box zoom, configurable SNR cross-peak picking (<code>pick_cross_peaks_2d</code>), and homonuclear diagonal exclusion.</li>
+              <li><strong>Pseudo-2D Arrayed Fitting (<code>T1</code>, <code>T2</code>, <code>DOSY</code> &amp; Kinetics):</strong> Nonlinear Levenberg-Marquardt exponential fitting for inversion-recovery <code>T1</code>, CPMG <code>T2</code>, Stejskal-Tanner diffusion (<code>DOSY</code> 2D map generation), and first-order reaction kinetics with <code>R²</code> diagnostics.</li>
+            </ul>
           </section>
 
           <section class="bs-section" id="sec-nmr-stacking">
@@ -1109,21 +1298,21 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
           </section>
 
           <section class="bs-section" id="sec-nmr-controls">
-            <h3>Interactive Phasing, Baseline, Referencing &amp; Navigation</h3>
+            <h3>Interactive Phasing, Manual Peak/Multiplet/Pivot/Spline Tools &amp; Navigation</h3>
             <div class="bs-table-wrap">
               <table class="bs-table">
                 <thead>
                   <tr>
                     <th>Processing Step</th>
-                    <th>Key</th>
+                    <th>Key / Mode</th>
                     <th>How It Works</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td>Interactive Phase HUD</td>
-                    <td><kbd>p</kbd></td>
-                    <td>Drag vertically for zero-order phase (<code>PH0</code>); right-drag or <kbd>⌥</kbd>/<kbd>Alt</kbd>-drag for first-order phase (<code>PH1</code>) around the pivot marker. Runs in <code>0.55 ms</code> on 256K points via fused <code>NMR1</code> binary envelopes.</td>
+                    <td>Interactive Phase HUD &amp; Pivot</td>
+                    <td><kbd>p</kbd> · Pivot Pick</td>
+                    <td>Drag vertically for zero-order phase (<code>PH0</code>); right-drag or <kbd>⌥</kbd>/<kbd>Alt</kbd>-drag for first-order phase (<code>PH1</code>) around the draggable <strong>pivot marker</strong> (click-to-place or drag the pivot line to your strongest downfield resonance). Runs in <code>0.55 ms</code> on 256K points via fused <code>NMR1</code> binary envelopes.</td>
                   </tr>
                   <tr>
                     <td>Automatic Phase Correction</td>
@@ -1131,9 +1320,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                     <td>Runs high-pass ACME entropy minimization for <code>1H</code>/<code>13C</code> or symmetric polarity-aware phasing for <code>DEPT-135</code> (preserving negative <code>CH₂</code> signals cleanly).</td>
                   </tr>
                   <tr>
-                    <td>Baseline Correction HUD</td>
-                    <td><kbd>b</kbd></td>
-                    <td>Toggles pentadiagonal <code>O(N)</code> <code>arPLS</code> baseline subtraction (<code>10.7 ms</code> on 64K points; tunable <code>log₁₀ λ</code>) with symmetric DEPT-135 mode so inverted peaks are never clipped.</td>
+                    <td>Baseline HUD (<code>arPLS</code> &amp; Spline)</td>
+                    <td><kbd>b</kbd> · Spline Knots</td>
+                    <td>Toggles pentadiagonal <code>O(N)</code> <code>arPLS</code> baseline subtraction (<code>10.7 ms</code> on 64K points; tunable <code>log₁₀ λ</code>, symmetric DEPT-135 mode), or enable <strong>Spline Baseline</strong> mode to click, drag, insert, and delete diamond baseline knots directly along curved baselines.</td>
                   </tr>
                   <tr>
                     <td>Solvent Lock-Referencing</td>
@@ -1146,9 +1335,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                     <td>Click any reference peak (TMS <code>0.00 ppm</code>, residual solvent, or internal standard) and type its exact chemical shift to re-reference the ppm axis.</td>
                   </tr>
                   <tr>
-                    <td>Auto-Pick Multiplets &amp; Integrate</td>
-                    <td><kbd>m</kbd> / <kbd>i</kbd></td>
-                    <td><kbd>m</kbd> auto-picks peaks, integrals, and first-order multiplets with <code>J</code> couplings; <kbd>i</kbd> arms drag-integration across any signal region.</td>
+                    <td>Auto-Pick, Manual Peaks &amp; Integrate</td>
+                    <td><kbd>m</kbd> / <kbd>i</kbd> · Manual Peak</td>
+                    <td><kbd>m</kbd> auto-picks peaks, integrals, and first-order multiplets with <code>J</code> couplings; <kbd>i</kbd> arms drag-integration across any signal region. Toggle <strong>Manual Peak Mode</strong> in the Spectra Inspector to click-snap new peaks to local extrema, <kbd>⇧</kbd>-click or right-click to delete unwanted markers, and refine multiplet bounds manually.</td>
                   </tr>
                   <tr>
                     <td>Zoom &amp; Vertical Scaling</td>
@@ -1157,6 +1346,70 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   </tr>
                 </tbody>
               </table>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-nmr-deconv-impurities-qnmr-hetero">
+            <h3>Voigt Deconvolution, Fulmer Trace Impurities, qNMR Purity &amp; Heteronuclei</h3>
+            <p>
+              BondSmith's pure-Rust analytical DSP toolkit handles crowded overlapping multiplets, trace bench contaminants,
+              quantitative potency assays, and multinuclear heteronuclei directly inside Spectra Mode:
+            </p>
+            <div class="bs-grid-2">
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Voigt / Lorentzian / Gaussian Deconvolution</span>
+                  <span class="bs-card-tag">Levenberg-Marquardt</span>
+                </div>
+                <p>
+                  Select any crowded region <code>[lo_ppm, hi_ppm]</code> to resolve overlapping resonances into analytical
+                  <strong>pseudo-Voigt</strong>, <strong>Lorentzian</strong>, or <strong>Gaussian</strong> components. Seeds
+                  hidden shoulders via Savitzky-Golay negative second derivatives (<code>-d²y/dx²</code>), optimizes with
+                  bounded Levenberg-Marquardt nonlinear least squares, overlays individual components, fitted sum, and residual
+                  curves directly on the canvas, and reports exact analytical integrals, <code>FWHM (Hz)</code>, and <code>R²</code>.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Fulmer (2010) Trace Impurity Detector</span>
+                  <span class="bs-card-tag">22 Impurities × 10 Solvents</span>
+                </div>
+                <p>
+                  Automatically screens <code>¹H</code> and <code>¹³C</code> peak lists against 22 ubiquitous lab contaminants
+                  (<code>H₂O</code>, <code>EtOAc</code>, <code>DCM</code>, <code>Et₂O</code>, <code>THF</code>, <code>Hexanes</code>,
+                  <code>Toluene</code>, <code>Acetone</code>, <code>MeCN</code>, <code>DMF</code>, <code>DMSO</code>,
+                  <code>MeOH</code>, <code>EtOH</code>, <code>iPrOH</code>, <code>CHCl₃</code>, <code>AcOH</code>, <code>Et₃N</code>,
+                  <code>H grease</code>, <code>Silicone grease</code>, <code>BHT</code>, <code>1,4-Dioxane</code>, <code>Pyridine</code>)
+                  across 10 deuterated solvents, displaying non-overlapping amber pills, multi-signal confidence scores, and
+                  automatic exclusion windows so trace solvents never contaminate SI reports.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Quantitative NMR (<code>qNMR</code>) Purity</span>
+                  <span class="bs-card-tag">Internal &amp; External</span>
+                </div>
+                <p>
+                  Computes absolute sample purity (<code>% w/w</code>) and mmol amount in <strong>Internal Standard</strong>
+                  mode (from certified standard mass, MW, purity %, proton count, and integral) or concentration
+                  (<code>mmol/L</code>) in <strong>External Calibration</strong> mode, evaluating every integrated analyte
+                  multiplet independently to report mean purity, standard deviation, signal-to-signal <code>RSD (%)</code>, and
+                  relaxation/overlap quality warnings.
+                </p>
+              </div>
+              <div class="bs-card">
+                <div class="bs-card-head">
+                  <span class="bs-card-title">Heteronuclear 1D NMR</span>
+                  <span class="bs-card-tag">¹⁹F · ³¹P · ¹¹B · ¹⁵N · ²⁹Si</span>
+                </div>
+                <p>
+                  Nucleus-aware configuration for <strong>¹⁹F</strong>, <strong>³¹P</strong>, <strong>¹¹B</strong>,
+                  <strong>¹⁵N</strong>, and <strong>²⁹Si</strong> using exact IUPAC 2001 <code>Ξ</code> indirect frequency
+                  referencing (<code>CFCl₃</code>, <code>85% H₃PO₄</code>, <code>BF₃·OEt₂</code>, <code>CH₃NO₂</code>,
+                  <code>TMS</code>), tailored chemical-shift display ranges, characteristic heteronuclear <code>J</code>-coupling
+                  windows (<code>¹J_CF</code>, <code>²J_FF</code>, <code>¹J_PH</code>), and publication Unicode experimental formatting.
+                </p>
+              </div>
             </div>
           </section>
 
@@ -1194,11 +1447,12 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               <span class="bs-chapter-num">Chapter 06 · Characterization &amp; SI</span>
               <span class="bs-read-time">6 min read</span>
             </div>
-            <h2>Shift Prediction, Hungarian Auto-Assign &amp; Experimental Drafting</h2>
+            <h2>Shift Prediction, Auto-Assign, CASE Referee &amp; Experimental Drafting</h2>
             <p class="bs-chapter-lead">
-              Go from raw Bruker, JCAMP-DX, or Varian FID to publication-ready Supporting Information: predict ¹H/¹³C shifts
-              offline, run 1-click optimal Hungarian auto-assign against real multiplets and DEPT-135 inside <code>⌘3 Assign</code>,
-              and copy formatted ACS, Nature, or RSC characterization paragraphs in one click.
+              Go from raw 1D/2D NMR and HRMS data to publication-ready Supporting Information: predict ¹H/¹³C shifts
+              offline, run 1-click optimal Hungarian auto-assign inside <code>⌘3 Assign</code>, rank competing regioisomers
+              or diastereomers with the offline CASE referee, and compile ACS, Nature, Wiley, or RSC experimental text,
+              multi-page SI PDFs, <code>.docx</code> files, and FAIR NMReData v2.0 archives.
             </p>
           </header>
 
@@ -1206,7 +1460,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <h3>Offline ¹H / ¹³C Shift Predictor + 1-Click Hungarian Auto-Assign</h3>
             <p>
               BondSmith v0.4.0 includes a 100% offline, pure-Rust chemical shift predictor coupled directly to an exact
-              combinatorial assignment solver — no cloud server or external license required:
+              combinatorial assignment solver (no cloud server or external license required):
             </p>
             <div class="bs-grid-2">
               <div class="bs-card">
@@ -1215,8 +1469,8 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   <span class="bs-card-tag">100% Offline</span>
                 </div>
                 <p>
-                  Uses textbook additive increment tables (Pretsch, Shoolery, Curphy–Morrison, Grant–Paul, Lindeman–Adams,
-                  Tobey–Simon, and substituted aromatic/heteroaromatic tables) paired with topological symmetry perception to
+                  Uses textbook additive increment tables (Pretsch, Shoolery, Curphy-Morrison, Grant-Paul, Lindeman-Adams,
+                  Tobey-Simon, and substituted aromatic/heteroaromatic tables) paired with topological symmetry perception to
                   group equivalent spins, predict chemical shifts, estimate splitting, and classify <code>DEPT-135</code> parity
                   (<code>CH</code>/<code>CH₃</code> positive, <code>CH₂</code> negative, quaternary absent).
                 </p>
@@ -1228,12 +1482,55 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                 </div>
                 <p>
                   Inside <kbd>⌘</kbd><kbd>3</kbd> <strong>Assign</strong>, click <strong>Auto-Assign</strong> to run optimal
-                  <code>O(N³)</code> Kuhn–Munkres bipartite matching between predicted resonances and your real experimental
-                  Bruker, JCAMP-DX, or Varian multiplets — weighting shift proximity, proton integral counts, and
-                  <code>DEPT-135</code> sign parity with per-link confidence scores and 1-click manual override.
+                  <code>O(N³)</code> Kuhn-Munkres bipartite matching between predicted resonances and your real experimental
+                  multiplets, weighting shift proximity, proton integral counts, and <code>DEPT-135</code> sign parity with
+                  per-link confidence scores and 1-click manual override.
                 </p>
               </div>
             </div>
+          </section>
+
+          <section class="bs-section" id="sec-case-referee">
+            <h3>Offline Multimodal CASE Regioisomer &amp; Diastereomer Referee</h3>
+            <p>
+              When two or more regioisomers, constitutional isomers, or diastereomers look plausible on paper, BondSmith's
+              self-contained <strong>CASE (Computer-Assisted Structure Elucidation) Referee</strong> ranks up to 64 candidates
+              deterministically using pure-Rust local perception across five analytical modalities:
+            </p>
+            <ol class="bs-steps">
+              <li class="bs-step">
+                <span class="bs-step-num">1</span>
+                <div>
+                  <div class="bs-step-title">HRMS <code>[M+H]⁺</code> Exact Mass Gate</div>
+                  <div class="bs-step-body">
+                    Scores candidate molecular formulas against observed exact mass in <code>Δppm</code> using AME2020 /
+                    CODATA 2022 atomic weights (default <code>5.0 ppm</code> tolerance).
+                  </div>
+                </div>
+              </li>
+              <li class="bs-step">
+                <span class="bs-step-num">2</span>
+                <div>
+                  <div class="bs-step-title">1D <code>¹H</code> / <code>¹³C</code> + Multiplicity-Edited <code>HSQC</code></div>
+                  <div class="bs-step-body">
+                    Matches predicted symmetry-grouped <code>¹H</code>/<code>¹³C</code> shifts and validates direct
+                    <code>¹J C-H</code> HSQC cross-peaks together with <code>CH₂</code> phase-editing polarity.
+                  </div>
+                </div>
+              </li>
+              <li class="bs-step">
+                <span class="bs-step-num">3</span>
+                <div>
+                  <div class="bs-step-title">Long-Range <code>HMBC</code> &amp; 3D <code>NOESY</code>/<code>ROESY</code></div>
+                  <div class="bs-step-body">
+                    Evaluates <code>²J</code>/<code>³J</code> HMBC graph-BFS connectivities (flagging <code>&gt; 4</code>-bond
+                    contradictions) and through-space 3D interatomic distances (<code>&lt; 4.5 Å</code> from ETKDGv3 conformers)
+                    to distinguish diastereomers, outputting a ranked table, <code>winner_id</code>, posterior probability,
+                    <code>confidence_margin</code>, and clickable evidence citations (e.g., <code>[HMBC: δH 7.42 -> δC 159.1]</code>).
+                  </div>
+                </div>
+              </li>
+            </ol>
           </section>
 
           <section class="bs-section" id="sec-peaks-integrals">
@@ -1300,8 +1597,9 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <p>
               Once peaks, integrals, and multiplets are verified, generate a copy-ready Experimental Section paragraph combining
               your NMR data with exact CODATA/AME2020 calculated HRMS adducts (<code>[M+H]⁺</code>, <code>[M+Na]⁺</code>,
-              <code>[M−H]⁻</code> to 4 decimal places) — formatted in <strong>ACS</strong>, <strong>Nature</strong>, or
-              <strong>RSC</strong> house style, alongside publication SVG or PDF 1.4 spectrum plots for your Supporting Information.
+              <code>[M−H]⁻</code> to 4 decimal places) formatted in <strong>ACS</strong>, <strong>Nature</strong>, or
+              <strong>RSC</strong> house style, alongside publication SVG or PDF 1.4 spectrum plots, multi-page Supporting
+              Information PDFs, OOXML Experimental <code>.docx</code> files, and FAIR NMReData v2.0 archives (Chapter 04).
             </p>
             <div class="bs-code-box">
               <div class="bs-code-head">
@@ -1311,12 +1609,13 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               <pre class="bs-code-pre"><code>2-Acetoxybenzoic acid (1): 1H NMR (500 MHz, CDCl3) δ 8.10 (dd, J = 7.9, 1.7 Hz, 1H), 7.60 (ddd, J = 8.1, 7.4, 1.7 Hz, 1H), 7.34 (td, J = 7.6, 1.2 Hz, 1H), 7.13 (dd, J = 8.1, 1.2 Hz, 1H), 2.35 (s, 3H). HRMS (ESI-TOF) m/z: [M + Na]+ Calcd for C9H8NaO4 203.0315; Found 203.0318.</code></pre>
             </div>
             <div class="bs-callout warn">
-              <div class="bs-callout-title">Scientific Integrity Note on Empirical Shift Prediction &amp; Auto-Assign</div>
+              <div class="bs-callout-title">Scientific Integrity Note on Empirical Shift Prediction &amp; CASE Ranking</div>
               <p>
-                BondSmith's offline ¹H/¹³C shift predictor and Hungarian auto-assign use transparent empirical additive increment
-                models paired with Fulmer (2010) residual solvent tables to accelerate routine assignment and flag gross mismatches.
-                They are <strong>not</strong> quantum-chemical DFT shift calculations — always confirm stereochemistry,
-                diastereotopic pairs, and closely spaced regioisomers with 2D NMR (COSY/HSQC/HMBC) or authentic standards.
+                BondSmith's offline ¹H/¹³C shift predictor, Hungarian auto-assign, and CASE regioisomer referee use transparent
+                empirical additive increment models paired with Fulmer (2010) residual solvent tables and graph/3D NOE checks to
+                accelerate assignment and surface contradictions. They are <strong>not</strong> quantum-chemical DFT shift
+                calculations: always confirm stereochemistry, diastereotopic pairs, and closely spaced regioisomers with 2D NMR
+                (COSY/HSQC/HMBC/NOESY) or authentic standards.
               </p>
             </div>
           </section>
@@ -1349,7 +1648,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                 </div>
                 <p>
                   Reuse an existing <strong>Claude Code CLI</strong> (<code>claude</code>), <strong>OpenAI Codex CLI</strong>
-                  (<code>codex</code>), or <strong>Gemini CLI</strong> (<code>gemini</code>) login directly — no separate API
+                  (<code>codex</code>), or <strong>Gemini CLI</strong> (<code>gemini</code>) login directly, with no separate API
                   credit card required.
                 </p>
               </div>
@@ -1376,7 +1675,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               </div>
             </div>
             <p>
-              Every AI mutation on your canvas pushes a single atomic entry onto BondSmith's undo stack — press
+              Every AI mutation on your canvas pushes a single atomic entry onto BondSmith's undo stack: press
               <kbd>⌘</kbd><kbd>Z</kbd> (or click <em>Undo AI Edit</em> in the drawer) to revert cleanly at any time.
             </p>
           </section>
@@ -1496,12 +1795,12 @@ args = []</code></pre>
           </section>
 
           <section class="bs-section" id="sec-live-bridge">
-            <h3>Live Canvas Sync &amp; Complete MCP Tool Reference (16 Local MCP Tools)</h3>
+            <h3>Live Canvas Sync &amp; Complete MCP Tool Reference (23 Local MCP Tools)</h3>
             <p>
               Enable <strong>Live Canvas Sync</strong> in the MCP Hub (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd> → MCP). BondSmith
               opens a strictly loopback-only HTTP bridge with a per-session bearer token and live-PID verification
               (<code>live-bridge.json</code>), so when Claude Desktop, Codex, or Cursor calls <code>add_molecule_to_canvas</code>
-              or <code>build_reaction_scheme</code>, the reaction appears live in your open BondSmith window. All 16 local MCP tools in v0.4.0:
+              or <code>build_reaction_scheme</code>, the reaction appears live in your open BondSmith window. All 23 local MCP tools:
             </p>
             <div class="bs-table-wrap">
               <table class="bs-table">
@@ -1530,7 +1829,7 @@ args = []</code></pre>
                   </tr>
                   <tr>
                     <td><code>export_publication_figure</code></td>
-                    <td>Exports the active canvas or a <code>.chem</code>/<code>.chemz</code> file to publication SVG, PDF 1.4, or 600-DPI PNG with embedded round-trip metadata.</td>
+                    <td>Exports the active canvas or a <code>.chem</code>/<code>.chemz</code> file to publication SVG, PDF 1.4, 600-DPI PNG (embedded round-trip metadata), <code>.cdx</code>, <code>.cdxml</code>, <code>.mol</code> (V2000/V3000), <code>.sdf</code>, 3D <code>.xyz</code>, LaTeX <code>chemfig</code>, standalone TikZ, or FAIR NMReData v2.0 <code>.sdf</code>.</td>
                   </tr>
                   <tr>
                     <td><code>process_bruker_1d_nmr</code></td>
@@ -1546,7 +1845,7 @@ args = []</code></pre>
                   </tr>
                   <tr>
                     <td><code>inspect_study</code></td>
-                    <td>Inspects a <code>.chemz</code> archive, <code>.chem/</code> directory, or the active session — listing compounds, formulas, InChIKeys, and attached NMR spectra.</td>
+                    <td>Inspects a <code>.chemz</code> archive, <code>.chem/</code> directory, or the active session, listing compounds, formulas, InChIKeys, and attached NMR spectra.</td>
                   </tr>
                   <tr>
                     <td><code>lookup_reagent</code></td>
@@ -1566,15 +1865,43 @@ args = []</code></pre>
                   </tr>
                   <tr>
                     <td><code>auto_assign_nmr</code></td>
-                    <td>Runs optimal <code>O(N³)</code> Hungarian (Kuhn–Munkres) matching between predicted ¹H/¹³C shifts and experimental multiplets (Bruker, JCAMP-DX, Varian/Agilent, or peak tables), honoring proton integrals and <code>DEPT-135</code> polarity.</td>
+                    <td>Runs optimal <code>O(N³)</code> Hungarian (Kuhn-Munkres) matching between predicted ¹H/¹³C shifts and experimental multiplets (Bruker, JCAMP-DX, Varian/Agilent, or peak tables), honoring proton integrals and <code>DEPT-135</code> polarity.</td>
                   </tr>
                   <tr>
                     <td><code>compute_medchem_descriptors</code></td>
-                    <td>Computes live medicinal-chemistry descriptors (Wildman–Crippen cLogP, Ertl TPSA, QED, Lipinski Rule of 5 &amp; Veber compliance, pKa estimates, structural alerts) and high-resolution ESI isotope envelopes (<code>[M+H]+</code>, <code>[M+Na]+</code>, <code>[M-H]-</code>, <code>[M+Cl]-</code>).</td>
+                    <td>Computes live medicinal-chemistry descriptors (Wildman-Crippen cLogP, Ertl TPSA, QED, Lipinski Rule of 5 &amp; Veber compliance, pKa estimates, structural alerts) and high-resolution ESI isotope envelopes (<code>[M+H]+</code>, <code>[M+Na]+</code>, <code>[M-H]-</code>, <code>[M+Cl]-</code>).</td>
                   </tr>
                   <tr>
                     <td><code>calculate_stoichiometry</code></td>
                     <td>Calculates complete reaction stoichiometry tables (limiting reagent, mmol, purity-adjusted mass, neat liquid volume from density or solution volume from molarity, theoretical yield) formatted for Markdown, CSV, or TSV.</td>
+                  </tr>
+                  <tr>
+                    <td><code>process_2d_nmr</code></td>
+                    <td>Loads a workspace-confined Bruker 2D (<code>ser</code>/<code>2rr</code>), Varian/Agilent 2D (<code>fid</code>+<code>procpar</code>), or NMRPipe 2D (<code>.ft2</code>/<code>.ft1</code>) dataset, runs <code>Pipeline2D</code> (or reads processed matrices), picks cross-peaks via <code>pick_cross_peaks_2d</code>, and returns experiment type, chemical-shift axes, SNR, and top cross-peaks (<code>f2_ppm</code>, <code>f1_ppm</code>, intensity, polarity).</td>
+                  </tr>
+                  <tr>
+                    <td><code>rank_regioisomers_case</code></td>
+                    <td>Deterministically ranks up to 64 candidate regioisomers, constitutional isomers, or diastereomers against HRMS <code>[M+H]+</code> exact mass, 1D <code>1H</code>/<code>13C</code> shifts, multiplicity-edited HSQC, long-range HMBC, and 3D NOESY/ROESY evidence, returning winner, posterior probability, confidence margin, and citations.</td>
+                  </tr>
+                  <tr>
+                    <td><code>deconvolve_nmr_region</code></td>
+                    <td>Resolves overlapping 1D NMR peaks in a shift region <code>[lo_ppm, hi_ppm]</code> into analytical pseudo-Voigt, Lorentzian, or Gaussian components via bounded Levenberg-Marquardt nonlinear least squares, returning fitted components, analytical areas, <code>FWHM (Hz)</code>, and <code>R²</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><code>detect_nmr_impurities</code></td>
+                    <td>Screens <code>1H</code> or <code>13C</code> peaks (or a Bruker 1D folder / live spectrum) against the embedded Fulmer et al. (2010) library (22 lab contaminants × 10 deuterated solvents), returning multi-signal confidence scores and merged exclusion windows.</td>
+                  </tr>
+                  <tr>
+                    <td><code>compute_qnmr_purity</code></td>
+                    <td>Computes quantitative <code>1H</code> NMR purity (<code>% w/w</code>), analyte mmol amount, external-calibration concentration (<code>mmol/L</code>), signal-to-signal <code>RSD (%)</code>, and quality warnings in internal-standard or external-calibration mode.</td>
+                  </tr>
+                  <tr>
+                    <td><code>compile_supporting_info</code></td>
+                    <td>Compiles and atomically exports a multi-compound Supporting Information PDF 1.4 (<code>.pdf</code>), Experimental Section Word document (<code>.docx</code>), or FAIR NMReData v2.0 archive (<code>.sdf</code>) across 5 journal presets to a workspace-confined output path.</td>
+                  </tr>
+                  <tr>
+                    <td><code>build_biopolymer_helm</code></td>
+                    <td>Builds peptides, DNA, RNA, modified oligonucleotides (<code>2'-OMe</code>, <code>2'-F</code>, <code>LNA</code>, phosphorothioate <code>*</code>), or HELM 1.0 biopolymers offline, returning Hill formula, exact/average MW, multi-charge ESI <code>m/z</code> envelopes, canonical SMILES, monomer beads, and optional 2D canvas insertion.</td>
                   </tr>
                 </tbody>
               </table>
@@ -1667,7 +1994,7 @@ args = []</code></pre>
                   </tr>
                   <tr>
                     <td>Global</td>
-                    <td>Export Options (CDX / CDXML / MOL / SDF / XYZ / SVG / PDF / PNG)…</td>
+                    <td>Export Options (CDX/MOL/SDF/XYZ/chemfig/TikZ/NMReData/SI PDF/DOCX/SVG/PDF/PNG)…</td>
                     <td><kbd>⇧</kbd><kbd>⌘</kbd><kbd>E</kbd></td>
                     <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd></td>
                   </tr>
@@ -1843,29 +2170,29 @@ args = []</code></pre>
                 </div>
 
                 <div class="bs-cheat-box">
-                  <h5>Multi-Vendor 1D NMR (<kbd>⌘2</kbd>)</h5>
+                  <h5>1D &amp; 2D NMR + .mzML (<kbd>⌘2</kbd>)</h5>
                   <ul class="bs-cheat-list">
-                    <li><span>Bruker / JCAMP / Varian / CSV</span><span>Drop / <kbd>⌘O</kbd></span></li>
+                    <li><span>Bruker/Varian/JEOL/Magritek/NMRPipe</span><span>Drop / <kbd>⌘O</kbd></span></li>
                     <li><span>Box Zoom / Zoom Out / Full</span><span><kbd>z</kbd><kbd>⇧Z</kbd><kbd>f</kbd><kbd>h</kbd></span></li>
-                    <li><span>Phase HUD (drag PH0 / ⌥ PH1)</span><span><kbd>p</kbd></span></li>
+                    <li><span>Phase HUD (PH0 / ⌥ PH1 / Pivot)</span><span><kbd>p</kbd></span></li>
                     <li><span>Auto-Phase (ACME / DEPT-135)</span><span><kbd>⇧P</kbd></span></li>
-                    <li><span>Baseline HUD (arPLS)</span><span><kbd>b</kbd></span></li>
+                    <li><span>Baseline HUD (arPLS / Spline)</span><span><kbd>b</kbd></span></li>
                     <li><span>Solvent Lock-Ref (Fulmer)</span><span><kbd>l</kbd></span></li>
                     <li><span>Manual Ref / Crosshair</span><span><kbd>r</kbd> / <kbd>c</kbd></span></li>
-                    <li><span>Auto-Pick / Integrate / Stack</span><span><kbd>m</kbd> / <kbd>i</kbd></span></li>
+                    <li><span>Auto-Pick / Integrate / Voigt / qNMR</span><span><kbd>m</kbd> / <kbd>i</kbd></span></li>
                   </ul>
                 </div>
 
                 <div class="bs-cheat-box">
-                  <h5>Interop, Clipboard &amp; Export</h5>
+                  <h5>Interop, Exports &amp; MCP</h5>
                   <ul class="bs-cheat-list">
                     <li><span>Universal Vector Copy</span><span><kbd>⌘C</kbd></span></li>
                     <li><span>MS Office Safe SVG-First Copy</span><span><kbd>⇧⌥⌘C</kbd></span></li>
                     <li><span>Copy Canonical SMILES</span><span><kbd>⌥⌘C</kbd></span></li>
                     <li><span>Copy InChIKey / Text</span><span><kbd>⇧⌘C</kbd></span></li>
                     <li><span>Smart Paste (CDXML/MOL/SMILES)</span><span><kbd>⌘V</kbd></span></li>
-                    <li><span>Export CDX/MOL/SDF/XYZ/SVG/PDF</span><span><kbd>⇧⌘E</kbd></span></li>
-                    <li><span>AI &amp; 16 MCP Tools / Guide Book</span><span><kbd>⇧⌘I</kbd> / <kbd>?</kbd></span></li>
+                    <li><span>Export CDX/SI PDF/DOCX/chemfig</span><span><kbd>⇧⌘E</kbd></span></li>
+                    <li><span>AI &amp; 23 MCP Tools / Guide Book</span><span><kbd>⇧⌘I</kbd> / <kbd>?</kbd></span></li>
                     <li><span>Atomic Undo / Redo</span><span><kbd>⌘Z</kbd> / <kbd>⇧⌘Z</kbd></span></li>
                   </ul>
                 </div>
@@ -1892,7 +2219,7 @@ args = []</code></pre>
             <ul>
               <li><strong>Zero Telemetry &amp; Zero Cloud Lock-In:</strong> BondSmith never phones home with your structures, spectra, or filenames. All chemistry (RDKit + CoordGen + InChI 1.07) and 1D NMR DSP run natively on your CPU.</li>
               <li><strong>Scoped Secrets:</strong> Optional AI API keys are stored solely in your local OS config directory with <code>0600</code> permissions on Unix, redacted in UI and debug logs, and never bundled inside <code>.chem</code> or <code>.chemz</code> archives.</li>
-              <li><strong>Permissive MIT Core:</strong> Zero GPL/LGPL/ODbL dependencies — verified continuously by <code>cargo-deny</code>.</li>
+              <li><strong>Permissive MIT Core:</strong> Zero GPL/LGPL/ODbL dependencies, verified continuously by <code>cargo-deny</code>.</li>
             </ul>
 
             <div class="bs-faq">
@@ -1932,20 +2259,26 @@ args = []</code></pre>
                 </p>
               </details>
               <details>
-                <summary><span>Can I open and export legacy binary <code>.cdx</code>, <code>.cdxml</code>, <code>.mol</code>, <code>.sdf</code>, and 3D <code>.xyz</code> files?</span><span>▾</span></summary>
+                <summary><span>Can I open and export legacy binary <code>.cdx</code>, <code>.cdxml</code>, <code>.mol</code>, <code>.sdf</code>, LaTeX, NMReData, and SI PDF/<code>.docx</code> files?</span><span>▾</span></summary>
                 <p>
-                  Yes! BondSmith v0.4.0 supports full bidirectional read and write (drag-and-drop &amp; Open) for binary <code>.cdx</code>, <code>.cdxml</code>,
-                  CTfile <code>.mol</code> (V2000 &amp; V3000), and multi-record <code>.sdf</code>, plus 3D Conformer <code>.xyz</code> export — alongside
-                  editable SVG for FigSmith and Illustrator, strict PDF 1.4, and 600&nbsp;DPI PNG.
+                  Yes! BondSmith supports full bidirectional read and write (drag-and-drop &amp; Open) for binary <code>.cdx</code>, <code>.cdxml</code>,
+                  CTfile <code>.mol</code> (V2000 &amp; V3000 with S-groups and enhanced stereo), multi-record <code>.sdf</code>, and FAIR
+                  <strong>NMReData v2.0</strong> <code>.sdf</code>, plus ETKDGv3 3D Conformer <code>.xyz</code>, LaTeX <code>chemfig</code> &amp;
+                  standalone TikZ, multi-page Supporting Info PDF 1.4, OOXML Experimental <code>.docx</code>, editable SVG for FigSmith and
+                  Illustrator, strict PDF 1.4, and 600&nbsp;DPI PNG.
                 </p>
               </details>
               <details>
-                <summary><span>Which 1D NMR spectrometer formats does BondSmith support?</span><span>▾</span></summary>
+                <summary><span>Which 1D/2D NMR and mass-spectrometry formats does BondSmith support?</span><span>▾</span></summary>
                 <p>
-                  BondSmith v0.4.0 natively decodes <strong>Bruker</strong> (<code>fid</code>/<code>acqus</code>/<code>1r</code>/<code>.zip</code>),
-                  <strong>JCAMP-DX</strong> (<code>.jdx</code>/<code>.dx</code>), <strong>Varian / Agilent</strong>
-                  (<code>fid</code> + <code>procpar</code>), and <strong>CSV / TSV</strong> — with 120&nbsp;fps Overlay and Vertical Stacked
-                  comparison plus offline ¹H/¹³C shift prediction and 1-click Hungarian auto-assign.
+                  BondSmith natively decodes <strong>Bruker 1D &amp; 2D</strong> (<code>fid</code>/<code>ser</code>/<code>acqus</code>/<code>acqu2s</code>/<code>1r</code>/<code>2rr</code>/<code>.zip</code>),
+                  <strong>Varian / Agilent 1D &amp; 2D</strong> (<code>fid</code> + <code>procpar</code>), <strong>JEOL Delta <code>.jdf</code></strong>,
+                  <strong>Magritek Spinsolve</strong> (<code>acqu.par</code>/<code>data.1d</code>/<code>spectrum.1d</code>), <strong>NMRPipe 2D</strong>
+                  (<code>.ft2</code>/<code>.ft1</code>/<code>.fid</code>), <strong>JCAMP-DX</strong> (<code>.jdx</code>/<code>.dx</code>),
+                  <strong>CSV / TSV</strong>, and <strong>HUPO-PSI <code>.mzML</code> LC-MS/HRMS</strong>, with 120&nbsp;fps 2D contours
+                  (<code>HSQC</code>/<code>HMBC</code>/<code>COSY</code>/<code>NOESY</code>/<code>ROESY</code>/<code>TOCSY</code>/<code>DOSY</code>),
+                  Voigt deconvolution, Fulmer trace impurities, qNMR purity, heteronuclear NMR (<code>19F</code>/<code>31P</code>/<code>11B</code>/<code>15N</code>/<code>29Si</code>),
+                  and the offline CASE regioisomer referee.
                 </p>
               </details>
               <details>

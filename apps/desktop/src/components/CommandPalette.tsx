@@ -67,9 +67,118 @@ const V04_PALETTE_BINDINGS: readonly KeyBinding[] = [
   },
 ];
 
+const V05_PALETTE_BINDINGS: readonly KeyBinding[] = [
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.open_2d",
+    description: "Open 2D NMR Spectrum",
+    keywords: "2d nmr hsqc hmbc cosy noesy roesy tocsy dosy contour spectrum",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.open_2d_file",
+    description: "Open 2D NMR File (.ft2 / .dat)",
+    keywords: "2d nmr open file nmrpipe ft2 ft1 dat ser 2rr hsqc cosy hmbc",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.auto_assign_2d",
+    description: "Joint 1D+2D Auto-Assign",
+    keywords: "2d auto assign joint hsqc hmbc cosy noesy correlation arcs",
+  },
+  {
+    scope: "DrawOpenSpace",
+    chord: "Menu",
+    action: "chem.tlc_plate",
+    description: "TLC Plate Builder",
+    keywords: "tlc plate chromatography rf uv254 kmno4 ninhydrin stain svg",
+  },
+  {
+    scope: "DrawOpenSpace",
+    chord: "Menu",
+    action: "chem.helm_builder",
+    description: "HELM Biopolymer Builder",
+    keywords: "helm biopolymer peptide dna rna oligonucleotide phosphorothioate cyclic esi",
+  },
+  {
+    scope: "DrawOpenSpace",
+    chord: "Menu",
+    action: "chem.check_mechanism",
+    description: "Check Mechanism Step",
+    keywords: "mechanism curved arrow fishhook electron push octet charge conservation",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "export.supporting_info",
+    description: "Supporting Information Compiler",
+    keywords: "supporting information si pdf docx compiler jacs acs rsc nature experimental",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.batch_folder",
+    description: "Batch NMR Folder Processor",
+    keywords: "batch nmr folder auto process group multi nucleus fulmer",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.deconvolve_region",
+    description: "Deconvolve Visible NMR Region",
+    keywords: "deconvolve deconvolution voigt pseudo voigt lorentzian gaussian line shape fit",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.detect_impurities",
+    description: "Detect Trace Impurities (Fulmer)",
+    keywords: "trace impurities fulmer 2010 solvent etoac dcm water grease badges",
+  },
+  {
+    scope: "DrawOpenSpace",
+    chord: "Menu",
+    action: "view.toggle_cip_labels",
+    description: "Toggle CIP (R/S/E/Z) Labels",
+    keywords: "cip stereochemistry r s e z stereocenter labels toggle",
+  },
+  {
+    scope: "DrawOpenSpace",
+    chord: "Menu",
+    action: "view.toggle_atom_numbers",
+    description: "Toggle Atom Numbers",
+    keywords: "atom numbers numbering index labels toggle",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "export.latex_chemfig",
+    description: "Export LaTeX chemfig",
+    keywords: "export latex chemfig tikz tex manuscript macro",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "export.nmredata",
+    description: "Export NMReData v2.0",
+    keywords: "export nmredata sdf fair archive nmr assignments v2.0",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "ai.rank_regioisomers_case",
+    description: "Rank Regioisomers (CASE)",
+    keywords: "case referee rank regioisomers isomers elucidation posterior hrms hsqc hmbc",
+  },
+];
+
 const PALETTE_ITEMS: readonly KeyBinding[] = [
   ...ALL_PALETTE_BINDINGS,
   ...V04_PALETTE_BINDINGS,
+  ...V05_PALETTE_BINDINGS,
 ];
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({

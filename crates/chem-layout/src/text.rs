@@ -61,6 +61,23 @@ pub struct ShapedLabel {
     pub tight_ink_box: Rect,
 }
 
+impl ShapedLabel {
+    /// Translates all glyph runs, outlines, and tight-ink bounds by `d`.
+    pub fn translate(&mut self, d: Vec2) {
+        let (dx, dy) = (d.x as f32, d.y as f32);
+        for run in &mut self.glyph_runs {
+            run.x += dx;
+            run.y += dy;
+        }
+        for outline in &mut self.outlines {
+            translate_outline(outline, dx, dy);
+        }
+        if !self.tight_ink_box.is_empty() {
+            self.tight_ink_box = self.tight_ink_box.translate(d);
+        }
+    }
+}
+
 /// Converts a canonical `FontFace` into the compact wire `FontFamilyId`.
 #[must_use]
 pub const fn font_face_to_wire_id(face: FontFace) -> FontFamilyId {
@@ -120,6 +137,12 @@ pub fn invert_formula_rtl(formula: &str) -> String {
         "SO3H" | "SO₃H" => return "HO3S".to_owned(),
         "PO3H2" | "PO₃H₂" => return "H2O3P".to_owned(),
         _ => {}
+    }
+
+    // Skip generic token reversal for parenthesized groups (`N(Me)2`, `C(CH3)3` must NEVER
+    // reverse into garbled `2)Me(N`).
+    if trimmed.contains(['(', ')']) {
+        return trimmed.to_owned();
     }
 
     // Generic fallback: tokenize into known abbreviations or Element+count chunks and reverse.

@@ -30,6 +30,16 @@ set(_rdkit_libs
   RDKit::RDInchiLib RDKit::Inchi
   RDKit::CIPLabeler
   RDKit::Descriptors
+  RDKit::DistGeomHelpers
+  RDKit::DistGeometry
+  RDKit::ForceFieldHelpers
+  RDKit::ForceField
+  RDKit::Optimizer
+  RDKit::MolAlign
+  RDKit::Alignment
+  RDKit::MolTransforms
+  RDKit::EigenSolvers
+  RDKit::SubstructMatch
   RDKit::FileParsers
   RDKit::Depictor RDKit::coordgen RDKit::maeparser
   RDKit::SmilesParse
@@ -170,6 +180,7 @@ else()
       "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.exp"
       "LINKER:-dead_strip"
       "LINKER:-headerpad_max_install_names")
+    set_target_properties(chem_rdkit PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.exp")
   elseif(UNIX)
     target_link_options(chem_rdkit PRIVATE
       "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/symbols/chem_bridge.map"

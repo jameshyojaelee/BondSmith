@@ -12,8 +12,10 @@ use tauri::ipc::{InvokeResponseBody, Response};
 use tauri::{AppHandle, State};
 
 use crate::backend::{
-    ActionReceipt, AssignmentLinkDto, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
-    EditPreviewDto, EditReceipt, EngineCore, MultipletDto, SpectraFrameRequest, SpectraLoadedDto,
+    ActionReceipt, AssignmentLinkDto, AutoPhaseDto, AutosaveRecoveryInfoDto,
+    CompoundPropertiesDto, CompoundSpectrumSummaryDto, DevBmrbFixture, EditMultipletSpec,
+    EditPreviewDto, EditReceipt, EngineCore, LayoutAnnotationOptionsReceipt, ManualPeakDto,
+    MultipletDto, SelectCompoundSpectrumResultDto, SpectraFrameRequest, SpectraLoadedDto,
     StudyStateDto, UpdateRecipeRequest,
 };
 use crate::draw_ops::DrawOp;
@@ -349,12 +351,20 @@ pub fn clipboard_copy(
     })
     .map_err(|e| format!("main-thread dispatch failed: {e}"))?;
 
-    rx.recv()
-        .map_err(|_| "clipboard main-thread channel closed".to_owned())??;
+    let copy_res = rx
+        .recv()
+        .map_err(|_| "clipboard main-thread channel closed".to_owned())?;
 
-    if let Ok(mut engine) = state.engine.lock() {
+    // On Linux, `chem_clipboard::copy_vector` populates its in-process scene cache even when
+    // `xclip`/`wl-copy` is unavailable; record the scene hash on Linux failure too so Smart Paste
+    // recognizes our cached copy and pastes the active selection instead of the whole figure.
+    if (copy_res.is_ok() || cfg!(target_os = "linux"))
+        && let Ok(mut engine) = state.engine.lock()
+    {
         engine.record_os_vector_copy(&scene_json_for_hash);
     }
+
+    copy_res?;
 
     let label = match copy_profile {
         chem_clipboard::CopyProfile::UniversalMac => "Universal Mac (PDF 1.4 -> SVG -> 600-DPI PNG)",
@@ -386,13 +396,18 @@ pub fn document_save(
 pub fn document_open(
     path: String,
     state: State<'_, DesktopState>,
+    v05: State<'_, crate::v05_commands::V05SessionState>,
 ) -> Result<CompoundPropertiesDto, String> {
-    let mut engine = state
-        .engine
-        .lock()
-        .map_err(|_| "engine lock poisoned".to_owned())?;
-    let target = resolve_doc_path(&path);
-    engine.open_document(&target)
+    let props = {
+        let mut engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        let target = resolve_doc_path(&path);
+        engine.open_document(&target)?
+    };
+    v05.clear_study_session();
+    Ok(props)
 }
 
 #[tauri::command]
@@ -608,6 +623,8 @@ pub fn spectra_import_path(
             crate::multi_spectra_import::DetectedVendorFormat::JcampDx
                 | crate::multi_spectra_import::DetectedVendorFormat::VarianAgilent
                 | crate::multi_spectra_import::DetectedVendorFormat::CsvTsv
+                | crate::multi_spectra_import::DetectedVendorFormat::JeolJdf
+                | crate::multi_spectra_import::DetectedVendorFormat::MagritekSpinsolve
         )
     ) {
         let spec = crate::multi_spectra_import::load_multi_vendor_1d(&p)?;
@@ -1216,10 +1233,739 @@ pub fn nmr_auto_assign(
 pub fn study_open_lab_example(
     example_id: String,
     state: State<'_, DesktopState>,
+    v05: State<'_, crate::v05_commands::V05SessionState>,
 ) -> Result<crate::v04_dto::LabExampleLoadResultDto, String> {
+    let res = {
+        let mut engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        engine.open_lab_example(&example_id)?
+    };
+    v05.clear_study_session();
+    Ok(res)
+}
+
+// =============================================================================
+// BondSmith v0.5->v1.0 Backend Engine Wrappers (13 commands)
+// =============================================================================
+
+/// Wire response for `select_compound_spectrum`, extending [`SelectCompoundSpectrumResultDto`]
+/// with optional hydrated 2D summary (`spectra_2d`) matching `client.ts`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SelectCompoundSpectrumWireDto {
+    pub ok: bool,
+    pub spectrum_id: String,
+    pub compound_id: String,
+    pub dimension: String,
+    pub experiment: Option<String>,
+    pub source_path: Option<String>,
+    pub spectra_1d: Option<SpectraLoadedDto>,
+    pub spectra_2d: Option<crate::v05_dto::Spectrum2DSummaryDto>,
+    pub message: String,
+}
+
+impl SelectCompoundSpectrumWireDto {
+    fn from_backend(
+        base: SelectCompoundSpectrumResultDto,
+        spectra_2d: Option<crate::v05_dto::Spectrum2DSummaryDto>,
+    ) -> Self {
+        Self {
+            ok: base.ok,
+            spectrum_id: base.spectrum_id,
+            compound_id: base.compound_id,
+            dimension: base.dimension,
+            experiment: base.experiment,
+            source_path: base.source_path,
+            spectra_1d: base.spectra_1d,
+            spectra_2d,
+            message: base.message,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn nmr_add_manual_peak(
+    ppm: f64,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<ManualPeakDto>, String> {
+    with_engine(&state, |e| e.add_manual_peak(ppm))
+}
+
+#[tauri::command]
+pub fn nmr_delete_manual_peak(
+    peak_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<ManualPeakDto>, String> {
+    with_engine(&state, |e| e.delete_manual_peak(&peak_id))
+}
+
+#[tauri::command]
+pub fn nmr_edit_multiplet(
+    req: EditMultipletSpec,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| e.edit_multiplet_full(&req))
+}
+
+#[tauri::command]
+pub fn nmr_merge_multiplets(
+    ids: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| e.merge_multiplets(&ids))
+}
+
+#[tauri::command]
+pub fn nmr_split_multiplet(
+    id: String,
+    split_ppm: f64,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| e.split_multiplet(&id, split_ppm))
+}
+
+#[tauri::command(async)]
+pub fn nmr_update_processing_params(
+    req: UpdateRecipeRequest,
+    state: State<'_, DesktopState>,
+) -> Result<SpectraLoadedDto, String> {
+    with_engine(&state, |e| e.reprocess_bruker_recipe(req))
+}
+
+#[tauri::command]
+pub fn set_layout_annotation_options(
+    show_cip_labels: bool,
+    show_atom_numbers: bool,
+    state: State<'_, DesktopState>,
+) -> Result<LayoutAnnotationOptionsReceipt, String> {
+    with_engine(&state, |e| {
+        Ok(e.set_layout_annotation_options(show_cip_labels, show_atom_numbers))
+    })
+}
+
+#[tauri::command(async)]
+pub fn write_autosave_snapshot(
+    state: State<'_, DesktopState>,
+) -> Result<AutosaveRecoveryInfoDto, String> {
+    let prepared = {
+        let mut engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        engine.prepare_autosave_payload(None)?
+    };
+    let Some(payload) = prepared else {
+        return Ok(crate::backend::empty_autosave_recovery_info());
+    };
+    let staged = crate::backend::stage_autosave_payload(payload)?;
     let mut engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    engine.open_lab_example(&example_id)
+    engine.commit_staged_autosave(staged)
+}
+
+#[tauri::command]
+pub fn check_autosave_recovery(
+    state: State<'_, DesktopState>,
+) -> Result<AutosaveRecoveryInfoDto, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.check_autosave_recovery()
+}
+
+#[tauri::command(async)]
+pub fn restore_autosave_recovery(
+    state: State<'_, DesktopState>,
+    v05: State<'_, crate::v05_commands::V05SessionState>,
+) -> Result<StudyStateDto, String> {
+    let restored = with_engine(&state, |e| e.restore_autosave_recovery())?;
+    v05.clear_study_session();
+    Ok(restored)
+}
+
+#[tauri::command]
+pub fn discard_autosave_recovery(
+    state: State<'_, DesktopState>,
+) -> Result<ActionReceipt, String> {
+    with_engine(&state, |e| e.discard_autosave_recovery())
+}
+
+#[tauri::command]
+pub fn reorder_compounds(
+    order: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| e.reorder_compounds(&order))
+}
+
+#[tauri::command]
+pub fn list_compound_spectra(
+    compound_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<CompoundSpectrumSummaryDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.list_compound_spectra(compound_id.as_deref())
+}
+
+pub(crate) fn hydrate_selected_spectrum_2d(
+    base: SelectCompoundSpectrumResultDto,
+    v05: &crate::v05_commands::V05SessionState,
+) -> SelectCompoundSpectrumWireDto {
+    let spectra_2d = if base.dimension == "2d" {
+        if let Some(ref src) = base.source_path
+            && !src.trim().is_empty()
+        {
+            let already_loaded = v05.inner.lock().ok().and_then(|g| {
+                g.active_2d
+                    .as_ref()
+                    .filter(|s| s.source_path.to_string_lossy() == src.as_str())
+                    .map(|s| crate::v05_commands::build_2d_summary(s, 0.0))
+            });
+            match already_loaded {
+                Some(summary) => Some(summary),
+                None => crate::v05_commands::nmr_load_2d_spectrum_impl(src, v05).ok(),
+            }
+        } else {
+            // Only reuse an in-memory 2D session if its dataset_id matches the selected spectrum
+            // (never leak another study's or compound's 2D spectrum into a persisted `.chemz` entry).
+            v05.inner.lock().ok().and_then(|g| {
+                g.active_2d
+                    .as_ref()
+                    .filter(|s| s.dataset_id == base.spectrum_id)
+                    .map(|s| crate::v05_commands::build_2d_summary(s, 0.0))
+            })
+        }
+    } else {
+        None
+    };
+    SelectCompoundSpectrumWireDto::from_backend(base, spectra_2d)
+}
+
+#[cfg(test)]
+pub(crate) fn select_compound_spectrum_impl(
+    engine: &mut EngineCore,
+    v05: &crate::v05_commands::V05SessionState,
+    spectrum_id: &str,
+) -> Result<SelectCompoundSpectrumWireDto, String> {
+    let base = engine.select_compound_spectrum(spectrum_id)?;
+    Ok(hydrate_selected_spectrum_2d(base, v05))
+}
+
+#[tauri::command(async)]
+pub fn select_compound_spectrum(
+    spectrum_id: String,
+    state: State<'_, DesktopState>,
+    v05: State<'_, crate::v05_commands::V05SessionState>,
+) -> Result<SelectCompoundSpectrumWireDto, String> {
+    // Drop `DesktopState.engine` lock BEFORE 2D disk I/O, 2D FFT, and `V05SessionState` lock.
+    let base = {
+        let mut engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        engine.select_compound_spectrum(&spectrum_id)?
+    };
+    Ok(hydrate_selected_spectrum_2d(base, &v05))
+}
+
+#[cfg(test)]
+mod v05_wiring_tests {
+    use super::*;
+    use crate::backend::{CompoundSpectrumKind, CompoundSpectrumRecord};
+    use crate::v05_commands::V05SessionState;
+    use spectra_io::ByteOrder;
+    use spectra_io::bruker2d::Processed2DMatrix;
+    use spectra_io::nmrpipe2d::{NmrPipeAxis, NmrPipeHeader, NmrPipe2D};
+    use uuid::Uuid;
+
+    fn make_synthetic_1d_spec() -> crate::multi_spectra_import::ImportedSpectrum1D {
+        let n = 512usize;
+        let ppm_axis: Vec<f64> = (0..n).map(|i| 10.0 - (i as f64 / (n - 1) as f64) * 10.0).collect();
+        let real: Vec<f64> = ppm_axis
+            .iter()
+            .map(|&x| {
+                let p1 = 100.0 / (1.0 + ((x - 7.20) / 0.04).powi(2));
+                let p2 = 85.0 / (1.0 + ((x - 3.70) / 0.05).powi(2));
+                let p3 = 120.0 / (1.0 + ((x - 1.50) / 0.04).powi(2));
+                p1 + p2 + p3
+            })
+            .collect();
+        crate::multi_spectra_import::ImportedSpectrum1D {
+            vendor: crate::multi_spectra_import::DetectedVendorFormat::JcampDx,
+            title: "test_1h.jdx".to_owned(),
+            nucleus: "1H".to_owned(),
+            spectrometer_mhz: 500.0,
+            solvent: Some("CDCl3".to_owned()),
+            ppm_axis,
+            intensities: real,
+            is_frequency_domain: true,
+            raw_fid_re: None,
+            raw_fid_im: None,
+            sweep_width_hz: Some(5000.0),
+            o1p_ppm: Some(5.0),
+            pulprog: Some("zg30".to_owned()),
+            te_kelvin: Some(298.15),
+            source_label: "test_1h.jdx".to_owned(),
+        }
+    }
+
+    #[test]
+    fn backend_13_command_wrappers_roundtrip_and_client_ts_json_parity() {
+        let mut engine = EngineCore::new();
+        let v05 = V05SessionState::new();
+
+        // 1. set_layout_annotation_options
+        let ann = engine.set_layout_annotation_options(true, true);
+        let ann_json = serde_json::to_value(&ann).unwrap();
+        assert_eq!(ann_json["ok"], true);
+        assert_eq!(ann_json["show_cip_labels"], true);
+        assert_eq!(ann_json["show_atom_numbers"], true);
+
+        // 2. reorder_compounds
+        let study2 = engine.new_compound();
+        assert_eq!(study2.compounds.len(), 2);
+        let reversed: Vec<String> = study2
+            .compounds
+            .iter()
+            .rev()
+            .map(|c| c.id.clone())
+            .collect();
+        let reordered = engine
+            .reorder_compounds(&reversed)
+            .expect("reorder_compounds");
+        assert_eq!(reordered.compounds[0].id, reversed[0]);
+        assert_eq!(reordered.compounds[1].id, reversed[1]);
+
+        // 3. check_autosave_recovery / restore_autosave_recovery / discard_autosave_recovery
+        let tmp_recovery = std::env::temp_dir().join(format!(
+            "bondsmith-cmd-autosave-{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp_recovery).unwrap();
+        let none_info = EngineCore::check_autosave_recovery_in(&tmp_recovery).unwrap();
+        assert!(!none_info.has_recovery);
+        let none_json = serde_json::to_value(&none_info).unwrap();
+        assert!(none_json.get("has_recovery").is_some());
+        assert!(none_json.get("compound_count").is_some());
+        assert!(none_json.get("byte_size").is_some());
+
+        let discard_rcpt = EngineCore::discard_autosave_recovery_in(&tmp_recovery).unwrap();
+        assert!(discard_rcpt.ok);
+        let _ = std::fs::remove_dir_all(&tmp_recovery);
+
+        // 4. Install 1D spectrum to test manual peaks, multiplets, processing params, multi-spectra
+        let spec = make_synthetic_1d_spec();
+        let dummy_path = PathBuf::from("/tmp/test_1h.jdx");
+        engine
+            .install_imported_spectrum_1d(&spec, &dummy_path, None, true)
+            .expect("install 1D spectrum");
+
+        // nmr_add_manual_peak & nmr_delete_manual_peak
+        let peaks = engine.add_manual_peak(7.20).expect("add manual peak");
+        assert_eq!(peaks.len(), 1);
+        let pk_json = serde_json::to_value(&peaks[0]).unwrap();
+        assert_eq!(pk_json["manual"], true);
+        let pk_id = peaks[0].id.clone();
+        let peaks_after = engine
+            .delete_manual_peak(&pk_id)
+            .expect("delete manual peak");
+        assert!(peaks_after.is_empty());
+
+        // nmr_edit_multiplet, nmr_split_multiplet, nmr_merge_multiplets
+        let m1 = engine
+            .add_integral_region(7.40, 7.00)
+            .expect("add integral region 1");
+        assert_eq!(m1.len(), 1);
+        let m1_id = m1[0].id.clone();
+
+        // Deserialize exact client.ts EditMultipletRequest JSON
+        let edit_spec: EditMultipletSpec = serde_json::from_value(serde_json::json!({
+            "id": m1_id,
+            "label": "Ar-H",
+            "ppm_high": 7.45,
+            "ppm_low": 6.95,
+            "multiplicity": "d",
+            "j_hz": [8.2],
+            "normalized_h": 2.0
+        }))
+        .expect("deserialize client.ts EditMultipletRequest");
+        let edited = engine
+            .edit_multiplet_full(&edit_spec)
+            .expect("edit multiplet");
+        assert_eq!(edited[0].label.as_deref(), Some("Ar-H"));
+        assert_eq!(edited[0].multiplicity, "d");
+        assert_eq!(edited[0].n_h, Some(2.0));
+
+        // Split into 2 multiplets, then merge them back into 1
+        let split = engine
+            .split_multiplet(&edited[0].id, 7.20)
+            .expect("split multiplet");
+        assert_eq!(split.len(), 2);
+        let merge_ids = vec![split[0].id.clone(), split[1].id.clone()];
+        let merged = engine
+            .merge_multiplets(&merge_ids)
+            .expect("merge multiplets");
+        assert_eq!(merged.len(), 1);
+
+        // nmr_update_processing_params: deserialize exact client.ts UpdateNmrProcessingParamsRequest
+        let proc_req: UpdateRecipeRequest = serde_json::from_str(
+            r#"{"apodization":"exponential","lb_hz":0.5,"zf_factor":2,"ph0_deg":5.0,"ph1_deg":0.0,"pivot_ppm":5.0,"arpls_enabled":false,"manual_shift_delta_ppm":0.02,"auto_reference":false}"#,
+        )
+        .expect("deserialize UpdateNmrProcessingParamsRequest");
+        let reprocessed = engine
+            .reprocess_bruker_recipe(proc_req)
+            .expect("reprocess recipe");
+        assert!(reprocessed.num_points > 0);
+
+        // list_compound_spectra & select_compound_spectrum (including 2D hydration via V05SessionState)
+        let tmp_2d = std::env::temp_dir().join(format!(
+            "bondsmith-cmd-2d-{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp_2d).unwrap();
+        let f2 = NmrPipeAxis {
+            label: "1H".to_owned(),
+            sw_hz: 5000.0,
+            obs_mhz: 500.0,
+            orig_hz: 0.0,
+            is_complex: false,
+            is_frequency: true,
+        };
+        let f1 = NmrPipeAxis {
+            label: "13C".to_owned(),
+            sw_hz: 20_000.0,
+            obs_mhz: 125.0,
+            orig_hz: 0.0,
+            is_complex: false,
+            is_frequency: true,
+        };
+        let pipe = NmrPipe2D {
+            header: NmrPipeHeader {
+                byte_order: ByteOrder::Little,
+                fd_size: 16,
+                fd_spec_num: 16,
+                fd_quad_flag: 1.0,
+                transposed: false,
+                f2: f2.clone(),
+                f1: f1.clone(),
+            },
+            matrix: Processed2DMatrix {
+                rows_f1: 16,
+                cols_f2: 16,
+                f2_ppm_axis: f2.ppm_axis(16),
+                f1_ppm_axis: f1.ppm_axis(16),
+                data: vec![1.0; 256],
+                f2_nucleus: "1H".to_owned(),
+                f1_nucleus: "13C".to_owned(),
+                is_phase_edited: false,
+            },
+            imag: None,
+        };
+        let ft2_path = tmp_2d.join("hsqc.ft2");
+        std::fs::write(&ft2_path, pipe.to_bytes().unwrap()).unwrap();
+
+        engine
+            .attach_compound_spectrum(CompoundSpectrumRecord {
+                id: "spec_hsqc_1".to_owned(),
+                name: "Test HSQC".to_owned(),
+                kind: CompoundSpectrumKind::Nmr2D,
+                nucleus: "1H-13C".to_owned(),
+                experiment: Some("HSQC".to_owned()),
+                spectrometer_mhz: 500.0,
+                solvent: Some("CDCl3".to_owned()),
+                pulprog: Some("hsqcedetgpsisp2.3".to_owned()),
+                vendor: "nmrpipe_2d".to_owned(),
+                source_path: Some(ft2_path.to_string_lossy().into_owned()),
+                persisted: None,
+                multiplets: Vec::new(),
+                manual_peaks: Vec::new(),
+                live_1d: None,
+            })
+            .expect("attach 2D spectrum");
+
+        let listed = engine
+            .list_compound_spectra(None)
+            .expect("list compound spectra");
+        assert_eq!(listed.len(), 2);
+
+        let selected_2d =
+            select_compound_spectrum_impl(&mut engine, &v05, "spec_hsqc_1").expect("select 2D");
+        assert!(selected_2d.ok);
+        assert_eq!(selected_2d.dimension, "2d");
+        assert!(selected_2d.spectra_2d.is_some());
+        let sel_json = serde_json::to_value(&selected_2d).unwrap();
+        assert!(sel_json["spectra_2d"].get("loaded_path").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_2d);
+    }
+
+    #[test]
+    fn all_38_v05_to_v10_commands_are_registered_in_lib_rs() {
+        let lib_src = include_str!("lib.rs");
+        let expected_38 = [
+            // 25 v05_commands
+            "v05_commands::nmr_load_2d_spectrum",
+            "v05_commands::nmr_process_2d_spectrum",
+            "v05_commands::nmr_render_2d_frame_nmr2",
+            "v05_commands::nmr_pick_2d_peaks",
+            "v05_commands::nmr_auto_assign_2d",
+            "v05_commands::nmr_export_2d_figure",
+            "v05_commands::nmr_deconvolve_region",
+            "v05_commands::nmr_detect_impurities",
+            "v05_commands::nmr_compute_qnmr",
+            "v05_commands::nmr_fit_pseudo2d",
+            "v05_commands::nmr_batch_process_folder",
+            "v05_commands::ms_load_mzml",
+            "v05_commands::ms_extract_eic",
+            "v05_commands::ms_match_hrms_envelope",
+            "v05_commands::chem_generate_etkdg_ensemble",
+            "v05_commands::chem_measure_3d_geometry",
+            "v05_commands::chem_build_helm_biopolymer",
+            "v05_commands::chem_check_mechanism_step",
+            "v05_commands::chem_render_tlc_svg",
+            "v05_commands::chem_export_chemfig",
+            "v05_commands::chem_export_nmredata",
+            "v05_commands::chem_import_nmredata",
+            "v05_commands::chem_compile_si_pdf",
+            "v05_commands::chem_export_si_docx",
+            "v05_commands::ai_rank_regioisomers_case",
+            // 13 backend.rs wrappers in commands.rs
+            "commands::nmr_add_manual_peak",
+            "commands::nmr_delete_manual_peak",
+            "commands::nmr_edit_multiplet",
+            "commands::nmr_merge_multiplets",
+            "commands::nmr_split_multiplet",
+            "commands::nmr_update_processing_params",
+            "commands::set_layout_annotation_options",
+            "commands::check_autosave_recovery",
+            "commands::restore_autosave_recovery",
+            "commands::discard_autosave_recovery",
+            "commands::reorder_compounds",
+            "commands::list_compound_spectra",
+            "commands::select_compound_spectrum",
+        ];
+        assert_eq!(expected_38.len(), 38);
+        assert!(lib_src.contains("pub mod v05_dto;"));
+        assert!(lib_src.contains("pub mod v05_commands;"));
+        assert!(lib_src.contains(".manage(v05_commands::V05SessionState::default())"));
+        for cmd in expected_38 {
+            assert!(
+                lib_src.contains(cmd),
+                "missing Tauri command registration in lib.rs: {cmd}"
+            );
+        }
+        for new_cmd in [
+            "dialogs::spectra_pick_2d_dialog",
+            "dialogs::spectra_pick_batch_folder_dialog",
+            "dialogs::export_pick_save_path_dialog",
+            "commands::write_autosave_snapshot",
+        ] {
+            assert!(
+                lib_src.contains(new_cmd),
+                "missing W3 Tauri command registration in lib.rs: {new_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn w3_p1_1_select_compound_spectrum_never_loads_attacker_ft2_from_untrusted_chemz() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-w3-cmd-untrusted-2d-{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Create a real `.ft2` file on disk that an untrusted `.chemz` tries to reference.
+        let f2 = NmrPipeAxis {
+            label: "1H".to_owned(),
+            sw_hz: 5000.0,
+            obs_mhz: 500.0,
+            orig_hz: 0.0,
+            is_complex: false,
+            is_frequency: true,
+        };
+        let f1 = NmrPipeAxis {
+            label: "13C".to_owned(),
+            sw_hz: 20_000.0,
+            obs_mhz: 125.0,
+            orig_hz: 0.0,
+            is_complex: false,
+            is_frequency: true,
+        };
+        let pipe = NmrPipe2D {
+            header: NmrPipeHeader {
+                byte_order: ByteOrder::Little,
+                fd_size: 16,
+                fd_spec_num: 16,
+                fd_quad_flag: 1.0,
+                transposed: false,
+                f2: f2.clone(),
+                f1: f1.clone(),
+            },
+            matrix: Processed2DMatrix {
+                rows_f1: 16,
+                cols_f2: 16,
+                f2_ppm_axis: f2.ppm_axis(16),
+                f1_ppm_axis: f1.ppm_axis(16),
+                data: vec![1.0; 256],
+                f2_nucleus: "1H".to_owned(),
+                f1_nucleus: "13C".to_owned(),
+                is_phase_edited: false,
+            },
+            imag: None,
+        };
+        let secret_ft2 = tmp.join("secret_probe.ft2");
+        std::fs::write(&secret_ft2, pipe.to_bytes().unwrap()).unwrap();
+
+        let mut writer = EngineCore::new();
+        let spec = make_synthetic_1d_spec();
+        writer
+            .install_imported_spectrum_1d(&spec, &tmp.join("1h.jdx"), None, true)
+            .expect("install 1D");
+        writer
+            .attach_compound_spectrum(CompoundSpectrumRecord {
+                id: "spec_evil_2d".to_owned(),
+                name: "Evil 2D".to_owned(),
+                kind: CompoundSpectrumKind::Nmr2D,
+                nucleus: "1H-13C".to_owned(),
+                experiment: Some("HSQC".to_owned()),
+                spectrometer_mhz: 500.0,
+                solvent: Some("CDCl3".to_owned()),
+                pulprog: Some("hsqc".to_owned()),
+                vendor: "nmrpipe_2d".to_owned(),
+                source_path: Some(secret_ft2.to_string_lossy().into_owned()),
+                persisted: None,
+                multiplets: Vec::new(),
+                manual_peaks: Vec::new(),
+                live_1d: None,
+            })
+            .expect("attach 2D");
+        let chemz_path = tmp.join("untrusted.chemz");
+        writer.save_document(&chemz_path).expect("save .chemz");
+
+        let mut reader = EngineCore::new();
+        let v05 = V05SessionState::new();
+        reader.open_document(&chemz_path).expect("open .chemz");
+
+        let selected = select_compound_spectrum_impl(&mut reader, &v05, "spec_evil_2d")
+            .expect("select persisted 2D");
+        assert!(selected.source_path.is_none());
+        assert!(
+            selected.spectra_2d.is_none(),
+            "selecting a 2D spectrum from an untrusted .chemz must NEVER read raw_ref from disk"
+        );
+        assert!(v05.inner.lock().unwrap().active_2d.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn w4_red15_p1_2_p1_3_cross_study_2d_isolation_and_v05_session_clear() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-w4-cross-study-2d-{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Load Study A's 2D spectrum into `v05.active_2d` and populate conformer_cache.
+        let f2 = NmrPipeAxis {
+            label: "1H".to_owned(),
+            sw_hz: 5000.0,
+            obs_mhz: 500.0,
+            orig_hz: 0.0,
+            is_complex: false,
+            is_frequency: true,
+        };
+        let f1 = NmrPipeAxis {
+            label: "13C".to_owned(),
+            sw_hz: 20_000.0,
+            obs_mhz: 125.0,
+            orig_hz: 0.0,
+            is_complex: false,
+            is_frequency: true,
+        };
+        let pipe = NmrPipe2D {
+            header: NmrPipeHeader {
+                byte_order: ByteOrder::Little,
+                fd_size: 16,
+                fd_spec_num: 16,
+                fd_quad_flag: 1.0,
+                transposed: false,
+                f2: f2.clone(),
+                f1: f1.clone(),
+            },
+            matrix: Processed2DMatrix {
+                rows_f1: 16,
+                cols_f2: 16,
+                f2_ppm_axis: f2.ppm_axis(16),
+                f1_ppm_axis: f1.ppm_axis(16),
+                data: vec![2.0; 256],
+                f2_nucleus: "1H".to_owned(),
+                f1_nucleus: "13C".to_owned(),
+                is_phase_edited: false,
+            },
+            imag: None,
+        };
+        let study_a_ft2 = tmp.join("study_a.ft2");
+        std::fs::write(&study_a_ft2, pipe.to_bytes().unwrap()).unwrap();
+
+        let v05 = V05SessionState::new();
+        let summary_a = crate::v05_commands::nmr_load_2d_spectrum_impl(
+            study_a_ft2.to_str().unwrap(),
+            &v05,
+        )
+        .expect("load Study A 2D");
+        assert!(v05.inner.lock().unwrap().active_2d.is_some());
+
+        // Study B has a persisted 2D spectrum with `source_path: None` and a different ID.
+        let mut study_b = EngineCore::new();
+        study_b
+            .attach_compound_spectrum(CompoundSpectrumRecord {
+                id: "study_b_hsqc".to_owned(),
+                name: "Study B HSQC".to_owned(),
+                kind: CompoundSpectrumKind::Nmr2D,
+                nucleus: "1H-13C".to_owned(),
+                experiment: Some("HSQC".to_owned()),
+                spectrometer_mhz: 500.0,
+                solvent: Some("CDCl3".to_owned()),
+                pulprog: Some("hsqc".to_owned()),
+                vendor: "nmrpipe_2d".to_owned(),
+                source_path: None,
+                persisted: None,
+                multiplets: Vec::new(),
+                manual_peaks: Vec::new(),
+                live_1d: None,
+            })
+            .unwrap();
+
+        // Even BEFORE clearing v05, selecting Study B's persisted 2D must NOT leak Study A's
+        // `active_2d` because `dataset_id != base.spectrum_id`!
+        let base_b = study_b
+            .select_compound_spectrum("study_b_hsqc")
+            .expect("select Study B 2D");
+        // Calling `hydrate_selected_spectrum_2d` takes only `base_b` (no EngineCore lock held!).
+        let hydrated_b = hydrate_selected_spectrum_2d(base_b, &v05);
+        assert_ne!(summary_a.id, "study_b_hsqc");
+        assert!(
+            hydrated_b.spectra_2d.is_none(),
+            "persisted 2D with different dataset_id must NEVER leak another study's active_2d"
+        );
+
+        // `clear_study_session()` resets active_2d, active_mzml, conformer_cache, latest_conformer_key.
+        v05.clear_study_session();
+        let g = v05.inner.lock().unwrap();
+        assert!(g.active_2d.is_none());
+        assert!(g.active_mzml.is_none());
+        assert!(g.conformer_cache.is_empty());
+        assert!(g.latest_conformer_key.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

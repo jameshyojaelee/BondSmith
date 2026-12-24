@@ -1,0 +1,1379 @@
+//! Pure-Rust `f64` 2D NMR processing: F2/F1 Fourier transform, indirect-dimension quadrature
+//! recombination, Burg linear prediction, clean-up filters, and 1D projections, memoized in a
+//! BLAKE3 content-hashed, byte-capped LRU cache.
+//!
+//! # Conventions
+//! * **Input:** row-major complex FIDs, one row per acquired `t1` scan. A resonance above the
+//!   carrier rotates as `exp(+i * 2 * pi * nu * t)` in both dimensions; set
+//!   [`AxisParams2D::reversed`] for data with the opposite sense.
+//! * **Output:** row-major `real[i * cols_f2 + j]`; index `0` is the **highest** ppm on both axes
+//!   and the carrier sits at index `N / 2` (same ordering as [`crate::fft`]).
+//! * **Phase:** `Re(Z[k] * exp(-i * (ph0 + ph1 * (k / N - pivot))))`, identical to
+//!   [`crate::phase::PhaseParams`].
+//! * **Group delay:** removed with [`apply_post_fft_group_delay_phase`], whose ramp starts at
+//!   `k = 0`. That matches the 1D Mode B path, so vendor `PHC0`/`PHC1` values carry over
+//!   unchanged, but it leaves a constant `exp(-i * pi * g)`. Without vendor phases, use
+//!   `f2_ph0_deg = -180 * g` to land in absorption.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+use num_complex::Complex64;
+use rustfft::{Fft, FftPlanner};
+use serde::{Deserialize, Serialize};
+
+use crate::apodize::apply_first_point_scale;
+use crate::baseline::{BaselineMethod, subtract_baseline_in_place};
+use crate::digital_filter::apply_post_fft_group_delay_phase;
+use crate::error::NmrDspError;
+use crate::fft::fftshift;
+use crate::phase::is_phase_edited_pulprog;
+
+/// Default total byte budget of the [`Pipeline2D`] result cache (`256 MiB`).
+pub const DEFAULT_MAX_CACHE_2D_BYTES: usize = 256 * 1024 * 1024;
+
+/// Largest F2 (horizontal) output size in points.
+pub const MAX_F2_POINTS: usize = 8192;
+
+/// Largest F1 (vertical) output size in points.
+pub const MAX_F1_POINTS: usize = 4096;
+
+/// Smallest output size in either dimension.
+const MIN_POINTS: usize = 2;
+
+/// Upper bound on the Burg autoregressive model order.
+const MAX_BURG_ORDER: usize = 32;
+
+/// Fewest `t1` points worth fitting an autoregressive model to.
+const MIN_BURG_POINTS: usize = 4;
+
+/// Below this many matrix points, thread start-up costs more than it saves.
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_PARALLEL_POINTS: usize = 32_768;
+
+const ZERO: Complex64 = Complex64::new(0.0, 0.0);
+
+// ---------------------------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------------------------
+
+/// Indirect-dimension (F1) quadrature detection scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuadMode2D {
+    /// One complex row per `t1` point; always displayed in magnitude mode (`COSY`, `HMBC`).
+    MagnitudeQF,
+    /// Alternating cosine / sine rows.
+    States,
+    /// Alternating cosine / sine rows with every second pair sign-inverted.
+    StatesTppi,
+    /// One row per `t1` point at half the dwell time, pulse phase advanced 90 degrees per row.
+    Tppi,
+    /// Alternating echo / antiecho (`P` / `N`) rows from gradient coherence selection.
+    EchoAntiecho,
+}
+
+impl QuadMode2D {
+    /// Acquired rows that combine into one `t1` point.
+    #[must_use]
+    pub fn rows_per_increment(self) -> usize {
+        match self {
+            Self::MagnitudeQF | Self::Tppi => 1,
+            Self::States | Self::StatesTppi | Self::EchoAntiecho => 2,
+        }
+    }
+}
+
+/// Calibration of one frequency axis.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AxisParams2D {
+    /// Spectral width in Hz. For `TPPI` this is the displayed width, not the doubled row rate.
+    pub sw_hz: f64,
+    /// Reference frequency in MHz (Hz per ppm).
+    pub sf_mhz: f64,
+    /// Chemical shift at the centre of the spectrum (index `N / 2`).
+    pub carrier_ppm: f64,
+    /// `true` when resonances above the carrier rotate as `exp(-i * w * t)`. On F1 this is
+    /// equivalent to swapping echo and antiecho, or negating the sine rows.
+    pub reversed: bool,
+}
+
+impl AxisParams2D {
+    /// Axis with the default rotation sense (`reversed = false`).
+    #[must_use]
+    pub fn new(sw_hz: f64, sf_mhz: f64, carrier_ppm: f64) -> Self {
+        Self {
+            sw_hz,
+            sf_mhz,
+            carrier_ppm,
+            reversed: false,
+        }
+    }
+
+    /// Spectral width in ppm.
+    #[must_use]
+    pub fn sw_ppm(&self) -> f64 {
+        self.sw_hz / self.sf_mhz
+    }
+
+    /// Chemical shift of (fractional) point `k` on an axis of `n` points.
+    #[must_use]
+    pub fn ppm_at(&self, k: f64, n: usize) -> f64 {
+        self.carrier_ppm + self.sw_ppm() * (0.5 - k / n.max(1) as f64)
+    }
+
+    /// Fractional point index of `ppm` on an axis of `n` points (inverse of [`Self::ppm_at`]).
+    #[must_use]
+    pub fn index_of_ppm(&self, ppm: f64, n: usize) -> f64 {
+        (0.5 - (ppm - self.carrier_ppm) / self.sw_ppm()) * n as f64
+    }
+
+    fn ppm_axis(&self, n: usize) -> Vec<f64> {
+        (0..n).map(|k| self.ppm_at(k as f64, n)).collect()
+    }
+
+    fn validate(
+        &self,
+        sw: &'static str,
+        sf: &'static str,
+        car: &'static str,
+    ) -> Result<(), NmrDspError> {
+        for (param, v) in [(sw, self.sw_hz), (sf, self.sf_mhz)] {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(invalid(param, format!("must be finite and > 0 (got {v})")));
+            }
+        }
+        require_finite(car, self.carrier_ppm)?;
+        let (left, right, width) = (self.ppm_at(0.0, 1), self.ppm_at(1.0, 1), self.sw_ppm());
+        if left.is_finite() && right.is_finite() && width.is_finite() && width > 0.0 {
+            Ok(())
+        } else {
+            Err(invalid(
+                sw,
+                format!("spectral width of {width} ppm is not representable"),
+            ))
+        }
+    }
+}
+
+/// Raw time-domain 2D data set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawMatrix2D {
+    /// Acquired rows (FIDs). An unpaired final row of a hypercomplex experiment is ignored.
+    pub rows: usize,
+    /// Complex points per row.
+    pub cols: usize,
+    /// Row-major samples, `rows * cols` long.
+    pub data: Vec<Complex64>,
+    /// F1 quadrature scheme.
+    pub quad_f1: QuadMode2D,
+    /// Direct (F2, horizontal) axis.
+    pub f2: AxisParams2D,
+    /// Indirect (F1, vertical) axis.
+    pub f1: AxisParams2D,
+    /// Pulse program name (may be empty); decides [`Processed2D::is_phase_edited`].
+    pub pulprog: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recipe
+// ---------------------------------------------------------------------------------------------
+
+/// Window function for one dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Apodization2D {
+    /// No windowing.
+    #[default]
+    None,
+    /// Exponential line broadening `exp(-pi * lb_hz * t)`.
+    Em {
+        /// Line broadening in Hz.
+        lb_hz: f64,
+    },
+    /// Shifted sine-bell `sin(phi + (pi - phi) * u)` with `u` running from 0 to 1.
+    Sine {
+        /// Shift `phi` in degrees, `[0, 180)`: `0` = sine, `90` = cosine (`180 / SSB`).
+        shift_deg: f64,
+    },
+    /// Squared shifted sine-bell.
+    Qsine {
+        /// Shift `phi` in degrees, `[0, 180)`: `0` = sine, `90` = cosine (`180 / SSB`).
+        shift_deg: f64,
+    },
+}
+
+impl Apodization2D {
+    fn validate(self, param: &'static str) -> Result<(), NmrDspError> {
+        match self {
+            Self::None => Ok(()),
+            Self::Em { lb_hz } => require_finite(param, lb_hz),
+            Self::Sine { shift_deg } | Self::Qsine { shift_deg } => {
+                if (0.0..180.0).contains(&shift_deg) {
+                    Ok(())
+                } else {
+                    Err(invalid(
+                        param,
+                        format!("sine-bell shift must be in [0, 180) degrees (got {shift_deg})"),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Window samples for `n` points spaced `dwell_s` apart.
+    fn weights(self, n: usize, dwell_s: f64) -> Vec<f64> {
+        if n < 2 {
+            return vec![1.0; n];
+        }
+        let bell = |shift_deg: f64, i: usize| {
+            let phi = shift_deg.to_radians();
+            (phi + (PI - phi) * i as f64 / (n - 1) as f64).sin()
+        };
+        (0..n)
+            .map(|i| match self {
+                Self::None => 1.0,
+                // The clamp keeps absurd negative broadenings finite instead of overflowing.
+                Self::Em { lb_hz } => (-PI * lb_hz * dwell_s * i as f64)
+                    .clamp(-700.0, 100.0)
+                    .exp(),
+                Self::Sine { shift_deg } => bell(shift_deg, i),
+                Self::Qsine { shift_deg } => bell(shift_deg, i).powi(2),
+            })
+            .collect()
+    }
+}
+
+fn default_fcor_f1() -> f64 {
+    0.5
+}
+
+/// Deterministic, non-destructive 2D processing recipe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DspRecipe2D {
+    /// F2 window function.
+    pub f2_apod: Apodization2D,
+    /// F1 window function, applied over the linearly predicted length.
+    pub f1_apod: Apodization2D,
+    /// F2 output points, clamped to [`MAX_F2_POINTS`] and rounded up to a power of two
+    /// (`None` = double the acquired length). Sizes below the data length truncate the FID.
+    pub f2_zf_size: Option<usize>,
+    /// F1 output points, clamped to [`MAX_F1_POINTS`] and rounded up to a power of two
+    /// (`None` = double the predicted length). Sizes below the data length truncate `t1`.
+    pub f1_zf_size: Option<usize>,
+    /// `t1` points to append by forward Burg linear prediction (`0` = off), limited to the
+    /// number of measured points.
+    pub f1_linear_prediction_points: usize,
+    /// F2 zero-order phase in degrees.
+    pub f2_ph0_deg: f64,
+    /// F2 first-order phase in degrees across the full width.
+    pub f2_ph1_deg: f64,
+    /// F2 first-order pivot as a fraction of the axis (`0` = highest ppm).
+    pub f2_pivot_frac: f64,
+    /// F1 zero-order phase in degrees.
+    pub f1_ph0_deg: f64,
+    /// F1 first-order phase in degrees across the full width.
+    pub f1_ph1_deg: f64,
+    /// F1 first-order pivot as a fraction of the axis (`0` = highest ppm).
+    pub f1_pivot_frac: f64,
+    /// Display `hypot(re, im)` instead of the phased real part.
+    ///
+    /// For echo-antiecho data only the echo rows contribute (antiecho rows if F1 is reversed): the
+    /// other pathway cancels in the recombination.
+    pub magnitude_mode: bool,
+    /// Subtract each column's off-peak median. This removes the constant part of a `t1` ridge
+    /// (all of it in magnitude mode); zero-mean signed `t1` noise is left as is.
+    pub t1_noise_subtract: bool,
+    /// Replace each point by the smaller of itself and its diagonal mirror image, keeping its
+    /// sign. Requires the same nucleus on both axes.
+    pub symmetrize_homonuclear: bool,
+    /// `arPLS` baseline correction of every row.
+    pub baseline_f2: bool,
+    /// `arPLS` baseline correction of every column.
+    pub baseline_f1: bool,
+    /// F2 digital-filter group delay in complex points (see the module notes on phase).
+    pub group_delay_f2: f64,
+    /// First-point multiplier applied to the first F1 (`t1 = 0`) increment before F1 FFT
+    /// (Bruker `FCOR`, valid range `0.0..=2.0`; default `0.5` suppresses the constant F1 baseline
+    /// ridge from one-sided Fourier discretization, `1.0` disables scaling).
+    #[serde(default = "default_fcor_f1")]
+    pub fcor_f1: f64,
+}
+
+impl Default for DspRecipe2D {
+    /// Phase-sensitive processing with cosine-squared windows and no optional clean-up.
+    fn default() -> Self {
+        Self {
+            f2_apod: Apodization2D::Qsine { shift_deg: 90.0 },
+            f1_apod: Apodization2D::Qsine { shift_deg: 90.0 },
+            f2_zf_size: None,
+            f1_zf_size: None,
+            f1_linear_prediction_points: 0,
+            f2_ph0_deg: 0.0,
+            f2_ph1_deg: 0.0,
+            f2_pivot_frac: 0.0,
+            f1_ph0_deg: 0.0,
+            f1_ph1_deg: 0.0,
+            f1_pivot_frac: 0.0,
+            magnitude_mode: false,
+            t1_noise_subtract: false,
+            symmetrize_homonuclear: false,
+            baseline_f2: false,
+            baseline_f1: false,
+            group_delay_f2: 0.0,
+            fcor_f1: default_fcor_f1(),
+        }
+    }
+}
+
+impl DspRecipe2D {
+    fn validate(&self) -> Result<(), NmrDspError> {
+        self.f2_apod.validate("f2_apod")?;
+        self.f1_apod.validate("f1_apod")?;
+        for (param, v) in [
+            ("f2_ph0_deg", self.f2_ph0_deg),
+            ("f2_ph1_deg", self.f2_ph1_deg),
+            ("f2_pivot_frac", self.f2_pivot_frac),
+            ("f1_ph0_deg", self.f1_ph0_deg),
+            ("f1_ph1_deg", self.f1_ph1_deg),
+            ("f1_pivot_frac", self.f1_pivot_frac),
+            ("group_delay_f2", self.group_delay_f2),
+        ] {
+            require_finite(param, v)?;
+        }
+        if !(self.fcor_f1.is_finite() && (0.0..=2.0).contains(&self.fcor_f1)) {
+            return Err(invalid(
+                "fcor_f1",
+                format!("must be finite and in 0.0..=2.0 (got {})", self.fcor_f1),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------------------------
+
+/// Processed real 2D spectrum with axes, projections, and noise estimate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Processed2D {
+    /// Points along F1 (vertical).
+    pub rows_f1: usize,
+    /// Points along F2 (horizontal).
+    pub cols_f2: usize,
+    /// Row-major intensities, `rows_f1 * cols_f2` long; index 0 is the highest ppm on both axes.
+    pub real: Vec<f64>,
+    /// F2 chemical shifts, descending, `cols_f2` long.
+    pub f2_ppm_axis: Vec<f64>,
+    /// F1 chemical shifts, descending, `rows_f1` long.
+    pub f1_ppm_axis: Vec<f64>,
+    /// Largest `|intensity|` in each column (`cols_f2` long, never negative).
+    pub f2_sky_proj: Vec<f64>,
+    /// Largest `|intensity|` in each row (`rows_f1` long, never negative).
+    pub f1_sky_proj: Vec<f64>,
+    /// Signed sum of each column (`cols_f2` long).
+    pub f2_sum_proj: Vec<f64>,
+    /// Signed sum of each row (`rows_f1` long).
+    pub f1_sum_proj: Vec<f64>,
+    /// Robust (`1.4826 * MAD`) standard deviation of the matrix background.
+    pub noise_sigma: f64,
+    /// `true` when opposite peak signs carry multiplicity (e.g. edited HSQC): the pulse program
+    /// is phase-edited and the spectrum is not in magnitude mode.
+    pub is_phase_edited: bool,
+    /// BLAKE3 digest of the raw data, axes, quadrature mode, pulse program **and** recipe, so it
+    /// identifies this spectrum rather than the recipe alone. Also the cache key.
+    pub recipe_hash: [u8; 32],
+}
+
+impl Processed2D {
+    /// Approximate heap footprint, as charged against the cache budget.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let values = self.real.len()
+            + self.f2_ppm_axis.len()
+            + self.f1_ppm_axis.len()
+            + self.f2_sky_proj.len()
+            + self.f1_sky_proj.len()
+            + self.f2_sum_proj.len()
+            + self.f1_sum_proj.len();
+        values * std::mem::size_of::<f64>() + std::mem::size_of::<Self>()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pipeline + cache
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct CacheEntry {
+    spectrum: Arc<Processed2D>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// 2D processing pipeline with a BLAKE3-keyed, byte-capped LRU cache of finished spectra.
+#[derive(Debug)]
+pub struct Pipeline2D {
+    entries: HashMap<[u8; 32], CacheEntry>,
+    cached_bytes: usize,
+    max_cache_bytes: usize,
+    tick: u64,
+    cache_hits: u64,
+}
+
+impl Default for Pipeline2D {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pipeline2D {
+    /// Pipeline with an empty cache capped at [`DEFAULT_MAX_CACHE_2D_BYTES`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_cache_bytes(DEFAULT_MAX_CACHE_2D_BYTES)
+    }
+
+    /// Pipeline with a custom cache byte budget (`0` disables caching).
+    #[must_use]
+    pub fn with_max_cache_bytes(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            cached_bytes: 0,
+            max_cache_bytes: max_bytes,
+            tick: 0,
+            cache_hits: 0,
+        }
+    }
+
+    /// Cache byte budget.
+    #[must_use]
+    pub fn max_cache_bytes(&self) -> usize {
+        self.max_cache_bytes
+    }
+
+    /// Bytes currently held by the cache.
+    #[must_use]
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
+    /// Number of cached spectra.
+    #[must_use]
+    pub fn cached_entries(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of [`Self::process`] calls answered from the cache.
+    #[must_use]
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    /// Change the byte budget, evicting least recently used spectra until it is met.
+    pub fn set_max_cache_bytes(&mut self, max_bytes: usize) {
+        self.max_cache_bytes = max_bytes;
+        self.evict_to(max_bytes);
+    }
+
+    /// Drop every cached spectrum.
+    pub fn clear_cache(&mut self) {
+        self.entries.clear();
+        self.cached_bytes = 0;
+    }
+
+    /// Process `raw` according to `recipe`, reusing a cached result when neither has changed.
+    ///
+    /// A spectrum larger than the whole budget (an `8192 x 4096` result is) is returned without
+    /// being cached.
+    ///
+    /// # Errors
+    /// * [`NmrDspError::EmptyInput`] when the matrix has no rows, columns, or samples.
+    /// * [`NmrDspError::InvalidParameter`] when dimensions, samples, axes, or recipe values are
+    ///   inconsistent or non-finite, a hypercomplex experiment has no complete row pair, or
+    ///   symmetrization is requested for two different nuclei.
+    /// * [`NmrDspError::Numerical`] when intensities overflow `f64`.
+    pub fn process(
+        &mut self,
+        raw: &RawMatrix2D,
+        recipe: &DspRecipe2D,
+    ) -> Result<Arc<Processed2D>, NmrDspError> {
+        let plan = Plan2D::new(raw, recipe)?;
+        let key = content_key(raw, recipe)?;
+
+        self.tick += 1;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = self.tick;
+            self.cache_hits += 1;
+            return Ok(Arc::clone(&entry.spectrum));
+        }
+
+        let spectrum = Arc::new(run(raw, recipe, &plan, key)?);
+        let bytes = spectrum.estimated_bytes();
+        if bytes <= self.max_cache_bytes {
+            self.evict_to(self.max_cache_bytes - bytes);
+            self.cached_bytes += bytes;
+            let entry = CacheEntry {
+                spectrum: Arc::clone(&spectrum),
+                bytes,
+                last_used: self.tick,
+            };
+            self.entries.insert(key, entry);
+        }
+        Ok(spectrum)
+    }
+
+    fn evict_to(&mut self, budget: usize) {
+        while self.cached_bytes > budget {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.cached_bytes -= entry.bytes;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation, sizing, hashing
+// ---------------------------------------------------------------------------------------------
+
+fn invalid(param: &'static str, reason: String) -> NmrDspError {
+    NmrDspError::InvalidParameter { param, reason }
+}
+
+fn require_finite(param: &'static str, v: f64) -> Result<(), NmrDspError> {
+    if v.is_finite() {
+        Ok(())
+    } else {
+        Err(invalid(param, format!("must be finite (got {v})")))
+    }
+}
+
+/// Clamp before rounding: `next_power_of_two` overflows on huge requests.
+fn pow2_size(points: usize, max: usize) -> usize {
+    points.clamp(MIN_POINTS, max).next_power_of_two()
+}
+
+/// Validated sizes derived from the input and recipe.
+#[derive(Debug)]
+struct Plan2D {
+    /// Output points along F2.
+    cols_f2: usize,
+    /// Output points along F1.
+    rows_f1: usize,
+    /// F1 transform length: `rows_f1`, or twice that for `TPPI`.
+    fft_f1: usize,
+    /// Complex points used from each FID.
+    used_cols: usize,
+    /// Measured `t1` points used.
+    increments: usize,
+    /// Linearly predicted `t1` points appended.
+    predicted: usize,
+    /// `t1` spacing in seconds.
+    dwell_f1: f64,
+    /// Whether the output is `hypot(re, im)`.
+    magnitude: bool,
+}
+
+impl Plan2D {
+    fn new(raw: &RawMatrix2D, recipe: &DspRecipe2D) -> Result<Self, NmrDspError> {
+        if raw.rows == 0 || raw.cols == 0 || raw.data.is_empty() {
+            return Err(NmrDspError::EmptyInput { what: "2D matrix" });
+        }
+        if raw.rows.checked_mul(raw.cols) != Some(raw.data.len()) {
+            return Err(invalid(
+                "data",
+                format!(
+                    "{} samples do not fill {} rows x {} columns",
+                    raw.data.len(),
+                    raw.rows,
+                    raw.cols
+                ),
+            ));
+        }
+        raw.f2.validate("f2.sw_hz", "f2.sf_mhz", "f2.carrier_ppm")?;
+        raw.f1.validate("f1.sw_hz", "f1.sf_mhz", "f1.carrier_ppm")?;
+        recipe.validate()?;
+        if recipe.symmetrize_homonuclear && (raw.f1.sf_mhz / raw.f2.sf_mhz - 1.0).abs() > 0.01 {
+            return Err(invalid(
+                "symmetrize_homonuclear",
+                format!(
+                    "axes observe different nuclei ({} and {} MHz)",
+                    raw.f1.sf_mhz, raw.f2.sf_mhz
+                ),
+            ));
+        }
+        let acquired = raw.rows / raw.quad_f1.rows_per_increment();
+        if acquired == 0 {
+            return Err(invalid(
+                "rows",
+                format!("{:?} needs at least one complete row pair", raw.quad_f1),
+            ));
+        }
+
+        let cols_f2 = pow2_size(
+            recipe.f2_zf_size.unwrap_or(raw.cols.saturating_mul(2)),
+            MAX_F2_POINTS,
+        );
+
+        // TPPI samples t1 twice as fast as the displayed width needs, so it is transformed at
+        // twice the output size and only the positive-frequency half is kept.
+        let oversample = if raw.quad_f1 == QuadMode2D::Tppi {
+            2
+        } else {
+            1
+        };
+        let max_fft = match recipe.f1_zf_size {
+            Some(size) => pow2_size(size, MAX_F1_POINTS) * oversample,
+            None => MAX_F1_POINTS * oversample,
+        };
+        let increments = acquired.min(max_fft);
+        let predicted = if increments < MIN_BURG_POINTS {
+            0
+        } else {
+            recipe
+                .f1_linear_prediction_points
+                .min(increments)
+                .min(max_fft - increments)
+        };
+        let rows_f1 = match recipe.f1_zf_size {
+            Some(size) => pow2_size(size, MAX_F1_POINTS),
+            None => pow2_size(
+                2 * (increments + predicted).div_ceil(oversample),
+                MAX_F1_POINTS,
+            ),
+        };
+
+        Ok(Self {
+            cols_f2,
+            rows_f1,
+            fft_f1: rows_f1 * oversample,
+            used_cols: raw.cols.min(cols_f2),
+            increments,
+            predicted,
+            dwell_f1: 1.0 / (raw.f1.sw_hz * oversample as f64),
+            magnitude: recipe.magnitude_mode || raw.quad_f1 == QuadMode2D::MagnitudeQF,
+        })
+    }
+}
+
+/// BLAKE3 digest of everything that influences the result. Fails on non-finite samples.
+fn content_key(raw: &RawMatrix2D, recipe: &DspRecipe2D) -> Result<[u8; 32], NmrDspError> {
+    // Hash fixed-size blocks in parallel, then hash the digests: the block size never depends on
+    // the thread count, so keys are reproducible across machines.
+    const BLOCK: usize = 16_384;
+    let mut blocks = vec![([0u8; 32], true); raw.data.len().div_ceil(BLOCK)];
+    par_items(
+        &mut blocks,
+        1,
+        raw.data.len(),
+        || (),
+        |(), b, slot| {
+            let samples = &raw.data[b * BLOCK..((b + 1) * BLOCK).min(raw.data.len())];
+            let mut h = blake3::Hasher::new();
+            let mut bytes = [0u8; 4096];
+            let mut finite = true;
+            for part in samples.chunks(256) {
+                for (dst, z) in bytes.as_chunks_mut::<16>().0.iter_mut().zip(part) {
+                    finite &= z.re.is_finite() && z.im.is_finite();
+                    let re = if z.re == 0.0 { 0.0_f64 } else { z.re };
+                    let im = if z.im == 0.0 { 0.0_f64 } else { z.im };
+                    dst[..8].copy_from_slice(&re.to_le_bytes());
+                    dst[8..].copy_from_slice(&im.to_le_bytes());
+                }
+                h.update(&bytes[..part.len() * 16]);
+            }
+            slot[0] = (*h.finalize().as_bytes(), finite);
+        },
+    );
+    if blocks.iter().any(|(_, finite)| !finite) {
+        return Err(invalid("data", "contains non-finite samples".to_owned()));
+    }
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"nmr-dsp/pipeline2d/v1");
+    for (digest, _) in &blocks {
+        h.update(digest);
+    }
+    // Destructure exhaustively so a new field cannot be left out of the key unnoticed.
+    let RawMatrix2D {
+        rows,
+        cols,
+        data: _,
+        quad_f1,
+        f2,
+        f1,
+        pulprog,
+    } = raw;
+    for n in [*rows, *cols, pulprog.len()] {
+        h.update(&(n as u64).to_le_bytes());
+    }
+    h.update(pulprog.as_bytes());
+    h.update(&[match quad_f1 {
+        QuadMode2D::MagnitudeQF => 0,
+        QuadMode2D::States => 1,
+        QuadMode2D::StatesTppi => 2,
+        QuadMode2D::Tppi => 3,
+        QuadMode2D::EchoAntiecho => 4,
+    }]);
+    let canonical_f64 = |v: f64| if v == 0.0 { 0.0_f64 } else { v };
+    for axis in [f2, f1] {
+        let AxisParams2D {
+            sw_hz,
+            sf_mhz,
+            carrier_ppm,
+            reversed,
+        } = axis;
+        for v in [sw_hz, sf_mhz, carrier_ppm] {
+            h.update(&canonical_f64(*v).to_le_bytes());
+        }
+        h.update(&[u8::from(*reversed)]);
+    }
+
+    let DspRecipe2D {
+        f2_apod,
+        f1_apod,
+        f2_zf_size,
+        f1_zf_size,
+        f1_linear_prediction_points,
+        f2_ph0_deg,
+        f2_ph1_deg,
+        f2_pivot_frac,
+        f1_ph0_deg,
+        f1_ph1_deg,
+        f1_pivot_frac,
+        magnitude_mode,
+        t1_noise_subtract,
+        symmetrize_homonuclear,
+        baseline_f2,
+        baseline_f1,
+        group_delay_f2,
+        fcor_f1,
+    } = recipe;
+    for apod in [f2_apod, f1_apod] {
+        let (tag, v) = match *apod {
+            Apodization2D::None => (0u8, 0.0),
+            Apodization2D::Em { lb_hz } => (1, lb_hz),
+            Apodization2D::Sine { shift_deg } => (2, shift_deg),
+            Apodization2D::Qsine { shift_deg } => (3, shift_deg),
+        };
+        h.update(&[tag]);
+        h.update(&canonical_f64(v).to_le_bytes());
+    }
+    for size in [f2_zf_size, f1_zf_size] {
+        h.update(&[u8::from(size.is_some())]);
+        h.update(&(size.unwrap_or(0) as u64).to_le_bytes());
+    }
+    h.update(&(*f1_linear_prediction_points as u64).to_le_bytes());
+    for v in [
+        f2_ph0_deg,
+        f2_ph1_deg,
+        f2_pivot_frac,
+        f1_ph0_deg,
+        f1_ph1_deg,
+        f1_pivot_frac,
+        group_delay_f2,
+        fcor_f1,
+    ] {
+        h.update(&canonical_f64(*v).to_le_bytes());
+    }
+    h.update(
+        &[
+            magnitude_mode,
+            t1_noise_subtract,
+            symmetrize_homonuclear,
+            baseline_f2,
+            baseline_f1,
+        ]
+        .map(|flag| u8::from(*flag)),
+    );
+    Ok(*h.finalize().as_bytes())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Processing stages
+// ---------------------------------------------------------------------------------------------
+
+fn run(
+    raw: &RawMatrix2D,
+    recipe: &DspRecipe2D,
+    plan: &Plan2D,
+    key: [u8; 32],
+) -> Result<Processed2D, NmrDspError> {
+    let (rows, cols) = (plan.rows_f1, plan.cols_f2);
+    let mut planner = FftPlanner::new();
+
+    // Reversed F2 data take the opposite transform. Conjugating the FIDs instead would also
+    // reverse F1 for modes whose t1 modulation is complex (QF, echo-antiecho).
+    let fft_f2 = if raw.f2.reversed {
+        planner.plan_fft_forward(cols)
+    } else {
+        planner.plan_fft_inverse(cols)
+    };
+    let interferogram = transform_f2(raw, recipe, plan, fft_f2);
+    let mut columns = transform_f1(
+        &interferogram,
+        recipe,
+        plan,
+        planner.plan_fft_inverse(plan.fft_f1),
+    );
+    drop(interferogram);
+    let mut real = transpose(&columns, cols, rows);
+
+    if recipe.baseline_f2 {
+        let method = baseline_method(cols, cols as f64 / plan.used_cols as f64, plan.magnitude);
+        par_items(
+            &mut real,
+            cols,
+            rows * cols,
+            || (),
+            |(), _, row| {
+                subtract_baseline_in_place(row, method);
+            },
+        );
+        if recipe.baseline_f1 || recipe.t1_noise_subtract {
+            columns = transpose(&real, rows, cols);
+        }
+    }
+    if recipe.baseline_f1 || recipe.t1_noise_subtract {
+        let sampled = plan.increments + plan.predicted;
+        let method = baseline_method(rows, plan.fft_f1 as f64 / sampled as f64, plan.magnitude);
+        let guard = (2 * plan.fft_f1 / sampled).clamp(1, (rows / 8).max(1));
+        par_items(
+            &mut columns,
+            rows,
+            rows * cols,
+            Vec::new,
+            |scratch, _, column| {
+                if recipe.baseline_f1 {
+                    subtract_baseline_in_place(column, method);
+                }
+                if recipe.t1_noise_subtract {
+                    subtract_off_peak_median(column, guard, scratch);
+                }
+            },
+        );
+        real = transpose(&columns, cols, rows);
+    }
+    drop(columns);
+    if recipe.symmetrize_homonuclear {
+        symmetrize(&mut real, rows, cols, &raw.f1, &raw.f2);
+    }
+
+    let mut f2_sky_proj = vec![0.0_f64; cols];
+    let mut f2_sum_proj = vec![0.0_f64; cols];
+    let mut f1_sky_proj = Vec::with_capacity(rows);
+    let mut f1_sum_proj = Vec::with_capacity(rows);
+    for row in real.chunks_exact(cols) {
+        let (mut sky, mut sum) = (0.0_f64, 0.0_f64);
+        for ((&v, col_sky), col_sum) in row.iter().zip(&mut f2_sky_proj).zip(&mut f2_sum_proj) {
+            let a = v.abs();
+            sky = sky.max(a);
+            sum += v;
+            *col_sky = col_sky.max(a);
+            *col_sum += v;
+        }
+        f1_sky_proj.push(sky);
+        f1_sum_proj.push(sum);
+    }
+    // A sum propagates NaN and infinity, so checking both row and column sums covers every element
+    // and catches tall-matrix column-sum overflow as well.
+    if !f1_sum_proj.iter().chain(&f2_sum_proj).all(|v| v.is_finite()) {
+        return Err(NmrDspError::Numerical {
+            stage: "2D transform",
+            detail: "intensities overflow f64".to_owned(),
+        });
+    }
+
+    Ok(Processed2D {
+        rows_f1: rows,
+        cols_f2: cols,
+        noise_sigma: background_sigma(&real),
+        real,
+        f2_ppm_axis: raw.f2.ppm_axis(cols),
+        f1_ppm_axis: raw.f1.ppm_axis(rows),
+        f2_sky_proj,
+        f1_sky_proj,
+        f2_sum_proj,
+        f1_sum_proj,
+        is_phase_edited: !plan.magnitude && is_phase_edited_pulprog(&raw.pulprog),
+        recipe_hash: key,
+    })
+}
+
+/// Per-point correction factors `exp(-i * (ph0 + ph1 * (k / n - pivot)))`.
+fn phase_factors(n: usize, ph0_deg: f64, ph1_deg: f64, pivot_frac: f64) -> Vec<Complex64> {
+    let (ph0, ph1) = (ph0_deg.to_radians(), ph1_deg.to_radians());
+    (0..n)
+        .map(|k| Complex64::from_polar(1.0, -(ph0 + ph1 * (k as f64 / n as f64 - pivot_frac))))
+        .collect()
+}
+
+/// Steps 1 and 2: transform every FID along `t2` and merge quadrature rows into one complex row
+/// per `t1` point. Returns the interferogram **column-major** (`cols_f2` runs of `increments`).
+///
+/// Phase-sensitive modes keep `Re(cosine) + i * Re(sine)` of the F2-phased rows. Magnitude mode
+/// keeps the full `cosine + i * sine`, so that the result does not depend on the F2 phase.
+fn transform_f2(
+    raw: &RawMatrix2D,
+    recipe: &DspRecipe2D,
+    plan: &Plan2D,
+    fft: Arc<dyn Fft<f64>>,
+) -> Vec<Complex64> {
+    let cols = plan.cols_f2;
+    let window = recipe.f2_apod.weights(plan.used_cols, 1.0 / raw.f2.sw_hz);
+    let mut phase = phase_factors(
+        cols,
+        recipe.f2_ph0_deg,
+        recipe.f2_ph1_deg,
+        recipe.f2_pivot_frac,
+    );
+    apply_post_fft_group_delay_phase(&mut phase, recipe.group_delay_f2);
+    if raw.f2.reversed {
+        // The forward transform yields the complex conjugate of the regular spectrum.
+        phase.iter_mut().for_each(|z| *z = z.conj());
+    }
+
+    let transform_row = |row: usize, buf: &mut [Complex64], scratch: &mut [Complex64]| {
+        let fid = &raw.data[row * raw.cols..][..plan.used_cols];
+        for ((dst, z), w) in buf.iter_mut().zip(fid).zip(&window) {
+            *dst = z * w;
+        }
+        buf[plan.used_cols..].fill(ZERO);
+        fft.process_with_scratch(buf, scratch);
+        fftshift(buf);
+    };
+
+    let mut rows = vec![ZERO; plan.increments * cols];
+    let buffers = || {
+        (
+            vec![ZERO; cols],
+            vec![ZERO; cols],
+            vec![ZERO; fft.get_inplace_scratch_len()],
+        )
+    };
+    par_items(
+        &mut rows,
+        cols,
+        plan.increments * cols,
+        buffers,
+        |(a, b, scratch), k, out| {
+            let alternate = if k % 2 == 1 { -1.0 } else { 1.0 };
+            if raw.quad_f1.rows_per_increment() == 1 {
+                transform_row(k, a, scratch);
+                // Alternating a real TPPI signal mirrors it about the carrier, like conjugation does
+                // for a complex one.
+                let is_tppi = raw.quad_f1 == QuadMode2D::Tppi;
+                let sign = if is_tppi && raw.f1.reversed {
+                    alternate
+                } else {
+                    1.0
+                };
+                for ((dst, z), ph) in out.iter_mut().zip(a.iter()).zip(&phase) {
+                    *dst = if !plan.magnitude {
+                        Complex64::new((z * ph).re * sign, 0.0)
+                    } else if raw.f1.reversed && !is_tppi {
+                        z.conj()
+                    } else {
+                        z * sign
+                    };
+                }
+                return;
+            }
+
+            transform_row(2 * k, a, scratch);
+            transform_row(2 * k + 1, b, scratch);
+            let sign = if raw.quad_f1 == QuadMode2D::StatesTppi {
+                alternate
+            } else {
+                1.0
+            };
+            let sine_sign = if raw.f1.reversed { -sign } else { sign };
+            for (((dst, &first), &second), ph) in
+                out.iter_mut().zip(a.iter()).zip(b.iter()).zip(&phase)
+            {
+                let (cosine, sine) = if raw.quad_f1 == QuadMode2D::EchoAntiecho {
+                    // P = (cos + i sin) * S2 and N = (cos - i sin) * S2, combined while still complex
+                    // in F2: (P + N) / 2 and (P - N) / 2i.
+                    (
+                        (first + second) * 0.5,
+                        (first - second) * Complex64::new(0.0, -0.5),
+                    )
+                } else {
+                    (first, second)
+                };
+                *dst = if plan.magnitude {
+                    cosine * sign + Complex64::i() * sine * sine_sign
+                } else {
+                    Complex64::new((cosine * ph).re * sign, (sine * ph).re * sine_sign)
+                };
+            }
+        },
+    );
+    transpose(&rows, plan.increments, cols)
+}
+
+/// Step 3: linear prediction, window, zero-fill, transform, and phase of every column. Returns
+/// the real spectrum column-major (`cols_f2` runs of `rows_f1`).
+fn transform_f1(
+    interferogram: &[Complex64],
+    recipe: &DspRecipe2D,
+    plan: &Plan2D,
+    fft: Arc<dyn Fft<f64>>,
+) -> Vec<f64> {
+    let rows = plan.rows_f1;
+    let measured = plan.increments;
+    let window = recipe
+        .f1_apod
+        .weights(measured + plan.predicted, plan.dwell_f1);
+    let phase = phase_factors(
+        rows,
+        recipe.f1_ph0_deg,
+        recipe.f1_ph1_deg,
+        recipe.f1_pivot_frac,
+    );
+
+    let mut out = vec![0.0_f64; plan.cols_f2 * rows];
+    let buffers = || {
+        (
+            vec![ZERO; plan.fft_f1],
+            vec![ZERO; fft.get_inplace_scratch_len()],
+            BurgWorkspace::default(),
+        )
+    };
+    par_items(
+        &mut out,
+        rows,
+        plan.cols_f2 * plan.fft_f1,
+        buffers,
+        |(buf, scratch, burg), c, column| {
+            buf.fill(ZERO);
+            buf[..measured].copy_from_slice(&interferogram[c * measured..][..measured]);
+            burg.extend(&mut buf[..measured + plan.predicted], measured);
+            for (z, w) in buf.iter_mut().zip(&window) {
+                *z *= w;
+            }
+            if recipe.fcor_f1 != 1.0 {
+                apply_first_point_scale(buf, recipe.fcor_f1);
+            }
+            fft.process_with_scratch(buf, scratch);
+            fftshift(buf);
+            // For TPPI only the first (positive-frequency) half is kept.
+            for ((dst, z), ph) in column.iter_mut().zip(buf.iter()).zip(&phase) {
+                *dst = if plan.magnitude {
+                    z.norm()
+                } else {
+                    (z * ph).re
+                };
+            }
+        },
+    );
+    out
+}
+
+/// Scratch space for complex Burg autoregressive fits.
+#[derive(Debug, Default)]
+struct BurgWorkspace {
+    forward: Vec<Complex64>,
+    backward: Vec<Complex64>,
+    coeffs: Vec<Complex64>,
+    previous: Vec<Complex64>,
+}
+
+impl BurgWorkspace {
+    /// Fill `x[measured..]` by forward prediction from `x[..measured]`.
+    ///
+    /// Burg reflection coefficients never exceed 1 in magnitude, so the model is stable and the
+    /// predicted tail cannot grow without bound.
+    fn extend(&mut self, x: &mut [Complex64], measured: usize) {
+        if x.len() == measured {
+            return;
+        }
+        self.fit(&x[..measured], (measured / 3).clamp(1, MAX_BURG_ORDER));
+        for n in measured..x.len() {
+            let predicted: Complex64 = self
+                .coeffs
+                .iter()
+                .zip(x[..n].iter().rev())
+                .map(|(a, past)| a * past)
+                .sum();
+            x[n] = -predicted;
+        }
+    }
+
+    /// Fit `x[n] = -sum(coeffs[j] * x[n - 1 - j])` with at most `order` coefficients.
+    fn fit(&mut self, x: &[Complex64], order: usize) {
+        self.coeffs.clear();
+        // AR coefficients are scale-invariant; normalizing by max component magnitude prevents
+        // subnormal underflow (`energy -> 0` / `-2.0 / energy -> -inf`) and overflow on large inputs.
+        let scale = x
+            .iter()
+            .fold(0.0_f64, |m, z| m.max(z.re.abs().max(z.im.abs())));
+        if scale == 0.0 || !scale.is_finite() {
+            return;
+        }
+        self.forward.clear();
+        self.forward
+            .extend(x.iter().map(|z| Complex64::new(z.re / scale, z.im / scale)));
+        self.backward.clear();
+        self.backward.extend_from_slice(&self.forward);
+        let power: f64 = self.forward.iter().map(Complex64::norm_sqr).sum();
+        if !power.is_finite() || power <= 0.0 {
+            return;
+        }
+
+        for m in 1..=order {
+            // At order m, forward[n] pairs with backward[n - 1] for n in m..len.
+            let f = &mut self.forward[m..];
+            let b = &mut self.backward[m - 1..x.len() - 1];
+            let mut cross = ZERO;
+            let mut energy = 0.0;
+            for (fi, bi) in f.iter().zip(b.iter()) {
+                cross += fi * bi.conj();
+                energy += fi.norm_sqr() + bi.norm_sqr();
+            }
+            // Empty or already perfectly predicted columns would otherwise divide 0 by 0.
+            if !energy.is_finite() || energy <= 1e-14 * power {
+                break;
+            }
+            let mut k = (cross * -2.0) / energy;
+            if !k.is_finite() {
+                break;
+            }
+            let kn = k.norm();
+            if kn > 1.0 {
+                k /= kn;
+            }
+            for (fi, bi) in f.iter_mut().zip(b.iter_mut()) {
+                let (f0, b0) = (*fi, *bi);
+                *fi = f0 + k * b0;
+                *bi = b0 + k.conj() * f0;
+            }
+            // `backward[n - 1]` now holds the order-m error for sample n; shift it into place.
+            self.backward.copy_within(m - 1..x.len() - 1, m);
+
+            self.previous.clear();
+            self.previous.extend_from_slice(&self.coeffs);
+            for (a, mirrored) in self.coeffs.iter_mut().zip(self.previous.iter().rev()) {
+                *a += k * mirrored.conj();
+            }
+            self.coeffs.push(k);
+        }
+    }
+}
+
+/// Baseline settings for a trace of `n` points, `zero_fill` times finer than the FID resolves.
+///
+/// [`crate::baseline::auto_arpls_lambda`] is tuned for 1D spectra: at 2D sizes its cutoff is
+/// about 35 points, no wider than a zero-filled F1 peak. Here the cutoff is at least an eighth of
+/// the trace and at least 35 resolved points. Signed spectra use the symmetric variant so that
+/// negative peaks are not mistaken for baseline.
+fn baseline_method(n: usize, zero_fill: f64, magnitude: bool) -> BaselineMethod {
+    let by_length = (n as f64 / (16.0 * PI)).powi(4);
+    let by_zero_fill = 1.0e3 * zero_fill.powi(4);
+    let lambda = Some(by_length.max(by_zero_fill).clamp(1.0e3, 1.0e10));
+    let (ratio, max_iter) = (1e-3, 12);
+    if magnitude {
+        BaselineMethod::ArPls {
+            lambda,
+            ratio,
+            max_iter,
+        }
+    } else {
+        BaselineMethod::SymmetricArPls {
+            lambda,
+            ratio,
+            max_iter,
+        }
+    }
+}
+
+/// Median by partial selection (upper median for even lengths); `0` for an empty slice.
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mid = values.len() / 2;
+    *values.select_nth_unstable_by(mid, f64::total_cmp).1
+}
+
+/// Subtract the median of the points lying outside peak bands (widened by `guard` points on each
+/// side) from the whole column. Shifting the whole column avoids steps at the band edges.
+fn subtract_off_peak_median(column: &mut [f64], guard: usize, scratch: &mut Vec<f64>) {
+    let n = column.len();
+    scratch.clear();
+    scratch.extend_from_slice(column);
+    let rough = median(scratch);
+    for v in scratch.iter_mut() {
+        *v = (*v - rough).abs();
+    }
+    let threshold = 5.0 * 1.4826 * median(scratch);
+
+    scratch.clear();
+    let mut next_free = 0; // first index not covered by a peak band so far
+    for (i, &v) in column.iter().enumerate() {
+        if (v - rough).abs() > threshold {
+            // Un-collect the points inside this band's leading guard.
+            let band_start = i.saturating_sub(guard);
+            if next_free < i {
+                let kept_from = next_free.max(band_start);
+                scratch.truncate(scratch.len() - (i - kept_from));
+            }
+            next_free = i + guard + 1;
+        } else if i >= next_free {
+            scratch.push(v);
+        }
+    }
+    let level = if scratch.len() >= (n / 8).max(8) {
+        median(scratch)
+    } else {
+        rough
+    };
+    for v in column {
+        *v -= level;
+    }
+}
+
+/// Replace each point by the smaller magnitude of itself and its mirror image across the
+/// diagonal, keeping its own sign. Mirroring is by chemical shift, interpolating linearly when
+/// the two axes have different grids; points whose mirror lies off the spectrum are unchanged.
+fn symmetrize(real: &mut [f64], rows: usize, cols: usize, f1: &AxisParams2D, f2: &AxisParams2D) {
+    // (lower index, fraction towards the next index) of a position on an axis of `n` points.
+    let locate = |pos: f64, n: usize| -> Option<(usize, f64)> {
+        let nearest = pos.round();
+        let (lo, frac) = if (pos - nearest).abs() < 1e-6 {
+            (nearest, 0.0)
+        } else {
+            (pos.floor(), pos - pos.floor())
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        (lo >= 0.0 && lo + frac <= (n - 1) as f64).then_some((lo as usize, frac))
+    };
+    let mirror_rows: Vec<_> = (0..cols)
+        .map(|j| locate(f1.index_of_ppm(f2.ppm_at(j as f64, cols), rows), rows))
+        .collect();
+    // Untouched, transposed copy: the mirror image of one row is then read nearly in sequence.
+    let flipped = transpose(real, rows, cols);
+
+    par_items(
+        real,
+        cols,
+        rows * cols,
+        || (),
+        |(), i, row| {
+            let Some((c, c_frac)) = locate(f2.index_of_ppm(f1.ppm_at(i as f64, rows), cols), cols)
+            else {
+                return;
+            };
+            for (v, mirror) in row.iter_mut().zip(&mirror_rows) {
+                let Some((r, r_frac)) = *mirror else { continue };
+                let along_f1 = |c: usize| {
+                    let lo = flipped[c * rows + r];
+                    if r_frac > 0.0 {
+                        lo + r_frac * (flipped[c * rows + r + 1] - lo)
+                    } else {
+                        lo
+                    }
+                };
+                let mut partner = along_f1(c);
+                if c_frac > 0.0 {
+                    partner += c_frac * (along_f1(c + 1) - partner);
+                }
+                *v = v.abs().min(partner.abs()).copysign(*v);
+            }
+        },
+    );
+}
+
+/// Robust standard deviation of the matrix from the median absolute deviation of an evenly
+/// strided subsample. In magnitude mode this is the spread of the background, not its level.
+fn background_sigma(real: &[f64]) -> f64 {
+    const MAX_SAMPLES: usize = 1 << 18;
+    // An odd stride is coprime to the power-of-two row length, so it visits every column.
+    let stride = real.len().div_ceil(MAX_SAMPLES) | 1;
+    let mut sample: Vec<f64> = real.iter().copied().step_by(stride).collect();
+    let centre = median(&mut sample);
+    for v in &mut sample {
+        *v = (*v - centre).abs();
+    }
+    1.4826 * median(&mut sample)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parallel helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Transpose a row-major `rows x cols` matrix into a new row-major `cols x rows` one.
+fn transpose<T: Copy + Default + Send + Sync>(src: &[T], rows: usize, cols: usize) -> Vec<T> {
+    const TILE: usize = 32;
+    let mut dst = vec![T::default(); rows * cols];
+    par_items(
+        &mut dst,
+        TILE * rows,
+        rows * cols,
+        || (),
+        |(), band, out| {
+            let first_col = band * TILE;
+            for row_start in (0..rows).step_by(TILE) {
+                let row_end = (row_start + TILE).min(rows);
+                for (c, line) in out.chunks_exact_mut(rows).enumerate() {
+                    for r in row_start..row_end {
+                        line[r] = src[r * cols + first_col + c];
+                    }
+                }
+            }
+        },
+    );
+    dst
+}
+
+/// Call `body(state, index, item)` for every `item_len`-sized item of `out` (the last may be
+/// shorter), spreading contiguous runs over scoped threads when `points` of work justify it.
+/// `init` builds one reusable `state` per worker.
+fn par_items<T, S>(
+    out: &mut [T],
+    item_len: usize,
+    points: usize,
+    init: impl Fn() -> S + Sync,
+    body: impl Fn(&mut S, usize, &mut [T]) + Sync,
+) where
+    T: Send,
+{
+    let run_items = |first: usize, part: &mut [T]| {
+        let mut state = init();
+        for (i, item) in part.chunks_mut(item_len).enumerate() {
+            body(&mut state, first + i, item);
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if points >= MIN_PARALLEL_POINTS {
+        let items = out.len().div_ceil(item_len);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(items);
+        if workers > 1 {
+            let per_worker = items.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (w, part) in out.chunks_mut(per_worker * item_len).enumerate() {
+                    let run_items = &run_items;
+                    scope.spawn(move || run_items(w * per_worker, part));
+                }
+            });
+            return;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = points;
+
+    run_items(0, out);
+}

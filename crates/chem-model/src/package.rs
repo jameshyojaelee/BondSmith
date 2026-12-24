@@ -8,9 +8,9 @@
 //! - `.chem/` <-> `.chemz` conversion is lossless and deterministic (sorted entries, fixed ZIP mtime).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -614,7 +614,7 @@ pub fn save_chem_dir(study: &Study, dest_dir: &Path) -> Result<(), PackageError>
     let backup_dir = parent.join(format!(".{base_name}.bak-{token}"));
 
     let write_res: Result<(), PackageError> = (|| {
-        fs::create_dir_all(&tmp_dir).map_err(|source| PackageError::Io {
+        fs::create_dir(&tmp_dir).map_err(|source| PackageError::Io {
             path: tmp_dir.clone(),
             source,
         })?;
@@ -647,7 +647,7 @@ pub fn save_chem_dir(study: &Study, dest_dir: &Path) -> Result<(), PackageError>
         return Err(err);
     }
 
-    let existed = dest_dir.exists();
+    let existed = fs::metadata(dest_dir).is_ok();
     if existed {
         fs::rename(dest_dir, &backup_dir).map_err(|source| {
             let _ = fs::remove_dir_all(&tmp_dir);
@@ -783,10 +783,14 @@ pub fn save_chemz(study: &Study, dest_zip: &Path) -> Result<(), PackageError> {
     let tmp_path = parent.join(format!(".{base_name}.tmp-{}", Uuid::new_v4()));
 
     let write_res: Result<(), PackageError> = (|| {
-        let file = File::create(&tmp_path).map_err(|source| PackageError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|source| PackageError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
         let mut writer = ZipWriter::new(file);
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
@@ -917,11 +921,26 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
     reconstruct_study(&files)
 }
 
-/// Rejects saving through a leaf or ancestor symlink, allowing root-owned top-level OS
-/// system symlinks such as `/tmp -> /private/tmp` and `/var -> /private/var` on macOS.
+/// Rejects saving through parent-directory traversals (`..`) or any leaf/ancestor symlink,
+/// allowing only non-leaf root-owned top-level OS system symlinks such as `/tmp -> /private/tmp`
+/// and `/var -> /private/var` on macOS.
 fn reject_symlinks(target: &Path) -> Result<(), PackageError> {
-    let absolute = if target.is_absolute() {
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(PackageError::UnsafeArchiveEntry(format!(
+            "refusing to write through parent-directory traversal `{}`",
+            target.display()
+        )));
+    }
+
+    let is_rooted = target.is_absolute()
+        || (!cfg!(windows) && target.to_str().is_some_and(|s| s.starts_with('/')));
+    let absolute = if is_rooted {
         target.to_path_buf()
+    } else if cfg!(target_arch = "wasm32") {
+        PathBuf::from("/").join(target)
     } else {
         std::env::current_dir()
             .map_err(|source| PackageError::Io {
@@ -931,12 +950,24 @@ fn reject_symlinks(target: &Path) -> Result<(), PackageError> {
             .join(target)
     };
 
+    let comps: Vec<_> = absolute.components().collect();
+    if comps.iter().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(PackageError::UnsafeArchiveEntry(format!(
+            "refusing to write through parent-directory traversal `{}`",
+            target.display()
+        )));
+    }
+
     let mut cur = PathBuf::new();
-    for comp in absolute.components() {
+    for (idx, comp) in comps.iter().enumerate() {
         cur.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
         match fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                if !is_allowed_system_symlink(&cur, &meta) {
+                let is_ancestor = idx + 1 < comps.len();
+                if !(is_ancestor && is_allowed_system_symlink(&cur, &meta)) {
                     return Err(PackageError::UnsafeArchiveEntry(format!(
                         "refusing to write through symlink `{}`",
                         cur.display()
@@ -987,4 +1018,28 @@ pub fn convert_chem_dir_to_chemz(src_dir: &Path, dest_zip: &Path) -> Result<(), 
 pub fn convert_chemz_to_chem_dir(src_zip: &Path, dest_dir: &Path) -> Result<(), PackageError> {
     let study = load_chemz(src_zip)?;
     save_chem_dir(&study, dest_dir)
+}
+
+#[cfg(test)]
+mod reject_symlinks_tests {
+    use super::*;
+
+    #[test]
+    fn reject_symlinks_blocks_parent_dir_even_when_intermediate_missing() {
+        let p = Path::new("/tmp/nonexistent_dir_12345/../escape_link/out.chemz");
+        assert!(matches!(
+            reject_symlinks(p),
+            Err(PackageError::UnsafeArchiveEntry(_))
+        ));
+        assert!(matches!(
+            reject_symlinks(Path::new("../out.chemz")),
+            Err(PackageError::UnsafeArchiveEntry(_))
+        ));
+    }
+
+    #[test]
+    fn reject_symlinks_accepts_nonexistent_leaf_under_existing_temp_dir() {
+        let p = std::env::temp_dir().join("bondsmith_nonexistent_probe_test.chemz");
+        reject_symlinks(&p).expect("normal path under temp_dir must pass reject_symlinks");
+    }
 }

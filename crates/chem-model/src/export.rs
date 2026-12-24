@@ -7,22 +7,236 @@
 //! molecule. One case cannot be detected: an atom whose custom label names a larger group than
 //! its element (a carbon labelled `Et` without a superatom) is written to CTfiles as that element.
 //!
-//! Purely decorative content has no counterpart in these formats and is omitted: callout shapes,
-//! stamps, ring fills, atom badges, radical lobes, and text-box backgrounds. CTfiles additionally
-//! omit arrows and text. Atoms and bonds are renumbered sequentially from 1.
+//! Purely decorative content with no format counterpart is omitted: callout shapes, stamps, atom
+//! badges, radical lobes, and text-box backgrounds. CTfiles additionally omit arrows, ring fills,
+//! and text. Atoms and bonds are renumbered sequentially from 1.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use thiserror::Error;
 
+use crate::chem_ext::{
+    BracketKind, ChemExtOverlay, CoordinationBond, EnhancedStereoGroup, PolymerBracket,
+    PolymerConnectivity, RepeatPattern, ZeroOrderStyle, format_v3000_enhanced_stereo,
+    format_v3000_sgroup_block,
+};
 use crate::ids::{AtomId, BondId, TextBoxId};
 use crate::import::DEFAULT_IMPORT_BOND_LENGTH_PT;
 use crate::scene::{
     BondOrder, BondStereo, DoubleBondOffset, Point2D, SceneAtom, SceneBond, SceneError, SceneGraph,
     SuperatomGroup,
 };
-use crate::scheme::{ArrowKind, RichText, SchemeArrow, TextAlign, TextBox, TextScript};
+use crate::scheme::{ArrowKind, RichText, RingFill, SchemeArrow, TextAlign, TextBox, TextScript};
+
+/// `style_overrides.extra` key storing [`PolymerBracket`] annotations on a [`SceneGraph`].
+pub const EXTRA_POLYMER_BRACKETS_KEY: &str = "polymer_brackets";
+
+/// `style_overrides.extra` key storing [`CoordinationBond`] annotations on a [`SceneGraph`].
+pub const EXTRA_COORDINATION_BONDS_KEY: &str = "coordination_bonds";
+
+/// `style_overrides.extra` key storing [`EnhancedStereoGroup`] annotations on a [`SceneGraph`].
+pub const EXTRA_ENHANCED_STEREO_KEY: &str = "enhanced_stereo";
+
+/// Reads [`PolymerBracket`] annotations attached to `scene.style_overrides.extra` (accepting
+/// either `"polymer_brackets"` or a nested `"chem_ext"` [`ChemExtOverlay`]).
+#[must_use]
+pub fn scene_polymer_brackets(scene: &SceneGraph) -> Vec<PolymerBracket> {
+    if let Some(val) = scene.style_overrides.extra.get(EXTRA_POLYMER_BRACKETS_KEY)
+        && let Ok(brackets) = serde_json::from_value::<Vec<PolymerBracket>>(val.clone())
+    {
+        return brackets;
+    }
+    if let Some(val) = scene.style_overrides.extra.get("chem_ext")
+        && let Ok(overlay) = serde_json::from_value::<ChemExtOverlay>(val.clone())
+    {
+        return overlay.polymer_brackets;
+    }
+    Vec::new()
+}
+
+/// Stores [`PolymerBracket`] annotations in `scene.style_overrides.extra`, or removes the key
+/// when `brackets` is empty.
+pub fn set_scene_polymer_brackets(scene: &mut SceneGraph, brackets: &[PolymerBracket]) {
+    if brackets.is_empty() {
+        scene
+            .style_overrides
+            .extra
+            .remove(EXTRA_POLYMER_BRACKETS_KEY);
+    } else if let Ok(val) = serde_json::to_value(brackets) {
+        scene
+            .style_overrides
+            .extra
+            .insert(EXTRA_POLYMER_BRACKETS_KEY.to_owned(), val);
+    }
+}
+
+/// Reads [`CoordinationBond`] annotations attached to `scene.style_overrides.extra` (accepting
+/// either `"coordination_bonds"` or a nested `"chem_ext"` [`ChemExtOverlay`]).
+#[must_use]
+pub fn scene_coordination_bonds(scene: &SceneGraph) -> Vec<CoordinationBond> {
+    if let Some(val) = scene.style_overrides.extra.get(EXTRA_COORDINATION_BONDS_KEY)
+        && let Ok(bonds) = serde_json::from_value::<Vec<CoordinationBond>>(val.clone())
+    {
+        return bonds;
+    }
+    if let Some(val) = scene.style_overrides.extra.get("chem_ext")
+        && let Ok(overlay) = serde_json::from_value::<ChemExtOverlay>(val.clone())
+    {
+        return overlay.coordination_bonds;
+    }
+    Vec::new()
+}
+
+/// Stores [`CoordinationBond`] annotations in `scene.style_overrides.extra`, or removes the key
+/// when `bonds` is empty.
+pub fn set_scene_coordination_bonds(scene: &mut SceneGraph, bonds: &[CoordinationBond]) {
+    if bonds.is_empty() {
+        scene
+            .style_overrides
+            .extra
+            .remove(EXTRA_COORDINATION_BONDS_KEY);
+    } else if let Ok(val) = serde_json::to_value(bonds) {
+        scene
+            .style_overrides
+            .extra
+            .insert(EXTRA_COORDINATION_BONDS_KEY.to_owned(), val);
+    }
+}
+
+/// Reads [`EnhancedStereoGroup`] annotations attached to `scene.style_overrides.extra` (accepting
+/// either `"enhanced_stereo"` or a nested `"chem_ext"` [`ChemExtOverlay`]).
+#[must_use]
+pub fn scene_enhanced_stereo(scene: &SceneGraph) -> Vec<EnhancedStereoGroup> {
+    if let Some(val) = scene.style_overrides.extra.get(EXTRA_ENHANCED_STEREO_KEY)
+        && let Ok(groups) = serde_json::from_value::<Vec<EnhancedStereoGroup>>(val.clone())
+    {
+        return groups;
+    }
+    if let Some(val) = scene.style_overrides.extra.get("chem_ext")
+        && let Ok(overlay) = serde_json::from_value::<ChemExtOverlay>(val.clone())
+    {
+        return overlay.enhanced_stereo;
+    }
+    Vec::new()
+}
+
+/// Stores [`EnhancedStereoGroup`] annotations in `scene.style_overrides.extra`, or removes the key
+/// when `groups` is empty.
+pub fn set_scene_enhanced_stereo(scene: &mut SceneGraph, groups: &[EnhancedStereoGroup]) {
+    if groups.is_empty() {
+        scene
+            .style_overrides
+            .extra
+            .remove(EXTRA_ENHANCED_STEREO_KEY);
+    } else if let Ok(val) = serde_json::to_value(groups) {
+        scene
+            .style_overrides
+            .extra
+            .insert(EXTRA_ENHANCED_STEREO_KEY.to_owned(), val);
+    }
+}
+
+/// A scene bond annotated with optional coordination/dative or zero-order metadata for export.
+#[derive(Clone, Debug)]
+pub(crate) struct ExportBond {
+    pub bond: SceneBond,
+    pub dative: bool,
+    pub zero_order: Option<ZeroOrderStyle>,
+}
+
+/// Merges `scene.bonds` with `scene_coordination_bonds(scene)` without duplicating pairs.
+///
+/// Any `SceneBond` whose endpoints match a [`CoordinationBond::Dative`] is oriented
+/// `from_atom -> to_metal` and flagged `dative = true`. Standalone coordination bonds that are
+/// not yet in `scene.bonds` are appended so complexes stay connected across all formats.
+pub(crate) fn effective_scene_bonds(scene: &SceneGraph) -> Vec<ExportBond> {
+    let valid_atoms: BTreeSet<AtomId> = scene.atoms.iter().map(|a| a.id).collect();
+    let coord_list = scene_coordination_bonds(scene);
+    let mut coord_by_pair: BTreeMap<(AtomId, AtomId), CoordinationBond> = BTreeMap::new();
+    for cb in &coord_list {
+        let (a, b) = cb.endpoints();
+        if a != b && valid_atoms.contains(&a) && valid_atoms.contains(&b) {
+            coord_by_pair.entry((a.min(b), a.max(b))).or_insert_with(|| cb.clone());
+        }
+    }
+
+    let mut out = Vec::with_capacity(scene.bonds.len() + coord_by_pair.len());
+    let mut emitted_pairs: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
+    let mut max_bid = scene.bonds.iter().map(|b| b.id.0).max().unwrap_or(0);
+
+    for b in &scene.bonds {
+        let pair = (b.begin.min(b.end), b.begin.max(b.end));
+        emitted_pairs.insert(pair);
+        if let Some(cb) = coord_by_pair.get(&pair) {
+            let mut bond = b.clone();
+            match *cb {
+                CoordinationBond::Dative {
+                    from_atom,
+                    to_metal,
+                } => {
+                    bond.begin = from_atom;
+                    bond.end = to_metal;
+                    out.push(ExportBond {
+                        bond,
+                        dative: true,
+                        zero_order: None,
+                    });
+                }
+                CoordinationBond::ZeroOrder { a, b, style } => {
+                    bond.begin = a;
+                    bond.end = b;
+                    out.push(ExportBond {
+                        bond,
+                        dative: false,
+                        zero_order: Some(style),
+                    });
+                }
+            }
+        } else {
+            out.push(ExportBond {
+                bond: b.clone(),
+                dative: false,
+                zero_order: None,
+            });
+        }
+    }
+
+    for cb in coord_list {
+        let (a, b) = cb.endpoints();
+        if a == b || !valid_atoms.contains(&a) || !valid_atoms.contains(&b) {
+            continue;
+        }
+        let pair = (a.min(b), a.max(b));
+        if !emitted_pairs.insert(pair) {
+            continue;
+        }
+        max_bid = max_bid.saturating_add(1);
+        match cb {
+            CoordinationBond::Dative {
+                from_atom,
+                to_metal,
+            } => {
+                out.push(ExportBond {
+                    bond: SceneBond::new(BondId(max_bid), from_atom, to_metal, BondOrder::Single),
+                    dative: true,
+                    zero_order: None,
+                });
+            }
+            CoordinationBond::ZeroOrder { a, b, style } => {
+                let mut bond = SceneBond::new(BondId(max_bid), a, b, BondOrder::Single);
+                bond.stereo = BondStereo::Dashed;
+                out.push(ExportBond {
+                    bond,
+                    dative: false,
+                    zero_order: Some(style),
+                });
+            }
+        }
+    }
+
+    out
+}
 
 /// Nominal carbon-carbon bond length (`Å`) that [`DEFAULT_IMPORT_BOND_LENGTH_PT`] maps to in
 /// exported connection tables.
@@ -318,6 +532,17 @@ impl ColorTable {
         if rgb == [0, 0, 0] {
             return None;
         }
+        self.index_of_rgb(rgb)
+    }
+
+    /// Palette index for any valid `#RGB`, `#RRGGBB`, or `#RRGGBBAA` color, including black
+    /// (index 3) and white (index 2). Used for explicit background / ring-fill colors.
+    pub fn index_of_any(&mut self, hex: &str) -> Option<u16> {
+        let rgb = parse_hex_rgb(hex)?;
+        self.index_of_rgb(rgb)
+    }
+
+    fn index_of_rgb(&mut self, rgb: [u8; 3]) -> Option<u16> {
         let slot = match self.entries.iter().position(|&e| e == rgb) {
             Some(slot) => slot,
             None => {
@@ -329,7 +554,7 @@ impl ColorTable {
     }
 }
 
-fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+pub(crate) fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let digits = hex.trim().strip_prefix('#')?;
     if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -594,9 +819,9 @@ impl CdxmlWriter {
         self.out.push_str("</s>");
     }
 
-    fn text_box(&mut self, tb: &TextBox) {
+    fn text_box(&mut self, tb: &TextBox) -> Option<u32> {
         if tb.content.is_empty() {
-            return;
+            return None;
         }
         let id = self.id();
         let p = xy(self.frame.to_page(tb.pos));
@@ -615,6 +840,7 @@ impl CdxmlWriter {
             self.run(&run.text, tb.font_size_pt, face, run.color.as_deref());
         }
         self.out.push_str("</t>\n");
+        Some(id)
     }
 
     fn node(
@@ -742,24 +968,49 @@ impl CdxmlWriter {
     }
 
     fn bond(&mut self, bond: &SceneBond, id: u32, begin: u32, end: u32) {
+        self.bond_ext(
+            &ExportBond {
+                bond: bond.clone(),
+                dative: false,
+                zero_order: None,
+            },
+            id,
+            begin,
+            end,
+        );
+    }
+
+    fn bond_ext(&mut self, eb: &ExportBond, id: u32, begin: u32, end: u32) {
+        let bond = &eb.bond;
         let _ = write!(self.out, "<b id=\"{id}\" B=\"{begin}\" E=\"{end}\"");
-        match bond.order {
-            BondOrder::Single => {}
-            BondOrder::Double => self.attr("Order", "2"),
-            BondOrder::Triple => self.attr("Order", "3"),
-            BondOrder::Quadruple => self.attr("Order", "4"),
-            BondOrder::Aromatic => self.attr("Order", "1.5"),
-        }
-        let display = match effective_stereo(bond) {
-            BondStereo::None | BondStereo::FrontUndercut => None,
-            BondStereo::SolidWedge => Some("WedgeBegin"),
-            BondStereo::HashedWedge => Some("WedgedHashBegin"),
-            BondStereo::Bold => Some("Bold"),
-            BondStereo::Dashed => Some("Dash"),
-            BondStereo::Wavy => Some("Wavy"),
-        };
-        if let Some(display) = display {
-            self.attr("Display", display);
+        if eb.dative {
+            self.attr("Order", "dative");
+        } else if let Some(style) = eb.zero_order {
+            self.attr("Order", "hydrogen");
+            self.attr(
+                "Display",
+                match style {
+                    ZeroOrderStyle::Dashed => "Dash",
+                    ZeroOrderStyle::Dotted => "Dot",
+                },
+            );
+        } else {
+            match bond.order {
+                BondOrder::Single => {}
+                BondOrder::Double => self.attr("Order", "2"),
+                BondOrder::Triple => self.attr("Order", "3"),
+                BondOrder::Quadruple => self.attr("Order", "4"),
+                BondOrder::Aromatic => self.attr("Order", "1.5"),
+            }
+            match effective_stereo(bond) {
+                BondStereo::None => {}
+                BondStereo::SolidWedge => self.attr("Display", "WedgeBegin"),
+                BondStereo::HashedWedge => self.attr("Display", "WedgedHashBegin"),
+                BondStereo::Bold => self.attr("Display", "Bold"),
+                BondStereo::Dashed => self.attr("Display", "Dash"),
+                BondStereo::Wavy => self.attr("Display", "Wavy"),
+                BondStereo::FrontUndercut => self.attr("bsDisplay", "front_undercut"),
+            }
         }
         match bond.double_bond_offset {
             DoubleBondOffset::Auto => {}
@@ -774,7 +1025,7 @@ impl CdxmlWriter {
         self.out.push_str("/>\n");
     }
 
-    fn arrow(&mut self, arrow: &SchemeArrow) {
+    fn arrow(&mut self, arrow: &SchemeArrow) -> Option<ArrowStepLink> {
         let id = self.id();
         let (tail, head) = (self.frame.to_page(arrow.start), self.frame.to_page(arrow.end));
         let arc = is_curved(arrow.kind)
@@ -811,6 +1062,14 @@ impl CdxmlWriter {
             let minor = Point2D::new(arc.center.x, arc.center.y + arc.radius);
             self.attr("MajorAxisEnd3D", &format!("{} 0", xy(major)));
             self.attr("MinorAxisEnd3D", &format!("{} 0", xy(minor)));
+            if arrow.kind == ArrowKind::CurvedByproduct {
+                self.attr("bsKind", "curved_byproduct");
+            }
+            if let Some((along, right)) = arrow.control.and_then(|_| chord_frame(arrow)) {
+                self.attr("bsControl", &format!("{} {}", num(along), num(right)));
+            } else {
+                self.attr("bsControl", "auto");
+            }
         } else {
             // Line graphics store the head first and the tail second in `BoundingBox`.
             let _ = write!(
@@ -831,28 +1090,241 @@ impl CdxmlWriter {
                 },
             );
             self.attr("HeadSize", "1000");
+            if let Some((along, right)) = arrow.control.and_then(|_| chord_frame(arrow)) {
+                self.attr("bsControl", &format!("{} {}", num(along), num(right)));
+            }
         }
         if let Some(width) = arrow.width_pt {
             self.attr("LineWidth", &num(width));
         }
+        if let Some(ref fill) = arrow.fill_hex {
+            self.attr("bsFillHex", fill);
+        }
+        if arrow.above_offset_pt != 0.0 {
+            self.attr("bsAboveOffset", &num(arrow.above_offset_pt));
+        }
+        if arrow.below_offset_pt != 0.0 {
+            self.attr("bsBelowOffset", &num(arrow.below_offset_pt));
+        }
         self.color(arrow.color.as_deref());
         self.out.push_str("/>\n");
-        for (_, label) in arrow_label_boxes(arrow) {
-            self.text_box(&label);
+
+        let mut above_ids = Vec::new();
+        let mut below_ids = Vec::new();
+        for (side, label) in arrow_label_boxes(arrow) {
+            if let Some(tid) = self.text_box(&label) {
+                match side {
+                    LabelSide::Above => above_ids.push(tid),
+                    LabelSide::Below => below_ids.push(tid),
+                }
+            }
+        }
+        if above_ids.is_empty() && below_ids.is_empty() {
+            None
+        } else {
+            Some(ArrowStepLink {
+                arrow_id: id,
+                above_ids,
+                below_ids,
+            })
         }
     }
+
+    fn reaction_scheme(&mut self, links: &[ArrowStepLink]) {
+        if links.is_empty() {
+            return;
+        }
+        let scheme_id = self.id();
+        let _ = writeln!(self.out, "<scheme id=\"{scheme_id}\">");
+        for link in links {
+            let step_id = self.id();
+            let _ = write!(self.out, "<step id=\"{step_id}\"");
+            self.attr("ReactionStepArrows", &link.arrow_id.to_string());
+            if !link.above_ids.is_empty() {
+                self.id_list("ReactionStepObjectsAboveArrow", link.above_ids.iter().copied());
+            }
+            if !link.below_ids.is_empty() {
+                self.id_list("ReactionStepObjectsBelowArrow", link.below_ids.iter().copied());
+            }
+            self.out.push_str("/>\n");
+        }
+        self.out.push_str("</scheme>\n");
+    }
+
+    fn polymer_bracket(
+        &mut self,
+        scene: &SceneGraph,
+        bracket: &PolymerBracket,
+        atom_xml_ids: &BTreeMap<AtomId, u32>,
+        bond_xml_ids: &BTreeMap<BondId, u32>,
+    ) {
+        let enclosed_ids: Vec<u32> = bracket
+            .atom_ids
+            .iter()
+            .filter_map(|aid| atom_xml_ids.get(aid).copied())
+            .collect();
+        if enclosed_ids.is_empty() {
+            return;
+        }
+        let inside_set: BTreeSet<AtomId> = bracket.atom_ids.iter().copied().collect();
+
+        // Compute bracket graphic bounding box in page coordinates around enclosed atoms.
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &aid in &bracket.atom_ids {
+            if let Some(atom) = scene.atom(aid) {
+                let p = self.frame.to_page(atom.position);
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+        }
+        if !min_x.is_finite() {
+            (min_x, min_y, max_x, max_y) = (0.0, 0.0, 14.4, 14.4);
+        }
+        let pad = 4.0;
+        let gfx_id = self.id();
+        let _ = write!(self.out, "<graphic id=\"{gfx_id}\"");
+        self.attr(
+            "BoundingBox",
+            &format!(
+                "{} {} {} {}",
+                num(min_x - pad),
+                num(min_y - pad),
+                num(max_x + pad),
+                num(max_y + pad)
+            ),
+        );
+        self.attr("GraphicType", "Bracket");
+        self.attr(
+            "BracketType",
+            match bracket.kind {
+                BracketKind::Square => "SquarePair",
+                BracketKind::Curly => "CurlyPair",
+                BracketKind::Round => "RoundPair",
+            },
+        );
+        self.out.push_str("/>\n");
+
+        let bg_id = self.id();
+        let _ = write!(self.out, "<bracketedgroup id=\"{bg_id}\"");
+        self.attr(
+            "BracketUsage",
+            match bracket.repeat_pattern {
+                RepeatPattern::Sru | RepeatPattern::HeadToTail | RepeatPattern::HeadToHead => "SRU",
+                RepeatPattern::Random => "CopolymerRandom",
+                RepeatPattern::Alternating => "CopolymerAlternating",
+                RepeatPattern::Block => "CopolymerBlock",
+                RepeatPattern::Markush => "Generic",
+            },
+        );
+        self.attr(
+            "PolymerRepeatPattern",
+            match bracket.connectivity {
+                PolymerConnectivity::HeadToTail => "HeadToTail",
+                PolymerConnectivity::HeadToHead => "HeadToHead",
+                PolymerConnectivity::EitherUnknown => "EitherUnknown",
+            },
+        );
+        if !bracket.repeat_label.is_empty() {
+            self.attr("SRULabel", &bracket.repeat_label);
+        }
+        if let Some(hint) = bracket.repeat_count_hint
+            && hint.is_finite()
+            && hint >= 0.0
+        {
+            self.attr("RepeatCount", &num(hint));
+        }
+        self.id_list("BracketedObjectIDs", enclosed_ids.into_iter());
+        if !bracket.id.is_empty() {
+            self.attr("bsBracketId", &bracket.id);
+        }
+        let pat_str = match bracket.repeat_pattern {
+            RepeatPattern::Sru => "sru",
+            RepeatPattern::HeadToTail => "head_to_tail",
+            RepeatPattern::HeadToHead => "head_to_head",
+            RepeatPattern::Random => "random",
+            RepeatPattern::Alternating => "alternating",
+            RepeatPattern::Block => "block",
+            RepeatPattern::Markush => "markush",
+        };
+        if bracket.repeat_pattern != RepeatPattern::Sru {
+            self.attr("bsRepeatPattern", pat_str);
+        }
+        if let Some(ref sup) = bracket.superscript_label
+            && !sup.is_empty()
+        {
+            self.attr("bsSuperscript", sup);
+        }
+        self.out.push_str(">\n");
+
+        let att_id = self.id();
+        let _ = write!(
+            self.out,
+            "<bracketattachment id=\"{att_id}\" GraphicID=\"{gfx_id}\">"
+        );
+        for &bid in &bracket.crossed_bond_ids {
+            let Some(&bond_xml_id) = bond_xml_ids.get(&bid) else {
+                continue;
+            };
+            let cb_id = self.id();
+            let _ = write!(self.out, "<crossingbond id=\"{cb_id}\" BondID=\"{bond_xml_id}\"");
+            if let Some(bond) = scene.bond(bid) {
+                let inner_atom = if inside_set.contains(&bond.begin) {
+                    Some(bond.begin)
+                } else if inside_set.contains(&bond.end) {
+                    Some(bond.end)
+                } else {
+                    None
+                };
+                if let Some(inner) = inner_atom.and_then(|aid| atom_xml_ids.get(&aid)) {
+                    let _ = write!(self.out, " InnerAtomID=\"{inner}\"");
+                }
+            }
+            self.out.push_str("/>");
+        }
+        self.out.push_str("</bracketattachment>\n</bracketedgroup>\n");
+    }
+
+    fn ring_fill(&mut self, rf: &RingFill, atom_xml_ids: &BTreeMap<AtomId, u32>) {
+        let basis: Vec<u32> = rf
+            .atom_ids
+            .iter()
+            .filter_map(|aid| atom_xml_ids.get(aid).copied())
+            .collect();
+        if basis.len() < 3 {
+            return;
+        }
+        let Some(bg_idx) = self.colors.index_of_any(&rf.fill_hex) else {
+            return;
+        };
+        let id = self.id();
+        let _ = write!(self.out, "<coloredmoleculararea id=\"{id}\"");
+        self.attr("bgcolor", &bg_idx.to_string());
+        self.id_list("BasisObjects", basis.into_iter());
+        self.attr("bsOpacity", &num(f64::from(rf.opacity)));
+        self.out.push_str("/>\n");
+    }
+}
+
+struct ArrowStepLink {
+    arrow_id: u32,
+    above_ids: Vec<u32>,
+    below_ids: Vec<u32>,
 }
 
 /// Exports a scene as a standards-compliant `CDXML` document that
 /// [`import_cdxml`](crate::import::import_cdxml) reads back.
 ///
-/// Each connected molecule becomes one `<fragment>`. The drawing is translated onto a page with a
-/// blank margin, so absolute scene offsets are not preserved (the importer recenters on the
-/// origin). Arrow condition labels are written as free-standing text beside the arrow.
-///
-/// The importer reads only part of what is written: it ignores colors, CIP labels, double-bond
-/// placement, and arrow curvature, width, and block style. Use
-/// [`export_cdx`](crate::cdx::export_cdx) when the drawing has to come back unchanged.
+/// Each connected molecule becomes one `<fragment>`. Per-atom/per-bond/text colors (`<colortable>`
+/// and `color`), CIP labels, double-bond offsets, extended bond styles (`Wavy`, `Dative`,
+/// `FrontUndercut`, `Bold`, `Wedged`, `Hashed`), curved arrows with geometry and head styles,
+/// arrow conditions (`<scheme><step>`), polymer/Markush brackets (`<bracketedgroup>` and
+/// `<graphic GraphicType="Bracket">`), and ring fill highlights (`<coloredmoleculararea>`) are
+/// preserved across round trips.
 ///
 /// # Errors
 /// Returns [`ExportError`] when the scene is invalid or contains chemistry that `CDXML` output
@@ -870,10 +1342,14 @@ pub fn export_cdxml(scene: &SceneGraph) -> Result<String, ExportError> {
     let (width, height) = (num(w.frame.width), num(w.frame.height));
     let _ = writeln!(w.out, "<page id=\"{page}\" BoundingBox=\"0 0 {width} {height}\">");
 
+    let export_bonds = effective_scene_bonds(scene);
+    let plain_bonds: Vec<SceneBond> = export_bonds.iter().map(|eb| eb.bond.clone()).collect();
     let superatoms = superatoms_by_atom(scene);
-    let first_bond = w.reserve_ids(scene.bonds.len());
-    let outer = outer_bonds_by_atom(&scene.bonds, first_bond);
-    for component in connected_components(&scene.atoms, &scene.bonds) {
+    let first_bond = w.reserve_ids(export_bonds.len());
+    let outer = outer_bonds_by_atom(&plain_bonds, first_bond);
+    let mut all_atom_ids: BTreeMap<AtomId, u32> = BTreeMap::new();
+    let mut all_bond_ids: BTreeMap<BondId, u32> = BTreeMap::new();
+    for component in connected_components(&scene.atoms, &plain_bonds) {
         let id = w.id();
         let _ = writeln!(w.out, "<fragment id=\"{id}\">");
         let mut ids = BTreeMap::new();
@@ -881,19 +1357,33 @@ pub fn export_cdxml(scene: &SceneGraph) -> Result<String, ExportError> {
             let atom = &scene.atoms[i];
             let bonds = outer.get(&atom.id).map_or(&[][..], Vec::as_slice);
             let sup = superatoms.get(&atom.id).map(|&sup| (sup, bonds));
-            ids.insert(atom.id, w.node(atom, atom.position, !bonds.is_empty(), sup));
+            let xml_id = w.node(atom, atom.position, !bonds.is_empty(), sup);
+            ids.insert(atom.id, xml_id);
+            all_atom_ids.insert(atom.id, xml_id);
         }
         for &i in &component.bonds {
-            let bond = &scene.bonds[i];
-            w.bond(bond, first_bond + i as u32, ids[&bond.begin], ids[&bond.end]);
+            let eb = &export_bonds[i];
+            let bond_xml_id = first_bond + i as u32;
+            w.bond_ext(eb, bond_xml_id, ids[&eb.bond.begin], ids[&eb.bond.end]);
+            all_bond_ids.insert(eb.bond.id, bond_xml_id);
         }
         w.out.push_str("</fragment>\n");
     }
+    let mut step_links = Vec::new();
     for arrow in &scene.arrows {
-        w.arrow(arrow);
+        if let Some(link) = w.arrow(arrow) {
+            step_links.push(link);
+        }
     }
     for tb in &scene.text_boxes {
-        w.text_box(tb);
+        let _ = w.text_box(tb);
+    }
+    w.reaction_scheme(&step_links);
+    for bracket in &scene_polymer_brackets(scene) {
+        w.polymer_bracket(scene, bracket, &all_atom_ids, &all_bond_ids);
+    }
+    for rf in &scene.ring_fills {
+        w.ring_fill(rf, &all_atom_ids);
     }
     w.out.push_str("</page>\n");
 
@@ -1014,6 +1504,10 @@ struct CtAtom {
 
 /// CTfile bond type for aromatic bonds.
 const CT_AROMATIC: u8 = 4;
+/// CTfile V3000 bond type for coordination / dative bonds.
+const CT_DATIVE: u8 = 9;
+/// CTfile V3000 bond type for hydrogen / zero-order bonds.
+const CT_ZERO_ORDER: u8 = 10;
 /// Largest aromatic system (atoms) and search effort spent on localizing its bonds.
 const MAX_LOCALIZED_ATOMS: usize = 512;
 const MAX_LOCALIZE_STEPS: usize = 4_000;
@@ -1085,27 +1579,41 @@ fn pair_up(
     false
 }
 
-/// Connection table with superatoms expanded and every value range-checked.
+/// Connection table with superatoms expanded, coordination bonds merged, V3000 S-groups and
+/// enhanced stereochemistry collections formatted, and every value range-checked.
 struct Ctab {
     atoms: Vec<CtAtom>,
     bonds: Vec<CtBond>,
+    sgroup_count: usize,
+    sgroup_block: String,
+    collection_block: String,
 }
 
 impl Ctab {
     fn build(scene: &SceneGraph) -> Result<Self, ExportError> {
         check_exportable(scene)?;
         let superatoms = superatoms_by_atom(scene);
-        let bonded = bonded_atoms(&scene.bonds);
+        let export_bonds = effective_scene_bonds(scene);
+        let plain_bonds: Vec<SceneBond> = export_bonds.iter().map(|eb| eb.bond.clone()).collect();
+        let bonded = bonded_atoms(&plain_bonds);
         let mut table = Self {
             atoms: Vec::with_capacity(scene.atoms.len()),
-            bonds: Vec::with_capacity(scene.bonds.len()),
+            bonds: Vec::with_capacity(export_bonds.len()),
+            sgroup_count: 0,
+            sgroup_block: String::new(),
+            collection_block: String::new(),
         };
         let mut index: BTreeMap<AtomId, usize> = BTreeMap::new();
+        // Maps each SceneAtom ID to all 0-based Ctab atom slots it expands into (1 slot for normal
+        // atoms, all internal subgraph atom slots for expanded superatoms).
+        let mut expanded_slots: BTreeMap<AtomId, Vec<usize>> = BTreeMap::new();
         let mut internal_bonds: Vec<(BTreeMap<AtomId, usize>, &[SceneBond])> = Vec::new();
 
         for atom in &scene.atoms {
             let Some(sup) = superatoms.get(&atom.id) else {
-                index.insert(atom.id, table.atoms.len());
+                let slot = table.atoms.len();
+                index.insert(atom.id, slot);
+                expanded_slots.insert(atom.id, vec![slot]);
                 table.push_atom(
                     atom,
                     atom.position,
@@ -1122,11 +1630,13 @@ impl Ctab {
             let internal_is_neutral = sub.atoms.iter().all(|a| a.formal_charge == 0);
             let internal_is_closed_shell = sub.atoms.iter().all(|a| a.radical_electrons == 0);
             let mut local = BTreeMap::new();
+            let mut sup_slots = Vec::with_capacity(sub.atoms.len());
             for inner in &sub.atoms {
                 let mut charge = inner.formal_charge;
                 let mut radical = inner.radical_electrons;
+                let slot = table.atoms.len();
                 if inner.id == sub.internal_attachment_atom {
-                    index.insert(atom.id, table.atoms.len());
+                    index.insert(atom.id, slot);
                     if internal_is_neutral {
                         charge = atom.formal_charge;
                     }
@@ -1134,7 +1644,8 @@ impl Ctab {
                         radical = atom.radical_electrons;
                     }
                 }
-                local.insert(inner.id, table.atoms.len());
+                local.insert(inner.id, slot);
+                sup_slots.push(slot);
                 let position = internal_position(sup, atom.position, inner);
                 table.push_atom(
                     inner,
@@ -1143,11 +1654,15 @@ impl Ctab {
                     sub_bonded.contains(&inner.id),
                 )?;
             }
+            expanded_slots.insert(atom.id, sup_slots);
             internal_bonds.push((local, &sub.bonds));
         }
 
-        for bond in &scene.bonds {
-            table.push_bond(bond, &index)?;
+        let mut bond_index: BTreeMap<BondId, usize> = BTreeMap::new();
+        for eb in &export_bonds {
+            let slot = table.bonds.len();
+            table.push_export_bond(eb, &index)?;
+            bond_index.insert(eb.bond.id, slot);
         }
         for (local, bonds) in &internal_bonds {
             for bond in *bonds {
@@ -1155,6 +1670,68 @@ impl Ctab {
             }
         }
         table.localize_aromatic_nh();
+
+        let brackets = scene_polymer_brackets(scene);
+        if !brackets.is_empty() {
+            let mut remapped_brackets = Vec::with_capacity(brackets.len());
+            for bracket in &brackets {
+                let mut mapped_atoms = Vec::new();
+                let mut seen_atoms = BTreeSet::new();
+                for &aid in &bracket.atom_ids {
+                    let Some(slots) = expanded_slots.get(&aid) else {
+                        return Err(ExportError::UnsupportedFeature(
+                            "polymer bracket referencing an atom or bond absent from the scene",
+                        ));
+                    };
+                    for &slot in slots {
+                        let v3000_atom = AtomId((slot + 1) as u64);
+                        if seen_atoms.insert(v3000_atom) {
+                            mapped_atoms.push(v3000_atom);
+                        }
+                    }
+                }
+                let mut mapped_bonds = Vec::with_capacity(bracket.crossed_bond_ids.len());
+                for &bid in &bracket.crossed_bond_ids {
+                    let Some(&slot) = bond_index.get(&bid) else {
+                        return Err(ExportError::UnsupportedFeature(
+                            "polymer bracket referencing an atom or bond absent from the scene",
+                        ));
+                    };
+                    mapped_bonds.push(BondId((slot + 1) as u64));
+                }
+                let mut mapped = bracket.clone();
+                mapped.atom_ids = mapped_atoms;
+                mapped.crossed_bond_ids = mapped_bonds;
+                remapped_brackets.push(mapped);
+            }
+            table.sgroup_count = remapped_brackets.len();
+            table.sgroup_block = format_v3000_sgroup_block(&remapped_brackets);
+        }
+
+        let enhanced_stereo = scene_enhanced_stereo(scene);
+        if !enhanced_stereo.is_empty() {
+            let mut remapped_groups = Vec::with_capacity(enhanced_stereo.len());
+            for group in &enhanced_stereo {
+                let mut mapped_atoms = Vec::with_capacity(group.atom_ids.len());
+                for &aid in &group.atom_ids {
+                    let Some(&slot) = index.get(&aid) else {
+                        return Err(ExportError::UnsupportedFeature(
+                            "enhanced stereochemistry group referencing an atom absent from the scene",
+                        ));
+                    };
+                    mapped_atoms.push(AtomId((slot + 1) as u64));
+                }
+                remapped_groups.push(EnhancedStereoGroup {
+                    kind: group.kind,
+                    atom_ids: mapped_atoms,
+                });
+            }
+            table.collection_block =
+                format_v3000_enhanced_stereo(&remapped_groups).map_err(|_| {
+                    ExportError::UnsupportedFeature("invalid enhanced stereochemistry group")
+                })?;
+        }
+
         Ok(table)
     }
 
@@ -1172,9 +1749,12 @@ impl Ctab {
         let mut degree = vec![0i32; self.atoms.len() + 1];
         let mut extra_order = vec![0i32; self.atoms.len() + 1];
         for bond in &self.bonds {
+            if bond.order == CT_ZERO_ORDER {
+                continue;
+            }
             for atom in [bond.begin, bond.end] {
                 degree[atom] += 1;
-                if bond.order != CT_AROMATIC {
+                if (1..=3).contains(&bond.order) {
                     extra_order[atom] += i32::from(bond.order) - 1;
                 }
             }
@@ -1272,6 +1852,32 @@ impl Ctab {
         Ok(())
     }
 
+    fn push_export_bond(
+        &mut self,
+        eb: &ExportBond,
+        index: &BTreeMap<AtomId, usize>,
+    ) -> Result<(), ExportError> {
+        if eb.dative {
+            self.bonds.push(CtBond {
+                begin: index[&eb.bond.begin] + 1,
+                end: index[&eb.bond.end] + 1,
+                order: CT_DATIVE,
+                stereo: BondStereo::None,
+            });
+            return Ok(());
+        }
+        if eb.zero_order.is_some() {
+            self.bonds.push(CtBond {
+                begin: index[&eb.bond.begin] + 1,
+                end: index[&eb.bond.end] + 1,
+                order: CT_ZERO_ORDER,
+                stereo: BondStereo::None,
+            });
+            return Ok(());
+        }
+        self.push_bond(&eb.bond, index)
+    }
+
     fn push_bond(
         &mut self,
         bond: &SceneBond,
@@ -1302,6 +1908,16 @@ impl Ctab {
         self.atoms.len() <= MAX_V2000_COUNT && self.bonds.len() <= MAX_V2000_COUNT
     }
 
+    fn prefers_v2000_in_sdf(&self) -> bool {
+        self.fits_v2000()
+            && self.sgroup_count == 0
+            && self.collection_block.is_empty()
+            && !self
+                .bonds
+                .iter()
+                .any(|b| matches!(b.order, CT_DATIVE | CT_ZERO_ORDER))
+    }
+
     fn write_v2000(&self, out: &mut String, title: &str) -> Result<(), ExportError> {
         if !self.fits_v2000() {
             return Err(ExportError::TooLargeForV2000 {
@@ -1327,7 +1943,12 @@ impl Ctab {
             );
         }
         for bond in &self.bonds {
-            let stereo = match (bond.order, bond.stereo) {
+            // V2000 only defines bond types 1..8; coordination/zero-order bonds degrade to single.
+            let v2000_order = match bond.order {
+                CT_DATIVE | CT_ZERO_ORDER => 1,
+                other => other,
+            };
+            let stereo = match (v2000_order, bond.stereo) {
                 (1, BondStereo::SolidWedge) => 1,
                 (1, BondStereo::Wavy) => 4,
                 (1, BondStereo::HashedWedge) => 6,
@@ -1337,7 +1958,7 @@ impl Ctab {
             let _ = writeln!(
                 out,
                 "{:>3}{:>3}{:>3}{:>3}  0  0  0",
-                bond.begin, bond.end, bond.order, stereo
+                bond.begin, bond.end, v2000_order, stereo
             );
         }
         self.write_property_lines(out, "CHG", |a| i32::from(a.charge));
@@ -1369,7 +1990,13 @@ impl Ctab {
         write_ctfile_header(out, title);
         out.push_str("  0  0  0     0  0            999 V3000\n");
         out.push_str("M  V30 BEGIN CTAB\n");
-        let _ = writeln!(out, "M  V30 COUNTS {} {} 0 0 0", self.atoms.len(), self.bonds.len());
+        let _ = writeln!(
+            out,
+            "M  V30 COUNTS {} {} {} 0 0",
+            self.atoms.len(),
+            self.bonds.len(),
+            self.sgroup_count
+        );
         out.push_str("M  V30 BEGIN ATOM\n");
         for (i, atom) in self.atoms.iter().enumerate() {
             let _ = write!(
@@ -1412,6 +2039,12 @@ impl Ctab {
                 out.push('\n');
             }
             out.push_str("M  V30 END BOND\n");
+        }
+        if !self.sgroup_block.is_empty() {
+            out.push_str(&self.sgroup_block);
+        }
+        if !self.collection_block.is_empty() {
+            out.push_str(&self.collection_block);
         }
         out.push_str("M  V30 END CTAB\nM  END\n");
     }
@@ -1487,7 +2120,7 @@ pub fn export_sdf(records: &[SdfRecord<'_>]) -> Result<String, ExportError> {
         }
 
         let table = Ctab::build(scene)?;
-        if table.fits_v2000() {
+        if table.prefers_v2000_in_sdf() {
             table.write_v2000(&mut out, &title)?;
         } else {
             table.write_v3000(&mut out, &title);

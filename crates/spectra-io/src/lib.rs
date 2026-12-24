@@ -19,11 +19,17 @@
 extern crate bondsmith_memfs as std;
 
 pub mod bruker;
+pub mod bruker2d;
 pub mod csv_spectrum;
 pub mod dsp_table;
 pub mod error;
 pub mod jcamp;
+pub mod jeol_jdf;
+pub mod magritek;
+pub mod mzml;
+pub mod nmrpipe2d;
 pub mod varian;
+pub mod varian2d;
 
 pub use bruker::{
     AcquisitionParams, Bruker1D, BrukerReadOptions, ByteOrder, GroupDelaySource,

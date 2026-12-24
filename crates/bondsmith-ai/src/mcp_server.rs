@@ -17,9 +17,10 @@ use crate::config::{
 use crate::error::AiError;
 use crate::nmr_assist::{LiveNmrSnapshot, fulmer_solvents_json};
 use crate::tools::{
-    ToolContext, ToolEngine, fetch_live_nmr, fetch_live_scene, fetch_live_selection,
-    fetch_live_study, format_atom_topology_table, parse_live_study_warnings,
-    resolve_live_bridge_info,
+    ToolContext, ToolEngine, fetch_live_compounds, fetch_live_nmr, fetch_live_scene,
+    fetch_live_selection, fetch_live_spectra_summary, fetch_live_study,
+    format_atom_topology_table, parse_live_study_warnings, resolve_live_bridge_info,
+    switch_live_compound,
 };
 
 /// Supported MCP protocol revisions (newest preferred).
@@ -59,6 +60,7 @@ impl McpServer {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(5))
             .redirect(Policy::none())
+            .no_proxy()
             .build()
             .expect("blocking reqwest client");
         Self {
@@ -109,6 +111,29 @@ impl McpServer {
     pub fn fetch_live_nmr(&mut self) -> Option<LiveNmrSnapshot> {
         let bridge = resolve_live_bridge_info(&mut self.ctx)?;
         fetch_live_nmr(&bridge)
+    }
+
+    /// Study-level Live Bridge: lists compounds from `GET /api/study/compounds` (or `/api/study`).
+    #[must_use]
+    pub fn fetch_live_compounds(&mut self) -> Option<Vec<Value>> {
+        let bridge = resolve_live_bridge_info(&mut self.ctx)?;
+        fetch_live_compounds(&bridge)
+    }
+
+    /// Study-level Live Bridge: switches the active compound via `POST /api/study/active-compound`.
+    pub fn switch_live_compound(&mut self, compound_id: &str) -> Result<Value, AiError> {
+        let bridge = resolve_live_bridge_info(&mut self.ctx).ok_or_else(|| {
+            AiError::Config("no live BondSmith desktop bridge is currently connected".to_owned())
+        })?;
+        switch_live_compound(&bridge, compound_id)
+    }
+
+    /// Study-level Live Bridge: queries the multi-spectrum summary via `GET /api/study/spectra`
+    /// (falling back to summarizing `GET /api/study` on older desktop bridge servers).
+    #[must_use]
+    pub fn fetch_live_spectra_summary(&mut self) -> Option<Value> {
+        let bridge = resolve_live_bridge_info(&mut self.ctx)?;
+        fetch_live_spectra_summary(&bridge)
     }
 
     /// Runs the newline-delimited JSON-RPC 2.0 loop over `reader` and `writer` until EOF,
@@ -479,7 +504,7 @@ impl McpServer {
                     "name": "bondsmith-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "BondSmith local chemistry & 1D NMR MCP server (16 deterministic offline tools). Use tools for RDKit/InChI molecular properties, offline name/CAS resolution (`resolve_name_or_cas`), scientific structure validation (`validate_structure`), medicinal chemistry descriptors & ESI isotope patterns (`compute_medchem_descriptors`), reaction stoichiometry (`calculate_stoichiometry`), publication reaction schemes & chemical interchange exports (SVG/PDF/PNG/CDX/CDXML/MOL/SDF/XYZ), pure-Rust Bruker 1D NMR processing, offline 1H/13C NMR shift prediction (`predict_nmr_shifts`), Hungarian NMR auto-assignment (`auto_assign_nmr`), heuristic shift-window checks, and Experimental Section HRMS drafting."
+                "instructions": "BondSmith local chemistry & 1D/2D NMR MCP server (23 deterministic offline tools). Use tools for RDKit/InChI molecular properties, offline name/CAS resolution (`resolve_name_or_cas`), scientific structure validation (`validate_structure`), medicinal chemistry descriptors & ESI isotope patterns (`compute_medchem_descriptors`), reaction stoichiometry (`calculate_stoichiometry`), publication reaction schemes & chemical/LaTeX/FAIR exports (SVG/PDF/PNG/CDX/CDXML/MOL/SDF/XYZ/chemfig/TikZ/NMReData v2.0), pure-Rust Bruker 1D & Bruker/Varian/NMRPipe 2D NMR processing (`process_2d_nmr`), line-shape deconvolution (`deconvolve_nmr_region`), Fulmer (2010) trace impurity detection (`detect_nmr_impurities`), quantitative NMR purity (`compute_qnmr_purity`), offline 1H/13C NMR shift prediction (`predict_nmr_shifts`), Hungarian NMR auto-assignment (`auto_assign_nmr`), multimodal CASE regioisomer ranking (`rank_regioisomers_case`), multi-compound Supporting Information PDF/DOCX/NMReData compilation (`compile_supporting_info`), and peptide/oligonucleotide/HELM biopolymer building (`build_biopolymer_helm`)."
             }),
         )
     }

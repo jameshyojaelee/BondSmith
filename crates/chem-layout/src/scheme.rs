@@ -1547,6 +1547,48 @@ pub(crate) fn layout_ring_fill(
     }
 }
 
+/// Computes the unclipped `(ext, end, rail_offsets)` geometry of a Markush ring-crossing bond
+/// in display space (`pt`, y-down) so both layout and label collision scoring share identical rails.
+pub(crate) fn ring_crossing_bond_geometry(
+    rcb: &RingCrossingBond,
+    atom_pos: &BTreeMap<AtomId, Vec2>,
+    dbl_sep: f64,
+) -> Option<(Vec2, Vec2, Vec<Vec2>)> {
+    let &ext = atom_pos.get(&rcb.external_atom)?;
+    let ring: Vec<Vec2> = rcb
+        .ring_atom_ids
+        .iter()
+        .filter_map(|id| atom_pos.get(id).copied())
+        .collect();
+    if ring.len() < 3 {
+        return None;
+    }
+    let (ordered, centroid) = ordered_ring(&ring);
+    let mut t_edge = 0.0_f64;
+    for i in 0..ordered.len() {
+        let a = ordered[i];
+        let b = ordered[(i + 1) % ordered.len()];
+        if let Some((t, _)) = crate::geom::segment_intersection(ext, centroid, a, b) {
+            t_edge = t_edge.max(t);
+        }
+    }
+    let edge_pt = ext.lerp(centroid, t_edge);
+    let end = edge_pt.lerp(centroid, 0.4);
+    let dir = end.sub(ext);
+    if dir.length() < 0.5 {
+        return None;
+    }
+    let n = dir.normalized().left_normal();
+    let offsets: &[f64] = match rcb.order {
+        BondOrder::Double | BondOrder::Aromatic => &[-0.5, 0.5],
+        BondOrder::Triple => &[-1.0, 0.0, 1.0],
+        BondOrder::Quadruple => &[-1.5, -0.5, 0.5, 1.5],
+        BondOrder::Single => &[0.0],
+    };
+    let rail_offsets = offsets.iter().map(|&o| n.scale(o * dbl_sep)).collect();
+    Some((ext, end, rail_offsets))
+}
+
 /// Lays out one Markush ring-crossing bond from `external_atom` into the ring interior.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_ring_crossing_bond(
@@ -1559,50 +1601,21 @@ pub(crate) fn layout_ring_crossing_bond(
     dbl_sep: f64,
     mol_group: Option<&mut SemanticGroup>,
 ) {
-    let Some(&ext) = atom_pos.get(&rcb.external_atom) else {
+    let Some((ext, end, rail_offsets)) = ring_crossing_bond_geometry(rcb, atom_pos, dbl_sep) else {
         return;
     };
-    let ring: Vec<Vec2> = rcb
-        .ring_atom_ids
-        .iter()
-        .filter_map(|id| atom_pos.get(id).copied())
-        .collect();
-    if ring.len() < 3 {
-        return;
-    }
-    let (ordered, centroid) = ordered_ring(&ring);
-    // Find where the ext -> centroid ray enters the ring polygon.
-    let mut t_edge = 0.0_f64;
-    for i in 0..ordered.len() {
-        let a = ordered[i];
-        let b = ordered[(i + 1) % ordered.len()];
-        if let Some((t, _)) = crate::geom::segment_intersection(ext, centroid, a, b) {
-            t_edge = t_edge.max(t);
-        }
-    }
-    let edge_pt = ext.lerp(centroid, t_edge);
-    let end = edge_pt.lerp(centroid, 0.4);
     let mut start = ext;
     if let Some(mbox) = label_margin_boxes.get(&rcb.external_atom)
         && let Some((_, exit_t)) = mbox.segment_overlap(ext, end)
     {
         start = ext.lerp(end, exit_t);
     }
-    let dir = end.sub(start);
-    if dir.length() < 0.5 {
+    if end.sub(start).length() < 0.5 {
         return;
     }
     let color = hex_or(rcb.color.as_deref(), INK);
-    let n = dir.normalized().left_normal();
-    let offsets: &[f64] = match rcb.order {
-        BondOrder::Double | BondOrder::Aromatic => &[-0.5, 0.5],
-        BondOrder::Triple => &[-1.0, 0.0, 1.0],
-        BondOrder::Quadruple => &[-1.5, -0.5, 0.5, 1.5],
-        BondOrder::Single => &[0.0],
-    };
     let lines_start = out.lines.len();
-    for &o in offsets {
-        let off = n.scale(o * dbl_sep);
+    for off in rail_offsets {
         out.seg(
             Layer::Front,
             start.add(off),

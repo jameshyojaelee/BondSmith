@@ -3,7 +3,7 @@
   "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "BondSmith Desktop — 120Hz Tauri v2 Chemical Drawing & 1D NMR Spectroscopy UI",
+  "description": "BondSmith Desktop - 120Hz Tauri v2 Chemical Drawing & 1D NMR Spectroscopy UI",
   "license": "MIT",
   "scripts": {
     "dev": "vite",
@@ -16,7 +16,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/api": "~2.11.0",
     "rbush": "^4.0.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

@@ -27,10 +27,36 @@
     });
   };
 
-  // ---- Wire constants (mirror src/ipc/wire.ts) -----------------------------
+  // ---- Wire constants (mirror src/ipc/wire.ts & Spectra2DCanvas.tsx) -------
   const BSDS_MAGIC = 0x42534453, BSDS_VERSION = 2, BSDS_HEADER_BYTES = 48;
   const NMR1_MAGIC = 0x4e4d5231, NMR1_VERSION = 1, NMR1_HEADER_BYTES = 32;
   const NMR1_FLAG_BASELINE_APPLIED = 1, NMR1_FLAG_AUTO_PHASED = 2, NMR1_FLAG_SOLVENT_REFERENCED = 4;
+  const NMR2_VERSION = 1, NMR2_HEADER_BYTES = 32, NMR2_LEVEL_DESCRIPTOR_BYTES = 12, NMR2_SEGMENT_BYTES = 16;
+  const NMR2_FLAG_HAS_NEGATIVE = 1;
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const slice = bytes.subarray(i, i + chunkSize);
+      let part = '';
+      for (let j = 0; j < slice.length; j++) {
+        part += String.fromCharCode(slice[j]);
+      }
+      binary += part;
+    }
+    return btoa(binary);
+  }
+
+  function escapeXml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
 
   function hexToRgba(hex, alpha = 255) {
     if (!hex || typeof hex !== 'string') return 0x000000ff;
@@ -182,6 +208,26 @@
     nextMultipletNum: 1,
     assignLinks: [],
     nextAssignNum: 1,
+    // v0.5-v1.0 state (defaults keep existing 292 E2E tests 100% unchanged)
+    spectrum2d: null,
+    crossPeaks2d: [],
+    manualPeaks: [],
+    nextManualPeakNum: 1,
+    mzml: null,
+    lastConformerEnsemble: null,
+    layoutAnnotations: { showCipLabels: false, showAtomNumbers: false },
+    autosaveRecovery: {
+      has_recovery: false,
+      recovery_path: null,
+      document_name: null,
+      saved_at_iso: null,
+      compound_count: 0,
+      byte_size: 0,
+    },
+    recoveryPending: false,
+    autosaveWrittenThisSession: false,
+    compoundSpectra: new Map(),
+    activeSpectrumId: null,
     listeners: new Map(), // eventId -> {event, handlerId}
     nextEventId: 1,
   };
@@ -400,6 +446,26 @@
     };
   }
 
+  function emptyAutosaveRecoveryInfo() {
+    return {
+      has_recovery: false,
+      recovery_path: null,
+      document_name: null,
+      saved_at_iso: null,
+      compound_count: 0,
+      byte_size: 0,
+    };
+  }
+
+  function currentSpectraDto() {
+    if (!mock.spectra) return null;
+    return {
+      ...mock.spectra,
+      manual_baseline_knots_ppm: [...(mock.spectra.manual_baseline_knots_ppm || [])],
+      manual_peaks: mock.manualPeaks.map((p) => ({ ...p })),
+    };
+  }
+
   function buildStudyState(message = '') {
     const active = activeCompound();
     return {
@@ -413,12 +479,13 @@
           id: c.id,
           label: c.label,
           formula: atoms === 0 ? '' : c.formula,
+          smiles: atoms === 0 ? '' : c.smiles,
           atoms,
           active: c.id === active.id,
         };
       }),
       properties: compoundProps(active),
-      spectra: mock.spectra ? { ...mock.spectra } : null,
+      spectra: currentSpectraDto(),
       message,
     };
   }
@@ -745,6 +812,20 @@
         pts: circlePoly(st.x, st.y, 6.5, 12),
       });
       glyphs.push({ x: st.x - 4, y: st.y + 3, text: st.label || (st.kind === 'lightbulb_hv' ? 'hν' : '[PC]'), color: col });
+    }
+
+    // v0.5-v1.0 Optional layout annotation overlays (disabled by default)
+    if (mock.layoutAnnotations?.showCipLabels && atoms.length > 0) {
+      const target = atoms.find(([id]) => id === 'a_7') || atoms[0];
+      if (target) {
+        const cipText = String(c.smiles || '').includes('[C@H]') ? '(S)' : '(R)';
+        glyphs.push({ x: target[1][0] + fpt * 0.55, y: target[1][1] - fpt * 0.45, text: cipText, color: hexToRgba('#2563eb', 255) });
+      }
+    }
+    if (mock.layoutAnnotations?.showAtomNumbers && atoms.length > 0) {
+      atoms.forEach(([, pos], idx) => {
+        glyphs.push({ x: pos[0] - fpt * 0.65, y: pos[1] - fpt * 0.35, text: String(idx + 1), color: hexToRgba('#475569', 255) });
+      });
     }
 
     mock.lastGeom = {
@@ -1313,6 +1394,8 @@
     manual_shift_delta_ppm: 0,
     lb_hz: 0.35,
     zf_factor: 2,
+    manual_baseline_knots_ppm: [],
+    manual_peaks: [],
   });
 
   const GEOMETRY = /^(bond\.(sprout|merge|fuse_ring|delete)|atom\.(sprout|delete|set_element|set_superatom)|structure\.(cleanup_2d|clear|flip)|tool\.|draw\.(place|add|erase|text|chain|ring))/;
@@ -1684,6 +1767,13 @@
       mock.documentName = a.saveAs ? 'Study-As.chemz' : (mock.documentName || 'Study.chemz');
       mock.documentPath = `/tmp/mock-studies/${mock.documentName}`;
       mock.dirty = false;
+      if (mock.autosaveRecovery.has_recovery && !mock.autosaveWrittenThisSession) {
+        mock.recoveryPending = true;
+      }
+      if (!mock.recoveryPending) {
+        mock.autosaveRecovery = emptyAutosaveRecoveryInfo();
+        mock.autosaveWrittenThisSession = false;
+      }
       const msg = `Saved ${mock.documentName}`;
       return { cancelled: false, result: buildStudyState(msg), message: msg };
     },
@@ -1713,19 +1803,19 @@
         return { cancelled: true, result: null, message: 'Open Bruker folder cancelled' };
       }
       mock.spectra = spectraDto('tests/oracle/fixtures/bmrb/bmse000427_1H');
-      return { cancelled: false, result: { ...mock.spectra }, message: 'Loaded bmse000427_1H' };
+      return { cancelled: false, result: currentSpectraDto(), message: 'Loaded bmse000427_1H' };
     },
 
     // ---- Spectra -----------------------------------------------------------
     open_bruker_1d: (a) => {
       mock.spectra = spectraDto(a.folderPath);
-      return { ...mock.spectra };
+      return currentSpectraDto();
     },
     spectra_import_path: (a) => {
       const folderPath = String(a.path || 'tests/oracle/fixtures/bmrb/bmse000427_1H');
       mock.spectra = spectraDto(folderPath);
       return {
-        ...mock.spectra,
+        ...currentSpectraDto(),
         experiments: [
           {
             id: '1',
@@ -1760,7 +1850,7 @@
           m.ppm_low += diff;
         }
       }
-      return { ...mock.spectra };
+      return currentSpectraDto();
     },
     drag_phase_frame: (a) => buildNmr1(a.req),
     spectra_auto_phase: () => {
@@ -1770,7 +1860,17 @@
       }
       return { ph0_deg: 23.5, ph1_deg: -8.25, pivot_ppm: 7.26, method: 'high_pass_acme', elapsed_ms: 0.9 };
     },
-    document_save: (a) => { mock.dirty = false; return receipt(`Saved ${a.path}`); },
+    document_save: (a) => {
+      mock.dirty = false;
+      if (mock.autosaveRecovery.has_recovery && !mock.autosaveWrittenThisSession) {
+        mock.recoveryPending = true;
+      }
+      if (!mock.recoveryPending) {
+        mock.autosaveRecovery = emptyAutosaveRecoveryInfo();
+        mock.autosaveWrittenThisSession = false;
+      }
+      return receipt(`Saved ${a.path}`);
+    },
     document_open: () => { mock.dirty = false; return compoundProps(activeCompound()); },
     document_is_dirty: () => mock.dirty,
     document_mark_clean: () => { mock.dirty = false; return null; },
@@ -1829,7 +1929,11 @@
       return mock.multiplets.map((m) => ({ ...m }));
     },
     spectra_delete_multiplet: (a) => {
+      const before = mock.multiplets.length;
       mock.multiplets = mock.multiplets.filter((m) => m.id !== a.id);
+      if (mock.multiplets.length === before) {
+        throw new Error(`multiplet not found: ${a.id}`);
+      }
       return mock.multiplets.map((m) => ({ ...m }));
     },
     spectra_calibrate_integral: (a) => {
@@ -2627,7 +2731,7 @@
       }
       mock.spectra = spectraDto('tests/oracle/fixtures/jcamp/sample_1H.jdx');
       return {
-        ...mock.spectra,
+        ...currentSpectraDto(),
         vendor: 'jcamp_dx',
         vendor_label: 'JCAMP-DX',
         message: 'Loaded JCAMP-DX 1H NMR spectrum',
@@ -2705,7 +2809,7 @@
         c.codata_exact_mass = 120.057515;
         c.inchi_key = 'DTUQWGWMVIHBKE-UHFFFAOYSA-N';
         mock.spectra = spectraDto('tests/oracle/fixtures/bmrb/bmse000427_1H');
-        loadedSpectra = { ...mock.spectra };
+        loadedSpectra = currentSpectraDto();
         mock.multiplets = [
           { id: 'M1', label: 'M1', k_start: 120, k_end: 150, ppm_center: 9.74, ppm_high: 9.80, ppm_low: 9.68, raw_area: 1.0, normalized_h: 1.0, lines_hz: [4868.5], multiplicity: 't', j_hz: [2.2] },
           { id: 'M2', label: 'M2', k_start: 340, k_end: 375, ppm_center: 7.34, ppm_high: 7.39, ppm_low: 7.29, raw_area: 2.0, normalized_h: 2.0, lines_hz: [3669.0], multiplicity: 'm', j_hz: [] },
@@ -2740,6 +2844,2002 @@
         spectra: loadedSpectra,
         open_stoichiometry,
         toast_message,
+      };
+    },
+
+    // =========================================================================
+    // v0.5 - v1.0 Mocks: 2D NMR, Advanced 1D NMR & Batch, LC-MS/HRMS .mzML,
+    // 3D ETKDG Conformers, HELM Biopolymers, Mechanism Checker, TLC Plates,
+    // LaTeX/NMReData/SI Publishing, CASE Referee, Annotations & Recovery
+    // =========================================================================
+
+    // ---- 1. 2D NMR Commands -------------------------------------------------
+    nmr_load_2d_spectrum: (a) => {
+      const filePath = String(a.path || 'tests/oracle/fixtures/ibuprofen_HSQC');
+      const upper = filePath.toUpperCase();
+      const experiment = upper.includes('HMBC')
+        ? 'HMBC'
+        : upper.includes('COSY')
+          ? 'COSY'
+          : upper.includes('NOESY')
+            ? 'NOESY'
+            : upper.includes('ROESY')
+              ? 'ROESY'
+              : upper.includes('TOCSY')
+                ? 'TOCSY'
+                : upper.includes('DOSY')
+                  ? 'DOSY'
+                  : 'HSQC';
+      const isHomo = experiment === 'COSY' || experiment === 'NOESY' || experiment === 'ROESY' || experiment === 'TOCSY';
+      const f2Ppm = [];
+      const f2Int = [];
+      const f2Peaks = [[7.22, 0.94], [7.10, 0.91], [4.12, 0.24], [3.71, 0.86], [2.45, 0.92], [2.05, 0.30], [1.85, 0.78], [1.50, 0.96], [1.26, 0.28], [0.90, 1.0]];
+      for (let i = 0; i < 128; i++) {
+        const ppm = 10.0 - (i / 127) * 10.0;
+        let y = 0.01;
+        for (const [p0, amp] of f2Peaks) {
+          y += amp / (1 + ((ppm - p0) / 0.07) ** 2);
+        }
+        f2Ppm.push(Number(ppm.toFixed(4)));
+        f2Int.push(Number(y.toFixed(5)));
+      }
+      const f1Max = isHomo ? 10.0 : experiment === 'DOSY' ? -8.5 : 160.0;
+      const f1Min = experiment === 'DOSY' ? -10.5 : 0.0;
+      const f1Ppm = [];
+      const f1Int = [];
+      const f1Peaks = isHomo
+        ? f2Peaks
+        : [[129.4, 0.91], [127.3, 0.94], [60.5, 0.42], [45.1, 0.88], [45.0, 0.92], [30.2, 0.78], [22.4, 1.0], [18.1, 0.96]];
+      for (let i = 0; i < 128; i++) {
+        const ppm = f1Max - (i / 127) * (f1Max - f1Min);
+        let y = 0.01;
+        const w = isHomo ? 0.07 : 1.4;
+        for (const [p0, amp] of f1Peaks) {
+          y += amp / (1 + ((ppm - p0) / w) ** 2);
+        }
+        f1Ppm.push(Number(ppm.toFixed(4)));
+        f1Int.push(Number(y.toFixed(5)));
+      }
+      const vendor = filePath.toLowerCase().endsWith('.ft2')
+        ? 'nmrpipe_2d'
+        : filePath.toLowerCase().includes('.fid')
+          ? 'varian_2d'
+          : 'bruker_2d';
+      const loaded = {
+        id: `spec2d_${experiment.toLowerCase()}_1`,
+        loaded_path: filePath,
+        name: filePath.split('/').pop() || `(S)-Ibuprofen ${experiment}`,
+        experiment,
+        vendor,
+        f2_nucleus: '1H',
+        f1_nucleus: isHomo ? '1H' : experiment === 'DOSY' ? 'log D' : '13C',
+        f2_mhz: 500.13,
+        f1_mhz: isHomo ? 500.13 : 125.77,
+        pulprog: experiment === 'HSQC' ? 'hsqcedetgpsisp2.3' : experiment === 'HMBC' ? 'hmbcgplpndqf' : experiment === 'COSY' ? 'cosygpppqf' : experiment.toLowerCase(),
+        solvent: 'CDCl3',
+        rows_f1: 512,
+        cols_f2: 1024,
+        f2_min_ppm: 0.0,
+        f2_max_ppm: 10.0,
+        f1_min_ppm: f1Min,
+        f1_max_ppm: f1Max,
+        noise_sigma: 0.024,
+        is_phase_edited: experiment === 'HSQC' || experiment === 'NOESY' || experiment === 'ROESY',
+        base_level: 0.12,
+        has_raw_fid: true,
+        mip_levels: 3,
+        f2_projection: { ppmPoints: f2Ppm, intensities: f2Int, label: '1H F2 sky' },
+        f1_projection: { ppmPoints: f1Ppm, intensities: f1Int, label: isHomo ? '1H F1 sky' : '13C F1 sky' },
+        cross_peaks: [],
+        recipe: {
+          f2_apod: { kind: 'qsine', shift_deg: 90.0 },
+          f1_apod: { kind: 'qsine', shift_deg: 90.0 },
+          f2_zf_size: 1024,
+          f1_zf_size: 512,
+          f1_linear_prediction_points: 0,
+          f2_ph0_deg: 0.0,
+          f2_ph1_deg: 0.0,
+          f2_pivot_frac: 0.5,
+          f1_ph0_deg: 0.0,
+          f1_ph1_deg: 0.0,
+          f1_pivot_frac: 0.5,
+          magnitude_mode: experiment === 'COSY' || experiment === 'HMBC',
+          t1_noise_subtract: false,
+          symmetrize_homonuclear: false,
+          baseline_f2: true,
+          baseline_f1: false,
+          group_delay_f2: 67.98,
+        },
+        warnings: [],
+        elapsed_ms: 2.1,
+      };
+      mock.spectrum2d = loaded;
+      mock.activeSpectrumId = loaded.id;
+      const cid = mock.activeId;
+      const list = mock.compoundSpectra.get(cid) || [];
+      const existingIdx = list.findIndex((s) => s.id === loaded.id);
+      const summary = {
+        id: loaded.id,
+        compound_id: cid,
+        name: loaded.name,
+        dimension: '2d',
+        nucleus: `${loaded.f2_nucleus}-${loaded.f1_nucleus}`,
+        experiment: loaded.experiment,
+        spectrometer_mhz: loaded.f2_mhz,
+        solvent: loaded.solvent,
+        pulprog: loaded.pulprog,
+        vendor: loaded.vendor,
+        active: true,
+        payload: loaded,
+      };
+      if (existingIdx >= 0) list[existingIdx] = summary;
+      else list.push(summary);
+      mock.compoundSpectra.set(cid, list);
+      return { ...loaded };
+    },
+    nmr_process_2d_spectrum: (a) => {
+      const r = a.recipe || a || {};
+      if (!mock.spectrum2d) handlers.nmr_load_2d_spectrum({ path: 'tests/oracle/fixtures/ibuprofen_HSQC' });
+      const cur = mock.spectrum2d;
+      cur.recipe = {
+        ...cur.recipe,
+        ...r,
+        f2_apod: r.f2_apod || cur.recipe.f2_apod,
+        f1_apod: r.f1_apod || cur.recipe.f1_apod,
+      };
+      if (typeof r.f2_zf_size === 'number' && r.f2_zf_size >= 64) cur.cols_f2 = r.f2_zf_size;
+      if (typeof r.f1_zf_size === 'number' && r.f1_zf_size >= 32) cur.rows_f1 = r.f1_zf_size;
+      if (typeof r.magnitude_mode === 'boolean') {
+        cur.is_phase_edited = !r.magnitude_mode && (cur.experiment === 'HSQC' || cur.experiment === 'NOESY' || cur.experiment === 'ROESY');
+      }
+      cur.elapsed_ms = 2.6;
+      return { ...cur, recipe: { ...cur.recipe } };
+    },
+    nmr_render_2d_frame_nmr2: (a) => {
+      const r = a.req || a || {};
+      const exp = r.experiment || mock.spectrum2d?.experiment || 'HSQC';
+      const isHomo = exp === 'COSY' || exp === 'NOESY' || exp === 'ROESY' || exp === 'TOCSY';
+      const rawF2Min = typeof r.f2_min_ppm === 'number' ? r.f2_min_ppm : (mock.spectrum2d?.f2_min_ppm ?? 0.0);
+      const rawF2Max = typeof r.f2_max_ppm === 'number' ? r.f2_max_ppm : (mock.spectrum2d?.f2_max_ppm ?? 10.0);
+      const rawF1Min = typeof r.f1_min_ppm === 'number' ? r.f1_min_ppm : (mock.spectrum2d?.f1_min_ppm ?? (exp === 'DOSY' ? -10.5 : 0.0));
+      const rawF1Max = typeof r.f1_max_ppm === 'number' ? r.f1_max_ppm : (mock.spectrum2d?.f1_max_ppm ?? (isHomo ? 10.0 : exp === 'DOSY' ? -8.5 : 160.0));
+      const f2Min = Math.min(rawF2Min, rawF2Max);
+      const f2Max = Math.max(rawF2Min, rawF2Max);
+      const f1Min = Math.min(rawF1Min, rawF1Max);
+      const f1Max = Math.max(rawF1Min, rawF1Max);
+      const baseLevel = Math.max(1e-4, Number(r.base_level ?? mock.spectrum2d?.base_level ?? 0.12));
+      const levelFactor = Math.max(1.1, Number(r.level_factor ?? 1.45));
+      const numLevels = Math.max(1, Math.min(12, Math.round(Number(r.num_levels ?? 6))));
+      const includeNeg = r.include_negative !== false;
+
+      // Authentic (S)-Ibuprofen + trace EtOAc 2D cross-peaks:
+      // Multiplicity-edited HSQC encodes CH/CH3 positive (+) and CH2 negative (-).
+      let peaks;
+      if (isHomo) {
+        peaks = [
+          // Diagonal peaks + J-coupled cross peaks
+          [7.22, 7.22, 0.96, 0.07, 0.07],
+          [7.10, 7.10, 0.94, 0.07, 0.07],
+          [7.22, 7.10, 0.88, 0.065, 0.065],
+          [7.10, 7.22, 0.88, 0.065, 0.065],
+          [3.71, 1.50, 0.86, 0.06, 0.06],
+          [1.50, 3.71, 0.86, 0.06, 0.06],
+          [2.45, 1.85, exp === 'NOESY' ? -0.78 : 0.82, 0.065, 0.065],
+          [1.85, 2.45, exp === 'NOESY' ? -0.78 : 0.82, 0.065, 0.065],
+          [1.85, 0.90, 0.92, 0.07, 0.07],
+          [0.90, 1.85, 0.92, 0.07, 0.07],
+        ];
+      } else if (exp === 'HMBC') {
+        peaks = [
+          [7.22, 140.8, 0.85, 0.07, 1.5],
+          [7.22, 45.1, 0.78, 0.07, 1.4],
+          [7.10, 137.0, 0.84, 0.07, 1.5],
+          [7.10, 45.0, 0.80, 0.07, 1.4],
+          [3.71, 180.5, 0.92, 0.065, 1.6],
+          [1.50, 180.5, 0.94, 0.065, 1.6],
+          [1.50, 137.0, 0.82, 0.065, 1.5],
+          [2.45, 140.8, 0.88, 0.07, 1.5],
+          [2.45, 129.4, 0.86, 0.07, 1.4],
+          [0.90, 45.0, 0.90, 0.07, 1.4],
+        ];
+      } else if (exp === 'DOSY') {
+        peaks = [
+          [7.22, -9.02, 0.92, 0.08, 0.08],
+          [3.71, -9.02, 0.86, 0.07, 0.08],
+          [2.45, -9.02, 0.88, 0.07, 0.08],
+          [0.90, -9.02, 0.96, 0.08, 0.08],
+          [4.12, -8.72, 0.65, 0.06, 0.07], // Faster-diffusing trace EtOAc
+        ];
+      } else {
+        // Multiplicity-edited HSQC: CH/CH3 positive (+), CH2 negative (-)
+        peaks = [
+          [7.22, 127.3, 0.94, 0.075, 1.4],  // Ibuprofen Ar-CH (2',6') +
+          [7.10, 129.4, 0.91, 0.075, 1.4],  // Ibuprofen Ar-CH (3',5') +
+          [3.71, 45.1, 0.86, 0.065, 1.2],   // Ibuprofen chiral alpha-CH +
+          [2.45, 45.0, -0.92, 0.070, 1.25], // Ibuprofen benzylic CH2 (NEGATIVE)
+          [1.85, 30.2, 0.78, 0.070, 1.2],   // Ibuprofen isobutyl CH +
+          [1.50, 18.1, 0.96, 0.065, 1.15],  // Ibuprofen alpha-CH3 +
+          [0.90, 22.4, 1.00, 0.075, 1.25],  // Ibuprofen isobutyl (CH3)2 +
+          [4.12, 60.5, -0.58, 0.060, 1.10], // Trace EtOAc O-CH2 (NEGATIVE)
+          [2.05, 21.0, 0.54, 0.060, 1.05],  // Trace EtOAc CH3CO +
+          [1.26, 14.2, 0.56, 0.060, 1.05],  // Trace EtOAc CH3 +
+        ];
+      }
+
+      const ringSteps = 16;
+      const levels = [];
+      for (let i = 0; i < numLevels; i++) {
+        const mag = Math.fround(baseLevel * Math.pow(levelFactor, i));
+        const segs = [];
+        for (const [cx, cy, amp, sx, sy] of peaks) {
+          if (amp <= mag) continue;
+          const sc = Math.sqrt(2 * Math.log(amp / mag));
+          const rx = sx * sc;
+          const ry = sy * sc;
+          if (cx + rx < f2Min || cx - rx > f2Max || cy + ry < f1Min || cy - ry > f1Max) continue;
+          for (let k = 0; k < ringSteps; k++) {
+            const a0 = (k * 2 * Math.PI) / ringSteps;
+            const a1 = ((k + 1) * 2 * Math.PI) / ringSteps;
+            segs.push(
+              cx + rx * Math.cos(a0), cy + ry * Math.sin(a0),
+              cx + rx * Math.cos(a1), cy + ry * Math.sin(a1),
+            );
+          }
+        }
+        levels.push({ levelValue: mag, isPositive: true, segments: segs });
+      }
+
+      let hasNegative = false;
+      if (includeNeg) {
+        for (let i = 0; i < numLevels; i++) {
+          const mag = Math.fround(baseLevel * Math.pow(levelFactor, i));
+          const segs = [];
+          for (const [cx, cy, amp, sx, sy] of peaks) {
+            if (amp >= -mag) continue;
+            const sc = Math.sqrt(2 * Math.log(-amp / mag));
+            const rx = sx * sc;
+            const ry = sy * sc;
+            if (cx + rx < f2Min || cx - rx > f2Max || cy + ry < f1Min || cy - ry > f1Max) continue;
+            for (let k = 0; k < ringSteps; k++) {
+              const a0 = (k * 2 * Math.PI) / ringSteps;
+              const a1 = ((k + 1) * 2 * Math.PI) / ringSteps;
+              segs.push(
+                cx + rx * Math.cos(a0), cy + ry * Math.sin(a0),
+                cx + rx * Math.cos(a1), cy + ry * Math.sin(a1),
+              );
+            }
+          }
+          if (segs.length > 0) hasNegative = true;
+          levels.push({ levelValue: -mag, isPositive: false, segments: segs });
+        }
+      }
+
+      const totalSegments = levels.reduce((acc, l) => acc + l.segments.length / 4, 0);
+      const totalBytes =
+        NMR2_HEADER_BYTES +
+        levels.length * NMR2_LEVEL_DESCRIPTOR_BYTES +
+        totalSegments * NMR2_SEGMENT_BYTES;
+      const buf = new ArrayBuffer(totalBytes);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x4e); // 'N'
+      dv.setUint8(1, 0x4d); // 'M'
+      dv.setUint8(2, 0x52); // 'R'
+      dv.setUint8(3, 0x32); // '2'
+      dv.setUint16(4, NMR2_VERSION, true);
+      dv.setUint16(6, hasNegative ? NMR2_FLAG_HAS_NEGATIVE : 0, true);
+      dv.setFloat32(8, f2Min, true);
+      dv.setFloat32(12, f2Max, true);
+      dv.setFloat32(16, f1Min, true);
+      dv.setFloat32(20, f1Max, true);
+      dv.setUint32(24, levels.length, true);
+      dv.setUint32(28, totalSegments, true);
+
+      let off = NMR2_HEADER_BYTES;
+      for (const lvl of levels) {
+        dv.setFloat32(off, lvl.levelValue, true);
+        dv.setInt8(off + 4, lvl.isPositive ? 1 : -1);
+        dv.setUint8(off + 5, 0);
+        dv.setUint8(off + 6, 0);
+        dv.setUint8(off + 7, 0);
+        dv.setUint32(off + 8, lvl.segments.length / 4, true);
+        off += NMR2_LEVEL_DESCRIPTOR_BYTES;
+      }
+      for (const lvl of levels) {
+        for (let i = 0; i < lvl.segments.length; i++) {
+          dv.setFloat32(off, lvl.segments[i], true);
+          off += 4;
+        }
+      }
+
+      const b64 = arrayBufferToBase64(buf);
+      return {
+        dataset_id: mock.spectrum2d?.id || 'spec2d_mock',
+        nmr2_base64: b64,
+        byte_length: totalBytes,
+        level_count: levels.length,
+        total_segments: totalSegments,
+        has_negative: hasNegative,
+        f2_min_ppm: f2Min,
+        f2_max_ppm: f2Max,
+        f1_min_ppm: f1Min,
+        f1_max_ppm: f1Max,
+        base_level: baseLevel,
+        mip_level: 0,
+        stats: {
+          mip_level: 0,
+          decimation_f1: 1,
+          decimation_f2: 1,
+          visible_nodes_f1: 256,
+          visible_nodes_f2: 512,
+          tiles_in_view: 16,
+          tiles_skipped: 0,
+          levels_dropped: 0,
+          truncated: false,
+        },
+        elapsed_ms: 1.4,
+      };
+    },
+    nmr_pick_2d_peaks: (a) => {
+      const r = a.req || a || {};
+      const exp = mock.spectrum2d?.experiment || 'HSQC';
+      const includeNeg = r.include_negative !== false;
+      const minSnr = Number(r.min_snr ?? 5.0);
+      const maxPeaks = Math.max(1, Number(r.max_peaks ?? 200));
+      const allPeaks = [
+        { id: 'cp_1', f2_ppm: 7.22, f1_ppm: 127.3, intensity: 0.94, volume: 2.18, snr: 39.2, row_f1: 105, col_f2: 285, is_negative: false, is_positive: true, label: "Ar-CH (2',6')", assigned: false },
+        { id: 'cp_2', f2_ppm: 7.10, f1_ppm: 129.4, intensity: 0.91, volume: 2.09, snr: 37.9, row_f1: 98, col_f2: 297, is_negative: false, is_positive: true, label: "Ar-CH (3',5')", assigned: false },
+        { id: 'cp_3', f2_ppm: 3.71, f1_ppm: 45.1, intensity: 0.86, volume: 1.54, snr: 35.8, row_f1: 368, col_f2: 644, is_negative: false, is_positive: true, label: 'alpha-CH (C-2)', assigned: false },
+        { id: 'cp_4', f2_ppm: 2.45, f1_ppm: 45.0, intensity: -0.92, volume: -1.88, snr: 38.3, row_f1: 368, col_f2: 773, is_negative: true, is_positive: false, label: 'Benzylic CH2', assigned: false },
+        { id: 'cp_5', f2_ppm: 1.85, f1_ppm: 30.2, intensity: 0.78, volume: 1.32, snr: 32.5, row_f1: 415, col_f2: 835, is_negative: false, is_positive: true, label: 'iBu-CH', assigned: false },
+        { id: 'cp_6', f2_ppm: 1.50, f1_ppm: 18.1, intensity: 0.96, volume: 2.35, snr: 40.0, row_f1: 454, col_f2: 870, is_negative: false, is_positive: true, label: 'alpha-CH3', assigned: false },
+        { id: 'cp_7', f2_ppm: 0.90, f1_ppm: 22.4, intensity: 1.0, volume: 3.92, snr: 41.7, row_f1: 440, col_f2: 932, is_negative: false, is_positive: true, label: 'iBu-(CH3)2', assigned: false },
+        { id: 'cp_8', f2_ppm: 4.12, f1_ppm: 60.5, intensity: -0.58, volume: -0.84, snr: 24.1, row_f1: 318, col_f2: 602, is_negative: true, is_positive: false, label: 'EtOAc CH2 (trace)', assigned: false },
+      ];
+      const peaks = allPeaks
+        .filter((p) => (includeNeg || !p.is_negative) && p.snr >= minSnr)
+        .slice(0, maxPeaks);
+      mock.crossPeaks2d = peaks.map((p) => ({ ...p }));
+      return {
+        experiment: exp,
+        peaks,
+        positive_count: peaks.filter((p) => !p.is_negative).length,
+        negative_count: peaks.filter((p) => p.is_negative).length,
+        elapsed_ms: 0.9,
+      };
+    },
+    nmr_auto_assign_2d: () => ({
+      atom_assignments: [
+        { atom_id: 1, element: 'C', h_count: 1, equivalent_group: 1, environment: "Aromatic CH (2',6')", predicted_h_ppm: 7.21, assigned_h_ppm: 7.22, delta_h_ppm: 0.01, proton_1d_id: 'H1', predicted_c_ppm: 127.4, assigned_c_ppm: 127.3, delta_c_ppm: -0.1, carbon_1d_id: 'C1', hsqc_peak_id: 'cp_1', hsqc_ch2_polarity_matched: true, confidence: 0.97 },
+        { atom_id: 2, element: 'C', h_count: 1, equivalent_group: 2, environment: "Aromatic CH (3',5')", predicted_h_ppm: 7.11, assigned_h_ppm: 7.10, delta_h_ppm: -0.01, proton_1d_id: 'H2', predicted_c_ppm: 129.3, assigned_c_ppm: 129.4, delta_c_ppm: 0.1, carbon_1d_id: 'C2', hsqc_peak_id: 'cp_2', hsqc_ch2_polarity_matched: true, confidence: 0.96 },
+        { atom_id: 7, element: 'C', h_count: 1, equivalent_group: 3, environment: 'Chiral alpha-CH (C-2)', predicted_h_ppm: 3.72, assigned_h_ppm: 3.71, delta_h_ppm: -0.01, proton_1d_id: 'H3', predicted_c_ppm: 45.2, assigned_c_ppm: 45.1, delta_c_ppm: -0.1, carbon_1d_id: 'C7', hsqc_peak_id: 'cp_3', hsqc_ch2_polarity_matched: true, confidence: 0.98 },
+        { atom_id: 10, element: 'C', h_count: 2, equivalent_group: 4, environment: 'Benzylic CH2 (isobutyl)', predicted_h_ppm: 2.46, assigned_h_ppm: 2.45, delta_h_ppm: -0.01, proton_1d_id: 'H4', predicted_c_ppm: 45.0, assigned_c_ppm: 45.0, delta_c_ppm: 0.0, carbon_1d_id: 'C10', hsqc_peak_id: 'cp_4', hsqc_ch2_polarity_matched: true, confidence: 0.99 },
+        { atom_id: 11, element: 'C', h_count: 1, equivalent_group: 5, environment: 'Isobutyl methine CH', predicted_h_ppm: 1.86, assigned_h_ppm: 1.85, delta_h_ppm: -0.01, proton_1d_id: 'H5', predicted_c_ppm: 30.1, assigned_c_ppm: 30.2, delta_c_ppm: 0.1, carbon_1d_id: 'C11', hsqc_peak_id: 'cp_5', hsqc_ch2_polarity_matched: true, confidence: 0.96 },
+        { atom_id: 8, element: 'C', h_count: 3, equivalent_group: 6, environment: 'Propanoic alpha-CH3', predicted_h_ppm: 1.49, assigned_h_ppm: 1.50, delta_h_ppm: 0.01, proton_1d_id: 'H6', predicted_c_ppm: 18.2, assigned_c_ppm: 18.1, delta_c_ppm: -0.1, carbon_1d_id: 'C8', hsqc_peak_id: 'cp_6', hsqc_ch2_polarity_matched: true, confidence: 0.98 },
+        { atom_id: 12, element: 'C', h_count: 3, equivalent_group: 7, environment: 'Isobutyl terminal (CH3)2', predicted_h_ppm: 0.90, assigned_h_ppm: 0.90, delta_h_ppm: 0.0, proton_1d_id: 'H7', predicted_c_ppm: 22.4, assigned_c_ppm: 22.4, delta_c_ppm: 0.0, carbon_1d_id: 'C12', hsqc_peak_id: 'cp_7', hsqc_ch2_polarity_matched: true, confidence: 0.99 },
+      ],
+      satisfied_correlations: [
+        { peak_id: 'cp_4', kind: { type: 'hsqc', is_ch2: true }, f2_ppm: 2.45, f1_ppm: 45.0, f2_atom_ids: [10], f1_atom_ids: [10], bond_distance: 0, noe_distance_angstrom: null, score_contribution: 1.0, rationale: 'Negative edited-HSQC cross-peak unambiguously identifies benzylic CH2 at 2.45 / 45.0 ppm' },
+        { peak_id: 'cp_3', kind: { type: 'hsqc', is_ch2: false }, f2_ppm: 3.71, f1_ppm: 45.1, f2_atom_ids: [7], f1_atom_ids: [7], bond_distance: 0, noe_distance_angstrom: null, score_contribution: 0.98, rationale: 'Positive edited-HSQC cross-peak separates chiral alpha-CH (3.71 / 45.1 ppm) from adjacent CH2 carbon' },
+        { peak_id: 'hmbc_1', kind: { type: 'hmbc' }, f2_ppm: 1.50, f1_ppm: 180.5, f2_atom_ids: [8], f1_atom_ids: [9], bond_distance: 2, noe_distance_angstrom: null, score_contribution: 0.95, rationale: '3J/2J HMBC from alpha-CH3 (1.50 ppm) to carboxylic acid C=O (180.5 ppm)' },
+      ],
+      contradictions: [],
+      overall_score: 95.6,
+      consistency_verdict: 'strongly_consistent',
+      elapsed_ms: 1.8,
+    }),
+    nmr_export_2d_figure: (a) => {
+      const r = a.req || a || {};
+      const fmt = String(r.format || 'svg').toLowerCase() === 'pdf' ? 'pdf' : 'svg';
+      const exp = r.experiment || mock.spectrum2d?.experiment || 'HSQC';
+      const title = escapeXml(r.title || `(S)-Ibuprofen ${exp} (500 MHz, CDCl3)`);
+      const svg = fmt === 'svg'
+        ? `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="420" viewBox="0 0 520 420"><rect width="520" height="420" fill="#ffffff"/><text x="260" y="24" text-anchor="middle" font-size="12" fill="#0f172a">${title}</text><rect x="64" y="48" width="400" height="310" fill="none" stroke="#1f2937" stroke-width="1"/><ellipse cx="220" cy="180" rx="14" ry="10" fill="none" stroke="#0072B2" stroke-width="1.2"/><ellipse cx="310" cy="240" rx="14" ry="10" fill="none" stroke="#D55E00" stroke-width="1.2"/></svg>`
+        : null;
+      const pdfBytesB64 = fmt === 'pdf' ? btoa('%PDF-1.4\n% BondSmith Mock 2D\n%%EOF\n') : null;
+      const outPath = typeof r.path === 'string' && r.path.trim() ? r.path.trim() : null;
+      const bytesWritten = fmt === 'svg' ? (svg ? svg.length : 0) : 34;
+      return {
+        ok: true,
+        message: `Exported 2D ${exp} figure as ${fmt.toUpperCase()}`,
+        path: outPath,
+        format: fmt,
+        svg,
+        bytes_base64: pdfBytesB64,
+        bytes_written: bytesWritten,
+        elapsed_ms: 1.9,
+      };
+    },
+
+    // ---- 2. 1D Advanced NMR, Manual Editing & Batch -------------------------
+    nmr_deconvolve_region: (a) => {
+      const r = a.req || a || {};
+      const hi = Math.max(Number(r.ppm_high ?? 7.30), Number(r.ppm_low ?? 7.05));
+      const lo = Math.min(Number(r.ppm_high ?? 7.30), Number(r.ppm_low ?? 7.05));
+      const mid = 0.5 * (hi + lo);
+      const span = Math.max(0.02, hi - lo);
+      const sfo1 = Number(r.sfo1_mhz ?? mock.spectra?.spectrometer_mhz ?? 500.13);
+      const model = String(r.model || 'pseudo_voigt');
+      const eta = model === 'lorentzian' ? 1.0 : model === 'gaussian' ? 0.0 : 0.68;
+      const fwhm = Number(Math.max(0.004, span * 0.09).toFixed(5));
+      const components = [
+        { center_ppm: Number((mid + span * 0.18).toFixed(4)), amplitude: 0.94, fwhm_ppm: fwhm, fwhm_hz: Number((fwhm * sfo1).toFixed(2)), eta, analytical_area: 0.0156, relative_area_pct: 51.8 },
+        { center_ppm: Number((mid - span * 0.18).toFixed(4)), amplitude: 0.88, fwhm_ppm: fwhm, fwhm_hz: Number((fwhm * sfo1).toFixed(2)), eta, analytical_area: 0.0145, relative_area_pct: 48.2 },
+      ].slice(0, Math.max(1, Number(r.max_peaks ?? 8)));
+      const n = 48;
+      const ppm_axis = [];
+      const fitted_curve = [];
+      const residual = [];
+      for (let i = 0; i < n; i++) {
+        const x = hi - (i / (n - 1)) * (hi - lo);
+        ppm_axis.push(Number(x.toFixed(4)));
+        let y = 0;
+        for (const c of components) {
+          const g = 0.5 * c.fwhm_ppm;
+          const u = (x - c.center_ppm) / g;
+          y += c.amplitude * (c.eta / (1 + u * u) + (1 - c.eta) * Math.exp(-Math.LN2 * u * u));
+        }
+        fitted_curve.push(Number(y.toFixed(5)));
+        residual.push(Number((0.0008 * Math.sin(i * 0.7)).toFixed(5)));
+      }
+      return {
+        components,
+        ppm_axis,
+        fitted_curve,
+        residual,
+        residual_rms: 0.0006,
+        r_squared: 0.9991,
+        iterations: 16,
+        converged: true,
+        elapsed_ms: 1.5,
+      };
+    },
+    nmr_detect_impurities: (a) => {
+      const r = a.req || a || {};
+      const solvent = String(r.solvent || mock.spectra?.solvent || 'CDCl3');
+      const nucleus = String(r.nucleus || mock.spectra?.nucleus || '1H');
+      const isDmso = /dmso/i.test(solvent);
+      const etoac = isDmso
+        ? { ch2: 4.03, ac: 1.99, ch3: 1.17, h2o: 3.33 }
+        : { ch2: 4.12, ac: 2.05, ch3: 1.26, h2o: 1.56 };
+      return {
+        solvent,
+        nucleus,
+        matches: [
+          {
+            compound: 'Ethyl acetate',
+            short_name: 'EtOAc',
+            solvent,
+            nucleus,
+            matched_peaks: [
+              { reference: { compound: 'Ethyl acetate', short_name: 'EtOAc', signal_label: 'CH2 (q)', nucleus, shift_ppm: etoac.ch2, multiplicity: 'q', j_hz: 7.1 }, observed_peak_index: 4, observed_ppm: Number((etoac.ch2 + 0.002).toFixed(3)), observed_intensity: 0.14, delta_ppm: 0.002 },
+              { reference: { compound: 'Ethyl acetate', short_name: 'EtOAc', signal_label: 'CH3CO (s)', nucleus, shift_ppm: etoac.ac, multiplicity: 's', j_hz: null }, observed_peak_index: 8, observed_ppm: Number((etoac.ac - 0.001).toFixed(3)), observed_intensity: 0.22, delta_ppm: -0.001 },
+              { reference: { compound: 'Ethyl acetate', short_name: 'EtOAc', signal_label: 'CH3 (t)', nucleus, shift_ppm: etoac.ch3, multiplicity: 't', j_hz: 7.1 }, observed_peak_index: 12, observed_ppm: Number((etoac.ch3 + 0.001).toFixed(3)), observed_intensity: 0.21, delta_ppm: 0.001 },
+            ],
+            matched_signal_count: 3,
+            expected_signal_count: 3,
+            coverage: 1.0,
+            mean_abs_delta_ppm: 0.0013,
+            confidence: 0.96,
+            multi_signal_confirmed: true,
+          },
+          {
+            compound: 'Water',
+            short_name: 'H2O',
+            solvent,
+            nucleus,
+            matched_peaks: [
+              { reference: { compound: 'Water', short_name: 'H2O', signal_label: 'OH (s)', nucleus, shift_ppm: etoac.h2o, multiplicity: 's', j_hz: null }, observed_peak_index: 10, observed_ppm: Number((etoac.h2o + 0.002).toFixed(3)), observed_intensity: 0.16, delta_ppm: 0.002 },
+            ],
+            matched_signal_count: 1,
+            expected_signal_count: 1,
+            coverage: 1.0,
+            mean_abs_delta_ppm: 0.002,
+            confidence: 0.79,
+            multi_signal_confirmed: false,
+          },
+        ],
+        exclusion_windows: [
+          [Number((etoac.ch2 - 0.05).toFixed(2)), Number((etoac.ch2 + 0.05).toFixed(2))],
+          [Number((etoac.ac - 0.05).toFixed(2)), Number((etoac.ac + 0.05).toFixed(2))],
+          [Number((etoac.h2o - 0.05).toFixed(2)), Number((etoac.h2o + 0.05).toFixed(2))],
+          [Number((etoac.ch3 - 0.05).toFixed(2)), Number((etoac.ch3 + 0.05).toFixed(2))],
+        ],
+        elapsed_ms: 0.45,
+      };
+    },
+    nmr_compute_qnmr: (a) => {
+      const r = a.req || a || {};
+      const mode = r.mode || {
+        kind: 'internal_standard',
+        std_name: '1,3,5-Trimethoxybenzene',
+        std_mass_mg: 8.40,
+        std_mw: 168.19,
+        std_purity_pct: 99.8,
+        std_protons: 3.0,
+        std_integral: 3.0,
+      };
+      const analyte = r.analyte || {
+        analyte_name: '(S)-Ibuprofen',
+        analyte_mass_mg: 10.65,
+        analyte_mw: 206.285,
+        signals: [
+          { label: "Ar-H (2',6')", ppm: 7.22, num_protons: 2, integral: 1.96 },
+          { label: 'alpha-CH', ppm: 3.71, num_protons: 1, integral: 0.975 },
+          { label: 'Benzylic CH2', ppm: 2.45, num_protons: 2, integral: 1.95 },
+        ],
+      };
+      const mmolPerArea = mode.kind === 'external_calibration'
+        ? Number(mode.calibration_factor_mmol_per_area)
+        : ((Number(mode.std_mass_mg) / Number(mode.std_mw)) * (Number(mode.std_purity_pct) / 100) * Number(mode.std_protons)) / Number(mode.std_integral);
+      const sampleVol = mode.kind === 'external_calibration' ? Number(mode.sample_volume_ml) : null;
+      const signals = (analyte.signals || []).map((s) => {
+        const analyte_mmol = (mmolPerArea * Number(s.integral)) / Number(s.num_protons);
+        const purity_pct = (100 * analyte_mmol * Number(analyte.analyte_mw)) / Number(analyte.analyte_mass_mg);
+        return {
+          label: s.label,
+          ppm: Number(s.ppm),
+          analyte_mmol: Number(analyte_mmol.toFixed(6)),
+          purity_pct: Number(purity_pct.toFixed(3)),
+        };
+      });
+      const n = Math.max(1, signals.length);
+      const mean_purity_pct = signals.reduce((acc, s) => acc + s.purity_pct, 0) / n;
+      const analyte_mmol = signals.reduce((acc, s) => acc + s.analyte_mmol, 0) / n;
+      const sd_purity_pct = signals.length > 1
+        ? Math.sqrt(signals.reduce((acc, s) => acc + (s.purity_pct - mean_purity_pct) ** 2, 0) / (signals.length - 1))
+        : null;
+      const rsd_pct = sd_purity_pct !== null && mean_purity_pct > 0 ? (100 * sd_purity_pct) / mean_purity_pct : null;
+      const warnings = [];
+      if (rsd_pct === null) warnings.push({ kind: 'single_signal' });
+      else if (rsd_pct > 2.0) warnings.push({ kind: 'high_rsd', rsd_pct: Number(rsd_pct.toFixed(3)) });
+      if (mean_purity_pct > 102.0) {
+        warnings.push({ kind: 'mean_purity_above_limit', purity_pct: Number(mean_purity_pct.toFixed(3)) });
+      } else {
+        for (const s of signals) {
+          if (s.purity_pct > 102.0) warnings.push({ kind: 'signal_purity_above_limit', label: s.label, purity_pct: s.purity_pct });
+        }
+      }
+      return {
+        analyte_name: analyte.analyte_name,
+        signals,
+        mean_purity_pct: Number(mean_purity_pct.toFixed(3)),
+        sd_purity_pct: sd_purity_pct !== null ? Number(sd_purity_pct.toFixed(3)) : null,
+        rsd_pct: rsd_pct !== null ? Number(rsd_pct.toFixed(3)) : null,
+        analyte_mmol: Number(analyte_mmol.toFixed(6)),
+        concentration_mmol_per_l: sampleVol ? Number(((1000 * analyte_mmol) / sampleVol).toFixed(3)) : null,
+        warnings,
+      };
+    },
+    nmr_fit_pseudo2d: (a) => {
+      const r = a.req || a || {};
+      const kind = String(r.kind || 't1');
+      if (kind === 't2') {
+        const times = Array.isArray(r.echo_times_s) ? r.echo_times_s : [0.02, 0.06, 0.12, 0.25, 0.5, 1.0];
+        const ints = Array.isArray(r.intensities) ? r.intensities : times.map((t) => Math.exp(-t / 0.24));
+        const i0 = Math.max(1e-6, ...ints.map(Math.abs));
+        const t2 = 0.24;
+        return { kind: 't2', t2_s: t2, i0, offset: Number((0.005 * i0).toFixed(6)), r_squared: 0.9989, fitted_curve: times.map((t) => Number((i0 * Math.exp(-t / t2) + 0.005 * i0).toFixed(6))) };
+      }
+      if (kind === 'dosy') {
+        const grads = Array.isArray(r.grad_strengths_t_per_m) ? r.grad_strengths_t_per_m : [0.05, 0.12, 0.20, 0.28, 0.36, 0.45];
+        const ints = Array.isArray(r.intensities) ? r.intensities : [1.0, 0.85, 0.62, 0.39, 0.21, 0.09];
+        const params = r.params || { nucleus: '1H', delta_s: 0.002, big_delta_s: 0.05, eta_pa_s: 0.000542, temp_k: 298.15 };
+        const gamma = params.nucleus === '19F' ? 2.518148e8 : 2.67522187e8;
+        const effDelay = Math.max(1e-6, Number(params.big_delta_s) - Number(params.delta_s) / 3);
+        const bVals = grads.map((g) => (gamma * Number(params.delta_s) * Number(g)) ** 2 * effDelay);
+        const d = 1.18e-9;
+        const i0 = Number(ints[0] ?? 1.0);
+        const radius = params.eta_pa_s && params.temp_k
+          ? (1e10 * 1.380649e-23 * Number(params.temp_k)) / (6 * Math.PI * Number(params.eta_pa_s) * d)
+          : null;
+        return {
+          kind: 'dosy',
+          diffusion_m2_per_s: d,
+          log10_d: Number(Math.log10(d).toFixed(4)),
+          i0,
+          hydrodynamic_radius_angstrom: radius !== null ? Number(radius.toFixed(3)) : null,
+          r_squared: 0.9994,
+          b_values_s_per_m2: bVals,
+          fitted_curve: bVals.map((b) => Number((i0 * Math.exp(-d * b)).toFixed(6))),
+        };
+      }
+      if (kind === 'kinetics') {
+        const times = Array.isArray(r.times_s) ? r.times_s : [0, 600, 1200, 2400, 3600, 7200];
+        const rAreas = Array.isArray(r.reactant_areas) ? r.reactant_areas : [100, 78, 60, 36, 22, 5];
+        const pAreas = Array.isArray(r.product_areas) ? r.product_areas : [0, 22, 40, 64, 78, 95];
+        const conversion_pct = rAreas.map((ra, i) => {
+          const pa = Number(pAreas[i] ?? 0);
+          const tot = Number(ra) + pa;
+          return tot > 0 ? Number(((100 * pa) / tot).toFixed(2)) : 0;
+        });
+        const k = 4.2e-4;
+        return {
+          kind: 'kinetics',
+          conversion_pct,
+          k_per_s: k,
+          t_half_s: Number((Math.LN2 / k).toFixed(2)),
+          initial_reactant_fraction: 1.0,
+          r_squared: 0.9982,
+          fitted_curve: times.map((t) => Number((100 * (1 - Math.exp(-k * Number(t)))).toFixed(2))),
+        };
+      }
+      const delays = Array.isArray(r.delays_s) ? r.delays_s : [0.05, 0.2, 0.5, 1.0, 2.0, 4.0, 8.0];
+      const ints = Array.isArray(r.intensities) ? r.intensities : delays.map((t) => 1 - 2 * Math.exp(-t / 1.42));
+      const i0 = Math.max(1e-6, ...ints.map(Math.abs));
+      const t1 = 1.42;
+      return {
+        kind: 't1',
+        t1_s: t1,
+        i0,
+        inversion_efficiency_alpha: 0.985,
+        r_squared: 0.9992,
+        fitted_curve: delays.map((t) => Number((i0 * (1 - 2 * 0.985 * Math.exp(-Number(t) / t1))).toFixed(6))),
+      };
+    },
+    nmr_batch_process_folder: (a) => {
+      const r = a.req || a || {};
+      const root = String(r.root_folder || '2026-12-24_Ibuprofen_Batch');
+      const firstId = mock.compounds[0]?.id || 'cmpd_001';
+      const allSamples = [
+        {
+          id: 'grp-1a',
+          sampleCode: '1a',
+          folderPath: `${root}/1a_Ibuprofen`,
+          solvent: 'CDCl3',
+          frequencyMhz: 500,
+          experiments: [
+            { id: '1a-10', kind: '1H', expno: '10', pulseProgram: 'zg30', enabled: true },
+            { id: '1a-11', kind: '13C', expno: '11', pulseProgram: 'zgpg30', enabled: true },
+            { id: '1a-12', kind: 'DEPT', expno: '12', pulseProgram: 'deptsp135', enabled: true },
+            { id: '1a-13', kind: 'HSQC', expno: '13', pulseProgram: 'hsqcedetgpsisp2.3', enabled: true },
+            { id: '1a-14', kind: 'HMBC', expno: '14', pulseProgram: 'hmbcgplpndqf', enabled: true },
+          ],
+          matchedCompoundId: firstId,
+          matchConfidence: 0.97,
+          matchSource: 'auto',
+          impurities: [
+            { name: 'EtOAc', percentLabel: '3.2%', shiftsPpm: [4.12, 2.05, 1.26], severity: 'moderate' },
+            { name: 'H2O', shiftsPpm: [1.56], severity: 'trace' },
+          ],
+          status: 'imported',
+          selected: true,
+        },
+        {
+          id: 'grp-1b',
+          sampleCode: '1b',
+          folderPath: `${root}/1b_Aspirin`,
+          solvent: 'CDCl3',
+          frequencyMhz: 500,
+          experiments: [
+            { id: '1b-10', kind: '1H', expno: '10', pulseProgram: 'zg30', enabled: true },
+            { id: '1b-11', kind: '13C', expno: '11', pulseProgram: 'zgpg30', enabled: true },
+            { id: '1b-12', kind: 'HSQC', expno: '12', pulseProgram: 'hsqcedetgpsisp2.3', enabled: true },
+          ],
+          matchedCompoundId: mock.compounds[1]?.id || null,
+          matchConfidence: mock.compounds[1] ? 0.92 : null,
+          matchSource: mock.compounds[1] ? 'auto' : 'unmatched',
+          impurities: [
+            { name: 'DCM', shiftsPpm: [5.30], severity: 'trace' },
+            { name: 'H2O', shiftsPpm: [1.56], severity: 'trace' },
+          ],
+          status: 'imported',
+          selected: true,
+        },
+      ];
+      const filterIds = Array.isArray(r.sample_ids) && r.sample_ids.length > 0 ? new Set(r.sample_ids) : null;
+      const samples = filterIds ? allSamples.filter((s) => filterIds.has(s.id) || filterIds.has(s.sampleCode)) : allSamples;
+      for (const s of samples) {
+        if (!s.matchedCompoundId) continue;
+        const list = mock.compoundSpectra.get(s.matchedCompoundId) || [];
+        for (const exp of s.experiments) {
+          const specId = `batch_${exp.id}`;
+          if (!list.some((item) => item.id === specId)) {
+            const is2d = exp.kind === 'HSQC' || exp.kind === 'HMBC' || exp.kind === 'COSY';
+            list.push({
+              id: specId,
+              compound_id: s.matchedCompoundId,
+              name: `${s.sampleCode} ${exp.kind} (${s.frequencyMhz} MHz)`,
+              dimension: is2d ? '2d' : '1d',
+              nucleus: is2d ? '1H-13C' : exp.kind,
+              experiment: is2d ? exp.kind : null,
+              spectrometer_mhz: s.frequencyMhz,
+              solvent: s.solvent,
+              pulprog: exp.pulseProgram,
+              vendor: is2d ? 'bruker_2d' : 'bruker',
+              source_path: `${s.folderPath}/${exp.expno}`,
+            });
+          }
+        }
+        mock.compoundSpectra.set(s.matchedCompoundId, list);
+      }
+      const totalExps = samples.reduce((acc, s) => acc + s.experiments.length, 0);
+      return {
+        ok: true,
+        root_folder: root,
+        samples,
+        scanned_count: totalExps,
+        processed_count: totalExps,
+        failed_count: 0,
+        truncated_at_limit: false,
+        items: samples.flatMap((s) =>
+          s.experiments.map((exp) => {
+            const is2d = exp.kind === 'HSQC' || exp.kind === 'HMBC' || exp.kind === 'COSY';
+            const is13c = exp.kind === '13C' || exp.kind === 'DEPT';
+            return {
+              id: `batch_${exp.id}`,
+              name: `${s.sampleCode} ${exp.kind} (${exp.expno})`,
+              relative_path: `${s.sampleCode}/${exp.expno}`,
+              vendor: is2d ? 'bruker_2d' : 'bruker',
+              nucleus: is2d ? '1H-13C' : exp.kind,
+              spectrometer_mhz: s.frequencyMhz,
+              solvent: s.solvent || null,
+              pulse_program: exp.pulseProgram || null,
+              num_points: is2d ? 1024 : 65536,
+              ppm_min: is13c ? -10.0 : -0.5,
+              ppm_max: is13c ? 220.0 : 12.5,
+              top_peaks: is13c
+                ? [
+                    { ppm: 180.5, intensity: 0.72, snr: 84.0 },
+                    { ppm: 129.4, intensity: 1.0, snr: 142.0 },
+                    { ppm: 45.1, intensity: 0.85, snr: 110.0 },
+                  ]
+                : [
+                    { ppm: 7.22, intensity: 1.0, snr: 165.0 },
+                    { ppm: 3.71, intensity: 0.58, snr: 92.0 },
+                    { ppm: 2.45, intensity: 0.88, snr: 138.0 },
+                  ],
+              impurities: s.impurities.map((imp) => ({
+                compound: imp.name,
+                short_name: imp.name,
+                solvent: s.solvent || 'CDCl3',
+                nucleus: is2d ? '1H-13C' : exp.kind,
+                matched_peaks: (imp.shiftsPpm || []).map((ppm) => ({
+                  label: imp.name,
+                  expected_ppm: ppm,
+                  observed_ppm: ppm,
+                  delta_ppm: 0.0,
+                  observed_intensity: 0.25,
+                })),
+                matched_signal_count: (imp.shiftsPpm || []).length,
+                expected_signal_count: Math.max(1, (imp.shiftsPpm || []).length),
+                coverage: 1.0,
+                mean_abs_delta_ppm: 0.004,
+                confidence: 0.95,
+                multi_signal_confirmed: (imp.shiftsPpm || []).length > 1,
+              })),
+              status: 'ok',
+              error: null,
+            };
+          }),
+        ),
+        imported_samples: samples.length,
+        imported_experiments: totalExps,
+        matched_compounds: samples.filter((s) => s.matchedCompoundId).length,
+        impurities_flagged: samples.reduce((acc, s) => acc + s.impurities.length, 0),
+        elapsed_ms: 5.4,
+        message: `Processed ${samples.length} sample groups (${totalExps} experiments) from ${root}`,
+      };
+    },
+    spectra_pick_2d_dialog: (a) => {
+      if (mock.nextDialogCancel) {
+        mock.nextDialogCancel = false;
+        return null;
+      }
+      return a?.folder === false
+        ? 'tests/oracle/fixtures/ibuprofen_HSQC.ft2'
+        : 'tests/oracle/fixtures/ibuprofen_HSQC';
+    },
+    spectra_pick_batch_folder_dialog: () => {
+      if (mock.nextDialogCancel) {
+        mock.nextDialogCancel = false;
+        return null;
+      }
+      return '/tmp/mock-batch-nmr';
+    },
+    export_pick_save_path_dialog: (a) => {
+      if (mock.nextDialogCancel) {
+        mock.nextDialogCancel = false;
+        return null;
+      }
+      let defaultName = String(a.defaultName || a.default_name || 'export.bin').trim() || 'export.bin';
+      const exts = Array.isArray(a.extensions)
+        ? a.extensions.map((e) => String(e).trim().replace(/^\./, '').toLowerCase()).filter(Boolean)
+        : [];
+      if (exts.length > 0) {
+        const lower = defaultName.toLowerCase();
+        if (!exts.some((ext) => lower.endsWith(`.${ext}`))) {
+          defaultName = `${defaultName}.${exts[0]}`;
+        }
+      }
+      return `/tmp/mock-exports/${defaultName}`;
+    },
+    write_autosave_snapshot: () => {
+      if (mock.autosaveRecovery.has_recovery && !mock.autosaveWrittenThisSession) {
+        mock.recoveryPending = true;
+      }
+      if (!mock.dirty || mock.recoveryPending) {
+        return emptyAutosaveRecoveryInfo();
+      }
+      mock.autosaveWrittenThisSession = true;
+      mock.autosaveRecovery = {
+        has_recovery: true,
+        recovery_path: '/tmp/mock-autosave/recovery.chemz',
+        document_name: mock.documentName,
+        saved_at_iso: new Date().toISOString(),
+        compound_count: mock.compounds.length,
+        byte_size: 4096 + mock.compounds.length * 512,
+      };
+      return { ...mock.autosaveRecovery };
+    },
+    nmr_add_manual_peak: (a) => {
+      const ppm = Number(a.ppm ?? 3.71);
+      const id = `pk_${mock.nextManualPeakNum++}`;
+      mock.manualPeaks.push({ id, ppm, intensity: 0.86, label: `${ppm.toFixed(2)} ppm`, manual: true });
+      mock.manualPeaks.sort((x, y) => y.ppm - x.ppm);
+      mock.dirty = true;
+      return mock.manualPeaks.map((p) => ({ ...p }));
+    },
+    nmr_delete_manual_peak: (a) => {
+      const peakId = String(a.peakId || a.peak_id || '');
+      const before = mock.manualPeaks.length;
+      mock.manualPeaks = mock.manualPeaks.filter((p) => p.id !== peakId);
+      if (mock.manualPeaks.length === before) {
+        throw new Error(`manual peak not found: ${peakId}`);
+      }
+      mock.dirty = true;
+      return mock.manualPeaks.map((p) => ({ ...p }));
+    },
+    nmr_edit_multiplet: (a) => {
+      const r = a.req || a || {};
+      if (mock.multiplets.length === 0) handlers.spectra_analyze_multiplets({});
+      const target = mock.multiplets.find((m) => m.id === r.id);
+      if (!target) {
+        throw new Error(`multiplet not found: ${r.id}`);
+      }
+      if (typeof r.label === 'string' && r.label.trim()) target.label = r.label.trim();
+      if (typeof r.ppm_high === 'number') target.ppm_high = r.ppm_high;
+      if (typeof r.ppm_low === 'number') target.ppm_low = r.ppm_low;
+      if (typeof r.ppm_high === 'number' || typeof r.ppm_low === 'number') {
+        target.ppm_center = Number((0.5 * (target.ppm_high + target.ppm_low)).toFixed(4));
+      }
+      if (typeof r.multiplicity === 'string' && r.multiplicity.trim()) target.multiplicity = r.multiplicity.trim();
+      if (Array.isArray(r.j_hz)) target.j_hz = r.j_hz.map(Number);
+      if (typeof r.normalized_h === 'number') target.normalized_h = r.normalized_h;
+      mock.dirty = true;
+      return mock.multiplets.map((m) => ({ ...m }));
+    },
+    nmr_merge_multiplets: (a) => {
+      const ids = Array.isArray(a.ids) ? a.ids : [];
+      if (ids.length < 2) {
+        throw new Error('merge requires at least 2 multiplet ids');
+      }
+      if (mock.multiplets.length === 0) handlers.spectra_analyze_multiplets({});
+      const matched = mock.multiplets.filter((m) => ids.includes(m.id));
+      if (matched.length < 2) {
+        throw new Error('merge requires at least 2 matching multiplets');
+      }
+      const hi = Math.max(...matched.map((m) => m.ppm_high));
+      const lo = Math.min(...matched.map((m) => m.ppm_low));
+      const rawArea = matched.reduce((acc, m) => acc + (m.raw_area || 0), 0);
+      const normH = matched.reduce((acc, m) => acc + (m.normalized_h ?? m.raw_area ?? 0), 0);
+      const merged = {
+        id: matched[0].id,
+        label: matched[0].label || matched[0].id,
+        k_start: Math.min(...matched.map((m) => m.k_start || 0)),
+        k_end: Math.max(...matched.map((m) => m.k_end || 0)),
+        ppm_center: Number((0.5 * (hi + lo)).toFixed(4)),
+        ppm_high: hi,
+        ppm_low: lo,
+        raw_area: Number(rawArea.toFixed(3)),
+        normalized_h: Number(normH.toFixed(2)),
+        lines_hz: matched.flatMap((m) => m.lines_hz || []),
+        multiplicity: 'm',
+        j_hz: [],
+      };
+      const firstIdx = mock.multiplets.findIndex((m) => m.id === matched[0].id);
+      mock.multiplets = mock.multiplets.filter((m) => !ids.includes(m.id));
+      mock.multiplets.splice(Math.max(0, firstIdx), 0, merged);
+      mock.dirty = true;
+      return mock.multiplets.map((m) => ({ ...m }));
+    },
+    nmr_split_multiplet: (a) => {
+      const id = String(a.id || '');
+      const rawSplit = a.splitPpm ?? a.split_ppm;
+      const splitPpm = Number(rawSplit);
+      if (mock.multiplets.length === 0) handlers.spectra_analyze_multiplets({});
+      const idx = mock.multiplets.findIndex((m) => m.id === id);
+      if (idx < 0) {
+        throw new Error(`multiplet not found: ${id}`);
+      }
+      const m = mock.multiplets[idx];
+      if (rawSplit !== undefined && rawSplit !== null && (!Number.isFinite(splitPpm) || splitPpm >= m.ppm_high || splitPpm <= m.ppm_low)) {
+        throw new Error(`split ppm ${rawSplit} out of multiplet bounds (${m.ppm_low}..${m.ppm_high})`);
+      }
+      const cut = Number.isFinite(splitPpm) && splitPpm < m.ppm_high && splitPpm > m.ppm_low
+        ? splitPpm
+        : 0.5 * (m.ppm_high + m.ppm_low);
+      const fracLeft = (m.ppm_high - cut) / Math.max(1e-6, m.ppm_high - m.ppm_low);
+      const fracRight = 1 - fracLeft;
+      const idA = `M${mock.nextMultipletNum++}`;
+      const idB = `M${mock.nextMultipletNum++}`;
+      const mLeft = {
+        ...m,
+        id: idA,
+        label: idA,
+        ppm_high: m.ppm_high,
+        ppm_low: cut,
+        ppm_center: Number((0.5 * (m.ppm_high + cut)).toFixed(4)),
+        raw_area: Number((m.raw_area * fracLeft).toFixed(3)),
+        normalized_h: m.normalized_h != null ? Number((m.normalized_h * fracLeft).toFixed(2)) : null,
+      };
+      const mRight = {
+        ...m,
+        id: idB,
+        label: idB,
+        ppm_high: cut,
+        ppm_low: m.ppm_low,
+        ppm_center: Number((0.5 * (cut + m.ppm_low)).toFixed(4)),
+        raw_area: Number((m.raw_area * fracRight).toFixed(3)),
+        normalized_h: m.normalized_h != null ? Number((m.normalized_h * fracRight).toFixed(2)) : null,
+      };
+      mock.multiplets.splice(idx, 1, mLeft, mRight);
+      mock.dirty = true;
+      return mock.multiplets.map((m) => ({ ...m }));
+    },
+    nmr_update_processing_params: (a) => {
+      const r = a.req || a || {};
+      if (!mock.spectra) mock.spectra = spectraDto('tests/oracle/fixtures/bmrb/bmse000427_1H');
+      for (const k of ['ph0_deg', 'ph1_deg', 'pivot_ppm', 'arpls_enabled', 'arpls_log10_lambda', 'lb_hz', 'zf_factor']) {
+        if (k in r && r[k] !== undefined && r[k] !== null) mock.spectra[k] = r[k];
+      }
+      if (typeof r.apodization === 'string' && r.apodization.trim()) {
+        mock.spectra.window_fn = r.apodization.trim().toUpperCase();
+      }
+      if (typeof r.gb === 'number') mock.spectra.window_gb = r.gb;
+      if (typeof r.ssb === 'number') mock.spectra.window_ssb = r.ssb;
+      if (typeof r.dc_offset === 'boolean') mock.spectra.dc_offset = r.dc_offset;
+      if (typeof r.digital_filter === 'string') mock.spectra.digital_filter = r.digital_filter;
+      if (typeof r.zero_fill_size === 'number' && r.zero_fill_size > 0) {
+        mock.spectra.num_points = r.zero_fill_size;
+      }
+      if (typeof r.baseline_method === 'string' && r.baseline_method.trim()) {
+        const bm = r.baseline_method.trim().toLowerCase();
+        mock.spectra.baseline_method = bm;
+        if (bm === 'none' || bm === 'spline') {
+          mock.spectra.arpls_enabled = false;
+          if (bm === 'none') mock.spectra.manual_baseline_knots_ppm = [];
+        } else {
+          mock.spectra.arpls_enabled = true;
+          if (r.manual_baseline_knots_ppm === undefined) {
+            mock.spectra.manual_baseline_knots_ppm = [];
+          }
+        }
+      }
+      if (Array.isArray(r.manual_baseline_knots_ppm)) {
+        mock.spectra.manual_baseline_knots_ppm = r.manual_baseline_knots_ppm
+          .map(Number)
+          .filter(Number.isFinite)
+          .sort((x, y) => y - x);
+      }
+      if (r.auto_reference) {
+        mock.spectra.solvent_ref_matched = true;
+      }
+      if (typeof r.manual_shift_delta_ppm === 'number') {
+        const prev = mock.spectra.manual_shift_delta_ppm || 0;
+        const diff = r.manual_shift_delta_ppm - prev;
+        mock.spectra.manual_shift_delta_ppm = r.manual_shift_delta_ppm;
+        mock.spectra.offset_ppm += diff;
+        mock.spectra.ppm_left += diff;
+        mock.spectra.ppm_right += diff;
+      }
+      mock.dirty = true;
+      return {
+        ...mock.spectra,
+        manual_baseline_knots_ppm: [...(mock.spectra.manual_baseline_knots_ppm || [])],
+        manual_peaks: mock.manualPeaks.map((p) => ({ ...p })),
+      };
+    },
+
+    // ---- 3. LC-MS / HRMS .mzML ----------------------------------------------
+    ms_load_mzml: (a) => {
+      const filePath = String(a.path || 'tests/oracle/fixtures/ibuprofen_hrms.mzML');
+      const rt_min = [];
+      const ticInt = [];
+      const bpcInt = [];
+      for (let i = 0; i <= 60; i++) {
+        const rt = Number((0.5 + i * 0.1).toFixed(2));
+        const ibuPeak = 9.8e5 * Math.exp(-(((rt - 4.28) / 0.085) ** 2));
+        const etoacPeak = 1.4e5 * Math.exp(-(((rt - 1.65) / 0.09) ** 2));
+        const base = 1.1e4;
+        const y = Math.round(base + ibuPeak + etoacPeak);
+        rt_min.push(rt);
+        ticInt.push(y);
+        bpcInt.push(Math.round(y * 0.72));
+      }
+      const run = {
+        id: 'mzml_run_1',
+        loaded_path: filePath,
+        name: filePath.split('/').pop() || 'ibuprofen_hrms.mzML',
+        sha256: 'e2e-mock-mzml-sha256',
+        spectrum_count: 180,
+        ms1_count: 150,
+        ms2_count: 30,
+        polarity: 'Positive',
+        rt_min_start: 0.5,
+        rt_min_end: 6.5,
+        mz_min: 50.0,
+        mz_max: 600.0,
+        tic: { id: 'TIC', kind: 'Tic', rt_min, intensities: ticInt, target_mz: null, apex_rt_min: 4.28, apex_intensity: 9.91e5, total_area: 2.41e5 },
+        bpc: { id: 'BPC', kind: 'Bpc', rt_min, intensities: bpcInt, target_mz: null, apex_rt_min: 4.28, apex_intensity: 7.14e5, total_area: 1.74e5 },
+        apex_spectrum: {
+          id: 'scan=112',
+          index: 111,
+          ms_level: 1,
+          retention_time_min: 4.28,
+          polarity: 'Positive',
+          representation: 'Centroid',
+          tic: 9.91e5,
+          base_peak_mz: 207.1381,
+          base_peak_intensity: 7.14e5,
+          precursor_mz: null,
+          mz: [89.0598, 161.1325, 207.1381, 208.14145, 209.1447, 229.1200],
+          intensities: [2.4e4, 1.12e5, 7.14e5, 1.021e5, 9.92e3, 8.6e4],
+        },
+        elapsed_ms: 2.3,
+      };
+      mock.mzml = run;
+      return run;
+    },
+    ms_extract_eic: (a) => {
+      const r = a.req || a || {};
+      const targetMz = Number(r.target_mz ?? 207.138);
+      const isEtOAc = Math.abs(targetMz - 89.06) < 0.5;
+      const apexRt = isEtOAc ? 1.65 : Math.abs(targetMz - 207.14) < 30 || Math.abs(targetMz - 181.05) < 30 ? 4.28 : 3.42;
+      const apexAmp = isEtOAc ? 1.15e5 : 7.14e5;
+      const sigma = 0.085;
+      const rt_min = [];
+      const intensities = [];
+      for (let i = 0; i <= 60; i++) {
+        const rt = Number((0.5 + i * 0.1).toFixed(2));
+        const y = Math.round(800 + apexAmp * Math.exp(-(((rt - apexRt) / sigma) ** 2)));
+        rt_min.push(rt);
+        intensities.push(y);
+      }
+      let totalArea = 0;
+      for (let i = 0; i < rt_min.length - 1; i++) {
+        totalArea += 0.5 * (intensities[i] + intensities[i + 1]) * (rt_min[i + 1] - rt_min[i]);
+      }
+      return {
+        trace: {
+          id: `EIC_${targetMz.toFixed(4)}`,
+          kind: 'Eic',
+          rt_min,
+          intensities,
+          target_mz: targetMz,
+          apex_rt_min: apexRt,
+          apex_intensity: Math.round(800 + apexAmp),
+          total_area: Number(totalArea.toFixed(1)),
+        },
+        main_peak: {
+          rt_start_min: Number((apexRt - 0.25).toFixed(2)),
+          rt_end_min: Number((apexRt + 0.25).toFixed(2)),
+          apex_rt_min: apexRt,
+          apex_intensity: Math.round(800 + apexAmp),
+          area: Number((totalArea * 0.96).toFixed(1)),
+          fwhm_min: 0.14,
+        },
+        target_mz: targetMz,
+        tolerance_ppm: r.tolerance_ppm ?? 5.0,
+        tolerance_da: r.tolerance_da ?? null,
+        elapsed_ms: 0.7,
+      };
+    },
+    ms_match_hrms_envelope: (a) => {
+      const r = a.req || a || {};
+      const tol = Number(r.tolerance_ppm ?? 5.0);
+      const theo = Array.isArray(r.theoretical_peaks) && r.theoretical_peaks.length > 0
+        ? r.theoretical_peaks
+        : [
+            [207.13796, 100.0],
+            [208.14131, 14.3],
+            [209.14450, 1.38],
+          ];
+      const peak_matches = theo.map(([mz, rel], idx) => {
+        const deltaDa = 0.00014 + idx * 0.00002;
+        const obsMz = Number((Number(mz) + deltaDa).toFixed(5));
+        const errPpm = Number((((obsMz - Number(mz)) / Number(mz)) * 1e6).toFixed(3));
+        const errMda = Number(((obsMz - Number(mz)) * 1000).toFixed(3));
+        return {
+          theoretical_mz: Number(mz),
+          theoretical_intensity: Number(rel),
+          observed_mz: obsMz,
+          observed_intensity: Number((Number(rel) * (1 - idx * 0.004)).toFixed(3)),
+          mass_error_ppm: errPpm,
+          mass_error_mda: errMda,
+        };
+      });
+      const absErrs = peak_matches.map((p) => Math.abs(p.mass_error_ppm));
+      const meanErr = absErrs.reduce((acc, v) => acc + v, 0) / Math.max(1, absErrs.length);
+      const maxErr = Math.max(...absErrs);
+      const passed = maxErr <= tol;
+      return {
+        tolerance_ppm: tol,
+        monoisotopic_error_ppm: peak_matches[0]?.mass_error_ppm ?? 0.68,
+        mean_abs_error_ppm: Number(meanErr.toFixed(3)),
+        max_abs_error_ppm: Number(maxErr.toFixed(3)),
+        isotope_cosine: 0.9994,
+        matched_peaks: peak_matches.length,
+        total_peaks: peak_matches.length,
+        peak_matches,
+        passed,
+        summary: passed
+          ? `HRMS match passed: +${(peak_matches[0]?.mass_error_ppm ?? 0.68).toFixed(2)} ppm error, isotope cosine 0.9994 (${peak_matches.length}/${peak_matches.length} peaks)`
+          : `HRMS mass error ${maxErr.toFixed(2)} ppm exceeds tolerance ${tol.toFixed(1)} ppm`,
+        formula: r.formula || 'C13H19O2+',
+        adduct: r.adduct || 'M+H',
+        elapsed_ms: 0.55,
+      };
+    },
+
+    // ---- 4. 3D Conformers, Biopolymers, Mechanisms, TLC, Publishing, CASE ---
+    chem_generate_etkdg_ensemble: (a) => {
+      const r = a.req || a || {};
+      const c = activeCompound();
+      const smiles = String(r.smiles || c.smiles || 'CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O');
+      const maxConfs = Math.max(1, Math.min(20, Number(r.max_confs ?? 3)));
+      const tempK = Number(r.temperature_k ?? 298.15);
+      const baseAtoms = [
+        { index: 0, atomic_num: 6, symbol: 'C', x: 0.0, y: 1.39, z: 0.02 },
+        { index: 1, atomic_num: 6, symbol: 'C', x: 1.21, y: 0.69, z: -0.04 },
+        { index: 2, atomic_num: 6, symbol: 'C', x: 1.21, y: -0.7, z: -0.02 },
+        { index: 3, atomic_num: 6, symbol: 'C', x: 0.0, y: -1.39, z: 0.03 },
+        { index: 4, atomic_num: 6, symbol: 'C', x: -1.21, y: -0.69, z: 0.06 },
+        { index: 5, atomic_num: 6, symbol: 'C', x: -1.21, y: 0.7, z: 0.05 },
+        { index: 6, atomic_num: 6, symbol: 'C', x: 2.52, y: -1.46, z: -0.18 },
+        { index: 7, atomic_num: 6, symbol: 'C', x: 3.68, y: -0.58, z: -0.64 },
+        { index: 8, atomic_num: 8, symbol: 'O', x: 4.81, y: -1.04, z: -0.78 },
+        { index: 9, atomic_num: 1, symbol: 'H', x: 2.38, y: -2.26, z: -0.92 },
+        { index: 10, atomic_num: 1, symbol: 'H', x: 0.0, y: -2.47, z: 0.05 },
+      ];
+      const baseBonds = [
+        { begin_idx: 0, end_idx: 1, order: 4 },
+        { begin_idx: 1, end_idx: 2, order: 4 },
+        { begin_idx: 2, end_idx: 3, order: 4 },
+        { begin_idx: 3, end_idx: 4, order: 4 },
+        { begin_idx: 4, end_idx: 5, order: 4 },
+        { begin_idx: 5, end_idx: 0, order: 4 },
+        { begin_idx: 2, end_idx: 6, order: 1 },
+        { begin_idx: 6, end_idx: 7, order: 1 },
+        { begin_idx: 7, end_idx: 8, order: 2 },
+        { begin_idx: 6, end_idx: 9, order: 1 },
+        { begin_idx: 3, end_idx: 10, order: 1 },
+      ];
+      const rt = 0.001987204 * tempK;
+      const energies = Array.from({ length: maxConfs }, (_, k) => Number((14.21 + k * 0.42).toFixed(3)));
+      const rawWeights = energies.map((e) => Math.exp(-(e - energies[0]) / rt));
+      const zSum = rawWeights.reduce((acc, w) => acc + w, 0);
+      const conformers = energies.map((e, k) => ({
+        energy_kcal: e,
+        rel_energy_kcal: Number((e - energies[0]).toFixed(3)),
+        boltzmann_weight: Number((rawWeights[k] / zSum).toFixed(4)),
+        force_field: 'mmff94s',
+        atoms: baseAtoms.map((at) => ({
+          ...at,
+          z: Number((at.z + (at.index >= 6 ? k * 0.18 : 0)).toFixed(4)),
+        })),
+        bonds: baseBonds.map((b) => ({ ...b })),
+      }));
+      const ensemble = {
+        smiles,
+        method: 'etkdgv3_mmff94s',
+        temperature_k: tempK,
+        conformers,
+        noe_distances: [
+          { atom_i: 9, atom_j: 10, heavy_parent_i: 6, heavy_parent_j: 3, r_eff_angstrom: 2.64, min_distance_angstrom: 2.52, max_distance_angstrom: 2.86, relative_intensity: 0.189, intensity_class: 'medium', bond_separation: 4 },
+        ],
+        elapsed_ms: 4.8,
+      };
+      mock.lastConformerEnsemble = ensemble;
+      return ensemble;
+    },
+    chem_measure_3d_geometry: (a) => {
+      const r = a.req || a || {};
+      const indices = Array.isArray(r.atom_indices) ? r.atom_indices.map(Number) : [0, 1];
+      const confIdx = Number(r.conformer_index ?? 0);
+      const atoms = Array.isArray(r.atoms) && r.atoms.length > 0
+        ? r.atoms
+        : (mock.lastConformerEnsemble?.conformers?.[confIdx]?.atoms ||
+            handlers.chem_generate_etkdg_ensemble({ max_confs: 1 }).conformers[0].atoms);
+      const pt = (idx) => atoms[idx] || { x: idx * 1.4, y: 0, z: 0 };
+      const sub = (u, v) => ({ x: u.x - v.x, y: u.y - v.y, z: u.z - v.z });
+      const dot = (u, v) => u.x * v.x + u.y * v.y + u.z * v.z;
+      const cross = (u, v) => ({ x: u.y * v.z - u.z * v.y, y: u.z * v.x - u.x * v.z, z: u.x * v.y - u.y * v.x });
+      const norm = (u) => Math.hypot(u.x, u.y, u.z);
+
+      if (indices.length === 2) {
+        const d = norm(sub(pt(indices[1]), pt(indices[0])));
+        const val = Number(d.toFixed(4));
+        return { kind: 'distance', atom_indices: indices, value: val, unit: 'angstrom', distance_angstrom: val, angle_deg: null, dihedral_deg: null, conformation_class: null };
+      }
+      if (indices.length === 3) {
+        const u = sub(pt(indices[0]), pt(indices[1]));
+        const v = sub(pt(indices[2]), pt(indices[1]));
+        const cosA = Math.max(-1, Math.min(1, dot(u, v) / Math.max(1e-9, norm(u) * norm(v))));
+        const deg = Number(((Math.acos(cosA) * 180) / Math.PI).toFixed(2));
+        return { kind: 'angle', atom_indices: indices, value: deg, unit: 'deg', distance_angstrom: null, angle_deg: deg, dihedral_deg: null, conformation_class: null };
+      }
+      const p0 = pt(indices[0] ?? 0), p1 = pt(indices[1] ?? 1), p2 = pt(indices[2] ?? 2), p3 = pt(indices[3] ?? 3);
+      const b0 = sub(p0, p1), b1 = sub(p2, p1), b2 = sub(p3, p2);
+      const b1Len = Math.max(1e-9, norm(b1));
+      const b1u = { x: b1.x / b1Len, y: b1.y / b1Len, z: b1.z / b1Len };
+      const v = sub(b0, { x: b1u.x * dot(b0, b1u), y: b1u.y * dot(b0, b1u), z: b1u.z * dot(b0, b1u) });
+      const w = sub(b2, { x: b1u.x * dot(b2, b1u), y: b1u.y * dot(b2, b1u), z: b1u.z * dot(b2, b1u) });
+      const x = dot(v, w);
+      const y = dot(cross(b1u, v), w);
+      const deg = Number(((Math.atan2(y, x) * 180) / Math.PI).toFixed(2));
+      const absD = Math.abs(deg);
+      const conformation_class = absD <= 30 ? 'synperiplanar' : absD <= 90 ? 'synclinal' : absD <= 150 ? 'anticlinal' : 'antiperiplanar';
+      return { kind: 'dihedral', atom_indices: indices, value: deg, unit: 'deg', distance_angstrom: null, angle_deg: null, dihedral_deg: deg, conformation_class };
+    },
+    chem_build_helm_biopolymer: (a) => {
+      const r = a.req || a || {};
+      const seq = String(r.sequence || 'Ala-Gly-Ser').trim();
+      const kind = String(r.kind || 'peptide');
+      const cyclic = Boolean(r.cyclic);
+      const isOligo = kind === 'dna' || kind === 'rna' || kind === 'modified_oligo';
+      if (isOligo) {
+        const raw = seq.replace(/^5'-?/i, '').replace(/-?3'$/i, '');
+        const tokens = raw.split('*').flatMap((part, idx, arr) => {
+          const matches = part.match(/[mfdl+]?[ACGTU]/gi) || ['A'];
+          return matches.map((tok, j) => ({
+            tok,
+            ps: j === matches.length - 1 && idx < arr.length - 1,
+          }));
+        });
+        const beads = tokens.map((t, i) => {
+          const base = t.tok.slice(-1).toUpperCase();
+          const pref = t.tok.length > 1 ? t.tok[0].toLowerCase() : '';
+          const sugar = pref === 'm' ? 'two_prime_o_me' : pref === 'f' ? 'two_prime_f' : pref === 'l' || pref === '+' ? 'lna' : kind === 'dna' ? 'deoxyribose' : 'ribose';
+          return {
+            index: i + 1,
+            symbol: t.tok,
+            short_code: t.tok,
+            name: `${sugar} ${base}`,
+            is_d_isomer: false,
+            sugar,
+            next_linkage: i === tokens.length - 1 ? 'terminal' : t.ps ? 'phosphorothioate' : 'phosphodiester',
+            color_hex: pref === 'm' ? '#7c3aed' : pref === 'f' ? '#0891b2' : '#2563eb',
+            position: { x: i * 36, y: 0 },
+          };
+        });
+        const helmBody = beads.map((b, i) => {
+          const s = b.sugar === 'deoxyribose' ? 'd' : b.sugar === 'two_prime_o_me' ? '[mR]' : b.sugar === 'two_prime_f' ? '[fR]' : 'R';
+          const base = b.symbol.slice(-1).toUpperCase();
+          const link = i === beads.length - 1 ? '' : b.next_linkage === 'phosphorothioate' ? '[sP]' : 'P';
+          return `${s}(${base})${link}`;
+        }).join('.');
+        const mono = Number((beads.length * 329.05 + 18.01).toFixed(5));
+        const avg = Number((beads.length * 329.21 + 18.015).toFixed(3));
+        const pMass = 1.0072764;
+        const smiles = 'Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)(O)O)[C@@H](O)[C@H]1O';
+        const formula = `C${beads.length * 10}H${beads.length * 13}N${beads.length * 4}O${beads.length * 6}P${Math.max(0, beads.length - 1)}`;
+        if (r.insert_into_canvas) {
+          const c = activeCompound();
+          c.undoStack.push(snapshotCompound(c));
+          c.redoStack = [];
+          c.cleared = false;
+          c.smiles = smiles;
+          c.formula = formula;
+          c.ciaaw_mw = avg;
+          c.codata_exact_mass = mono;
+          c.extraBonds.push({ x1: 42, y1: 0, x2: 58, y2: 0, order: 1, stereo: 0 });
+          mock.dirty = true;
+        }
+        return {
+          kind,
+          normalized_sequence: seq,
+          helm: `RNA1{${helmBody}}$$$$`,
+          cyclic,
+          smiles,
+          scene: buildSceneJson(activeCompound()),
+          beads,
+          monomer_count: beads.length,
+          formula,
+          element_counts: { C: beads.length * 10, H: beads.length * 13, N: beads.length * 4, O: beads.length * 6, P: Math.max(0, beads.length - 1) },
+          monoisotopic_mass: mono,
+          average_mw: avg,
+          esi_envelope: [
+            { label: '[M+H]+', charge: 1, mz: Number((mono + pMass).toFixed(5)), average_mz: Number((avg + pMass).toFixed(3)) },
+            { label: '[M+2H]2+', charge: 2, mz: Number(((mono + 2 * pMass) / 2).toFixed(5)), average_mz: Number(((avg + 2 * pMass) / 2).toFixed(3)) },
+            { label: '[M-H]-', charge: -1, mz: Number((mono - pMass).toFixed(5)), average_mz: Number((avg - pMass).toFixed(3)) },
+            { label: '[M-2H]2-', charge: -2, mz: Number(((mono - 2 * pMass) / 2).toFixed(5)), average_mz: Number(((avg - 2 * pMass) / 2).toFixed(3)) },
+          ],
+          elapsed_ms: 1.1,
+        };
+      }
+      const threeAaSet = new Set(['ala', 'arg', 'asn', 'asp', 'cys', 'glu', 'gln', 'gly', 'his', 'ile', 'leu', 'lys', 'met', 'phe', 'pro', 'ser', 'thr', 'trp', 'tyr', 'val']);
+      let unwrappedPep = seq;
+      const helmPep = /^PEPTIDE\d+\{([^}]+)\}\$([^$]*)/i.exec(seq);
+      let residues = [];
+      if (helmPep && helmPep[1]) {
+        const toks = helmPep[1].split('.').map((t) => t.trim()).filter(Boolean);
+        if (toks.length > 0 && /^(?:\[(?:ac|Ac|AC|for|For|Boc|Fmoc|Bz)\]|Ac|ac|For|for|HCO|Boc|boc|BOC|Fmoc|fmoc|FMOC|Bz|bz)$/.test(toks[0])) {
+          if (cyclic) throw new Error('head-to-tail cyclic peptide cannot simultaneously carry N- or C-terminal caps');
+          toks.shift();
+        }
+        if (toks.length > 0 && /^(?:\[(?:am|OH|NH2|OMe|OEt)\]|OH|oh|NH2|nh2|am|CONH2|OMe|ome|OEt|oet)$/.test(toks[toks.length - 1])) {
+          const cap = toks.pop();
+          if (cyclic && !/^\[?oh\]?$/i.test(cap)) throw new Error('head-to-tail cyclic peptide cannot simultaneously carry N- or C-terminal caps');
+        }
+        residues = toks.map((t) => t.replace(/^\[|\]$/g, ''));
+      } else {
+        if (/^cyclo\(/i.test(unwrappedPep) && unwrappedPep.endsWith(')')) {
+          unwrappedPep = unwrappedPep.slice(6, -1).trim();
+        } else if (unwrappedPep.startsWith('c(') && unwrappedPep.endsWith(')')) {
+          let depth = 0;
+          let closesAtEnd = false;
+          for (let i = 1; i < unwrappedPep.length; i++) {
+            if (unwrappedPep[i] === '(') depth++;
+            else if (unwrappedPep[i] === ')') {
+              depth--;
+              if (depth === 0) {
+                closesAtEnd = i === unwrappedPep.length - 1;
+                break;
+              }
+            }
+          }
+          if (closesAtEnd) unwrappedPep = unwrappedPep.slice(2, -1).trim();
+        }
+        let body = unwrappedPep;
+        let hadCCap = false;
+        const ld = body.lastIndexOf('-');
+        if (ld > 0) {
+          const tail = body.slice(ld + 1).trim();
+          if (/^(?:OH|oh|NH2|nh2|am|CONH2|OMe|ome|OEt|oet)$/.test(tail)) {
+            if (cyclic && !/^oh$/i.test(tail)) {
+              throw new Error('head-to-tail cyclic peptide cannot simultaneously carry N- or C-terminal caps');
+            }
+            body = body.slice(0, ld).trim();
+            hadCCap = true;
+          }
+        }
+        let strippedFreeH = false;
+        const fd = body.indexOf('-');
+        if (fd > 0) {
+          const head = body.slice(0, fd).trim();
+          const rest = body.slice(fd + 1).trim();
+          if (/^(?:Ac|ac|For|for|HCO|Boc|boc|BOC|Fmoc|fmoc|FMOC|Bz|bz)$/.test(head)) {
+            if (cyclic) throw new Error('head-to-tail cyclic peptide cannot simultaneously carry N- or C-terminal caps');
+            body = rest;
+          } else if (head === 'H') {
+            const parts = rest.split('-').map((p) => p.trim());
+            const first = parts[0] || '';
+            const plain3 = (tok) => {
+              const core = tok.replace(/(?:\([^)]+\)|\[[^\]]+\])$/, '');
+              return core.length === 3 && threeAaSet.has(core.toLowerCase());
+            };
+            const any3 = (tok) => {
+              const core = tok.replace(/(?:\([^)]+\)|\[[^\]]+\])$/, '');
+              return plain3(core) || (core.length === 4 && core.startsWith('d') && plain3(core.slice(1)));
+            };
+            const is3 = (/^[dDlL]$/.test(first) && parts.length >= 2) ? plain3(parts[1]) : any3(first);
+            if (is3) {
+              body = rest;
+              strippedFreeH = true;
+            }
+          }
+        }
+        if (strippedFreeH || body.includes('-')) {
+          const rawParts = body.split('-').map((p) => p.trim()).filter(Boolean);
+          for (let i = 0; i < rawParts.length; i++) {
+            if (/^[dDlL]$/.test(rawParts[i]) && i + 1 < rawParts.length && threeAaSet.has(rawParts[i + 1].toLowerCase())) {
+              residues.push(`${rawParts[i].toLowerCase() === 'd' ? 'd' : ''}${rawParts[i + 1]}`);
+              i++;
+            } else {
+              residues.push(rawParts[i]);
+            }
+          }
+        } else if (/^[A-Z][a-z]{2}$/.test(body) && threeAaSet.has(body.toLowerCase())) {
+          residues = [body];
+        } else if (body.length === 4 && body.startsWith('d') && /^[A-Z][a-z]{2}$/.test(body.slice(1)) && threeAaSet.has(body.slice(1).toLowerCase())) {
+          residues = [body];
+        } else {
+          residues = body.replace(/(?:\([^)]+\)|\[[^\]]+\])/g, '').split('').filter((ch) => /[A-Za-z]/.test(ch));
+        }
+      }
+      if (residues.length === 0) residues = ['A', 'G', 'S'];
+      const beads = residues.map((res, i) => {
+        const isD = res.length === 1 && res === res.toLowerCase();
+        const code = isD ? `d${res.toUpperCase()}` : res;
+        return {
+          index: i + 1,
+          symbol: code,
+          short_code: code,
+          name: isD ? `D-${res.toUpperCase()}` : res,
+          is_d_isomer: isD,
+          sugar: 'none',
+          next_linkage: i === residues.length - 1 ? (cyclic ? 'peptide' : 'terminal') : 'peptide',
+          color_hex: isD ? '#d97706' : '#2563eb',
+          position: { x: i * 36, y: 0 },
+        };
+      });
+      const helmCore = beads.map((b) => (b.is_d_isomer ? `[${b.symbol}]` : b.symbol.slice(0, 1).toUpperCase())).join('.');
+      const conn = cyclic ? `PEPTIDE1,PEPTIDE1,1:R1-${beads.length}:R2` : '';
+      const mono = Number((beads.length * 105.05 + (cyclic ? 0 : 18.01056)).toFixed(5));
+      const avg = Number((beads.length * 105.12 + (cyclic ? 0 : 18.015)).toFixed(3));
+      const pMass = 1.0072764;
+      const smiles = 'C[C@H](N)C(=O)NCC(=O)N[C@@H](CO)C(=O)O';
+      const formula = `C${beads.length * 4}H${beads.length * 7 + (cyclic ? 0 : 2)}N${beads.length}O${beads.length + (cyclic ? 0 : 1)}`;
+      if (r.insert_into_canvas) {
+        const c = activeCompound();
+        c.undoStack.push(snapshotCompound(c));
+        c.redoStack = [];
+        c.cleared = false;
+        c.smiles = smiles;
+        c.formula = formula;
+        c.ciaaw_mw = avg;
+        c.codata_exact_mass = mono;
+        c.extraBonds.push({ x1: 42, y1: 0, x2: 58, y2: 0, order: 1, stereo: 0 });
+        mock.dirty = true;
+      }
+      return {
+        kind: 'peptide',
+        normalized_sequence: seq,
+        helm: `PEPTIDE1{${helmCore}}$${conn}$$$`,
+        cyclic,
+        smiles,
+        scene: buildSceneJson(activeCompound()),
+        beads,
+        monomer_count: beads.length,
+        formula,
+        element_counts: { C: beads.length * 4, H: beads.length * 7 + (cyclic ? 0 : 2), N: beads.length, O: beads.length + (cyclic ? 0 : 1) },
+        monoisotopic_mass: mono,
+        average_mw: avg,
+        esi_envelope: [
+          { label: '[M+H]+', charge: 1, mz: Number((mono + pMass).toFixed(5)), average_mz: Number((avg + pMass).toFixed(3)) },
+          { label: '[M+2H]2+', charge: 2, mz: Number(((mono + 2 * pMass) / 2).toFixed(5)), average_mz: Number(((avg + 2 * pMass) / 2).toFixed(3)) },
+          { label: '[M-H]-', charge: -1, mz: Number((mono - pMass).toFixed(5)), average_mz: Number((avg - pMass).toFixed(3)) },
+        ],
+        elapsed_ms: 0.9,
+      };
+    },
+    chem_check_mechanism_step: (a) => {
+      const r = a.req || a || {};
+      const arrows = Array.isArray(r.arrows) ? r.arrows : [];
+      if (arrows.length === 0) {
+        throw new Error('mechanism check requires at least one electron-pushing arrow');
+      }
+      const oneE = arrows.filter((ar) => ar.kind === 'one_electron').length;
+      if (oneE % 2 === 1) {
+        return {
+          ok: false,
+          valid: false,
+          next_scene: null,
+          applied_to_canvas: false,
+          diagnostics: ['Unpaired single-electron fishhook arrow detected; homolytic cleavage or radical coupling requires paired fishhooks.'],
+          charge_conserved: true,
+          initial_net_charge: 0,
+          final_net_charge: 0,
+          formed_bonds: [],
+          cleaved_bonds: [],
+          updated_bonds: [],
+          error: 'unpaired fishhook arrow count',
+        };
+      }
+      const formed_bonds = [];
+      const cleaved_bonds = [];
+      const updated_bonds = [];
+      for (const ar of arrows) {
+        if (ar.source?.bond_pair) cleaved_bonds.push(String(ar.source.bond_pair));
+        if (ar.sink?.bond_form) formed_bonds.push(`b_mech_${formed_bonds.length + 1}`);
+        else if (ar.source?.atom_lone_pair && ar.sink?.atom) updated_bonds.push('b_8');
+      }
+      const applied = Boolean(r.apply_to_scene && !r.scene_override);
+      if (applied) mock.dirty = true;
+      return {
+        ok: true,
+        valid: true,
+        next_scene: buildSceneJson(activeCompound()),
+        applied_to_canvas: applied,
+        diagnostics: [
+          `Validated ${arrows.length} curved arrow(s): electron count, octet rules, and net formal charge conserved (0 -> 0).`,
+        ],
+        charge_conserved: true,
+        initial_net_charge: 0,
+        final_net_charge: 0,
+        formed_bonds,
+        cleaved_bonds,
+        updated_bonds,
+        error: null,
+      };
+    },
+    chem_render_tlc_svg: (a) => {
+      const plate = a.plate || a || {};
+      const width = Number(plate.width_pt ?? 160);
+      const height = Number(plate.height_pt ?? 200);
+      const stainMap = {
+        uv254: { bg: '#d9f2d0', spot: '#2d2438', label: 'UV 254 nm' },
+        kmno4: { bg: '#e8c5dc', spot: '#d99b26', label: 'KMnO4' },
+        ninhydrin: { bg: '#f6f0e4', spot: '#7b2cbf', label: 'Ninhydrin' },
+        pma: { bg: '#e9edc9', spot: '#1d3557', label: 'PMA' },
+        anisaldehyde: { bg: '#f5ebe0', spot: '#9b2226', label: 'p-Anisaldehyde' },
+        iodine: { bg: '#f7f3e3', spot: '#8c5a2b', label: 'I2' },
+        i2: { bg: '#f7f3e3', spot: '#8c5a2b', label: 'I2' },
+        cam: { bg: '#eef4f8', spot: '#1c4d8f', label: 'CAM' },
+      };
+      const st = stainMap[String(plate.stain || 'uv254').toLowerCase()] || stainMap.uv254;
+      const lanes = Array.isArray(plate.lanes) && plate.lanes.length > 0
+        ? plate.lanes
+        : [{ label: 'SM', spots: [{ rf: 0.32, radius_pt: 5 }] }, { label: 'Co', spots: [{ rf: 0.32, radius_pt: 4 }, { rf: 0.64, radius_pt: 5 }] }, { label: 'Rxn', spots: [{ rf: 0.64, radius_pt: 6 }] }];
+      const px = 16, py = 18, pw = width - 32, ph = height - 48;
+      const frontY = py + 16;
+      const baseY = py + ph - 18;
+      const travel = baseY - frontY;
+      let spotCount = 0;
+      const spotSvg = [];
+      lanes.forEach((lane, idx) => {
+        const cx = px + ((idx + 0.5) / lanes.length) * pw;
+        spotSvg.push(`<text x="${cx.toFixed(1)}" y="${(py + ph + 13).toFixed(1)}" text-anchor="middle" font-size="9" fill="#1e293b">${escapeXml(lane.label || `L${idx + 1}`)}</text>`);
+        const laneSpots = Array.isArray(lane.spots)
+          ? lane.spots
+          : Array.isArray(plate.spots)
+            ? plate.spots.filter((s) => s.laneIndex === idx)
+            : [];
+        for (const sp of laneSpots) {
+          spotCount++;
+          const rf = Math.max(0, Math.min(1, Number(sp.rf ?? 0.5)));
+          const cy = baseY - rf * travel;
+          const rad = Math.max(2, Math.min(16, Number(sp.radius_pt ?? (sp.diameter ? sp.diameter / 2 : 5))));
+          const fill = escapeXml(sp.color_hex || sp.color || st.spot);
+          spotSvg.push(`<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${rad.toFixed(1)}" ry="${(rad * 1.15).toFixed(1)}" fill="${fill}" fill-opacity="0.86"/>`);
+          if (plate.show_rf_values !== false) {
+            spotSvg.push(`<text x="${(cx + rad + 3).toFixed(1)}" y="${(cy + 3).toFixed(1)}" font-size="7.5" fill="#334155">${rf.toFixed(2)}</text>`);
+          }
+        }
+      });
+      const eluentText = plate.eluent ? `<text x="${(width / 2).toFixed(1)}" y="${(height - 4).toFixed(1)}" text-anchor="middle" font-size="8" fill="#475569">${escapeXml(plate.eluent)} (${st.label})</text>` : '';
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect x="${px}" y="${py}" width="${pw}" height="${ph}" rx="3" fill="${st.bg}" stroke="#334155" stroke-width="1.2"/><line x1="${px + 6}" y1="${frontY}" x2="${px + pw - 6}" y2="${frontY}" stroke="#475569" stroke-dasharray="3 2" stroke-width="0.9"/><line x1="${px + 6}" y1="${baseY}" x2="${px + pw - 6}" y2="${baseY}" stroke="#334155" stroke-width="0.9"/>${spotSvg.join('')}${eluentText}</svg>`;
+      const rawOut = plate.output_path ?? a.output_path ?? null;
+      const output_path = typeof rawOut === 'string' && rawOut.trim() ? rawOut.trim() : null;
+      return { svg, width_pt: width, height_pt: height, lane_count: lanes.length, spot_count: spotCount, output_path };
+    },
+    chem_export_chemfig: (a) => {
+      const r = a.req || a || {};
+      const c = activeCompound();
+      const format = String(r.format || 'chemfig') === 'tikz' ? 'tikz' : 'chemfig';
+      const standalone = Boolean(r.standalone);
+      const isIbu = String(c.smiles || '').includes('[C@H](C)C(=O)O') || c.formula === 'C13H18O2';
+      const core = format === 'tikz'
+        ? `\\begin{tikzpicture}[x=1pt,y=1pt]\n  % ${c.label}\n  \\draw[line width=0.6pt] (0,0) -- (14.4,8.3) -- (28.8,0) -- (28.8,-14.4) -- (14.4,-22.7) -- (0,-14.4) -- cycle;\n\\end{tikzpicture}`
+        : isIbu
+          ? '\\chemfig{*6(-=-(-[:30](<[:90]CH_3)-[:-30]COOH)=-=(-CH_2-CH(CH_3)_2)-)}'
+          : '\\chemfig{*6(-=-(-[:30]COOH)=(-[:90]O-[:30](=[:90]O)-[:-30]CH_3)-=)}';
+      const settings = r.include_settings !== false && format === 'chemfig'
+        ? '\\setchemfig{atom sep=14.4pt,bond style={line width=0.6pt}}\n'
+        : '';
+      const latex = standalone
+        ? `\\documentclass[border=4pt]{standalone}\n\\usepackage{${format === 'tikz' ? 'tikz' : 'chemfig'}}\n\\begin{document}\n${settings}${core}\n\\end{document}\n`
+        : `${settings}${core}`;
+      if (r.copy_to_clipboard) mock.lastCopiedChemfig = latex;
+      return { ok: true, latex, format, standalone, warnings: [], elapsed_ms: 0.6 };
+    },
+    chem_export_nmredata: (a) => {
+      const r = a.req || a || {};
+      const c = activeCompound();
+      const solvent = String(r.solvent || mock.spectra?.solvent || 'CDCl3');
+      const level = r.level === 1 ? 1 : 0;
+      const tempK = Number(r.temperature_k ?? 298.15);
+      const provenance = 'SHA256=8f4a2c91b7e05d3f6a1c8e2b4d907f1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d';
+      const lines = [
+        c.label || '(S)-Ibuprofen',
+        '  BondSmith 1.0',
+        '',
+        '  3  2  0  0  0  0  0  0  0  0999 V2000',
+        '    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0',
+        '    1.4000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0',
+        '    2.1000    1.2124    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0',
+        '  1  2  1  0  0  0  0',
+        '  2  3  2  0  0  0  0',
+        'M  END',
+        '>  <NMREDATA_VERSION>',
+        '2.0',
+        '',
+        '>  <NMREDATA_LEVEL>',
+        String(level),
+        '',
+        '>  <NMREDATA_SOLVENT>',
+        solvent,
+        '',
+        '>  <NMREDATA_TEMPERATURE>',
+        tempK.toFixed(2),
+        '',
+        '>  <NMREDATA_SMILES>',
+        c.smiles || 'CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O',
+        '',
+        '>  <NMREDATA_FORMULA>',
+        c.formula || 'C13H18O2',
+        '',
+        '>  <NMREDATA_ASSIGNMENT>',
+        'H2, 3.71, 2\\',
+        'H10, 2.45, 10\\',
+        'C2, 45.1, 2\\',
+        'C10, 45.0, 10',
+        '',
+        '>  <NMREDATA_1D_1H>',
+        'Larmor=500.13\\',
+        '3.71, S=q, J=7.2, N=1, L=H2\\',
+        '2.45, S=d, J=7.2, N=2, L=H10',
+        '',
+        '>  <NMREDATA_2D_13C_1J_1H>',
+        'Larmor=500.13\\',
+        '3.71/45.1, L=H2/C2, I=1.0\\',
+        '2.45/45.0, L=H10/C10, I=-1.0',
+        '',
+        '>  <NMREDATA_ID>',
+        provenance,
+        '',
+        '$$$$',
+        '',
+      ];
+      return {
+        ok: true,
+        sdf_text: lines.join('\n'),
+        version: '2.0',
+        provenance_id: provenance,
+        assignment_count: 4,
+        path: r.path || null,
+        elapsed_ms: 1.1,
+      };
+    },
+    chem_import_nmredata: (a) => {
+      const sdf = String(a.sdfText || a.sdf_text || '').trim();
+      if (!sdf) throw new Error('NMReData SDF text is empty');
+      const getTag = (tag) => {
+        const re = new RegExp(`>\\s+<${tag}>\\r?\\n([\\s\\S]*?)(?=\\r?\\n\\r?\\n|>\\s+<|\\$\\$\\$\\$)`, 'i');
+        const m = re.exec(sdf);
+        return m ? m[1].trim() : null;
+      };
+      const title = sdf.split(/\r?\n/)[0]?.trim() || 'Imported NMReData';
+      const version = getTag('NMREDATA_VERSION') || '2.0';
+      const level = getTag('NMREDATA_LEVEL') === '1' ? 1 : 0;
+      const solvent = getTag('NMREDATA_SOLVENT') || 'CDCl3';
+      const tempRaw = getTag('NMREDATA_TEMPERATURE');
+      const temperature_k = tempRaw && Number.isFinite(Number(tempRaw)) ? Number(tempRaw) : 298.15;
+      const smiles = getTag('NMREDATA_SMILES');
+      const formula = getTag('NMREDATA_FORMULA');
+      const provenance_id = getTag('NMREDATA_ID');
+      const assignRaw = getTag('NMREDATA_ASSIGNMENT') || '';
+      const assignments = assignRaw
+        .split(/\r?\n/)
+        .map((line) => line.replace(/\\$/, '').trim())
+        .filter(Boolean)
+        .map((line) => {
+          const cols = line.split(',').map((s) => s.trim());
+          return {
+            label: cols[0] || 'H1',
+            shift_ppm: Number(cols[1] || 0),
+            atom_indices_1based: cols.slice(2).map(Number).filter((n) => Number.isFinite(n) && n > 0),
+            comment: null,
+          };
+        });
+      const spectra1dTags = ['NMREDATA_1D_1H', 'NMREDATA_1D_13C', 'NMREDATA_1D_19F', 'NMREDATA_1D_31P'];
+      const spectra2dTags = ['NMREDATA_2D_1H_NJ_1H', 'NMREDATA_2D_13C_1J_1H', 'NMREDATA_2D_13C_NJ_1H', 'NMREDATA_2D_1H_D_1H'];
+      const spectra_1d_count = spectra1dTags.filter((t) => getTag(t) !== null).length;
+      const spectra_2d_count = spectra2dTags.filter((t) => getTag(t) !== null).length;
+      const c = activeCompound();
+      if (smiles) c.smiles = smiles;
+      if (formula) c.formula = formula;
+      mock.dirty = true;
+      return {
+        ok: true,
+        title,
+        version,
+        level,
+        solvent,
+        temperature_k,
+        smiles,
+        formula,
+        provenance_id,
+        assignments,
+        spectra_1d_count,
+        spectra_2d_count,
+        study: buildStudyState(`Imported NMReData v${version} record ${title}`),
+        message: `Imported NMReData v${version} (${assignments.length} assignments, ${spectra_1d_count} 1D, ${spectra_2d_count} 2D)`,
+      };
+    },
+    chem_compile_si_pdf: (a) => {
+      const r = a.req || a || {};
+      if ('manuscript_title' in r && !String(r.manuscript_title || '').trim()) {
+        throw new Error('manuscript_title cannot be empty');
+      }
+      const ids = Array.isArray(r.compound_ids) && r.compound_ids.length > 0
+        ? r.compound_ids
+        : mock.compounds.map((c) => c.id);
+      const count = ids.length;
+      const pageCount = (r.include_toc !== false ? 1 : 0) + (r.include_hrms_table !== false ? 1 : 0) + count * 2;
+      const outputPath = typeof r.output_path === 'string' && r.output_path.trim() ? r.output_path.trim() : '';
+      const baseStem = outputPath ? outputPath.replace(/\.pdf$/i, '') : 'Supporting_Information';
+      const bundled = [];
+      if (r.include_experimental_docx) bundled.push(`${baseStem}_Experimental.docx`);
+      if (r.include_nmredata_sdf) bundled.push(`${baseStem}.nmredata.sdf`);
+      return {
+        ok: true,
+        kind: 'pdf',
+        output_path: outputPath,
+        summary: `Compiled ${count} compound(s) into PDF 1.4 (${pageCount} pages, ${r.journal_style || 'jacs_acs'})`,
+        page_count: pageCount,
+        compound_count: count,
+        bytes_base64: btoa('%PDF-1.4\n% BondSmith Mock SI\n%%EOF\n'),
+        bundled_artifacts: bundled,
+        warnings: [],
+        elapsed_ms: 14.2,
+      };
+    },
+    chem_export_si_docx: (a) => {
+      const r = a.req || a || {};
+      if ('manuscript_title' in r && !String(r.manuscript_title || '').trim()) {
+        throw new Error('manuscript_title cannot be empty');
+      }
+      const ids = Array.isArray(r.compound_ids) && r.compound_ids.length > 0
+        ? r.compound_ids
+        : mock.compounds.map((c) => c.id);
+      const count = ids.length;
+      const outputPath = typeof r.output_path === 'string' && r.output_path.trim() ? r.output_path.trim() : '';
+      return {
+        ok: true,
+        kind: 'docx',
+        output_path: outputPath,
+        summary: `Exported OOXML experimental section for ${count} compound(s) (${r.journal_style || 'jacs_acs'})`,
+        compound_count: count,
+        bytes_base64: btoa('PK\x03\x04BondSmithMockDocx'),
+        warnings: [],
+        elapsed_ms: 6.1,
+      };
+    },
+    ai_rank_regioisomers_case: (a) => {
+      const r = a.req || a || {};
+      const cands = Array.isArray(r.candidates) && r.candidates.length > 0
+        ? r.candidates
+        : [
+            { id: 'cand_para', label: '(S)-Ibuprofen (para-isobutyl)', smiles: 'CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O' },
+            { id: 'cand_meta', label: 'Meta-isobutyl isomer', smiles: 'CC(C)Cc1cccc(c1)[C@H](C)C(=O)O' },
+            { id: 'cand_ortho', label: 'Ortho-isobutyl isomer', smiles: 'CC(C)Cc1ccccc1[C@H](C)C(=O)O' },
+          ];
+      const tol = Number(r.hrms_tol_ppm ?? 5.0);
+      const obsMh = r.observed_hrms_mh ?? 207.1381;
+      const rawScores = cands.map((c, idx) => {
+        const isPara = /para|ibuprofen|c1ccc\(/i.test(`${c.label} ${c.smiles}`);
+        return isPara ? 0.942 : Math.max(0.32, 0.72 - idx * 0.14);
+      });
+      const exps = rawScores.map((s) => Math.exp((s - Math.max(...rawScores)) * 8.0));
+      const sumExp = exps.reduce((acc, v) => acc + v, 0);
+      const ranked = cands
+        .map((c, idx) => ({
+          c,
+          score: Number(rawScores[idx].toFixed(3)),
+          post: Number((exps[idx] / sumExp).toFixed(4)),
+        }))
+        .sort((x, y) => y.score - x.score)
+        .map((item, rankIdx) => ({
+          rank: rankIdx + 1,
+          id: item.c.id,
+          label: item.c.label,
+          smiles: item.c.smiles,
+          formula: 'C13H18O2',
+          overall_score: item.score,
+          posterior_probability: item.post,
+          hrms: {
+            formula: 'C13H18O2',
+            neutral_monoisotopic_mass: 206.13068,
+            predicted_mh: 207.13796,
+            observed_mh: obsMh,
+            error_ppm: 0.68,
+            abs_error_ppm: 0.68,
+            tolerance_ppm: tol,
+            within_tolerance: true,
+            score: 0.99,
+          },
+          proton_1d: { observed_count: 7, predicted_signal_count: 7, matched_count: rankIdx === 0 ? 7 : 5, excess_observed_count: 0, missing_predicted_count: rankIdx === 0 ? 0 : 2, mae_ppm: rankIdx === 0 ? 0.04 : 0.28, rmsd_ppm: rankIdx === 0 ? 0.06 : 0.34, max_abs_error_ppm: rankIdx === 0 ? 0.11 : 0.62, score: rankIdx === 0 ? 0.95 : 0.68 },
+          carbon_13c: { observed_count: 11, predicted_signal_count: 11, matched_count: rankIdx === 0 ? 11 : 8, excess_observed_count: 0, missing_predicted_count: rankIdx === 0 ? 0 : 3, mae_ppm: rankIdx === 0 ? 0.6 : 3.2, rmsd_ppm: rankIdx === 0 ? 0.8 : 4.1, max_abs_error_ppm: rankIdx === 0 ? 1.4 : 7.8, score: rankIdx === 0 ? 0.94 : 0.66 },
+          hsqc: { total_peaks: 7, satisfied_count: rankIdx === 0 ? 7 : 5, ch2_phase_mismatches: 0, contradictions: rankIdx === 0 ? 0 : 1, mean_shift_distance: rankIdx === 0 ? 0.05 : 0.31, score: rankIdx === 0 ? 0.96 : 0.70 },
+          hmbc: { total_peaks: 6, satisfied_2_3_bond: rankIdx === 0 ? 6 : 4, weak_4_bond: 0, contradictions_gt_4_bond: rankIdx === 0 ? 0 : 2, score: rankIdx === 0 ? 0.95 : 0.58 },
+          noesy: null,
+          supporting_count: rankIdx === 0 ? 14 : 7,
+          contradiction_count: rankIdx === 0 ? 0 : 2,
+          citations: [
+            {
+              kind: 'hsqc',
+              support: rankIdx === 0 ? 'supporting' : 'contradicting',
+              tag: '[HSQC: dH 2.45 -> dC 45.0 (CH2)]',
+              detail: rankIdx === 0
+                ? 'Inverted edited-HSQC peak confirms benzylic CH2 and 2-signal para aromatic pattern.'
+                : 'Aromatic proton multiplicity does not match symmetric 1,4-disubstituted ring.',
+              atom_ids: ['a_10'],
+              observed_ppm: 2.45,
+              observed_secondary_ppm: 45.0,
+              predicted_ppm: 2.46,
+              bond_distance: 0,
+              distance_angstrom: null,
+            },
+            {
+              kind: 'hmbc',
+              support: rankIdx === 0 ? 'supporting' : 'contradicting',
+              tag: '[HMBC: dH 7.22 -> dC 45.1]',
+              detail: rankIdx === 0
+                ? '3J HMBC from ortho aromatic CH to chiral alpha-CH matches para substitution.'
+                : 'Observed HMBC correlation requires >4 bonds on this regioisomer.',
+              atom_ids: ['a_1', 'a_7'],
+              observed_ppm: 7.22,
+              observed_secondary_ppm: 45.1,
+              predicted_ppm: 45.2,
+              bond_distance: rankIdx === 0 ? 3 : 5,
+              distance_angstrom: null,
+            },
+          ],
+        }));
+      const winner = ranked[0];
+      const margin = ranked.length > 1 ? Number((winner.overall_score - ranked[1].overall_score).toFixed(3)) : winner.overall_score;
+      return {
+        winner_id: winner.id,
+        winner_label: winner.label,
+        confidence_margin: Math.max(0, Math.min(1, margin)),
+        active_modalities: ['HRMS', '1H NMR', '13C NMR', 'HSQC', 'HMBC'],
+        ranked_candidates: ranked,
+        citations: winner.citations,
+        markdown_summary: `Top CASE candidate: **${winner.label}** (score ${winner.overall_score.toFixed(3)}, posterior ${(winner.posterior_probability * 100).toFixed(1)}%, margin +${margin.toFixed(3)}).`,
+      };
+    },
+    set_layout_annotation_options: (a) => {
+      const o = a.opts || a || {};
+      const showCip = Boolean(o.showCipLabels ?? o.show_cip_labels ?? false);
+      const showNum = Boolean(o.showAtomNumbers ?? o.show_atom_numbers ?? false);
+      mock.layoutAnnotations = { showCipLabels: showCip, showAtomNumbers: showNum };
+      return {
+        ...receipt(`Layout annotations updated (CIP: ${showCip ? 'on' : 'off'}, Atom numbers: ${showNum ? 'on' : 'off'})`),
+        show_cip_labels: showCip,
+        show_atom_numbers: showNum,
+      };
+    },
+    check_autosave_recovery: () => {
+      if (mock.autosaveRecovery.has_recovery && !mock.autosaveWrittenThisSession) {
+        mock.recoveryPending = true;
+      }
+      return { ...mock.autosaveRecovery };
+    },
+    restore_autosave_recovery: () => {
+      mock.recoveryPending = false;
+      mock.autosaveWrittenThisSession = false;
+      mock.autosaveRecovery = emptyAutosaveRecoveryInfo();
+      mock.dirty = true;
+      return buildStudyState('Restored autosaved study');
+    },
+    discard_autosave_recovery: () => {
+      mock.recoveryPending = false;
+      mock.autosaveWrittenThisSession = false;
+      mock.autosaveRecovery = emptyAutosaveRecoveryInfo();
+      return receipt('Discarded autosave recovery snapshot');
+    },
+    reorder_compounds: (a) => {
+      const order = Array.isArray(a.order) ? a.order : [];
+      const byId = new Map(mock.compounds.map((c) => [c.id, c]));
+      const next = [];
+      const seen = new Set();
+      for (const id of order) {
+        if (byId.has(id) && !seen.has(id)) {
+          next.push(byId.get(id));
+          seen.add(id);
+        }
+      }
+      for (const c of mock.compounds) {
+        if (!seen.has(c.id)) next.push(c);
+      }
+      mock.compounds = next;
+      mock.dirty = true;
+      return buildStudyState('Reordered compounds');
+    },
+    list_compound_spectra: (a) => {
+      const cid = String(a.compoundId || a.compound_id || mock.activeId);
+      const stored = mock.compoundSpectra.get(cid) || [];
+      const out = [];
+      if (mock.spectra && cid === mock.activeId && !stored.some((s) => s.dimension === '1d')) {
+        out.push({
+          id: 'spec_1d_active',
+          compound_id: cid,
+          name: mock.spectra.name,
+          dimension: '1d',
+          nucleus: mock.spectra.nucleus,
+          experiment: null,
+          spectrometer_mhz: mock.spectra.spectrometer_mhz,
+          solvent: mock.spectra.solvent,
+          pulprog: mock.spectra.pulprog,
+          vendor: 'bruker',
+          source_path: mock.spectra.loaded_path || null,
+          active: !mock.activeSpectrumId || mock.activeSpectrumId === 'spec_1d_active',
+        });
+      }
+      for (const entry of stored) {
+        out.push({
+          id: entry.id,
+          compound_id: entry.compound_id,
+          name: entry.name,
+          dimension: entry.dimension,
+          nucleus: entry.nucleus,
+          experiment: entry.experiment ?? null,
+          spectrometer_mhz: entry.spectrometer_mhz,
+          solvent: entry.solvent,
+          pulprog: entry.pulprog,
+          vendor: entry.vendor,
+          source_path: entry.source_path ?? null,
+          active: entry.id === mock.activeSpectrumId,
+        });
+      }
+      if (out.length === 0) {
+        out.push(
+          {
+            id: 'spec_1h_ibuprofen',
+            compound_id: cid,
+            name: '(S)-Ibuprofen 1H (500 MHz)',
+            dimension: '1d',
+            nucleus: '1H',
+            experiment: null,
+            spectrometer_mhz: 500.13,
+            solvent: 'CDCl3',
+            pulprog: 'zg30',
+            vendor: 'bruker',
+            source_path: 'tests/oracle/fixtures/bmrb/bmse000427_1H',
+            active: mock.activeSpectrumId !== 'spec_hsqc_ibuprofen',
+          },
+          {
+            id: 'spec_hsqc_ibuprofen',
+            compound_id: cid,
+            name: '(S)-Ibuprofen HSQC (edited)',
+            dimension: '2d',
+            nucleus: '1H-13C',
+            experiment: 'HSQC',
+            spectrometer_mhz: 500.13,
+            solvent: 'CDCl3',
+            pulprog: 'hsqcedetgpsisp2.3',
+            vendor: 'bruker_2d',
+            source_path: 'tests/oracle/fixtures/ibuprofen_HSQC',
+            active: mock.activeSpectrumId === 'spec_hsqc_ibuprofen',
+          },
+        );
+      }
+      return out;
+    },
+    select_compound_spectrum: (a) => {
+      const spectrumId = String(a.spectrumId || a.spectrum_id || 'spec_1h_ibuprofen');
+      const cid = mock.activeId;
+      mock.activeSpectrumId = spectrumId;
+      const stored = (mock.compoundSpectra.get(cid) || []).find((s) => s.id === spectrumId);
+      const is2d = stored ? stored.dimension === '2d' : /2d|hsqc|hmbc|cosy|noesy|roesy|tocsy|dosy/i.test(spectrumId);
+      if (is2d) {
+        const s2d = stored?.payload || mock.spectrum2d || handlers.nmr_load_2d_spectrum({ path: `tests/oracle/fixtures/${spectrumId}` });
+        mock.spectrum2d = s2d;
+        return {
+          ok: true,
+          spectrum_id: spectrumId,
+          compound_id: cid,
+          dimension: '2d',
+          experiment: s2d.experiment || 'HSQC',
+          source_path: s2d.loaded_path || null,
+          spectra_1d: null,
+          spectra_2d: { ...s2d },
+          message: `Selected 2D spectrum ${s2d.name}`,
+        };
+      }
+      const s1d = mock.spectra || spectraDto('tests/oracle/fixtures/bmrb/bmse000427_1H');
+      mock.spectra = s1d;
+      return {
+        ok: true,
+        spectrum_id: spectrumId,
+        compound_id: cid,
+        dimension: '1d',
+        experiment: null,
+        source_path: s1d.loaded_path || null,
+        spectra_1d: currentSpectraDto(),
+        spectra_2d: null,
+        message: `Selected 1D spectrum ${s1d.name}`,
       };
     },
     'plugin:event|listen': (a) => {

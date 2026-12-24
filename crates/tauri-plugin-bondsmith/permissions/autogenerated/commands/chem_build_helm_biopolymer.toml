@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-build-helm-biopolymer"
+description = "Enables the chem_build_helm_biopolymer command without any pre-configured scope."
+commands.allow = ["chem_build_helm_biopolymer"]
+
+[[permission]]
+identifier = "deny-chem-build-helm-biopolymer"
+description = "Denies the chem_build_helm_biopolymer command without any pre-configured scope."
+commands.deny = ["chem_build_helm_biopolymer"]

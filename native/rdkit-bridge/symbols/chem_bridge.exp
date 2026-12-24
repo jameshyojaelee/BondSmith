@@ -8,3 +8,4 @@ _chem_bridge_from_smiles_json
 _chem_bridge_clean_2d_molblock
 _chem_bridge_mol_properties_from_molblock
 _chem_bridge_smiles_coords_f32
+_chem_bridge_embed_conformers_json

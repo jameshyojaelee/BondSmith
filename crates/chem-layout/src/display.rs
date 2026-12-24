@@ -4,8 +4,12 @@ use chem_model::AtomId;
 use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
 
-use crate::geom::{Rect, RectF, Vec2, polygon_intersects_rect, segment_rect_distance};
+use crate::geom::{Rect, RectF, Vec2, polygon_intersects_rect, rect_distance, segment_rect_distance};
 use crate::text::{GlyphOutline, PathVerb};
+
+/// Minimum readable whitespace gap (in `pt`) required between any two distinct atom or
+/// annotation label tight-ink bounding boxes so adjacent labels never visually fuse (e.g. `"OHO"`).
+pub const MIN_LABEL_CLEARANCE_PT: f64 = 1.5;
 
 const fn default_line_cap() -> LineCap {
     LineCap::Round
@@ -264,8 +268,44 @@ impl DisplayScene {
         }
     }
 
-    /// Counts geometric overlaps between bond lines/wedge polygons and atom label tight-ink AABBs.
-    /// A compliant publication layout must return `0`.
+    /// Counts pairs of distinct recorded [`LabelBox`]es whose tight-ink bounding boxes overlap
+    /// or sit closer than `min_clearance_pt` (in `pt`).
+    #[must_use]
+    pub fn count_label_label_overlaps(&self, min_clearance_pt: f64) -> usize {
+        let mut overlaps = 0usize;
+        for (i, lbi) in self.label_boxes.iter().enumerate() {
+            let ri = lbi.tight_ink.to_rect();
+            for lbj in &self.label_boxes[(i + 1)..] {
+                let rj = lbj.tight_ink.to_rect();
+                if rect_distance(&ri, &rj) < min_clearance_pt - 1e-4 {
+                    overlaps += 1;
+                }
+            }
+        }
+        overlaps
+    }
+
+    /// Returns the shortest Euclidean gap (in `pt`) between any pair of distinct recorded
+    /// [`LabelBox`] tight-ink rectangles (`None` when fewer than two labels are present).
+    #[must_use]
+    pub fn min_label_pair_clearance_pt(&self) -> Option<f64> {
+        if self.label_boxes.len() < 2 {
+            return None;
+        }
+        let mut min_d = f64::INFINITY;
+        for (i, lbi) in self.label_boxes.iter().enumerate() {
+            let ri = lbi.tight_ink.to_rect();
+            for lbj in &self.label_boxes[(i + 1)..] {
+                let rj = lbj.tight_ink.to_rect();
+                min_d = min_d.min(rect_distance(&ri, &rj));
+            }
+        }
+        Some(min_d)
+    }
+
+    /// Counts geometric overlaps between bond lines/wedge polygons and atom label tight-ink AABBs,
+    /// PLUS label-to-label collisions where two distinct [`LabelBox`]es overlap or sit closer than
+    /// [`MIN_LABEL_CLEARANCE_PT`] (`1.5 pt`). A compliant publication layout must return `0`.
     #[must_use]
     pub fn count_bond_label_overlaps(&self) -> usize {
         let mut overlaps = 0usize;
@@ -293,7 +333,7 @@ impl DisplayScene {
                 }
             }
         }
-        overlaps
+        overlaps + self.count_label_label_overlaps(MIN_LABEL_CLEARANCE_PT)
     }
 }
 

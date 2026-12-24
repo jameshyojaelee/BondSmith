@@ -11,6 +11,8 @@ export type ChemicalExportFormat =
 
 export type ChemicalCopyFormat = "smiles" | "mol_v2000" | "cdxml";
 
+export type LatexExportKind = "chemfig" | "tikz";
+
 export interface ExportOptionsModalProps {
   readonly open: boolean;
   readonly onClose: () => void;
@@ -23,6 +25,13 @@ export interface ExportOptionsModalProps {
     format: ChemicalCopyFormat,
   ) => void | boolean | Promise<void | boolean>;
   readonly compoundLabel?: string;
+  // v0.5-v1.0 Manuscript & Archives Export Hub
+  readonly onExportLatex?: (
+    kind: LatexExportKind,
+  ) => void | boolean | Promise<void | boolean>;
+  readonly onExportNmreData?: () => void | boolean | Promise<void | boolean>;
+  readonly onOpenSiModal?: () => void | boolean | Promise<void | boolean>;
+  readonly onExportSiDocx?: () => void | boolean | Promise<void | boolean>;
 }
 
 type PublicationPresetId = "svg_editable" | "svg_outlined" | "pdf_1_4" | "png_600";
@@ -122,6 +131,53 @@ const CHEMICAL_FORMATS: readonly ChemicalFormatItem[] = [
     ext: ".xyz",
     title: "3D XYZ Coordinates",
     subtitle: "Cartesian 3D conformer geometry",
+  },
+];
+
+type ManuscriptArchiveId =
+  | "latex_chemfig"
+  | "latex_tikz"
+  | "nmredata"
+  | "si_pdf"
+  | "si_docx";
+
+interface ManuscriptArchiveItem {
+  readonly id: ManuscriptArchiveId;
+  readonly ext: string;
+  readonly title: string;
+  readonly subtitle: string;
+}
+
+const MANUSCRIPT_ARCHIVE_ITEMS: readonly ManuscriptArchiveItem[] = [
+  {
+    id: "latex_chemfig",
+    ext: ".tex",
+    title: "LaTeX chemfig (.tex)",
+    subtitle: "Editable chemfig macros & schemes",
+  },
+  {
+    id: "latex_tikz",
+    ext: ".tex",
+    title: "Standalone TikZ (.tex)",
+    subtitle: "Exact publication TikZ vector source",
+  },
+  {
+    id: "nmredata",
+    ext: ".sdf",
+    title: "NMReData v2.0 (.sdf)",
+    subtitle: "Structure + 1D/2D NMR assignments",
+  },
+  {
+    id: "si_pdf",
+    ext: ".pdf",
+    title: "Supporting Info PDF",
+    subtitle: "Multi-compound SI compiler & plates",
+  },
+  {
+    id: "si_docx",
+    ext: ".docx",
+    title: "Experimental (.docx)",
+    subtitle: "Formatted journal experimental text",
   },
 ];
 
@@ -439,6 +495,10 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
   onExportChemicalFormat,
   onCopyChemicalText,
   compoundLabel,
+  onExportLatex,
+  onExportNmreData,
+  onOpenSiModal,
+  onExportSiDocx,
 }) => {
   const [format, setFormat] = useState<ExportFormat>("svg");
   const [transparentBg, setTransparentBg] = useState<boolean>(true);
@@ -447,21 +507,39 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
   const [busy, setBusy] = useState<boolean>(false);
   const [chemBusyFormat, setChemBusyFormat] = useState<ChemicalExportFormat | null>(null);
   const [chemDoneFormat, setChemDoneFormat] = useState<ChemicalExportFormat | null>(null);
+  const [archiveBusyId, setArchiveBusyId] = useState<ManuscriptArchiveId | null>(null);
+  const [archiveDoneId, setArchiveDoneId] = useState<ManuscriptArchiveId | null>(null);
   const [copyBusyFormat, setCopyBusyFormat] = useState<ChemicalCopyFormat | null>(null);
   const [copiedFormat, setCopiedFormat] = useState<ChemicalCopyFormat | null>(null);
 
-  const feedbackTimerRef = useRef<number | null>(null);
+  const chemTimerRef = useRef<number | null>(null);
+  const archiveTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const clearFeedbackTimers = (): void => {
+    if (chemTimerRef.current !== null) {
+      window.clearTimeout(chemTimerRef.current);
+      chemTimerRef.current = null;
+    }
+    if (archiveTimerRef.current !== null) {
+      window.clearTimeout(archiveTimerRef.current);
+      archiveTimerRef.current = null;
+    }
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     if (!open) {
       setChemBusyFormat(null);
       setChemDoneFormat(null);
+      setArchiveBusyId(null);
+      setArchiveDoneId(null);
       setCopyBusyFormat(null);
       setCopiedFormat(null);
-      if (feedbackTimerRef.current !== null) {
-        window.clearTimeout(feedbackTimerRef.current);
-        feedbackTimerRef.current = null;
-      }
+      clearFeedbackTimers();
       return;
     }
     const onKey = (e: KeyboardEvent): void => {
@@ -477,16 +555,14 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
 
   useEffect(() => {
     return () => {
-      if (feedbackTimerRef.current !== null) {
-        window.clearTimeout(feedbackTimerRef.current);
-      }
+      clearFeedbackTimers();
     };
   }, []);
 
   if (!open) return null;
 
   const textAlwaysOutlined = format !== "svg";
-  const anyBusy = busy || chemBusyFormat !== null;
+  const anyBusy = busy || chemBusyFormat !== null || archiveBusyId !== null;
 
   const activePresetId: PublicationPresetId =
     format === "svg"
@@ -533,10 +609,11 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
       const result = await onExportChemicalFormat(chemFormat);
       if (result !== false) {
         setChemDoneFormat(chemFormat);
-        if (feedbackTimerRef.current !== null) {
-          window.clearTimeout(feedbackTimerRef.current);
+        if (chemTimerRef.current !== null) {
+          window.clearTimeout(chemTimerRef.current);
         }
-        feedbackTimerRef.current = window.setTimeout(() => {
+        chemTimerRef.current = window.setTimeout(() => {
+          chemTimerRef.current = null;
           setChemDoneFormat(null);
         }, 2200);
       }
@@ -547,6 +624,51 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
     }
   };
 
+  const handleManuscriptArchiveAction = async (
+    id: ManuscriptArchiveId,
+  ): Promise<void> => {
+    if (anyBusy) return;
+    const handler =
+      id === "latex_chemfig"
+        ? onExportLatex
+          ? () => onExportLatex("chemfig")
+          : null
+        : id === "latex_tikz"
+          ? onExportLatex
+            ? () => onExportLatex("tikz")
+            : null
+          : id === "nmredata"
+            ? onExportNmreData ?? null
+            : id === "si_pdf"
+              ? onOpenSiModal ?? null
+              : onExportSiDocx ?? null;
+    if (!handler) return;
+
+    setArchiveBusyId(id);
+    setArchiveDoneId(null);
+    try {
+      const result = await handler();
+      if (result !== false) {
+        if (id === "si_pdf") {
+          onClose();
+          return;
+        }
+        setArchiveDoneId(id);
+        if (archiveTimerRef.current !== null) {
+          window.clearTimeout(archiveTimerRef.current);
+        }
+        archiveTimerRef.current = window.setTimeout(() => {
+          archiveTimerRef.current = null;
+          setArchiveDoneId(null);
+        }, 2200);
+      }
+    } catch {
+      // Do not show green confirmation on error
+    } finally {
+      setArchiveBusyId(null);
+    }
+  };
+
   const handleClipboardCopy = async (copyFormat: ChemicalCopyFormat): Promise<void> => {
     if (!onCopyChemicalText || copyBusyFormat !== null) return;
     setCopyBusyFormat(copyFormat);
@@ -554,10 +676,11 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
       const result = await onCopyChemicalText(copyFormat);
       if (result !== false) {
         setCopiedFormat(copyFormat);
-        if (feedbackTimerRef.current !== null) {
-          window.clearTimeout(feedbackTimerRef.current);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
         }
-        feedbackTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
           setCopiedFormat(null);
         }, 1800);
       }
@@ -764,7 +887,59 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
             </div>
           </section>
 
-          {/* 3. Quick Clipboard Copy */}
+          {/* 3. Manuscript & Archives */}
+          <section className="bs-exp-section" aria-label="Manuscript and Archives">
+            <div className="bs-exp-section-head">
+              <span className="bs-exp-section-title">Manuscript &amp; Archives</span>
+              <span className="bs-exp-section-note">
+                LaTeX source, NMReData v2.0 &amp; Supporting Info packages
+              </span>
+            </div>
+
+            <div className="bs-exp-chem-grid">
+              {MANUSCRIPT_ARCHIVE_ITEMS.map((item) => {
+                const available =
+                  item.id === "latex_chemfig" || item.id === "latex_tikz"
+                    ? Boolean(onExportLatex)
+                    : item.id === "nmredata"
+                      ? Boolean(onExportNmreData)
+                      : item.id === "si_pdf"
+                        ? Boolean(onOpenSiModal)
+                        : Boolean(onExportSiDocx);
+                const isBusy = archiveBusyId === item.id;
+                const isDone = archiveDoneId === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`bs-exp-chem-btn ${isDone ? "is-done" : ""}`}
+                    disabled={!available || anyBusy}
+                    title={
+                      available
+                        ? item.title
+                        : `${item.title} unavailable in this context`
+                    }
+                    onClick={() => void handleManuscriptArchiveAction(item.id)}
+                  >
+                    <div className="bs-exp-chem-top">
+                      <span className="bs-exp-chem-ext">{item.ext}</span>
+                      {isBusy ? (
+                        <span className="bs-exp-section-note">
+                          {item.id === "si_pdf" ? "Opening…" : "Saving…"}
+                        </span>
+                      ) : isDone ? (
+                        <span className="bs-exp-chem-state">Saved ✓</span>
+                      ) : null}
+                    </div>
+                    <span className="bs-exp-chem-title">{item.title}</span>
+                    <span className="bs-exp-chem-sub">{item.subtitle}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 4. Quick Clipboard Copy */}
           <section className="bs-exp-section" aria-label="Quick Clipboard Copy">
             <div className="bs-exp-section-head">
               <span className="bs-exp-section-title">Quick Clipboard Copy</span>

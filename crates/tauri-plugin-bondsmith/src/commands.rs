@@ -14,8 +14,9 @@ use tauri::ipc::{InvokeResponseBody, Response};
 
 use crate::backend::{
     ActionReceipt, AssignmentLinkDto, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
-    EditPreviewDto, EditReceipt, EngineCore, MultipletDto, SpectraFrameRequest, SpectraLoadedDto,
-    StudyStateDto, UpdateRecipeRequest, prepare_bruker_import,
+    EditPreviewDto, EditReceipt, EngineCore, MultipletDto, PreparedBrukerImport,
+    SpectraFrameRequest, SpectraLoadedDto, StudyStateDto, UpdateRecipeRequest,
+    prepare_bruker_import_confined,
 };
 use crate::draw_ops::DrawOp;
 use crate::ipc_wire::{
@@ -34,6 +35,12 @@ use crate::v04_dto::{
     OVERLAY_TRACE_PALETTE, PhyschemDescriptorsDto, QuickInsertHitDto, QuickInsertPayloadDto,
     SceneRefreshDto, SpectraLoadResultDto, SpectraOverlayTraceDto, StoichRowInputDto,
     StoichTableDto, imported_spectrum_to_overlay_trace,
+};
+use crate::v05_pure::{
+    self, BuildHelmBiopolymerRequest, BuildHelmBiopolymerResult, DeconvolveNmrRegionRequest,
+    DeconvolveNmrRegionResult, DetectNmrImpuritiesRequest, DetectNmrImpuritiesResult,
+    ExportChemfigRequest, ExportChemfigResult, ExportNmreDataRequest, ExportNmreDataResult,
+    ExportSiDocxRequest, ExportSiDocxResult,
 };
 
 type BondSmith<'a> = State<'a, BondSmithState>;
@@ -309,15 +316,66 @@ pub fn export_open_in_figsmith(
     state.with_engine(|e| payload::export_bytes(e, &request))
 }
 
-fn required_path(
+fn required_export_path(
     path: Option<String>,
     state: &BondSmithState,
+    required_ext: &str,
 ) -> Result<std::path::PathBuf, String> {
     let path = path.ok_or_else(|| {
         "a destination path is required on iOS; use export_payload_bytes for the share sheet"
             .to_owned()
     })?;
-    state.resolve_document_path(&path)
+    resolve_vault_export_path(state, &path, required_ext)
+}
+
+/// Validates and resolves a `document_save` destination: strictly confined to the OSI Vault (or
+/// host picker grant), never targeting the vault root or Chemistry directory, and enforcing an
+/// explicit `.chem` or `.chemz` extension with matching existing entry type so `save_chem_dir`
+/// can never replace or wipe arbitrary vault directories.
+pub(crate) fn resolve_document_save_path(
+    state: &BondSmithState,
+    raw: &str,
+) -> Result<std::path::PathBuf, String> {
+    let resolved = state.resolve_document_path(raw)?;
+    crate::state::reject_colon_in_non_prefix_components(&resolved)?;
+    let (canonical_vault_root, canonical_chemistry) = state.paths.canonical_vault_dirs()?;
+    if resolved == canonical_vault_root || resolved == canonical_chemistry {
+        return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+    }
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("chemz") => {
+            if std::fs::symlink_metadata(&resolved)
+                .ok()
+                .is_some_and(|m| m.file_type().is_dir())
+            {
+                return Err(format!(
+                    "document save destination `{}` is a directory (expected a `.chemz` file)",
+                    resolved.display()
+                ));
+            }
+        }
+        Some("chem") => {
+            if let Ok(meta) = std::fs::symlink_metadata(&resolved)
+                && !meta.file_type().is_dir()
+            {
+                return Err(format!(
+                    "document save destination `{}` is not a directory (expected a `.chem` package directory)",
+                    resolved.display()
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unsupported document save extension for `{}` (expected `.chem` or `.chemz`)",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(resolved)
 }
 
 /// Writes the structure to a known path, e.g. in the vault. There is no save dialog to fall back
@@ -331,7 +389,13 @@ pub fn export_structure_with_options(
     dpi: u32,
     state: BondSmith<'_>,
 ) -> Result<ActionReceipt, String> {
-    let path = required_path(path, &state)?;
+    let required_ext = match format.trim().to_ascii_lowercase().as_str() {
+        "pdf" | "pdf14" => "pdf",
+        "svg" => "svg",
+        "png" | "png600" => "png",
+        _ => return Err(format!("unsupported export format `{format}`")),
+    };
+    let path = required_export_path(path, &state, required_ext)?;
     state.with_engine(|e| {
         e.export_structure_with_options(&format, &path, transparent_bg, outline_text, dpi)
     })
@@ -343,7 +407,7 @@ pub fn export_structure_with_options(
 
 #[tauri::command(async)]
 pub fn document_save(path: String, state: BondSmith<'_>) -> Result<ActionReceipt, String> {
-    let path = state.resolve_document_path(&path)?;
+    let path = resolve_document_save_path(&state, &path)?;
     state.with_engine(|e| e.save_document(&path))
 }
 
@@ -438,10 +502,220 @@ pub fn open_bruker_1d(
     mark_dirty: Option<bool>,
     state: BondSmith<'_>,
 ) -> Result<SpectraLoadedDto, String> {
-    let path = state.resolve_document_path(&folder_path)?;
+    let path = state.resolve_bruker_experiment_path(&folder_path)?;
+    reject_symlinks_in_bruker_experiment_dir(&path)?;
     state.with_engine(|e| {
         e.open_bruker_1d_with_dirty(&path.to_string_lossy(), mark_dirty.unwrap_or(true))
     })
+}
+
+/// Returns the lexical suffix of `candidate` relative to `raw_root` or `canonical_root`,
+/// refusing any path that climbs above the root or uses non-normal components (`..`, `.`,
+/// prefixes, or root overrides).
+fn relative_normal_suffix_under(
+    candidate: &std::path::Path,
+    raw_root: &std::path::Path,
+    canonical_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let rel = candidate
+        .strip_prefix(canonical_root)
+        .or_else(|_| candidate.strip_prefix(raw_root))
+        .map(std::path::Path::to_path_buf)
+        .ok()
+        .or_else(|| {
+            let resolved_cand = crate::state::resolve_system_symlink(candidate);
+            let resolved_root = crate::state::resolve_system_symlink(raw_root);
+            resolved_cand
+                .strip_prefix(&resolved_root)
+                .ok()
+                .map(std::path::Path::to_path_buf)
+        })?;
+    if !rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Rejects symlinks on Bruker 1D experiment data entries (`acqus`, `acqu`, `fid`, `title`,
+/// `pdata` and entries inside `pdata/<procno>`) so an in-scope folder cannot smuggle out-of-scope
+/// files via file-level symlinks.
+fn reject_symlinks_in_bruker_experiment_dir(exp_dir: &std::path::Path) -> Result<(), String> {
+    let rd =
+        std::fs::read_dir(exp_dir).map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+    for entry in rd {
+        let entry = entry.map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+        let entry_path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_bruker_entry = name_str.eq_ignore_ascii_case("acqus")
+            || name_str.eq_ignore_ascii_case("acqu")
+            || name_str.eq_ignore_ascii_case("fid")
+            || name_str.eq_ignore_ascii_case("title")
+            || name_str.eq_ignore_ascii_case("pdata");
+        if !is_bruker_entry {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&entry_path)
+            .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+        if meta.file_type().is_symlink() {
+            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+        }
+        if name_str.eq_ignore_ascii_case("pdata") && meta.file_type().is_dir() {
+            let pdata_rd = std::fs::read_dir(&entry_path)
+                .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+            for proc_entry in pdata_rd {
+                let proc_entry =
+                    proc_entry.map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+                let proc_path = proc_entry.path();
+                let proc_meta = std::fs::symlink_metadata(&proc_path)
+                    .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+                if proc_meta.file_type().is_symlink() {
+                    return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+                }
+                if proc_meta.file_type().is_dir() {
+                    let sub_rd = std::fs::read_dir(&proc_path)
+                        .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+                    for f_entry in sub_rd {
+                        let f_entry =
+                            f_entry.map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+                        let f_meta = std::fs::symlink_metadata(f_entry.path())
+                            .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+                        if f_meta.file_type().is_symlink() {
+                            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a single discovered Bruker experiment path against the authorized import scope,
+/// rejecting parent climbs, symlinks (intermediate, leaf, or Bruker data files), out-of-scope
+/// canonical targets, vault root targets, hidden `.osi` segments, and NTFS ADS colons.
+fn validate_discovered_bruker_exp_path(
+    candidate: &std::path::Path,
+    raw_scope_root: &std::path::Path,
+    canonical_scope_root: &std::path::Path,
+    vault_root_if_in_vault: Option<&std::path::Path>,
+    canonical_vault_root: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(s) = candidate.to_str()
+        && (s.contains('\0') || s.chars().any(char::is_control))
+    {
+        return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+    }
+    crate::state::reject_unsafe_path_prefixes_or_roots(candidate)?;
+    crate::state::reject_colon_in_non_prefix_components(candidate)?;
+
+    let rel = relative_normal_suffix_under(candidate, raw_scope_root, canonical_scope_root)
+        .ok_or_else(|| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+
+    let mut cur = canonical_scope_root.to_path_buf();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            let meta = std::fs::symlink_metadata(&cur)
+                .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+            if meta.file_type().is_symlink() {
+                return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+            }
+        }
+    }
+
+    let leaf_meta = std::fs::symlink_metadata(&cur)
+        .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+    if leaf_meta.file_type().is_symlink() || !leaf_meta.file_type().is_dir() {
+        return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+    }
+
+    let canonical_exp = std::fs::canonicalize(&cur)
+        .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+    crate::state::reject_colon_in_non_prefix_components(&canonical_exp)?;
+    if !canonical_exp.starts_with(canonical_scope_root) {
+        return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+    }
+
+    if let Some(vault_root) = vault_root_if_in_vault {
+        if !canonical_exp.starts_with(vault_root) || canonical_exp == vault_root {
+            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+        }
+        crate::state::reject_hidden_osi_under(&canonical_exp, vault_root)?;
+    } else if canonical_exp.starts_with(canonical_vault_root) {
+        if canonical_exp == canonical_vault_root {
+            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+        }
+        crate::state::reject_hidden_osi_under(&canonical_exp, canonical_vault_root)?;
+    }
+
+    reject_symlinks_in_bruker_experiment_dir(&canonical_exp)?;
+    Ok(canonical_exp)
+}
+
+/// Validates every discovered experiment path (and `first_path`) in `prepared` before
+/// `finish_bruker_import` or `grant_bruker_experiment_path` runs, failing closed on any scope
+/// escape, parent climb, or symlink.
+pub(crate) fn validate_prepared_bruker_import(
+    state: &BondSmithState,
+    canonical_input_path: &std::path::Path,
+    prepared: &PreparedBrukerImport,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    if prepared.experiments.is_empty() {
+        return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+    }
+    let (canonical_vault_root, _) = state.paths.canonical_vault_dirs()?;
+
+    let (raw_scope_root, canonical_scope_root, vault_root_if_in_vault) =
+        if let Some(ref tmp) = prepared.temp_dir {
+            let tmp_meta = std::fs::symlink_metadata(tmp)
+                .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+            if tmp_meta.file_type().is_symlink() || !tmp_meta.file_type().is_dir() {
+                return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+            }
+            let canonical_tmp = std::fs::canonicalize(tmp)
+                .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+            (tmp.as_path(), canonical_tmp, None)
+        } else {
+            let input_meta = std::fs::symlink_metadata(canonical_input_path)
+                .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+            if input_meta.file_type().is_symlink() || !input_meta.file_type().is_dir() {
+                return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+            }
+            let in_vault = canonical_input_path.starts_with(&canonical_vault_root);
+            if in_vault && canonical_input_path == canonical_vault_root {
+                return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+            }
+            (
+                canonical_input_path,
+                canonical_input_path.to_path_buf(),
+                in_vault.then_some(canonical_vault_root.as_path()),
+            )
+        };
+
+    validate_discovered_bruker_exp_path(
+        &prepared.first_path,
+        raw_scope_root,
+        &canonical_scope_root,
+        vault_root_if_in_vault,
+        &canonical_vault_root,
+    )?;
+
+    let mut validated_paths = Vec::with_capacity(prepared.experiments.len());
+    for exp in &prepared.experiments {
+        let canonical_exp = validate_discovered_bruker_exp_path(
+            std::path::Path::new(&exp.path),
+            raw_scope_root,
+            &canonical_scope_root,
+            vault_root_if_in_vault,
+            &canonical_vault_root,
+        )?;
+        validated_paths.push(canonical_exp);
+    }
+    Ok(validated_paths)
 }
 
 /// Imports a Bruker folder / `.zip`, JCAMP-DX, Varian or CSV/TSV spectrum.
@@ -459,16 +733,80 @@ pub fn spectra_import_path(
         Some(
             DetectedVendorFormat::JcampDx
             | DetectedVendorFormat::VarianAgilent
-            | DetectedVendorFormat::CsvTsv,
+            | DetectedVendorFormat::CsvTsv
+            | DetectedVendorFormat::JeolJdf
+            | DetectedVendorFormat::MagritekSpinsolve,
         ) => {
             let spectrum = load_multi_vendor_1d(&path)?;
             state.with_engine(|e| {
                 e.install_imported_spectrum_1d(&spectrum, &path, Some(Vec::new()), true)
             })
         }
+        Some(
+            vendor @ (DetectedVendorFormat::Bruker2D
+            | DetectedVendorFormat::Varian2D
+            | DetectedVendorFormat::NmrPipe2D),
+        ) => Err(format!(
+            "{} is a 2D NMR dataset and is not supported by the 1D spectrum importer",
+            vendor.label()
+        )),
+        Some(DetectedVendorFormat::MzmlLcMs) => Err(
+            "LC-MS / HRMS (.mzML) files are not supported by the 1D NMR spectrum importer"
+                .to_owned(),
+        ),
         Some(DetectedVendorFormat::Bruker) | None => {
-            let prepared = prepare_bruker_import(&path.to_string_lossy())?;
+            let canonical_input_path = std::fs::canonicalize(&path)
+                .map_err(|e| format!("cannot inspect `{}`: {e}", path.display()))?;
+            let (canonical_vault_root, _) = state.paths.canonical_vault_dirs()?;
+            let confinement_root = if canonical_input_path.is_dir() {
+                canonical_input_path.as_path()
+            } else if canonical_input_path.starts_with(&canonical_vault_root) {
+                canonical_vault_root.as_path()
+            } else {
+                canonical_input_path.as_path()
+            };
+            let prepared = match prepare_bruker_import_confined(
+                &canonical_input_path.to_string_lossy(),
+                Some(confinement_root),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    if !err.contains("PATH_TRAVERSAL") && canonical_input_path.is_dir() {
+                        if reject_symlinks_in_bruker_experiment_dir(&canonical_input_path).is_err()
+                        {
+                            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+                        }
+                        if let Ok(rd) = std::fs::read_dir(&canonical_input_path) {
+                            for entry in rd.flatten() {
+                                let p = entry.path();
+                                if let Ok(meta) = std::fs::symlink_metadata(&p)
+                                    && (meta.file_type().is_symlink()
+                                        || (meta.file_type().is_dir()
+                                            && reject_symlinks_in_bruker_experiment_dir(&p)
+                                                .is_err()))
+                                {
+                                    return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            let validated_paths =
+                match validate_prepared_bruker_import(&state, &canonical_input_path, &prepared) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        if let Some(ref tmp) = prepared.temp_dir {
+                            let _ = std::fs::remove_dir_all(tmp);
+                        }
+                        return Err(err);
+                    }
+                };
             let imported = state.with_engine(|e| e.finish_bruker_import(prepared))?;
+            for canonical_exp in &validated_paths {
+                state.grant_bruker_experiment_path(canonical_exp)?;
+            }
             let vendor = DetectedVendorFormat::Bruker;
             Ok(SpectraLoadResultDto {
                 message: Some(format!(
@@ -597,7 +935,16 @@ pub fn spectra_export_figure(
     inset_ppm_low: Option<f64>,
     state: BondSmith<'_>,
 ) -> Result<ActionReceipt, String> {
-    let path = required_path(path, &state)?;
+    let required_ext = match format.trim().to_ascii_lowercase().as_str() {
+        "svg" => "svg",
+        "pdf" => "pdf",
+        _ => {
+            return Err(format!(
+                "unsupported spectrum figure format `{format}` (expected \"svg\" or \"pdf\")"
+            ));
+        }
+    };
+    let path = required_export_path(path, &state, required_ext)?;
     state.with_engine(|e| {
         e.export_spectrum_figure(
             &format,
@@ -815,4 +1162,136 @@ pub fn chem_copy_format_text(
         text,
         error,
     })
+}
+
+// =============================================================================
+// v0.5 Pure-Compute Publishing, Biopolymers & 1D NMR Analysis
+// =============================================================================
+
+/// Resolves an optional vault export path via OSI Vault confinement and enforces a strict
+/// case-insensitive file extension allowlist so unrelated vault files (such as `.chemz` studies)
+/// can never be overwritten.
+pub(crate) fn resolve_vault_export_path(
+    state: &BondSmithState,
+    raw: &str,
+    required_ext: &str,
+) -> Result<std::path::PathBuf, String> {
+    let resolved = state.resolve_document_path(raw)?;
+    crate::state::reject_colon_in_non_prefix_components(&resolved)?;
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if ext.as_deref() != Some(required_ext) {
+        return Err(format!(
+            "unsupported export extension for `{}` (expected `.{required_ext}`)",
+            resolved.display()
+        ));
+    }
+    if std::fs::symlink_metadata(&resolved)
+        .ok()
+        .is_some_and(|m| m.file_type().is_dir())
+    {
+        return Err(format!(
+            "export destination `{}` is a directory",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Writes an export payload atomically (`create_new(true)` sibling staging file + `sync_all` +
+/// symlink checks + atomic `rename`).
+pub(crate) fn write_vault_export_atomic(
+    dest: &std::path::Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    crate::v04_dto::symlink_safe_atomic_write(dest, bytes)
+        .map_err(|e| format!("cannot atomically write {label}: {e}"))
+}
+
+/// Exports the active scene as editable LaTeX `chemfig` or standalone TikZ source.
+#[tauri::command(async)]
+pub fn chem_export_chemfig(
+    req: Option<ExportChemfigRequest>,
+    state: BondSmith<'_>,
+) -> Result<ExportChemfigResult, String> {
+    let req = req.unwrap_or_default();
+    state.with_engine(|e| v05_pure::run_export_chemfig(e, &req))
+}
+
+/// Exports a FAIR-compliant NMReData v2.0 `.sdf` record in memory, optionally writing to a
+/// `.sdf` path confined strictly to the OSI Vault or an explicit host picker grant.
+#[tauri::command(async)]
+pub fn chem_export_nmredata(
+    req: Option<ExportNmreDataRequest>,
+    state: BondSmith<'_>,
+) -> Result<ExportNmreDataResult, String> {
+    let req = req.unwrap_or_default();
+    let dest = match req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(resolve_vault_export_path(&state, raw, "sdf")?),
+        None => None,
+    };
+    let mut out = state.with_engine(|e| v05_pure::run_export_nmredata(e, &req))?;
+    if let Some(resolved) = dest {
+        write_vault_export_atomic(&resolved, out.sdf_text.as_bytes(), "NMReData SDF")?;
+        out.path = Some(resolved.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
+
+/// Compiles a Supporting Information `.docx` (OOXML) experimental section in memory, returning
+/// base64 bytes for the share sheet and optionally writing to an OSI-Vault-confined `.docx` path.
+#[tauri::command(async)]
+pub fn chem_export_si_docx(
+    req: ExportSiDocxRequest,
+    state: BondSmith<'_>,
+) -> Result<ExportSiDocxResult, String> {
+    let dest = match req
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(resolve_vault_export_path(&state, raw, "docx")?),
+        None => None,
+    };
+    let (mut out, bytes) = state.with_engine(|e| v05_pure::run_export_si_docx(e, &req))?;
+    if let Some(resolved) = dest {
+        write_vault_export_atomic(&resolved, &bytes, "SI DOCX")?;
+        out.output_path = resolved.to_string_lossy().into_owned();
+    }
+    Ok(out)
+}
+
+/// Builds a peptide, DNA, RNA, or modified oligonucleotide from 1-letter, 3-letter, or HELM 1.0
+/// notation and optionally inserts the atomic scene into the active canvas.
+#[tauri::command(async)]
+pub fn chem_build_helm_biopolymer(
+    req: BuildHelmBiopolymerRequest,
+    state: BondSmith<'_>,
+) -> Result<BuildHelmBiopolymerResult, String> {
+    state.with_engine(|e| v05_pure::run_build_helm_biopolymer(e, &req))
+}
+
+/// Detects Fulmer (2010) residual solvent / laboratory trace impurities in the active 1D NMR
+/// spectrum or an explicit peak list.
+#[tauri::command(async)]
+pub fn nmr_detect_impurities(
+    req: Option<DetectNmrImpuritiesRequest>,
+    state: BondSmith<'_>,
+) -> Result<DetectNmrImpuritiesResult, String> {
+    let req = req.unwrap_or_default();
+    state.with_engine(|e| v05_pure::run_detect_impurities(e, &req))
+}
+
+/// Deconvolves overlapping 1D NMR resonances in a chemical-shift region into Lorentzian,
+/// Gaussian, or pseudo-Voigt line-shape components.
+#[tauri::command(async)]
+pub fn nmr_deconvolve_region(
+    req: DeconvolveNmrRegionRequest,
+    state: BondSmith<'_>,
+) -> Result<DeconvolveNmrRegionResult, String> {
+    state.with_engine(|e| v05_pure::run_deconvolve_region(e, &req))
 }

@@ -22,14 +22,18 @@ pub use std::*;
 pub mod fs;
 pub mod time;
 
-/// `std::env` with a temp directory that exists in the in-memory filesystem.
+/// `std::env` with a temp directory and current directory that exist in the in-memory filesystem.
 pub mod env {
-    pub use std::env::*;
-    use std::path::PathBuf;
+    pub use ::std::env::*;
+    use ::std::path::PathBuf;
 
     #[must_use]
     pub fn temp_dir() -> PathBuf {
         PathBuf::from("/tmp")
+    }
+
+    pub fn current_dir() -> ::std::io::Result<PathBuf> {
+        Ok(PathBuf::from("/"))
     }
 }
 
@@ -40,5 +44,16 @@ pub mod process {
     #[must_use]
     pub const fn id() -> u32 {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn env_paths_are_rooted_in_memfs() {
+        assert_eq!(crate::env::temp_dir(), Path::new("/tmp"));
+        assert_eq!(crate::env::current_dir().unwrap(), Path::new("/"));
     }
 }

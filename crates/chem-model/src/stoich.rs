@@ -7,6 +7,10 @@
 //! implicit hydrogens, formal charges, isotopes, and common organic superatom abbreviations),
 //! and computes limiting-reagent stoichiometry, mass/volume requirements, theoretical &
 //! isolated % yields, and publication/ELN Markdown, CSV, and TSV tables.
+//!
+//! [`parse_salt_formula`] handles dotted salts, hydrates, and solvates;
+//! [`compute_bench_stoichiometry`] adds molar / weight-percent stock solutions and reaction
+//! solvent volume; [`compute_multi_step_yield`] propagates amounts through a linear sequence.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -578,6 +582,726 @@ pub fn compute_stoichiometry(
 }
 
 // ---------------------------------------------------------------------------
+// Salts, hydrates & solvates
+// ---------------------------------------------------------------------------
+
+/// Longest dotted salt/hydrate formula accepted by [`parse_salt_formula`], in bytes.
+const MAX_SALT_FORMULA_LEN: usize = 512;
+
+/// Largest count of a single element accepted in one salt/hydrate fragment.
+const MAX_FRAGMENT_ELEMENT_COUNT: u32 = 1_000_000;
+
+/// Why a dotted salt/hydrate formula could not be interpreted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SaltFormulaError {
+    #[error("formula is empty")]
+    Empty,
+    #[error("formula is longer than {MAX_SALT_FORMULA_LEN} bytes")]
+    TooLong,
+    #[error("missing component next to a salt/hydrate separator")]
+    EmptyFragment,
+    #[error("invalid stoichiometric coefficient in `{0}`")]
+    InvalidCoefficient(String),
+    #[error("unrecognized or ambiguous formula fragment `{0}`")]
+    UnrecognizedFragment(String),
+}
+
+/// One component of a salt, hydrate, or solvate (e.g. the `5H2O` in `CuSO4·5H2O`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormulaFragment {
+    /// Component as written, without its coefficient (e.g. `"TFA"`, `"H2O"`).
+    pub label: String,
+    /// Stoichiometric coefficient; may be fractional (e.g. `0.5` for a hemisolvate).
+    pub coefficient: f64,
+    /// Composition and masses of a single unit of this component.
+    pub summary: FormulaSummary,
+}
+
+/// Composition and molecular weight of a (possibly fractional) salt, hydrate, or solvate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaltFormula {
+    /// Normalized dotted notation (e.g. `"CuSO4·5H2O"`).
+    pub formula: String,
+    /// Combined Hill-system formula; counts may be fractional (e.g. `"C10H15O1.5"`).
+    pub hill_formula: String,
+    /// Average molecular weight of the whole formula unit (g·mol⁻¹); use this for weighing.
+    pub average_mw: f64,
+    /// Coefficient-weighted sum of component monoisotopic masses (Da). For the ion observed by
+    /// MS, use the parent component's own `summary.exact_mass` instead.
+    pub exact_mass: f64,
+    /// Combined elemental composition (element symbol -> possibly fractional count).
+    pub element_counts: BTreeMap<String, f64>,
+    /// Components in written order; the parent compound is conventionally first.
+    pub fragments: Vec<FormulaFragment>,
+}
+
+/// Parses a dotted salt, hydrate, or solvate formula such as `C10H15N·HCl`, `CuSO4·5H2O`,
+/// `C12H18N2O·2TFA`, or `C8H10O·0.5Et2O`. Undotted formulas are accepted as one component.
+///
+/// Components are separated by `·`, `*`, or `.`. A `.` is a decimal point only inside a leading
+/// coefficient, so `CuSO4.5H2O` is a pentahydrate and `C8H10O.0.5Et2O` a hemietherate.
+///
+/// # Errors
+///
+/// Returns [`SaltFormulaError`] if any part is missing, ambiguous, or unrecognized. A partial
+/// molecular weight is never returned.
+pub fn parse_salt_formula(input: &str) -> Result<SaltFormula, SaltFormulaError> {
+    if input.len() > MAX_SALT_FORMULA_LEN {
+        return Err(SaltFormulaError::TooLong);
+    }
+    let raw_fragments = split_salt_fragments(input);
+    if raw_fragments.iter().all(String::is_empty) {
+        return Err(SaltFormulaError::Empty);
+    }
+
+    let mut formula = String::new();
+    let mut element_counts: BTreeMap<String, f64> = BTreeMap::new();
+    let mut average_mw = 0.0;
+    let mut exact_mass = 0.0;
+    let mut fragments = Vec::with_capacity(raw_fragments.len());
+
+    for raw in &raw_fragments {
+        if raw.is_empty() {
+            return Err(SaltFormulaError::EmptyFragment);
+        }
+        let (coefficient, body) = split_coefficient(raw)
+            .ok_or_else(|| SaltFormulaError::InvalidCoefficient(raw.clone()))?;
+        if body.is_empty() {
+            return Err(SaltFormulaError::EmptyFragment);
+        }
+        let summary = summarize_fragment(body)
+            .ok_or_else(|| SaltFormulaError::UnrecognizedFragment(body.to_owned()))?;
+
+        average_mw += coefficient * summary.average_mw;
+        exact_mass += coefficient * summary.exact_mass;
+        for (sym, &cnt) in &summary.element_counts {
+            *element_counts.entry(sym.clone()).or_insert(0.0) += coefficient * f64::from(cnt);
+        }
+
+        if !formula.is_empty() {
+            formula.push('·');
+        }
+        push_fractional_count(&mut formula, coefficient);
+        formula.push_str(body);
+
+        fragments.push(FormulaFragment {
+            label: body.to_owned(),
+            coefficient,
+            summary,
+        });
+    }
+
+    Ok(SaltFormula {
+        formula,
+        hill_formula: format_fractional_hill(&element_counts),
+        average_mw,
+        exact_mass,
+        element_counts,
+        fragments,
+    })
+}
+
+/// Normalizes a dotted formula and splits it into raw `coefficient + body` components.
+fn split_salt_fragments(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    // A `.` seen before the first letter of a component belongs to its coefficient.
+    let mut body_started = false;
+
+    for ch in input.chars() {
+        match ch {
+            '·' | '•' | '⋅' | '∙' | '*' => {
+                out.push(std::mem::take(&mut current));
+                body_started = false;
+            }
+            '.' if body_started => {
+                out.push(std::mem::take(&mut current));
+                body_started = false;
+            }
+            '_' => {}
+            c if c.is_whitespace() => {}
+            '₀'..='₉' => {
+                current.extend(char::from_digit(u32::from(ch) - u32::from('₀'), 10));
+            }
+            '[' | '{' | '(' => {
+                current.push('(');
+                body_started = true;
+            }
+            ']' | '}' => current.push(')'),
+            _ => {
+                body_started |= ch.is_ascii_alphabetic();
+                current.push(ch);
+            }
+        }
+    }
+    out.push(current);
+    out
+}
+
+/// Splits a leading `5`, `0.5`, `1/2`, `½`, or `1½` coefficient from a component; defaults to 1.
+fn split_coefficient(fragment: &str) -> Option<(f64, &str)> {
+    let digit_len = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+
+    let int_len = digit_len(fragment);
+    let (whole, rest) = fragment.split_at(int_len);
+
+    let (value, body) = if let Some(body) = rest.strip_prefix('½') {
+        let base = if whole.is_empty() { 0.0 } else { whole.parse::<f64>().ok()? };
+        (base + 0.5, body)
+    } else if whole.is_empty() {
+        return Some((1.0, fragment));
+    } else if let Some(after) = rest.strip_prefix('.') {
+        let frac_len = digit_len(after);
+        if frac_len == 0 {
+            return None;
+        }
+        let number_len = int_len + 1 + frac_len;
+        (fragment[..number_len].parse::<f64>().ok()?, &fragment[number_len..])
+    } else if let Some(after) = rest.strip_prefix('/') {
+        let den_len = digit_len(after);
+        let den = after[..den_len].parse::<f64>().ok()?;
+        (whole.parse::<f64>().ok()? / den, &after[den_len..])
+    } else {
+        (whole.parse::<f64>().ok()?, rest)
+    };
+
+    (value.is_finite() && value >= 1e-4 && value <= f64::from(MAX_FORMULA_MULTIPLIER))
+        .then_some((value, body))
+}
+
+/// Computes composition and masses for one component, or `None` if any part is not understood.
+fn summarize_fragment(body: &str) -> Option<FormulaSummary> {
+    let bad_count = |run: &str| {
+        run.starts_with('0') || run.parse::<u32>().map_or(true, |n| n > MAX_FORMULA_MULTIPLIER)
+    };
+    if body
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|run| !run.is_empty() && bad_count(run))
+        || is_ambiguous_acronym(body)
+    {
+        return None;
+    }
+
+    let mut counts: BTreeMap<&'static str, u32> = BTreeMap::new();
+    if !parse_condensed_formula(&expand_component_aliases(body), 0, &mut counts)
+        || counts.values().any(|&n| n > MAX_FRAGMENT_ELEMENT_COUNT)
+        // `Ar` inside a larger formula is a generic aryl group, not argon.
+        || (counts.contains_key("Ar") && body != "Ar")
+    {
+        return None;
+    }
+
+    let mut acc = FormulaAccumulator::default();
+    for (sym, cnt) in counts {
+        acc.add_element(sym, cnt, None);
+    }
+    Some(acc.finish())
+}
+
+/// Reagent acronyms such as `NBS`, `DBU`, or `DCC` spell valid element symbols and would parse to
+/// a plausible but wrong weight, so all-caps words need to be a known alias or genuine formula.
+fn is_ambiguous_acronym(body: &str) -> bool {
+    const GENUINE: &[&str] = &[
+        "KOH", "HOH", "HDO", "HOD", "KOD", "HCN", "KCN", "DCN", "KSCN", "HSCN", "KOCN", "HOCN",
+        "HNCO", "OCS", "COS", "HCOOH", "HOOH", "HCOOD", "DCOOH", "DCOOD",
+    ];
+    body.len() >= 3
+        && body.bytes().all(|b| b.is_ascii_uppercase())
+        && lookup_component_alias(body).is_none()
+        && !GENUINE.contains(&body)
+}
+
+/// Molecular formulas of solvates, counterions, and neutral ligands whose usual lab names are not
+/// themselves parseable formulas. (`HCl`, `AcOH`, `TsOH`, `Et2O`, `EtOAc`, `MeCN`, ... already are.)
+fn lookup_component_alias(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "TFA" => "C2HF3O2",
+        "THF" | "thf" => "C4H8O",
+        "DCM" => "CH2Cl2",
+        "DMF" | "dmf" => "C3H7NO",
+        "DMSO" | "dmso" => "C2H6OS",
+        "ACN" => "C2H3N",
+        "Toluene" | "toluene" => "C7H8",
+        "Hexane" | "hexane" | "Hexanes" | "hexanes" => "C6H14",
+        "Dioxane" | "dioxane" => "C4H8O2",
+        "dba" => "C17H14O",
+        "dppf" => "C34H28FeP2",
+        "cod" | "COD" => "C8H12",
+        _ => return None,
+    })
+}
+
+/// Replaces a component alias, or aliases written as whole `(...)` groups, with their formulas
+/// (e.g. `Pd2(dba)3` -> `Pd2(C17H14O)3`).
+fn expand_component_aliases(body: &str) -> String {
+    if let Some(formula) = lookup_component_alias(body) {
+        return formula.to_owned();
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(open) = rest.find('(') {
+        let (head, tail) = rest.split_at(open + 1);
+        out.push_str(head);
+        rest = tail;
+        if let Some(close) = tail.find(')')
+            && let Some(formula) = lookup_component_alias(&tail[..close])
+        {
+            out.push_str(formula);
+            rest = &tail[close..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn push_fractional_count(out: &mut String, count: f64) {
+    let rounded = round4(count);
+    if rounded != 1.0 {
+        let _ = write!(out, "{rounded}");
+    }
+}
+
+fn format_fractional_hill(counts: &BTreeMap<String, f64>) -> String {
+    let mut out = String::new();
+    let leading: &[&str] = if counts.contains_key("C") { &["C", "H"] } else { &[] };
+    for &sym in leading {
+        if let Some(&n) = counts.get(sym) {
+            out.push_str(sym);
+            push_fractional_count(&mut out, n);
+        }
+    }
+    for (sym, &n) in counts {
+        if !leading.contains(&sym.as_str()) {
+            out.push_str(sym);
+            push_fractional_count(&mut out, n);
+        }
+    }
+    out
+}
+
+/// Adds a drawn `·`-separated label (e.g. `CuSO4·5H2O`) to `acc`. Returns `false` without
+/// changing `acc` if the label is not a fully understood salt with whole-number coefficients.
+fn accumulate_dotted_label(raw: &str, acc: &mut FormulaAccumulator) -> bool {
+    let Ok(salt) = parse_salt_formula(raw) else {
+        return false;
+    };
+    if salt.fragments.iter().any(|f| f.coefficient.fract() != 0.0) {
+        return false;
+    }
+    for fragment in &salt.fragments {
+        // Bounded by MAX_FORMULA_MULTIPLIER in `split_coefficient`.
+        let multiplier = fragment.coefficient as u32;
+        for (sym, &cnt) in &fragment.summary.element_counts {
+            acc.add_element(sym, cnt.saturating_mul(multiplier), None);
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Stock solutions, dispersions & reaction solvent volume
+// ---------------------------------------------------------------------------
+
+/// A [`StoichRowInput`] plus how the material is supplied: a molar stock solution
+/// (`2.5 M n-BuLi in hexanes`) or a weight-percent solution/dispersion (`30% aq. H2O2`,
+/// `60% NaH in mineral oil`).
+///
+/// If `row.mw` is not positive, the MW is taken from `row.formula`, including salts and hydrates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchRowInput {
+    #[serde(flatten)]
+    pub row: StoichRowInput,
+    /// Stock molarity (mol/L). Overrides `row.molarity_m` and takes priority over
+    /// `wt_percent` + density when computing the volume.
+    #[serde(default)]
+    pub molarity_mol_per_l: Option<f64>,
+    /// Weight percent of active compound, in `(0, 100]`. Replaces `row.purity_pct`.
+    #[serde(default)]
+    pub wt_percent: Option<f64>,
+    /// Density of the material as dispensed (g/mL). Overrides `row.density_g_ml`.
+    #[serde(default)]
+    pub density_g_per_ml: Option<f64>,
+}
+
+impl From<StoichRowInput> for BenchRowInput {
+    fn from(row: StoichRowInput) -> Self {
+        Self {
+            row,
+            molarity_mol_per_l: None,
+            wt_percent: None,
+            density_g_per_ml: None,
+        }
+    }
+}
+
+/// Amounts to weigh or measure for one row of a [`BenchStoichTable`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchDispense {
+    pub component_id: String,
+    pub molarity_mol_per_l: Option<f64>,
+    pub wt_percent: Option<f64>,
+    pub density_g_per_ml: Option<f64>,
+    /// Mass of the pure active compound (mg).
+    pub active_mass_mg: f64,
+    /// Total mass of the weight-percent solution/dispersion containing it (mg).
+    pub gross_mass_mg: Option<f64>,
+    pub volume_ml: Option<f64>,
+    pub volume_ul: Option<f64>,
+}
+
+/// Stoichiometry table with stock-solution dispensing amounts and reaction solvent volume.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchStoichTable {
+    /// Core table, usable wherever a [`StoichTable`] is. For weight-percent rows, `mass_mg` is
+    /// the gross mass and `purity_pct` the weight percent.
+    pub table: StoichTable,
+    /// Dispensing amounts, parallel to `table.rows`.
+    #[serde(default)]
+    pub dispensing: Vec<BenchDispense>,
+    /// Target reaction molarity in the limiting reagent.
+    #[serde(default)]
+    pub target_concentration_m: Option<f64>,
+    /// Solvent needed to reach `target_concentration_m` (mL). Volumes contributed by reagent
+    /// solutions are not subtracted.
+    #[serde(default)]
+    pub solvent_volume_ml: Option<f64>,
+    /// Inputs that were ignored or missing, so no wrong amount is reported silently.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Solvent volume (mL) that dissolves `limiting_mmol` at `target_concentration_m` (mol/L).
+///
+/// Returns `None` for a non-positive or non-finite concentration or a negative/non-finite amount.
+#[must_use]
+pub fn solvent_volume_ml(limiting_mmol: f64, target_concentration_m: f64) -> Option<f64> {
+    let mmol = sanitize_optional_non_negative(limiting_mmol)?;
+    let molarity = sanitize_optional_positive(target_concentration_m)?;
+    // mol/L == mmol/mL
+    sanitize_optional_non_negative(mmol / molarity)
+}
+
+/// Like [`compute_stoichiometry`], with support for molar and weight-percent stock solutions,
+/// MW lookup from salt/hydrate formulas, and solvent volume from a target reaction molarity.
+#[must_use]
+pub fn compute_bench_stoichiometry(
+    rows: &[BenchRowInput],
+    scale_mmol: f64,
+    isolated_product_mg: Option<f64>,
+    target_concentration_m: Option<f64>,
+) -> BenchStoichTable {
+    let mut warnings = Vec::new();
+    let mut core_rows = Vec::with_capacity(rows.len());
+    let mut wt_percents = Vec::with_capacity(rows.len());
+
+    for input in rows {
+        let mut row = input.row.clone();
+        let name = &input.row.name;
+        let mut accept = |field: &str, value: Option<f64>, max: f64| {
+            let v = value?;
+            let valid = sanitize_optional_positive(v).filter(|&v| v <= max);
+            if valid.is_none() {
+                warnings.push(format!("{name}: ignored invalid {field} ({v})"));
+            }
+            valid
+        };
+
+        let molarity = accept("molarity_mol_per_l", input.molarity_mol_per_l, f64::MAX);
+        let density = accept("density_g_per_ml", input.density_g_per_ml, f64::MAX);
+        let wt_percent = accept("wt_percent", input.wt_percent, 100.0)
+            .filter(|_| row.role != StoichRole::Product);
+
+        row.molarity_m = molarity.or(row.molarity_m);
+        row.density_g_ml = density.or(row.density_g_ml);
+        row.purity_pct = wt_percent.unwrap_or(row.purity_pct);
+
+        if sanitize_positive(row.mw) == 0.0 {
+            match parse_salt_formula(&row.formula) {
+                Ok(salt) => row.mw = round4(salt.average_mw),
+                Err(e) => warnings.push(format!("{name}: no MW, so no mass ({e})")),
+            }
+        }
+        core_rows.push(row);
+        wt_percents.push(wt_percent);
+    }
+
+    let mut table = compute_stoichiometry(&core_rows, scale_mmol, isolated_product_mg);
+
+    let dispensing = table
+        .rows
+        .iter()
+        .zip(wt_percents)
+        .map(|(r, wt_percent)| BenchDispense {
+            component_id: r.component_id.clone(),
+            molarity_mol_per_l: r.molarity_m,
+            wt_percent,
+            density_g_per_ml: r.density_g_ml,
+            active_mass_mg: sanitize_non_negative(r.mmol * r.mw),
+            gross_mass_mg: wt_percent.and(
+                (r.mass_mg > 0.0 || (r.mw > 0.0 && table.scale_mmol == 0.0)).then_some(r.mass_mg),
+            ),
+            volume_ml: r.volume_ul.map(|ul| ul / 1000.0),
+            volume_ul: r.volume_ul,
+        })
+        .collect();
+
+    let target = target_concentration_m.and_then(sanitize_optional_positive);
+    if let (Some(raw), None) = (target_concentration_m, target) {
+        warnings.push(format!("ignored invalid target_concentration_m ({raw})"));
+    }
+    let solvent_volume = target.and_then(|m| {
+        let limiting = table.rows.iter().find(|r| r.is_limiting)?;
+        solvent_volume_ml(limiting.mmol, m)
+    });
+    if let (Some(m), Some(ml)) = (target, solvent_volume) {
+        let _ = writeln!(table.markdown, "\nSolvent: {ml:.3} mL ({m} M in limiting reagent)");
+    }
+
+    BenchStoichTable {
+        table,
+        dispensing,
+        target_concentration_m: target,
+        solvent_volume_ml: solvent_volume,
+        warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-step schemes & overall yield
+// ---------------------------------------------------------------------------
+
+/// One linear step of a multi-step synthesis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SchemeStepInput {
+    pub name: String,
+    /// Reaction components. From step 2 on, the limiting row is the intermediate carried over
+    /// from the previous step; the first `Product` row is the intermediate passed on.
+    pub rows: Vec<BenchRowInput>,
+    /// Isolated product mass (mg). Takes priority over `yield_pct`.
+    #[serde(default)]
+    pub isolated_product_mg: Option<f64>,
+    /// Reported or assumed yield (%), used when no isolated mass is available.
+    #[serde(default)]
+    pub yield_pct: Option<f64>,
+    #[serde(default)]
+    pub target_concentration_m: Option<f64>,
+}
+
+/// Computed amounts for one step of a [`MultiStepSchemeTable`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SchemeStepResult {
+    /// 1-based step number.
+    pub step: usize,
+    pub name: String,
+    pub stoichiometry: BenchStoichTable,
+    pub limiting_mmol: f64,
+    pub limiting_mass_mg: f64,
+    pub theoretical_product_mmol: f64,
+    pub theoretical_product_mg: f64,
+    /// Product actually obtained; `None` if the step has no isolated mass or yield.
+    pub actual_product_mmol: Option<f64>,
+    pub actual_product_mg: Option<f64>,
+    pub step_yield_pct: Option<f64>,
+    /// Yield over this and all earlier steps; `None` once any step's yield is unknown.
+    pub cumulative_yield_pct: Option<f64>,
+}
+
+/// Linear multi-step scheme with amounts propagated from step to step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiStepSchemeTable {
+    pub initial_scale_mmol: f64,
+    pub steps: Vec<SchemeStepResult>,
+    #[serde(default)]
+    pub final_product_mmol: Option<f64>,
+    #[serde(default)]
+    pub final_product_mg: Option<f64>,
+    /// Product of all step yields (%); `None` if any step's yield is unknown.
+    #[serde(default)]
+    pub overall_yield_pct: Option<f64>,
+    pub markdown: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Computes a linear multi-step scheme starting from `initial_scale_mmol` of step 1's limiting
+/// reagent.
+///
+/// The product obtained in each step sets the limiting-reagent scale of the next. Moles are
+/// carried rather than mass, so an intermediate may be isolated as a salt and used as its free
+/// base. A step without an isolated mass or yield passes on its theoretical amount for planning,
+/// and leaves the overall yield as `None` rather than assuming 100%.
+#[must_use]
+pub fn compute_multi_step_yield(
+    steps: &[SchemeStepInput],
+    initial_scale_mmol: f64,
+) -> MultiStepSchemeTable {
+    let initial_scale = sanitize_non_negative(initial_scale_mmol);
+    let mut scale = initial_scale;
+    let mut cumulative = Some(100.0);
+    let mut previous_product_mw: Option<f64> = None;
+    let mut warnings = Vec::new();
+    let mut results: Vec<SchemeStepResult> = Vec::with_capacity(steps.len());
+
+    for (idx, input) in steps.iter().enumerate() {
+        let step = idx + 1;
+        let mut warn = |msg: String| warnings.push(format!("Step {step}: {msg}"));
+
+        let bench = compute_bench_stoichiometry(
+            &input.rows,
+            scale,
+            input.isolated_product_mg,
+            input.target_concentration_m,
+        );
+        for w in &bench.warnings {
+            warn(w.clone());
+        }
+
+        let limiting = bench.table.rows.iter().find(|r| r.is_limiting);
+        let (limiting_mmol, limiting_mass_mg) =
+            limiting.map_or((0.0, 0.0), |r| (r.mmol, r.mass_mg));
+        if let (Some(prev), Some(r)) = (previous_product_mw, limiting)
+            && prev > 0.0
+            && r.mw > 0.0
+            && (r.mw - prev).abs() > 0.005 * prev
+        {
+            warn(format!(
+                "limiting reagent `{}` (MW {:.2}) differs from the previous product (MW {prev:.2}); \
+                 check that it is the carried intermediate or its salt/free base",
+                r.name, r.mw
+            ));
+        }
+
+        let product = bench.table.rows.iter().find(|r| r.role == StoichRole::Product);
+        if product.is_none() {
+            warn("no product row, so nothing is carried forward".to_owned());
+        }
+        let theoretical_mmol = product.map_or(0.0, |r| r.mmol);
+        let theoretical_mg_opt = product.and_then(|r| r.theoretical_mass_mg);
+        let theoretical_mg = theoretical_mg_opt.unwrap_or(0.0);
+
+        let valid_iso = input
+            .isolated_product_mg
+            .and_then(sanitize_optional_non_negative);
+        if let Some(raw_iso) = input.isolated_product_mg
+            && valid_iso.is_none()
+        {
+            warn(format!("ignored invalid isolated_product_mg ({raw_iso})"));
+        }
+        let valid_yld = input.yield_pct.and_then(sanitize_optional_non_negative);
+        if let Some(raw_yld) = input.yield_pct
+            && valid_yld.is_none()
+        {
+            warn(format!("ignored invalid yield_pct ({raw_yld})"));
+        }
+
+        let mut warned_missing_yield = false;
+        let step_yield = product.and_then(|r| {
+            if let Some(iso) = valid_iso {
+                if let Some(y) = r.yield_pct {
+                    Some(y)
+                } else if r.theoretical_mass_mg.is_none() {
+                    if theoretical_mmol == 0.0 && iso == 0.0 {
+                        Some(0.0)
+                    } else {
+                        warn(
+                            "product MW is unknown; cannot compute % yield from isolated_product_mg"
+                                .to_owned(),
+                        );
+                        warned_missing_yield = true;
+                        None
+                    }
+                } else if theoretical_mmol == 0.0 || r.theoretical_mass_mg == Some(0.0) {
+                    if iso == 0.0 {
+                        Some(0.0)
+                    } else {
+                        warn(format!(
+                            "isolated_product_mg ({iso:.2} mg) exceeds 0.00 mg theoretical product"
+                        ));
+                        warned_missing_yield = true;
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                r.yield_pct.or(valid_yld)
+            }
+        });
+        match step_yield {
+            None if !warned_missing_yield => {
+                warn("no usable isolated mass or yield; overall yield is unknown".to_owned());
+            }
+            Some(y) if y > 100.05 => {
+                warn(format!("yield of {y:.1}% exceeds 100%; check product purity"));
+            }
+            _ => {}
+        }
+
+        let actual_mmol =
+            step_yield.and_then(|y| sanitize_optional_non_negative(theoretical_mmol * (y / 100.0)));
+        let actual_mg = theoretical_mg_opt
+            .zip(step_yield)
+            .and_then(|(theo, y)| sanitize_optional_non_negative(theo * (y / 100.0)));
+        cumulative = cumulative
+            .zip(step_yield)
+            .and_then(|(c, y)| sanitize_optional_non_negative(c * (y / 100.0)));
+        scale = actual_mmol.unwrap_or(theoretical_mmol);
+        previous_product_mw = product.map(|r| r.mw);
+
+        results.push(SchemeStepResult {
+            step,
+            name: input.name.clone(),
+            stoichiometry: bench,
+            limiting_mmol,
+            limiting_mass_mg,
+            theoretical_product_mmol: theoretical_mmol,
+            theoretical_product_mg: theoretical_mg,
+            actual_product_mmol: actual_mmol,
+            actual_product_mg: actual_mg,
+            step_yield_pct: step_yield,
+            cumulative_yield_pct: cumulative,
+        });
+    }
+
+    let last = results.last();
+    let overall_yield_pct = last.and_then(|s| s.cumulative_yield_pct);
+    MultiStepSchemeTable {
+        initial_scale_mmol: initial_scale,
+        final_product_mmol: last.and_then(|s| s.actual_product_mmol),
+        final_product_mg: last.and_then(|s| s.actual_product_mg),
+        overall_yield_pct,
+        markdown: format_scheme_markdown(&results, overall_yield_pct),
+        steps: results,
+        warnings,
+    }
+}
+
+fn format_scheme_markdown(steps: &[SchemeStepResult], overall_yield_pct: Option<f64>) -> String {
+    let mut out = String::from(
+        "| Step | Reaction | Limiting (mmol) | Limiting (mg) | Theoretical (mg) | Actual (mg) | Yield (%) | Cumulative (%) |\n\
+         | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+    );
+    for s in steps {
+        let _ = writeln!(
+            out,
+            "| {} | {} | {:.2} | {:.2} | {:.2} | {} | {} | {} |",
+            s.step,
+            escape_md_cell(&s.name),
+            s.limiting_mmol,
+            s.limiting_mass_mg,
+            s.theoretical_product_mg,
+            fmt_opt_md(s.actual_product_mg, 2),
+            fmt_opt_md(s.step_yield_pct, 1),
+            fmt_opt_md(s.cumulative_yield_pct, 1),
+        );
+    }
+    if let Some(y) = overall_yield_pct {
+        let _ = writeln!(out, "\nOverall yield: {y:.1}% over {} step(s)", steps.len());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Internal geometry & component classification
 // ---------------------------------------------------------------------------
 
@@ -1142,6 +1866,11 @@ fn is_priority_organic_superatom(s: &str) -> bool {
 /// Expands a known organic superatom abbreviation or condensed formula into `acc`.
 /// Returns `true` if at least one atom was added.
 fn accumulate_superatom_label(raw: &str, acc: &mut FormulaAccumulator) -> bool {
+    // Must run before normalization, which drops `·` and would merge `CuSO4·5H2O` into `CuSO45H2O`.
+    if raw.contains(['·', '•', '⋅', '∙', '*', '.']) && accumulate_dotted_label(raw, acc) {
+        return true;
+    }
+
     let cleaned = normalize_superatom_text(raw);
     if cleaned.is_empty() {
         return false;

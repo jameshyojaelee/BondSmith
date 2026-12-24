@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-detect-impurities"
+description = "Enables the nmr_detect_impurities command without any pre-configured scope."
+commands.allow = ["nmr_detect_impurities"]
+
+[[permission]]
+identifier = "deny-nmr-detect-impurities"
+description = "Denies the nmr_detect_impurities command without any pre-configured scope."
+commands.deny = ["nmr_detect_impurities"]

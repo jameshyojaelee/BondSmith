@@ -5,16 +5,26 @@
 //! unbounded memory. Coordinates from connection-table formats (`MOL`/`SDF`) are normalized to
 //! the standard 14.4 pt publication bond length and centered near the origin.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use thiserror::Error;
 
-use crate::ids::{ArrowId, AtomId, BondId, SuperatomId, TextBoxId};
-use crate::scene::{
-    BondOrder, BondStereo, DEFAULT_STYLE_ID, Point2D, SceneAtom, SceneBond, SceneError, SceneGraph,
-    SuperatomGroup, SuperatomSubgraph,
+use crate::chem_ext::{
+    BracketKind, CoordinationBond, PolymerBracket, PolymerConnectivity, RepeatPattern,
+    ZeroOrderStyle, parse_v3000_enhanced_stereo, parse_v3000_sgroup_block,
 };
-use crate::scheme::{ArrowKind, RichRun, RichText, SchemeArrow, TextAlign, TextBox, TextScript};
+use crate::export::{
+    bulge_from_sweep, control_from_chord_frame, parse_hex_rgb, set_scene_coordination_bonds,
+    set_scene_enhanced_stereo, set_scene_polymer_brackets, sweep_from_bulge,
+};
+use crate::ids::{ArrowId, AtomId, BondId, RingFillId, SuperatomId, TextBoxId};
+use crate::scene::{
+    BondOrder, BondStereo, DEFAULT_STYLE_ID, DoubleBondOffset, Point2D, SceneAtom, SceneBond,
+    SceneError, SceneGraph, SuperatomGroup, SuperatomSubgraph,
+};
+use crate::scheme::{
+    ArrowKind, RichRun, RichText, RingFill, SchemeArrow, TextAlign, TextBox, TextScript,
+};
 
 /// Default publication bond length in typographic points (`pt`) used for MOL/SDF scaling.
 pub const DEFAULT_IMPORT_BOND_LENGTH_PT: f64 = 14.4;
@@ -29,6 +39,12 @@ pub const MAX_IMPORT_BONDS: usize = 20_000;
 pub const MAX_IMPORT_TEXT_BOXES: usize = 2_000;
 /// Maximum number of reaction/mechanism arrows accepted in a single imported scene.
 pub const MAX_IMPORT_ARROWS: usize = 2_000;
+/// Maximum number of ring-fill highlights accepted in a single imported scene.
+pub const MAX_IMPORT_RING_FILLS: usize = 2_000;
+/// Maximum number of polymer/Markush brackets or bracket graphics accepted in a single imported scene.
+pub const MAX_BRACKETS: usize = 256;
+/// Alias for [`MAX_BRACKETS`].
+pub const MAX_IMPORT_BRACKETS: usize = MAX_BRACKETS;
 /// Maximum number of records accepted in a single SDF file.
 pub const MAX_IMPORT_RECORDS: usize = 5_000;
 /// Maximum XML nesting depth accepted by [`import_cdxml`].
@@ -156,6 +172,7 @@ pub fn import_mol_v2000(text: &str) -> Result<SceneGraph, ImportError> {
     }
 
     let mut seen_bond_pairs: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
+    let mut coordination_bonds: Vec<CoordinationBond> = Vec::new();
     for i in 0..n_bonds {
         let line_no = bond_start + i + 1;
         let line = lines[bond_start + i];
@@ -175,9 +192,28 @@ pub fn import_mol_v2000(text: &str) -> Result<SceneGraph, ImportError> {
                 detail: format!("duplicate bond between atoms ({a1}, {a2})"),
             });
         }
-        let order = map_mol_bond_order(order_code, line_no)?;
+        let (order, coord_kind) = map_mol_bond_order(order_code, line_no)?;
         let mut bond = SceneBond::new(BondId((i + 1) as u64), begin, end, order);
-        bond.stereo = map_v2000_stereo(order, stereo_code);
+        bond.stereo = match coord_kind {
+            MolBondKind::ZeroOrder => BondStereo::Dashed,
+            _ => map_v2000_stereo(order, stereo_code),
+        };
+        match coord_kind {
+            MolBondKind::Standard => {}
+            MolBondKind::Dative => {
+                coordination_bonds.push(CoordinationBond::Dative {
+                    from_atom: begin,
+                    to_metal: end,
+                });
+            }
+            MolBondKind::ZeroOrder => {
+                coordination_bonds.push(CoordinationBond::ZeroOrder {
+                    a: begin,
+                    b: end,
+                    style: ZeroOrderStyle::Dashed,
+                });
+            }
+        }
         scene.bonds.push(bond);
     }
 
@@ -262,6 +298,9 @@ pub fn import_mol_v2000(text: &str) -> Result<SceneGraph, ImportError> {
         }
     }
 
+    if !coordination_bonds.is_empty() {
+        set_scene_coordination_bonds(&mut scene, &coordination_bonds);
+    }
     normalize_and_scale_mol(&mut scene);
     scene.validate()?;
     Ok(scene)
@@ -319,9 +358,13 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
 
     let mut section = Section::Root;
     let mut saw_ctab = false;
+    let mut saw_sgroup = false;
+    let mut saw_collection = false;
     let mut scene = SceneGraph::new(DEFAULT_STYLE_ID);
     let mut atom_id_map: BTreeMap<u64, AtomId> = BTreeMap::new();
+    let mut bond_id_map: BTreeMap<u64, BondId> = BTreeMap::new();
     let mut seen_bond_pairs: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
+    let mut coordination_bonds: Vec<CoordinationBond> = Vec::new();
     let mut next_bond_seq = 1u64;
 
     for (line_no, stmt) in statements {
@@ -349,6 +392,16 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
         }
         if trimmed == "END BOND" && section == Section::Bond {
             section = Section::Ctab;
+            continue;
+        }
+        if trimmed == "BEGIN SGROUP" && section == Section::Ctab {
+            saw_sgroup = true;
+            section = Section::Other;
+            continue;
+        }
+        if trimmed == "BEGIN COLLECTION" && section == Section::Ctab {
+            saw_collection = true;
+            section = Section::Other;
             continue;
         }
         if trimmed.starts_with("BEGIN ") && section == Section::Ctab {
@@ -523,20 +576,46 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
                         detail: format!("duplicate V3000 bond between atoms ({a1_raw}, {a2_raw})"),
                     });
                 }
-                let order = map_mol_bond_order(order_code, line_no)?;
-                let mut bond = SceneBond::new(BondId(next_bond_seq), begin, end, order);
+                let (order, coord_kind) = map_mol_bond_order(order_code, line_no)?;
+                let bond_id = BondId(next_bond_seq);
+                if let Ok(raw_bond_idx) = tokens[0].parse::<u64>()
+                    && raw_bond_idx > 0
+                {
+                    bond_id_map.entry(raw_bond_idx).or_insert(bond_id);
+                }
+                let mut bond = SceneBond::new(bond_id, begin, end, order);
                 next_bond_seq += 1;
 
-                for kv in &tokens[4..] {
-                    if let Some((k, v)) = kv.split_once('=')
-                        && k == "CFG"
-                    {
-                        bond.stereo = match (order, v) {
-                            (BondOrder::Single, "1") => BondStereo::SolidWedge,
-                            (BondOrder::Single, "2") | (BondOrder::Double, "2") => BondStereo::Wavy,
-                            (BondOrder::Single, "3") => BondStereo::HashedWedge,
-                            _ => BondStereo::None,
-                        };
+                match coord_kind {
+                    MolBondKind::Standard => {
+                        for kv in &tokens[4..] {
+                            if let Some((k, v)) = kv.split_once('=')
+                                && k == "CFG"
+                            {
+                                bond.stereo = match (order, v) {
+                                    (BondOrder::Single, "1") => BondStereo::SolidWedge,
+                                    (BondOrder::Single, "2") | (BondOrder::Double, "2") => {
+                                        BondStereo::Wavy
+                                    }
+                                    (BondOrder::Single, "3") => BondStereo::HashedWedge,
+                                    _ => BondStereo::None,
+                                };
+                            }
+                        }
+                    }
+                    MolBondKind::Dative => {
+                        coordination_bonds.push(CoordinationBond::Dative {
+                            from_atom: begin,
+                            to_metal: end,
+                        });
+                    }
+                    MolBondKind::ZeroOrder => {
+                        bond.stereo = BondStereo::Dashed;
+                        coordination_bonds.push(CoordinationBond::ZeroOrder {
+                            a: begin,
+                            b: end,
+                            style: ZeroOrderStyle::Dashed,
+                        });
                     }
                 }
                 scene.bonds.push(bond);
@@ -549,6 +628,69 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
         return Err(ImportError::InvalidFormat(
             "V3000 molblock missing `M  V30 BEGIN CTAB`".to_owned(),
         ));
+    }
+
+    if !coordination_bonds.is_empty() {
+        set_scene_coordination_bonds(&mut scene, &coordination_bonds);
+    }
+
+    if saw_sgroup {
+        let mut brackets = parse_v3000_sgroup_block(text)
+            .map_err(|e| ImportError::InvalidFormat(e.to_string()))?;
+        if brackets.len() > MAX_BRACKETS {
+            return Err(ImportError::ResourceLimitExceeded(format!(
+                "V3000 SGROUP count {} exceeds {MAX_BRACKETS}",
+                brackets.len()
+            )));
+        }
+        for bracket in &mut brackets {
+            for aid in &mut bracket.atom_ids {
+                let Some(&mapped) = atom_id_map.get(&aid.raw()) else {
+                    return Err(ImportError::InvalidFormat(format!(
+                        "V3000 SGROUP atom index {} not found in CTAB",
+                        aid.raw()
+                    )));
+                };
+                *aid = mapped;
+            }
+            for bid in &mut bracket.crossed_bond_ids {
+                let Some(&mapped) = bond_id_map.get(&bid.raw()) else {
+                    return Err(ImportError::InvalidFormat(format!(
+                        "V3000 SGROUP bond index {} not found in CTAB",
+                        bid.raw()
+                    )));
+                };
+                *bid = mapped;
+            }
+        }
+        if !brackets.is_empty() {
+            set_scene_polymer_brackets(&mut scene, &brackets);
+        }
+    }
+
+    if saw_collection {
+        let mut groups = parse_v3000_enhanced_stereo(text)
+            .map_err(|e| ImportError::InvalidFormat(e.to_string()))?;
+        if groups.len() > MAX_IMPORT_ATOMS {
+            return Err(ImportError::ResourceLimitExceeded(format!(
+                "V3000 enhanced stereo collection count {} exceeds {MAX_IMPORT_ATOMS}",
+                groups.len()
+            )));
+        }
+        for group in &mut groups {
+            for aid in &mut group.atom_ids {
+                let Some(&mapped) = atom_id_map.get(&aid.raw()) else {
+                    return Err(ImportError::InvalidFormat(format!(
+                        "V3000 enhanced stereo atom index {} not found in CTAB",
+                        aid.raw()
+                    )));
+                };
+                *aid = mapped;
+            }
+        }
+        if !groups.is_empty() {
+            set_scene_enhanced_stereo(&mut scene, &groups);
+        }
     }
 
     normalize_and_scale_mol(&mut scene);
@@ -869,12 +1011,21 @@ fn parse_m_prop_pairs(rest: &str, line_no: usize) -> Result<Vec<(usize, i32)>, I
     Ok(out)
 }
 
-fn map_mol_bond_order(code: u32, line_no: usize) -> Result<BondOrder, ImportError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MolBondKind {
+    Standard,
+    Dative,
+    ZeroOrder,
+}
+
+fn map_mol_bond_order(code: u32, line_no: usize) -> Result<(BondOrder, MolBondKind), ImportError> {
     match code {
-        1 | 5 => Ok(BondOrder::Single),
-        2 | 6 | 7 => Ok(BondOrder::Double),
-        3 => Ok(BondOrder::Triple),
-        4 | 8 => Ok(BondOrder::Aromatic),
+        1 | 5 => Ok((BondOrder::Single, MolBondKind::Standard)),
+        2 | 6 | 7 => Ok((BondOrder::Double, MolBondKind::Standard)),
+        3 => Ok((BondOrder::Triple, MolBondKind::Standard)),
+        4 | 8 => Ok((BondOrder::Aromatic, MolBondKind::Standard)),
+        9 => Ok((BondOrder::Single, MolBondKind::Dative)),
+        10 => Ok((BondOrder::Single, MolBondKind::ZeroOrder)),
         other => Err(ImportError::InvalidBondLine {
             line: line_no,
             detail: format!("unsupported bond order code `{other}`"),
@@ -1013,12 +1164,118 @@ fn nominal_mass(symbol: &str) -> Option<u16> {
 // Clean-Room CDXML Importer
 // =================================================================================================
 
-/// Parses a clean-room subset of XML chemical document markup (`CDXML`) into a validated
-/// [`SceneGraph`]:
-/// - `<n>` atoms (`id`, `p`, `Element`, `Charge`, `Isotope`, `Radical`, `NumHydrogens`, nested `<t>`)
-/// - `<b>` bonds (`B`, `E`, `Order`, `Display` -> Wedge/Hash/Bold/Dashed/Wavy)
+/// Parsed `<colortable>` palette for `CDXML` import.
+///
+/// Indices `0` and `1` are implicit black and white; entries stored in `<colortable>` begin at
+/// index `2` (default background) and `3` (default foreground).
+#[derive(Debug, Default)]
+struct CdxmlColorTable {
+    entries: Vec<[u8; 3]>,
+}
+
+impl CdxmlColorTable {
+    fn from_root(root: &XmlElement) -> Self {
+        let mut entries = Vec::new();
+        for child in &root.children {
+            if child.name.eq_ignore_ascii_case("colortable") {
+                for color in &child.children {
+                    if color.name.eq_ignore_ascii_case("color") {
+                        let parse_channel = |key: &str| -> u8 {
+                            color
+                                .attr(key)
+                                .and_then(|v| v.trim().parse::<f64>().ok())
+                                .filter(|v| v.is_finite())
+                                .map_or(0, |v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                        };
+                        entries.push([
+                            parse_channel("r"),
+                            parse_channel("g"),
+                            parse_channel("b"),
+                        ]);
+                    }
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    /// Resolves a foreground `color` attribute (`#hex` or palette index), returning `None` for
+    /// black / default foreground or unknown indices.
+    fn fg_hex(&self, attr: Option<&str>) -> Option<String> {
+        let raw = attr?.trim();
+        if raw.starts_with('#') {
+            let [r, g, b] = parse_hex_rgb(raw)?;
+            return ([r, g, b] != [0, 0, 0]).then(|| format!("#{r:02x}{g:02x}{b:02x}"));
+        }
+        let idx: usize = raw.parse().ok()?;
+        match idx {
+            0 => None,
+            1 => Some("#ffffff".to_owned()),
+            n => {
+                let [r, g, b] = *self.entries.get(n.checked_sub(2)?)?;
+                (n != 3 && [r, g, b] != [0, 0, 0]).then(|| format!("#{r:02x}{g:02x}{b:02x}"))
+            }
+        }
+    }
+
+    /// Resolves any explicit color (`bgcolor` / ring fill), preserving black and white.
+    fn any_hex(&self, attr: Option<&str>) -> Option<String> {
+        let raw = attr?.trim();
+        if raw.starts_with('#') {
+            let [r, g, b] = parse_hex_rgb(raw)?;
+            return Some(format!("#{r:02x}{g:02x}{b:02x}"));
+        }
+        let idx: usize = raw.parse().ok()?;
+        match idx {
+            0 => Some("#000000".to_owned()),
+            1 => Some("#ffffff".to_owned()),
+            n => {
+                let [r, g, b] = *self.entries.get(n.checked_sub(2)?)?;
+                Some(format!("#{r:02x}{g:02x}{b:02x}"))
+            }
+        }
+    }
+}
+
+struct CdxmlReactionStep {
+    arrow_ids: Vec<String>,
+    above_ids: Vec<String>,
+    below_ids: Vec<String>,
+}
+
+struct CdxmlBracketGraphic {
+    xml_id: Option<String>,
+    kind: BracketKind,
+    bbox_yup: Option<(f64, f64, f64, f64)>,
+    label: Option<String>,
+}
+
+struct CdxmlRestState<'a> {
+    colors: &'a CdxmlColorTable,
+    node_id_map: &'a BTreeMap<String, AtomId>,
+    arrow_xml_ids: &'a BTreeSet<String>,
+    superseded_arrow_types: &'a BTreeMap<String, String>,
+    seen_bond_pairs: BTreeSet<(AtomId, AtomId)>,
+    bond_id_map: BTreeMap<String, BondId>,
+    coordination_bonds: Vec<CoordinationBond>,
+    pending_text_boxes: Vec<(Option<String>, TextBox)>,
+    arrow_xml_index: BTreeMap<String, usize>,
+    reaction_steps: Vec<CdxmlReactionStep>,
+    bracket_graphics: Vec<CdxmlBracketGraphic>,
+    bracket_groups: Vec<&'a XmlElement>,
+    colored_areas: Vec<&'a XmlElement>,
+    next_bond: u64,
+    next_arrow: u64,
+}
+
+/// Parses XML chemical document markup (`CDXML`) into a validated [`SceneGraph`]:
+/// - `<colortable>` RGB palette + per-atom, per-bond, per-arrow, and rich-text colors
+/// - `<n>` atoms (`id`, `p`, `Element`, `Charge`, `Isotope`, `Radical`, `NumHydrogens`, `AS`, nested `<t>` / `<fragment>`)
+/// - `<b>` bonds (`B`, `E`, `Order` including `dative`/`hydrogen`, `Display` -> Wedge/Hash/Bold/Dashed/Wavy/FrontUndercut, `DoublePosition`, `BS`)
 /// - Standalone `<t>` rich-text boxes
-/// - `<graphic>` / `<arrow>` reaction arrows
+/// - `<arrow>` / `<graphic>` reaction and curved mechanism/fishhook arrows (deduplicating superseded legacy graphics) + `<scheme><step>` above/below conditions
+/// - `<bracketedgroup>` / `<graphic GraphicType="Bracket">` polymer & Markush brackets
+/// - `<coloredmoleculararea>` / `<graphic GraphicType="ColoredMolecularArea">` ring fill highlights
 pub fn import_cdxml(xml: &str) -> Result<SceneGraph, ImportError> {
     check_input_bounds(xml)?;
     let root = parse_xml_document(xml)?;
@@ -1029,34 +1286,91 @@ pub fn import_cdxml(xml: &str) -> Result<SceneGraph, ImportError> {
         )));
     }
 
+    let colors = CdxmlColorTable::from_root(&root);
+    let mut arrow_xml_ids: BTreeSet<String> = BTreeSet::new();
+    let mut superseded_arrow_types: BTreeMap<String, String> = BTreeMap::new();
+    let mut superseded_redirect: BTreeMap<String, String> = BTreeMap::new();
+    collect_cdxml_supersessions(
+        &root,
+        &mut arrow_xml_ids,
+        &mut superseded_arrow_types,
+        &mut superseded_redirect,
+    );
+
     let mut scene = SceneGraph::new(DEFAULT_STYLE_ID);
     let mut node_id_map: BTreeMap<String, AtomId> = BTreeMap::new();
+    let mut fragment_atoms: BTreeMap<String, Vec<AtomId>> = BTreeMap::new();
     let mut next_atom = 1u64;
-    let mut next_bond = 1u64;
     let mut next_superatom = 1u64;
-    let mut next_text = 1u64;
-    let mut next_arrow = 1u64;
 
     // Pass 1: collect all `<n>` atoms so bonds can reference them regardless of document order.
     collect_cdxml_atoms(
         &root,
+        None,
+        &colors,
         &mut scene,
         &mut node_id_map,
+        &mut fragment_atoms,
         &mut next_atom,
         &mut next_superatom,
     )?;
 
-    // Pass 2: collect `<b>` bonds, standalone `<t>` text boxes, and `<graphic>`/`<arrow>` arrows.
-    let mut seen_bond_pairs: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
-    collect_cdxml_rest(
-        &root,
-        false,
+    // Pass 2: collect `<b>` bonds, `<t>` text boxes, `<arrow>`/`<graphic>` arrows, `<step>` links,
+    // `<bracketedgroup>`s, and `<coloredmoleculararea>` ring fills.
+    let mut state = CdxmlRestState {
+        colors: &colors,
+        node_id_map: &node_id_map,
+        arrow_xml_ids: &arrow_xml_ids,
+        superseded_arrow_types: &superseded_arrow_types,
+        seen_bond_pairs: BTreeSet::new(),
+        bond_id_map: BTreeMap::new(),
+        coordination_bonds: Vec::new(),
+        pending_text_boxes: Vec::new(),
+        arrow_xml_index: BTreeMap::new(),
+        reaction_steps: Vec::new(),
+        bracket_graphics: Vec::new(),
+        bracket_groups: Vec::new(),
+        colored_areas: Vec::new(),
+        next_bond: 1,
+        next_arrow: 1,
+    };
+    collect_cdxml_rest(&root, false, &mut scene, &mut state)?;
+
+    // Pass 3a: attach `<scheme><step>` condition `<t>` boxes to their reaction arrows.
+    attach_cdxml_reaction_conditions(
         &mut scene,
+        state.pending_text_boxes,
+        &state.arrow_xml_index,
+        &superseded_redirect,
+        &state.reaction_steps,
+    );
+
+    // Pass 3b: attach dative / zero-order coordination bonds.
+    if !state.coordination_bonds.is_empty() {
+        set_scene_coordination_bonds(&mut scene, &state.coordination_bonds);
+    }
+
+    // Pass 3c: resolve `<bracketedgroup>` and unclaimed `<graphic GraphicType="Bracket">` brackets
+    // BEFORE scene centering/scaling so raw bounding boxes match raw atom coordinates.
+    let brackets = resolve_cdxml_brackets(
+        &scene,
         &node_id_map,
-        &mut seen_bond_pairs,
-        &mut next_bond,
-        &mut next_text,
-        &mut next_arrow,
+        &fragment_atoms,
+        &state.bond_id_map,
+        &state.bracket_groups,
+        &state.bracket_graphics,
+    )?;
+    if !brackets.is_empty() {
+        set_scene_polymer_brackets(&mut scene, &brackets);
+    }
+
+    // Pass 3d: resolve `<coloredmoleculararea>` / `<graphic GraphicType="ColoredMolecularArea">`.
+    resolve_cdxml_ring_fills(
+        &mut scene,
+        &colors,
+        &node_id_map,
+        &state.bond_id_map,
+        &state.colored_areas,
     )?;
 
     let is_bondsmith = root
@@ -1089,6 +1403,45 @@ pub fn import_cdxml(xml: &str) -> Result<SceneGraph, ImportError> {
 
     scene.validate()?;
     Ok(scene)
+}
+
+fn collect_cdxml_supersessions(
+    node: &XmlElement,
+    arrow_xml_ids: &mut BTreeSet<String>,
+    superseded_arrow_types: &mut BTreeMap<String, String>,
+    superseded_redirect: &mut BTreeMap<String, String>,
+) {
+    match node.name.as_str() {
+        "arrow" => {
+            if let Some(id) = node.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                arrow_xml_ids.insert(id.to_owned());
+            }
+        }
+        "graphic" => {
+            if let Some(target) = node
+                .attr("SupersededBy")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(atype) = node.attr("ArrowType").map(str::trim).filter(|s| !s.is_empty())
+                {
+                    superseded_arrow_types.insert(target.to_owned(), atype.to_owned());
+                }
+                if let Some(old_id) = node.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                    superseded_redirect.insert(old_id.to_owned(), target.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in &node.children {
+        collect_cdxml_supersessions(
+            child,
+            arrow_xml_ids,
+            superseded_arrow_types,
+            superseded_redirect,
+        );
+    }
 }
 
 fn transform_scene(scene: &mut SceneGraph, scale: f64, dx: f64, dy: f64) {
@@ -1124,10 +1477,14 @@ fn transform_scene(scene: &mut SceneGraph, scale: f64, dx: f64, dy: f64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_cdxml_atoms(
     node: &XmlElement,
+    enclosing_fragment: Option<&str>,
+    colors: &CdxmlColorTable,
     scene: &mut SceneGraph,
     id_map: &mut BTreeMap<String, AtomId>,
+    fragment_atoms: &mut BTreeMap<String, Vec<AtomId>>,
     next_atom: &mut u64,
     next_superatom: &mut u64,
 ) -> Result<(), ImportError> {
@@ -1213,6 +1570,12 @@ fn collect_cdxml_atoms(
         let aid = AtomId(*next_atom);
         *next_atom += 1;
         id_map.insert(xml_id.to_owned(), aid);
+        if let Some(frag_id) = enclosing_fragment {
+            fragment_atoms
+                .entry(frag_id.to_owned())
+                .or_default()
+                .push(aid);
+        }
 
         let mut atom = SceneAtom::new(aid, element, pos.x, pos.y);
         atom.label_override = label_override;
@@ -1285,10 +1648,16 @@ fn collect_cdxml_atoms(
                 _ => 0,
             };
         }
+        if let Some(cip @ ("R" | "S" | "r" | "s")) = node.attr("AS").map(str::trim) {
+            atom.cip = Some(cip.to_owned());
+        }
+        atom.color = colors.fg_hex(node.attr("color")).or_else(|| {
+            t_child.and_then(|t| uniform_text_color(t, colors))
+        });
         scene.atoms.push(atom);
 
         if let (Some(formula), Some(frag_el)) = (superatom_formula, nested_frag)
-            && let Some(internal_subgraph) = parse_cdxml_superatom_subgraph(frag_el, pos)
+            && let Some(internal_subgraph) = parse_cdxml_superatom_subgraph(frag_el, pos, colors)
         {
             let sup_id = SuperatomId(*next_superatom);
             *next_superatom += 1;
@@ -1304,10 +1673,38 @@ fn collect_cdxml_atoms(
         return Ok(());
     }
 
+    let next_frag = if node.name == "fragment" {
+        node.attr("id").map(str::trim).filter(|s| !s.is_empty())
+    } else {
+        enclosing_fragment
+    };
     for child in &node.children {
-        collect_cdxml_atoms(child, scene, id_map, next_atom, next_superatom)?;
+        collect_cdxml_atoms(
+            child,
+            next_frag,
+            colors,
+            scene,
+            id_map,
+            fragment_atoms,
+            next_atom,
+            next_superatom,
+        )?;
     }
     Ok(())
+}
+
+/// Returns the shared non-black color if every non-empty `<s>` run in `t` carries the same color.
+fn uniform_text_color(t: &XmlElement, colors: &CdxmlColorTable) -> Option<String> {
+    let mut found: Option<String> = None;
+    for s in t.children.iter().filter(|c| c.name == "s" && !c.text.is_empty()) {
+        let c = colors.fg_hex(s.attr("color"))?;
+        match &found {
+            None => found = Some(c),
+            Some(prev) if prev == &c => {}
+            Some(_) => return None,
+        }
+    }
+    found
 }
 
 /// Strips a trailing formal-charge suffix (e.g. `+`, `-`, `−`, `⁺`, `⁻`, `2+`, `2−`) that
@@ -1430,6 +1827,7 @@ fn parse_simple_element_h_label(base: &str, element: &str) -> Option<u8> {
 fn parse_cdxml_superatom_subgraph(
     frag: &XmlElement,
     anchor: Point2D,
+    colors: &CdxmlColorTable,
 ) -> Option<SuperatomSubgraph> {
     let mut atoms: Vec<SceneAtom> = Vec::new();
     let mut id_map: BTreeMap<String, AtomId> = BTreeMap::new();
@@ -1471,6 +1869,28 @@ fn parse_cdxml_superatom_subgraph(
         if let Some(chg) = child.attr("Charge").and_then(|s| s.trim().parse::<i8>().ok()) {
             atom.formal_charge = chg;
         }
+        if let Some(iso) = child.attr("Isotope").and_then(|s| s.trim().parse::<u16>().ok())
+            && iso > 0
+        {
+            atom.isotope = Some(iso);
+        }
+        if let Some(nh) = child
+            .attr("NumHydrogens")
+            .and_then(|s| s.trim().parse::<u8>().ok())
+        {
+            atom.implicit_h = nh;
+        }
+        if let Some(rad) = child.attr("Radical") {
+            atom.radical_electrons = match rad.trim().to_ascii_lowercase().as_str() {
+                "doublet" | "1" => 1,
+                "singlet" | "triplet" | "diradical" | "2" => 2,
+                _ => 0,
+            };
+        }
+        if let Some(cip @ ("R" | "S" | "r" | "s")) = child.attr("AS").map(str::trim) {
+            atom.cip = Some(cip.to_owned());
+        }
+        atom.color = colors.fg_hex(child.attr("color"));
         atoms.push(atom);
     }
 
@@ -1518,14 +1938,22 @@ fn parse_cdxml_superatom_subgraph(
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            None | Some("1" | "single") => BondOrder::Single,
+            None | Some("1" | "single" | "dative" | "hydrogen" | "0" | "zero") => BondOrder::Single,
             Some("2" | "double") => BondOrder::Double,
             Some("3" | "triple") => BondOrder::Triple,
             Some("4" | "quadruple") => BondOrder::Quadruple,
             Some("1.5" | "aromatic" | "delocalized") => BondOrder::Aromatic,
             _ => BondOrder::Single,
         };
-        bonds.push(SceneBond::new(BondId(next_bid), a1, a2, order));
+        let (begin, end, stereo, reversed) = parse_cdxml_bond_display(child, a1, a2);
+        let mut bond = SceneBond::new(BondId(next_bid), begin, end, order);
+        bond.stereo = stereo;
+        bond.double_bond_offset = parse_cdxml_double_position(child, reversed);
+        if let Some(cip @ ("E" | "Z")) = child.attr("BS").map(str::trim) {
+            bond.cip = Some(cip.to_owned());
+        }
+        bond.color = colors.fg_hex(child.attr("color"));
+        bonds.push(bond);
         next_bid += 1;
     }
 
@@ -1540,16 +1968,66 @@ fn parse_cdxml_superatom_subgraph(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_cdxml_rest(
+fn parse_cdxml_bond_display(
     node: &XmlElement,
+    mut_b: AtomId,
+    mut_e: AtomId,
+) -> (AtomId, AtomId, BondStereo, bool) {
+    match node.attr("Display").map(str::trim) {
+        Some("WedgeBegin" | "HollowWedgeBegin") => (mut_b, mut_e, BondStereo::SolidWedge, false),
+        Some("WedgeEnd" | "HollowWedgeEnd") => (mut_e, mut_b, BondStereo::SolidWedge, true),
+        Some("WedgedHashBegin" | "Hash") => (mut_b, mut_e, BondStereo::HashedWedge, false),
+        Some("WedgedHashEnd") => (mut_e, mut_b, BondStereo::HashedWedge, true),
+        Some("Bold") => (mut_b, mut_e, BondStereo::Bold, false),
+        Some("Dash" | "Dashed" | "WedgeDash" | "Dot" | "DashDot") => {
+            (mut_b, mut_e, BondStereo::Dashed, false)
+        }
+        Some("Wavy" | "Crossed" | "WavyWedgeBegin") => (mut_b, mut_e, BondStereo::Wavy, false),
+        Some("WavyWedgeEnd") => (mut_e, mut_b, BondStereo::Wavy, true),
+        None | Some("Solid") => {
+            let is_undercut = node
+                .attr("bsDisplay")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("front_undercut"))
+                || node
+                    .attr("CrossingBonds")
+                    .is_some_and(|v| !v.trim().is_empty());
+            if is_undercut {
+                (mut_b, mut_e, BondStereo::FrontUndercut, false)
+            } else {
+                (mut_b, mut_e, BondStereo::None, false)
+            }
+        }
+        _ => (mut_b, mut_e, BondStereo::None, false),
+    }
+}
+
+fn parse_cdxml_double_position(node: &XmlElement, reversed: bool) -> DoubleBondOffset {
+    let side = match node
+        .attr("DoublePosition")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("left") => DoubleBondOffset::Left,
+        Some("center") => DoubleBondOffset::Center,
+        Some("right") => DoubleBondOffset::Right,
+        _ => DoubleBondOffset::Auto,
+    };
+    if reversed {
+        match side {
+            DoubleBondOffset::Left => DoubleBondOffset::Right,
+            DoubleBondOffset::Right => DoubleBondOffset::Left,
+            other => other,
+        }
+    } else {
+        side
+    }
+}
+
+fn collect_cdxml_rest<'a>(
+    node: &'a XmlElement,
     inside_atom: bool,
     scene: &mut SceneGraph,
-    id_map: &BTreeMap<String, AtomId>,
-    seen_bond_pairs: &mut BTreeSet<(AtomId, AtomId)>,
-    next_bond: &mut u64,
-    next_text: &mut u64,
-    next_arrow: &mut u64,
+    state: &mut CdxmlRestState<'a>,
 ) -> Result<(), ImportError> {
     match node.name.as_str() {
         "n" => {
@@ -1568,12 +2046,12 @@ fn collect_cdxml_rest(
             let e_ref = node
                 .attr("E")
                 .ok_or_else(|| ImportError::InvalidXml("<b> bond missing `E` endpoint".to_owned()))?;
-            let Some(&mut_b) = id_map.get(b_ref) else {
+            let Some(&mut_b) = state.node_id_map.get(b_ref) else {
                 return Err(ImportError::InvalidXml(format!(
                     "<b> references unknown atom B=\"{b_ref}\""
                 )));
             };
-            let Some(&mut_e) = id_map.get(e_ref) else {
+            let Some(&mut_e) = state.node_id_map.get(e_ref) else {
                 return Err(ImportError::InvalidXml(format!(
                     "<b> references unknown atom E=\"{e_ref}\""
                 )));
@@ -1584,36 +2062,69 @@ fn collect_cdxml_rest(
                 )));
             }
             let pair = (mut_b.min(mut_e), mut_b.max(mut_e));
-            if !seen_bond_pairs.insert(pair) {
+            if !state.seen_bond_pairs.insert(pair) {
                 return Err(ImportError::InvalidXml(format!(
                     "duplicate <b> bond between atoms B=\"{b_ref}\" and E=\"{e_ref}\""
                 )));
             }
-            let order = match node.attr("Order").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-                None | Some("1" | "single") => BondOrder::Single,
-                Some("2" | "double") => BondOrder::Double,
-                Some("3" | "triple") => BondOrder::Triple,
-                Some("4" | "quadruple") => BondOrder::Quadruple,
-                Some("1.5" | "aromatic" | "delocalized") => BondOrder::Aromatic,
+            let order_raw = node.attr("Order").map(|s| s.trim().to_ascii_lowercase());
+            let (order, coord_kind) = match order_raw.as_deref() {
+                None | Some("1" | "single") => (BondOrder::Single, MolBondKind::Standard),
+                Some("2" | "double") => (BondOrder::Double, MolBondKind::Standard),
+                Some("3" | "triple") => (BondOrder::Triple, MolBondKind::Standard),
+                Some("4" | "quadruple") => (BondOrder::Quadruple, MolBondKind::Standard),
+                Some("1.5" | "aromatic" | "delocalized") => {
+                    (BondOrder::Aromatic, MolBondKind::Standard)
+                }
+                Some("dative") => (BondOrder::Single, MolBondKind::Dative),
+                Some("hydrogen" | "0" | "zero") => (BondOrder::Single, MolBondKind::ZeroOrder),
                 Some(other) => {
                     return Err(ImportError::InvalidXml(format!(
                         "unsupported bond Order `{other}`"
                     )));
                 }
             };
-            let (begin, end, stereo) = match node.attr("Display").map(str::trim) {
-                Some("WedgeBegin") => (mut_b, mut_e, BondStereo::SolidWedge),
-                Some("WedgeEnd") => (mut_e, mut_b, BondStereo::SolidWedge),
-                Some("WedgedHashBegin" | "Hash") => (mut_b, mut_e, BondStereo::HashedWedge),
-                Some("WedgedHashEnd") => (mut_e, mut_b, BondStereo::HashedWedge),
-                Some("Bold") => (mut_b, mut_e, BondStereo::Bold),
-                Some("Dash" | "Dashed" | "WedgeDash") => (mut_b, mut_e, BondStereo::Dashed),
-                Some("Wavy" | "Crossed") => (mut_b, mut_e, BondStereo::Wavy),
-                _ => (mut_b, mut_e, BondStereo::None),
+            let (begin, end, stereo, reversed) = match coord_kind {
+                MolBondKind::Dative => (mut_b, mut_e, BondStereo::None, false),
+                MolBondKind::ZeroOrder => (mut_b, mut_e, BondStereo::Dashed, false),
+                MolBondKind::Standard => parse_cdxml_bond_display(node, mut_b, mut_e),
             };
-            let mut bond = SceneBond::new(BondId(*next_bond), begin, end, order);
+            let bid = BondId(state.next_bond);
+            state.next_bond += 1;
+            let mut bond = SceneBond::new(bid, begin, end, order);
             bond.stereo = stereo;
-            *next_bond += 1;
+            bond.double_bond_offset = parse_cdxml_double_position(node, reversed);
+            if let Some(cip @ ("E" | "Z")) = node.attr("BS").map(str::trim) {
+                bond.cip = Some(cip.to_owned());
+            }
+            bond.color = state.colors.fg_hex(node.attr("color"));
+            if let Some(xml_id) = node.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                state.bond_id_map.insert(xml_id.to_owned(), bid);
+            }
+            match coord_kind {
+                MolBondKind::Standard => {}
+                MolBondKind::Dative => {
+                    state.coordination_bonds.push(CoordinationBond::Dative {
+                        from_atom: mut_b,
+                        to_metal: mut_e,
+                    });
+                }
+                MolBondKind::ZeroOrder => {
+                    let style = if node
+                        .attr("Display")
+                        .is_some_and(|d| d.trim().eq_ignore_ascii_case("dot"))
+                    {
+                        ZeroOrderStyle::Dotted
+                    } else {
+                        ZeroOrderStyle::Dashed
+                    };
+                    state.coordination_bonds.push(CoordinationBond::ZeroOrder {
+                        a: mut_b,
+                        b: mut_e,
+                        style,
+                    });
+                }
+            }
             scene.bonds.push(bond);
             return Ok(());
         }
@@ -1627,9 +2138,9 @@ fn collect_cdxml_rest(
             } else {
                 return Ok(());
             };
-            let (content, size_pt) = extract_cdxml_rich_text(node);
+            let (content, size_pt) = extract_cdxml_rich_text(node, state.colors);
             if !content.is_empty() {
-                if scene.text_boxes.len() >= MAX_IMPORT_TEXT_BOXES {
+                if state.pending_text_boxes.len() >= MAX_IMPORT_TEXT_BOXES {
                     return Err(ImportError::ResourceLimitExceeded(format!(
                         "CDXML text box count exceeds {MAX_IMPORT_TEXT_BOXES}"
                     )));
@@ -1644,32 +2155,97 @@ fn collect_cdxml_rest(
                     Some("right") => TextAlign::Right,
                     _ => TextAlign::Left,
                 };
-                scene.text_boxes.push(TextBox {
-                    id: TextBoxId(*next_text),
-                    pos,
-                    content,
-                    font_size_pt: size_pt.clamp(4.0, 72.0),
-                    align,
-                    bg_fill_hex: None,
-                    padding_pt: 0.0,
-                });
-                *next_text += 1;
+                let xml_id = node
+                    .attr("id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                state.pending_text_boxes.push((
+                    xml_id,
+                    TextBox {
+                        id: TextBoxId(0),
+                        pos,
+                        content,
+                        font_size_pt: size_pt.clamp(4.0, 72.0),
+                        align,
+                        bg_fill_hex: None,
+                        padding_pt: 0.0,
+                    },
+                ));
             }
             return Ok(());
         }
         "arrow" => {
-            if let Some(arr) = parse_cdxml_arrow(node, *next_arrow)? {
+            let legacy_type = node
+                .attr("id")
+                .and_then(|id| state.superseded_arrow_types.get(id.trim()))
+                .map(String::as_str);
+            if let Some(arr) =
+                parse_cdxml_arrow(node, state.next_arrow, state.colors, legacy_type)?
+            {
                 if scene.arrows.len() >= MAX_IMPORT_ARROWS {
                     return Err(ImportError::ResourceLimitExceeded(format!(
                         "CDXML arrow count exceeds {MAX_IMPORT_ARROWS}"
                     )));
                 }
+                if let Some(xml_id) = node.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                    state
+                        .arrow_xml_index
+                        .insert(xml_id.to_owned(), scene.arrows.len());
+                }
                 scene.arrows.push(arr);
-                *next_arrow += 1;
+                state.next_arrow += 1;
             }
             return Ok(());
         }
         "graphic" => {
+            if node
+                .attr("GraphicType")
+                .is_some_and(|g| g.trim().eq_ignore_ascii_case("ColoredMolecularArea"))
+            {
+                state.colored_areas.push(node);
+                return Ok(());
+            }
+            if node
+                .attr("GraphicType")
+                .is_some_and(|g| g.trim().eq_ignore_ascii_case("Bracket"))
+            {
+                if state.bracket_graphics.len() >= MAX_BRACKETS {
+                    return Err(ImportError::ResourceLimitExceeded(format!(
+                        "CDXML bracket graphic count exceeds {MAX_BRACKETS}"
+                    )));
+                }
+                let kind = parse_cdxml_bracket_kind(node.attr("BracketType"));
+                let bbox_yup = node.attr("BoundingBox").and_then(|bb| {
+                    parse_bbox4(bb).ok().map(|(x1, y1, x2, y2)| {
+                        (x1.min(x2), (-y1).min(-y2), x1.max(x2), (-y1).max(-y2))
+                    })
+                });
+                let label = node
+                    .attr("SRULabel")
+                    .or_else(|| node.attr("Label"))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                state.bracket_graphics.push(CdxmlBracketGraphic {
+                    xml_id: node
+                        .attr("id")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    kind,
+                    bbox_yup,
+                    label,
+                });
+                return Ok(());
+            }
+            // Skip legacy `<graphic>` arrows superseded by a modern `<arrow>` object.
+            if node
+                .attr("SupersededBy")
+                .map(str::trim)
+                .is_some_and(|target| state.arrow_xml_ids.contains(target))
+            {
+                return Ok(());
+            }
             let is_arrow = node.attr("ArrowType").is_some_and(|t| {
                 let trimmed = t.trim();
                 !trimmed.is_empty()
@@ -1677,53 +2253,110 @@ fn collect_cdxml_rest(
                     && !trimmed.eq_ignore_ascii_case("none")
             });
             if is_arrow
-                && let Some(arr) = parse_cdxml_arrow(node, *next_arrow)?
+                && let Some(arr) = parse_cdxml_arrow(node, state.next_arrow, state.colors, None)?
             {
                 if scene.arrows.len() >= MAX_IMPORT_ARROWS {
                     return Err(ImportError::ResourceLimitExceeded(format!(
                         "CDXML arrow count exceeds {MAX_IMPORT_ARROWS}"
                     )));
                 }
+                if let Some(xml_id) = node.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                    state
+                        .arrow_xml_index
+                        .insert(xml_id.to_owned(), scene.arrows.len());
+                }
                 scene.arrows.push(arr);
-                *next_arrow += 1;
+                state.next_arrow += 1;
             }
+            return Ok(());
+        }
+        "step" => {
+            let split_ids = |key: &str| -> Vec<String> {
+                node.attr(key)
+                    .map(|v| v.split_whitespace().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            };
+            let arrow_ids = split_ids("ReactionStepArrows");
+            let above_ids = split_ids("ReactionStepObjectsAboveArrow");
+            let below_ids = split_ids("ReactionStepObjectsBelowArrow");
+            if !arrow_ids.is_empty() && (!above_ids.is_empty() || !below_ids.is_empty()) {
+                state.reaction_steps.push(CdxmlReactionStep {
+                    arrow_ids,
+                    above_ids,
+                    below_ids,
+                });
+            }
+            return Ok(());
+        }
+        "bracketedgroup" => {
+            if state.bracket_groups.len() >= MAX_BRACKETS {
+                return Err(ImportError::ResourceLimitExceeded(format!(
+                    "CDXML bracketed group count exceeds {MAX_BRACKETS}"
+                )));
+            }
+            state.bracket_groups.push(node);
+            // Still descend in case foreign files nest fragments/nodes inside `<bracketedgroup>`.
+        }
+        name if name.eq_ignore_ascii_case("coloredmoleculararea") => {
+            state.colored_areas.push(node);
             return Ok(());
         }
         _ => {}
     }
 
     for child in &node.children {
-        collect_cdxml_rest(
-            child,
-            inside_atom || node.name == "n",
-            scene,
-            id_map,
-            seen_bond_pairs,
-            next_bond,
-            next_text,
-            next_arrow,
-        )?;
+        collect_cdxml_rest(child, inside_atom || node.name == "n", scene, state)?;
     }
     Ok(())
 }
 
-fn parse_cdxml_arrow(node: &XmlElement, id: u64) -> Result<Option<SchemeArrow>, ImportError> {
-    let (start, end) = if let (Some(tail), Some(head)) = (node.attr("Tail3D"), node.attr("Head3D")) {
+fn parse_cdxml_arrow(
+    node: &XmlElement,
+    id: u64,
+    colors: &CdxmlColorTable,
+    legacy_arrow_type: Option<&str>,
+) -> Result<Option<SchemeArrow>, ImportError> {
+    let is_arc_graphic = node.name == "graphic"
+        && node
+            .attr("GraphicType")
+            .is_some_and(|g| g.trim().eq_ignore_ascii_case("Arc"));
+
+    let (mut start, mut end, arc_graphic_sweep) = if is_arc_graphic {
+        let Some(bb) = node.attr("BoundingBox") else {
+            return Ok(None);
+        };
+        let (x1, y1, x2, y2) = parse_bbox4(bb)?;
+        // Legacy Arc graphics store head first and arc center second, with AngularSize from head to tail.
+        let head = Point2D::new(x1, -y1);
+        let center = Point2D::new(x2, -y2);
+        let sweep = node
+            .attr("AngularSize")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .unwrap_or(90.0);
+        let (sin, cos) = sweep.to_radians().sin_cos();
+        let (rx, ry) = (head.x - center.x, head.y - center.y);
+        let tail = Point2D::new(
+            center.x + rx * cos - ry * sin,
+            center.y + rx * sin + ry * cos,
+        );
+        (tail, head, Some(-sweep))
+    } else if let (Some(tail), Some(head)) = (node.attr("Tail3D"), node.attr("Head3D")) {
         let (tx, ty) = parse_xy_prefix(tail)?;
         let (hx, hy) = parse_xy_prefix(head)?;
-        (Point2D::new(tx, -ty), Point2D::new(hx, -hy))
+        (Point2D::new(tx, -ty), Point2D::new(hx, -hy), None)
     } else if let (Some(st), Some(en)) = (node.attr("Start"), node.attr("End")) {
         let (sx, sy) = parse_xy(st)?;
         let (ex, ey) = parse_xy(en)?;
-        (Point2D::new(sx, -sy), Point2D::new(ex, -ey))
+        (Point2D::new(sx, -sy), Point2D::new(ex, -ey), None)
     } else if let Some(bb) = node.attr("BoundingBox") {
         // In CDXML `<graphic GraphicType="Line" ArrowType="...">`, BoundingBox consistently
         // stores `head_x head_y tail_x tail_y` regardless of arrow direction.
         let (x1, y1, x2, y2) = parse_bbox4(bb)?;
         if node.name == "graphic" {
-            (Point2D::new(x2, -y2), Point2D::new(x1, -y1))
+            (Point2D::new(x2, -y2), Point2D::new(x1, -y1), None)
         } else {
-            (Point2D::new(x1, -y1), Point2D::new(x2, -y2))
+            (Point2D::new(x1, -y1), Point2D::new(x2, -y2), None)
         }
     } else {
         return Ok(None);
@@ -1735,40 +2368,82 @@ fn parse_cdxml_arrow(node: &XmlElement, id: u64) -> Result<Option<SchemeArrow>, 
 
     let arrow_type = node
         .attr("ArrowType")
+        .or(legacy_arrow_type)
         .or_else(|| node.attr("ArrowheadType"))
         .map(|s| s.trim().to_ascii_lowercase());
-    let head_style = node
+    let head_type = node
+        .attr("ArrowheadType")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let parse_end_style = |attr: Option<&str>| -> Option<String> {
+        let val = attr?.trim().to_ascii_lowercase();
+        matches!(val.as_str(), "full" | "halfleft" | "halfright").then_some(val)
+    };
+    let head_style = parse_end_style(node.attr("ArrowheadHead"));
+    let tail_style = parse_end_style(node.attr("ArrowheadTail"));
+    let has_explicit_none_head = node
         .attr("ArrowheadHead")
-        .map(|s| s.trim().to_ascii_lowercase());
-    let tail_style = node
-        .attr("ArrowheadTail")
-        .map(|s| s.trim().to_ascii_lowercase());
-    let is_curved = node.attr("AngularSize").is_some()
-        || node.attr("CurvePoints").is_some()
-        || node
-            .attr("GraphicType")
-            .is_some_and(|g| g.eq_ignore_ascii_case("Arc"));
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
+    if node.name == "arrow" && has_explicit_none_head && tail_style.is_none() {
+        return Ok(None);
+    }
 
-    let kind = if node
+    let reversed = node.name == "arrow" && head_style.is_none() && tail_style.is_some();
+    if reversed {
+        std::mem::swap(&mut start, &mut end);
+    }
+
+    let raw_angular_size = if let Some(sw) = arc_graphic_sweep {
+        Some(sw)
+    } else {
+        node.attr("AngularSize")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .map(|sw| if reversed { -sw } else { sw })
+    };
+
+    let is_curved = raw_angular_size.is_some()
+        || node.attr("CurvePoints").is_some()
+        || is_arc_graphic;
+
+    let active_head = if reversed {
+        tail_style.as_deref()
+    } else {
+        head_style.as_deref()
+    };
+    let is_half = |s: &str| matches!(s, "halfleft" | "halfright" | "halfhead" | "fishhook");
+    let has_shaft_spacing = node
+        .attr("ShaftSpacing")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .is_some_and(|v| v.is_finite() && v > 0.0);
+
+    let mut kind = if node
         .attr("ArrowEquilibrium")
         .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v == "true")
         || matches!(
             arrow_type.as_deref(),
             Some("equilibrium" | "reversible" | "equilib")
         )
+        || (head_style.as_deref().is_some_and(is_half)
+            && tail_style.as_deref().is_some_and(is_half))
+        || (head_style.is_some() && tail_style.is_some() && has_shaft_spacing)
     {
         ArrowKind::Equilibrium
-    } else if matches!(arrow_type.as_deref(), Some("retrosynthetic" | "retro")) {
+    } else if matches!(arrow_type.as_deref(), Some("retrosynthetic" | "retro"))
+        || (matches!(head_type.as_deref(), Some("angle")) && has_shaft_spacing)
+    {
         ArrowKind::Retrosynthetic
+    } else if matches!(arrow_type.as_deref(), Some("hollow"))
+        || matches!(head_type.as_deref(), Some("hollow"))
+    {
+        ArrowKind::BlockWide
     } else if matches!(arrow_type.as_deref(), Some("resonance"))
         || (head_style.is_some() && tail_style.is_some())
     {
         ArrowKind::Resonance
     } else if is_curved
-        && matches!(
-            head_style.as_deref().or(arrow_type.as_deref()),
-            Some("halfleft" | "halfright" | "fishhook")
-        )
+        && active_head
+            .or(arrow_type.as_deref())
+            .is_some_and(is_half)
     {
         ArrowKind::CurvedFishhook
     } else if is_curved {
@@ -1777,20 +2452,503 @@ fn parse_cdxml_arrow(node: &XmlElement, id: u64) -> Result<Option<SchemeArrow>, 
         ArrowKind::Straight
     };
 
+    if kind == ArrowKind::CurvedMechanism
+        && node
+            .attr("bsKind")
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("curved_byproduct"))
+    {
+        kind = ArrowKind::CurvedByproduct;
+    }
+
+    let mut control = raw_angular_size
+        .map(|sw| control_from_chord_frame(start, end, 0.5, bulge_from_sweep(sw)));
+
+    if let Some(bs_ctrl) = node.attr("bsControl").map(str::trim) {
+        if bs_ctrl.eq_ignore_ascii_case("auto") {
+            if let Some(sw) = raw_angular_size {
+                if (sweep_from_bulge(-0.32) - sw).abs() < 0.2 {
+                    control = None;
+                }
+            } else {
+                control = None;
+            }
+        } else if let Ok((along, right)) = parse_xy(bs_ctrl) {
+            let agrees = raw_angular_size
+                .is_none_or(|sw| (sweep_from_bulge(right) - sw).abs() < 0.2);
+            if agrees {
+                control = Some(control_from_chord_frame(start, end, along, right));
+            }
+        }
+    }
+
+    let width_pt = node
+        .attr("LineWidth")
+        .and_then(|w| w.trim().parse::<f64>().ok())
+        .filter(|&w| w.is_finite() && w > 0.0);
+    let color = colors.fg_hex(node.attr("color"));
+    let fill_hex = node
+        .attr("bsFillHex")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let above_offset_pt = node
+        .attr("bsAboveOffset")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let below_offset_pt = node
+        .attr("bsBelowOffset")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let above_label = node
+        .attr("conditions_above")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(RichText::plain);
+    let below_label = node
+        .attr("conditions_below")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(RichText::plain);
+
     Ok(Some(SchemeArrow {
         id: ArrowId(id),
         kind,
         start,
         end,
-        control: None,
-        color: None,
-        width_pt: None,
-        fill_hex: None,
-        above_label: None,
-        below_label: None,
-        above_offset_pt: 0.0,
-        below_offset_pt: 0.0,
+        control,
+        color,
+        width_pt,
+        fill_hex,
+        above_label,
+        below_label,
+        above_offset_pt,
+        below_offset_pt,
     }))
+}
+
+fn append_rich_text(slot: &mut Option<RichText>, next: RichText) {
+    if next.is_empty() {
+        return;
+    }
+    match slot {
+        None => *slot = Some(next),
+        Some(existing) => {
+            if !existing.is_empty() {
+                existing.runs.push(RichRun::plain("\n"));
+            }
+            existing.runs.extend(next.runs);
+        }
+    }
+}
+
+fn attach_cdxml_reaction_conditions(
+    scene: &mut SceneGraph,
+    pending_text_boxes: Vec<(Option<String>, TextBox)>,
+    arrow_xml_index: &BTreeMap<String, usize>,
+    superseded_redirect: &BTreeMap<String, String>,
+    steps: &[CdxmlReactionStep],
+) {
+    let mut text_by_xml_id: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, (xml_id, _)) in pending_text_boxes.iter().enumerate() {
+        if let Some(id) = xml_id {
+            text_by_xml_id.entry(id.clone()).or_insert(idx);
+        }
+    }
+
+    let mut claimed: BTreeSet<usize> = BTreeSet::new();
+    for step in steps {
+        let arrow_idx = step.arrow_ids.iter().find_map(|raw_id| {
+            arrow_xml_index.get(raw_id).copied().or_else(|| {
+                superseded_redirect
+                    .get(raw_id)
+                    .and_then(|target| arrow_xml_index.get(target).copied())
+            })
+        });
+        let Some(arrow_idx) = arrow_idx else {
+            continue;
+        };
+        for tid in &step.above_ids {
+            if let Some(&t_idx) = text_by_xml_id.get(tid)
+                && claimed.insert(t_idx)
+            {
+                let content = pending_text_boxes[t_idx].1.content.clone();
+                append_rich_text(&mut scene.arrows[arrow_idx].above_label, content);
+            }
+        }
+        for tid in &step.below_ids {
+            if let Some(&t_idx) = text_by_xml_id.get(tid)
+                && claimed.insert(t_idx)
+            {
+                let content = pending_text_boxes[t_idx].1.content.clone();
+                append_rich_text(&mut scene.arrows[arrow_idx].below_label, content);
+            }
+        }
+    }
+
+    let mut next_id = 1u64;
+    for (idx, (_, mut tb)) in pending_text_boxes.into_iter().enumerate() {
+        if claimed.contains(&idx) {
+            continue;
+        }
+        tb.id = TextBoxId(next_id);
+        next_id += 1;
+        scene.text_boxes.push(tb);
+    }
+}
+
+fn parse_cdxml_bracket_kind(attr: Option<&str>) -> BracketKind {
+    match attr
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("curlypair" | "curly" | "brace" | "bracepair") => BracketKind::Curly,
+        Some("roundpair" | "round" | "paren" | "parenpair" | "parentheses") => BracketKind::Round,
+        _ => BracketKind::Square,
+    }
+}
+
+fn resolve_cdxml_brackets(
+    scene: &SceneGraph,
+    node_id_map: &BTreeMap<String, AtomId>,
+    fragment_atoms: &BTreeMap<String, Vec<AtomId>>,
+    bond_id_map: &BTreeMap<String, BondId>,
+    bracket_groups: &[&XmlElement],
+    bracket_graphics: &[CdxmlBracketGraphic],
+) -> Result<Vec<PolymerBracket>, ImportError> {
+    let gfx_by_id: BTreeMap<&str, &CdxmlBracketGraphic> = bracket_graphics
+        .iter()
+        .filter_map(|g| g.xml_id.as_deref().map(|id| (id, g)))
+        .collect();
+    let mut claimed_graphics: BTreeSet<String> = BTreeSet::new();
+    let mut brackets: Vec<PolymerBracket> = Vec::new();
+
+    for (idx, group) in bracket_groups.iter().enumerate() {
+        if brackets.len() >= MAX_IMPORT_BRACKETS {
+            return Err(ImportError::ResourceLimitExceeded(format!(
+                "CDXML bracket count exceeds {MAX_IMPORT_BRACKETS}"
+            )));
+        }
+        let mut atom_ids = Vec::new();
+        let mut seen_atoms = BTreeSet::new();
+        if let Some(obj_ids) = group.attr("BracketedObjectIDs") {
+            for tok in obj_ids.split_whitespace() {
+                if let Some(&aid) = node_id_map.get(tok) {
+                    if seen_atoms.insert(aid) {
+                        atom_ids.push(aid);
+                    }
+                } else if let Some(frags) = fragment_atoms.get(tok) {
+                    for &aid in frags {
+                        if seen_atoms.insert(aid) {
+                            atom_ids.push(aid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut kind = parse_cdxml_bracket_kind(group.attr("BracketType"));
+        let mut crossed_bond_ids = Vec::new();
+        let mut seen_bonds = BTreeSet::new();
+        let mut inner_seeds = Vec::new();
+
+        for child in &group.children {
+            if child.name == "bracketattachment" {
+                if let Some(gid) = child.attr("GraphicID").map(str::trim).filter(|s| !s.is_empty())
+                {
+                    claimed_graphics.insert(gid.to_owned());
+                    if let Some(gfx) = gfx_by_id.get(gid) {
+                        kind = gfx.kind;
+                    }
+                }
+                for cb in &child.children {
+                    if cb.name == "crossingbond" {
+                        if let Some(b_xml) = cb.attr("BondID").map(str::trim)
+                            && let Some(&bid) = bond_id_map.get(b_xml)
+                            && seen_bonds.insert(bid)
+                        {
+                            crossed_bond_ids.push(bid);
+                        }
+                        if let Some(a_xml) = cb.attr("InnerAtomID").map(str::trim)
+                            && let Some(&aid) = node_id_map.get(a_xml)
+                        {
+                            inner_seeds.push(aid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sparse foreign `<bracketedgroup>`: reconstruct enclosed atoms by BFS from InnerAtomIDs
+        // without traversing the declared crossing bonds.
+        if atom_ids.is_empty() && !inner_seeds.is_empty() {
+            atom_ids = infer_enclosed_atoms_from_seeds(scene, &inner_seeds, &seen_bonds);
+        }
+        if atom_ids.is_empty() {
+            continue;
+        }
+
+        let repeat_pattern = match group
+            .attr("bsRepeatPattern")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("head_to_tail") => RepeatPattern::HeadToTail,
+            Some("head_to_head") => RepeatPattern::HeadToHead,
+            Some("random") => RepeatPattern::Random,
+            Some("alternating") => RepeatPattern::Alternating,
+            Some("block") => RepeatPattern::Block,
+            Some("markush") => RepeatPattern::Markush,
+            Some("sru") => RepeatPattern::Sru,
+            _ => match group
+                .attr("BracketUsage")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("generic" | "gen") => RepeatPattern::Markush,
+                Some("copolymerrandom" | "copolymer") => RepeatPattern::Random,
+                Some("copolymeralternating") => RepeatPattern::Alternating,
+                Some("copolymerblock") => RepeatPattern::Block,
+                _ => RepeatPattern::Sru,
+            },
+        };
+
+        let connectivity = match group
+            .attr("PolymerRepeatPattern")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("headtotail" | "ht") => PolymerConnectivity::HeadToTail,
+            Some("headtohead" | "hh") => PolymerConnectivity::HeadToHead,
+            Some("eitherunknown" | "eu") => PolymerConnectivity::EitherUnknown,
+            _ => repeat_pattern.default_connectivity(),
+        };
+
+        let repeat_count_hint = group
+            .attr("RepeatCount")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+
+        let repeat_label = group
+            .attr("SRULabel")
+            .or_else(|| group.attr("Label"))
+            .map(|s| s.trim().to_owned())
+            .or_else(|| {
+                group
+                    .attr("RepeatCount")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| {
+                if repeat_pattern == RepeatPattern::Markush {
+                    String::new()
+                } else {
+                    "n".to_owned()
+                }
+            });
+
+        let superscript_label = group
+            .attr("bsSuperscript")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let id = group
+            .attr("bsBracketId")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("sru_{}", idx + 1));
+
+        brackets.push(PolymerBracket {
+            id,
+            kind,
+            repeat_label,
+            connectivity,
+            repeat_pattern,
+            superscript_label,
+            crossed_bond_ids,
+            atom_ids,
+            repeat_count_hint,
+        });
+    }
+
+    // Also import standalone `<graphic GraphicType="Bracket" BoundingBox="..."/>` not claimed
+    // by any `<bracketedgroup>`, matching enclosed atoms and inferring crossing bonds.
+    for gfx in bracket_graphics {
+        if gfx
+            .xml_id
+            .as_deref()
+            .is_some_and(|id| claimed_graphics.contains(id))
+        {
+            continue;
+        }
+        let Some((min_x, min_y, max_x, max_y)) = gfx.bbox_yup else {
+            continue;
+        };
+        let atom_ids: Vec<AtomId> = scene
+            .atoms
+            .iter()
+            .filter(|a| {
+                a.position.x >= min_x
+                    && a.position.x <= max_x
+                    && a.position.y >= min_y
+                    && a.position.y <= max_y
+            })
+            .map(|a| a.id)
+            .collect();
+        if atom_ids.is_empty() {
+            continue;
+        }
+        if brackets.len() >= MAX_IMPORT_BRACKETS {
+            return Err(ImportError::ResourceLimitExceeded(format!(
+                "CDXML bracket count exceeds {MAX_IMPORT_BRACKETS}"
+            )));
+        }
+        let mut bracket = PolymerBracket::new(
+            format!("sru_{}", brackets.len() + 1),
+            gfx.kind,
+            gfx.label.clone().unwrap_or_else(|| "n".to_owned()),
+            atom_ids,
+            Vec::new(),
+        );
+        bracket.crossed_bond_ids = bracket
+            .infer_crossing_bonds(scene)
+            .into_iter()
+            .map(|c| c.bond_id)
+            .collect();
+        brackets.push(bracket);
+    }
+
+    Ok(brackets)
+}
+
+fn infer_enclosed_atoms_from_seeds(
+    scene: &SceneGraph,
+    seeds: &[AtomId],
+    blocked_bonds: &BTreeSet<BondId>,
+) -> Vec<AtomId> {
+    let mut adj: BTreeMap<AtomId, Vec<AtomId>> = BTreeMap::new();
+    for b in &scene.bonds {
+        if blocked_bonds.contains(&b.id) {
+            continue;
+        }
+        adj.entry(b.begin).or_default().push(b.end);
+        adj.entry(b.end).or_default().push(b.begin);
+    }
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::new();
+    let mut queue = VecDeque::new();
+    for &seed in seeds {
+        if visited.insert(seed) {
+            order.push(seed);
+            queue.push_back(seed);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        if let Some(neighbors) = adj.get(&curr) {
+            for &next in neighbors {
+                if visited.insert(next) {
+                    order.push(next);
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Orders ring atoms cyclically from a set of ring bonds so filled polygons render cleanly.
+pub(crate) fn ordered_atoms_from_bonds(scene: &SceneGraph, bond_ids: &[BondId]) -> Vec<AtomId> {
+    let mut adj: BTreeMap<AtomId, Vec<AtomId>> = BTreeMap::new();
+    let mut first_atom: Option<AtomId> = None;
+    for &bid in bond_ids {
+        let Some(bond) = scene.bond(bid) else {
+            continue;
+        };
+        if first_atom.is_none() {
+            first_atom = Some(bond.begin);
+        }
+        adj.entry(bond.begin).or_default().push(bond.end);
+        adj.entry(bond.end).or_default().push(bond.begin);
+    }
+    let Some(start) = first_atom else {
+        return Vec::new();
+    };
+    let mut visited = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(adj.len());
+    let mut curr = start;
+    visited.insert(curr);
+    ordered.push(curr);
+    while let Some(next) = adj
+        .get(&curr)
+        .and_then(|ns| ns.iter().copied().find(|n| !visited.contains(n)))
+    {
+        visited.insert(next);
+        ordered.push(next);
+        curr = next;
+    }
+    for &aid in adj.keys() {
+        if visited.insert(aid) {
+            ordered.push(aid);
+        }
+    }
+    ordered
+}
+
+fn resolve_cdxml_ring_fills(
+    scene: &mut SceneGraph,
+    colors: &CdxmlColorTable,
+    node_id_map: &BTreeMap<String, AtomId>,
+    bond_id_map: &BTreeMap<String, BondId>,
+    areas: &[&XmlElement],
+) -> Result<(), ImportError> {
+    for area in areas {
+        let Some(basis_str) = area.attr("BasisObjects") else {
+            continue;
+        };
+        let mut atom_ids = Vec::new();
+        let mut seen_atoms = BTreeSet::new();
+        let mut bond_ids = Vec::new();
+        for tok in basis_str.split_whitespace() {
+            if let Some(&aid) = node_id_map.get(tok) {
+                if seen_atoms.insert(aid) {
+                    atom_ids.push(aid);
+                }
+            } else if let Some(&bid) = bond_id_map.get(tok) {
+                bond_ids.push(bid);
+            }
+        }
+        if atom_ids.len() < 3 && !bond_ids.is_empty() {
+            atom_ids = ordered_atoms_from_bonds(scene, &bond_ids);
+        }
+        if atom_ids.len() < 3 {
+            continue;
+        }
+        let Some(fill_hex) = colors
+            .any_hex(area.attr("bgcolor"))
+            .or_else(|| colors.any_hex(area.attr("color")))
+        else {
+            continue;
+        };
+        let opacity = area
+            .attr("bsOpacity")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .unwrap_or(0.25);
+        if scene.ring_fills.len() >= MAX_IMPORT_RING_FILLS {
+            return Err(ImportError::ResourceLimitExceeded(format!(
+                "CDXML ring fill count exceeds {MAX_IMPORT_RING_FILLS}"
+            )));
+        }
+        let id = RingFillId(scene.ring_fills.len() as u64 + 1);
+        scene.ring_fills.push(RingFill {
+            id,
+            atom_ids,
+            fill_hex,
+            opacity,
+        });
+    }
+    Ok(())
 }
 
 fn extract_xml_text_content(el: &XmlElement) -> String {
@@ -1808,7 +2966,7 @@ fn extract_xml_text_content(el: &XmlElement) -> String {
     out
 }
 
-fn extract_cdxml_rich_text(el: &XmlElement) -> (RichText, f64) {
+fn extract_cdxml_rich_text(el: &XmlElement, colors: &CdxmlColorTable) -> (RichText, f64) {
     let mut runs = Vec::new();
     let mut font_size = 10.0_f64;
     for child in &el.children {
@@ -1825,19 +2983,17 @@ fn extract_cdxml_rich_text(el: &XmlElement) -> (RichText, f64) {
                 .unwrap_or(0);
             let bold = (face_bits & 1) != 0;
             let italic = (face_bits & 2) != 0;
-            let script = if (face_bits & 32) != 0 {
-                TextScript::Sub
-            } else if (face_bits & 64) != 0 {
-                TextScript::Super
-            } else {
-                TextScript::Normal
+            let script = match face_bits & 96 {
+                32 => TextScript::Sub,
+                64 => TextScript::Super,
+                _ => TextScript::Normal,
             };
             if !child.text.is_empty() {
                 runs.push(RichRun {
                     text: child.text.clone(),
                     bold,
                     italic,
-                    color: None,
+                    color: colors.fg_hex(child.attr("color")),
                     script,
                 });
             }

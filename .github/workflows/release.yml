@@ -16,7 +16,7 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: '0'
-  RDKIT_BRIDGE_RELEASE_TAG: 'rdkit-bridge-v0.2.0'
+  RDKIT_BRIDGE_RELEASE_TAG: 'rdkit-bridge-v0.3.0'
   RDKIT_BRIDGE_VERSION: '2026.03.6-abi1'
 
 jobs:
@@ -35,12 +35,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PATTERN='(\bChemDraw\b|\bMnova\b|\bMestReNova\b|\bGSD\b|\bqGSD\b|ACS Document 1996|TeX Gyre Heros)'
-          if grep -rnE -i "$PATTERN" crates styles keymaps Cargo.toml package.json pnpm-workspace.yaml apps; then
+          PATTERN="$(printf '(\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|%s%s|%s%s)' \
+            Chem Draw M nova Mest ReNova G SD qG SD Sci Finder Rea xys Marvin Sketch 'ACS Doc' 'ument 1996' 'TeX Gy' 're Heros')"
+          if grep -rnEI -i "$PATTERN" crates styles keymaps Cargo.toml package.json pnpm-workspace.yaml apps README.md docs/site; then
             echo "::error::Clean-room IP gate failed."
             exit 1
           fi
           test -f assets/fonts/PROVENANCE.md
+
+      - name: Verify web and desktop guide parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! diff -rq docs/site/guide apps/desktop/public/guide; then
+            echo "::error::docs/site/guide and apps/desktop/public/guide have diverged."
+            exit 1
+          fi
+          echo "Verified docs/site/guide matches apps/desktop/public/guide."
 
       - name: Resolve release tag
         id: release_tag
@@ -233,7 +244,6 @@ jobs:
       - name: Install JS dependencies & build desktop frontend
         run: |
           pnpm install --no-frozen-lockfile
-          pnpm --filter @bondsmith/desktop add @tauri-apps/api@~2.11.0
           pnpm --filter @bondsmith/desktop build
 
       - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp wrapper & deterministic DMG
@@ -287,9 +297,9 @@ jobs:
               const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
               const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
               const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry"];
-              if (tools.length !== 16 || required.some((t) => !tools.includes(t))) {
-                throw new Error("Expected 16 tools including v0.4.0 additions, got " + tools.length + ": " + tools.join(","));
+              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm"];
+              if (tools.length !== 23 || required.some((t) => !tools.includes(t))) {
+                throw new Error("Expected 23 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, and HELM additions, got " + tools.length + ": " + tools.join(","));
               }
               const analyze = byId[2]?.result;
               if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -333,7 +343,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p bondsmith-ai --bin bondsmith-mcp
+          cargo build --release --locked -p bondsmith-ai --bin bondsmith-mcp
           cp target/release/bondsmith-mcp.exe apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp.exe
           node - <<'NODE'
           const fs = require('node:fs');
@@ -375,9 +385,9 @@ jobs:
             const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
             const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
             const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-            const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry"];
-            if (tools.length !== 16 || required.some((t) => !tools.includes(t))) {
-              throw new Error("Expected 16 tools including v0.4.0 additions, got " + tools.length + ": " + tools.join(","));
+            const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm"];
+            if (tools.length !== 23 || required.some((t) => !tools.includes(t))) {
+              throw new Error("Expected 23 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, and HELM additions, got " + tools.length + ": " + tools.join(","));
             }
             const analyze = byId[2]?.result;
             if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -470,9 +480,9 @@ jobs:
               const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
               const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
               const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry"];
-              if (tools.length !== 16 || required.some((t) => !tools.includes(t))) {
-                throw new Error("Expected 16 tools including v0.4.0 additions, got " + tools.length + ": " + tools.join(","));
+              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm"];
+              if (tools.length !== 23 || required.some((t) => !tools.includes(t))) {
+                throw new Error("Expected 23 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, and HELM additions, got " + tools.length + ": " + tools.join(","));
               }
               const analyze = byId[2]?.result;
               if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -572,11 +582,11 @@ jobs:
           | **Linux Portable (x64)** | [BondSmith-Linux-x64.AppImage](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Linux-x64.AppImage) | `chmod +x BondSmith-Linux-x64.AppImage && ./BondSmith-Linux-x64.AppImage` (pass `--appimage-extract-and-run` if FUSE is unavailable) |
 
           ### Highlights in `__TAG__`
-          - **Bidirectional Chemical File Interop & Offline Name/CAS Engine:** Native read & write for binary `.cdx`, `.cdxml`, CTfile `.mol` (V2000/V3000), and multi-record `.sdf` — plus 3D Conformer `.xyz` export, lossless embedded `SceneIR` round-trip in SVG/PDF/PNG, an offline 1,085-compound Name/CAS library, systematic IUPAC parser, and 64 curated structure templates (`⇧⌘N`).
-          - **Multi-Vendor 1D NMR Processing & 120fps Stacking:** Zero vendor DLLs for Bruker (`1H`/`13C`/`DEPT-135`, `DTYPA 0/1/2`, `DSPFVS 10–13`, `baseopt`), JCAMP-DX (`.jdx`/`.dx`), Varian / Agilent (`.fid` + `procpar`), and `.csv`/`.tsv`, with 120fps Overlay & Vertical Stacked comparison, nucleus-aware multiplet analysis, journal experimental drafting (`ACS`/`Nature`/`RSC`), and vector SVG/PDF spectrum export.
-          - **Offline ¹H/¹³C Shift Prediction & Hungarian Auto-Assign:** Deterministic offline ¹H and ¹³C chemical shift prediction paired with exact `O(N³)` Hungarian optimal multiplet-to-atom assignment, bidirectional canvas/spectrum highlighting, and lossless `.chemz` persistence.
-          - **Med-Chem Scorecard, Isotope Simulator, Live Stoichiometry & Instant 3D Viewer:** Real-time Lipinski/Veber/QED/TPSA/LogP/pKₐ scorecard, ESI adduct isotope pattern simulator, live reaction stoichiometry table (Markdown/CSV/TSV copy), event-driven 3D conformer viewer (Ball-and-Stick / Stick / Space-Fill + `.xyz` export), unsaved-changes close protection, and 5 publisher styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
-          - **Streaming Multimodal BYO AI + 16 Local `bondsmith-mcp` Tools:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 16 deterministic chemistry/NMR tools, a hardened Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), and SHA-256 verified installers & updates.
+          - **Bidirectional Interop, Extended Chemistry & Manuscript Exports:** Native read & write for binary `.cdx`, `.cdxml`, CTfile `.mol` (V2000/V3000), and multi-record `.sdf`, plus ETKDGv3/MMFF94s 3D conformer ensembles & Boltzmann `r^-6` NOE `.xyz` export, lossless embedded `SceneIR` round-trip in SVG/PDF/PNG, offline Name/CAS + systematic IUPAC parser & 64 templates (`⇧⌘N`), organometallics & polymers/S-groups/Markush, TLC plate builder, HELM 1.0 peptide/oligonucleotide builder, deterministic curved-arrow mechanism checker, LaTeX `chemfig`/TikZ, FAIR NMReData v2.0 `.sdf`, and one-click multi-page Supporting Information PDF 1.4 & OOXML Experimental `.docx` compilers.
+          - **Multi-Vendor 1D & 2D NMR + `.mzML` LC-MS/HRMS:** Zero vendor DLLs for Bruker 1D/2D (`fid`/`ser`/`1r`/`2rr`, `DTYPA 0/1/2`, `DSPFVS 10-13`, `baseopt`), Varian / Agilent 1D/2D (`fid` + `procpar`), JEOL `.jdf`, Magritek Spinsolve, NMRPipe 2D (`.ft2`/`.ft1`), JCAMP-DX (`.jdx`/`.dx`), `.csv`/`.tsv`, and HUPO-PSI `.mzML` LC-MS/HRMS. Includes 120fps 2D contour viewports (`HSQC`/`HMBC`/`COSY`/`NOESY`/`ROESY`/`TOCSY`/`DOSY`), 1D Overlay & Vertical Stacking, pseudo-2D (`T1`/`T2`/`DOSY`/kinetics), heteronuclear NMR (`19F`/`31P`/`11B`/`15N`/`29Si`), Voigt/Lorentzian/Gaussian line-shape deconvolution, Fulmer (2010) trace impurities (22 contaminants x 10 solvents), and internal/external-standard qNMR purity.
+          - **Offline ¹H/¹³C Shift Prediction, Hungarian Auto-Assign & CASE Regioisomer Referee:** Deterministic offline ¹H and ¹³C shift prediction paired with exact `O(N³)` Hungarian optimal multiplet-to-atom assignment, bidirectional canvas/spectrum highlighting, multimodal offline CASE regioisomer/diastereomer ranking (HRMS + 1D + HSQC + HMBC + 3D NOESY), journal experimental drafting (`ACS`/`Nature`/`RSC`), and lossless `.chemz` persistence.
+          - **Med-Chem Scorecard, Isotope Simulator, Live Stoichiometry & 5 Publisher Styles:** Real-time Lipinski/Veber/QED/TPSA/LogP/pKₐ scorecard, high-res ESI adduct isotope pattern simulator, live reaction stoichiometry table (Markdown/CSV/TSV copy), event-driven 3D conformer ensemble viewer (Ball-and-Stick / Stick / Space-Fill + geometry measurement + `.xyz` export), unsaved-changes close protection, and 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
+          - **Streaming Multimodal BYO AI + 23 Local `bondsmith-mcp` Tools:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 23 deterministic local chemistry, 1D/2D NMR, deconvolution, impurity, qNMR, CASE, SI, and HELM tools, a hardened Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), and SHA-256 verified installers & updates.
           EOF
 
           IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"

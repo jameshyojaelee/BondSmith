@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-export-si-docx"
+description = "Enables the chem_export_si_docx command without any pre-configured scope."
+commands.allow = ["chem_export_si_docx"]
+
+[[permission]]
+identifier = "deny-chem-export-si-docx"
+description = "Denies the chem_export_si_docx command without any pre-configured scope."
+commands.deny = ["chem_export_si_docx"]

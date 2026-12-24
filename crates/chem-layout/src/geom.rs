@@ -269,6 +269,49 @@ pub fn segments_intersect(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> bool {
     segment_intersection(a0, a1, b0, b1).is_some()
 }
 
+/// Shortest Euclidean distance between two line segments `a0 -> a1` and `b0 -> b1`
+/// (`0.0` when they intersect or touch).
+#[must_use]
+pub fn segment_segment_distance(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> f64 {
+    if segments_intersect(a0, a1, b0, b1) {
+        return 0.0;
+    }
+    point_segment_distance(a0, b0, b1)
+        .min(point_segment_distance(a1, b0, b1))
+        .min(point_segment_distance(b0, a0, a1))
+        .min(point_segment_distance(b1, a0, a1))
+}
+
+/// Shortest Euclidean distance between segment `a -> b` and a closed polygon (`0.0` if
+/// either endpoint lies inside the polygon or the segment intersects any edge).
+#[must_use]
+pub fn segment_distance_to_polygon(a: Vec2, b: Vec2, points: &[Vec2]) -> f64 {
+    if points.is_empty() {
+        return f64::INFINITY;
+    }
+    if point_in_polygon(a, points) || point_in_polygon(b, points) {
+        return 0.0;
+    }
+    let n = points.len();
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let d = segment_segment_distance(a, b, points[i], points[(i + 1) % n]);
+        if d == 0.0 {
+            return 0.0;
+        }
+        best = best.min(d);
+    }
+    best
+}
+
+/// Shortest Euclidean distance between two axis-aligned rectangles (`0.0` when touching or overlapping).
+#[must_use]
+pub fn rect_distance(a: &Rect, b: &Rect) -> f64 {
+    let dx = (a.min_x - b.max_x).max(b.min_x - a.max_x).max(0.0);
+    let dy = (a.min_y - b.max_y).max(b.min_y - a.max_y).max(0.0);
+    dx.hypot(dy)
+}
+
 /// Shortest distance between a segment and an axis-aligned rectangle (`0` when they touch).
 #[must_use]
 pub fn segment_rect_distance(a: Vec2, b: Vec2, r: &Rect) -> f64 {
@@ -351,5 +394,56 @@ mod tests {
         let tri = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0)];
         assert!(polygon_intersects_rect(&tri, &Rect::new(1.0, 1.0, 2.0, 2.0)));
         assert!(!polygon_intersects_rect(&tri, &Rect::new(8.0, 8.0, 9.0, 9.0)));
+    }
+
+    #[test]
+    fn rect_distance_cases() {
+        let a = Rect::new(0.0, 0.0, 4.0, 4.0);
+        assert_eq!(rect_distance(&a, &Rect::new(2.0, 2.0, 6.0, 6.0)), 0.0);
+        assert_eq!(rect_distance(&a, &Rect::new(4.0, 0.0, 8.0, 4.0)), 0.0);
+        assert!((rect_distance(&a, &Rect::new(5.5, 1.0, 9.0, 3.0)) - 1.5).abs() < 1e-12);
+        assert!((rect_distance(&a, &Rect::new(7.0, 8.0, 10.0, 10.0)) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn segment_segment_and_polygon_distances() {
+        assert_eq!(
+            segment_segment_distance(
+                Vec2::new(0.0, 0.0),
+                Vec2::new(10.0, 10.0),
+                Vec2::new(0.0, 10.0),
+                Vec2::new(10.0, 0.0),
+            ),
+            0.0
+        );
+        assert!(
+            (segment_segment_distance(
+                Vec2::new(0.0, 0.0),
+                Vec2::new(10.0, 0.0),
+                Vec2::new(0.0, 3.0),
+                Vec2::new(10.0, 3.0),
+            ) - 3.0)
+                .abs()
+                < 1e-12
+        );
+        let sq = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(0.0, 4.0),
+        ];
+        assert_eq!(
+            segment_distance_to_polygon(Vec2::new(-2.0, 2.0), Vec2::new(6.0, 2.0), &sq),
+            0.0
+        );
+        assert_eq!(
+            segment_distance_to_polygon(Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0), &sq),
+            0.0
+        );
+        assert!(
+            (segment_distance_to_polygon(Vec2::new(6.0, 0.0), Vec2::new(6.0, 4.0), &sq) - 2.0)
+                .abs()
+                < 1e-12
+        );
     }
 }

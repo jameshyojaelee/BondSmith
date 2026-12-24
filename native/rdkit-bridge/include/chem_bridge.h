@@ -16,8 +16,9 @@
  * holds a UTF-8 message (free it with chem_bridge_free_string) and the payload
  * out-parameter is NULL. No C++ exception ever crosses this boundary.
  *
- * Threading: all functions may be called concurrently. CoordGen and InChI calls are
- * serialized internally because neither library is documented as reentrant.
+ * Threading: all functions may be called concurrently. CoordGen, InChI, CIP labeling,
+ * and 3D conformer embedding/deduplication calls are serialized internally to protect
+ * non-reentrant libraries and RDKit global state (and preserve the host SIGINT handler).
  *
  * JSON schema of the molecule payload (ABI 1): see native/rdkit-bridge/README.md.
  */
@@ -94,6 +95,23 @@ CHEM_BRIDGE_API int32_t chem_bridge_smiles_coords_f32(const char *smiles,
                                                       uint8_t **out_buf,
                                                       size_t *out_len,
                                                       char **out_err);
+
+/* Additive optional symbol (ABI 1 backwards-compatible):
+ * Embeds up to `max_confs` 3D conformers with RDKit ETKDGv3 (randomSeed, numThreads=1,
+ * pruneRmsThresh=0.35), optimizes each conformer with MMFF94s/MMFF94 (falling back to
+ * UFF when MMFF lacks atom parameters, e.g. boron/metals), deduplicates post-minimization
+ * conformers by proper-rotation heavy-atom aligned RMSD, computes relative energies
+ * (kcal/mol) and Boltzmann populations at 298.15 K, and writes compact JSON to *out_json.
+ * Rejects molecules exceeding 600 atoms (including explicit hydrogens).
+ * Non-positive `random_seed` values are normalized to a strictly positive deterministic
+ * default so multi-conformer sampling never collapses to a single seed.
+ * Free *out_json and *out_err with chem_bridge_free_string(). */
+CHEM_BRIDGE_API int32_t chem_bridge_embed_conformers_json(const char *smiles,
+                                                          int max_confs,
+                                                          int random_seed,
+                                                          int use_mmff94s,
+                                                          char **out_json,
+                                                          char **out_err);
 
 #ifdef __cplusplus
 } /* extern "C" */

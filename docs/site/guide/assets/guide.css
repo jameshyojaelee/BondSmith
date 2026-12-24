@@ -1,5 +1,5 @@
 /* ============================================================================
-   BondSmith Guide Book — Archival Warm-Paper & Obsidian Editorial Stylesheet
+   BondSmith Guide Book - Archival Warm-Paper & Obsidian Editorial Stylesheet
    100% offline · zero external CDN dependencies · clean @media print & 1-page
    lab cheat sheet mode.
    ============================================================================ */
@@ -1347,7 +1347,7 @@ mark.bs-mark {
 }
 
 /* ============================================================================
-   Responsive Breakpoints (< 1180px & < 900px) — Zero Horizontal Overflow
+   Responsive Breakpoints (< 1180px & < 900px) - Zero Horizontal Overflow
    ============================================================================ */
 @media (max-width: 1180px) {
   .bs-shell {

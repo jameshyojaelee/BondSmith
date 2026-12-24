@@ -60,6 +60,8 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-assign-delete-link`
 - `allow-nmr-predict-shifts`
 - `allow-nmr-auto-assign`
+- `allow-nmr-detect-impurities`
+- `allow-nmr-deconvolve-region`
 - `allow-chem-search-names`
 - `allow-chem-resolve-name`
 - `allow-chem-structure-to-name`
@@ -70,6 +72,10 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-chem-compute-stoichiometry`
 - `allow-chem-generate-conformer-3d`
 - `allow-chem-copy-format-text`
+- `allow-chem-export-chemfig`
+- `allow-chem-export-nmredata`
+- `allow-chem-export-si-docx`
+- `allow-chem-build-helm-biopolymer`
 - `allow-ai-detect-providers`
 - `allow-ai-save-settings`
 - `allow-ai-chat`
@@ -377,6 +383,32 @@ Denies the assign_list_links command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-chem-build-helm-biopolymer`
+
+</td>
+<td>
+
+Enables the chem_build_helm_biopolymer command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-build-helm-biopolymer`
+
+</td>
+<td>
+
+Denies the chem_build_helm_biopolymer command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-chem-compute-descriptors`
 
 </td>
@@ -448,6 +480,84 @@ Enables the chem_copy_format_text command without any pre-configured scope.
 <td>
 
 Denies the chem_copy_format_text command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-chem-export-chemfig`
+
+</td>
+<td>
+
+Enables the chem_export_chemfig command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-export-chemfig`
+
+</td>
+<td>
+
+Denies the chem_export_chemfig command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-chem-export-nmredata`
+
+</td>
+<td>
+
+Enables the chem_export_nmredata command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-export-nmredata`
+
+</td>
+<td>
+
+Denies the chem_export_nmredata command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-chem-export-si-docx`
+
+</td>
+<td>
+
+Enables the chem_export_si_docx command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-export-si-docx`
+
+</td>
+<td>
+
+Denies the chem_export_si_docx command without any pre-configured scope.
 
 </td>
 </tr>
@@ -1436,6 +1546,58 @@ Enables the nmr_auto_assign command without any pre-configured scope.
 <td>
 
 Denies the nmr_auto_assign command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-deconvolve-region`
+
+</td>
+<td>
+
+Enables the nmr_deconvolve_region command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-deconvolve-region`
+
+</td>
+<td>
+
+Denies the nmr_deconvolve_region command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-detect-impurities`
+
+</td>
+<td>
+
+Enables the nmr_detect_impurities command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-detect-impurities`
+
+</td>
+<td>
+
+Denies the nmr_detect_impurities command without any pre-configured scope.
 
 </td>
 </tr>

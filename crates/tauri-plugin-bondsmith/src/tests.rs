@@ -19,25 +19,62 @@ use crate::state::{
 };
 use crate::v04_dto::OVERLAY_TRACE_PALETTE;
 
-/// Commands `client.ts` never sends inside the iOS host: native dialogs, the updater, the MCP hub
-/// and Finder launches. Everything else it can invoke must be served by this plugin.
+/// Commands `client.ts` never sends inside the iOS host: native dialogs, the updater, the MCP hub,
+/// Finder launches, and desktop-only v0.5 commands (2D NMR, mzML, ETKDG RDKit, autosave, and
+/// desktop-only editors). Everything else it can invoke must be served by this plugin.
 const DESKTOP_ONLY: &[&str] = &[
+    "ai_rank_regioisomers_case",
     "app_check_update",
     "app_consume_pending_open_paths",
     "app_download_and_open_update",
     "app_open_guide_book",
     "app_open_releases_page",
+    "check_autosave_recovery",
+    "chem_check_mechanism_step",
+    "chem_compile_si_pdf",
     "chem_export_format_dialog",
     "chem_export_xyz_dialog",
+    "chem_generate_etkdg_ensemble",
+    "chem_import_nmredata",
+    "chem_measure_3d_geometry",
+    "chem_render_tlc_svg",
+    "discard_autosave_recovery",
+    "export_pick_save_path_dialog",
     "export_structure_dialog",
+    "list_compound_spectra",
     "mcp_get_hub_info",
     "mcp_install_client_config",
     "mcp_toggle_live_bridge",
+    "ms_extract_eic",
+    "ms_load_mzml",
+    "ms_match_hrms_envelope",
+    "nmr_add_manual_peak",
+    "nmr_auto_assign_2d",
+    "nmr_batch_process_folder",
+    "nmr_compute_qnmr",
+    "nmr_delete_manual_peak",
+    "nmr_edit_multiplet",
+    "nmr_export_2d_figure",
+    "nmr_fit_pseudo2d",
+    "nmr_load_2d_spectrum",
+    "nmr_merge_multiplets",
+    "nmr_pick_2d_peaks",
+    "nmr_process_2d_spectrum",
+    "nmr_render_2d_frame_nmr2",
+    "nmr_split_multiplet",
+    "nmr_update_processing_params",
+    "reorder_compounds",
+    "restore_autosave_recovery",
+    "select_compound_spectrum",
+    "set_layout_annotation_options",
     "spectra_load_overlay_dialog",
     "spectra_open_multi_vendor_dialog",
+    "spectra_pick_2d_dialog",
+    "spectra_pick_batch_folder_dialog",
     "spectra_pick_bruker_folder",
     "study_open_dialog",
     "study_save_dialog",
+    "write_autosave_snapshot",
 ];
 
 fn repo(rel: &str) -> PathBuf {
@@ -108,26 +145,77 @@ fn command_list_handler_permissions_and_frontend_agree() {
     );
 
     let client = fs::read_to_string(repo("apps/desktop/src/ipc/client.ts")).unwrap();
-    let invoked: BTreeSet<&str> = client
-        .split("studioInvoke")
-        .skip(1)
-        .filter_map(|call| {
-            let args = call.split_once('(')?.1.trim_start();
-            args.strip_prefix('"')?.split('"').next()
-        })
-        .collect();
+    let extract_invokes = |helper: &str| -> BTreeSet<&str> {
+        client
+            .split(helper)
+            .skip(1)
+            .filter_map(|call| {
+                let (before_paren, after_paren) = call.split_once('(')?;
+                if before_paren.contains(';')
+                    || before_paren.contains('{')
+                    || before_paren.contains('\n')
+                {
+                    return None;
+                }
+                let args = after_paren.trim_start();
+                args.strip_prefix('"')?.split('"').next()
+            })
+            .collect()
+    };
+    let invoked_studio = extract_invokes("studioInvoke");
+    let invoked_desktop_only = extract_invokes("desktopOnlyInvoke");
     assert!(
-        invoked.len() > 80,
-        "client.ts parse found {}",
-        invoked.len()
+        invoked_studio.len() > 80,
+        "client.ts studioInvoke parse found {}",
+        invoked_studio.len()
     );
-    let missing: Vec<&&str> = invoked
+    assert!(
+        invoked_desktop_only.len() >= 30,
+        "client.ts desktopOnlyInvoke parse found {}",
+        invoked_desktop_only.len()
+    );
+    let invoked_all: BTreeSet<&str> = invoked_studio
+        .union(&invoked_desktop_only)
+        .copied()
+        .collect();
+    let desktop_only: BTreeSet<&str> = DESKTOP_ONLY.iter().copied().collect();
+    assert_eq!(
+        desktop_only.len(),
+        DESKTOP_ONLY.len(),
+        "duplicate command name in DESKTOP_ONLY"
+    );
+
+    let overlap: Vec<&&str> = listed.intersection(&desktop_only).collect();
+    assert!(
+        overlap.is_empty(),
+        "commands listed in both COMMANDS and DESKTOP_ONLY: {overlap:?}"
+    );
+
+    let missing: Vec<&&str> = invoked_all
         .iter()
-        .filter(|c| !listed.contains(**c) && !DESKTOP_ONLY.contains(c))
+        .filter(|c| !listed.contains(**c) && !desktop_only.contains(**c))
         .collect();
     assert!(
         missing.is_empty(),
-        "client.ts calls {missing:?}, not in this plugin"
+        "client.ts calls {missing:?}, neither in COMMANDS nor DESKTOP_ONLY"
+    );
+
+    let stale: Vec<&&str> = desktop_only
+        .iter()
+        .filter(|c| !invoked_all.contains(**c))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale DESKTOP_ONLY entries not called by client.ts: {stale:?}"
+    );
+
+    let unguarded_desktop: Vec<&&str> = invoked_desktop_only
+        .iter()
+        .filter(|c| !desktop_only.contains(**c))
+        .collect();
+    assert!(
+        unguarded_desktop.is_empty(),
+        "desktopOnlyInvoke calls missing from DESKTOP_ONLY: {unguarded_desktop:?}"
     );
 }
 
@@ -264,7 +352,7 @@ fn structure_files_open_as_a_new_clean_study() {
 
     for (format, file, labels) in [
         ("sdf", "library.sdf", vec!["parent", "ring"]),
-        ("mol_v2000", "from chem draw.mol", vec!["from chem draw"]),
+        ("mol_v2000", "from_external_cad.mol", vec!["from_external_cad"]),
         ("cdxml", "scheme.cdxml", vec!["scheme"]),
         ("cdx", "binary.cdx", vec!["binary"]),
     ] {
@@ -544,9 +632,12 @@ fn relative_paths_stay_in_the_vault() {
         ".osi/index.json",
         ".osi./index.json",
         ".osi /index.json",
+        ".osi::$INDEX_ALLOCATION/index.json",
+        ".osi:$DATA/index.json",
         "sub/.osi/secret.json",
         "sub/.osi./secret.json",
         "sub/.osi /secret.json",
+        "sub/.osi::$INDEX_ALLOCATION/secret.json",
         "vault://",
         "vault:///etc/passwd",
         "vault://../secret.chemz",
@@ -554,6 +645,8 @@ fn relative_paths_stay_in_the_vault() {
         "vault://.osi/manifest.json",
         "vault://.osi./manifest.json",
         "vault://.osi /manifest.json",
+        "vault://.osi::$INDEX_ALLOCATION/manifest.json",
+        "vault://.osi:$DATA/manifest.json",
         "vault://Chemistry/./a.chemz",
         "vault://Chemistry\\a.chemz",
         "file:///etc/passwd",
@@ -637,7 +730,20 @@ fn vault_confinement_refuses_outside_absolute_paths_and_honors_host_picker_grant
         fs::canonicalize(&chem_dir).unwrap().join("new_study.chemz")
     );
 
-    // 2. Hidden `.osi/` paths (including Windows NTFS `.osi.` / `.osi ` variants) are refused.
+    // 2. Vault root itself and hidden `.osi/` paths (including Windows NTFS `.osi.` / `.osi ` /
+    //    NTFS ADS `.osi::$INDEX_ALLOCATION` variants) are refused.
+    assert_eq!(
+        state
+            .resolve_document_path(&vault_root.to_string_lossy())
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
+    assert_eq!(
+        state
+            .resolve_document_path(&fs::canonicalize(&vault_root).unwrap().to_string_lossy())
+            .unwrap_err(),
+        PATH_TRAVERSAL_ERR
+    );
     for hidden in [
         hidden_manifest.to_string_lossy().into_owned(),
         vault_root
@@ -650,10 +756,17 @@ fn vault_confinement_refuses_outside_absolute_paths_and_honors_host_picker_grant
             .join("manifest.json")
             .to_string_lossy()
             .into_owned(),
+        vault_root
+            .join(".osi::$INDEX_ALLOCATION")
+            .join("manifest.json")
+            .to_string_lossy()
+            .into_owned(),
         "vault://.osi./manifest.json".to_owned(),
         "vault://.osi /manifest.json".to_owned(),
+        "vault://.osi::$INDEX_ALLOCATION/manifest.json".to_owned(),
         ".osi./index.json".to_owned(),
         ".osi /index.json".to_owned(),
+        ".osi::$INDEX_ALLOCATION/index.json".to_owned(),
     ] {
         let err_hidden = state.resolve_document_path(&hidden).unwrap_err();
         assert!(
@@ -723,7 +836,11 @@ fn vault_confinement_refuses_outside_absolute_paths_and_honors_host_picker_grant
         PATH_TRAVERSAL_ERR
     );
     // Non-absolute picker grants are refused.
-    assert!(state.grant_picker_path(Path::new("relative.chemz")).is_err());
+    assert!(
+        state
+            .grant_picker_path(Path::new("relative.chemz"))
+            .is_err()
+    );
 }
 
 #[cfg(unix)]
@@ -761,7 +878,9 @@ fn vault_confinement_blocks_symlink_escapes_and_osi_symlink_pivots() {
 
     // Direct file symlink escaping vault
     assert_eq!(
-        state.resolve_document_path("escape_file.chemz").unwrap_err(),
+        state
+            .resolve_document_path("escape_file.chemz")
+            .unwrap_err(),
         PATH_TRAVERSAL_ERR
     );
     assert_eq!(
@@ -806,9 +925,7 @@ fn vault_confinement_blocks_symlink_escapes_and_osi_symlink_pivots() {
     );
 
     // Symlink inside Chemistry pivoting into hidden `.osi/`
-    let osi_err = state
-        .resolve_document_path("osi_pivot.json")
-        .unwrap_err();
+    let osi_err = state.resolve_document_path("osi_pivot.json").unwrap_err();
     assert!(osi_err.contains("PATH_TRAVERSAL"), "{osi_err}");
 }
 
@@ -817,14 +934,7 @@ fn overlay_trace_palette_matches_osi_v2_okabe_ito() {
     assert_eq!(
         OVERLAY_TRACE_PALETTE,
         [
-            "#E69F00",
-            "#56B4E9",
-            "#009E73",
-            "#0072B2",
-            "#D55E00",
-            "#CC79A7",
-            "#F0E442",
-            "#000000",
+            "#E69F00", "#56B4E9", "#009E73", "#0072B2", "#D55E00", "#CC79A7", "#F0E442", "#000000",
         ]
     );
 }
@@ -902,5 +1012,750 @@ fn every_style_and_lab_example_works_from_embedded_data() {
         assert_eq!(loaded.spectra.is_some(), has_spectrum, "{example}");
         engine.encode_active_scene_bsds(None).unwrap();
         study_bytes(&mut engine).unwrap_or_else(|e| panic!("{example}: {e}"));
+    }
+}
+
+// ----------------------------------------------------------------- v0.5 pure-compute commands
+
+#[test]
+fn v05_pure_compute_chemfig_nmredata_docx_helm_impurities_and_deconv() {
+    use crate::v05_pure::{
+        BuildHelmBiopolymerRequest, DeconvolveNmrRegionRequest, DetectNmrImpuritiesRequest,
+        ExportChemfigRequest, ExportNmreDataRequest, ExportSiDocxRequest, Peak1DInput,
+        run_build_helm_biopolymer, run_deconvolve_region, run_detect_impurities,
+        run_export_chemfig, run_export_nmredata, run_export_si_docx,
+    };
+
+    let mut engine = EngineCore::new();
+    let fixture = repo("tests/oracle/fixtures/bmrb/bmse000427_1H");
+    engine.open_bruker_1d(&fixture.to_string_lossy()).unwrap();
+    engine.analyze_multiplets(None).unwrap();
+
+    // 1. LaTeX chemfig + standalone TikZ
+    let cf = run_export_chemfig(
+        &engine,
+        &ExportChemfigRequest {
+            standalone: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(cf.ok && cf.standalone && cf.format == "chemfig");
+    assert!(cf.latex.contains("\\documentclass"));
+    assert!(cf.latex.contains("\\chemfig{"));
+
+    let tikz = run_export_chemfig(
+        &engine,
+        &ExportChemfigRequest {
+            format: Some("tikz".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(tikz.ok && tikz.format == "tikz");
+    assert!(tikz.latex.contains("\\begin{tikzpicture}"));
+
+    // 2. FAIR NMReData v2.0 export + SHA-256 provenance verification
+    let nmre = run_export_nmredata(
+        &engine,
+        &ExportNmreDataRequest {
+            solvent: Some("D2O".to_owned()),
+            level: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(nmre.ok);
+    assert_eq!(nmre.version, "2.0");
+    assert!(nmre.provenance_id.starts_with("SHA256="));
+    assert!(nmre.sdf_text.contains("NMREDATA_1D_1H"));
+    assert!(chem_model::nmredata::verify_nmredata_provenance(&nmre.sdf_text).unwrap());
+
+    // 3. Supporting Information .docx (OOXML ZIP)
+    let (docx, bytes) = run_export_si_docx(
+        &engine,
+        &ExportSiDocxRequest {
+            manuscript_title: Some("BondSmith v0.5 SI Test".to_owned()),
+            journal_style: Some("jacs_acs".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(docx.ok && docx.kind == "docx" && docx.compound_count == 1);
+    assert!(bytes.starts_with(b"PK\x03\x04"));
+    assert_eq!(
+        BASE64
+            .decode(docx.bytes_base64.as_deref().unwrap())
+            .unwrap(),
+        bytes
+    );
+
+    // 4. HELM biopolymer builder (stateless + optional canvas insert)
+    let atoms_before = engine.scene.atoms.len();
+    let built = run_build_helm_biopolymer(
+        &mut engine,
+        &BuildHelmBiopolymerRequest {
+            sequence: "AGS".to_owned(),
+            kind: "peptide".to_owned(),
+            cyclic: Some(false),
+            insert_into_canvas: Some(false),
+        },
+    )
+    .unwrap();
+    assert_eq!(built.result.formula, "C8H15N3O5");
+    assert_eq!(built.result.monomer_count, 3);
+    assert_eq!(engine.scene.atoms.len(), atoms_before);
+
+    // 5. Fulmer (2010) trace-impurity detector (explicit EtOAc fingerprint + loaded spectrum)
+    let imp = run_detect_impurities(
+        &engine,
+        &DetectNmrImpuritiesRequest {
+            solvent: Some("CDCl3".to_owned()),
+            nucleus: Some("1H".to_owned()),
+            peaks: Some(vec![
+                Peak1DInput {
+                    ppm: 4.12,
+                    intensity: 0.4,
+                    snr: None,
+                    index: None,
+                },
+                Peak1DInput {
+                    ppm: 2.05,
+                    intensity: 0.7,
+                    snr: None,
+                    index: None,
+                },
+                Peak1DInput {
+                    ppm: 1.26,
+                    intensity: 0.6,
+                    snr: None,
+                    index: None,
+                },
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(imp.solvent, "CDCl3");
+    assert!(
+        imp.matches
+            .iter()
+            .any(|m| m.short_name == "EtOAc" && m.multi_signal_confirmed)
+    );
+    assert!(!imp.exclusion_windows.is_empty());
+
+    // Also works directly on the loaded Bruker 1D spectrum without explicit peaks.
+    let imp_loaded =
+        run_detect_impurities(&engine, &DetectNmrImpuritiesRequest::default()).unwrap();
+    assert_eq!(imp_loaded.nucleus, "1H");
+
+    // 6. 1D line-shape deconvolution (synthetic two-Lorentzian doublet)
+    let axis: Vec<f64> = (0..401).map(|i| 4.0 - i as f64 * 0.005).collect();
+    let spec: Vec<f64> = axis
+        .iter()
+        .map(|&x| {
+            let d1 = (x - 3.12) / 0.015;
+            let d2 = (x - 2.94) / 0.015;
+            1.0 / (1.0 + d1 * d1) + 0.75 / (1.0 + d2 * d2)
+        })
+        .collect();
+    let dec = run_deconvolve_region(
+        &engine,
+        &DeconvolveNmrRegionRequest {
+            ppm_high: 3.4,
+            ppm_low: 2.6,
+            ppm_axis: Some(axis),
+            spectrum: Some(spec),
+            model: Some("lorentzian".to_owned()),
+            max_peaks: Some(4),
+            min_snr: Some(5.0),
+            max_iterations: Some(80),
+            sfo1_mhz: Some(500.0),
+            subtract_windows: Some(vec![[2.85, 3.02]]),
+        },
+    )
+    .unwrap();
+    assert!(dec.converged);
+    assert_eq!(dec.components.len(), 2);
+    assert!(dec.r_squared > 0.99);
+    let sub = dec.subtraction.as_ref().unwrap();
+    assert_eq!(sub.subtracted_components.len(), 1);
+    assert_eq!(sub.retained_components.len(), 1);
+}
+
+#[test]
+fn v05_vault_export_enforces_extension_allowlist_and_atomic_write() {
+    use crate::commands::{resolve_vault_export_path, write_vault_export_atomic};
+
+    let dir = scratch();
+    let vault_root = dir.path().join("OSI-Vault");
+    let chem_dir = vault_root.join("Chemistry");
+    fs::create_dir_all(&chem_dir).unwrap();
+
+    let study_file = chem_dir.join("precious.chemz");
+    fs::write(&study_file, b"ORIGINAL-CHEMZ-DATA").unwrap();
+
+    let state = BondSmithState::new(StudioPaths {
+        ai_settings: dir.path().join("config/ai-settings.json"),
+        vault: chem_dir.clone(),
+    });
+
+    // Reject .chemz, wrong extensions, and extensionless paths for both .sdf and .docx exports.
+    for bad_sdf in [
+        "precious.chemz",
+        "vault://Chemistry/precious.chemz",
+        "si.docx",
+        "no_extension",
+        ".sdf",
+        "export.sdf.chemz",
+    ] {
+        let err = resolve_vault_export_path(&state, bad_sdf, "sdf").unwrap_err();
+        assert!(
+            err.contains("expected `.sdf`"),
+            "unexpected error for `{bad_sdf}`: {err}"
+        );
+    }
+    for bad_docx in [
+        "precious.chemz",
+        "vault://Chemistry/precious.chemz",
+        "record.sdf",
+        "no_extension",
+        ".docx",
+        "si.docx.chemz",
+    ] {
+        let err = resolve_vault_export_path(&state, bad_docx, "docx").unwrap_err();
+        assert!(
+            err.contains("expected `.docx`"),
+            "unexpected error for `{bad_docx}`: {err}"
+        );
+    }
+
+    // Outside traversal still returns PATH_TRAVERSAL.
+    assert!(
+        resolve_vault_export_path(&state, "../escape.sdf", "sdf")
+            .unwrap_err()
+            .contains("PATH_TRAVERSAL")
+    );
+    assert!(
+        resolve_vault_export_path(&state, "../escape.docx", "docx")
+            .unwrap_err()
+            .contains("PATH_TRAVERSAL")
+    );
+
+    // Valid nested vault paths succeed and write atomically without touching precious.chemz.
+    let sdf_dest = resolve_vault_export_path(&state, "exports/compound.nmredata.sdf", "sdf").unwrap();
+    write_vault_export_atomic(&sdf_dest, b"SDF-PAYLOAD\n$$$$\n", "NMReData SDF").unwrap();
+    assert_eq!(fs::read(&sdf_dest).unwrap(), b"SDF-PAYLOAD\n$$$$\n");
+
+    let docx_dest = resolve_vault_export_path(&state, "vault://Chemistry/exports/si.docx", "docx").unwrap();
+    write_vault_export_atomic(&docx_dest, b"PK\x03\x04DOCX", "SI DOCX").unwrap();
+    assert_eq!(fs::read(&docx_dest).unwrap(), b"PK\x03\x04DOCX");
+
+    // No leftover staging temp files remain in the export folder.
+    let leftovers: Vec<_> = fs::read_dir(sdf_dest.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("bondsmith-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
+
+    // Symlink inside vault pointing to precious.chemz is caught because canonical target ends in .chemz.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let evil_link = chem_dir.join("sneaky.sdf");
+        symlink(&study_file, &evil_link).unwrap();
+        let err = resolve_vault_export_path(&state, "sneaky.sdf", "sdf").unwrap_err();
+        assert!(err.contains("expected `.sdf`"), "symlink pivot error: {err}");
+    }
+
+    // Verify precious.chemz remained completely untouched.
+    assert_eq!(fs::read(&study_file).unwrap(), b"ORIGINAL-CHEMZ-DATA");
+}
+
+#[test]
+fn v05_si_docx_accepts_desktop_camelcase_aliases_and_core_entries() {
+    use crate::v05_pure::{ExportSiDocxRequest, run_export_si_docx};
+
+    let engine = EngineCore::new();
+
+    // 1. Desktop camelCase DocxCompoundInputDto JSON payload.
+    let camel_req: ExportSiDocxRequest = serde_json::from_value(json!({
+        "manuscriptTitle": "CamelCase SI Export",
+        "authors": ["A. Chemist"],
+        "journalStyle": "jacs_acs",
+        "includeHrmsSummaryTable": true,
+        "compounds": [{
+            "label": "4a",
+            "name": "4-Methoxy-1,1'-biphenyl",
+            "formula": "C13H12O",
+            "appearanceAndYield": "white solid, 165 mg, 90%",
+            "meltingPoint": "88-90 C",
+            "rf": { "value": 0.42, "eluent": "20% EtOAc/hexanes" },
+            "ir": { "medium": "ATR", "wavenumbersCm1": ["1605", "1248"] },
+            "opticalRotation": {
+                "temperatureC": 25.0,
+                "value": 42.3,
+                "concentration": 1.0,
+                "solvent": "CHCl3"
+            },
+            "nmr1h": {
+                "frequencyMhz": 500.0,
+                "solvent": "CDCl3",
+                "protonDecoupled": false,
+                "peaks": [{
+                    "shiftPpm": 7.52,
+                    "shiftRangePpm": [7.56, 7.49],
+                    "multiplicity": "m",
+                    "jHz": [8.4, 2.1],
+                    "integral": 2.0,
+                    "assignment": "H-2"
+                }]
+            },
+            "nmr13c": {
+                "frequencyMhz": 126.0,
+                "solvent": "CDCl3",
+                "protonDecoupled": true,
+                "rawText": "159.1, 140.8, 133.8"
+            },
+            "nmr2dSummary": "HSQC/HMBC confirmed",
+            "hrms": {
+                "method": "ESI-TOF",
+                "formula": "C13H13O",
+                "adduct": "[M + H]+",
+                "calculatedMz": 185.0961,
+                "foundMz": 185.0964
+            }
+        }]
+    }))
+    .unwrap();
+    let (camel_res, camel_bytes) = run_export_si_docx(&engine, &camel_req).unwrap();
+    assert!(camel_res.ok && camel_res.compound_count == 1);
+    assert!(camel_bytes.starts_with(b"PK\x03\x04"));
+
+    // 2. Core CompoundExperimentalEntry snake_case JSON payload.
+    let snake_req: ExportSiDocxRequest = serde_json::from_value(json!({
+        "manuscript_title": "SnakeCase SI Export",
+        "include_hrms_summary_table": true,
+        "compounds": [{
+            "label": "1a",
+            "name": "Aspirin",
+            "formula": "C9H8O4",
+            "appearance_and_yield": "white needles, 120 mg, 85%",
+            "melting_point": "135 C",
+            "ir": { "medium": "ATR", "wavenumbers_cm1": ["1750", "1680"] },
+            "nmr_1h": {
+                "frequency_mhz": 400.0,
+                "solvent": "CDCl3",
+                "proton_decoupled": false,
+                "peaks": [{ "shift_ppm": 2.35, "multiplicity": "s", "integral": 3.0 }]
+            },
+            "hrms": {
+                "method": "ESI+",
+                "formula": "C9H9O4",
+                "adduct": "[M + H]+",
+                "calculated_mz": 181.0495,
+                "found_mz": 181.0498
+            }
+        }]
+    }))
+    .unwrap();
+    let (snake_res, snake_bytes) = run_export_si_docx(&engine, &snake_req).unwrap();
+    assert!(snake_res.ok && snake_res.compound_count == 1);
+    assert!(snake_bytes.starts_with(b"PK\x03\x04"));
+}
+
+#[test]
+fn document_save_refuses_vault_root_bare_directories_and_non_study_extensions() {
+    use crate::commands::resolve_document_save_path;
+
+    let dir = scratch();
+    let vault_root = dir.path().join("OSI-Vault");
+    let chem_dir = vault_root.join("Chemistry");
+    let handoff_dir = vault_root.join("Handoff");
+    let osi_dir = vault_root.join(".osi");
+    let trap_chemz_dir = chem_dir.join("trap_dir.chemz");
+    fs::create_dir_all(&chem_dir).unwrap();
+    fs::create_dir_all(&handoff_dir).unwrap();
+    fs::create_dir_all(&osi_dir).unwrap();
+    fs::create_dir_all(&trap_chemz_dir).unwrap();
+
+    let osi_manifest = osi_dir.join("manifest.json");
+    let precious = chem_dir.join("precious.chemz");
+    let handoff_fig = handoff_dir.join("panel.svg");
+    let trap_chem_file = chem_dir.join("trap_file.chem");
+    fs::write(&osi_manifest, b"{\"vault\":true}").unwrap();
+    fs::write(&precious, b"PRECIOUS-STUDY").unwrap();
+    fs::write(&handoff_fig, b"<svg/>").unwrap();
+    fs::write(&trap_chem_file, b"regular-file").unwrap();
+
+    let state = BondSmithState::new(StudioPaths {
+        ai_settings: dir.path().join("config/ai-settings.json"),
+        vault: chem_dir.clone(),
+    });
+
+    // Vault root and bare vault folders must be rejected cleanly.
+    for target in [
+        vault_root.to_string_lossy().into_owned(),
+        fs::canonicalize(&vault_root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        chem_dir.to_string_lossy().into_owned(),
+        handoff_dir.to_string_lossy().into_owned(),
+        "vault://Chemistry".to_owned(),
+        "vault://Handoff".to_owned(),
+        "bare_dir".to_owned(),
+        "notes.txt".to_owned(),
+        "vault://Handoff/panel.svg".to_owned(),
+        ".chemz".to_owned(),
+        ".chem".to_owned(),
+        "trap_dir.chemz".to_owned(),
+        "trap_file.chem".to_owned(),
+    ] {
+        assert!(
+            resolve_document_save_path(&state, &target).is_err(),
+            "document_save unexpectedly allowed `{target}`"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_to_svg = chem_dir.join("sneaky.chemz");
+        let link_to_root = chem_dir.join("self_root.chem");
+        symlink(&handoff_fig, &link_to_svg).unwrap();
+        symlink(&vault_root, &link_to_root).unwrap();
+        assert!(resolve_document_save_path(&state, "sneaky.chemz").is_err());
+        assert!(resolve_document_save_path(&state, "self_root.chem").is_err());
+    }
+
+    // Legitimate .chemz and .chem paths inside Chemistry succeed and save cleanly.
+    let ok_chemz = resolve_document_save_path(&state, "saved_study.chemz").unwrap();
+    let ok_upper = resolve_document_save_path(&state, "vault://Chemistry/UPPER.CHEMZ").unwrap();
+    let ok_chem_dir = resolve_document_save_path(&state, "saved_pkg.chem").unwrap();
+    let mut engine = EngineCore::new();
+    engine.save_document(&ok_chemz).unwrap();
+    engine.save_document(&ok_upper).unwrap();
+    engine.save_document(&ok_chem_dir).unwrap();
+    assert!(ok_chemz.is_file());
+    assert!(ok_upper.is_file());
+    assert!(ok_chem_dir.is_dir());
+
+    // Verify all pre-existing vault entries are untouched and no staging siblings leaked outside.
+    assert_eq!(fs::read(&osi_manifest).unwrap(), b"{\"vault\":true}");
+    assert_eq!(fs::read(&precious).unwrap(), b"PRECIOUS-STUDY");
+    assert_eq!(fs::read(&handoff_fig).unwrap(), b"<svg/>");
+    assert_eq!(fs::read(&trap_chem_file).unwrap(), b"regular-file");
+    assert!(trap_chemz_dir.is_dir());
+    let leaked_outside: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.contains(".OSI-Vault.tmp") || name.contains(".OSI-Vault.bak")
+        })
+        .collect();
+    assert!(leaked_outside.is_empty(), "leaked outside staging: {leaked_outside:?}");
+}
+
+#[test]
+fn v05_pure_enforces_si_docx_bounds_nmredata_flags_and_filters_rdkit_placeholders() {
+    use crate::v05_pure::{
+        DocxCompoundInput, DocxCompoundInputDto, ExportNmreDataRequest, ExportSiDocxRequest,
+        MAX_SI_COMPOUNDS, run_export_nmredata, run_export_si_docx,
+    };
+
+    let mut engine = EngineCore::new();
+    let fixture = repo("tests/oracle/fixtures/bmrb/bmse000427_1H");
+    engine.open_bruker_1d(&fixture.to_string_lossy()).unwrap();
+    engine.analyze_multiplets(None).unwrap();
+
+    // 1. Empty explicit compounds array and over-limit (> MAX_SI_COMPOUNDS) are rejected.
+    let empty_err = run_export_si_docx(
+        &engine,
+        &ExportSiDocxRequest {
+            compounds: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(empty_err.contains("at least one compound"), "{empty_err}");
+
+    let sample_entry = DocxCompoundInput::from(DocxCompoundInputDto {
+        label: "1a".to_owned(),
+        name: "Aspirin".to_owned(),
+        formula: Some("C9H8O4".to_owned()),
+        appearance_and_yield: None,
+        procedure: None,
+        melting_point: None,
+        rf: None,
+        ir: None,
+        optical_rotation: None,
+        nmr_1h: None,
+        nmr_13c: None,
+        nmr_19f: None,
+        nmr_31p: None,
+        nmr_2d_summary: None,
+        hrms: None,
+    });
+    let over_limit_err = run_export_si_docx(
+        &engine,
+        &ExportSiDocxRequest {
+            compounds: Some(vec![sample_entry; MAX_SI_COMPOUNDS + 1]),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        over_limit_err.contains("exceeds safety limit"),
+        "{over_limit_err}"
+    );
+
+    // 2. Default SI DOCX title uses ASCII hyphen (no em dashes).
+    let (default_docx, _) = run_export_si_docx(&engine, &ExportSiDocxRequest::default()).unwrap();
+    assert!(default_docx.ok);
+
+    // 3. ExportNmreDataRequest desktop aliases + temperature_k upper bound (<= 1000 K).
+    let parsed_req: ExportNmreDataRequest = serde_json::from_value(json!({
+        "includeActive1d": false,
+        "includeActive2d": false,
+        "temperatureK": 298.15
+    }))
+    .unwrap();
+    assert_eq!(parsed_req.include_active_1d, Some(false));
+    assert_eq!(parsed_req.include_2d, Some(false));
+
+    let parsed_snake_alias: ExportNmreDataRequest = serde_json::from_value(json!({
+        "include_active_2d": true
+    }))
+    .unwrap();
+    assert_eq!(parsed_snake_alias.include_2d, Some(true));
+
+    let hot_err = run_export_nmredata(
+        &engine,
+        &ExportNmreDataRequest {
+            temperature_k: Some(1_000.5),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(hot_err.contains("1000"), "{hot_err}");
+
+    let max_ok = run_export_nmredata(
+        &engine,
+        &ExportNmreDataRequest {
+            temperature_k: Some(1_000.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(max_ok.ok);
+
+    // 4. `include_active_1d: Some(false)` excludes active 1D NMR spectrum & assignments.
+    let without_1d = run_export_nmredata(
+        &engine,
+        &ExportNmreDataRequest {
+            include_active_1d: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!without_1d.sdf_text.contains("NMREDATA_1D_1H"));
+    assert_eq!(without_1d.assignment_count, 0);
+
+    // 5. RDKit placeholder strings are stripped from compound metadata before NMReData export.
+    engine.properties.smiles = "pending (RDKit warming up)".to_owned();
+    engine.properties.inchi_key = "RDKit unavailable: not loaded".to_owned();
+    let cleaned = run_export_nmredata(&engine, &ExportNmreDataRequest::default()).unwrap();
+    assert!(!cleaned.sdf_text.contains("RDKit"));
+    assert!(!cleaned.sdf_text.contains("pending"));
+}
+
+#[test]
+fn ntfs_ads_colon_paths_are_rejected_by_vault_resolver_save_and_export() {
+    use crate::commands::{resolve_document_save_path, resolve_vault_export_path};
+
+    let dir = scratch();
+    let vault_root = dir.path().join("OSI-Vault");
+    let chem_dir = vault_root.join("Chemistry");
+    let outside_dir = dir.path().join("outside");
+    fs::create_dir_all(&chem_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let precious = chem_dir.join("precious.chemz");
+    fs::write(&precious, b"PRECIOUS-CHEMZ").unwrap();
+
+    let state = BondSmithState::new(StudioPaths {
+        ai_settings: dir.path().join("config/ai-settings.json"),
+        vault: chem_dir.clone(),
+    });
+
+    let abs_ads_svg = chem_dir
+        .join("precious.chemz:evil.svg")
+        .to_string_lossy()
+        .into_owned();
+    let abs_ads_chemz = chem_dir
+        .join("precious.svg:evil.chemz")
+        .to_string_lossy()
+        .into_owned();
+
+    // NTFS ADS colon payloads must be rejected by resolve_vault_export_path.
+    for (bad, ext) in [
+        ("precious.chemz:evil.svg", "svg"),
+        ("vault://Chemistry/precious.chemz:evil.svg", "svg"),
+        ("sub/precious.chemz:evil.pdf", "pdf"),
+        ("dir:stream/export.svg", "svg"),
+        ("precious.chemz:evil.sdf", "sdf"),
+        ("precious.chemz:evil.docx", "docx"),
+        (abs_ads_svg.as_str(), "svg"),
+    ] {
+        let err = resolve_vault_export_path(&state, bad, ext).unwrap_err();
+        assert!(
+            err.contains("PATH_TRAVERSAL"),
+            "resolve_vault_export_path unexpectedly allowed `{bad}`: {err}"
+        );
+    }
+
+    // NTFS ADS colon payloads must also be rejected by resolve_document_save_path.
+    for bad in [
+        "precious.chemz:evil.svg",
+        "precious.svg:evil.chemz",
+        "precious.chemz:evil.chemz",
+        "vault://Chemistry/precious.chemz:evil.chemz",
+        "dir:stream/study.chemz",
+        "precious.chemz:$DATA",
+        abs_ads_svg.as_str(),
+        abs_ads_chemz.as_str(),
+    ] {
+        let err = resolve_document_save_path(&state, bad).unwrap_err();
+        assert!(
+            err.contains("PATH_TRAVERSAL"),
+            "resolve_document_save_path unexpectedly allowed `{bad}`: {err}"
+        );
+    }
+
+    // Host picker grant registration must also refuse non-prefix colons.
+    let grant_err = state
+        .grant_picker_path(&outside_dir.join("precious.chemz:evil.svg"))
+        .unwrap_err();
+    assert!(grant_err.contains("PATH_TRAVERSAL"), "{grant_err}");
+
+    // Precious study survived intact with no orphan dotfiles created.
+    assert_eq!(fs::read(&precious).unwrap(), b"PRECIOUS-CHEMZ");
+    let orphans: Vec<_> = fs::read_dir(&chem_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    assert!(orphans.is_empty(), "unexpected dotfiles: {orphans:?}");
+}
+
+#[test]
+fn validate_prepared_bruker_import_blocks_temp_dir_escapes_vault_root_and_hidden_osi() {
+    use crate::backend::PreparedBrukerImport;
+    use crate::bruker_import::BrukerExperimentDto;
+    use crate::commands::validate_prepared_bruker_import;
+
+    let dir = scratch();
+    let vault_root = dir.path().join("OSI-Vault");
+    let chem_dir = vault_root.join("Chemistry");
+    let osi_exp = vault_root.join(".osi").join("hidden_exp");
+    let outside_exp = dir.path().join("outside_secret_nmr");
+    let extracted_tmp = dir.path().join("extracted_tmp");
+    let fixture = repo("tests/oracle/fixtures/bmrb/bmse000427_1H");
+
+    fs::create_dir_all(&chem_dir).unwrap();
+    fs::create_dir_all(&extracted_tmp).unwrap();
+    for dst in [&osi_exp, &outside_exp] {
+        fs::create_dir_all(dst.join("pdata/1")).unwrap();
+        for rel in ["acqus", "fid", "pdata/1/procs"] {
+            fs::copy(fixture.join(rel), dst.join(rel)).unwrap();
+        }
+    }
+
+    let state = BondSmithState::new(StudioPaths {
+        ai_settings: dir.path().join("config/ai-settings.json"),
+        vault: chem_dir.clone(),
+    });
+    let canonical_chem = fs::canonicalize(&chem_dir).unwrap();
+    let canonical_vault_root = fs::canonicalize(&vault_root).unwrap();
+    let canonical_outside = fs::canonicalize(&outside_exp).unwrap();
+    let canonical_osi = fs::canonicalize(&osi_exp).unwrap();
+    let parsed_exp = spectra_io::Bruker1D::read_fast(&canonical_outside).unwrap();
+
+    // 1. temp_dir mode: exp.path outside extracted temp_dir must fail closed.
+    let escaped_zip = PreparedBrukerImport {
+        first_path: canonical_outside.clone(),
+        exp: parsed_exp.clone(),
+        experiments: vec![BrukerExperimentDto {
+            id: "secret".to_owned(),
+            label: "secret".to_owned(),
+            path: canonical_outside.to_string_lossy().into_owned(),
+            nucleus: "1H".to_owned(),
+        }],
+        temp_dir: Some(extracted_tmp.clone()),
+    };
+    let err = validate_prepared_bruker_import(&state, &canonical_chem, &escaped_zip).unwrap_err();
+    assert!(err.contains("PATH_TRAVERSAL"), "{err}");
+
+    // 2. Non-temp mode: exp.path inside `.osi` or equal to vault root must fail closed.
+    for bad_target in [&canonical_osi, &canonical_vault_root] {
+        let bad_prepared = PreparedBrukerImport {
+            first_path: bad_target.clone(),
+            exp: parsed_exp.clone(),
+            experiments: vec![BrukerExperimentDto {
+                id: "bad".to_owned(),
+                label: "bad".to_owned(),
+                path: bad_target.to_string_lossy().into_owned(),
+                nucleus: "1H".to_owned(),
+            }],
+            temp_dir: None,
+        };
+        let err =
+            validate_prepared_bruker_import(&state, &canonical_chem, &bad_prepared).unwrap_err();
+        assert!(err.contains("PATH_TRAVERSAL"), "{err}");
+    }
+
+    // 3. temp_dir mode & in-vault folder mode: symlinks pointing outside must fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_in_tmp = extracted_tmp.join("10");
+        symlink(&canonical_outside, &link_in_tmp).unwrap();
+        let symlinked_zip = PreparedBrukerImport {
+            first_path: link_in_tmp.clone(),
+            exp: parsed_exp.clone(),
+            experiments: vec![BrukerExperimentDto {
+                id: "10".to_owned(),
+                label: "10".to_owned(),
+                path: link_in_tmp.to_string_lossy().into_owned(),
+                nucleus: "1H".to_owned(),
+            }],
+            temp_dir: Some(extracted_tmp),
+        };
+        let err =
+            validate_prepared_bruker_import(&state, &canonical_chem, &symlinked_zip).unwrap_err();
+        assert!(err.contains("PATH_TRAVERSAL"), "{err}");
+
+        let vault_folder = chem_dir.join("folder");
+        fs::create_dir_all(&vault_folder).unwrap();
+        let canonical_folder = fs::canonicalize(&vault_folder).unwrap();
+        let child_link = canonical_folder.join("10");
+        symlink(&canonical_outside, &child_link).unwrap();
+        let symlinked_child = PreparedBrukerImport {
+            first_path: child_link.clone(),
+            exp: parsed_exp,
+            experiments: vec![BrukerExperimentDto {
+                id: "10".to_owned(),
+                label: "10".to_owned(),
+                path: child_link.to_string_lossy().into_owned(),
+                nucleus: "1H".to_owned(),
+            }],
+            temp_dir: None,
+        };
+        let err = validate_prepared_bruker_import(&state, &canonical_folder, &symlinked_child)
+            .unwrap_err();
+        assert!(err.contains("PATH_TRAVERSAL"), "{err}");
     }
 }

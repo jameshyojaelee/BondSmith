@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(bondsmith_ios_static_rdkit)");
+    println!("cargo:rustc-check-cfg=cfg(bondsmith_ios_static_etkdg)");
     println!("cargo:rerun-if-env-changed=BONDSMITH_RDKIT_XCFRAMEWORK");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("ios") {
@@ -40,4 +42,26 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", slice_dir.display());
     println!("cargo:rustc-link-lib=static=chem_rdkit");
     println!("cargo:rustc-link-lib=c++");
+
+    let archive = slice_dir.join("libchem_rdkit.a");
+    if archive.is_file() {
+        println!("cargo:rerun-if-changed={}", archive.display());
+        if let Ok(output) = Command::new("nm").args(["-gU"]).arg(&archive).output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let has_etkdg = stdout.lines().any(|line| {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                parts.len() >= 2
+                    && parts[parts.len() - 2] == "T"
+                    && matches!(
+                        parts[parts.len() - 1],
+                        "_chem_bridge_embed_conformers_json" | "chem_bridge_embed_conformers_json"
+                    )
+            });
+            if has_etkdg {
+                println!("cargo:rustc-cfg=bondsmith_ios_static_etkdg");
+            }
+        }
+    }
 }

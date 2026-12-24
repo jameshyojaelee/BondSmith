@@ -187,6 +187,7 @@ dependencies = [
  "serde_json",
  "spectra-io",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -3883,7 +3884,9 @@ dependencies = [
 name = "spectra-io"
 version = "0.4.0"
 dependencies = [
+ "base64 0.22.1",
  "bondsmith-memfs",
+ "flate2",
  "num-complex",
  "serde",
  "sha2",

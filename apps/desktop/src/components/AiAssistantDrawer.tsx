@@ -37,6 +37,7 @@ import {
   resolveEffectiveModel,
   resolvePickerChoice,
 } from "../data/aiModels";
+import { MarkdownChem } from "./MarkdownChem";
 
 type DrawerTab = "assistant" | "providers" | "mcp";
 
@@ -44,6 +45,12 @@ export interface PendingAiPrompt {
   readonly id: number;
   readonly prompt: string;
   readonly focusProvidersIfUnready?: boolean;
+}
+
+export interface InjectedAiMessage {
+  readonly id: number;
+  readonly content: string;
+  readonly meta?: string;
 }
 
 export interface StructureReviewContext {
@@ -132,6 +139,15 @@ export interface AiAssistantDrawerProps {
   readonly onConsumePendingAiPrompt?: (id: number) => void;
   readonly structureContext?: StructureReviewContext;
   readonly blockingModalOpen?: boolean;
+  // v0.5-v1.0 Rich Chemistry Markdown, Click-to-Jump, CASE Referee & Per-Study History
+  readonly onJumpToAtom?: (atomId: string) => void;
+  readonly onJumpToPpm?: (ppm: number) => void;
+  readonly onJumpToCorrelation?: (correlation: string) => void;
+  readonly onOpenCaseReferee?: () => void;
+  readonly injectedAssistantMessage?: InjectedAiMessage | null;
+  readonly onConsumeInjectedMessage?: (id: number) => void;
+  readonly studyKey?: string;
+  readonly studyResetSeq?: number;
 }
 
 interface ProviderCard {
@@ -175,7 +191,151 @@ const QUICK_ACTIONS: readonly { readonly label: string; readonly prompt: string 
     label: "Review Structure & Warnings",
     prompt: "__REVIEW_STRUCTURE__",
   },
+  {
+    label: "Rank Isomers (CASE)",
+    prompt: "__CASE_REFEREE__",
+  },
 ];
+
+const CASE_FALLBACK_PROMPT =
+  "Run a Computer-Assisted Structure Elucidation (CASE) isomer ranking on the active study: inspect HRMS, 1H/13C NMR, and any 2D correlations (HSQC, HMBC, COSY, NOESY), compare candidate constitutional or stereoisomers, and report a ranked evidence table citing atoms like [C4] and shifts like [δ 7.26].";
+
+const CHAT_STORAGE_PREFIX = "bondsmith:ai-chat:v1:";
+const CHAT_STORAGE_MAX_ENTRIES = 40;
+const CHAT_STORAGE_MAX_CHARS_PER_MSG = 12000;
+const CHAT_STORAGE_MAX_BYTES = 64 * 1024;
+
+interface PersistedChatEntry {
+  readonly id: number;
+  readonly role: "user" | "assistant" | "error";
+  readonly content: string;
+  readonly toolCalls?: readonly AiToolCall[];
+  readonly meta?: string;
+}
+
+function fnv1a64Hex(input: string): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  const bytes = new TextEncoder().encode(input);
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= BigInt(bytes[i]!);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+function chatStorageKey(studyKey?: string): string | null {
+  const clean = studyKey?.trim();
+  if (!clean) return null;
+  return `${CHAT_STORAGE_PREFIX}${fnv1a64Hex(clean)}`;
+}
+
+function loadStudyChatHistory(studyKey?: string): readonly ChatEntry[] {
+  const key = chatStorageKey(studyKey);
+  if (!key || typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw || raw.length > CHAT_STORAGE_MAX_BYTES * 2) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid: ChatEntry[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "object" || item === null) continue;
+      const obj = item as Record<string, unknown>;
+      const role = obj.role;
+      if (role !== "user" && role !== "assistant" && role !== "error") continue;
+      if (typeof obj.content !== "string") continue;
+      const id = typeof obj.id === "number" && Number.isFinite(obj.id) ? obj.id : valid.length + 1;
+      const toolCalls = Array.isArray(obj.toolCalls)
+        ? obj.toolCalls.filter(
+            (tc): tc is AiToolCall =>
+              typeof tc === "object" &&
+              tc !== null &&
+              typeof (tc as Record<string, unknown>).name === "string" &&
+              typeof (tc as Record<string, unknown>).summary === "string" &&
+              typeof (tc as Record<string, unknown>).ok === "boolean",
+          )
+        : undefined;
+      valid.push({
+        id,
+        role,
+        content: obj.content.slice(0, CHAT_STORAGE_MAX_CHARS_PER_MSG),
+        ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
+        ...(typeof obj.meta === "string" ? { meta: obj.meta } : {}),
+      });
+    }
+    return valid.slice(-CHAT_STORAGE_MAX_ENTRIES);
+  } catch {
+    return [];
+  }
+}
+
+function saveStudyChatHistory(studyKey: string | undefined, entries: readonly ChatEntry[]): void {
+  const key = chatStorageKey(studyKey);
+  if (!key || typeof window === "undefined") return;
+  try {
+    // Strip transient streaming state and image attachments; cap count & serialized bytes.
+    const compact: PersistedChatEntry[] = entries
+      .filter((m) => !m.streaming && m.content.trim().length > 0)
+      .slice(-CHAT_STORAGE_MAX_ENTRIES)
+      .map((m) => ({
+        id: m.id,
+        role: m.role,
+        content:
+          m.content.length > CHAT_STORAGE_MAX_CHARS_PER_MSG
+            ? `${m.content.slice(0, CHAT_STORAGE_MAX_CHARS_PER_MSG)}…`
+            : m.content,
+        ...(m.toolCalls && m.toolCalls.length > 0 ? { toolCalls: m.toolCalls } : {}),
+        ...(m.meta ? { meta: m.meta } : {}),
+      }));
+    if (compact.length === 0) {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    let trimmed = compact;
+    let serialized = JSON.stringify(trimmed);
+    while (serialized.length > CHAT_STORAGE_MAX_BYTES && trimmed.length > 1) {
+      trimmed = trimmed.slice(1);
+      serialized = JSON.stringify(trimmed);
+    }
+    if (serialized.length <= CHAT_STORAGE_MAX_BYTES) {
+      window.localStorage.setItem(key, serialized);
+    }
+  } catch {
+    // Ignore storage quota or private browsing restrictions.
+  }
+}
+
+function clearStudyChatHistory(studyKey?: string): void {
+  const key = chatStorageKey(studyKey);
+  if (!key || typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+const BARE_ATOM_CITE_RE =
+  /\[((?:Cl|Br|Si|Se|Na|Li|Mg|Ca|Fe|Cu|Zn|Pd|Pt|[CHNOPSFBI])-?\d+[a-z']?)\](?!\()/g;
+
+/**
+ * Normalizes bare chemistry atom labels like `[C4]` or `[H-5]` (outside fenced/inline code)
+ * into `[atom:C4]` so `MarkdownChem` renders them as clickable canvas-jump pills alongside
+ * `[a_4]`, `[atom:...]`, `[δ 7.26]`, and `[HMBC: ...]`.
+ */
+function preprocessChemCitations(markdown: string): string {
+  if (!markdown || !markdown.includes("[")) return markdown;
+  const parts = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  for (let i = 0; i < parts.length; i += 2) {
+    const seg = parts[i];
+    if (seg) {
+      parts[i] = seg.replace(BARE_ATOM_CITE_RE, "[atom:$1]");
+    }
+  }
+  return parts.join("");
+}
 
 const MCP_CLIENTS: readonly { readonly id: McpClientKind; readonly label: string; readonly installable: boolean }[] = [
   { id: "claude_desktop", label: "Claude Desktop", installable: true },
@@ -321,6 +481,14 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   onConsumePendingAiPrompt,
   structureContext,
   blockingModalOpen = false,
+  onJumpToAtom,
+  onJumpToPpm,
+  onJumpToCorrelation,
+  onOpenCaseReferee,
+  injectedAssistantMessage = null,
+  onConsumeInjectedMessage,
+  studyKey,
+  studyResetSeq = 0,
 }) => {
   const [tab, setTab] = useState<DrawerTab>("assistant");
   const [providers, setProviders] = useState<AiProvidersInfo | null>(null);
@@ -331,7 +499,26 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   const [testingConn, setTestingConn] = useState(false);
 
   const [hub, setHub] = useState<McpHubInfo | null>(null);
-  const [messages, setMessages] = useState<readonly ChatEntry[]>([]);
+  const [chatState, setChatState] = useState<{
+    readonly studyKey: string | undefined;
+    readonly resetSeq: number;
+    readonly entries: readonly ChatEntry[];
+  }>(() => ({
+    studyKey,
+    resetSeq: studyResetSeq,
+    entries: loadStudyChatHistory(studyKey),
+  }));
+  const messages = chatState.entries;
+  const setMessages = useCallback(
+    (updater: readonly ChatEntry[] | ((prev: readonly ChatEntry[]) => readonly ChatEntry[])) => {
+      setChatState((cur) => ({
+        studyKey: cur.studyKey,
+        resetSeq: cur.resetSeq,
+        entries: typeof updater === "function" ? updater(cur.entries) : updater,
+      }));
+    },
+    [],
+  );
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<readonly AiImageAttachment[]>([]);
   const [busy, setBusy] = useState(false);
@@ -349,11 +536,16 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
 
   const busyRef = useRef(false);
   const handledPendingIdRef = useRef<number | null>(null);
+  const handledInjectedIdRef = useRef<number | null>(null);
   const activeReqRef = useRef<{ requestId: string; entryId: number } | null>(null);
   const cancelledReqIdsRef = useRef<Set<string>>(new Set());
   const listenerReadyRef = useRef<Promise<void>>(Promise.resolve());
   const modelDraftTouchedRef = useRef(false);
-  const seqRef = useRef(0);
+  const loadedStudyKeyRef = useRef<string | undefined>(studyKey);
+  const prevResetSeqRef = useRef<number>(studyResetSeq);
+  const seqRef = useRef(
+    chatState.entries.reduce((maxId, entry) => (entry.id > maxId ? entry.id : maxId), 0),
+  );
   const listRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -535,6 +727,55 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
   }, [messages, busy]);
+
+  // Reload per-study persisted chat history when `studyKey` or `studyResetSeq` changes.
+  // - Only migrate the current in-memory transcript & keep an active stream alive when
+  //   `studyResetSeq === prevResetSeqRef.current` (genuine Save / Save As of the SAME open study).
+  // - Whenever `studyResetSeq !== prevResetSeqRef.current` (New, Open, Lab Example, Restore),
+  //   always cancel any active stream immediately, never copy prior messages into the opened
+  //   study's localStorage, and load the opened study's own persisted history.
+  useEffect(() => {
+    const keyChanged = loadedStudyKeyRef.current !== studyKey;
+    const resetChanged = prevResetSeqRef.current !== studyResetSeq;
+    if (!keyChanged && !resetChanged) return;
+
+    loadedStudyKeyRef.current = studyKey;
+    prevResetSeqRef.current = studyResetSeq;
+
+    if (keyChanged && !resetChanged) {
+      setChatState((cur) => {
+        if (studyKey && !cur.entries.some((m) => m.streaming)) {
+          saveStudyChatHistory(studyKey, cur.entries);
+        }
+        return { studyKey, resetSeq: studyResetSeq, entries: cur.entries };
+      });
+      return;
+    }
+
+    if (activeReqRef.current) {
+      const staleReqId = activeReqRef.current.requestId;
+      cancelledReqIdsRef.current.add(staleReqId);
+      activeReqRef.current = null;
+      setActiveRequestId(null);
+      busyRef.current = false;
+      setBusy(false);
+      void aiChatCancel(staleReqId).catch(() => undefined);
+    }
+
+    const loaded = loadStudyChatHistory(studyKey);
+    const maxLoadedId = loaded.reduce((acc, item) => (item.id > acc ? item.id : acc), 0);
+    if (maxLoadedId > seqRef.current) {
+      seqRef.current = maxLoadedId;
+    }
+    setChatState({ studyKey, resetSeq: studyResetSeq, entries: loaded });
+  }, [studyKey, studyResetSeq]);
+
+  // Persist non-streaming chat history ONLY when `chatState` belongs to the active study & reset epoch
+  useEffect(() => {
+    if (!studyKey || chatState.studyKey !== studyKey || chatState.resetSeq !== studyResetSeq) return;
+    if (chatState.entries.some((m) => m.streaming)) return;
+    saveStudyChatHistory(studyKey, chatState.entries);
+  }, [studyKey, studyResetSeq, chatState]);
 
   const selectProvider = useCallback(
     (kind: AiProviderKind) => {
@@ -751,6 +992,8 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         void activeCompoundId;
         await listenerReadyRef.current;
         const res = await aiChatStream(requestId, streamMessages);
+        // Ignore completion if user switched to a different study while streaming.
+        if (activeReqRef.current?.requestId !== requestId) return;
         const wasCancelled = cancelledReqIdsRef.current.has(requestId) || res.cancelled === true;
         const meta = [res.provider_label, res.model].filter(Boolean).join(" · ");
         setMessages((prev) =>
@@ -783,11 +1026,12 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
             };
           }),
         );
-        if (!wasCancelled && res.scene_changed === true) {
+        if (!wasCancelled && res.scene_changed === true && activeReqRef.current?.requestId === requestId) {
           await onSceneChanged();
           onToast("ok", "AI edit applied · Undo with ⌘Z");
         }
       } catch (err) {
+        if (activeReqRef.current?.requestId !== requestId) return;
         const msg = errorText(err);
         const wasCancelled =
           cancelledReqIdsRef.current.has(requestId) || /cancel|abort|stopped/i.test(msg);
@@ -839,7 +1083,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       }
       if (info && !isProviderReady(info) && focusProvidersIfUnready) {
         setConnectBanner(
-          "Connect your own Claude, Codex, Gemini, Ollama, or API key below to ask your AI about these structure warnings — zero BondSmith cloud.",
+          "Connect your own Claude, Codex, Gemini, Ollama, or API key below to ask your AI about these structure warnings (zero BondSmith cloud).",
         );
         setTab("providers");
         return;
@@ -862,6 +1106,28 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       pendingAiPrompt.focusProvidersIfUnready !== false,
     );
   }, [open, pendingAiPrompt, onConsumePendingAiPrompt, dispatchWithProviderCheck]);
+
+  // Append structured local tool reports (e.g., CASE Isomer Referee markdown_summary) into chat
+  useEffect(() => {
+    if (!injectedAssistantMessage) return;
+    if (handledInjectedIdRef.current === injectedAssistantMessage.id) return;
+    handledInjectedIdRef.current = injectedAssistantMessage.id;
+    onConsumeInjectedMessage?.(injectedAssistantMessage.id);
+    const trimmed = injectedAssistantMessage.content.trim();
+    if (!trimmed) return;
+    seqRef.current += 1;
+    const entryId = seqRef.current;
+    setTab("assistant");
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: entryId,
+        role: "assistant",
+        content: trimmed,
+        meta: injectedAssistantMessage.meta ?? "CASE Referee",
+      },
+    ]);
+  }, [injectedAssistantMessage, onConsumeInjectedMessage]);
 
   const handlePasteImage = async (e: React.ClipboardEvent<HTMLTextAreaElement>): Promise<void> => {
     const items = e.clipboardData?.items;
@@ -1014,7 +1280,10 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 type="button"
                 className="ai-link-btn"
                 disabled={busy}
-                onClick={() => setMessages([])}
+                onClick={() => {
+                  setMessages([]);
+                  clearStudyChatHistory(studyKey);
+                }}
                 title="Clear chat history"
               >
                 Clear
@@ -1054,23 +1323,30 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
           <div className="ai-quick-actions">
             {QUICK_ACTIONS.map((q) => {
               const isReview = q.prompt === "__REVIEW_STRUCTURE__";
+              const isCase = q.prompt === "__CASE_REFEREE__";
               const resolvedPrompt = isReview
                 ? structureContext
                   ? buildStructureReviewPrompt(structureContext)
                   : "Run validate_structure and analyze_molecule on the active compound, explain any valence or stereochemistry warnings, and recommend or apply verified fixes."
-                : q.prompt;
+                : isCase
+                  ? CASE_FALLBACK_PROMPT
+                  : q.prompt;
               return (
                 <button
                   key={q.label}
                   type="button"
                   className="ai-chip"
-                  disabled={busy}
-                  onClick={() =>
-                    isReview
-                      ? void dispatchWithProviderCheck(resolvedPrompt, true)
-                      : void send(resolvedPrompt, { includeAttachments: false })
-                  }
-                  title={resolvedPrompt}
+                  disabled={!isCase && busy}
+                  onClick={() => {
+                    if (isCase && onOpenCaseReferee) {
+                      onOpenCaseReferee();
+                    } else if (isReview) {
+                      void dispatchWithProviderCheck(resolvedPrompt, true);
+                    } else {
+                      void send(resolvedPrompt, { includeAttachments: false });
+                    }
+                  }}
+                  title={isCase && onOpenCaseReferee ? "Open CASE Isomer Referee" : resolvedPrompt}
                 >
                   {q.label}
                 </button>
@@ -1099,10 +1375,30 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                     ))}
                   </div>
                 )}
-                <div className="ai-msg-body">
-                  {m.content || (m.streaming ? "Thinking…" : "")}
-                  {m.streaming && <span className="ai-stream-cursor" aria-hidden="true" />}
-                </div>
+                {m.role === "assistant" ? (
+                  <div className="ai-msg-body" style={{ whiteSpace: "normal" }}>
+                    {m.content ? (
+                      <MarkdownChem
+                        compact
+                        content={preprocessChemCitations(m.content)}
+                        onFocusAtom={onJumpToAtom}
+                        onFocusPpm={onJumpToPpm}
+                        onFocusCorrelation={onJumpToCorrelation}
+                        onCopyCode={(_code, lang) =>
+                          onToast("ok", lang ? `Copied ${lang} block` : "Copied code block")
+                        }
+                      />
+                    ) : m.streaming ? (
+                      "Thinking…"
+                    ) : null}
+                    {m.streaming && <span className="ai-stream-cursor" aria-hidden="true" />}
+                  </div>
+                ) : (
+                  <div className="ai-msg-body">
+                    {m.content || (m.streaming ? "Thinking…" : "")}
+                    {m.streaming && <span className="ai-stream-cursor" aria-hidden="true" />}
+                  </div>
+                )}
                 {m.runningTools && m.runningTools.length > 0 && (
                   <div className="ai-tool-pills">
                     {m.runningTools.map((rt, i) => (

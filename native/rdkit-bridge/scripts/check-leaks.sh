@@ -11,7 +11,7 @@ lib="${1:?usage: check-leaks.sh <library>}"
 [[ -f "$lib" ]] || { echo "error: $lib not found" >&2; exit 2; }
 fail=0
 bad() { echo "LEAK: $*" >&2; fail=1; }
-expected_exports=9
+expected_exports=10
 
 case "$(uname -s)" in
   Darwin)

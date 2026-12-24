@@ -10,6 +10,7 @@ CHEM_BRIDGE_1 {
     chem_bridge_clean_2d_molblock;
     chem_bridge_mol_properties_from_molblock;
     chem_bridge_smiles_coords_f32;
+    chem_bridge_embed_conformers_json;
   local:
     *;
 };

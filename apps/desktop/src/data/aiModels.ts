@@ -16,25 +16,25 @@ const PINNED_CLAUDE_MODELS: readonly AiModelPreset[] = [
     value: "claude-sonnet-5-5",
     label: "Claude Sonnet 5.5",
     badge: "Recommended",
-    subtitle: "Pinned 5.5 — fast & reliable for chemistry & NMR",
+    subtitle: "Pinned 5.5: fast & reliable for chemistry & NMR",
   },
   {
     value: "claude-opus-5-5",
     label: "Claude Opus 5.5",
     badge: "5.5 Flagship",
-    subtitle: "Pinned 5.5 — deep synthesis without 5.6 science warnings",
+    subtitle: "Pinned 5.5: deep synthesis without 5.6 science warnings",
   },
   {
     value: "claude-haiku-5-5",
     label: "Claude Haiku 5.5",
     badge: "5.5 Fast",
-    subtitle: "Pinned 5.5 — quick structure & annotation edits",
+    subtitle: "Pinned 5.5: quick structure & annotation edits",
   },
   {
     value: "claude-fable-5-2",
     label: "Claude Fable 5.2",
     badge: "5.2",
-    subtitle: "Pinned 5.2 — creative schematic & visual synthesis",
+    subtitle: "Pinned 5.2: creative schematic & visual synthesis",
   },
   {
     value: "claude-mythos-5-2[1m]",
@@ -272,7 +272,7 @@ export function getDefaultModelForProvider(kind: AiProviderKind): string {
 }
 
 export function formatModelOptionLabel(option: AiModelPreset): string {
-  return option.badge ? `${option.label} — ${option.badge}` : option.label;
+  return option.badge ? `${option.label} - ${option.badge}` : option.label;
 }
 
 /**

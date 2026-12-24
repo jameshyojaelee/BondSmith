@@ -123,10 +123,11 @@ impl StudioPaths {
             let canonical_vault_root = canonicalize_best_effort(&self.vault_root())?;
             let candidate = self.vault_root().join(rel);
             let canonical = canonicalize_best_effort(&candidate)?;
-            if !canonical.starts_with(&canonical_vault_root) {
+            if !canonical.starts_with(&canonical_vault_root) || canonical == canonical_vault_root {
                 return Err(PATH_TRAVERSAL_ERR.to_owned());
             }
             reject_hidden_osi_under(&canonical, &canonical_vault_root)?;
+            reject_colon_in_non_prefix_components(&canonical)?;
             return Ok(canonical);
         }
 
@@ -137,9 +138,10 @@ impl StudioPaths {
 
         let path = Path::new(raw);
         reject_unsafe_path_prefixes_or_roots(path)?;
+        reject_colon_in_non_prefix_components(path)?;
 
-        // 2. Absolute path -> ONLY allowed if already inside `canonical_vault_root` (excluding
-        //    `.osi/`) OR matching an explicit host-registered `picker_grants` canonical entry.
+        // 2. Absolute path -> ONLY allowed if strictly inside `canonical_vault_root` (excluding
+        //    the vault root itself and `.osi/`) OR matching an explicit host-registered grant.
         if path.is_absolute() {
             if path
                 .components()
@@ -149,6 +151,10 @@ impl StudioPaths {
             }
             let canonical_vault_root = canonicalize_best_effort(&self.vault_root())?;
             let canonical = canonicalize_best_effort(path)?;
+            reject_colon_in_non_prefix_components(&canonical)?;
+            if canonical == canonical_vault_root {
+                return Err(PATH_TRAVERSAL_ERR.to_owned());
+            }
             if canonical.starts_with(&canonical_vault_root) {
                 reject_hidden_osi_under(&canonical, &canonical_vault_root)?;
                 return Ok(canonical);
@@ -169,23 +175,40 @@ impl StudioPaths {
         let canonical = canonicalize_best_effort(&candidate)?;
         if !canonical.starts_with(&canonical_chemistry)
             || !canonical.starts_with(&canonical_vault_root)
+            || canonical == canonical_vault_root
+            || canonical == canonical_chemistry
         {
             return Err(PATH_TRAVERSAL_ERR.to_owned());
         }
         reject_hidden_osi_under(&canonical, &canonical_vault_root)?;
+        reject_colon_in_non_prefix_components(&canonical)?;
         Ok(canonical)
+    }
+
+    /// Returns the canonicalized `(vault_root, chemistry_dir)` directories for defense-in-depth
+    /// checks on destructive operations like `document_save`.
+    pub(crate) fn canonical_vault_dirs(&self) -> Result<(PathBuf, PathBuf), String> {
+        Ok((
+            canonicalize_best_effort(&self.vault_root())?,
+            canonicalize_best_effort(&self.vault)?,
+        ))
     }
 }
 
 /// Returns `true` when a path segment resolves to the hidden `.osi` metadata directory,
-/// including Windows NTFS trailing dots/spaces (e.g. `.osi.`, `.osi `).
+/// including Windows NTFS trailing dots/spaces (e.g. `.osi.`, `.osi `) and NTFS Alternate
+/// Data Stream syntax (e.g. `.osi::$INDEX_ALLOCATION`).
 fn is_hidden_osi_segment(seg: &str) -> bool {
-    seg.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".osi")
+    seg.split(':')
+        .next()
+        .unwrap_or(seg)
+        .trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(".osi")
 }
 
 /// Rejects Windows UNC/DeviceNS prefixes and non-absolute paths carrying a drive prefix or
 /// root directory (`C:foo`, `\foo`) before any filesystem metadata or canonicalize call.
-fn reject_unsafe_path_prefixes_or_roots(path: &Path) -> Result<(), String> {
+pub(crate) fn reject_unsafe_path_prefixes_or_roots(path: &Path) -> Result<(), String> {
     let is_abs = path.is_absolute();
     for comp in path.components() {
         match comp {
@@ -206,8 +229,26 @@ fn reject_unsafe_path_prefixes_or_roots(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects `:` inside any non-prefix path component (such as Windows NTFS Alternate Data Stream
+/// targets `precious.chemz:evil.svg` or `.osi::$INDEX_ALLOCATION`), while still allowing
+/// legitimate Windows drive prefixes (`Component::Prefix`).
+pub(crate) fn reject_colon_in_non_prefix_components(path: &Path) -> Result<(), String> {
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if s.contains(':') {
+                return Err(format!(
+                    "PATH_TRAVERSAL: disallowed `:` in path component `{s}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a relative path segment string for `vault://` URIs and plain relative document paths:
-/// rejects empty strings, leading/trailing/empty slashes, backslashes, `.` / `..`, and `.osi`.
+/// rejects empty strings, leading/trailing/empty slashes, backslashes, `.` / `..`, `:` (NTFS ADS),
+/// and `.osi`.
 fn validate_vault_relative_str(rel: &str) -> Result<(), String> {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
         return Err(format!("PATH_TRAVERSAL: invalid relative path `{rel}`"));
@@ -219,6 +260,11 @@ fn validate_vault_relative_str(rel: &str) -> Result<(), String> {
         if is_hidden_osi_segment(seg) {
             return Err("PATH_TRAVERSAL: hidden .osi paths are not accessible".to_owned());
         }
+        if seg.contains(':') {
+            return Err(format!(
+                "PATH_TRAVERSAL: disallowed `:` in path component `{seg}`"
+            ));
+        }
     }
     let path = Path::new(rel);
     if path.components().next().is_none()
@@ -226,11 +272,12 @@ fn validate_vault_relative_str(rel: &str) -> Result<(), String> {
     {
         return Err(format!("PATH_TRAVERSAL: invalid relative path `{rel}`"));
     }
+    reject_colon_in_non_prefix_components(path)?;
     Ok(())
 }
 
 /// Rejects any canonical path inside `canonical_vault_root` that traverses a hidden `.osi` segment.
-fn reject_hidden_osi_under(
+pub(crate) fn reject_hidden_osi_under(
     canonical_target: &Path,
     canonical_vault_root: &Path,
 ) -> Result<(), String> {
@@ -315,6 +362,34 @@ pub fn resolve_system_symlink(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Validates and canonicalizes an absolute grant path before storing it in a grant set.
+fn validate_and_canonicalize_grant_path(path: &Path, label: &str) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{label} grant path is empty"));
+    }
+    if let Some(s) = path.to_str()
+        && s.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{label} grant path contains disallowed control characters"
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(format!("{label} grant path must be absolute"));
+    }
+    reject_unsafe_path_prefixes_or_roots(path)?;
+    reject_colon_in_non_prefix_components(path)?;
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(PATH_TRAVERSAL_ERR.to_owned());
+    }
+    let canonical = canonicalize_best_effort(path)?;
+    reject_colon_in_non_prefix_components(&canonical)?;
+    Ok(canonical)
+}
+
 /// State shared by every `plugin:bondsmith|*` command.
 #[derive(Debug)]
 pub struct BondSmithState {
@@ -326,6 +401,10 @@ pub struct BondSmithState {
     /// Host-granted canonical paths outside the OSI Vault (registered only by trusted host Rust
     /// code via [`Self::grant_picker_path`], never exposed as an arbitrary webview IPC command).
     pub picker_grants: Mutex<HashSet<PathBuf>>,
+    /// Active Bruker 1D experiment directories discovered by `spectra_import_path` (extracted
+    /// `.zip` temp dirs or child experiment folders of a host-picked parent), authorizing
+    /// `open_bruker_1d` without granting general file read/write access to other commands.
+    pub bruker_experiment_grants: Mutex<HashSet<PathBuf>>,
 }
 
 impl BondSmithState {
@@ -337,31 +416,14 @@ impl BondSmithState {
             ai_cancel_tokens: CancelTokens::default(),
             paths,
             picker_grants: Mutex::new(HashSet::new()),
+            bruker_experiment_grants: Mutex::new(HashSet::new()),
         }
     }
 
     /// Host-only method registering a user-picked path outside the OSI Vault so subsequent
     /// webview commands may read or write that exact canonical location.
     pub fn grant_picker_path(&self, path: &Path) -> Result<PathBuf, String> {
-        if path.as_os_str().is_empty() {
-            return Err("picker grant path is empty".to_owned());
-        }
-        if let Some(s) = path.to_str()
-            && s.chars().any(char::is_control)
-        {
-            return Err("picker grant path contains disallowed control characters".to_owned());
-        }
-        if !path.is_absolute() {
-            return Err("picker grant path must be absolute".to_owned());
-        }
-        reject_unsafe_path_prefixes_or_roots(path)?;
-        if path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err(PATH_TRAVERSAL_ERR.to_owned());
-        }
-        let canonical = canonicalize_best_effort(path)?;
+        let canonical = validate_and_canonicalize_grant_path(path, "picker")?;
         let mut grants = self
             .picker_grants
             .lock()
@@ -370,12 +432,58 @@ impl BondSmithState {
         Ok(canonical)
     }
 
+    /// Registers a Bruker 1D experiment directory discovered by `spectra_import_path` (for
+    /// example inside an extracted `.zip` temp dir or a picked multi-experiment parent folder)
+    /// so subsequent `open_bruker_1d` experiment switches succeed cleanly.
+    pub(crate) fn grant_bruker_experiment_path(&self, path: &Path) -> Result<PathBuf, String> {
+        let canonical = validate_and_canonicalize_grant_path(path, "Bruker experiment")?;
+        let meta = fs::symlink_metadata(&canonical).map_err(|e| {
+            format!(
+                "cannot inspect Bruker experiment directory `{}`: {e}",
+                canonical.display()
+            )
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "Bruker experiment grant `{}` is not a directory",
+                canonical.display()
+            ));
+        }
+        let mut grants = self
+            .bruker_experiment_grants
+            .lock()
+            .map_err(|_| "Bruker experiment grants lock poisoned".to_owned())?;
+        grants.retain(|p| p.exists());
+        grants.insert(canonical.clone());
+        Ok(canonical)
+    }
+
+    /// Clears all tracked Bruker experiment grants (called on exit alongside temp-dir cleanup).
+    pub fn clear_bruker_experiment_grants(&self) {
+        if let Ok(mut grants) = self.bruker_experiment_grants.lock() {
+            grants.clear();
+        }
+    }
+
     /// Resolves a webview-supplied document path against the OSI Vault and host picker grants.
     pub fn resolve_document_path(&self, raw: &str) -> Result<PathBuf, String> {
         let grants = self
             .picker_grants
             .lock()
             .map_err(|_| "picker grants lock poisoned".to_owned())?;
+        self.paths.resolve_document(raw, Some(&grants))
+    }
+
+    /// Resolves a Bruker 1D experiment folder path against the OSI Vault, host picker grants,
+    /// and experiment directories discovered by `spectra_import_path`.
+    pub fn resolve_bruker_experiment_path(&self, raw: &str) -> Result<PathBuf, String> {
+        if let Ok(path) = self.resolve_document_path(raw) {
+            return Ok(path);
+        }
+        let grants = self
+            .bruker_experiment_grants
+            .lock()
+            .map_err(|_| "Bruker experiment grants lock poisoned".to_owned())?;
         self.paths.resolve_document(raw, Some(&grants))
     }
 

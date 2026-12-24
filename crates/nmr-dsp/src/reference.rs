@@ -243,16 +243,56 @@ pub const IUPAC_XI_19F: f64 = 94.094_011;
 pub const IUPAC_XI_31P: f64 = 40.480_742;
 /// `15N` liquid `NH3` `Xi` ratio (%).
 pub const IUPAC_XI_15N: f64 = 10.132_912;
+/// `11B` `BF3·OEt2` (15% in `CDCl3`) `Xi` ratio (%).
+pub const IUPAC_XI_11B: f64 = 32.083_974;
+/// `29Si` `TMS` `Xi` ratio (%).
+pub const IUPAC_XI_29SI: f64 = 19.867_187;
+/// `2H` `TMS-d12` `Xi` ratio (%).
+pub const IUPAC_XI_2H: f64 = 15.350_609;
+/// `7Li` `LiCl` (9.7 mol/kg in `D2O`) `Xi` ratio (%).
+pub const IUPAC_XI_7LI: f64 = 38.863_797;
 
-/// Look up the IUPAC `Xi` ratio (%) for a nucleus string (`"1H"`, `"13C"`, `"19F"`, `"31P"`, `"15N"`).
+fn normalize_nucleus_token(nucleus: &str) -> String {
+    let ascii: String = nucleus
+        .chars()
+        .map(|c| match c {
+            '⁰' => '0',
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            '⁴' => '4',
+            '⁵' => '5',
+            '⁶' => '6',
+            '⁷' => '7',
+            '⁸' => '8',
+            '⁹' => '9',
+            other => other,
+        })
+        .collect();
+    let trimmed = ascii.trim().trim_matches(['<', '>']);
+    trimmed
+        .split('{')
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_uppercase()
+}
+
+/// Look up the IUPAC `Xi` ratio (%) for a nucleus string
+/// (`"1H"`, `"2H"`, `"7Li"`, `"11B"`, `"13C"`, `"15N"`, `"19F"`, `"29Si"`, `"31P"`).
 #[must_use]
 pub fn iupac_xi_ratio(nucleus: &str) -> Option<f64> {
-    match nucleus.trim().trim_matches(['<', '>']).to_ascii_uppercase().as_str() {
+    let base = normalize_nucleus_token(nucleus);
+    match base.as_str() {
         "1H" | "H1" => Some(IUPAC_XI_1H),
+        "2H" | "H2" | "D" => Some(IUPAC_XI_2H),
+        "7LI" | "LI7" => Some(IUPAC_XI_7LI),
+        "11B" | "B11" => Some(IUPAC_XI_11B),
         "13C" | "C13" => Some(IUPAC_XI_13C),
-        "19F" | "F19" => Some(IUPAC_XI_19F),
-        "31P" | "P31" => Some(IUPAC_XI_31P),
         "15N" | "N15" => Some(IUPAC_XI_15N),
+        "19F" | "F19" => Some(IUPAC_XI_19F),
+        "29SI" | "SI29" => Some(IUPAC_XI_29SI),
+        "31P" | "P31" => Some(IUPAC_XI_31P),
         _ => None,
     }
 }
@@ -261,8 +301,12 @@ pub fn iupac_xi_ratio(nucleus: &str) -> Option<f64> {
 /// via the unified IUPAC `Xi` scale: `sf_x = sf_1h * (Xi_x / 100.0)`.
 #[must_use]
 pub fn propagate_iupac_xi_sf(sf_1h_mhz: f64, target_nucleus: &str) -> Option<f64> {
+    if !(sf_1h_mhz.is_finite() && sf_1h_mhz > 0.0) {
+        return None;
+    }
     let xi = iupac_xi_ratio(target_nucleus)?;
-    Some(sf_1h_mhz * (xi / 100.0))
+    let out = sf_1h_mhz * (xi / 100.0);
+    out.is_finite().then_some(out)
 }
 
 /// Temperature-corrected `D2O` HOD chemical shift (Gottlieb/Wishart):
@@ -276,7 +320,7 @@ pub fn d2o_hod_ppm(temp_k: f64) -> f64 {
 /// Parse common Bruker (`edlock`) / Varian / IUPAC solvent names into [`Solvent`].
 ///
 /// Strips common suffixes (`+tms`, `_salt`, `+salt`, `_tms`, `+dss`, `+tsp`, `-d<n>`) and
-/// recognizes standard TopSpin deuterated formula aliases (`C5D5N`, `C7D8`, `C4D8O`, `C3D6O`,
+/// recognizes standard deuterated formula aliases (`C5D5N`, `C7D8`, `C4D8O`, `C3D6O`,
 /// `CD3SOCD3`, `D2O+H2O`, `MeOD-d4`, `Tol-d8`, `Pyr-d5`, etc.).
 #[must_use]
 pub fn parse_solvent(raw: &str) -> Option<Solvent> {
@@ -353,11 +397,17 @@ fn parabolic_peak_index(spec: &[f64], idx: usize) -> f64 {
     let y0 = spec[idx - 1];
     let y1 = spec[idx];
     let y2 = spec[idx + 1];
+    if !(y0.is_finite() && y1.is_finite() && y2.is_finite()) {
+        return idx as f64;
+    }
     let denom = y0 - 2.0 * y1 + y2;
-    if denom.abs() < 1e-30 {
+    if !denom.is_finite() || denom.abs() < 1e-30 {
         return idx as f64;
     }
     let delta = 0.5 * (y0 - y2) / denom;
+    if !delta.is_finite() {
+        return idx as f64;
+    }
     idx as f64 + delta.clamp(-0.5, 0.5)
 }
 
@@ -371,20 +421,24 @@ fn score_deuterium_multiplet(
 ) -> (f64, bool) {
     let n = spec.len();
     let center_h = spec[c];
-    if center_h <= 0.0 {
+    if !(center_h.is_finite() && center_h > 0.0) {
         return (0.0, false);
     }
 
     let sample_peak = |offset_bins: f64| -> f64 {
         let pos = c as f64 + offset_bins;
-        if pos < 1.0 || pos >= (n - 1) as f64 {
+        if !pos.is_finite() || pos < 1.0 || pos >= (n - 1) as f64 {
             return 0.0;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let base = pos.round() as usize;
         let lo = base.saturating_sub(2);
         let hi = (base + 2).min(n - 1);
-        spec[lo..=hi].iter().copied().fold(0.0_f64, f64::max)
+        spec[lo..=hi]
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, f64::max)
     };
 
     match mult {
@@ -404,7 +458,7 @@ fn score_deuterium_multiplet(
         }
         SolventMultiplet::DeuteriumQuintet => {
             if j_bins < 1.5 {
-                // Unresolved quintet collapses into a sharp singlet — still valid!
+                // Unresolved quintet collapses into a sharp singlet; still valid!
                 return (0.85, false);
             }
             // Expect 1:2:3:2:1 -> +/-1J ~ 2/3, +/-2J ~ 1/3
@@ -487,12 +541,15 @@ pub fn auto_reference_solvent_with_window(
     }
     let solvent = parse_solvent(solvent_name)?;
     let entry = solvent_entry(solvent);
-    let nuc = nucleus.trim().trim_matches(['<', '>']).to_ascii_uppercase();
+    let nuc = normalize_nucleus_token(nucleus);
 
     let (target_ppm, mult, j_hz, default_search_half_ppm) = match nuc.as_str() {
         "1H" | "H1" => {
             let target = if solvent == Solvent::D2O {
-                d2o_hod_ppm(temp_k.unwrap_or(298.15))
+                let t = temp_k
+                    .filter(|t| t.is_finite() && (250.0..=400.0).contains(t))
+                    .unwrap_or(298.15);
+                d2o_hod_ppm(t)
             } else {
                 entry.h1_ppm
             };
@@ -504,6 +561,9 @@ pub fn auto_reference_solvent_with_window(
         }
         _ => return None,
     };
+    if !target_ppm.is_finite() {
+        return None;
+    }
 
     let search_half_ppm = match search_half_ppm_override {
         Some(w) if w.is_finite() && w > 0.0 => w,
@@ -578,6 +638,9 @@ pub fn auto_reference_solvent_with_window(
     let mut candidates: Vec<(usize, f64)> = Vec::new();
     for k in k_start..=k_end {
         let v = spec[k];
+        if !(v.is_finite() && spec[k - 1].is_finite() && spec[k + 1].is_finite()) {
+            continue;
+        }
         if v >= min_height && v >= spec[k - 1] && v > spec[k + 1] {
             if !is_structured_multiplet && sigma > 0.0 {
                 scratch.clear();
@@ -632,6 +695,9 @@ pub fn auto_reference_solvent_with_window(
             let log_amp = amp_norm.max(1.0e-6).log10();
             1.5 * pat_score + near_bonus + 0.5 * log_amp - 0.5 * dist_frac
         };
+        if !total.is_finite() {
+            continue;
+        }
         if best.is_none_or(|b| total > b.0) {
             best = Some((total, k, pat_score, verified));
         }
@@ -646,6 +712,9 @@ pub fn auto_reference_solvent_with_window(
     let sub_k = parabolic_peak_index(spec, best_k);
     let observed_ppm = ppm_of(sub_k);
     let delta_ppm = target_ppm - observed_ppm;
+    if !(target_ppm.is_finite() && observed_ppm.is_finite() && delta_ppm.is_finite()) {
+        return None;
+    }
 
     // When calibrated `procs` metadata supplied a tight search window, prefer leaving the
     // axis unshifted over locking a singlet onto a nearby analyte peak > 0.02 ppm away.
@@ -681,6 +750,24 @@ mod tests {
         assert!((sf_19f - 470.592_377_214_3).abs() < 1e-9);
         assert!((sf_31p - 202.456_334_964_6).abs() < 1e-9);
         assert!((sf_15n - 50.677_732_785_6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn iupac_xi_extended_nuclei_11b_29si_2h_7li_match_iupac_2001() {
+        assert_eq!(iupac_xi_ratio("11B"), Some(IUPAC_XI_11B));
+        assert_eq!(iupac_xi_ratio("B11"), Some(IUPAC_XI_11B));
+        assert_eq!(iupac_xi_ratio("29Si"), Some(IUPAC_XI_29SI));
+        assert_eq!(iupac_xi_ratio("Si29"), Some(IUPAC_XI_29SI));
+        assert_eq!(iupac_xi_ratio("2H"), Some(IUPAC_XI_2H));
+        assert_eq!(iupac_xi_ratio("H2"), Some(IUPAC_XI_2H));
+        assert_eq!(iupac_xi_ratio("7Li"), Some(IUPAC_XI_7LI));
+        assert_eq!(iupac_xi_ratio("Li7"), Some(IUPAC_XI_7LI));
+
+        let sf_1h = 500.0;
+        assert!((propagate_iupac_xi_sf(sf_1h, "11B").unwrap() - 160.419_870).abs() < 1e-9);
+        assert!((propagate_iupac_xi_sf(sf_1h, "29Si").unwrap() - 99.335_935).abs() < 1e-9);
+        assert!((propagate_iupac_xi_sf(sf_1h, "2H").unwrap() - 76.753_045).abs() < 1e-9);
+        assert!((propagate_iupac_xi_sf(sf_1h, "7Li").unwrap() - 194.318_985).abs() < 1e-9);
     }
 
     #[test]

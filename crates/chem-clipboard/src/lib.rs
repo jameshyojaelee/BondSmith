@@ -10,6 +10,7 @@
 //! on vector copy (`⌘C` / `⇧⌥⌘C`); plain-text SMILES is exposed exclusively via [`copy_smiles_text`] (`⌥⌘C`).
 //! CDX/CDXML clipboard UTIs are deliberately omitted in `v0.1` (deferred to `v1.0` alongside `cdx-rs`).
 
+pub mod emf;
 pub mod emf_comment;
 pub mod ios;
 pub mod types;
@@ -103,6 +104,17 @@ pub fn read_smart_paste() -> Result<ClipboardReadResult, ClipboardError> {
         Err(ClipboardError::PlatformUnavailable(
             "unsupported operating system".to_owned(),
         ))
+    }
+}
+
+/// Materializes any pending OS delayed-rendered clipboard promises before process exit.
+///
+/// On Windows this synchronously dispatches `WM_RENDERALLFORMATS` to the hidden clipboard owner
+/// window; on other platforms it is a no-op.
+pub fn flush_clipboard() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::flush_delayed_formats();
     }
 }
 

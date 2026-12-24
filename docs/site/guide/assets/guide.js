@@ -1,5 +1,5 @@
 /* ============================================================================
-   BondSmith Guide Book — Offline Interactive Client Script
+   BondSmith Guide Book - Offline Interactive Client Script
    Zero external dependencies · works over https://, http://, file://, & Tauri.
    Features: Theme toggle, instant live search + <mark> highlighting, sticky
    scroll-spy + right outline, mobile drawer, 1-click copy, and Full PDF /

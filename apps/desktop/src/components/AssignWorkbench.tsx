@@ -700,7 +700,7 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
               className={`assign-h-badge mono ${hBadgeTone}`}
               title={
                 hasDummyR
-                  ? "Formula contains generic R group — total H check skipped"
+                  ? "Formula contains generic R group - total H check skipped"
                   : exchangeableShortfall
                     ? "Small integral shortfall in D₂O is consistent with exchangeable O–H / N–H protons"
                     : "Sum of integrated 1H multiplets compared to molecular formula H count"

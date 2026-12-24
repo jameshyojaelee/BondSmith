@@ -15,6 +15,9 @@ pub const EMR_EOF_RECORD_TYPE: u32 = 0x0000_000E;
 pub const EMF_GDICOMMENT_MAGIC: [u8; 4] = *b"BFHS";
 /// Format version byte for the `BFHS` `GDICOMMENT` payload envelope.
 pub const EMF_GDICOMMENT_VERSION: u32 = 1;
+/// Largest `scene_json` length whose DWORD-padded `EMR_COMMENT` record (`12 + 12 + len + <=3`)
+/// fits inside a 32-bit `[MS-EMF]` record size without wrapping.
+pub(crate) const MAX_EMR_COMMENT_SCENE_BYTES: usize = (u32::MAX as usize) - 27;
 
 /// Encodes a `scene_json` payload into a raw `GDICOMMENT` data block (`BFHS` + version + len + bytes)
 /// suitable for passing to Win32 `GdiComment(hdc, len, ptr)`.
@@ -68,18 +71,24 @@ pub fn encode_emr_comment_record(scene_json: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn extract_scene_from_emf_bytes(emf: &[u8]) -> Option<Vec<u8>> {
     let mut offset = 0usize;
-    while offset + 8 <= emf.len() {
+    while let Some(hdr_end) = offset.checked_add(8) {
+        if hdr_end > emf.len() {
+            break;
+        }
         let rec_type = u32::from_le_bytes(emf[offset..offset + 4].try_into().ok()?);
-        let rec_size = u32::from_le_bytes(emf[offset + 4..offset + 8].try_into().ok()?) as usize;
-        if rec_size < 8 || !rec_size.is_multiple_of(4) || offset + rec_size > emf.len() {
+        let rec_size = u32::from_le_bytes(emf[offset + 4..hdr_end].try_into().ok()?) as usize;
+        let rec_end = offset.checked_add(rec_size)?;
+        if rec_size < 8 || !rec_size.is_multiple_of(4) || rec_end > emf.len() {
             return None;
         }
 
         if rec_type == EMR_COMMENT_RECORD_TYPE && rec_size >= 12 {
             let data_size =
                 u32::from_le_bytes(emf[offset + 8..offset + 12].try_into().ok()?) as usize;
-            if 12 + data_size <= rec_size {
-                let data = &emf[offset + 12..offset + 12 + data_size];
+            if let Some(payload_end) = 12usize.checked_add(data_size)
+                && payload_end <= rec_size
+            {
+                let data = &emf[offset + 12..offset + payload_end];
                 if let Some(scene) = decode_gdicomment_payload(data) {
                     return Some(scene);
                 }
@@ -89,7 +98,7 @@ pub fn extract_scene_from_emf_bytes(emf: &[u8]) -> Option<Vec<u8>> {
         if rec_type == EMR_EOF_RECORD_TYPE {
             break;
         }
-        offset += rec_size;
+        offset = rec_end;
     }
     None
 }
@@ -100,7 +109,7 @@ pub fn extract_scene_from_emf_bytes(emf: &[u8]) -> Option<Vec<u8>> {
 /// Returns `None` if `emf` does not start with a valid `EMR_HEADER` (>= 88 bytes) or lacks `EMR_EOF`.
 #[must_use]
 pub fn inject_scene_comment_into_emf(emf: &[u8], scene_json: &[u8]) -> Option<Vec<u8>> {
-    if emf.len() < 88 {
+    if emf.len() < 88 || scene_json.len() > MAX_EMR_COMMENT_SCENE_BYTES {
         return None;
     }
     let hdr_type = u32::from_le_bytes(emf[0..4].try_into().ok()?);
@@ -112,22 +121,27 @@ pub fn inject_scene_comment_into_emf(emf: &[u8], scene_json: &[u8]) -> Option<Ve
     // Locate EMR_EOF record boundary.
     let mut offset = 0usize;
     let mut eof_offset = None;
-    while offset + 8 <= emf.len() {
+    while let Some(hdr_end) = offset.checked_add(8) {
+        if hdr_end > emf.len() {
+            break;
+        }
         let rec_type = u32::from_le_bytes(emf[offset..offset + 4].try_into().ok()?);
-        let rec_size = u32::from_le_bytes(emf[offset + 4..offset + 8].try_into().ok()?) as usize;
-        if rec_size < 8 || !rec_size.is_multiple_of(4) || offset + rec_size > emf.len() {
+        let rec_size = u32::from_le_bytes(emf[offset + 4..hdr_end].try_into().ok()?) as usize;
+        let rec_end = offset.checked_add(rec_size)?;
+        if rec_size < 8 || !rec_size.is_multiple_of(4) || rec_end > emf.len() {
             return None;
         }
         if rec_type == EMR_EOF_RECORD_TYPE {
             eof_offset = Some(offset);
             break;
         }
-        offset += rec_size;
+        offset = rec_end;
     }
     let eof_pos = eof_offset?;
 
     let comment = encode_emr_comment_record(scene_json);
-    let mut out = Vec::with_capacity(emf.len() + comment.len());
+    let comment_len_u32 = u32::try_from(comment.len()).ok()?;
+    let mut out = Vec::with_capacity(emf.len().checked_add(comment.len())?);
     out.extend_from_slice(&emf[..eof_pos]);
     out.extend_from_slice(&comment);
     out.extend_from_slice(&emf[eof_pos..]);
@@ -135,7 +149,7 @@ pub fn inject_scene_comment_into_emf(emf: &[u8], scene_json: &[u8]) -> Option<Ve
     // Update EMR_HEADER nBytes (offset 48) and nRecords (offset 52).
     let old_n_bytes = u32::from_le_bytes(out[48..52].try_into().ok()?);
     let old_n_records = u32::from_le_bytes(out[52..56].try_into().ok()?);
-    let new_n_bytes = old_n_bytes.checked_add(comment.len() as u32)?;
+    let new_n_bytes = old_n_bytes.checked_add(comment_len_u32)?;
     let new_n_records = old_n_records.checked_add(1)?;
     out[48..52].copy_from_slice(&new_n_bytes.to_le_bytes());
     out[52..56].copy_from_slice(&new_n_records.to_le_bytes());

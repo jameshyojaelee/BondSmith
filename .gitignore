@@ -19,6 +19,7 @@ __pycache__/
 # Native RDKit C++ superbuild artifacts
 native/rdkit-bridge/build/
 native/rdkit-bridge/deps/
+native/rdkit-bridge/.deps-cache/
 
 # Generated exports
 exports/
@@ -36,3 +37,4 @@ Thumbs.db
 .env.local
 *.log
 apps/desktop/dist-ios/
+apps/desktop/src/wasm/
