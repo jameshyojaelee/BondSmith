@@ -8,7 +8,8 @@
 (function () {
   'use strict';
 
-  var THEME_KEY = 'bondsmith:guide-theme';
+  var THEME_KEY = 'bondsmith:theme';
+  var LEGACY_THEME_KEY = 'bondsmith:guide-theme';
   var root = document.documentElement;
   var body = document.body;
 
@@ -41,7 +42,7 @@
 
   var savedTheme = null;
   try {
-    savedTheme = localStorage.getItem(THEME_KEY);
+    savedTheme = localStorage.getItem(THEME_KEY) || localStorage.getItem(LEGACY_THEME_KEY);
   } catch (_) {
     savedTheme = null;
   }

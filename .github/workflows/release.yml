@@ -72,15 +72,36 @@ jobs:
           fi
           echo "Verified release tag ${TAG} matches tauri.conf.json version ${MANIFEST_VER}."
 
-      - name: Ensure draft release exists
+      - name: Verify existing tag matches HEAD & ensure draft release exists
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.release_tag.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          set -euo pipefail
+          # When a tag already exists on origin (including manual workflow_dispatch), require it to match HEAD.
+          TAG_COMMIT="$(git ls-remote --tags origin "refs/tags/${TAG}^{}" | awk '{print $1}')"
+          if [ -z "$TAG_COMMIT" ]; then
+            TAG_COMMIT="$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}')"
+          fi
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          if [ -n "$TAG_COMMIT" ] && [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+            echo "::error::Existing tag '${TAG}' points to ${TAG_COMMIT}, which does not match HEAD (${HEAD_COMMIT}). Refusing to run ${EVENT_NAME} release."
+            exit 1
+          fi
+
+          if gh release view "$TAG" --json isDraft >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "::error::Release '${TAG}' is already published (non-draft). Refusing to overwrite an existing published release."
+              exit 1
+            fi
+          else
             gh release create "$TAG" \
               --draft \
+              --target "${HEAD_COMMIT}" \
               --title "BondSmith ${TAG}" \
               --notes "Preparing BondSmith ${TAG} cross-platform desktop installers..."
           fi
@@ -182,15 +203,20 @@ jobs:
           cp /tmp/rdkit-dl/lib/* apps/desktop/src-tauri/libchem_rdkit/
           ls -la apps/desktop/src-tauri/libchem_rdkit/
 
-      - name: Stage bundled styles, OFL-1.1 fonts & 4 CC0 BMRB sample spectra
+      - name: Stage bundled styles, OFL-1.1 fonts, licenses & 4 CC0 BMRB sample spectra
         shell: bash
         run: |
           set -euo pipefail
           RES_ROOT="apps/desktop/src-tauri/release-res"
           rm -rf "$RES_ROOT"
-          mkdir -p "$RES_ROOT/styles" "$RES_ROOT/assets/fonts" "$RES_ROOT/samples/bmrb"
+          mkdir -p "$RES_ROOT/styles" "$RES_ROOT/assets/fonts" "$RES_ROOT/assets/licenses" "$RES_ROOT/samples/bmrb"
           cp styles/*.toml "$RES_ROOT/styles/"
           cp -R assets/fonts/* "$RES_ROOT/assets/fonts/"
+          cp LICENSE "$RES_ROOT/assets/licenses/LICENSE-BondSmith.txt"
+          if [ -d /tmp/rdkit-dl/share/licenses ]; then
+            mkdir -p "$RES_ROOT/assets/licenses/rdkit-bridge"
+            cp -R /tmp/rdkit-dl/share/licenses/. "$RES_ROOT/assets/licenses/rdkit-bridge/"
+          fi
           # Remove TTFs already embedded via include_bytes! in chem-layout (keep PROVENANCE.md & licenses).
           rm -f \
             "$RES_ROOT/assets/fonts/arimo/Arimo-Regular.ttf" \
@@ -202,6 +228,7 @@ jobs:
           for fx in bmse000427_1H bmse000001_13C bmse012583_1H_baseopt bmse000427_DEPT135; do
             cp -R "tests/oracle/fixtures/bmrb/${fx}" "$RES_ROOT/samples/bmrb/"
           done
+          ls -la "$RES_ROOT/assets/licenses/"
 
       - name: Install JS dependencies & build desktop frontend
         run: |
@@ -552,5 +579,10 @@ jobs:
           - **Streaming Multimodal BYO AI + 16 Local `bondsmith-mcp` Tools:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 16 deterministic chemistry/NMR tools, a hardened Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), and SHA-256 verified installers & updates.
           EOF
 
+          IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "::error::Release '${TAG}' is already published (non-draft). Refusing to overwrite release assets with --clobber."
+            exit 1
+          fi
           gh release upload "$TAG" final-release/* --clobber
           gh release edit "$TAG" --draft=false --latest --notes-file /tmp/release-notes.md

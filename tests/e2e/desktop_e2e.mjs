@@ -3112,6 +3112,80 @@ try {
         overflowFailures.length ? overflowFailures.join(' ; ') : '0px overflow across all 6 viewport/mode combinations',
       );
     }
+
+    // 9. Launch-Eve Fix-6 regressions: ExportOptionsModal cancel receipt, CommandPalette Tab+Esc, UpdateModal over AiAssistantDrawer Esc
+    {
+      page = await freshPage();
+      page.phase = 'fix6-regressions';
+      await parkMouse();
+      await blur();
+
+      // (a) ExportOptionsModal cancel does NOT show "Saved ✓", keeps modal open, and emits no error toast
+      await page.key('E', { modifiers: Shift | Meta });
+      await settle(200);
+      const expOpenBefore = await page.eval(`!!document.querySelector('.export-dialog')`);
+      await page.eval(`window.__mockState.nextDialogCancel = true, true`);
+      await page.eval(`document.querySelector('.bs-exp-chem-btn')?.click(), true`);
+      await settle(220);
+      const cancelState = await page.eval(`({
+        stillOpen: !!document.querySelector('.export-dialog'),
+        hasSavedDone: !!document.querySelector('.bs-exp-chem-btn.is-done') || (document.querySelector('.export-dialog')?.textContent || '').includes('Saved ✓'),
+        hasErrorToast: !!document.querySelector('.toast-error'),
+      })`);
+      await page.key('Escape');
+      await settle(160);
+      R.record(
+        G,
+        'ExportOptionsModal cancel keeps modal open and does NOT show "Saved ✓" or error toast',
+        expOpenBefore && cancelState.stillOpen && !cancelState.hasSavedDone && !cancelState.hasErrorToast,
+        JSON.stringify(cancelState),
+      );
+
+      // (b) CommandPalette Tab onto .palette-row + Escape closes cleanly
+      await page.key('k', { modifiers: Meta });
+      await settle(180);
+      const palOpen = await page.eval(`!!document.querySelector('.palette-dialog')`);
+      await page.key('Tab');
+      await settle(120);
+      const rowFocused = await page.eval(`!!document.activeElement?.classList?.contains('palette-row')`);
+      await page.key('Escape');
+      await settle(160);
+      const palClosed = !(await page.eval(`!!document.querySelector('.palette-dialog')`));
+      R.record(
+        G,
+        'CommandPalette Tab onto .palette-row + Escape closes cleanly',
+        palOpen && rowFocused && palClosed,
+        `open=${palOpen} rowFocused=${rowFocused} closed=${palClosed}`,
+      );
+
+      // (c) UpdateModal over AiAssistantDrawer: Escape closes UpdateModal first while keeping AI Drawer open
+      await page.clickSelector('.ai-toggle-btn');
+      await settle(240);
+      await page.eval(`window.__mockEmit('bondsmith://menu-check-updates')`);
+      await settle(240);
+      const bothOpen = await page.eval(`({
+        ai: !!document.querySelector('.ai-drawer'),
+        upd: !!document.querySelector('.update-dialog'),
+      })`);
+      await page.key('Escape');
+      await settle(180);
+      const afterFirstEsc = await page.eval(`({
+        ai: !!document.querySelector('.ai-drawer'),
+        upd: !!document.querySelector('.update-dialog'),
+      })`);
+      await page.key('Escape');
+      await settle(180);
+      const afterSecondEsc = await page.eval(`({
+        ai: !!document.querySelector('.ai-drawer'),
+        upd: !!document.querySelector('.update-dialog'),
+      })`);
+      R.record(
+        G,
+        'UpdateModal over AiAssistantDrawer: Escape closes UpdateModal first and keeps AI Drawer open',
+        bothOpen.ai && bothOpen.upd && !afterFirstEsc.upd && afterFirstEsc.ai && !afterSecondEsc.ai,
+        `both=${JSON.stringify(bothOpen)} esc1=${JSON.stringify(afterFirstEsc)} esc2=${JSON.stringify(afterSecondEsc)}`,
+      );
+    }
   }
 
   // =============================================================================

@@ -85,6 +85,7 @@ export const GuideBookModal: React.FC<GuideBookModalProps> = ({ open, theme, onC
       }
     };
     const onMessage = (e: MessageEvent): void => {
+      if (e.origin !== window.location.origin) return;
       if (e.data && typeof e.data === "object" && (e.data as { type?: string }).type === "bondsmith:guide-escape") {
         onClose();
       }

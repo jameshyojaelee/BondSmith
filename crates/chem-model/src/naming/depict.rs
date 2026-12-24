@@ -19,6 +19,8 @@ type P = (f64, f64);
 /// Larger molecules are laid out by a server-class tool or not at all: the clash search is
 /// quadratic in the number of atoms.
 const MAX_ATOMS: usize = 400;
+/// Maximum input byte length accepted by [`scene_from_smiles`] before invoking SMILES parsing.
+const MAX_SMILES_BYTES: usize = 8_192;
 
 /// A drawing made by [`scene_from_smiles`].
 #[derive(Clone, Debug)]
@@ -32,6 +34,9 @@ pub struct Depiction {
 /// Draws `smiles` with bonds of `bond_len_pt`, or `None` when it cannot be read.
 #[must_use]
 pub fn scene_from_smiles(smiles: &str, style_id: &str, bond_len_pt: f64) -> Option<Depiction> {
+    if smiles.len() > MAX_SMILES_BYTES {
+        return None;
+    }
     let mol = parse_smiles(smiles.trim())?;
     (mol.atoms.len() <= MAX_ATOMS).then(|| draw(mol, style_id, bond_len_pt).0)
 }

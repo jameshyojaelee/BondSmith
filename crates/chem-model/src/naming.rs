@@ -170,6 +170,11 @@ pub fn search_chemicals(query: &str, limit: usize) -> Vec<NameLookupHit> {
         return Vec::new();
     }
     let mut hits = ranked_matches(&key);
+    if hits.is_empty()
+        && let Some(core) = strip_stereo_prefix(&key)
+    {
+        hits = ranked_matches(core);
+    }
     hits.truncate(limit);
     hits.into_iter()
         .map(|(i, score, match_kind)| {
@@ -220,7 +225,7 @@ pub fn structure_to_name(
     let index = curated_index();
     // The drawing is the source of truth; the SMILES only wins when it carries extra stereochemistry.
     let mol = match (drawn, supplied) {
-        (Some(d), Some(s)) if d.stereocenter_count() >= s.stereocenter_count() => Some(d),
+        (Some(d), Some(s)) if d.stereo_element_count() >= s.stereo_element_count() => Some(d),
         (d, s) => s.or(d),
     };
     if let Some(i) = mol
@@ -355,6 +360,19 @@ fn search_key(s: &str) -> String {
         }
     }
     out
+}
+
+fn strip_stereo_prefix(key: &str) -> Option<&str> {
+    let mut rest = key;
+    let mut stripped = false;
+    while let Some(after) = ["(r)-", "(s)-", "(e)-", "(z)-", "(+)-", "(-)-"]
+        .into_iter()
+        .find_map(|p| rest.strip_prefix(p))
+    {
+        rest = after.trim_start();
+        stripped = true;
+    }
+    (stripped && !rest.is_empty()).then_some(rest)
 }
 
 fn cas_shaped(key: &str) -> Option<&str> {
@@ -615,10 +633,6 @@ impl Mol {
     fn stereo_element_count(&self) -> usize {
         self.atoms.iter().filter(|a| a.chiral.is_some()).count()
             + self.bonds.iter().filter(|b| b.ez.is_some()).count()
-    }
-
-    fn stereocenter_count(&self) -> usize {
-        self.atoms.iter().filter(|a| a.chiral.is_some()).count()
     }
 
     /// Ring membership per bond (a bond is in a ring iff it is not a bridge).
@@ -1413,6 +1427,9 @@ fn parse_bracket_atom(inner: &str) -> Option<(Atom, i8)> {
         let run = tail.chars().take_while(|&c| c == sign).count();
         let number = &tail[run..];
         let magnitude: i8 = if run == 1 && !number.is_empty() {
+            if !number.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             number.parse().ok()?
         } else if number.is_empty() {
             i8::try_from(run).ok()?
@@ -8728,6 +8745,8 @@ const fn row(
 pub static CURATED_NAMES: &[NamedChemical] = &[
     row("aspirin", &["acetylsalicylic acid", "2-acetoxybenzoic acid", "ASA"], "50-78-2", "CC(=O)Oc1ccccc1C(=O)O", "drug"),
     row("ibuprofen", &["Advil", "Motrin", "2-(4-isobutylphenyl)propanoic acid"], "15687-27-1", "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "drug"),
+    row("(S)-ibuprofen", &["dexibuprofen", "(+)-ibuprofen", "(s)-(+)-ibuprofen"], "51146-56-6", "CC(C)Cc1ccc([C@H](C)C(=O)O)cc1", "drug"),
+    row("(R)-ibuprofen", &["(-)-ibuprofen", "(r)-(-)-ibuprofen"], "51146-57-7", "CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1", "drug"),
     row("acetaminophen", &["paracetamol", "Tylenol", "APAP", "N-(4-hydroxyphenyl)acetamide", "4-acetamidophenol"], "103-90-2", "CC(=O)Nc1ccc(O)cc1", "drug"),
     row("caffeine", &["1,3,7-trimethylxanthine"], "58-08-2", "Cn1c(=O)c2c(ncn2C)n(C)c1=O", "drug"),
     row("theophylline", &["1,3-dimethylxanthine"], "58-55-9", "Cn1c(=O)c2[nH]cnc2n(C)c1=O", "drug"),

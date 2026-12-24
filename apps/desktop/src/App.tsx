@@ -309,6 +309,8 @@ const fileNameOf = (path: string): string => path.split(/[\\/]/).pop() || path;
 
 const STUDY_EXTENSIONS = /\.(chem|chemz)$/i;
 const STRUCTURE_IMPORT_EXTENSIONS = /\.(png|pdf|svg|mol|sdf|cdx|cdxml|json)$/i;
+const UNSUPPORTED_DROP_EXTENSIONS =
+  /\.(txt|md|rtf|jpg|jpeg|gif|webp|bmp|tiff?|heic|ico|docx?|xlsx?|pptx?|pages|numbers|key|mp4|mp3|wav|m4a|mov|avi|mkv|webm|exe|dmg|pkg|app|msi|iso|deb|rpm|so|dylib|dll|bin|py|js|ts|rs|html?|css)$/i;
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -397,6 +399,7 @@ export const App: React.FC = () => {
 
   // v0.4.0 modals & chemistry workflows
   const [quickInsertOpen, setQuickInsertOpen] = useState<boolean>(false);
+  const [quickInsertTab, setQuickInsertTab] = useState<"name" | "templates">("name");
   const [quickInsertResults, setQuickInsertResults] = useState<readonly QuickInsertHit[]>([]);
   const [quickInsertTemplates, setQuickInsertTemplates] = useState<readonly ChemTemplateDto[]>([]);
   const [quickInsertLoading, setQuickInsertLoading] = useState<boolean>(false);
@@ -488,8 +491,7 @@ export const App: React.FC = () => {
   const prevCompoundIdRef = useRef<string>(properties.compound_id);
   const quickInsertSearchSeqRef = useRef<number>(0);
   const conformerSeqRef = useRef<number>(0);
-  const otherBlockingModalOpenRef = useRef<boolean>(false);
-  otherBlockingModalOpenRef.current = Boolean(
+  const otherBlockingModalOpen = Boolean(
     pendingLeave ||
       paletteOpen ||
       exportOpen ||
@@ -499,10 +501,13 @@ export const App: React.FC = () => {
       conformer3dOpen ||
       stoichModalOpen,
   );
+  const anyBlockingModalOpen = otherBlockingModalOpen || quickInsertOpen;
+  const otherBlockingModalOpenRef = useRef<boolean>(false);
+  otherBlockingModalOpenRef.current = otherBlockingModalOpen;
   const quickInsertOpenRef = useRef<boolean>(false);
   quickInsertOpenRef.current = quickInsertOpen;
   const anyBlockingModalOpenRef = useRef<boolean>(false);
-  anyBlockingModalOpenRef.current = otherBlockingModalOpenRef.current || quickInsertOpen;
+  anyBlockingModalOpenRef.current = anyBlockingModalOpen;
   /** Text and drawing edits sent to the engine but not answered yet; each resolves to "it landed". */
   const pendingEditsRef = useRef<Set<Promise<boolean>>>(new Set());
   const spectraRef = useRef<SpectraState>(spectra);
@@ -1780,41 +1785,51 @@ export const App: React.FC = () => {
     }
   }, [conformer3d, conformerIncludeH, toast]);
 
+  useEffect(() => {
+    if (!quickInsertOpen) {
+      setQuickInsertTab("name");
+    }
+  }, [quickInsertOpen]);
+
   const handleExportChemicalFormat = useCallback(
-    async (format: ChemicalExportFormat) => {
+    async (format: ChemicalExportFormat): Promise<boolean> => {
       try {
         const res = await exportChemicalFormatDialog(format);
         if (res.cancelled) {
           setStatusMessage(`${format.toUpperCase()} export cancelled`);
-          return;
+          return false;
         }
         if (res.ok) {
           toast("ok", res.path ? `Exported ${fileNameOf(res.path)}` : `Exported ${format.toUpperCase()}`);
-        } else {
-          toast("error", res.error || `Export failed (${format})`);
+          return true;
         }
+        toast("error", res.error || `Export failed (${format})`);
+        return false;
       } catch (err) {
         toast("error", `Export failed: ${errorText(err)}`);
+        return false;
       }
     },
     [toast],
   );
 
   const handleCopyChemicalText = useCallback(
-    async (format: ChemicalCopyFormat) => {
+    async (format: ChemicalCopyFormat): Promise<boolean> => {
       try {
         const res = await copyChemicalText(format);
         if (!res.ok) {
           toast("error", res.error || `Copy failed (${format})`);
-          return;
+          return false;
         }
         if (res.text && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(res.text).catch(() => undefined);
         }
         const label = format === "smiles" ? "SMILES" : format === "mol_v2000" ? "MOL V2000" : "CDXML";
         toast("ok", `Copied ${label} to clipboard`);
+        return true;
       } catch (err) {
         toast("error", `Copy failed: ${errorText(err)}`);
+        return false;
       }
     },
     [toast],
@@ -1837,12 +1852,30 @@ export const App: React.FC = () => {
   );
 
   const handleExportWithOptions = useCallback(
-    async (req: ExportOptionsRequest) => {
+    async (req: ExportOptionsRequest): Promise<boolean> => {
       try {
         const receipt = await exportStructureWithOptions(req);
-        toast(receipt.ok ? "ok" : "error", receipt.message);
+        if (receipt.ok) {
+          toast("ok", receipt.message);
+          return true;
+        }
+        const isCancelled =
+          (receipt as { readonly cancelled?: boolean }).cancelled === true ||
+          /cancell?ed/i.test(receipt.message);
+        if (isCancelled) {
+          setStatusMessage(receipt.message || "Export cancelled");
+          return false;
+        }
+        toast("error", receipt.message);
+        return false;
       } catch (err) {
-        toast("error", `Export failed: ${errorText(err)}`);
+        const msg = errorText(err);
+        if (/cancell?ed/i.test(msg)) {
+          setStatusMessage("Export cancelled");
+          return false;
+        }
+        toast("error", `Export failed: ${msg}`);
+        return false;
       }
     },
     [toast],
@@ -3021,6 +3054,36 @@ export const App: React.FC = () => {
   const menuRef = useRef<(id: string) => void>(() => undefined);
   menuRef.current = (id: string): void => {
     if (pendingLeaveRef.current || leaveBusyRef.current) return;
+    if (quickInsertOpenRef.current && !otherBlockingModalOpenRef.current) {
+      if (id === "view.mode_draw") {
+        setQuickInsertTab("name");
+        return;
+      }
+      if (id === "view.mode_spectra") {
+        setQuickInsertTab("templates");
+        return;
+      }
+    }
+    if (anyBlockingModalOpenRef.current) {
+      if (
+        (id === "edit.undo" ||
+          id === "edit.redo" ||
+          id === "edit.paste" ||
+          id === "edit.select_all") &&
+        isEditableElement(document.activeElement)
+      ) {
+        const cmd =
+          id === "edit.undo"
+            ? "undo"
+            : id === "edit.redo"
+              ? "redo"
+              : id === "edit.paste"
+                ? "paste"
+                : "selectAll";
+        document.execCommand(cmd);
+      }
+      return;
+    }
     switch (id) {
       case "view.mode_draw":
         setActiveMode("draw");
@@ -3214,11 +3277,21 @@ export const App: React.FC = () => {
       return;
     }
 
+    const supportedNmrPaths = paths.filter((p) => !UNSUPPORTED_DROP_EXTENSIONS.test(p));
+    if (supportedNmrPaths.length === 0) {
+      const sampleName = fileNameOf(paths[0]!);
+      toast(
+        "info",
+        `Unsupported file "${sampleName}". Drop .chemz/.chem studies, .mol/.sdf/.cdx/.cdxml/.svg/.pdf/.png structures, or Bruker/JCAMP-DX/Varian/CSV NMR data.`,
+      );
+      return;
+    }
+
     toast("info", "Importing NMR data…");
     void (async () => {
       const collected: BrukerExperiment[] = [];
       let lastImported: BrukerImport | null = null;
-      for (const p of paths) {
+      for (const p of supportedNmrPaths) {
         try {
           const imp = await importBrukerPath(p);
           lastImported = imp;
@@ -3226,7 +3299,7 @@ export const App: React.FC = () => {
             if (!collected.some((c) => c.path === exp.path)) collected.push(exp);
           }
         } catch (err) {
-          if (paths.length === 1) {
+          if (supportedNmrPaths.length === 1) {
             toast("error", errorText(err));
             return;
           }
@@ -3502,6 +3575,14 @@ export const App: React.FC = () => {
   const leavesApp = pendingLeave?.kind === "close" || pendingLeave?.kind === "hub" || pendingLeave?.kind === "figsmith";
   const activeCompound = study?.compounds.find((c) => c.active);
   const studyName = study?.document_name ?? "Untitled Study.chemz";
+  const canvasEmpty =
+    atomCount === 0 &&
+    (sceneJson
+      ? (sceneJson.arrows?.length ?? 0) === 0 &&
+        (sceneJson.text_boxes?.length ?? 0) === 0 &&
+        (sceneJson.shapes?.length ?? 0) === 0 &&
+        (sceneJson.stamps?.length ?? 0) === 0
+      : true);
 
   const handleOpenSmilesInsert = useCallback(() => {
     setShowInspector(true);
@@ -3649,6 +3730,7 @@ export const App: React.FC = () => {
           onOpenQuickInsert={() => setQuickInsertOpen(true)}
           onOpenExamples={() => setExamplesOpen(true)}
           onOpenConformer3D={handleOpenConformer3D}
+          canvasEmpty={canvasEmpty}
         />
       )}
 
@@ -4115,6 +4197,8 @@ export const App: React.FC = () => {
 
       <QuickInsertModal
         open={quickInsertOpen}
+        activeTab={quickInsertTab}
+        onActiveTabChange={setQuickInsertTab}
         results={quickInsertResults}
         templates={quickInsertTemplates}
         loading={quickInsertLoading}
@@ -4267,6 +4351,7 @@ export const App: React.FC = () => {
       <AiAssistantDrawer
         open={aiOpen}
         onClose={() => setAiOpen(false)}
+        blockingModalOpen={anyBlockingModalOpen}
         activeCompoundId={study?.active_id ?? null}
         appVersion={appVersion}
         updateAvailable={!mobileHost && updateInfo?.update_available === true}

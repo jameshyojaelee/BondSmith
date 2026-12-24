@@ -506,3 +506,109 @@ fn tree_manifest_sha256_is_deterministic_and_tracks_acqus_fid_and_procs() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn bruker_resource_caps_float_guards_and_1r_truncation() {
+    use spectra_io::bruker::{
+        AcquisitionParams, MAX_BRUKER_SPECTRUM_POINTS, ProcessingParams,
+    };
+    use spectra_io::jcamp::ParamSet;
+
+    // 1. SI > MAX_BRUKER_SPECTRUM_POINTS (4 * 1024 * 1024) must be rejected so ppm_axis() cannot OOM.
+    let bad_si = procs_text(MAX_BRUKER_SPECTRUM_POINTS + 1, 0, 0);
+    assert!(matches!(
+        ProcessingParams::from_params(&ParamSet::parse(&bad_si)),
+        Err(SpectraIoError::MissingParameter { file: "procs", .. })
+    ));
+    let huge_si = procs_text(1_000_000_000, 0, 0);
+    assert!(ProcessingParams::from_params(&ParamSet::parse(&huge_si)).is_err());
+
+    // 2. TD > MAX_BRUKER_FID_BYTES / 4 must be rejected cleanly.
+    let bad_td = acqus(&(MAX_BRUKER_FID_BYTES / 4 + 1).to_string(), "0", "");
+    assert!(matches!(
+        AcquisitionParams::from_params(&ParamSet::parse(&bad_td)),
+        Err(SpectraIoError::MissingParameter { file: "acqus", .. })
+    ));
+
+    // 3. Non-finite or non-positive BF1/SFO1/SW/SW_h in acqus must be rejected.
+    for (field, bad_val) in [
+        ("BF1", "0.0"),
+        ("BF1", "-400.13"),
+        ("BF1", "NaN"),
+        ("SFO1", "0.0"),
+        ("SFO1", "inf"),
+        ("SW", "0.0"),
+        ("SW", "-20.0"),
+        ("SW_h", "0.0"),
+        ("SW_h", "-8000.0"),
+        ("SW_h", "NaN"),
+        ("O1", "inf"),
+        ("O1P", "NaN"),
+    ] {
+        let mut text = acqus("16", "0", "##$O1= 0.0\n##$O1P= 0.0\n");
+        let needle = format!("##${field}= ");
+        text = text
+            .lines()
+            .map(|l| {
+                if l.starts_with(&needle) {
+                    format!("{needle}{bad_val}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            AcquisitionParams::from_params(&ParamSet::parse(&text)).is_err(),
+            "acqus {field}={bad_val} must be rejected"
+        );
+    }
+
+    // 4. Non-finite or non-positive SF/SW_p and non-finite OFFSET/PHC0 in procs must be rejected.
+    for (field, bad_val) in [
+        ("SF", "0.0"),
+        ("SF", "-400.13"),
+        ("SF", "NaN"),
+        ("SW_p", "0.0"),
+        ("SW_p", "-8000.0"),
+        ("SW_p", "inf"),
+        ("OFFSET", "NaN"),
+        ("PHC0", "inf"),
+    ] {
+        let base = procs_text(4, 0, 0);
+        let needle = format!("##${field}= ");
+        let text = base
+            .lines()
+            .map(|l| {
+                if l.starts_with(&needle) {
+                    format!("{needle}{bad_val}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            ProcessingParams::from_params(&ParamSet::parse(&text)).is_err(),
+            "procs {field}={bad_val} must be rejected"
+        );
+    }
+
+    // 5. Processed 1r / 1i with more samples than procs.si must truncate cleanly to procs.si
+    //    so real.len() == procs.ppm_axis().len().
+    let d = scratch("1r-over-si");
+    std::fs::write(d.join("acqus"), acqus("16", "0", "")).unwrap();
+    let p1 = d.join("pdata").join("1");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::write(p1.join("procs"), procs_text(4, 0, 0)).unwrap();
+    std::fs::write(p1.join("1r"), encode_i32_le(&[10, 20, 30, 40, 99, 100])).unwrap();
+    std::fs::write(p1.join("1i"), encode_i32_le(&[1, 2, 3, 4, 5, 6])).unwrap();
+
+    let e = Bruker1D::read(&d).expect("1r with trailing samples past SI must read cleanly");
+    let pr = e.processed.as_ref().expect("processed");
+    assert_eq!(pr.real.len(), pr.procs.ppm_axis().len());
+    assert_eq!(pr.real, vec![10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(pr.real_unscaled, vec![10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(pr.imag.as_deref(), Some(&[1.0, 2.0, 3.0, 4.0][..]));
+    let _ = std::fs::remove_dir_all(&d);
+}

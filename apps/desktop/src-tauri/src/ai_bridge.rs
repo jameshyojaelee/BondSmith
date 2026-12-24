@@ -123,7 +123,9 @@ pub fn apply_settings_update(settings: &mut AiSettings, req: &AiSaveSettingsRequ
             if let Some(m) = model {
                 settings.anthropic_model = m;
             }
-            settings.anthropic_base_url = base_url;
+            if let Some(raw_url) = req.base_url.as_ref() {
+                settings.anthropic_base_url = non_empty(Some(raw_url));
+            }
             settings.anthropic_api_key = next_key(
                 settings.anthropic_api_key.take(),
                 req.api_key.as_ref(),
@@ -146,7 +148,9 @@ pub fn apply_settings_update(settings: &mut AiSettings, req: &AiSaveSettingsRequ
             if let Some(m) = model {
                 settings.gemini_model = m;
             }
-            settings.gemini_base_url = base_url;
+            if let Some(raw_url) = req.base_url.as_ref() {
+                settings.gemini_base_url = non_empty(Some(raw_url));
+            }
             settings.gemini_api_key = next_key(
                 settings.gemini_api_key.take(),
                 req.api_key.as_ref(),
@@ -368,16 +372,14 @@ fn snapshot_active(app: &AppHandle) -> Result<ChatSnapshot, String> {
 }
 
 fn build_grounded_tool_context(snap: &ChatSnapshot) -> ToolContext {
-    let export_dir = default_settings_path()
-        .parent()
-        .map(|p| p.join("ai-exports"))
-        .unwrap_or_else(|| std::env::temp_dir().join("bondsmith-ai-exports"));
-    let _ = std::fs::create_dir_all(&export_dir);
+    let workspace_root = bondsmith_ai::tools::resolve_workspace_root(None);
+    let _ = std::fs::create_dir_all(&workspace_root);
 
     let mut ctx = ToolContext::new()
         .with_scene(snap.scene.clone())
         .with_exporter(Arc::new(ChemRenderExporter::new()))
-        .with_allowed_export_dir(export_dir)
+        .with_workspace_root(workspace_root.clone())
+        .with_allowed_export_dir(workspace_root)
         .with_live_selection_ids(snap.selection_ids.clone());
     if let Ok(scene_json) = serde_json::to_string(&snap.scene) {
         ctx = ctx.with_live_scene_json(scene_json);
@@ -582,6 +584,7 @@ pub async fn ai_chat_stream(
 
         let app_emit = app_for_task.clone();
         let id_emit = req_id_for_task.clone();
+        let cancel_check = Arc::clone(&cancel);
         let client = AiClient::new();
         let resp = client.chat_stream_multimodal(
             &settings,
@@ -624,6 +627,9 @@ pub async fn ai_chat_stream(
         );
 
         let resp = resp.map_err(|e| e.to_string())?;
+        if cancel_check.load(Ordering::SeqCst) {
+            return Err(bondsmith_ai::AiError::Cancelled.to_string());
+        }
         let tool_calls = resp
             .tool_calls_made
             .iter()
@@ -1144,32 +1150,46 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b) {
+        diff = std::hint::black_box(diff | (x ^ y));
+    }
+    std::hint::black_box(diff) == 0
 }
 
-/// Writes `bytes` to `path` with `0600` permissions on Unix (atomic temp + rename).
+/// Writes `bytes` to `path` with `0600` permissions on Unix (atomic random-UUID temp + rename).
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    {
+    let mut attempts = 0usize;
+    let tmp = loop {
+        attempts += 1;
+        let candidate = path.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
-        let mut f = {
+        {
             use std::os::unix::fs::OpenOptionsExt as _;
-            fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1290,7 +1310,7 @@ impl LiveBridgeServer {
                                 }
                             }
                             let _guard = ConnGuard(counter);
-                            handle_connection(stream, &tok, &sink, &readers);
+                            handle_connection(stream, port, &tok, &sink, &readers);
                         });
                     if spawned.is_err() {
                         active_conns.fetch_sub(1, Ordering::SeqCst);
@@ -1442,15 +1462,16 @@ fn error_body(msg: &str) -> String {
     json!({ "ok": false, "error": msg }).to_string()
 }
 
-fn is_valid_u16_port(p: &str) -> bool {
+fn is_matching_bound_port(p: &str, bound_port: u16) -> bool {
     !p.is_empty()
         && p.bytes().all(|b| b.is_ascii_digit())
-        && p.parse::<u16>().is_ok_and(|n| n > 0)
+        && p.parse::<u16>().is_ok_and(|n| n > 0 && n == bound_port)
 }
 
-/// Returns `true` only when `Host` names loopback (`127.0.0.1`, `localhost`, or `[::1]`) with
-/// an optional valid `u16` port — blocks DNS-rebinding requests from untrusted browser origins.
-fn is_loopback_host(raw: &str) -> bool {
+/// Returns `true` only when `Host` names loopback (`127.0.0.1`, `localhost`, or `[::1]`) and,
+/// whenever a port is present, matches the server's bound `bound_port` — blocks DNS-rebinding
+/// and cross-port requests from untrusted browser origins.
+fn is_loopback_host(raw: &str, bound_port: u16) -> bool {
     let h = raw.trim();
     if h.is_empty() {
         return false;
@@ -1460,11 +1481,13 @@ fn is_loopback_host(raw: &str) -> bool {
             return false;
         };
         let port_ok = after.is_empty()
-            || after.strip_prefix(':').is_some_and(is_valid_u16_port);
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| is_matching_bound_port(p, bound_port));
         return port_ok && addr.eq_ignore_ascii_case("::1");
     }
     let (host, port_ok) = match h.split_once(':') {
-        Some((host, port)) => (host, is_valid_u16_port(port)),
+        Some((host, port)) => (host, is_matching_bound_port(port, bound_port)),
         None => (h, true),
     };
     port_ok && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
@@ -1489,6 +1512,7 @@ fn parse_scene_body(body: &[u8]) -> Result<SceneGraph, String> {
 
 fn handle_connection(
     mut stream: TcpStream,
+    bound_port: u16,
     token: &str,
     sink: &SceneSink,
     readers: &LiveBridgeReadHandlers,
@@ -1497,7 +1521,7 @@ fn handle_connection(
     let _ = stream.set_read_timeout(Some(STREAM_TIMEOUT));
     let _ = stream.set_write_timeout(Some(STREAM_TIMEOUT));
     let (status, body) = match read_head(&mut stream, deadline) {
-        Ok(req) => route(&mut stream, &req, token, sink, readers, deadline),
+        Ok(req) => route(&mut stream, &req, bound_port, token, sink, readers, deadline),
         Err((status, msg)) => (status, error_body(msg)),
     };
     let rem_write = deadline
@@ -1532,11 +1556,20 @@ fn finish(mut stream: TcpStream) {
 fn route(
     stream: &mut TcpStream,
     req: &HttpRequest,
+    bound_port: u16,
     token: &str,
     sink: &SceneSink,
     readers: &LiveBridgeReadHandlers,
     deadline: Instant,
 ) -> (u16, String) {
+    // Reject HTTP request-smuggling framing headers unconditionally.
+    if req.header("transfer-encoding").is_some() {
+        return (400, error_body("Transfer-Encoding header is not permitted"));
+    }
+    if req.headers_named("content-length").count() > 1 {
+        return (400, error_body("duplicate Content-Length headers rejected"));
+    }
+
     // DNS-rebinding & cross-origin defense BEFORE authentication.
     if req.header("origin").is_some() {
         return (403, error_body("browser Origin header is not permitted"));
@@ -1548,7 +1581,7 @@ fn route(
     if hosts.next().is_some() {
         return (403, error_body("duplicate Host headers rejected"));
     }
-    if !is_loopback_host(host) {
+    if !is_loopback_host(host, bound_port) {
         return (403, error_body("non-loopback Host header rejected"));
     }
 
@@ -2113,15 +2146,19 @@ mod tests {
 
     #[test]
     fn r3_dns_rebinding_host_validator() {
+        let bound_port = 49152;
         for ok in [
             "127.0.0.1",
             "127.0.0.1:49152",
             "localhost",
-            "LOCALHOST:8080",
+            "LOCALHOST:49152",
             "[::1]",
-            "[::1]:12345",
+            "[::1]:49152",
         ] {
-            assert!(is_loopback_host(ok), "should accept loopback host `{ok}`");
+            assert!(
+                is_loopback_host(ok, bound_port),
+                "should accept loopback host `{ok}`"
+            );
         }
         for bad in [
             "",
@@ -2129,6 +2166,9 @@ mod tests {
             "evil.com:49152",
             "127.0.0.1.evil.com",
             "localhost.evil.com",
+            "127.0.0.1:8080",
+            "LOCALHOST:8080",
+            "[::1]:12345",
             "127.0.0.1:notaport",
             "127.0.0.1:0",
             "127.0.0.1:65536",
@@ -2139,7 +2179,10 @@ mod tests {
             "[::1]evil",
             "0.0.0.0",
         ] {
-            assert!(!is_loopback_host(bad), "should reject hostile host `{bad}`");
+            assert!(
+                !is_loopback_host(bad, bound_port),
+                "should reject hostile or mismatched-port host `{bad}`"
+            );
         }
     }
 
@@ -2177,5 +2220,103 @@ mod tests {
         assert!(expected_bak.exists(), "backup created next to resolved target");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fix5_ai_bridge_workspace_root_base_url_preserve_and_smuggling_guards() {
+        // 1. build_grounded_tool_context always binds allowed_workspace_root.
+        let engine = EngineCore::new();
+        let snap = ChatSnapshot {
+            compound_id: engine.active_compound_id().to_owned(),
+            scene: engine.scene.clone(),
+            summary: build_study_summary_json(&engine),
+            selection_ids: Vec::new(),
+            nmr_snapshot: None,
+        };
+        let ctx = build_grounded_tool_context(&snap);
+        assert!(
+            ctx.allowed_workspace_root.is_some(),
+            "in-app AI ToolContext must bind allowed_workspace_root"
+        );
+
+        // 2. apply_settings_update preserves custom proxy base_url when base_url is None.
+        let mut s = AiSettings {
+            anthropic_base_url: Some("https://proxy.lab.internal/anthropic".to_owned()),
+            gemini_base_url: Some("https://proxy.lab.internal/gemini".to_owned()),
+            ..AiSettings::default()
+        };
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::AnthropicApi,
+                model: Some("claude-sonnet-4-6".to_owned()),
+                base_url: None,
+                api_key: None,
+                clear_api_key: false,
+            },
+        );
+        assert_eq!(
+            s.anthropic_base_url.as_deref(),
+            Some("https://proxy.lab.internal/anthropic"),
+            "base_url: None must preserve existing anthropic_base_url"
+        );
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::GeminiApi,
+                model: Some("gemini-2.5-flash".to_owned()),
+                base_url: None,
+                api_key: None,
+                clear_api_key: false,
+            },
+        );
+        assert_eq!(
+            s.gemini_base_url.as_deref(),
+            Some("https://proxy.lab.internal/gemini"),
+            "base_url: None must preserve existing gemini_base_url"
+        );
+
+        // 3. constant_time_eq sanity.
+        assert!(constant_time_eq(b"secret-token-1234", b"secret-token-1234"));
+        assert!(!constant_time_eq(b"secret-token-1234", b"secret-token-1235"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+
+        // 4. LiveBridgeServer rejects mismatched Host port (403), duplicate Content-Length (400),
+        //    and Transfer-Encoding (400).
+        let engine_arc = Arc::new(Mutex::new(EngineCore::new()));
+        let token = generate_token().expect("token");
+        let mut server =
+            LiveBridgeServer::start(token.clone(), engine_sink(&engine_arc), None).expect("bridge");
+        let port = server.port();
+        let wrong_port = if port == u16::MAX { port - 1 } else { port + 1 };
+
+        let wrong_port_req = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        assert_eq!(
+            http(port, wrong_port_req.as_bytes()).0,
+            403,
+            "mismatched Host port must return 403"
+        );
+
+        let te_req = format!(
+            "POST /api/scene HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        );
+        assert_eq!(
+            http(port, te_req.as_bytes()).0,
+            400,
+            "Transfer-Encoding header must return 400"
+        );
+
+        let dup_cl_req = format!(
+            "POST /api/scene HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        assert_eq!(
+            http(port, dup_cl_req.as_bytes()).0,
+            400,
+            "duplicate Content-Length headers must return 400"
+        );
+
+        server.stop();
     }
 }

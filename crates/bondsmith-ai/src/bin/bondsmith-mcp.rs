@@ -9,25 +9,8 @@ use std::sync::Arc;
 use bondsmith_ai::config::{LiveBridgeDiscovery, discover_live_bridge};
 use bondsmith_ai::mcp_server::McpServer;
 use bondsmith_ai::tools::{
-    ChemRenderExporter, PrivacyTier, ToolContext, default_osi_vault_root,
+    ChemRenderExporter, PrivacyTier, ToolContext, resolve_workspace_root,
 };
-
-fn resolve_workspace_root(cli_root: Option<PathBuf>) -> PathBuf {
-    if let Some(root) = cli_root {
-        return root;
-    }
-    if let Ok(v) = std::env::var("BONDSMITH_WORKSPACE_ROOT")
-        && !v.trim().is_empty()
-    {
-        return PathBuf::from(v.trim());
-    }
-    if let Ok(v) = std::env::var("OSI_VAULT_ROOT")
-        && !v.trim().is_empty()
-    {
-        return PathBuf::from(v.trim());
-    }
-    default_osi_vault_root()
-}
 
 fn main() {
     let mut bridge_url: Option<String> = None;

@@ -76,6 +76,10 @@ pub struct ImportedSpectrum1D {
     pub raw_fid_im: Option<Vec<f64>>,
     pub sweep_width_hz: Option<f64>,
     pub o1p_ppm: Option<f64>,
+    #[serde(default)]
+    pub pulprog: Option<String>,
+    #[serde(default)]
+    pub te_kelvin: Option<f64>,
     pub source_label: String,
 }
 
@@ -504,6 +508,8 @@ fn load_jcamp_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
             raw_fid_im: jcamp.imag,
             sweep_width_hz,
             o1p_ppm: None,
+            pulprog: None,
+            te_kelvin: None,
             source_label,
         });
     }
@@ -537,6 +543,8 @@ fn load_jcamp_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
         raw_fid_im: None,
         sweep_width_hz,
         o1p_ppm,
+        pulprog: None,
+        te_kelvin: None,
         source_label,
     })
 }
@@ -570,6 +578,8 @@ fn load_csv_tsv_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
         raw_fid_im: None,
         sweep_width_hz: None,
         o1p_ppm,
+        pulprog: None,
+        te_kelvin: None,
         source_label: format!("CSV/TSV · {}", filename_display(path)),
     })
 }
@@ -646,6 +656,13 @@ fn load_varian_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
     let fid_re: Vec<f64> = varian.fid.iter().map(|c| c.re).collect();
     let fid_im: Vec<f64> = varian.fid.iter().map(|c| c.im).collect();
     let source_label = format!("Varian / Agilent · {}", filename_display(path));
+    let pulprog = (!varian.params.seqfil.trim().is_empty())
+        .then(|| varian.params.seqfil.trim().to_owned());
+    let te_kelvin = varian
+        .params
+        .temp_celsius
+        .filter(|t| t.is_finite())
+        .map(|c| c + 273.15);
 
     // If the binary `fid` already carries a frequency-domain spectrum (`S_SPEC` bit), expose it directly.
     if varian.is_spectrum {
@@ -655,7 +672,7 @@ fn load_varian_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
             vendor: DetectedVendorFormat::VarianAgilent,
             title,
             nucleus,
-            spectrometer_mhz: varian.sfrq,
+            spectrometer_mhz: bf1,
             solvent: varian.solvent,
             ppm_axis,
             intensities,
@@ -664,6 +681,8 @@ fn load_varian_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
             raw_fid_im: None,
             sweep_width_hz: Some(varian.sw_hz),
             o1p_ppm,
+            pulprog,
+            te_kelvin,
             source_label,
         });
     }
@@ -690,7 +709,7 @@ fn load_varian_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
             ppm_axis = norm_ppm;
             intensities = norm_int;
             is_frequency_domain = true;
-            final_o1p = Some(processed.offset_ppm - 0.5 * processed.sw_ppm);
+            final_o1p = o1p_ppm.or(Some(processed.offset_ppm - 0.5 * processed.sw_ppm));
         }
     }
 
@@ -698,7 +717,7 @@ fn load_varian_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
         vendor: DetectedVendorFormat::VarianAgilent,
         title,
         nucleus,
-        spectrometer_mhz: varian.sfrq,
+        spectrometer_mhz: bf1,
         solvent: varian.solvent,
         ppm_axis,
         intensities,
@@ -707,6 +726,8 @@ fn load_varian_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
         raw_fid_im: Some(fid_im),
         sweep_width_hz: Some(varian.sw_hz),
         o1p_ppm: final_o1p,
+        pulprog,
+        te_kelvin,
         source_label,
     })
 }
@@ -756,6 +777,10 @@ fn load_bruker_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
     let o1p_ppm = Some(processed.offset_ppm - 0.5 * processed.sw_ppm);
     let sw_hz = (exp.acqus.sw_hz.is_finite() && exp.acqus.sw_hz > 0.0).then_some(exp.acqus.sw_hz);
 
+    let pulprog = (!exp.acqus.pulprog.trim().is_empty())
+        .then(|| exp.acqus.pulprog.trim().to_owned());
+    let te_kelvin = exp.acqus.te_kelvin.filter(|t| t.is_finite() && *t > 0.0);
+
     Ok(ImportedSpectrum1D {
         vendor: DetectedVendorFormat::Bruker,
         title,
@@ -769,6 +794,8 @@ fn load_bruker_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
         raw_fid_im,
         sweep_width_hz: sw_hz,
         o1p_ppm,
+        pulprog,
+        te_kelvin,
         source_label: format!("Bruker 1D · {}", filename_display(exp_dir)),
     })
 }

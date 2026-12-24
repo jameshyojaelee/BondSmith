@@ -408,15 +408,38 @@ fn pipeline_rejects_non_finite_sw_and_bf1() {
         ("8000.0", "inf"),
         ("-8000", "400.13"),
     ] {
+        // 1. On-disk corrupted acqus is now rejected immediately by Bruker1D::read.
         let dir = scratch_dir(&format!("nf-{sw}-{bf}"));
         write_exp(&dir, n * 2, sw, bf, &synthetic_fid(n, 8000.0), "");
-        let exp = Bruker1D::read(&dir).expect("read");
-        let mut pipe = Pipeline1D::new();
         assert!(
-            pipe.process_bruker(&exp, &DspRecipe1D::default()).is_err(),
-            "SW_h={sw} BF1={bf} must be rejected"
+            Bruker1D::read(&dir).is_err(),
+            "Bruker1D::read must reject SW_h={sw} BF1={bf}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. In-memory mutated Bruker1D with non-finite / non-positive SW_h or BF1 is also
+    //    rejected cleanly by Pipeline1D::process_bruker.
+    let dir_ok = scratch_dir("nf-valid-base");
+    write_exp(&dir_ok, n * 2, "8000.0", "400.13", &synthetic_fid(n, 8000.0), "");
+    let base = Bruker1D::read(&dir_ok).expect("valid base read");
+    let _ = std::fs::remove_dir_all(&dir_ok);
+
+    let mut pipe = Pipeline1D::new();
+    for (sw_hz, bf1) in [
+        (f64::NAN, 400.13),
+        (f64::INFINITY, 400.13),
+        (8000.0, f64::NAN),
+        (8000.0, f64::INFINITY),
+        (-8000.0, 400.13),
+    ] {
+        let mut exp = base.clone();
+        exp.acqus.sw_hz = sw_hz;
+        exp.acqus.bf1 = bf1;
+        assert!(
+            pipe.process_bruker(&exp, &DspRecipe1D::default()).is_err(),
+            "Pipeline1D must reject SW_h={sw_hz} BF1={bf1}"
+        );
     }
 }
 
@@ -1297,4 +1320,124 @@ fn pipeline_with_max_cache_bytes_strictly_caps_cached_bytes() {
     assert_eq!(tiny_pipe.cached_bytes(), 0);
     assert_eq!(tiny_pipe.cached_td_entries(), 0);
     assert_eq!(tiny_pipe.cached_freq_entries(), 0);
+}
+
+#[test]
+fn fix4_fulmer_solvents_doublet_cap_dept_pulprog_and_gm_guard() {
+    use nmr_dsp::{
+        MultipletConfig, analyze_multiplets, apply_apodization,
+        solvent_exclusion_windows_for_nucleus,
+    };
+
+    // 1. All 12 Fulmer solvents present in solvent_exclusion_windows_for_nucleus (1H & 13C).
+    let in_win = |ppm: f64, wins: &[(f64, f64)]| wins.iter().any(|&(lo, hi)| ppm >= lo && ppm <= hi);
+    for (solv, h1_pts, c13_pts) in [
+        ("CDCl3", &[7.26][..], &[77.16][..]),
+        ("DMSO-d6", &[2.50, 3.33][..], &[39.52][..]),
+        ("CD3OD", &[3.31, 4.87][..], &[49.00][..]),
+        ("D2O", &[4.79][..], &[][..]),
+        ("Acetone-d6", &[2.05][..], &[29.84, 206.26][..]),
+        ("C6D6", &[7.16][..], &[128.06][..]),
+        ("CD2Cl2", &[5.32][..], &[53.84][..]),
+        ("CD3CN", &[1.94][..], &[1.32, 118.26][..]),
+        ("THF-d8", &[3.58, 1.72][..], &[67.21, 25.31][..]),
+        ("DMF-d7", &[8.03, 2.92, 2.75][..], &[163.15, 34.89, 29.76][..]),
+        ("Toluene-d8", &[2.08, 7.09, 7.00, 6.97][..], &[20.43, 137.48, 128.87, 127.96, 125.13][..]),
+        ("Pyridine-d5", &[8.74, 7.58, 7.22][..], &[150.35, 135.91, 123.87][..]),
+    ] {
+        let w1h = solvent_exclusion_windows_for_nucleus(solv, Some("1H"));
+        for &ppm in h1_pts {
+            assert!(in_win(ppm, &w1h), "{solv} 1H missing window for {ppm} ppm: {w1h:?}");
+        }
+        let w13c = solvent_exclusion_windows_for_nucleus(solv, Some("13C"));
+        for &ppm in c13_pts {
+            assert!(in_win(ppm, &w13c), "{solv} 13C missing window for {ppm} ppm: {w13c:?}");
+        }
+    }
+
+    // 2. Default max_cluster_hz is 18.5 Hz: unrelated singlets 22 Hz apart stay separate singlets,
+    //    and unequal-height lines (ratio 0.25 < 0.35) do not classify as a doublet.
+    let def_cfg = MultipletConfig::default();
+    assert!((def_cfg.max_cluster_hz - 18.5).abs() < 1e-12);
+
+    let n = 65_536usize;
+    let sf = 500.0;
+    let sw_hz = 6000.0;
+    let offset_ppm = 10.0;
+    let sw_ppm = sw_hz / sf;
+    let ppm_per_bin = sw_ppm / n as f64;
+    let hz_per_bin = sw_hz / n as f64;
+    let synth = |lines: &[(f64, f64)]| -> Vec<f64> {
+        let mut s = vec![0.0_f64; n];
+        for &(ppm, h) in lines {
+            let ck = (offset_ppm - ppm) / ppm_per_bin;
+            let g = 0.6 / hz_per_bin;
+            for (k, dst) in s.iter_mut().enumerate() {
+                let x = (k as f64 - ck) / g;
+                *dst += h / (1.0 + x * x);
+            }
+        }
+        s
+    };
+
+    // Two singlets 22 Hz apart (at 5.000 ppm and 5.000 - 22/500 = 4.956 ppm)
+    let spec_22hz = synth(&[(5.000, 100.0), (5.000 - 22.0 / sf, 100.0)]);
+    let cfg = MultipletConfig {
+        exclude_solvent_and_ref: false,
+        ..MultipletConfig::default()
+    };
+    let mults_22 = analyze_multiplets(&spec_22hz, offset_ppm, sw_hz, sf, "CDCl3", &cfg);
+    assert_eq!(mults_22.len(), 2, "22 Hz apart singlets must NOT merge: {mults_22:?}");
+    assert_eq!(mults_22[0].multiplicity, "s");
+    assert_eq!(mults_22[1].multiplicity, "s");
+
+    // Even if max_cluster_hz is manually widened to 25 Hz, 22 Hz spacing cannot classify as "d".
+    let wide_cfg = MultipletConfig {
+        max_cluster_hz: 25.0,
+        exclude_solvent_and_ref: false,
+        ..MultipletConfig::default()
+    };
+    let mults_22_wide = analyze_multiplets(&spec_22hz, offset_ppm, sw_hz, sf, "CDCl3", &wide_cfg);
+    assert_eq!(mults_22_wide.len(), 1);
+    assert_eq!(mults_22_wide[0].multiplicity, "m");
+
+    // Two lines 8 Hz apart with 1:4 height ratio (0.25 < 0.35) must NOT classify as "d".
+    let spec_uneq = synth(&[(5.000, 100.0), (5.000 - 8.0 / sf, 25.0)]);
+    let mults_uneq = analyze_multiplets(&spec_uneq, offset_ppm, sw_hz, sf, "CDCl3", &cfg);
+    assert_eq!(mults_uneq.len(), 1);
+    assert_eq!(mults_uneq[0].multiplicity, "m");
+
+    // 3. Bare "DEPT" / "dept" triggers phase-edited detection, excluding dept45 and dept90.
+    assert!(is_phase_edited_pulprog("DEPT"));
+    assert!(is_phase_edited_pulprog("dept"));
+    assert!(is_phase_edited_pulprog("<DEPT>"));
+    assert!(is_phase_edited_pulprog("dept135"));
+    assert!(!is_phase_edited_pulprog("dept45"));
+    assert!(!is_phase_edited_pulprog("DEPT45"));
+    assert!(!is_phase_edited_pulprog("dept90"));
+    assert!(!is_phase_edited_pulprog("DEPT90"));
+
+    // 4. Apodization::Gm guard: lb_hz >= 0.0 never overflows to +Inf / NaN; lb_hz == 0.0 is no-op;
+    //    positive lb_hz matches safe negative -lb_hz.abs().
+    let orig = vec![Complex64::new(1.0, 0.5); 4096];
+    let mut fid_zero = orig.clone();
+    apply_apodization(&mut fid_zero, 5000.0, Apodization::Gm { lb_hz: 0.0, gb: 0.2 });
+    assert_eq!(fid_zero, orig, "Gm with lb_hz=0.0 must be a no-op");
+
+    let mut fid_pos = orig.clone();
+    let mut fid_neg = orig.clone();
+    apply_apodization(&mut fid_pos, 5000.0, Apodization::Gm { lb_hz: 5.0, gb: 0.2 });
+    apply_apodization(&mut fid_neg, 5000.0, Apodization::Gm { lb_hz: -5.0, gb: 0.2 });
+    assert!(
+        fid_pos.iter().all(|z| z.re.is_finite() && z.im.is_finite()),
+        "positive lb_hz in Gm must never overflow to Inf/NaN"
+    );
+    assert_eq!(fid_pos, fid_neg, "positive lb_hz in Gm must match -lb_hz.abs()");
+
+    let mut fid_huge = orig;
+    apply_apodization(&mut fid_huge, 100.0, Apodization::Gm { lb_hz: 500.0, gb: 0.1 });
+    assert!(
+        fid_huge.iter().all(|z| z.re.is_finite() && z.im.is_finite()),
+        "extreme lb_hz in Gm must stay finite"
+    );
 }

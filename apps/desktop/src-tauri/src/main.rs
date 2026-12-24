@@ -5,14 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bondsmith_ai::tools::{PrivacyTier, default_osi_vault_root};
-
-/// Resolves the workspace root for `--mcp` confinement:
-/// explicit `--workspace-root` / `--root` flag, otherwise `bondsmith_ai::tools::default_osi_vault_root()`
-/// (`$OSI_VAULT_ROOT` -> `$BONDSMITH_WORKSPACE_ROOT` -> `$HOME/OSI-Vault` -> `<temp>/OSI-Vault`).
-fn resolve_mcp_workspace_root(cli_override: Option<PathBuf>) -> PathBuf {
-    cli_override.unwrap_or_else(default_osi_vault_root)
-}
+use bondsmith_ai::tools::{PrivacyTier, resolve_workspace_root};
 
 fn run_mcp_mode() {
     let mut bridge_url: Option<String> = None;
@@ -92,7 +85,7 @@ fn run_mcp_mode() {
         }
     }
 
-    let workspace_root = resolve_mcp_workspace_root(workspace_root_arg);
+    let workspace_root = resolve_workspace_root(workspace_root_arg);
     let _ = std::fs::create_dir_all(&workspace_root);
 
     let discovery = bondsmith_ai::config::LiveBridgeDiscovery {
@@ -176,11 +169,8 @@ mod tests {
     #[test]
     fn resolve_mcp_workspace_root_honors_explicit_cli_override() {
         let explicit = PathBuf::from("/custom/osi-workspace");
-        assert_eq!(
-            resolve_mcp_workspace_root(Some(explicit.clone())),
-            explicit
-        );
-        let default_root = resolve_mcp_workspace_root(None);
+        assert_eq!(resolve_workspace_root(Some(explicit.clone())), explicit);
+        let default_root = resolve_workspace_root(None);
         assert!(
             default_root.ends_with("OSI-Vault")
                 || std::env::var_os("BONDSMITH_WORKSPACE_ROOT").is_some()

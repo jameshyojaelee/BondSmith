@@ -9,13 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "ios"))]
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::AiError;
-
-static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Supported local subscription CLIs, direct API providers, and local inference servers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -525,10 +522,24 @@ pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), AiError> 
         fs::create_dir_all(parent)?;
     }
     let payload = serde_json::to_string_pretty(settings)?;
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
-    write_private_file(&tmp, payload.as_bytes())?;
-    fs::rename(&tmp, path)?;
+    let mut attempts = 0usize;
+    let tmp = loop {
+        attempts += 1;
+        let candidate = path.with_extension(format!("json.tmp-{}", random_uuid_v4()));
+        match write_private_file(&candidate, payload.as_bytes()) {
+            Ok(()) => break candidate,
+            Err(AiError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     enforce_private_permissions(path)?;
     Ok(())
 }
@@ -578,26 +589,51 @@ pub fn discover_live_bridge(
     Some(info)
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AiError> {
+fn random_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
     #[cfg(unix)]
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
+        use std::io::Read as _;
+        if let Ok(mut f) = fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            filled = true;
+        }
     }
-    #[cfg(not(unix))]
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let h1 = RandomState::new().build_hasher().finish();
+        let h2 = RandomState::new().build_hasher().finish();
+        bytes[..8].copy_from_slice(&h1.to_le_bytes());
+        bytes[8..].copy_from_slice(&h2.to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AiError> {
+    use std::io::Write as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        fs::write(path, bytes)?;
-        Ok(())
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
     }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 fn enforce_private_permissions(path: &Path) -> Result<(), AiError> {

@@ -56,6 +56,8 @@ export interface QuickInsertSelection {
 export interface QuickInsertModalProps {
   readonly open: boolean;
   readonly initialTab?: QuickInsertTab;
+  readonly activeTab?: "name" | "templates";
+  readonly onActiveTabChange?: (tab: "name" | "templates") => void;
   readonly initialQuery?: string;
   readonly results: readonly QuickInsertHit[];
   readonly templates?: readonly ChemTemplateDto[];
@@ -988,6 +990,8 @@ const SCOPED_STYLES = `
 export const QuickInsertModal: React.FC<QuickInsertModalProps> = ({
   open,
   initialTab = "search",
+  activeTab: controlledActiveTab,
+  onActiveTabChange,
   initialQuery = "",
   results,
   templates,
@@ -999,7 +1003,22 @@ export const QuickInsertModal: React.FC<QuickInsertModalProps> = ({
   onInsert,
   onSelectTemplate,
 }) => {
-  const [activeTab, setActiveTab] = useState<QuickInsertTab>(initialTab);
+  const [uncontrolledTab, setUncontrolledTab] = useState<QuickInsertTab>(initialTab);
+  const activeTab: QuickInsertTab =
+    controlledActiveTab !== undefined
+      ? controlledActiveTab === "templates"
+        ? "templates"
+        : "search"
+      : uncontrolledTab;
+  const setActiveTab = useCallback(
+    (next: QuickInsertTab) => {
+      if (controlledActiveTab === undefined) {
+        setUncontrolledTab(next);
+      }
+      onActiveTabChange?.(next === "templates" ? "templates" : "name");
+    },
+    [controlledActiveTab, onActiveTabChange],
+  );
   const [query, setQuery] = useState<string>(initialQuery);
   const [activeIndex, setActiveIndex] = useState<number>(0);
   const [templateCategory, setTemplateCategory] = useState<TemplateCategory>("All");
@@ -1022,7 +1041,9 @@ export const QuickInsertModal: React.FC<QuickInsertModalProps> = ({
   // Reset transient state when opened.
   useEffect(() => {
     if (!open) return;
-    setActiveTab(initialTab);
+    if (controlledActiveTab === undefined) {
+      setUncontrolledTab(initialTab);
+    }
     setQuery(initialQuery);
     setActiveIndex(0);
     setTemplateCategory("All");
@@ -1113,7 +1134,7 @@ export const QuickInsertModal: React.FC<QuickInsertModalProps> = ({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, onClose]);
+  }, [open, onClose, setActiveTab]);
 
   const effectiveTemplates = useMemo<readonly ChemTemplateDto[]>(
     () => (templates && templates.length > 0 ? templates : DEFAULT_CHEM_TEMPLATES),

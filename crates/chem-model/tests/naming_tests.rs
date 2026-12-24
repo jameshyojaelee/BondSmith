@@ -863,3 +863,93 @@ fn drawings_outside_coverage_return_none_without_panicking() {
     let long: Vec<&str> = vec!["C"; 5_000];
     assert_eq!(Sketch::chain(&long).name(), None);
 }
+
+#[test]
+fn ibuprofen_enantiomers_stereo_prefix_search_and_ez_naming() {
+    use chem_model::naming::scene_from_smiles;
+
+    // 1. (S)-ibuprofen and (R)-ibuprofen resolve with distinct CAS & valid stereochemistry.
+    let s_ibu = resolve_name_or_cas("(S)-ibuprofen").expect("(S)-ibuprofen");
+    assert_eq!(s_ibu.cas.as_deref(), Some("51146-56-6"));
+    let dex = resolve_name_or_cas("dexibuprofen").expect("dexibuprofen");
+    assert_eq!(dex.canonical_name, "(S)-ibuprofen");
+    assert_eq!(dex.cas.as_deref(), Some("51146-56-6"));
+    assert_eq!(
+        resolve_name_or_cas("51146-56-6").unwrap().canonical_name,
+        "(S)-ibuprofen"
+    );
+
+    let r_ibu = resolve_name_or_cas("(R)-ibuprofen").expect("(R)-ibuprofen");
+    assert_eq!(r_ibu.cas.as_deref(), Some("51146-57-7"));
+    assert_eq!(
+        resolve_name_or_cas("(-)-ibuprofen").unwrap().canonical_name,
+        "(R)-ibuprofen"
+    );
+    assert_ne!(s_ibu.smiles, r_ibu.smiles);
+
+    // Cross-check (S)/(R) parity against the systematic name parser.
+    let sys_s = parse_iupac_to_smiles("(S)-2-(4-isobutylphenyl)propanoic acid")
+        .expect("systematic (S)-ibuprofen");
+    let sys_r = parse_iupac_to_smiles("(R)-2-(4-isobutylphenyl)propanoic acid")
+        .expect("systematic (R)-ibuprofen");
+    let dep_s = scene_from_smiles(&s_ibu.smiles, "acs_journal_14_4pt", 14.4).expect("depict S");
+    let dep_r = scene_from_smiles(&r_ibu.smiles, "acs_journal_14_4pt", 14.4).expect("depict R");
+    assert_eq!(
+        structure_to_name(&dep_s.scene, Some(&sys_s), None).as_deref(),
+        Some("(S)-ibuprofen")
+    );
+    assert_eq!(
+        structure_to_name(&dep_r.scene, Some(&sys_r), None).as_deref(),
+        Some("(R)-ibuprofen")
+    );
+
+    // 2. Stereo-prefix fallback in search_chemicals when direct prefix search has 0 hits.
+    let hits = search_chemicals("(E)-aspirin", 5);
+    assert!(
+        hits.iter().any(|h| h.canonical_name == "aspirin"),
+        "expected stereo-prefix fallback hits for `(E)-aspirin`, got {hits:?}"
+    );
+    let r_hits = search_chemicals("(R)-ibuprofen", 5);
+    assert_eq!(r_hits[0].canonical_name, "(R)-ibuprofen");
+
+    // 3. E/Z double-bond stereochemistry counts in structure_to_name (brefeldin A regression).
+    let brefeldin_smi = "C[C@H]1CCC/C=C/[C@@H]2C[C@H](O)C[C@H]2[C@H](O)/C=C/C(=O)O1";
+    let mut dep_no_ez =
+        scene_from_smiles(brefeldin_smi, "acs_journal_14_4pt", 14.4).expect("depict brefeldin A");
+    // Mark C=C double bonds wavy (unspecified E/Z) while keeping all 5 chiral centers intact.
+    for b in &mut dep_no_ez.scene.bonds {
+        if b.order == BondOrder::Double {
+            let a_el = dep_no_ez
+                .scene
+                .atoms
+                .iter()
+                .find(|a| a.id == b.begin)
+                .map(|a| a.element.as_str());
+            let c_el = dep_no_ez
+                .scene
+                .atoms
+                .iter()
+                .find(|a| a.id == b.end)
+                .map(|a| a.element.as_str());
+            if a_el == Some("C") && c_el == Some("C") {
+                b.stereo = BondStereo::Wavy;
+            }
+        }
+    }
+    assert_eq!(
+        structure_to_name(&dep_no_ez.scene, Some(brefeldin_smi), None).as_deref(),
+        Some("brefeldin A"),
+        "canonical SMILES with extra E/Z bonds must win over drawing lacking E/Z"
+    );
+
+    // 4. Parser & depiction hardening: reject malformed bracket charges and oversized SMILES.
+    assert_eq!(parse_iupac_to_smiles("foo"), None);
+    assert!(scene_from_smiles("[C+-5]", "acs_journal_14_4pt", 14.4).is_none());
+    assert!(scene_from_smiles("[C-+2]", "acs_journal_14_4pt", 14.4).is_none());
+    assert!(scene_from_smiles("[C+foo]", "acs_journal_14_4pt", 14.4).is_none());
+    assert!(
+        scene_from_smiles(&"C".repeat(8_193), "acs_journal_14_4pt", 14.4).is_none(),
+        "SMILES > 8192 bytes must return None"
+    );
+    assert!(scene_from_smiles(&"C".repeat(8_192), "acs_journal_14_4pt", 14.4).is_none());
+}

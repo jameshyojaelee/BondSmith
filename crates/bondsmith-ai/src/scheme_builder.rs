@@ -276,6 +276,7 @@ pub fn add_molecule_to_scene(
 
 /// Declarative JSON input for `build_reaction_scheme`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReactionSchemeSpec {
     #[serde(default)]
     pub style_id: Option<String>,
@@ -295,6 +296,7 @@ pub struct ReactionSchemeSpec {
 
 /// One panel in a multi-panel publication scheme.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemePanelSpec {
     #[serde(default)]
     pub header: Option<String>,
@@ -335,6 +337,7 @@ const fn default_callout_radius() -> f64 {
 
 /// One horizontal row of reaction-scheme items (molecules, arrows, stamps, text).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemeRowSpec {
     #[serde(default)]
     pub items: Vec<SchemeItemSpec>,
@@ -395,7 +398,7 @@ const fn default_ring_opacity() -> f32 {
 
 /// One element placed horizontally along a [`SchemeRowSpec`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SchemeItemSpec {
     Molecule {
         smiles: String,
@@ -557,6 +560,18 @@ pub fn build_reaction_scheme(
             message: "provide at least one entry in `panels` or `rows`".to_owned(),
         });
     };
+
+    let total_items: usize = panels
+        .iter()
+        .flat_map(|p| p.rows.iter())
+        .map(|r| r.items.len())
+        .sum();
+    if total_items == 0 {
+        return Err(AiError::InvalidArgs {
+            tool: "build_reaction_scheme".to_owned(),
+            message: "reaction scheme rows/panels produced 0 items; provide at least one item in `rows[].items`".to_owned(),
+        });
+    }
 
     let mut scene = SceneGraph::new(&style.id);
     let mut ids = NextIds::from_scene(&scene);

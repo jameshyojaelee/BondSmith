@@ -507,14 +507,19 @@ fn project_cdxml(source: &SceneGraph) -> SceneGraph {
             let symbol = std::mem::replace(&mut a.element, "*".into());
             a.label_override = formula.or(a.label_override.take()).or(Some(symbol));
         }
-        // Deuterium and tritium arrive as `H` plus a mass number.
-        if let Some(mass) = match a.element.as_str() {
-            "D" => Some(2),
-            "T" => Some(3),
-            _ => None,
-        } {
-            a.element = "H".into();
-            a.isotope = Some(mass);
+        // Deuterium and tritium export `<t>D</t>`/`<t>T</t>` and round-trip as explicit `D`/`T`.
+        if a.element == "H" {
+            match a.isotope {
+                Some(2) => {
+                    a.element = "D".into();
+                    a.isotope = None;
+                }
+                Some(3) => {
+                    a.element = "T".into();
+                    a.isotope = None;
+                }
+                _ => {}
+            }
         }
     }
     for b in &mut s.bonds {
@@ -2111,4 +2116,98 @@ fn cdxml_multi_attachment_linker_and_anchor_relative_superatoms() {
         close(c_pos, Point2D::new(14.4, 0.0), 1e-6),
         "internal methyl carbon must be at anchor-relative (14.4, 0), got {c_pos:?}"
     );
+}
+
+#[test]
+fn cdxml_foreign_bond_length_normalizes_and_bondsmith_stays_exact() {
+    // Foreign CDXML drawn at 30.0 pt bond lengths (e.g. legacy 30 pt editor scale) normalizes to 14.4 pt.
+    let foreign_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CDXML>
+  <page id="1">
+    <fragment id="2">
+      <n id="10" p="0 0"/>
+      <n id="11" p="30 0"/>
+      <n id="12" p="60 0"/>
+      <b id="20" B="10" E="11"/>
+      <b id="21" B="11" E="12"/>
+    </fragment>
+    <graphic id="30" GraphicType="Line" ArrowType="FullHead" BoundingBox="120 0 90 0"/>
+    <t id="40" p="105 -20"><s size="10">cat.</s></t>
+  </page>
+</CDXML>"#;
+    let g = import_cdxml(foreign_xml).expect("import foreign CDXML");
+    let bond_len = (g.atoms[1].position.x - g.atoms[0].position.x)
+        .hypot(g.atoms[1].position.y - g.atoms[0].position.y);
+    assert!(
+        (bond_len - 14.4).abs() < 1e-6,
+        "foreign CDXML bond length should normalize to 14.4 pt, got {bond_len}"
+    );
+    let arrow_len = g.arrows[0].end.x - g.arrows[0].start.x;
+    assert!(
+        (arrow_len - 14.4).abs() < 1e-6,
+        "foreign CDXML arrow should scale proportionally, got {arrow_len}"
+    );
+    let text_dx = g.text_boxes[0].pos.x - g.atoms[2].position.x;
+    assert!(
+        (text_dx - 45.0 * (14.4 / 30.0)).abs() < 1e-6,
+        "foreign CDXML text should scale proportionally, got {text_dx}"
+    );
+
+    // BondSmith-exported CDXML keeps exact coordinates even when bond length != 14.4 pt.
+    let custom = scene(
+        vec![atom(1, "C", -12.0, 0.0), atom(2, "C", 12.0, 0.0)],
+        vec![bond(1, 1, 2, BondOrder::Single)],
+    );
+    let bs_xml = export_cdxml(&custom).expect("export BondSmith CDXML");
+    let rt = import_cdxml(&bs_xml).expect("re-import BondSmith CDXML");
+    let rt_len = (rt.atoms[1].position.x - rt.atoms[0].position.x)
+        .hypot(rt.atoms[1].position.y - rt.atoms[0].position.y);
+    assert!(
+        (rt_len - 24.0).abs() < 1e-6,
+        "BondSmith CDXML export must stay unscaled on round-trip, got {rt_len}"
+    );
+}
+
+#[test]
+fn cdx_reads_le_int32_charges_and_preserves_legacy_msb_charges() {
+    // Standard LE INT32 charges (+1, +2, -1, -2) as 4-byte Node_Charge (0x0421).
+    for (label, bytes, expected) in [
+        ("le +1", 1i32.to_le_bytes(), 1i8),
+        ("le +2", 2i32.to_le_bytes(), 2i8),
+        ("le -1", (-1i32).to_le_bytes(), -1i8),
+        ("le -2", (-2i32).to_le_bytes(), -2i8),
+        ("msb +1", [0, 0, 0, 1], 1i8),
+        ("msb -1", [0, 0, 0, 0xFF], -1i8),
+        ("msb -2", [0, 0, 0, 0xFE], -2i8),
+    ] {
+        let bytes_doc = fragment(&[node(
+            1,
+            0,
+            0,
+            &[prop(0x0402, &7u16.to_le_bytes()), prop(0x0421, &bytes)],
+        )]);
+        let g = import_cdx(&bytes_doc).expect(label);
+        assert_eq!(g.atoms[0].formal_charge, expected, "{label}");
+    }
+}
+
+#[test]
+fn cdxml_emits_d_and_t_labels_for_h_isotopes() {
+    let mut d_atom = atom(1, "H", -14.4, 0.0);
+    d_atom.isotope = Some(2);
+    let mut t_atom = atom(2, "H", 14.4, 0.0);
+    t_atom.isotope = Some(3);
+    let s = scene(
+        vec![d_atom, t_atom],
+        vec![bond(1, 1, 2, BondOrder::Single)],
+    );
+    let xml = export_cdxml(&s).expect("export CDXML");
+    assert!(xml.contains(">D<"), "expected <t>D</t> label in CDXML:\n{xml}");
+    assert!(xml.contains(">T<"), "expected <t>T</t> label in CDXML:\n{xml}");
+
+    let rt = import_cdxml(&xml).expect("re-import CDXML");
+    assert_eq!(rt.atoms[0].element, "D");
+    assert_eq!(rt.atoms[0].isotope, None);
+    assert_eq!(rt.atoms[1].element, "T");
+    assert_eq!(rt.atoms[1].isotope, None);
 }

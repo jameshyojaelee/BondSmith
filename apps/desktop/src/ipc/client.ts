@@ -3136,10 +3136,14 @@ export async function predictNmrShifts(): Promise<NmrPredictionReportDto | null>
   };
 }
 
-export async function autoAssignNmr(): Promise<AutoAssignSuggestion[]> {
+export interface AutoAssignSuggestionDto extends AutoAssignSuggestion {
+  readonly atomIds?: readonly string[];
+}
+
+export async function autoAssignNmr(): Promise<AutoAssignSuggestionDto[]> {
   if (isTauriRuntime()) {
     try {
-      const res = await studioInvoke<AutoAssignSuggestion[]>("nmr_auto_assign");
+      const res = await studioInvoke<AutoAssignSuggestionDto[]>("nmr_auto_assign");
       return Array.isArray(res) ? res : [];
     } catch {
       return [];

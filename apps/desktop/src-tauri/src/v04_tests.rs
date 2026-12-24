@@ -436,6 +436,10 @@ fn nmr_prediction_and_hungarian_auto_assign_emit_exact_camel_case_dto() {
     );
     let sug_json = serde_json::to_value(&suggestions[0]).expect("serialize AutoAssignSuggestionDto");
     assert!(sug_json.get("atomId").is_some());
+    assert!(
+        sug_json.get("atomIds").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()),
+        "AutoAssignSuggestionDto must expose non-empty camelCase atomIds: {sug_json}"
+    );
     assert!(sug_json.get("atomLabel").is_some());
     assert!(sug_json.get("multipletId").is_some());
     assert!(sug_json.get("predictedPpm").is_some());
@@ -616,6 +620,211 @@ fn symlink_safe_atomic_write_refuses_user_symlink_dir_and_allows_temp_paths() {
         assert!(err.contains("symbolic link directory"));
         assert!(!real_dir.join("evil.txt").exists());
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fix5_varian_fid_preservation_nonuniform_resampling_c13_o1p_and_pure_rust_smiles() {
+    use crate::multi_spectra_import::{DetectedVendorFormat, ImportedSpectrum1D};
+    use crate::v04_dto::{imported_spectrum_to_bruker_compat, scene_without_rdkit};
+
+    let root = scratch_dir("fix5_nmr");
+
+    // 1. Varian raw FID preservation (use_processed_only == false) + pulprog/te_kelvin + 13C default o1p=100.0
+    let varian_c13 = ImportedSpectrum1D {
+        vendor: DetectedVendorFormat::VarianAgilent,
+        title: "Varian 13C DEPT".to_owned(),
+        nucleus: "13C".to_owned(),
+        spectrometer_mhz: 125.77,
+        solvent: Some("CDCl3".to_owned()),
+        ppm_axis: vec![200.0, 0.0],
+        intensities: vec![1.0, 2.0],
+        is_frequency_domain: true,
+        raw_fid_re: Some(vec![1.0, 0.5, 0.25, 0.1]),
+        raw_fid_im: Some(vec![0.0, 0.1, 0.05, 0.0]),
+        sweep_width_hz: Some(25_154.0),
+        o1p_ppm: None,
+        pulprog: Some("dept135".to_owned()),
+        te_kelvin: Some(300.15),
+        source_label: "Varian / Agilent · dept.fid".to_owned(),
+    };
+    let (bruker_c13, use_processed_only) =
+        imported_spectrum_to_bruker_compat(&varian_c13, &root.join("dept.fid"))
+            .expect("varian compat");
+    assert!(
+        !use_processed_only,
+        "Varian dataset with raw FID must NOT force processed-only mode"
+    );
+    assert_eq!(bruker_c13.fid.len(), 4, "raw complex FID must be preserved");
+    assert_eq!(bruker_c13.acqus.pulprog, "dept135");
+    assert_eq!(bruker_c13.acqus.te_kelvin, Some(300.15));
+    assert!(
+        (bruker_c13.acqus.o1p - 100.0).abs() < 1e-6,
+        "missing 13C o1p_ppm must default to 100.0, got {}",
+        bruker_c13.acqus.o1p
+    );
+
+    // 2. Uniform frequency-domain axis: sw_ppm = (hi - lo) * N/(N-1) so ppm_at(N-1) == lo exactly!
+    let n = 101usize;
+    let hi = 10.0;
+    let lo = 0.0;
+    let uniform_ppm: Vec<f64> = (0..n)
+        .map(|k| hi - (k as f64) * ((hi - lo) / ((n - 1) as f64)))
+        .collect();
+    let uniform_spec = ImportedSpectrum1D {
+        vendor: DetectedVendorFormat::CsvTsv,
+        title: "Uniform CSV".to_owned(),
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: 500.0,
+        solvent: Some("CDCl3".to_owned()),
+        ppm_axis: uniform_ppm,
+        intensities: vec![1.0; n],
+        is_frequency_domain: true,
+        raw_fid_re: None,
+        raw_fid_im: None,
+        sweep_width_hz: None,
+        o1p_ppm: None,
+        pulprog: None,
+        te_kelvin: None,
+        source_label: "CSV · uniform.csv".to_owned(),
+    };
+    let (bruker_u, proc_only_u) =
+        imported_spectrum_to_bruker_compat(&uniform_spec, &root.join("uniform.csv"))
+            .expect("uniform compat");
+    assert!(proc_only_u);
+    let mut pipe = nmr_dsp::Pipeline1D::new();
+    let mut recipe = nmr_dsp::DspRecipe1D::for_experiment(&bruker_u);
+    recipe.baseline = nmr_dsp::BaselineMethod::None;
+    recipe.auto_reference = false;
+    let proc_u = pipe.process_bruker(&bruker_u, &recipe).expect("process uniform");
+    assert!((proc_u.ppm_at(0.0) - hi).abs() < 1e-9);
+    assert!(
+        (proc_u.ppm_at((n - 1) as f64) - lo).abs() < 1e-9,
+        "Processed1D::ppm_at(n - 1) must equal lo={lo}, got {}",
+        proc_u.ppm_at((n - 1) as f64)
+    );
+
+    // 3. Non-uniform sparse peak table (n <= 256) -> resampled as narrow Lorentzian sticks at exact shifts!
+    let peak_table = ImportedSpectrum1D {
+        vendor: DetectedVendorFormat::JcampDx,
+        title: "Sparse Peak Table".to_owned(),
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: 400.0,
+        solvent: Some("CDCl3".to_owned()),
+        ppm_axis: vec![7.26, 3.65, 1.22],
+        intensities: vec![10.0, 4.0, 6.0],
+        is_frequency_domain: true,
+        raw_fid_re: None,
+        raw_fid_im: None,
+        sweep_width_hz: None,
+        o1p_ppm: None,
+        pulprog: None,
+        te_kelvin: None,
+        source_label: "JCAMP-DX · peaks.jdx".to_owned(),
+    };
+    let (bruker_pt, proc_only_pt) =
+        imported_spectrum_to_bruker_compat(&peak_table, &root.join("peaks.jdx"))
+            .expect("peak table compat");
+    assert!(proc_only_pt);
+    let proc_pt = pipe
+        .process_bruker(&bruker_pt, &recipe)
+        .expect("process peak table");
+    assert!(
+        proc_pt.real.len() >= 1024,
+        "sparse peak table must be resampled onto a uniform grid"
+    );
+    // Tallest peak must be right at 7.26 ppm!
+    let (max_idx, _) = proc_pt
+        .real
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+    assert!(
+        (proc_pt.ppm_at(max_idx as f64) - 7.26).abs() < 0.02,
+        "peak table stick at 7.26 ppm drifted to {}",
+        proc_pt.ppm_at(max_idx as f64)
+    );
+
+    // 4. Non-uniform dense trace (n > 256) -> linearly interpolated onto uniform grid!
+    let mut dense_ppm = Vec::with_capacity(400);
+    let mut dense_y = Vec::with_capacity(400);
+    // 200 tightly spaced points around 9.0..7.0, gap, 200 points around 3.0..1.0 with peak at 2.0
+    for i in 0..200 {
+        let p = 9.0 - (i as f64) * 0.01;
+        dense_ppm.push(p);
+        dense_y.push(0.1);
+    }
+    for i in 0..200 {
+        let p = 3.0 - (i as f64) * 0.01;
+        dense_ppm.push(p);
+        let y = if (p - 2.0).abs() < 0.02 { 50.0 } else { 0.1 };
+        dense_y.push(y);
+    }
+    let dense_spec = ImportedSpectrum1D {
+        vendor: DetectedVendorFormat::CsvTsv,
+        title: "Gapped Dense CSV".to_owned(),
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: 400.0,
+        solvent: None,
+        ppm_axis: dense_ppm,
+        intensities: dense_y,
+        is_frequency_domain: true,
+        raw_fid_re: None,
+        raw_fid_im: None,
+        sweep_width_hz: None,
+        o1p_ppm: None,
+        pulprog: None,
+        te_kelvin: None,
+        source_label: "CSV · gapped.csv".to_owned(),
+    };
+    let (bruker_dense, _) =
+        imported_spectrum_to_bruker_compat(&dense_spec, &root.join("gapped.csv"))
+            .expect("dense compat");
+    let proc_dense = pipe
+        .process_bruker(&bruker_dense, &recipe)
+        .expect("process dense");
+    let (max_dense_idx, _) = proc_dense
+        .real
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+    assert!(
+        (proc_dense.ppm_at(max_dense_idx as f64) - 2.0).abs() < 0.05,
+        "gapped dense trace peak at 2.0 ppm drifted to {}",
+        proc_dense.ppm_at(max_dense_idx as f64)
+    );
+
+    // 5. Pure-Rust scene_without_rdkit uses chem_model::naming on desktop (not just wasm32).
+    let (scene, _note) =
+        scene_without_rdkit("CC(=O)Oc1ccccc1C(=O)O", "acs_journal_14_4pt", 14.4)
+            .expect("pure-Rust naming::scene_from_smiles on desktop");
+    assert_eq!(scene.atoms.len(), 13);
+    let roundtrip_smiles = chem_model::naming::scene_to_smiles(&scene).expect("scene_to_smiles");
+    assert!(!roundtrip_smiles.is_empty());
+
+    // 6. AutoAssignSuggestionDto carries all symmetry-equivalent atomIds (e.g. para-xylene / phenylacetaldehyde).
+    let mut engine = EngineCore::new();
+    engine
+        .open_lab_example("phenylacetaldehyde_nmr")
+        .expect("open phenylacetaldehyde");
+    let suggestions = engine.auto_assign_nmr();
+    assert!(
+        suggestions.iter().any(|s| s.atom_ids.len() >= 2),
+        "expected at least one symmetry-equivalent multiplet with >=2 atomIds: {suggestions:?}"
+    );
+
+    // 7. bruker_import updated error messages never claim JCAMP-DX or Varian are "not supported yet".
+    let fake_jdx = root.join("sample.jdx");
+    fs::write(&fake_jdx, b"##TITLE=test\n").unwrap();
+    let jdx_err = crate::bruker_import::resolve_bruker_1d_experiments(&fake_jdx)
+        .expect_err("bruker-only resolver rejects .jdx");
+    assert!(
+        !jdx_err.contains("not supported yet"),
+        "stale 'not supported yet' message in bruker_import: {jdx_err}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

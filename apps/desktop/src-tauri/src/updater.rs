@@ -6,14 +6,15 @@
 //!   traversal in asset names, verifies the installer against `SHA256SUMS.txt`, deletes it on any
 //!   mismatch, and only then hands it to the OS launcher.
 
-use std::fs;
-use std::io::{Read, Write};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API_URL: &str =
@@ -23,6 +24,7 @@ pub const GUIDE_BOOK_URL: &str = "https://jameshyojaelee.github.io/BondSmith/gui
 const REPO_PATH_PREFIX: &str = "/jameshyojaelee/BondSmith/";
 const SHA256SUMS_NAME: &str = "SHA256SUMS.txt";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_API_BYTES: u64 = 1024 * 1024;
 const MAX_SUMS_BYTES: u64 = 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -90,6 +92,14 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 // Release metadata
 // =============================================================================
 
+fn linux_x64_asset_name(is_appimage: bool) -> &'static str {
+    if is_appimage {
+        "BondSmith-Linux-x64.AppImage"
+    } else {
+        "BondSmith-Linux-x64.deb"
+    }
+}
+
 /// Exact installer asset for this build's OS + CPU architecture.
 #[must_use]
 pub fn platform_asset_name() -> Option<&'static str> {
@@ -100,7 +110,7 @@ pub fn platform_asset_name() -> Option<&'static str> {
     } else if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
         Some("BondSmith-Windows-x64-Setup.exe")
     } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-        Some("BondSmith-Linux-x64.AppImage")
+        Some(linux_x64_asset_name(std::env::var_os("APPIMAGE").is_some()))
     } else {
         None
     }
@@ -207,6 +217,14 @@ fn allowed_redirect_host(host: &str) -> bool {
     )
 }
 
+fn is_allowed_redirect_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.host_str().is_some_and(allowed_redirect_host)
+}
+
 /// Accepts only `https://github.com/jameshyojaelee/BondSmith/…` as a starting download URL
 /// (no userinfo, port, or dot-segments). CDN hosts (`objects.githubusercontent.com`,
 /// `release-assets.githubusercontent.com`) are only allowed as redirect targets.
@@ -261,12 +279,11 @@ pub fn expected_sha256(sums: &str, asset: &str) -> Option<String> {
     })
 }
 
-pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut f = fs::File::open(path)?;
+pub fn sha256_reader<R: Read>(reader: &mut R) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -275,13 +292,60 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut f = fs::File::open(path)?;
+    sha256_reader(&mut f)
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn refuse_symlink(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing symlinked {label}: {}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {label} {}: {e}", path.display())),
+    }
+}
+
 /// Verifies `part` against `expected`; on match renames it to `dest`, otherwise deletes it.
 pub fn verify_and_finalize(part: &Path, dest: &Path, expected: &str) -> Result<String, String> {
-    let actual = match sha256_file(part) {
+    if let Some(parent) = dest.parent() {
+        refuse_symlink(parent, "download directory")?;
+    }
+    refuse_symlink(dest, "destination file")?;
+    refuse_symlink(part, "staging file")?;
+
+    let mut file = match fs::File::open(part) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(part);
+            return Err(format!("cannot hash download: {e}"));
+        }
+    };
+    verify_open_handle_and_finalize(&mut file, part, dest, expected, false)
+}
+
+fn verify_open_handle_and_finalize(
+    file: &mut fs::File,
+    part: &Path,
+    dest: &Path,
+    expected: &str,
+    make_executable: bool,
+) -> Result<String, String> {
+    if let Some(parent) = dest.parent() {
+        refuse_symlink(parent, "download directory")?;
+    }
+    refuse_symlink(dest, "destination file")?;
+
+    let actual = match file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| sha256_reader(file))
+    {
         Ok(h) => h,
         Err(e) => {
             let _ = fs::remove_file(part);
@@ -294,6 +358,19 @@ pub fn verify_and_finalize(part: &Path, dest: &Path, expected: &str) -> Result<S
             "SHA-256 mismatch: expected {expected}, got {actual}; the download was deleted"
         ));
     }
+    #[cfg(unix)]
+    if make_executable {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(part);
+            return Err(format!("cannot set executable permissions on AppImage: {e}"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = make_executable;
+
+    // Re-check destination symlink immediately before atomic rename.
+    refuse_symlink(dest, "destination file")?;
     if dest.exists() {
         fs::remove_file(dest).map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
     }
@@ -307,9 +384,7 @@ pub fn verify_and_finalize(part: &Path, dest: &Path, expected: &str) -> Result<S
 
 fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, String> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
-        let ok = attempt.previous().len() < 6
-            && attempt.url().scheme() == "https"
-            && attempt.url().host_str().is_some_and(allowed_redirect_host);
+        let ok = attempt.previous().len() < 6 && is_allowed_redirect_url(attempt.url());
         if ok {
             attempt.follow()
         } else {
@@ -327,7 +402,7 @@ fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, S
         .map_err(|e| format!("HTTP client init failed: {e}"))
 }
 
-/// Blocking: queries GitHub `releases/latest` (4 s timeout). Never returns an error.
+/// Blocking: queries GitHub `releases/latest` (4 s timeout, 1 MiB response cap). Never returns an error.
 #[must_use]
 pub fn check_update_blocking() -> UpdateInfo {
     let Ok(client) = http_client(Some(CHECK_TIMEOUT)) else {
@@ -338,20 +413,90 @@ pub fn check_update_blocking() -> UpdateInfo {
         .header("Accept", "application/vnd.github+json")
         .send();
     match resp {
-        Ok(r) if r.status().is_success() => match r.text() {
-            Ok(body) => parse_release_json(&body, CURRENT_VERSION, platform_asset_name()),
-            Err(_) => offline_info(CURRENT_VERSION),
-        },
+        Ok(r) if r.status().is_success() => {
+            let mut bytes = Vec::new();
+            match r.take(MAX_API_BYTES + 1).read_to_end(&mut bytes) {
+                Ok(_) if (bytes.len() as u64) <= MAX_API_BYTES => match String::from_utf8(bytes) {
+                    Ok(body) => parse_release_json(&body, CURRENT_VERSION, platform_asset_name()),
+                    Err(_) => offline_info(CURRENT_VERSION),
+                },
+                _ => offline_info(CURRENT_VERSION),
+            }
+        }
         _ => offline_info(CURRENT_VERSION),
     }
 }
 
-fn downloads_dir() -> PathBuf {
-    std::env::var_os("HOME")
+fn private_updates_dir() -> Result<PathBuf, String> {
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Caches")
+                .join("BondSmith")
+                .join("updates")
+        })
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("BondSmith").join("updates"))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE").map(|h| {
+                    PathBuf::from(h)
+                        .join("AppData")
+                        .join("Local")
+                        .join("BondSmith")
+                        .join("updates")
+                })
+            })
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("BondSmith").join("updates"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".cache").join("BondSmith").join("updates"))
+            })
+    };
+
+    let dir = match base {
+        Some(p) => p,
+        None => std::env::temp_dir().join(format!("bondsmith-updates-{}", Uuid::new_v4())),
+    };
+
+    if dir.exists() {
+        refuse_symlink(&dir, "private updates directory")?;
+    } else {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .map_err(|e| format!("cannot create private updates directory {}: {e}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot secure private updates directory {}: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+fn downloads_dir() -> Result<PathBuf, String> {
+    if let Some(dl) = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|h| PathBuf::from(h).join("Downloads"))
-        .filter(|d| d.is_dir())
-        .unwrap_or_else(std::env::temp_dir)
+        && let Ok(meta) = fs::symlink_metadata(&dl)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        return Ok(dl);
+    }
+    private_updates_dir()
 }
 
 fn fetch_text(client: &reqwest::blocking::Client, url: &Url) -> Result<String, String> {
@@ -369,18 +514,44 @@ fn fetch_text(client: &reqwest::blocking::Client, url: &Url) -> Result<String, S
     Ok(buf)
 }
 
-fn fetch_to_file(client: &reqwest::blocking::Client, url: &Url, path: &Path) -> Result<(), String> {
+fn create_private_staging_file(dir: &Path, resolved_asset: &str) -> Result<(PathBuf, fs::File), String> {
+    refuse_symlink(dir, "download directory")?;
+    for _ in 0..16 {
+        let part = dir.join(format!("{resolved_asset}.{}.part", Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&part) {
+            Ok(file) => return Ok((part, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create staging file {}: {e}", part.display())),
+        }
+    }
+    Err("cannot allocate unique staging file name".into())
+}
+
+fn fetch_to_open_file(
+    client: &reqwest::blocking::Client,
+    url: &Url,
+    file: &mut fs::File,
+    path: &Path,
+) -> Result<(), String> {
     let resp = client
         .get(url.clone())
         .send()
         .map_err(|e| format!("download failed: {e}"))?;
     if !resp.status().is_success() {
+        let _ = fs::remove_file(path);
         return Err(format!("download failed: HTTP {}", resp.status()));
     }
-    let mut file = fs::File::create(path).map_err(|e| format!("cannot create download: {e}"))?;
-    let copied = std::io::copy(&mut resp.take(MAX_INSTALLER_BYTES + 1), &mut file);
-    let ok = matches!(copied, Ok(n) if n <= MAX_INSTALLER_BYTES) && file.flush().is_ok();
-    drop(file);
+    let copied = std::io::copy(&mut resp.take(MAX_INSTALLER_BYTES + 1), file);
+    let ok = matches!(copied, Ok(n) if n <= MAX_INSTALLER_BYTES)
+        && file.flush().is_ok()
+        && file.sync_all().is_ok();
     if !ok {
         let _ = fs::remove_file(path);
         return Err("download interrupted or too large".into());
@@ -440,13 +611,17 @@ pub fn validate_download_request(req: &DownloadUpdateRequest) -> Result<(Url, Ur
     Ok((installer, sums))
 }
 
-fn download_and_open_blocking(req: &DownloadUpdateRequest) -> Result<DownloadUpdateResult, String> {
-    let (_req_installer, _req_sums) = validate_download_request(req)?;
-    // Re-resolve authoritative release metadata & asset URLs from GitHub API inside Rust rather
-    // than trusting webview-supplied URLs alone.
-    let latest = check_update_blocking();
-    let expected_asset = platform_asset_name()
-        .ok_or_else(|| "automatic update download is not supported on this platform".to_owned())?;
+fn resolve_authoritative_download<'a>(
+    req: &DownloadUpdateRequest,
+    latest: &'a UpdateInfo,
+    expected_asset: &str,
+) -> Result<(&'a str, Url, Url), String> {
+    if latest.status == "offline_or_private" {
+        return Err(
+            "GitHub Releases unreachable or rate-limited; try again or open the Releases page"
+                .to_owned(),
+        );
+    }
     let resolved_asset = latest
         .asset_name
         .as_deref()
@@ -467,17 +642,34 @@ fn download_and_open_blocking(req: &DownloadUpdateRequest) -> Result<DownloadUpd
         .ok_or_else(|| format!("latest release is missing {SHA256SUMS_NAME}"))?;
     let installer_url = validate_download_url(installer_raw)?;
     let sums_url = validate_download_url(sums_raw)?;
+    Ok((resolved_asset, installer_url, sums_url))
+}
+
+fn download_and_open_blocking(req: &DownloadUpdateRequest) -> Result<DownloadUpdateResult, String> {
+    let (_req_installer, _req_sums) = validate_download_request(req)?;
+    // Re-resolve authoritative release metadata & asset URLs from GitHub API inside Rust rather
+    // than trusting webview-supplied URLs alone.
+    let latest = check_update_blocking();
+    let expected_asset = platform_asset_name()
+        .ok_or_else(|| "automatic update download is not supported on this platform".to_owned())?;
+    let (resolved_asset, installer_url, sums_url) =
+        resolve_authoritative_download(req, &latest, expected_asset)?;
     let client = http_client(Some(Duration::from_secs(30 * 60)))?;
 
     let sums = fetch_text(&client, &sums_url)?;
     let expected = expected_sha256(&sums, resolved_asset)
         .ok_or_else(|| format!("{SHA256SUMS_NAME} has no entry for {resolved_asset}"))?;
 
-    let dir = downloads_dir();
+    let dir = downloads_dir()?;
+    refuse_symlink(&dir, "download directory")?;
     let dest = dir.join(resolved_asset);
-    let part = dir.join(format!("{resolved_asset}.part"));
-    fetch_to_file(&client, &installer_url, &part)?;
-    let sha256 = verify_and_finalize(&part, &dest, &expected)?;
+    refuse_symlink(&dest, "destination file")?;
+    let (part, mut file) = create_private_staging_file(&dir, resolved_asset)?;
+    fetch_to_open_file(&client, &installer_url, &mut file, &part)?;
+    let make_executable = resolved_asset.ends_with(".AppImage");
+    let sha256 =
+        verify_open_handle_and_finalize(&mut file, &part, &dest, &expected, make_executable)?;
+    drop(file);
     let opened = open_with_os(&dest).is_ok();
     Ok(DownloadUpdateResult {
         path: dest.to_string_lossy().into_owned(),
@@ -695,5 +887,98 @@ mod tests {
         assert!(!part2.exists(), "mismatched download deleted");
         assert!(!dest2.exists(), "mismatched download never finalized");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fix5_updater_redirect_linux_asset_offline_message_and_symlink_guards() {
+        // 1. Linux x64 asset selection: AppImage when APPIMAGE is set, .deb otherwise.
+        assert_eq!(linux_x64_asset_name(true), "BondSmith-Linux-x64.AppImage");
+        assert_eq!(linux_x64_asset_name(false), "BondSmith-Linux-x64.deb");
+
+        // 2. Redirect URL validator rejects userinfo, explicit ports, non-https, and foreign hosts.
+        assert!(is_allowed_redirect_url(
+            &Url::parse("https://objects.githubusercontent.com/github-production-release-asset/1/abc").unwrap()
+        ));
+        assert!(is_allowed_redirect_url(
+            &Url::parse("https://release-assets.githubusercontent.com/asset.dmg").unwrap()
+        ));
+        for bad in [
+            "https://user:pass@github.com/jameshyojaelee/BondSmith/x.dmg",
+            "https://user@objects.githubusercontent.com/x.dmg",
+            "https://objects.githubusercontent.com:8443/x.dmg",
+            "http://github.com/jameshyojaelee/BondSmith/x.dmg",
+            "https://evil.example/x.dmg",
+        ] {
+            assert!(
+                !is_allowed_redirect_url(&Url::parse(bad).unwrap()),
+                "redirect must reject {bad}"
+            );
+        }
+
+        // 3. offline_or_private status returns clear network/rate-limit error message.
+        let req = DownloadUpdateRequest {
+            download_url: "https://github.com/jameshyojaelee/BondSmith/releases/download/v0.4.1/BondSmith-macOS-arm64.dmg".into(),
+            asset_name: "BondSmith-macOS-arm64.dmg".into(),
+            sha256sums_url: "https://github.com/jameshyojaelee/BondSmith/releases/download/v0.4.1/SHA256SUMS.txt".into(),
+        };
+        let err = resolve_authoritative_download(
+            &req,
+            &offline_info("0.4.0"),
+            "BondSmith-macOS-arm64.dmg",
+        )
+        .expect_err("offline_or_private must fail cleanly");
+        assert_eq!(
+            err,
+            "GitHub Releases unreachable or rate-limited; try again or open the Releases page"
+        );
+
+        // 4. private_updates_dir never returns raw std::env::temp_dir() directly and sets 0700 on Unix.
+        let priv_dir = private_updates_dir().expect("private_updates_dir");
+        assert_ne!(priv_dir, std::env::temp_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "private updates dir must have 0700 mode");
+        }
+
+        // 5. Open-handle verification sets 0755 for AppImage and refuses symlink destination.
+        let dir = std::env::temp_dir().join(format!("bondsmith-updater-fix5-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        let (part, mut f) =
+            create_private_staging_file(&dir, "BondSmith-Linux-x64.AppImage").unwrap();
+        f.write_all(b"abc").unwrap();
+        f.sync_all().unwrap();
+        let dest = dir.join("BondSmith-Linux-x64.AppImage");
+        let got = verify_open_handle_and_finalize(&mut f, &part, &dest, abc, true)
+            .expect("verify AppImage");
+        drop(f);
+        assert_eq!(got, abc);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "verified AppImage must be chmod 0755");
+        }
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("victim.txt");
+            fs::write(&target, b"keep").unwrap();
+            let sym_dest = dir.join("BondSmith-sym.dmg");
+            std::os::unix::fs::symlink(&target, &sym_dest).unwrap();
+            let (part2, mut f2) = create_private_staging_file(&dir, "BondSmith-sym.dmg").unwrap();
+            f2.write_all(b"abc").unwrap();
+            let err = verify_open_handle_and_finalize(&mut f2, &part2, &sym_dest, abc, false)
+                .expect_err("must refuse symlink destination");
+            drop(f2);
+            let _ = fs::remove_file(&part2);
+            assert!(err.contains("symlink"), "got: {err}");
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

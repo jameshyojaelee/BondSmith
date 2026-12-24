@@ -908,3 +908,86 @@ fn bonded_ar_skipped_superatom_charge_not_double_counted_and_multirow_reagent_ca
         "far multi-row component (perp=250) must not be classified as Reagent"
     );
 }
+
+#[test]
+fn aromatic_five_ring_nh_and_ion_electron_mass() {
+    // 1. Pyrrole drawn with BondOrder::Aromatic and no explicit H -> C4H5N (~67.091)
+    let mut pyrrole = SceneGraph::default();
+    let elems = ["N", "C", "C", "C", "C"];
+    for (i, el) in elems.iter().enumerate() {
+        let a = std::f64::consts::TAU * (i as f64) / 5.0;
+        pyrrole
+            .atoms
+            .push(SceneAtom::new(AtomId(i as u64 + 1), *el, a.cos() * 14.4, a.sin() * 14.4));
+    }
+    for i in 0..5u64 {
+        pyrrole.bonds.push(SceneBond::new(
+            BondId(i + 1),
+            AtomId(i + 1),
+            AtomId((i + 1) % 5 + 1),
+            BondOrder::Aromatic,
+        ));
+    }
+    let pyr = calculate_scene_formula(&pyrrole);
+    assert_eq!(pyr.formula, "C4H5N");
+    assert!((pyr.average_mw - 67.091).abs() < 0.01, "pyrrole MW={}", pyr.average_mw);
+
+    // 2. Indole (5+6 fused aromatic) -> C8H7N
+    let mut indole = pyrrole.clone();
+    // Add 4 carbons fused to C2(id=2)-C3(id=3)
+    for i in 6..=9u64 {
+        indole
+            .atoms
+            .push(SceneAtom::new(AtomId(i), "C", 20.0 + (i as f64) * 5.0, 0.0));
+    }
+    for (idx, (u, v)) in [(2, 6), (6, 7), (7, 8), (8, 9), (9, 3)].into_iter().enumerate() {
+        indole.bonds.push(SceneBond::new(
+            BondId(6 + idx as u64),
+            AtomId(u),
+            AtomId(v),
+            BondOrder::Aromatic,
+        ));
+    }
+    let ind = calculate_scene_formula(&indole);
+    assert_eq!(ind.formula, "C8H7N");
+
+    // 3. Pyridine (6-ring aromatic) stays C5H5N (~79.10)
+    let mut pyridine = SceneGraph::default();
+    let p_elems = ["N", "C", "C", "C", "C", "C"];
+    for (i, el) in p_elems.iter().enumerate() {
+        let a = std::f64::consts::TAU * (i as f64) / 6.0;
+        pyridine
+            .atoms
+            .push(SceneAtom::new(AtomId(i as u64 + 1), *el, a.cos() * 14.4, a.sin() * 14.4));
+    }
+    for i in 0..6u64 {
+        pyridine.bonds.push(SceneBond::new(
+            BondId(i + 1),
+            AtomId(i + 1),
+            AtomId((i + 1) % 6 + 1),
+            BondOrder::Aromatic,
+        ));
+    }
+    let py = calculate_scene_formula(&pyridine);
+    assert_eq!(py.formula, "C5H5N");
+    assert!((py.average_mw - 79.10).abs() < 0.02, "pyridine MW={}", py.average_mw);
+
+    // 4. Oxazole (5-ring with O + N) keeps 0 H on N -> C3H3NO
+    let mut oxazole = pyrrole.clone();
+    oxazole.atoms[1].element = "O".to_owned();
+    assert_eq!(calculate_scene_formula(&oxazole).formula, "C3H3NO");
+
+    // 5. Ion exact_mass subtracts net_charge * ELECTRON_MASS_DA (NH4+ vs neutral NH4).
+    let mut nh4_plus = SceneGraph::default();
+    let mut n_pos = SceneAtom::new(AtomId(1), "N", 0.0, 0.0);
+    n_pos.formal_charge = 1;
+    nh4_plus.atoms.push(n_pos);
+    let ion_sum = calculate_scene_formula(&nh4_plus);
+    assert_eq!(ion_sum.formula, "H4N+");
+    let expected_nh4_plus = 14.003_074_004_43 + 4.0 * 1.007_825_032_23 - 0.000_548_579_909_065;
+    assert!(
+        (ion_sum.exact_mass - expected_nh4_plus).abs() < 1e-6,
+        "NH4+ exact_mass={}, expected={expected_nh4_plus}",
+        ion_sum.exact_mass
+    );
+}

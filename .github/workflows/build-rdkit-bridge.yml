@@ -184,6 +184,7 @@ jobs:
           sha256sum -c ./*.sha256
           cat ./*.sha256 > SHA256SUMS
           gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+             --prerelease --latest=false \
              --title "libchem_rdkit ${GITHUB_REF_NAME}" \
              --notes "Self-contained libchem_rdkit (RDKit + CoordGen + InChI). Verify with SHA256SUMS and 'gh attestation verify'." \
              ./*.tar.gz ./*.sha256 SHA256SUMS

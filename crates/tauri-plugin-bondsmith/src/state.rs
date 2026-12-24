@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -109,7 +109,7 @@ impl StudioPaths {
         raw: &str,
         picker_grants: Option<&HashSet<PathBuf>>,
     ) -> Result<PathBuf, String> {
-        if raw.chars().any(char::is_control) {
+        if raw.contains('\0') || raw.chars().any(char::is_control) {
             return Err("PATH_TRAVERSAL: path contains disallowed control characters".to_owned());
         }
         let raw = raw.trim();
@@ -117,11 +117,10 @@ impl StudioPaths {
             return Err("path is empty".to_owned());
         }
 
-        let canonical_vault_root = canonicalize_best_effort(&self.vault_root())?;
-
         // 1. `vault://` URI -> resolve relative to `OSI-Vault/` root.
         if let Some(rel) = raw.strip_prefix("vault://") {
             validate_vault_relative_str(rel)?;
+            let canonical_vault_root = canonicalize_best_effort(&self.vault_root())?;
             let candidate = self.vault_root().join(rel);
             let canonical = canonicalize_best_effort(&candidate)?;
             if !canonical.starts_with(&canonical_vault_root) {
@@ -137,6 +136,7 @@ impl StudioPaths {
         }
 
         let path = Path::new(raw);
+        reject_unsafe_path_prefixes_or_roots(path)?;
 
         // 2. Absolute path -> ONLY allowed if already inside `canonical_vault_root` (excluding
         //    `.osi/`) OR matching an explicit host-registered `picker_grants` canonical entry.
@@ -147,6 +147,7 @@ impl StudioPaths {
             {
                 return Err(PATH_TRAVERSAL_ERR.to_owned());
             }
+            let canonical_vault_root = canonicalize_best_effort(&self.vault_root())?;
             let canonical = canonicalize_best_effort(path)?;
             if canonical.starts_with(&canonical_vault_root) {
                 reject_hidden_osi_under(&canonical, &canonical_vault_root)?;
@@ -162,6 +163,7 @@ impl StudioPaths {
 
         // 3. Plain relative path -> resolve inside `self.vault` (`OSI-Vault/Chemistry/`).
         validate_vault_relative_str(raw)?;
+        let canonical_vault_root = canonicalize_best_effort(&self.vault_root())?;
         let canonical_chemistry = canonicalize_best_effort(&self.vault)?;
         let candidate = self.vault.join(path);
         let canonical = canonicalize_best_effort(&candidate)?;
@@ -175,6 +177,35 @@ impl StudioPaths {
     }
 }
 
+/// Returns `true` when a path segment resolves to the hidden `.osi` metadata directory,
+/// including Windows NTFS trailing dots/spaces (e.g. `.osi.`, `.osi `).
+fn is_hidden_osi_segment(seg: &str) -> bool {
+    seg.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".osi")
+}
+
+/// Rejects Windows UNC/DeviceNS prefixes and non-absolute paths carrying a drive prefix or
+/// root directory (`C:foo`, `\foo`) before any filesystem metadata or canonicalize call.
+fn reject_unsafe_path_prefixes_or_roots(path: &Path) -> Result<(), String> {
+    let is_abs = path.is_absolute();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix)
+                if matches!(
+                    prefix.kind(),
+                    Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                ) =>
+            {
+                return Err(PATH_TRAVERSAL_ERR.to_owned());
+            }
+            Component::Prefix(_) | Component::RootDir if !is_abs => {
+                return Err(PATH_TRAVERSAL_ERR.to_owned());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Validates a relative path segment string for `vault://` URIs and plain relative document paths:
 /// rejects empty strings, leading/trailing/empty slashes, backslashes, `.` / `..`, and `.osi`.
 fn validate_vault_relative_str(rel: &str) -> Result<(), String> {
@@ -185,7 +216,7 @@ fn validate_vault_relative_str(rel: &str) -> Result<(), String> {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(format!("PATH_TRAVERSAL: invalid relative path `{rel}`"));
         }
-        if seg.eq_ignore_ascii_case(".osi") {
+        if is_hidden_osi_segment(seg) {
             return Err("PATH_TRAVERSAL: hidden .osi paths are not accessible".to_owned());
         }
     }
@@ -208,7 +239,7 @@ fn reject_hidden_osi_under(
     };
     for comp in rel.components() {
         if let Component::Normal(name) = comp
-            && name.to_string_lossy().eq_ignore_ascii_case(".osi")
+            && is_hidden_osi_segment(&name.to_string_lossy())
         {
             return Err("PATH_TRAVERSAL: hidden .osi paths are not accessible".to_owned());
         }
@@ -323,6 +354,7 @@ impl BondSmithState {
         if !path.is_absolute() {
             return Err("picker grant path must be absolute".to_owned());
         }
+        reject_unsafe_path_prefixes_or_roots(path)?;
         if path
             .components()
             .any(|c| matches!(c, Component::ParentDir))

@@ -951,3 +951,97 @@ fn p1_3_p2_3_dsp_recipe_fields_float_validation_and_package_hardening() {
         Err(PackageError::InvalidPreviewSvg)
     ));
 }
+
+#[test]
+fn load_chemz_rejects_duplicate_entries_and_excessive_archive_len() {
+    let dir = scratch("dup_and_len");
+    let (ok_path, mut files) = valid_chemz(&dir);
+
+    // 1. Craft a ZIP with two identical entry names by rewriting raw equal-length bytes
+    //    (ZipWriter refuses to emit duplicates directly).
+    files.push(("exports/dup_a.txt".to_owned(), b"one".to_vec()));
+    files.push(("exports/dup_b.txt".to_owned(), b"two".to_vec()));
+    let dup_zip = dir.join("dup.chemz");
+    write_zip(&dup_zip, &files);
+    let mut raw = std::fs::read(&dup_zip).unwrap();
+    let needle = b"exports/dup_b.txt";
+    let replacement = b"exports/dup_a.txt";
+    let mut replaced = 0usize;
+    let mut i = 0;
+    while i + needle.len() <= raw.len() {
+        if &raw[i..i + needle.len()] == needle {
+            raw[i..i + needle.len()].copy_from_slice(replacement);
+            replaced += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    assert_eq!(replaced, 2, "expected local + central directory header matches");
+    // Note: CRC32 in ZIP covers file contents, not filenames, so rewriting equal-length names
+    // produces a structurally valid malicious ZIP carrying duplicate entry names.
+    std::fs::write(&dup_zip, &raw).unwrap();
+    assert!(
+        matches!(
+            load_chemz(&dup_zip),
+            Err(PackageError::Validation(_)) | Err(PackageError::Zip { .. })
+        ),
+        "expected duplicate entry rejection"
+    );
+
+    // 2. Archive with > MAX_PACKAGE_ENTRIES (10_000) entries rejected before iterating.
+    let (_base, base_files) = valid_chemz(&dir);
+    let mut many_entries = base_files;
+    for i in 0..10_001 {
+        many_entries.push((format!("exports/f_{i}.txt"), Vec::new()));
+    }
+    let many_zip = dir.join("many.chemz");
+    write_zip(&many_zip, &many_entries);
+    assert!(
+        matches!(load_chemz(&many_zip), Err(PackageError::Validation(msg)) if msg.contains("entry limit")),
+        "expected entry limit error before iteration"
+    );
+
+    let _ = ok_path;
+}
+
+#[cfg(unix)]
+#[test]
+fn save_chemz_and_save_chem_dir_refuse_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch("symlink_guard");
+    let study = study_with(ethanol());
+    let real_target_dir = dir.join("real_target");
+    std::fs::create_dir_all(&real_target_dir).unwrap();
+
+    // Parent symlink attack
+    let link_parent = dir.join("link_parent");
+    symlink(&real_target_dir, &link_parent).unwrap();
+    assert!(matches!(
+        save_chemz(&study, &link_parent.join("out.chemz")),
+        Err(PackageError::UnsafeArchiveEntry(_))
+    ));
+    assert!(matches!(
+        save_chem_dir(&study, &link_parent.join("out.chem")),
+        Err(PackageError::UnsafeArchiveEntry(_))
+    ));
+
+    // Leaf symlink attack (dangling and existing)
+    let real_file = real_target_dir.join("secret.txt");
+    std::fs::write(&real_file, "keep me").unwrap();
+    let leaf_zip_link = dir.join("leaf.chemz");
+    symlink(&real_file, &leaf_zip_link).unwrap();
+    assert!(matches!(
+        save_chemz(&study, &leaf_zip_link),
+        Err(PackageError::UnsafeArchiveEntry(_))
+    ));
+    assert_eq!(std::fs::read_to_string(&real_file).unwrap(), "keep me");
+
+    let leaf_dir_link = dir.join("leaf.chem");
+    symlink(&real_target_dir, &leaf_dir_link).unwrap();
+    assert!(matches!(
+        save_chem_dir(&study, &leaf_dir_link),
+        Err(PackageError::UnsafeArchiveEntry(_))
+    ));
+}

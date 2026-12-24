@@ -14,10 +14,14 @@ export type ChemicalCopyFormat = "smiles" | "mol_v2000" | "cdxml";
 export interface ExportOptionsModalProps {
   readonly open: boolean;
   readonly onClose: () => void;
-  readonly onExport: (req: ExportOptionsRequest) => Promise<void>;
-  readonly onOpenInFigsmith: () => Promise<void>;
-  readonly onExportChemicalFormat?: (format: ChemicalExportFormat) => void | Promise<void>;
-  readonly onCopyChemicalText?: (format: ChemicalCopyFormat) => void | Promise<void>;
+  readonly onExport: (req: ExportOptionsRequest) => void | boolean | Promise<void | boolean>;
+  readonly onOpenInFigsmith: () => void | boolean | Promise<void | boolean>;
+  readonly onExportChemicalFormat?: (
+    format: ChemicalExportFormat,
+  ) => void | boolean | Promise<void | boolean>;
+  readonly onCopyChemicalText?: (
+    format: ChemicalCopyFormat,
+  ) => void | boolean | Promise<void | boolean>;
   readonly compoundLabel?: string;
 }
 
@@ -504,14 +508,18 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
   const submit = async (): Promise<void> => {
     setBusy(true);
     try {
-      await onExport({
+      const result = await onExport({
         format,
         path: null,
         transparentBg,
         outlineText: textAlwaysOutlined ? true : outlineText,
         dpi,
       });
-      onClose();
+      if (result !== false) {
+        onClose();
+      }
+    } catch {
+      // Keep modal open on failure; caller reports error
     } finally {
       setBusy(false);
     }
@@ -522,14 +530,18 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
     setChemBusyFormat(chemFormat);
     setChemDoneFormat(null);
     try {
-      await onExportChemicalFormat(chemFormat);
-      setChemDoneFormat(chemFormat);
-      if (feedbackTimerRef.current !== null) {
-        window.clearTimeout(feedbackTimerRef.current);
+      const result = await onExportChemicalFormat(chemFormat);
+      if (result !== false) {
+        setChemDoneFormat(chemFormat);
+        if (feedbackTimerRef.current !== null) {
+          window.clearTimeout(feedbackTimerRef.current);
+        }
+        feedbackTimerRef.current = window.setTimeout(() => {
+          setChemDoneFormat(null);
+        }, 2200);
       }
-      feedbackTimerRef.current = window.setTimeout(() => {
-        setChemDoneFormat(null);
-      }, 2200);
+    } catch {
+      // Do not show green confirmation on error
     } finally {
       setChemBusyFormat(null);
     }
@@ -539,14 +551,18 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
     if (!onCopyChemicalText || copyBusyFormat !== null) return;
     setCopyBusyFormat(copyFormat);
     try {
-      await onCopyChemicalText(copyFormat);
-      setCopiedFormat(copyFormat);
-      if (feedbackTimerRef.current !== null) {
-        window.clearTimeout(feedbackTimerRef.current);
+      const result = await onCopyChemicalText(copyFormat);
+      if (result !== false) {
+        setCopiedFormat(copyFormat);
+        if (feedbackTimerRef.current !== null) {
+          window.clearTimeout(feedbackTimerRef.current);
+        }
+        feedbackTimerRef.current = window.setTimeout(() => {
+          setCopiedFormat(null);
+        }, 1800);
       }
-      feedbackTimerRef.current = window.setTimeout(() => {
-        setCopiedFormat(null);
-      }, 1800);
+    } catch {
+      // Do not show green confirmation on error
     } finally {
       setCopyBusyFormat(null);
     }
@@ -790,8 +806,11 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
             disabled={anyBusy}
             onClick={() => {
               setBusy(true);
-              void onOpenInFigsmith()
-                .then(() => onClose())
+              void Promise.resolve(onOpenInFigsmith())
+                .then((res) => {
+                  if (res !== false) onClose();
+                })
+                .catch(() => undefined)
                 .finally(() => setBusy(false));
             }}
           >

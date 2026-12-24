@@ -187,7 +187,8 @@ pub fn export_structure_dialog(
     })
 }
 
-/// Native folder picker (`folder` = true / omitted) or file picker (`.zip`, `fid`, `acqus`, `1r`) for Bruker 1D.
+/// Native folder picker (`folder` = true / omitted) or file picker (`.zip`, `fid`, `acqus`, `1r`,
+/// `.jdx`, `.dx`, `.csv`, `.tsv`) for Bruker, Varian/Agilent, JCAMP-DX, and CSV/TSV 1D NMR.
 #[tauri::command(async)]
 pub fn spectra_pick_bruker_folder(
     folder: Option<bool>,
@@ -202,18 +203,50 @@ pub fn spectra_pick_bruker_folder(
             d = d.set_directory(dir);
         }
         if folder {
-            d.set_title("Open Bruker 1D experiment or sample folder").pick_folder()
+            d.set_title("Open 1D NMR folder (Bruker or Varian .fid)")
+                .pick_folder()
         } else {
             // Do not set an extension filter: macOS NSOpenPanel filters strictly by extension
-            // and would grey out real extensionless Bruker files (`fid`, `acqus`, `1r`, `procs`).
-            d.set_title("Open zipped Bruker folder or a Bruker file (fid / acqus / 1r)")
+            // and would grey out real extensionless Bruker/Varian files (`fid`, `acqus`, `procpar`, `1r`, `procs`).
+            d.set_title("Open 1D NMR file (Bruker ZIP/fid/acqus, Varian, JCAMP-DX, CSV/TSV)")
                 .pick_file()
         }
     })?;
     let Some(path) = picked else {
-        return Ok(DialogOutcome::cancelled("Open Bruker data"));
+        return Ok(DialogOutcome::cancelled("Open NMR data"));
     };
-    // Perform ZIP extraction and Bruker disk I/O outside the engine mutex.
+    // Perform vendor detection, ZIP extraction, and disk I/O outside the engine mutex.
+    if matches!(
+        crate::multi_spectra_import::detect_vendor_format(&path),
+        Some(
+            crate::multi_spectra_import::DetectedVendorFormat::JcampDx
+                | crate::multi_spectra_import::DetectedVendorFormat::VarianAgilent
+                | crate::multi_spectra_import::DetectedVendorFormat::CsvTsv
+        )
+    ) {
+        let spec = crate::multi_spectra_import::load_multi_vendor_1d(&path)?;
+        let res = {
+            let mut engine = state
+                .engine
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_owned())?;
+            engine.install_imported_spectrum_1d(&spec, &path, None, true)?
+        };
+        let vendor_label = res
+            .vendor_label
+            .clone()
+            .unwrap_or_else(|| res.vendor.label().to_owned());
+        let name = res.loaded.name.clone();
+        return Ok(DialogOutcome {
+            cancelled: false,
+            message: format!("Loaded {name} ({vendor_label})"),
+            result: Some(BrukerImportDto {
+                loaded: res.loaded,
+                experiments: Vec::new(),
+            }),
+        });
+    }
+
     let prepared = crate::backend::prepare_bruker_import(&path.to_string_lossy())?;
     let imported = {
         let mut engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;

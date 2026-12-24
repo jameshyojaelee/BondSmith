@@ -42,6 +42,7 @@ export interface TitleBarProps {
   readonly onOpenQuickInsert?: () => void;
   readonly onOpenExamples?: () => void;
   readonly onOpenConformer3D?: () => void;
+  readonly canvasEmpty?: boolean;
 }
 
 const SHORT_STYLE_CHIP: Record<StyleSheetId, string> = {
@@ -144,6 +145,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   onOpenQuickInsert,
   onOpenExamples,
   onOpenConformer3D,
+  canvasEmpty = false,
 }) => {
   const [openMenu, setOpenMenu] = useState<"none" | "style" | "export">("none");
   const menuHostRef = useRef<HTMLDivElement | null>(null);
@@ -370,6 +372,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
                 type="button"
                 role="menuitem"
                 className="popover-action-row"
+                disabled={canvasEmpty}
+                title={canvasEmpty ? "Draw or insert a molecule first" : undefined}
                 onClick={() => {
                   onOpenExportOptions();
                   setOpenMenu("none");
@@ -383,6 +387,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
                 type="button"
                 role="menuitem"
                 className="popover-action-row"
+                disabled={canvasEmpty}
+                title={canvasEmpty ? "Draw or insert a molecule first" : undefined}
                 onClick={() => {
                   onCopyProfile("universal_mac_pdf14");
                   setOpenMenu("none");
@@ -395,6 +401,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
                 type="button"
                 role="menuitem"
                 className="popover-action-row"
+                disabled={canvasEmpty}
+                title={canvasEmpty ? "Draw or insert a molecule first" : undefined}
                 onClick={() => {
                   onCopyProfile("ms_office_svg_first");
                   setOpenMenu("none");
@@ -408,6 +416,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
                 type="button"
                 role="menuitem"
                 className="popover-action-row"
+                disabled={canvasEmpty}
+                title={canvasEmpty ? "Draw or insert a molecule first" : undefined}
                 onClick={() => {
                   onOpenInFigsmith();
                   setOpenMenu("none");

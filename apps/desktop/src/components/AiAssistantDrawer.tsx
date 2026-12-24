@@ -118,6 +118,7 @@ export interface AiAssistantDrawerProps {
   readonly pendingAiPrompt?: PendingAiPrompt | null;
   readonly onConsumePendingAiPrompt?: (id: number) => void;
   readonly structureContext?: StructureReviewContext;
+  readonly blockingModalOpen?: boolean;
 }
 
 interface ProviderCard {
@@ -302,6 +303,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   pendingAiPrompt = null,
   onConsumePendingAiPrompt,
   structureContext,
+  blockingModalOpen = false,
 }) => {
   const [tab, setTab] = useState<DrawerTab>("assistant");
   const [providers, setProviders] = useState<AiProvidersInfo | null>(null);
@@ -496,7 +498,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   }, [open, tab]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || blockingModalOpen) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -506,7 +508,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, onClose]);
+  }, [open, blockingModalOpen, onClose]);
 
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
@@ -514,7 +516,10 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
 
   const selectProvider = useCallback(
     (kind: AiProviderKind) => {
-      const preserveModel = (modelDraftTouchedRef.current && modelDraft.trim().length > 0) || selectedKind === kind;
+      if (kind !== selectedKind) {
+        modelDraftTouchedRef.current = false;
+      }
+      const preserveModel = selectedKind === kind;
       setSelectedKind(kind);
       setConnTest(null);
       const detected = providers?.providers.find((p) => p.kind === kind);
@@ -1258,16 +1263,38 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                         </label>
                       )}
                       {hasBaseUrl(card.kind) && (
-                        <label className="ai-field">
-                          <span>Base URL (optional)</span>
-                          <input
-                            type="url"
-                            value={baseUrlDraft}
-                            onChange={(e) => setBaseUrlDraft(e.target.value)}
-                            placeholder={card.kind === "ollama_local" ? "http://127.0.0.1:11434" : "https://api.openai.com/v1"}
-                            spellCheck={false}
-                          />
-                        </label>
+                        <>
+                          <label className="ai-field">
+                            <span>Base URL (optional)</span>
+                            <input
+                              type="url"
+                              value={baseUrlDraft}
+                              onChange={(e) => setBaseUrlDraft(e.target.value)}
+                              placeholder={card.kind === "ollama_local" ? "http://127.0.0.1:11434" : "https://api.openai.com/v1"}
+                              spellCheck={false}
+                            />
+                          </label>
+                          {card.kind === "open_ai_compatible_api" && (
+                            <div className="ai-baseurl-presets" role="group" aria-label="Base URL presets">
+                              {(
+                                [
+                                  { label: "OpenAI", url: "https://api.openai.com/v1" },
+                                  { label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
+                                  { label: "LM Studio", url: "http://localhost:1234/v1" },
+                                ] as const
+                              ).map((preset) => (
+                                <button
+                                  key={preset.label}
+                                  type="button"
+                                  className={`ai-preset-chip ${baseUrlDraft.trim() === preset.url ? "is-active" : ""}`}
+                                  onClick={() => setBaseUrlDraft(preset.url)}
+                                >
+                                  {preset.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
                       )}
                       {hasApiKey(card.kind) && (
                         <label className="ai-field">

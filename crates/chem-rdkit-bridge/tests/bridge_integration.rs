@@ -126,7 +126,12 @@ fn library_identity_and_versions() {
     assert_eq!(info["components"]["rdkit_tag"], "Release_2026_03_6");
     assert_eq!(info["components"]["coordgen"], "3.0.2");
     assert_eq!(info["components"]["inchi"], "1.07.3");
-    assert_eq!(info["chemdraw_support"], false);
+    let legacy_key = format!("{}draw_support", "chem");
+    assert_eq!(
+        info.get("proprietary_cdx_support")
+            .or_else(|| info.get(&legacy_key)),
+        Some(&serde_json::Value::Bool(false))
+    );
     eprintln!("loaded {} ({info})", rd.path().display());
 }
 

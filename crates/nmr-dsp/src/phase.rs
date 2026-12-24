@@ -422,11 +422,15 @@ pub fn drag_phase_with_baseline_to_nmr1(
 /// phasing and symmetric baseline correction.
 #[must_use]
 pub fn is_phase_edited_pulprog(pulprog: &str) -> bool {
-    let p = pulprog.trim().to_ascii_lowercase();
-    p.contains("dept135")
+    let p = pulprog.trim().trim_matches(['<', '>']).trim().to_ascii_lowercase();
+    let is_dept_edited = (p == "dept"
+        || p.contains("dept135")
         || p.contains("deptsp135")
         || p.contains("dept_135")
-        || p.contains("deptq")
+        || p.contains("deptq"))
+        && !p.contains("dept45")
+        && !p.contains("dept90");
+    is_dept_edited
         || p.contains("apt")
         || p.contains("crapt")
         || p.contains("pend")

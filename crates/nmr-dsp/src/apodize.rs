@@ -115,12 +115,17 @@ pub fn apply_apodization(fid: &mut [Complex64], sw_hz: f64, window: Apodization)
             }
         }
         Apodization::Gm { lb_hz, gb } => {
+            if !lb_hz.is_finite() || lb_hz == 0.0 || !gb.is_finite() {
+                return;
+            }
             let gb_clamped = gb.clamp(1e-6, 1.0);
-            let a = -PI * lb_hz;
+            // Bruker GM requires lb_hz < 0 (resolution enhancement); coerce any positive
+            // lb_hz to -lb_hz.abs() so b > 0 and the Gaussian term decays instead of exploding.
+            let a = PI * lb_hz.abs();
             let b = a / (2.0 * gb_clamped * aq);
             for (i, z) in fid.iter_mut().enumerate() {
                 let t = i as f64 * dt;
-                *z *= (a * t - b * t * t).exp();
+                *z *= (a * t - b * t * t).min(700.0).exp();
             }
         }
         Apodization::Sine { ssb } => {

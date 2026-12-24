@@ -333,6 +333,8 @@ pub struct NmrPredictionReportDto {
 #[serde(rename_all = "camelCase")]
 pub struct AutoAssignSuggestionDto {
     pub atom_id: String,
+    #[serde(rename = "atomIds")]
+    pub atom_ids: Vec<String>,
     pub atom_label: String,
     pub multiplet_id: String,
     pub predicted_ppm: f64,
@@ -1280,9 +1282,8 @@ struct SmilesBond {
 
 /// A drawing of `smiles` made without RDKit, and a note for the user when it leaves something out.
 ///
-/// The browser build has no RDKit at all, so it uses the full 2D layout of `chem_model::naming`
-/// and refuses what that cannot read.
-#[cfg(target_arch = "wasm32")]
+/// Uses the pure-Rust 2D layout engine of `chem_model::naming` on all platforms (desktop and WASM)
+/// whenever RDKit is unavailable, refusing inputs that cannot be parsed cleanly.
 pub fn scene_without_rdkit(
     smiles: &str,
     style_id: &str,
@@ -1295,15 +1296,6 @@ pub fn scene_without_rdkit(
         n => format!(". The configuration of {n} stereocenter(s) or double bond(s) is not shown"),
     };
     Ok((drawing.scene, note))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn scene_without_rdkit(
-    smiles: &str,
-    style_id: &str,
-    bond_len_pt: f64,
-) -> Result<(SceneGraph, String), String> {
-    Ok((fallback_scene_from_smiles(smiles, style_id, bond_len_pt)?, String::new()))
 }
 
 /// Lightweight pure-Rust SMILES parser + deterministic 2D coordinate layout fallback used ONLY
@@ -1708,6 +1700,107 @@ fn parse_bracket_atom(inner: &str) -> Result<SmilesAtom, String> {
 // ImportedSpectrum1D -> Bruker1D Adapter & Overlay Trace Builder
 // =============================================================================
 
+fn is_uniform_ppm_axis(ppm: &[f64]) -> bool {
+    let n = ppm.len();
+    if n < 2 {
+        return false;
+    }
+    let mut steps: Vec<f64> = ppm.windows(2).map(|w| (w[0] - w[1]).abs()).collect();
+    steps.sort_by(f64::total_cmp);
+    let med = steps[steps.len() / 2];
+    if !med.is_finite() || med <= 1e-12 {
+        return false;
+    }
+    steps.iter().all(|&d| (d - med).abs() <= 0.01 * med)
+}
+
+/// Resamples a non-uniformly spaced 1D spectrum (`##PEAK TABLE`, `##XYPOINTS`, or gapped CSV)
+/// onto a monotonically descending uniform ppm grid so `Processed1D::ppm_at(k)` places every
+/// signal at its exact chemical shift.
+///
+/// - Sparse peak tables (`n <= 256` with non-uniform spacing or `n == 1`) are synthesized as
+///   narrow Lorentzian sticks on an 8192-point grid.
+/// - Dense/continuous non-uniform traces (`n > 256`) are linearly interpolated onto a uniform
+///   grid of `n` points.
+fn resample_non_uniform_to_uniform(
+    ppm_axis: &[f64],
+    intensities: &[f64],
+    is_c13: bool,
+) -> (f64, f64, Vec<f64>) {
+    let n = ppm_axis.len().min(intensities.len());
+    let mut pairs: Vec<(f64, f64)> = ppm_axis[..n]
+        .iter()
+        .copied()
+        .zip(intensities[..n].iter().copied())
+        .filter(|(p, y)| p.is_finite() && y.is_finite())
+        .collect();
+    // Ensure descending chemical shift order (high ppm -> low ppm).
+    if !pairs.windows(2).all(|w| w[0].0 >= w[1].0) {
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
+    if pairs.is_empty() {
+        return (if is_c13 { 200.0 } else { 10.0 }, if is_c13 { 200.0 } else { 10.0 }, vec![0.0; 2]);
+    }
+    let hi = pairs[0].0;
+    let lo = pairs[pairs.len() - 1].0;
+
+    if pairs.len() <= 256 {
+        // Sparse peak table -> narrow Lorentzian stick spectrum on uniform grid.
+        let raw_span = (hi - lo).abs();
+        let pad = (raw_span * 0.05).max(if is_c13 { 5.0 } else { 0.5 });
+        let grid_hi = hi + pad;
+        let grid_lo = lo - pad;
+        let m: usize = 8_192;
+        let step = (grid_hi - grid_lo) / ((m - 1) as f64);
+        let sw_ppm = (grid_hi - grid_lo) * (m as f64 / (m - 1) as f64);
+        let gamma = (if is_c13 { 0.04_f64 } else { 0.005_f64 }).max(step * 2.0);
+        let half_win = ((80.0 * gamma) / step).ceil() as isize;
+        let mut out = vec![0.0_f64; m];
+        for &(pk_ppm, pk_amp) in &pairs {
+            let k0 = ((grid_hi - pk_ppm) / step).round() as isize;
+            let k_start = (k0 - half_win).max(0) as usize;
+            let k_end = (k0 + half_win).min((m - 1) as isize) as usize;
+            for (k, dst) in out.iter_mut().enumerate().take(k_end + 1).skip(k_start) {
+                let x_ppm = grid_hi - (k as f64) * step;
+                let dx = (x_ppm - pk_ppm) / gamma;
+                *dst += pk_amp / (1.0 + dx * dx);
+            }
+        }
+        (grid_hi, sw_ppm, out)
+    } else {
+        // Dense continuous non-uniform trace -> O(M + N) linear interpolation onto uniform grid.
+        let m = pairs
+            .len()
+            .clamp(256, crate::multi_spectra_import::MAX_IMPORT_POINTS);
+        let span = (hi - lo).abs().max(1e-3);
+        let step = span / ((m - 1) as f64);
+        let sw_ppm = span * (m as f64 / (m - 1) as f64);
+        let mut out = Vec::with_capacity(m);
+        let mut j = 0usize;
+        for k in 0..m {
+            let target_ppm = hi - (k as f64) * step;
+            while j + 1 < pairs.len() && pairs[j + 1].0 >= target_ppm {
+                j += 1;
+            }
+            let y = if j + 1 < pairs.len() {
+                let (x0, y0) = pairs[j];
+                let (x1, y1) = pairs[j + 1];
+                let dx = x0 - x1;
+                if dx.abs() > 1e-15 {
+                    let t = ((x0 - target_ppm) / dx).clamp(0.0, 1.0);
+                    y0 + t * (y1 - y0)
+                } else {
+                    y0
+                }
+            } else {
+                pairs[j].1
+            };
+            out.push(y);
+        }
+        (hi, sw_ppm, out)
+    }
+}
+
 /// Builds an in-memory [`Bruker1D`] container from any normalized [`ImportedSpectrum1D`]
 /// (JCAMP-DX, CSV/TSV, Varian/Agilent, or synthetic reference spectra), supporting both
 /// processed-only frequency-domain spectra and raw complex FIDs.
@@ -1720,16 +1813,30 @@ pub fn imported_spectrum_to_bruker_compat(
     } else {
         spec.nucleus.trim()
     };
+    let nuc_upper = nuc.to_ascii_uppercase();
+    let is_c13 = nuc_upper == "C" || nuc_upper.contains("13C") || nuc_upper.contains("C13");
     let solvent = spec.solvent.as_deref().unwrap_or("").trim();
     let sf_mhz = if spec.spectrometer_mhz.is_finite() && spec.spectrometer_mhz > 0.0 {
         spec.spectrometer_mhz
-    } else if nuc.to_ascii_uppercase().contains("13C") {
+    } else if is_c13 {
         125.77
     } else {
         500.13
     };
+    let pulprog = spec
+        .pulprog
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("zg30");
+    let te_kelvin = spec
+        .te_kelvin
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .or(Some(298.15));
 
-    let has_freq = spec.is_frequency_domain && spec.ppm_axis.len() >= 2 && spec.ppm_axis.len() == spec.intensities.len();
+    let has_freq = spec.is_frequency_domain
+        && !spec.ppm_axis.is_empty()
+        && spec.ppm_axis.len() == spec.intensities.len();
     let has_raw_fid = spec
         .raw_fid_re
         .as_ref()
@@ -1739,25 +1846,40 @@ pub fn imported_spectrum_to_bruker_compat(
         return Err("imported spectrum contains neither frequency-domain data nor a raw FID".into());
     }
 
-    let (offset_ppm, sw_ppm) = if has_freq {
-        let hi = spec.ppm_axis[0];
-        let lo = spec.ppm_axis[spec.ppm_axis.len() - 1];
-        let span = (hi - lo).abs().max(1e-3);
-        (hi.max(lo), span)
+    // Preserve raw complex FID whenever available (e.g. Varian `.fid` folders and JCAMP FIDs)
+    // so interactive drag-phasing, LB, ZF, baseline correction, and DEPT work natively!
+    let use_processed_only = !has_raw_fid;
+
+    let (offset_ppm, sw_ppm, processed_real_opt) = if use_processed_only {
+        let n = spec.ppm_axis.len();
+        if n >= 2 && is_uniform_ppm_axis(&spec.ppm_axis) {
+            let hi = spec.ppm_axis[0].max(spec.ppm_axis[n - 1]);
+            let lo = spec.ppm_axis[0].min(spec.ppm_axis[n - 1]);
+            let span = (hi - lo).abs().max(1e-3);
+            // Scale by N/(N-1) so `Processed1D::ppm_at(N - 1) = offset_ppm - ((N-1)/N)*sw_ppm == lo`.
+            let sw = span * (n as f64 / (n - 1) as f64);
+            (hi, sw, Some(spec.intensities.clone()))
+        } else {
+            let (grid_hi, grid_sw, resampled) =
+                resample_non_uniform_to_uniform(&spec.ppm_axis, &spec.intensities, is_c13);
+            (grid_hi, grid_sw, Some(resampled))
+        }
     } else {
-        let sw_hz_raw = spec.sweep_width_hz.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(sf_mhz * 12.0);
+        let default_sw_ppm = if is_c13 { 200.0 } else { 12.0 };
+        let sw_hz_raw = spec
+            .sweep_width_hz
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(sf_mhz * default_sw_ppm);
         let sw_p = sw_hz_raw / sf_mhz;
-        let center = spec.o1p_ppm.filter(|v| v.is_finite()).unwrap_or(5.0);
-        (center + 0.5 * sw_p, sw_p)
+        let default_o1p = if is_c13 { 100.0 } else { 5.0 };
+        let center = spec.o1p_ppm.filter(|v| v.is_finite()).unwrap_or(default_o1p);
+        (center + 0.5 * sw_p, sw_p, None)
     };
     let sw_hz = sw_ppm * sf_mhz;
     let o1p = offset_ppm - 0.5 * sw_ppm;
     let o1 = o1p * sf_mhz;
     let sfo1 = sf_mhz + o1 / 1e6;
 
-    // Prefer frequency-domain processed-only fast path whenever already frequency-domain
-    // (JCAMP-DX, CSV/TSV, synthetic, Varian S_SPEC) so exact imported ppm/intensity is preserved.
-    let use_processed_only = has_freq;
     let td_real = if use_processed_only {
         0usize
     } else {
@@ -1795,7 +1917,8 @@ pub fn imported_spectrum_to_bruker_compat(
          ##$AQ_mod= 3\n\
          ##$NUC1= <{}>\n\
          ##$SOLVENT= <{}>\n\
-         ##$PULPROG= <zg30>\n\
+         ##$PULPROG= <{}>\n\
+         ##$TE= {:.2}\n\
          ##END=\n",
         spec.title.replace(['\r', '\n'], " "),
         td_real.max(2),
@@ -1807,6 +1930,8 @@ pub fn imported_spectrum_to_bruker_compat(
         o1p,
         nuc,
         solvent,
+        pulprog,
+        te_kelvin.unwrap_or(298.15),
     );
     fs::write(tmp_dir.join("acqus"), acqus_text.as_bytes())
         .map_err(|e| format!("write compat acqus: {e}"))?;
@@ -1828,17 +1953,18 @@ pub fn imported_spectrum_to_bruker_compat(
         o1p,
         dspfvs: 0,
         decim: 0,
-        grpdly: None,
+        grpdly: Some(0.0),
         digmod: 0,
         aq_mod: 3,
         nuc1: nuc.to_owned(),
         solvent: solvent.to_owned(),
-        pulprog: "zg30".to_owned(),
-        te_kelvin: Some(298.15),
+        pulprog: pulprog.to_owned(),
+        te_kelvin,
     };
 
     if use_processed_only {
-        let n = spec.intensities.len();
+        let real = processed_real_opt.unwrap_or_else(|| spec.intensities.clone());
+        let n = real.len();
         let procs = ProcessingParams {
             si: n,
             dtypp: SampleType::F64,
@@ -1857,7 +1983,6 @@ pub fn imported_spectrum_to_bruker_compat(
             pknl: false,
             fcor: 0.5,
         };
-        let real = spec.intensities.clone();
         let mut digest_bytes = Vec::with_capacity(n.min(4096) * 8);
         for &v in real.iter().take(4096) {
             digest_bytes.extend_from_slice(&v.to_le_bytes());

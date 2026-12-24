@@ -8,6 +8,29 @@
       name="description"
       content="Complete offline handbook for BondSmith v0.4.0: speed-of-thought structure drawing, offline Name/CAS-to-Structure &amp; 64 templates, bidirectional CDX/CDXML/MOL/SDF interop &amp; 3D XYZ export, publication reaction schemes &amp; stoichiometry, multi-vendor 120fps 1D NMR &amp; stacking, offline 1H/13C shift prediction + Hungarian auto-assign, med-chem &amp; 3D conformers, 16 local bondsmith-mcp tools, and a 1-page printable lab cheat sheet."
     />
+    <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/guide/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="BondSmith" />
+    <meta property="og:title" content="BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D NMR &amp; MCP Handbook" />
+    <meta
+      property="og:description"
+      content="Complete offline handbook for BondSmith v0.4.0: hover-key structure drawing, offline Name/CAS-to-Structure and 64 templates, bidirectional CDX/CDXML/MOL/SDF interop and 3D Conformer XYZ export, multi-vendor 120fps 1D NMR, shift prediction + Hungarian auto-assign, and 16 local bondsmith-mcp tools."
+    />
+    <meta property="og:url" content="https://jameshyojaelee.github.io/BondSmith/guide/" />
+    <meta property="og:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="BondSmith v0.4.0 showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D NMR &amp; MCP Handbook" />
+    <meta
+      name="twitter:description"
+      content="Complete offline handbook for BondSmith v0.4.0: hover-key drawing, offline Name/CAS-to-Structure, bidirectional CDX/CDXML/MOL/SDF interop, multi-vendor 120fps 1D NMR, shift prediction, and 16 local MCP tools."
+    />
+    <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="./assets/bondsmith-icon.svg" />
     <script src="./assets/theme-init.js"></script>
     <link rel="stylesheet" href="./assets/guide.css" />
@@ -232,7 +255,7 @@
                 </div>
                 <p>
                   Open <code>BondSmith-macOS-arm64.dmg</code> (M1–M4) or <code>-x64.dmg</code> (Intel) and drag
-                  <strong>BondSmith.app</strong> to <strong>Applications</strong>. On unsigned MIT builds, clear quarantine once
+                  <strong>BondSmith.app</strong> to <strong>Applications</strong>. On ad-hoc signed (non-notarized) MIT builds, clear quarantine once
                   or use <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>.
                 </p>
               </div>
@@ -335,11 +358,11 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <figure class="bs-figure">
               <img
                 src="./assets/paclitaxel-studio.png"
-                alt="BondSmith Obsidian Dark workspace showing Paclitaxel rendered in canonical ACS 14.4 pt publication geometry"
+                alt="BondSmith v0.4.0 showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt publication geometry on Obsidian Dark"
                 loading="lazy"
               />
               <figcaption>
-                <strong>Single Publication Geometry Engine:</strong> Paclitaxel rendered in canonical ACS <code>14.4 pt</code>
+                <strong>v0.4.0 Showcase Poster (Single Publication Geometry Engine):</strong> Paclitaxel rendered in canonical ACS <code>14.4 pt</code>
                 bond geometry at 600&nbsp;DPI parity. The same pure-Rust layout engine drives the interactive canvas, PDF 1.4,
                 SVG, and PNG exports with zero ink overlaps.
               </figcaption>
@@ -977,7 +1000,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                     <td>Copy Canonical SMILES</td>
                     <td><kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd></td>
                     <td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>C</kbd></td>
-                    <td>RDKit canonical isomeric SMILES for ELNs, SciFinder/PubChem queries, and Python scripts.</td>
+                    <td>RDKit canonical isomeric SMILES for ELNs, PubChem/database queries, and Python scripts.</td>
                   </tr>
                   <tr>
                     <td>Copy InChIKey / Text</td>
@@ -1414,6 +1437,16 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                   </tr>
                 </tbody>
               </table>
+            </div>
+
+            <div class="bs-callout">
+              <div class="bs-callout-title">Platform Binary Paths &amp; Workspace Confinement</div>
+              <ul>
+                <li><strong>macOS:</strong> <code>/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp</code></li>
+                <li><strong>Windows:</strong> <code>%LOCALAPPDATA%\BondSmith\bondsmith-mcp.exe</code> (next to <code>BondSmith.exe</code>)</li>
+                <li><strong>Linux:</strong> <code>/usr/bin/bondsmith-mcp</code> (<code>.deb</code>) or <code>/path/to/BondSmith-Linux-x64.AppImage</code> with <code>["--mcp"]</code></li>
+                <li><strong>Workspace confinement:</strong> Pass <code>"args": ["--workspace-root", "/path/to/your/lab-data"]</code> (or set <code>BONDSMITH_WORKSPACE_ROOT</code>; defaults to <code>~/OSI-Vault</code>). All MCP file reads and exports are confined to that directory.</li>
+              </ul>
             </div>
 
             <div class="bs-code-box">
@@ -1866,7 +1899,7 @@ args = []</code></pre>
               <details>
                 <summary><span>macOS says “BondSmith.app is damaged” or blocks first launch</span><span>▾</span></summary>
                 <p>
-                  Unsigned MIT open-source builds receive a macOS quarantine attribute when downloaded from a browser. After dragging
+                  Ad-hoc signed (non-notarized) MIT builds receive a macOS quarantine attribute when downloaded from a browser. After dragging
                   <code>BondSmith.app</code> to <code>/Applications</code>, run <code>xattr -cr /Applications/BondSmith.app</code> in Terminal,
                   or open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>.
                 </p>

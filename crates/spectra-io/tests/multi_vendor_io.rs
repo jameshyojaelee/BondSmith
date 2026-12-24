@@ -786,3 +786,233 @@ ppm\treal\timag\t
     assert_eq!(s3.real, vec![10.0, 100.0, 50.0, 0.5]);
     assert_eq!(s3.imag, Some(vec![-10.0, 2.0, -5.0, 0.1]));
 }
+
+// ============================================================================
+// Launch-Eve Fix-4 Regression Tests (AR-4b P1-3; AR-6 P0-3, P1-6, P2-2)
+// ============================================================================
+
+#[test]
+fn jcamp_unsigned_scientific_notation_shift_reference_and_link_blocks() {
+    // 1. Unsigned scientific notation (`1.23E5`, `4.56e2`, `100E3`) without breaking SQZ `E5`.
+    let sci_jdx = "\
+##TITLE= Unsigned Scientific Notation
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 500.0
+##.OBSERVE NUCLEUS= ^1H
+##XUNITS= PPM
+##FIRSTX= 10.0
+##LASTX= 0.0
+##XFACTOR= 1.0
+##YFACTOR= 1.0
+##XYDATA= (X++(Y..Y))
+10.0 1.23E5 4.56e2 100E3
+2.0 E5
+##END=
+";
+    let sp_sci = parse_jcamp_1d(sci_jdx).expect("parse unsigned scientific notation");
+    assert_eq!(sp_sci.real.len(), 4);
+    assert!(approx_eq(sp_sci.real[0], 123_000.0, 1e-9));
+    assert!(approx_eq(sp_sci.real[1], 456.0, 1e-9));
+    assert!(approx_eq(sp_sci.real[2], 100_000.0, 1e-9));
+    assert!(approx_eq(sp_sci.real[3], 55.0, 1e-9), "standalone SQZ E5 must still be +55");
+
+    // Closing single-point DIF/SQZ checkpoint line `0.0E5` must still decode X=0.0, Y=55.0.
+    let ckpt_jdx = "\
+##TITLE= Closing SQZ E5 Checkpoint
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 500.0
+##XUNITS= PPM
+##FIRSTX= 10.0
+##LASTX= 0.0
+##XYDATA= (X++(Y..Y))
+10.0A00j5j5j5
+0.0E5
+##END=
+";
+    let sp_ckpt = parse_jcamp_1d(ckpt_jdx).expect("parse closing 0.0E5 DIF checkpoint");
+    assert_eq!(sp_ckpt.real, vec![100.0, 85.0, 70.0, 55.0]);
+
+    // 2. `##.SHIFT REFERENCE=` calibrates XUNITS=HZ to true ppm offset instead of raw Hz/SF.
+    //    500 MHz, FIRSTX=5000 Hz, LASTX=0 Hz (raw 10.0..0.0 ppm, 5 points, step -2.5 ppm).
+    //    Point 3 (1-based) is referenced to 7.26 ppm -> delta = +2.26 ppm -> [12.26, 9.76, 7.26, 4.76, 2.26].
+    let ref_jdx = "\
+##TITLE= Shift Reference HZ Calibration
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 500.0
+##.OBSERVE NUCLEUS= ^1H
+##.SHIFT REFERENCE= INTERNAL, CDCl3, 3, 7.26
+##XUNITS= HZ
+##FIRSTX= 5000.0
+##LASTX= 0.0
+##XYDATA= (X++(Y..Y))
+5000.0 1.0 2.0 3.0 4.0 5.0
+##END=
+";
+    let sp_ref = parse_jcamp_1d(ref_jdx).expect("parse HZ with .SHIFT REFERENCE");
+    let want_ref = [12.26, 9.76, 7.26, 4.76, 2.26];
+    for (got, want) in sp_ref.ppm_axis.iter().zip(want_ref.iter()) {
+        assert!(approx_eq(*got, *want, 1e-12), "got {got}, want {want}");
+    }
+
+    // 3. `##$OFFSET=` fallback calibrates XUNITS=HZ when `##.SHIFT REFERENCE=` is absent.
+    let offset_jdx = "\
+##TITLE= Bruker OFFSET Fallback
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 500.0
+##.OBSERVE NUCLEUS= ^1H
+##$OFFSET= 12.5
+##XUNITS= HZ
+##FIRSTX= 5000.0
+##LASTX= 0.0
+##XYDATA= (X++(Y..Y))
+5000.0 1.0 2.0 3.0 4.0 5.0
+##END=
+";
+    let sp_off = parse_jcamp_1d(offset_jdx).expect("parse HZ with $OFFSET fallback");
+    let want_off = [12.5, 10.0, 7.5, 5.0, 2.5];
+    for (got, want) in sp_off.ppm_axis.iter().zip(want_off.iter()) {
+        assert!(approx_eq(*got, *want, 1e-12), "got {got}, want {want}");
+    }
+
+    // 4. `##DATA TYPE= LINK` with NMR FID block followed by NMR SPECTRUM block prefers NMR SPECTRUM.
+    let link_jdx = "\
+##TITLE= TopSpin Compound Link
+##JCAMP-DX= 5.01
+##DATA TYPE= LINK
+##BLOCKS= 2
+##TITLE= Ethanol FID Block
+##DATA TYPE= NMR FID
+##.OBSERVE FREQUENCY= 500.0
+##.OBSERVE NUCLEUS= ^1H
+##.SOLVENT NAME= CDCl3
+##XUNITS= SECONDS
+##FIRSTX= 0.0
+##LASTX= 1.0
+##XYDATA= (X++(Y..Y))
+0.0 100.0 50.0 25.0
+##END=
+##TITLE= Ethanol Spectrum Block
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 500.0
+##.OBSERVE NUCLEUS= ^1H
+##.SOLVENT NAME= CDCl3
+##.SHIFT REFERENCE= INTERNAL, TMS, 1, 11.0
+##XUNITS= HZ
+##FIRSTX= 5000.0
+##LASTX= 0.0
+##XYDATA= (X++(Y..Y))
+5000.0 10.0 20.0 30.0 40.0 50.0
+##END=
+##END=
+";
+    let sp_link = parse_jcamp_1d(link_jdx).expect("parse LINK with FID + SPECTRUM");
+    assert!(!sp_link.is_fid, "LINK must prefer NMR SPECTRUM over NMR FID");
+    assert_eq!(sp_link.title, "Ethanol Spectrum Block");
+    assert_eq!(sp_link.real, vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+    assert!(approx_eq(sp_link.ppm_axis[0], 11.0, 1e-12));
+    assert!(approx_eq(*sp_link.ppm_axis.last().unwrap(), 1.0, 1e-12));
+
+    // 5. Single-block FID file is still preserved as `is_fid == true`.
+    let fid_only = "\
+##TITLE= Single FID Block
+##DATA TYPE= NMR FID
+##.OBSERVE FREQUENCY= 500.0
+##.OBSERVE NUCLEUS= ^1H
+##XUNITS= SECONDS
+##FIRSTX= 0.0
+##LASTX= 1.0
+##XYDATA= (X++(Y..Y))
+0.0 100.0 50.0 25.0
+##END=
+";
+    let sp_fid = parse_jcamp_1d(fid_only).expect("parse single-block FID");
+    assert!(sp_fid.is_fid);
+    assert_eq!(sp_fid.real, vec![100.0, 50.0, 25.0]);
+}
+
+#[test]
+fn csv_deferred_delimiter_multi_header_and_topspin_4col() {
+    // 1. Comma-containing title line above a TSV table with a units row must NOT lock Comma!
+    let tsv_with_comma_title = "\
+Ethanol, CDCl3, 500 MHz
+ppm\tintensity
+(ppm)\t(a.u.)
+10.0\t1.0
+5.0\t2.5
+0.0\t0.5
+";
+    let s1 = parse_csv_spectrum(tsv_with_comma_title).expect("comma title above TSV");
+    assert_eq!(s1.ppm_axis, vec![10.0, 5.0, 0.0]);
+    assert_eq!(s1.real, vec![1.0, 2.5, 0.5]);
+    assert!(s1.imag.is_none());
+
+    // 2. Multiple consecutive leading non-numeric header/units rows in CSV.
+    let multi_hdr = "\
+ppm,intensity
+(ppm),(a.u.)
+10.0,1.0
+5.0,2.0
+";
+    let s2 = parse_csv_spectrum(multi_hdr).expect("CSV with 2 header/units rows");
+    assert_eq!(s2.ppm_axis, vec![10.0, 5.0]);
+    assert_eq!(s2.real, vec![1.0, 2.0]);
+
+    // 3. 4-column TopSpin `totxt` / `convbin2asc` rows `(index, ppm, real, imag)`.
+    let topspin_4col = "\
+# TopSpin convbin2asc output
+index  ppm       real      imag
+(idx)  (ppm)     (a.u.)    (a.u.)
+0      12.000    10.5      -1.2
+1       6.000    50.0       0.8
+2       0.000     2.5      -0.3
+";
+    let s3 = parse_csv_spectrum(topspin_4col).expect("4-col TopSpin totxt");
+    assert_eq!(s3.ppm_axis, vec![12.0, 6.0, 0.0]);
+    assert_eq!(s3.real, vec![10.5, 50.0, 2.5]);
+    assert_eq!(s3.imag, Some(vec![-1.2, 0.8, -0.3]));
+    assert!(!s3.was_reversed);
+
+    // 4-column row with non-integer col 0 must be rejected.
+    assert!(parse_csv_spectrum("12.5, 10.0, 1.0, 2.0\n6.5, 5.0, 2.0, 3.0\n").is_err());
+}
+
+#[test]
+fn bounded_streaming_reads_reject_oversized_jcamp_varian_and_csv() {
+    use spectra_io::SpectraIoError;
+    use spectra_io::csv_spectrum::MAX_CSV_BYTES;
+    use spectra_io::jcamp::MAX_JCAMP_BYTES;
+    use spectra_io::varian::MAX_PROCPAR_BYTES;
+
+    let dir = TempDir::new("bounded_reads");
+
+    // Oversized sparse JCAMP file -> TooLarge
+    let jdx_path = dir.path.join("huge.jdx");
+    let f = fs::File::create(&jdx_path).unwrap();
+    f.set_len((MAX_JCAMP_BYTES as u64) + 1024).unwrap();
+    drop(f);
+    assert!(matches!(
+        JcampSpectrum1D::read(&jdx_path),
+        Err(SpectraIoError::TooLarge { max_bytes: MAX_JCAMP_BYTES, .. })
+    ));
+
+    // Oversized sparse CSV file -> TooLarge
+    let csv_path = dir.path.join("huge.csv");
+    let f = fs::File::create(&csv_path).unwrap();
+    f.set_len((MAX_CSV_BYTES as u64) + 1024).unwrap();
+    drop(f);
+    assert!(matches!(
+        CsvSpectrum1D::read(&csv_path),
+        Err(SpectraIoError::TooLarge { max_bytes: MAX_CSV_BYTES, .. })
+    ));
+
+    // Oversized sparse Varian procpar -> TooLarge
+    let vdir = dir.path.join("huge.fid");
+    fs::create_dir_all(&vdir).unwrap();
+    let f = fs::File::create(vdir.join("procpar")).unwrap();
+    f.set_len((MAX_PROCPAR_BYTES as u64) + 1024).unwrap();
+    drop(f);
+    assert!(matches!(
+        Varian1D::read(&vdir),
+        Err(SpectraIoError::TooLarge { max_bytes: MAX_PROCPAR_BYTES, .. })
+    ));
+}

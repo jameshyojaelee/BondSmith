@@ -726,6 +726,33 @@ impl MolGraph {
             }
         }
 
+        // Normalize every edge belonging to a detected aromatic 6-ring or 5-ring to
+        // `PredictBondOrder::Aromatic` before `compute_equivalence_classes()` runs so
+        // Kekulé representations preserve exact topological symmetry.
+        let mut arom_edges: HashSet<(usize, usize)> = HashSet::new();
+        for r in &arom_6 {
+            for i in 0..6 {
+                let u = r[i];
+                let v = r[(i + 1) % 6];
+                arom_edges.insert(if u < v { (u, v) } else { (v, u) });
+            }
+        }
+        for r in &arom_5 {
+            for i in 0..5 {
+                let u = r[i];
+                let v = r[(i + 1) % 5];
+                arom_edges.insert(if u < v { (u, v) } else { (v, u) });
+            }
+        }
+        for (u, edges) in self.adj.iter_mut().enumerate() {
+            for e in edges.iter_mut() {
+                let pair = if u < e.to { (u, e.to) } else { (e.to, u) };
+                if arom_edges.contains(&pair) {
+                    e.order = PredictBondOrder::Aromatic;
+                }
+            }
+        }
+
         self.arom_rings_6 = arom_6;
         self.arom_rings_5 = arom_5;
     }
@@ -1672,7 +1699,42 @@ fn predict_ch_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
         return (shift, 0.30, mult, env);
     }
 
+    // 4b. Imine / oxime / hydrazone sp2 CH=N.
+    if a.hybridization == Hybridization::Sp2
+        && let Some(dbl_n) = g.adj[idx]
+            .iter()
+            .find(|e| e.order == PredictBondOrder::Double && g.atoms[e.to].element == "N")
+    {
+        let n_idx = dbl_n.to;
+        let has_aryl_c = g.adj[idx]
+            .iter()
+            .any(|e| e.to != n_idx && g.atoms[e.to].is_aromatic);
+        let n_has_o = g.adj[n_idx]
+            .iter()
+            .any(|e| e.to != idx && g.atoms[e.to].element == "O");
+        let n_has_n = g.adj[n_idx]
+            .iter()
+            .any(|e| e.to != idx && g.atoms[e.to].element == "N");
+        let shift = if has_aryl_c { 8.25 } else { 7.75 };
+        let env = if n_has_o {
+            "Oxime CH=N-O".to_string()
+        } else if n_has_n {
+            "Hydrazone CH=N-N".to_string()
+        } else if has_aryl_c {
+            "Aryl imine CH=N".to_string()
+        } else {
+            "Imine CH=N".to_string()
+        };
+        let mult = estimate_aliphatic_multiplicity(g, idx);
+        return (shift, 0.35, mult, env);
+    }
+
     // 5. Aliphatic C(sp3)-H (Curphy-Morrison / Shoolery).
+    let o_cnt = g.adj[idx].iter().filter(|e| g.atoms[e.to].element == "O").count();
+    if a.h_count == 1 && o_cnt >= 3 {
+        return (5.00, 0.25, "s".to_string(), "Orthoformate HC(OR)3".to_string());
+    }
+
     let base = match a.h_count {
         3 => 0.86,
         2 => 1.25,
@@ -1980,8 +2042,19 @@ fn predict_c13_carbonyl(g: &MolGraph, idx: usize) -> (f64, f64, String) {
         .map(|e| e.to)
         .collect();
 
-    // Aldehyde C(=O)H.
+    // Formamide / formate / formic acid / aldehyde C(=O)H.
     if a.h_count >= 1 {
+        if others.iter().any(|&u| g.atoms[u].element == "N") {
+            return (162.5, 3.0, "Formamide C=O".to_string());
+        }
+        if let Some(&o_idx) = others.iter().find(|&&u| g.atoms[u].element == "O") {
+            let o_has_r = g.adj[o_idx].iter().any(|e| e.to != idx);
+            return if o_has_r {
+                (161.5, 3.0, "Formate ester C=O".to_string())
+            } else {
+                (166.0, 3.0, "Formic acid C=O".to_string())
+            };
+        }
         let is_aryl = others.iter().any(|&u| g.atoms[u].is_aromatic);
         let is_conj = others.iter().any(|&u| g.atoms[u].hybridization == Hybridization::Sp2);
         return if is_aryl {
@@ -2286,17 +2359,70 @@ fn predict_c13_aromatic_5(
 fn predict_c13_aliphatic(g: &MolGraph, idx: usize) -> (f64, f64, String) {
     let a = &g.atoms[idx];
 
-    // Special polyhalogenated carbon cases (non-additive halogen geminal interaction).
+    // Special polyhalogenated and ortho-ester carbon cases (strong non-additive geminal
+    // heavy-atom spin-orbit and anomeric interactions).
     let f_cnt = g.adj[idx].iter().filter(|e| g.atoms[e.to].element == "F").count();
     let cl_cnt = g.adj[idx].iter().filter(|e| g.atoms[e.to].element == "Cl").count();
+    let br_cnt = g.adj[idx].iter().filter(|e| g.atoms[e.to].element == "Br").count();
+    let i_cnt = g.adj[idx].iter().filter(|e| g.atoms[e.to].element == "I").count();
+    let o_cnt = g.adj[idx].iter().filter(|e| g.atoms[e.to].element == "O").count();
+    if f_cnt == 4 {
+        return (121.6, 3.0, "Tetrafluoromethane CF4".to_string());
+    }
     if f_cnt == 3 {
         return (124.0, 3.0, "Trifluoromethyl CF3".to_string());
+    }
+    if cl_cnt == 4 {
+        return (96.1, 2.5, "Tetrachloromethane CCl4".to_string());
     }
     if cl_cnt == 3 {
         return if a.h_count == 1 {
             (77.2, 2.5, "Chloroformyl CHCl3".to_string())
         } else {
             (96.0, 3.5, "Trichloromethyl CCl3".to_string())
+        };
+    }
+    if br_cnt == 4 {
+        return (-28.5, 3.0, "Tetrabromomethane CBr4".to_string());
+    }
+    if br_cnt == 3 {
+        return if a.h_count == 1 {
+            (9.7, 2.5, "Bromoformyl CHBr3".to_string())
+        } else {
+            (30.0, 4.0, "Tribromomethyl CBr3".to_string())
+        };
+    }
+    if br_cnt == 2 {
+        return if a.h_count == 2 {
+            (21.5, 2.5, "Dibromomethane CH2Br2".to_string())
+        } else if a.h_count == 1 {
+            (35.0, 4.0, "Gem-dibromo CHBr2".to_string())
+        } else {
+            (50.0, 5.0, "Gem-dibromo CBr2".to_string())
+        };
+    }
+    if i_cnt == 4 {
+        return (-292.5, 5.0, "Tetraiodomethane CI4".to_string());
+    }
+    if i_cnt == 3 {
+        return if a.h_count == 1 {
+            (-139.9, 3.5, "Iodoformyl CHI3".to_string())
+        } else {
+            (-115.0, 5.0, "Triiodomethyl CI3".to_string())
+        };
+    }
+    if i_cnt == 2 {
+        return if a.h_count == 2 {
+            (-54.0, 3.0, "Diiodomethane CH2I2".to_string())
+        } else {
+            (-35.0, 5.0, "Gem-diiodo CI2".to_string())
+        };
+    }
+    if o_cnt >= 3 {
+        return if a.h_count == 1 {
+            (114.2, 3.0, "Orthoformate HC(OR)3".to_string())
+        } else {
+            (115.0, 3.5, "Orthoester C(OR)3".to_string())
         };
     }
 

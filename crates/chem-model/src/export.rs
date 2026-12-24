@@ -668,7 +668,19 @@ impl CdxmlWriter {
             self.id_list("BondOrdering", outer.iter().map(|b| b.object_id));
         }
 
-        if spec.label.is_none() && superatom.is_none() {
+        // Label deuterium / tritium so readers show the symbol the author drew.
+        let label = spec.label.or_else(|| {
+            (spec.atomic_number == Some(1))
+                .then_some(spec.isotope)
+                .flatten()
+                .and_then(|mass| match mass {
+                    2 => Some("D".to_owned()),
+                    3 => Some("T".to_owned()),
+                    _ => None,
+                })
+        });
+
+        if label.is_none() && superatom.is_none() {
             self.out.push_str("/>\n");
             return id;
         }
@@ -677,7 +689,7 @@ impl CdxmlWriter {
             self.out.push('\n');
             self.superatom_fragment(sup, position, outer);
         }
-        if let Some(label) = &spec.label {
+        if let Some(label) = &label {
             let _ = write!(self.out, "<t p=\"{}\">", xy(label_anchor(p)));
             self.run(label, LABEL_SIZE_PT, FACE_FORMULA, atom.color.as_deref());
             self.out.push_str("</t>");

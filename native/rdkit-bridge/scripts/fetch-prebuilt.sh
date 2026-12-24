@@ -7,7 +7,7 @@
 #   BONDSMITH_REPO=owner/repo scripts/fetch-prebuilt.sh darwin-arm64
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-repo="${BONDSMITH_REPO:-bioforhumanity/bondsmith}"
+repo="${BONDSMITH_REPO:-jameshyojaelee/BondSmith}"
 
 target="${1:-}"
 if [[ -z "$target" ]]; then
@@ -15,14 +15,27 @@ if [[ -z "$target" ]]; then
     Darwin-arm64) target=darwin-arm64 ;;
     Darwin-x86_64) target=darwin-x64 ;;
     Linux-x86_64) target=linux-x64 ;;
-    Linux-aarch64) target=linux-arm64 ;;
     MINGW*-x86_64|MSYS*-x86_64) target=windows-x64 ;;
-    *) echo "unsupported host $(uname -s)-$(uname -m)" >&2; exit 2 ;;
+    *)
+      echo "error: no prebuilt libchem_rdkit archive is published for $(uname -s)-$(uname -m)." >&2
+      echo "Supported prebuilt targets: darwin-arm64, darwin-x64, linux-x64, windows-x64." >&2
+      echo "Build locally from source instead with: native/rdkit-bridge/scripts/build.sh" >&2
+      exit 2
+      ;;
   esac
 fi
+case "$target" in
+  darwin-arm64|darwin-x64|linux-x64|windows-x64) ;;
+  *)
+    echo "error: no prebuilt libchem_rdkit archive is published for target '${target}'." >&2
+    echo "Supported prebuilt targets: darwin-arm64, darwin-x64, linux-x64, windows-x64." >&2
+    echo "Build locally from source instead with: native/rdkit-bridge/scripts/build.sh" >&2
+    exit 2
+    ;;
+esac
 version=$(sed -n 's/^set(BONDSMITH_RDKIT_VERSION *"\(.*\)")/\1/p' "$here/cmake/versions.cmake")
 abi=$(sed -n 's/^set(BONDSMITH_CHEM_BRIDGE_ABI *\([0-9]*\))/\1/p' "$here/cmake/versions.cmake")
-tag="rdkit-bridge-v${version}-abi${abi}"
+tag="${BONDSMITH_RDKIT_BRIDGE_TAG:-rdkit-bridge-v0.2.0}"
 name="libchem_rdkit-${version}-abi${abi}-${target}.tar.gz"
 base="https://github.com/${repo}/releases/download/${tag}"
 

@@ -503,26 +503,33 @@ fn exports_have_matching_bytes_name_and_mime() {
 
 #[test]
 fn relative_paths_stay_in_the_vault() {
+    let dir = scratch();
+    let vault_root = dir.path().join("OSI-Vault");
+    let chem_dir = vault_root.join("Chemistry");
+    fs::create_dir_all(&chem_dir).unwrap();
+    let canonical_vault_root = fs::canonicalize(&vault_root).unwrap();
+    let canonical_chem_dir = fs::canonicalize(&chem_dir).unwrap();
+
     let paths = StudioPaths {
-        ai_settings: PathBuf::from("/data/ai-settings.json"),
-        vault: PathBuf::from("/data/OSI-Vault/Chemistry"),
+        ai_settings: dir.path().join("ai-settings.json"),
+        vault: canonical_chem_dir.clone(),
     };
-    assert_eq!(paths.vault_root(), Path::new("/data/OSI-Vault"));
+    assert_eq!(paths.vault_root(), canonical_vault_root);
     assert_eq!(
         paths.document("a/b.chemz").unwrap(),
-        Path::new("/data/OSI-Vault/Chemistry/a/b.chemz")
+        canonical_chem_dir.join("a").join("b.chemz")
     );
     assert_eq!(
         paths.document("vault://Chemistry/a/b.chemz").unwrap(),
-        Path::new("/data/OSI-Vault/Chemistry/a/b.chemz")
+        canonical_chem_dir.join("a").join("b.chemz")
     );
     assert_eq!(
         paths.document("vault://Handoff/fig.svg").unwrap(),
-        Path::new("/data/OSI-Vault/Handoff/fig.svg")
+        canonical_vault_root.join("Handoff").join("fig.svg")
     );
     assert_eq!(
         paths.document("vault://study.chemz").unwrap(),
-        Path::new("/data/OSI-Vault/study.chemz")
+        canonical_vault_root.join("study.chemz")
     );
     for bad in [
         "",
@@ -535,17 +542,34 @@ fn relative_paths_stay_in_the_vault() {
         "a\0b.chemz",
         "a\nb.chemz",
         ".osi/index.json",
+        ".osi./index.json",
+        ".osi /index.json",
         "sub/.osi/secret.json",
+        "sub/.osi./secret.json",
+        "sub/.osi /secret.json",
         "vault://",
         "vault:///etc/passwd",
         "vault://../secret.chemz",
         "vault://Chemistry/../.osi/index.json",
         "vault://.osi/manifest.json",
+        "vault://.osi./manifest.json",
+        "vault://.osi /manifest.json",
         "vault://Chemistry/./a.chemz",
         "vault://Chemistry\\a.chemz",
         "file:///etc/passwd",
+        r"\\server\share\secret.chemz",
+        r"\\?\UNC\server\share\secret.chemz",
+        r"\\.\pipe\bondsmith",
+        r"\Windows\System32\cmd.exe",
     ] {
         assert!(paths.document(bad).is_err(), "{bad:?}");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            paths.document("C:foo.chemz").unwrap_err(),
+            PATH_TRAVERSAL_ERR
+        );
     }
 }
 
@@ -613,20 +637,63 @@ fn vault_confinement_refuses_outside_absolute_paths_and_honors_host_picker_grant
         fs::canonicalize(&chem_dir).unwrap().join("new_study.chemz")
     );
 
-    // 2. Hidden `.osi/` paths are refused even when absolute inside the vault.
-    let err_hidden = state
-        .resolve_document_path(&hidden_manifest.to_string_lossy())
-        .unwrap_err();
-    assert!(err_hidden.contains("PATH_TRAVERSAL"), "{err_hidden}");
+    // 2. Hidden `.osi/` paths (including Windows NTFS `.osi.` / `.osi ` variants) are refused.
+    for hidden in [
+        hidden_manifest.to_string_lossy().into_owned(),
+        vault_root
+            .join(".osi.")
+            .join("manifest.json")
+            .to_string_lossy()
+            .into_owned(),
+        vault_root
+            .join(".osi ")
+            .join("manifest.json")
+            .to_string_lossy()
+            .into_owned(),
+        "vault://.osi./manifest.json".to_owned(),
+        "vault://.osi /manifest.json".to_owned(),
+        ".osi./index.json".to_owned(),
+        ".osi /index.json".to_owned(),
+    ] {
+        let err_hidden = state.resolve_document_path(&hidden).unwrap_err();
+        assert!(
+            err_hidden.contains("PATH_TRAVERSAL"),
+            "for hidden path `{hidden}`: {err_hidden}"
+        );
+    }
 
-    // 3. Arbitrary outside absolute paths are refused with exact `PATH_TRAVERSAL` error.
-    for outside in [
-        "/etc/passwd".to_owned(),
-        "/tmp/outside.chemz".to_owned(),
+    // 3. Arbitrary outside absolute paths and native `..` traversals are refused with exact `PATH_TRAVERSAL` error.
+    let mut outside_cases = vec![
         outside_picked.to_string_lossy().into_owned(),
         outside_ungranted.to_string_lossy().into_owned(),
-        format!("{}/../outside/secret.chemz", chem_dir.display()),
-    ] {
+        chem_dir
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("secret.chemz")
+            .to_string_lossy()
+            .into_owned(),
+        vault_root
+            .join("..")
+            .join("outside")
+            .join("secret.chemz")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        outside_cases.push("/etc/passwd".to_owned());
+        outside_cases.push("/tmp/outside.chemz".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        outside_cases.push(r"\\server\share\secret.chemz".to_owned());
+        outside_cases.push(r"\\?\UNC\server\share\secret.chemz".to_owned());
+        outside_cases.push(r"\\.\pipe\bondsmith".to_owned());
+        outside_cases.push("C:relative.chemz".to_owned());
+        outside_cases.push(r"\root-relative.chemz".to_owned());
+    }
+    for outside in outside_cases {
         let err = state.resolve_document_path(&outside).unwrap_err();
         assert_eq!(err, PATH_TRAVERSAL_ERR, "for outside path `{outside}`");
     }

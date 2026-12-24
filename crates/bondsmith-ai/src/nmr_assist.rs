@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use chem_rdkit_bridge::{BondKind, Molecule2D};
 use nmr_dsp::{
     AutoPhaseMethod, BaselineMethod, DspRecipe1D, FULMER_SOLVENT_TABLE, Pipeline1D,
-    Solvent, d2o_hod_ppm, haar_mad_sigma, is_phase_edited_pulprog, parse_solvent, solvent_entry,
+    Solvent, d2o_hod_ppm, is_phase_edited_pulprog, parse_solvent, solvent_entry,
+    stride4_mad_sigma,
 };
 
 /// Unified default maximum picked 1D NMR peaks shared across `process_bruker_1d_nmr`,
@@ -70,7 +71,7 @@ pub struct NmrPeak {
 ///
 /// To halve `/api/nmr` payload size over the Live Bridge, `ppm_axis` may be omitted/empty when
 /// `offset_ppm` and `sw_ppm` are provided; [`Self::resolved_ppm_axis`] reconstructs the linear
-/// axis `offset_ppm - k * (sw_ppm / (n - 1))`.
+/// axis `offset_ppm - k * (sw_ppm / n)` matching `Processed1D::ppm_at`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LiveNmrSnapshot {
     #[serde(default)]
@@ -101,7 +102,7 @@ pub struct LiveNmrSnapshot {
 
 impl LiveNmrSnapshot {
     /// Returns the explicit `ppm_axis` if non-empty, or computes a linear chemical-shift axis
-    /// `offset_ppm - k * (sw_ppm / (n - 1))` from `offset_ppm` and `sw_ppm`.
+    /// `offset_ppm - k * (sw_ppm / n)` from `offset_ppm` and `sw_ppm` (matching `Processed1D::ppm_at`).
     #[must_use]
     pub fn resolved_ppm_axis(&self) -> Vec<f64> {
         if !self.ppm_axis.is_empty() {
@@ -120,7 +121,7 @@ impl LiveNmrSnapshot {
         if n == 1 {
             return vec![offset];
         }
-        let step = sw / ((n - 1) as f64);
+        let step = sw / (n as f64);
         (0..n).map(|k| offset - (k as f64) * step).collect()
     }
 }
@@ -204,7 +205,7 @@ pub fn process_bruker_1d_with_pipeline(
         .process_bruker(&exp, &recipe)
         .map_err(|e| AiError::Nmr(format!("nmr-dsp processing failed: {e}")))?;
 
-    let sigma = haar_mad_sigma(&proc.real).max(1e-12);
+    let sigma = stride4_mad_sigma(&proc.real).max(1e-12);
     let max_abs = proc
         .real
         .iter()
@@ -292,7 +293,7 @@ pub fn process_live_nmr_snapshot(
         ));
     }
 
-    let sigma = haar_mad_sigma(&snap.intensity).max(1e-12);
+    let sigma = stride4_mad_sigma(&snap.intensity).max(1e-12);
     let max_abs = snap
         .intensity
         .iter()
@@ -430,7 +431,12 @@ fn match_reference_or_solvent_peak(
             delta_ppm: round6(ppm - entry.h1_ppm),
         });
     }
-    if (ppm - entry.h1_water_ppm).abs() <= 0.08 {
+    // Only exclude dissolved H2O/HOD unconditionally in protic/hygroscopic solvents where water
+    // dominates (D2O handled above, plus DMSO-d6 and CD3OD). Avoid unconditionally deleting
+    // analyte peaks near 1.56 ppm (CDCl3) or 2.13 ppm (CD3CN).
+    if matches!(sv, Solvent::DmsoD6 | Solvent::Cd3Od)
+        && (ppm - entry.h1_water_ppm).abs() <= 0.08
+    {
         return Some(SolventPeakMatch {
             ppm: round6(ppm),
             matched_species: format!("H2O/HOD in {cname}"),
@@ -1226,7 +1232,12 @@ pub fn draft_experimental_section(
         .properties()
         .map_err(|e| AiError::Chemistry(e.to_string()))?;
 
-    let mut sorted_peaks = req.peaks.clone();
+    let mut sorted_peaks: Vec<NmrPeak> = req
+        .peaks
+        .iter()
+        .filter(|p| p.ppm.is_finite())
+        .cloned()
+        .collect();
     sorted_peaks.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
 
     let is_c13 = is_carbon_nucleus(&req.nucleus);
@@ -1238,6 +1249,8 @@ pub fn draft_experimental_section(
             let mut s = if !is_c13
                 && p.multiplicity.as_deref() == Some("m")
                 && let Some([hi, lo]) = p.ppm_range
+                && hi.is_finite()
+                && lo.is_finite()
                 && (hi - lo).abs() >= 0.005
             {
                 let (a, b) = if hi >= lo { (hi, lo) } else { (lo, hi) };
@@ -1246,14 +1259,28 @@ pub fn draft_experimental_section(
                 format!("{:.*}", decimals, p.ppm)
             };
             let mut details = Vec::new();
-            if let Some(ref m) = p.multiplicity {
-                details.push(m.clone());
-            }
-            if let Some(ref js) = p.j_hz
-                && !js.is_empty()
+            if is_c13 {
+                if let Some(ref m) = p.multiplicity
+                    && let Some(note) = format_c13_multiplicity_note(m)
+                {
+                    details.push(note);
+                }
+            } else if let Some(ref m) = p.multiplicity
+                && !m.trim().is_empty()
             {
-                let j_str: Vec<String> = js.iter().map(|j| format!("{j:.1}")).collect();
-                details.push(format!("J = {} Hz", j_str.join(", ")));
+                details.push(m.trim().to_owned());
+            }
+            if let Some(ref js) = p.j_hz {
+                let mut finite_js: Vec<f64> = js
+                    .iter()
+                    .copied()
+                    .filter(|j| j.is_finite() && *j > 0.0)
+                    .collect();
+                finite_js.sort_by(|a, b| b.total_cmp(a));
+                if !finite_js.is_empty() {
+                    let j_str: Vec<String> = finite_js.iter().map(|j| format!("{j:.1}")).collect();
+                    details.push(format!("J = {} Hz", j_str.join(", ")));
+                }
             }
             if !is_c13
                 && let Some(integ) = p.integral
@@ -1301,19 +1328,23 @@ pub fn draft_experimental_section(
     };
 
     let nuc_label = if is_c13 { "13C NMR" } else { "1H NMR" };
+    // Unified with `nmr_dsp::format_experimental_1d`:
+    // ACS: `1H NMR (400 MHz, CDCl3) δ ...` (no colon)
+    // Nature: `1H NMR (400 MHz, CDCl3): δ ...` (with colon)
+    // RSC: `δH (400 MHz, CDCl3) ...`
     let nmr_clause = match req.journal {
         ExperimentalJournalStyle::Acs => format!(
-            "{nuc_label} ({:.0} MHz, {}): δ {peaks_joined}.",
+            "{nuc_label} ({:.0} MHz, {}) δ {peaks_joined}.",
             req.spectrometer_mhz, req.solvent
         ),
         ExperimentalJournalStyle::Rsc => format!(
-            "δ{} ({:.0} MHz, {}): {peaks_joined}.",
+            "δ{} ({:.0} MHz, {}) {peaks_joined}.",
             if is_c13 { "C" } else { "H" },
             req.spectrometer_mhz,
             req.solvent
         ),
         ExperimentalJournalStyle::Nature => format!(
-            "{nuc_label} ({:.0} MHz, {}) δ {peaks_joined}.",
+            "{nuc_label} ({:.0} MHz, {}): δ {peaks_joined}.",
             req.spectrometer_mhz, req.solvent
         ),
     };
@@ -1365,15 +1396,35 @@ fn protonated_hill_formula(mol: &Molecule2D) -> String {
     comp.hill_formula()
 }
 
-fn format_proton_integral(integ: f64) -> String {
-    let rounded = integ.round();
-    if rounded >= 1.0 && (integ - rounded).abs() < 0.05 {
-        format!("{}H", rounded as i64)
-    } else if integ >= 0.1 {
-        format!("{integ:.1}H")
-    } else {
-        format!("{integ:.2}H")
+fn format_c13_multiplicity_note(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "s" {
+        return None;
     }
+    let cleaned = if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        inner.trim().to_owned()
+    } else if let Some((prefix, rest)) = trimmed.split_once('(')
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        let prefix = prefix.trim().trim_end_matches(',');
+        let inner = inner.trim();
+        if prefix.is_empty() {
+            inner.to_owned()
+        } else if inner.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}, {inner}")
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    (!cleaned.is_empty() && cleaned != "s").then_some(cleaned)
+}
+
+fn format_proton_integral(integ: f64) -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let h_int = integ.round().max(1.0) as usize;
+    format!("{h_int}H")
 }
 
 /// Returns the Fulmer (2010) solvent reference table serialized as JSON for MCP resources.

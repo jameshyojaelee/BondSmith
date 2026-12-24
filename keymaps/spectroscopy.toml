@@ -34,6 +34,24 @@ description = "Fit Vertical Height"
 
 [[bindings]]
 scope = "Spectra"
+chord = "+"
+action = "spectra.scale_up"
+description = "Increase Vertical Intensity Scale"
+
+[[bindings]]
+scope = "Spectra"
+chord = "="
+action = "spectra.scale_up"
+description = "Increase Vertical Intensity Scale (unshifted +)"
+
+[[bindings]]
+scope = "Spectra"
+chord = "-"
+action = "spectra.scale_down"
+description = "Decrease Vertical Intensity Scale"
+
+[[bindings]]
+scope = "Spectra"
 chord = "c"
 action = "spectra.toggle_crosshair"
 description = "Toggle Crosshair Cursor"
@@ -70,42 +88,24 @@ description = "Open Baseline HUD (arPLS default)"
 
 [[bindings]]
 scope = "Spectra"
-chord = "w"
-action = "spectra.apodization_hud"
-description = "Open Apodization HUD"
-
-[[bindings]]
-scope = "Spectra"
-chord = "i"
-action = "spectra.integrate"
-description = "Activate Integration Tool"
-
-[[bindings]]
-scope = "Spectra"
-chord = "k"
-action = "spectra.peak_pick"
-description = "Activate Peak Picking Tool"
-
-[[bindings]]
-scope = "Spectra"
-chord = "j"
-action = "spectra.deconvolve_multiplet"
-description = "Run Multi-Scale Spectral Deconvolution & Multiplet Analysis"
-
-[[bindings]]
-scope = "Spectra"
 chord = "l"
 action = "spectra.solvent_lock_ref"
-description = "Solvent Lock-Reference"
+description = "Solvent Lock-Reference (Fulmer 2010)"
 
 [[bindings]]
 scope = "Spectra"
 chord = "r"
-action = "spectra.graphical_ref"
-description = "Graphical Chemical Shift Referencing"
+action = "spectra.manual_ref"
+description = "Manual Shift Reference (click peak)"
 
 [[bindings]]
 scope = "Spectra"
-chord = "a"
-action = "spectra.assign"
-description = "Assign Spectral Signal to Structure Target"
+chord = "m"
+action = "spectra.analyze_multiplets"
+description = "Auto-Pick Peaks & Multiplets"
+
+[[bindings]]
+scope = "Spectra"
+chord = "i"
+action = "spectra.integrate_mode"
+description = "Integrate Region Drag Mode"

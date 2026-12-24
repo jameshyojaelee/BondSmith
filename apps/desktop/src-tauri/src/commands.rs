@@ -506,6 +506,15 @@ pub fn export_structure_with_options(
         "png" | "png600" => "png".to_owned(),
         other => other.to_owned(),
     };
+    {
+        let engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_owned())?;
+        if crate::scheme_ops::fragment_is_empty(&engine.scene) {
+            return Err("Canvas is empty: nothing to export".into());
+        }
+    }
     let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => resolve_doc_path(raw),
         None => {

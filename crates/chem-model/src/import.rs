@@ -948,8 +948,20 @@ fn normalize_and_scale_mol(scene: &mut SceneGraph) {
 
     let pos_map: BTreeMap<AtomId, Point2D> =
         scene.atoms.iter().map(|a| (a.id, a.position)).collect();
-    let mut lengths: Vec<f64> = scene
-        .bonds
+    let scale = median_bond_length_from_map(&scene.bonds, &pos_map)
+        .map_or(1.0, |median| DEFAULT_IMPORT_BOND_LENGTH_PT / median);
+
+    for a in &mut scene.atoms {
+        a.position.x = (a.position.x - cx) * scale;
+        a.position.y = (a.position.y - cy) * scale;
+    }
+}
+
+fn median_bond_length_from_map(
+    bonds: &[SceneBond],
+    pos_map: &BTreeMap<AtomId, Point2D>,
+) -> Option<f64> {
+    let mut lengths: Vec<f64> = bonds
         .iter()
         .filter_map(|b| {
             let a = pos_map.get(&b.begin)?;
@@ -958,23 +970,15 @@ fn normalize_and_scale_mol(scene: &mut SceneGraph) {
             (d.is_finite() && d > 1e-6).then_some(d)
         })
         .collect();
-
-    let scale = if !lengths.is_empty() {
-        lengths.sort_by(f64::total_cmp);
-        let median = if lengths.len() % 2 == 1 {
-            lengths[lengths.len() / 2]
-        } else {
-            0.5 * (lengths[lengths.len() / 2 - 1] + lengths[lengths.len() / 2])
-        };
-        DEFAULT_IMPORT_BOND_LENGTH_PT / median
-    } else {
-        1.0
-    };
-
-    for a in &mut scene.atoms {
-        a.position.x = (a.position.x - cx) * scale;
-        a.position.y = (a.position.y - cy) * scale;
+    if lengths.is_empty() {
+        return None;
     }
+    lengths.sort_by(f64::total_cmp);
+    Some(if lengths.len() % 2 == 1 {
+        lengths[lengths.len() / 2]
+    } else {
+        0.5 * (lengths[lengths.len() / 2 - 1] + lengths[lengths.len() / 2])
+    })
 }
 
 fn nominal_mass(symbol: &str) -> Option<u16> {
@@ -1055,36 +1059,67 @@ pub fn import_cdxml(xml: &str) -> Result<SceneGraph, ImportError> {
         &mut next_arrow,
     )?;
 
-    // Normalize coordinates: keep pt scale when reasonable, only recenter if coordinates are huge
-    // or all positive so validation bounds are always satisfied cleanly.
+    let is_bondsmith = root
+        .attr("CreationProgram")
+        .is_some_and(|p| p.trim().starts_with("BondSmith"));
+
+    // Normalize coordinates: rescale foreign CDXML files whose median bond length differs
+    // meaningfully from `DEFAULT_IMPORT_BOND_LENGTH_PT` (14.4 pt), while keeping BondSmith
+    // exports and already-standard drawings unscaled so round-trips stay exact.
     if let Some((min, max)) = scene.bounding_box() {
+        let scale = if is_bondsmith {
+            1.0
+        } else {
+            let pos_map: BTreeMap<AtomId, Point2D> =
+                scene.atoms.iter().map(|a| (a.id, a.position)).collect();
+            median_bond_length_from_map(&scene.bonds, &pos_map).map_or(1.0, |median| {
+                let ratio = DEFAULT_IMPORT_BOND_LENGTH_PT / median;
+                if (ratio - 1.0).abs() < 0.02 {
+                    1.0
+                } else {
+                    ratio
+                }
+            })
+        };
         let cx = 0.5 * (min.x + max.x);
         let cy = 0.5 * (min.y + max.y);
-        // Shift scene so its center sits at (0, 0), matching BondSmith canvas convention.
-        translate_scene(&mut scene, -cx, -cy);
+        // Scale around origin and shift scene so its center sits at (0, 0), matching BondSmith.
+        transform_scene(&mut scene, scale, -cx * scale, -cy * scale);
     }
 
     scene.validate()?;
     Ok(scene)
 }
 
-fn translate_scene(scene: &mut SceneGraph, dx: f64, dy: f64) {
+fn transform_scene(scene: &mut SceneGraph, scale: f64, dx: f64, dy: f64) {
+    let map = |p: &mut Point2D| {
+        p.x = p.x * scale + dx;
+        p.y = p.y * scale + dy;
+    };
     for a in &mut scene.atoms {
-        a.position.x += dx;
-        a.position.y += dy;
+        map(&mut a.position);
+    }
+    for sup in &mut scene.superatoms {
+        // Superatom internal coordinates are anchor-relative and only scale.
+        for a in &mut sup.internal_subgraph.atoms {
+            a.position.x *= scale;
+            a.position.y *= scale;
+        }
     }
     for tb in &mut scene.text_boxes {
-        tb.pos.x += dx;
-        tb.pos.y += dy;
+        map(&mut tb.pos);
+        if scale != 1.0 {
+            tb.font_size_pt = (tb.font_size_pt * scale).clamp(4.0, 72.0);
+        }
     }
     for arr in &mut scene.arrows {
-        arr.start.x += dx;
-        arr.start.y += dy;
-        arr.end.x += dx;
-        arr.end.y += dy;
+        map(&mut arr.start);
+        map(&mut arr.end);
         if let Some(ref mut c) = arr.control {
-            c.x += dx;
-            c.y += dy;
+            map(c);
+        }
+        if let Some(ref mut width) = arr.width_pt {
+            *width *= scale;
         }
     }
 }
@@ -1223,6 +1258,25 @@ fn collect_cdxml_atoms(
             if mass > 0 {
                 atom.isotope = Some(mass);
             }
+        }
+        // Mirror `cdx.rs` handling: collapse `H` with mass 2/3 and label `D`/`T` into the
+        // explicit hydrogen isotope element symbol with no redundant label override.
+        match (
+            atom.element.as_str(),
+            atom.isotope,
+            atom.label_override.as_deref(),
+        ) {
+            ("H", Some(2), Some("D")) => {
+                atom.element = "D".to_owned();
+                atom.isotope = None;
+                atom.label_override = None;
+            }
+            ("H", Some(3), Some("T")) => {
+                atom.element = "T".to_owned();
+                atom.isotope = None;
+                atom.label_override = None;
+            }
+            _ => {}
         }
         if let Some(rad) = node.attr("Radical") {
             atom.radical_electrons = match rad.trim().to_ascii_lowercase().as_str() {

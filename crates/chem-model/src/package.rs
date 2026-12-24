@@ -7,7 +7,7 @@
 //! - Directory and ZIP writes are atomic (write to sibling temp -> `sync_all()` -> rename).
 //! - `.chem/` <-> `.chemz` conversion is lossless and deterministic (sorted entries, fixed ZIP mtime).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -593,6 +593,7 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
 /// Writes all deterministic JSON files and `preview.svg` into a sibling temporary directory,
 /// `sync_all()`s every file, and atomically swaps into `dest_dir` with rollback on failure.
 pub fn save_chem_dir(study: &Study, dest_dir: &Path) -> Result<(), PackageError> {
+    reject_symlinks(dest_dir)?;
     let files = build_package_files(study)?;
 
     let parent = dest_dir
@@ -763,6 +764,7 @@ fn collect_dir_files(
 /// Entries are sorted lexicographically with fixed ZIP timestamp (`1980-01-01 00:00:00`) and
 /// `0o644` permissions so identical studies produce bit-for-bit identical `.chemz` archives.
 pub fn save_chemz(study: &Study, dest_zip: &Path) -> Result<(), PackageError> {
+    reject_symlinks(dest_zip)?;
     let files = build_package_files(study)?;
 
     let parent = dest_zip
@@ -852,7 +854,15 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
             source,
         })?;
 
+    // Enforce archive entry cap before iterating to prevent central-directory DoS.
+    if archive.len() > MAX_PACKAGE_ENTRIES {
+        return Err(PackageError::Validation(format!(
+            "archive exceeds the {MAX_PACKAGE_ENTRIES}-entry limit"
+        )));
+    }
+
     let mut files = BTreeMap::new();
+    let mut seen_names = BTreeSet::new();
     let mut total_bytes: u64 = 0;
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx).map_err(|source| PackageError::Zip {
@@ -861,11 +871,6 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
         })?;
         if entry.is_dir() {
             continue;
-        }
-        if files.len() >= MAX_PACKAGE_ENTRIES {
-            return Err(PackageError::Validation(format!(
-                "archive exceeds the {MAX_PACKAGE_ENTRIES}-entry limit"
-            )));
         }
         let name = entry
             .name()
@@ -876,6 +881,11 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
             .into_owned();
         if !is_safe_archive_path(&name) {
             return Err(PackageError::UnsafeArchiveEntry(name));
+        }
+        if !seen_names.insert(name.clone()) {
+            return Err(PackageError::Validation(format!(
+                "duplicate archive entry `{name}`"
+            )));
         }
         if name.starts_with("exports/") {
             continue;
@@ -905,6 +915,53 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
     }
 
     reconstruct_study(&files)
+}
+
+/// Rejects saving through a leaf or ancestor symlink, allowing root-owned top-level OS
+/// system symlinks such as `/tmp -> /private/tmp` and `/var -> /private/var` on macOS.
+fn reject_symlinks(target: &Path) -> Result<(), PackageError> {
+    let absolute = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| PackageError::Io {
+                path: target.to_path_buf(),
+                source,
+            })?
+            .join(target)
+    };
+
+    let mut cur = PathBuf::new();
+    for comp in absolute.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if !is_allowed_system_symlink(&cur, &meta) {
+                    return Err(PackageError::UnsafeArchiveEntry(format!(
+                        "refusing to write through symlink `{}`",
+                        cur.display()
+                    )));
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(PackageError::Io { path: cur, source });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_allowed_system_symlink(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    meta.uid() == 0 && path.parent() == Some(Path::new("/"))
+}
+
+#[cfg(not(unix))]
+fn is_allowed_system_symlink(_path: &Path, _meta: &fs::Metadata) -> bool {
+    false
 }
 
 fn is_safe_archive_path(name: &str) -> bool {

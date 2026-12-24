@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::bruker::{
     AcquisitionParams, Bruker1D, ByteOrder, RawDigests, SampleType, find_file_case_insensitive,
-    sha256_hex,
+    read_file_bounded, sha256_hex,
 };
 use crate::error::SpectraIoError;
 
@@ -517,46 +517,14 @@ impl Varian1D {
         let dir = dir.as_ref().to_path_buf();
         let procpar_path = find_file_case_insensitive(&dir, "procpar")
             .unwrap_or_else(|| dir.join("procpar"));
-        let procpar_meta = fs::metadata(&procpar_path).map_err(|source| SpectraIoError::Io {
-            path: procpar_path.clone(),
-            source,
-        })?;
-        if procpar_meta.len() > MAX_PROCPAR_BYTES as u64 {
-            return Err(SpectraIoError::Io {
-                path: procpar_path,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("procpar exceeds maximum allowed size of {MAX_PROCPAR_BYTES} bytes"),
-                ),
-            });
-        }
-        let procpar_bytes = fs::read(&procpar_path).map_err(|source| SpectraIoError::Io {
-            path: procpar_path.clone(),
-            source,
-        })?;
+        let procpar_bytes = read_file_bounded(&procpar_path, MAX_PROCPAR_BYTES)?;
         let procpar_sha256 = sha256_hex(&procpar_bytes);
         let procpar_text: String = procpar_bytes.iter().map(|&b| char::from(b)).collect();
         let params = parse_procpar(&procpar_text)?;
 
         let fid_path =
             find_file_case_insensitive(&dir, "fid").unwrap_or_else(|| dir.join("fid"));
-        let fid_meta = fs::metadata(&fid_path).map_err(|source| SpectraIoError::Io {
-            path: fid_path.clone(),
-            source,
-        })?;
-        if fid_meta.len() > MAX_VARIAN_FID_BYTES as u64 {
-            return Err(SpectraIoError::Io {
-                path: fid_path,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("varian fid exceeds maximum allowed size of {MAX_VARIAN_FID_BYTES} bytes"),
-                ),
-            });
-        }
-        let fid_bytes = fs::read(&fid_path).map_err(|source| SpectraIoError::Io {
-            path: fid_path.clone(),
-            source,
-        })?;
+        let fid_bytes = read_file_bounded(&fid_path, MAX_VARIAN_FID_BYTES)?;
         let sha256 = sha256_hex(&fid_bytes);
 
         let header = VarianFileHeader::from_bytes(&fid_bytes)?;

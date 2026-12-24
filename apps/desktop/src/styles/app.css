@@ -2308,6 +2308,39 @@ select {
   user-select: text;
 }
 
+.ai-baseurl-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: -2px;
+}
+
+.ai-preset-chip {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.ai-preset-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.ai-preset-chip.is-active {
+  background: var(--accent-tint);
+  border-color: rgba(var(--accent-rgb), 0.35);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
 .ai-key-row {
   display: flex;
   gap: 6px;
@@ -2652,8 +2685,13 @@ select {
   text-align: left;
 }
 
-.popover-action-row:hover {
+.popover-action-row:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+
+.popover-action-row:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .popover-action-row.is-active {
@@ -4535,10 +4573,10 @@ html.osi-mobile-host .ai-drawer-foot {
   .osi-touch-target,
   .osi-mode-btn,
   .osi-host-btn,
-  .mode-tab,
+  .osi-mobile-host .mode-tab,
   .rail-btn,
-  .chrome-icon-btn,
-  .chrome-pill-btn,
+  .osi-mobile-host .chrome-icon-btn,
+  .osi-mobile-host .chrome-pill-btn,
   .primary-btn,
   .secondary-btn,
   .pill-action,
@@ -4551,7 +4589,7 @@ html.osi-mobile-host .ai-drawer-foot {
 
   .osi-touch-target,
   .rail-btn,
-  .chrome-icon-btn {
+  .osi-mobile-host .chrome-icon-btn {
     min-width: var(--osi-touch-min);
   }
 

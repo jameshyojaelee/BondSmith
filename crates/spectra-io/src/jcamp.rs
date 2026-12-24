@@ -15,12 +15,11 @@
 //! * Automatic `HZ` → `PPM` axis conversion via `OBSERVE FREQUENCY`.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::bruker::sha256_hex;
+use crate::bruker::{read_file_bounded, sha256_hex};
 use crate::error::SpectraIoError;
 
 /// Maximum raw JCAMP-DX file/text size accepted (`64 MiB`).
@@ -221,34 +220,7 @@ impl JcampSpectrum1D {
     /// exceeding [`MAX_SPECTRUM_POINTS`].
     pub fn read(path: impl AsRef<Path>) -> Result<Self, SpectraIoError> {
         let path = path.as_ref();
-        let meta = fs::metadata(path)
-            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
-        if meta.len() > MAX_JCAMP_BYTES as u64 {
-            return Err(SpectraIoError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "JCAMP-DX file exceeds maximum allowed size of {MAX_JCAMP_BYTES} bytes ({} bytes)",
-                        meta.len()
-                    ),
-                ),
-            });
-        }
-        let bytes = fs::read(path)
-            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
-        if bytes.len() > MAX_JCAMP_BYTES {
-            return Err(SpectraIoError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "JCAMP-DX file exceeds maximum allowed size of {MAX_JCAMP_BYTES} bytes ({} bytes)",
-                        bytes.len()
-                    ),
-                ),
-            });
-        }
+        let bytes = read_file_bounded(path, MAX_JCAMP_BYTES)?;
         let sha256 = sha256_hex(&bytes);
         let text = match String::from_utf8(bytes) {
             Ok(s) => s,
@@ -413,18 +385,34 @@ fn parse_ascii_number(bytes: &[u8], pos: &mut usize) -> Result<f64, SpectraIoErr
     if !saw_digit {
         return Err(jcamp_err(format!("malformed numeric token at byte offset {start}")));
     }
-    // Check for explicitly signed scientific notation exponent `[Ee][+-][0-9]+`.
-    // Unsigned `E`/`e` followed by digits is left unconsumed so SQZ pseudo-digits
-    // (`E` = +5, `e` = -5) immediately following a decimal X value are not eaten as exponents.
+    // Check for scientific notation exponent:
+    // 1. Explicitly signed `[Ee][+-][0-9]+` (e.g. `1.5E-03`, `1e+5`) is always an exponent.
+    // 2. Unsigned `[Ee][0-9]+` (e.g. `1.23E5`, `100e3`) is consumed as an exponent when the
+    //    exponent digits terminate at whitespace/delimiter/PAC sign/EOL (never when immediately
+    //    followed by ASDF pseudo-digits such as `10.00E25e10`, and never consuming the only Y
+    //    value of a single-point SQZ line like `0.0E5` where `start == 0` and EOL follows).
     if *pos < bytes.len() && (bytes[*pos] == b'e' || bytes[*pos] == b'E') {
         let next = bytes.get(*pos + 1).copied();
         let next2 = bytes.get(*pos + 2).copied();
-        let has_signed_exp = matches!(next, Some(b'+' | b'-'))
-            && next2.is_some_and(|c| c.is_ascii_digit());
+        let has_signed_exp =
+            matches!(next, Some(b'+' | b'-')) && next2.is_some_and(|c| c.is_ascii_digit());
         if has_signed_exp {
             *pos += 2; // consume 'e'/'E' and '+'/'-'
             while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
                 *pos += 1;
+            }
+        } else if next.is_some_and(|c| c.is_ascii_digit()) {
+            let mut exp_end = *pos + 1;
+            while exp_end < bytes.len() && bytes[exp_end].is_ascii_digit() {
+                exp_end += 1;
+            }
+            let after_exp = bytes.get(exp_end).copied();
+            let followed_by_delim = match after_exp {
+                None => start > 0,
+                Some(b) => b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'+' | b'-'),
+            };
+            if followed_by_delim {
+                *pos = exp_end;
             }
         }
     }
@@ -987,10 +975,24 @@ fn build_uniform_axis(
     Ok(axis)
 }
 
+/// Parse `##.SHIFT REFERENCE= <mode>, <ref_name>, <ref_point>, <ref_ppm>` into
+/// `(ref_point_1based, ref_ppm)`.
+fn parse_shift_reference(val: &str) -> Option<(f64, f64)> {
+    let parts: Vec<&str> = val.split(',').map(str::trim).collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let ref_point = parts[2].parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let ref_ppm = parts[3].parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some((ref_point, ref_ppm))
+}
+
 fn convert_axis_units(
     axis: &mut [f64],
     x_units: &str,
     observe_freq_mhz: f64,
+    shift_reference: Option<(f64, f64)>,
+    dollar_offset_ppm: Option<f64>,
 ) -> Result<(), SpectraIoError> {
     if is_hz_units(x_units) {
         if !(observe_freq_mhz.is_finite() && observe_freq_mhz > 0.0) {
@@ -1001,42 +1003,104 @@ fn convert_axis_units(
         for x in axis.iter_mut() {
             *x /= observe_freq_mhz;
         }
+        if !axis.is_empty() {
+            if let Some((ref_point, ref_ppm)) = shift_reference {
+                let n = axis.len();
+                let ref_idx = if ref_point >= 1.0 { ref_point - 1.0 } else { 0.0 };
+                let raw_ppm_at_ref = if n == 1 {
+                    axis[0]
+                } else if ref_idx >= 0.0 && ref_idx <= (n - 1) as f64 {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let lo = ref_idx.floor() as usize;
+                    let hi = (lo + 1).min(n - 1);
+                    let frac = ref_idx - lo as f64;
+                    axis[lo] + frac * (axis[hi] - axis[lo])
+                } else {
+                    let step = (axis[n - 1] - axis[0]) / (n - 1) as f64;
+                    axis[0] + ref_idx * step
+                };
+                let delta = ref_ppm - raw_ppm_at_ref;
+                if delta.is_finite() {
+                    for x in axis.iter_mut() {
+                        *x += delta;
+                    }
+                }
+            } else if let Some(offset_ppm) = dollar_offset_ppm {
+                let high_edge = axis[0].max(axis[axis.len() - 1]);
+                let delta = offset_ppm - high_edge;
+                if delta.is_finite() {
+                    for x in axis.iter_mut() {
+                        *x += delta;
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
-fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1D, SpectraIoError> {
-    let mut title = String::new();
-    let mut datatype = String::new();
-    let mut nucleus = String::new();
-    let mut solvent: Option<String> = None;
-    let mut observe_freq_mhz: Option<f64> = None;
-    let mut fallback_freq_mhz: Option<f64> = None;
-    let mut x_units = String::new();
-    let mut first_x: Option<f64> = None;
-    let mut last_x: Option<f64> = None;
-    let mut delta_x: Option<f64> = None;
-    let mut x_factor: f64 = 1.0;
-    let mut y_factor: f64 = 1.0;
-    let mut npoints_decl: Option<usize> = None;
+#[derive(Debug, Default)]
+struct LinkDefaults {
+    title: String,
+    nucleus: String,
+    solvent: Option<String>,
+    observe_freq_mhz: Option<f64>,
+    fallback_freq_mhz: Option<f64>,
+}
 
-    let mut ntuples = NtuplesMeta::default();
-    let mut section = ActiveSection::None;
+struct BlockState {
+    title: String,
+    datatype: String,
+    nucleus: String,
+    solvent: Option<String>,
+    observe_freq_mhz: Option<f64>,
+    fallback_freq_mhz: Option<f64>,
+    x_units: String,
+    first_x: Option<f64>,
+    last_x: Option<f64>,
+    delta_x: Option<f64>,
+    x_factor: f64,
+    y_factor: f64,
+    npoints_decl: Option<usize>,
+    shift_reference: Option<(f64, f64)>,
+    dollar_offset_ppm: Option<f64>,
+    ntuples: NtuplesMeta,
+    section: ActiveSection,
+    out_axis: Option<Vec<f64>>,
+    out_x_units: String,
+    out_real: Option<Vec<f64>>,
+    out_imag: Option<Vec<f64>>,
+}
 
-    let mut out_axis: Option<Vec<f64>> = None;
-    let mut out_x_units = String::new();
-    let mut out_real: Option<Vec<f64>> = None;
-    let mut out_imag: Option<Vec<f64>> = None;
+impl BlockState {
+    fn new(defaults: &LinkDefaults) -> Self {
+        Self {
+            title: defaults.title.clone(),
+            datatype: String::new(),
+            nucleus: defaults.nucleus.clone(),
+            solvent: defaults.solvent.clone(),
+            observe_freq_mhz: defaults.observe_freq_mhz,
+            fallback_freq_mhz: defaults.fallback_freq_mhz,
+            x_units: String::new(),
+            first_x: None,
+            last_x: None,
+            delta_x: None,
+            x_factor: 1.0,
+            y_factor: 1.0,
+            npoints_decl: None,
+            shift_reference: None,
+            dollar_offset_ppm: None,
+            ntuples: NtuplesMeta::default(),
+            section: ActiveSection::None,
+            out_axis: None,
+            out_x_units: String::new(),
+            out_real: None,
+            out_imag: None,
+        }
+    }
 
-    let flush_section = |section: &mut ActiveSection,
-                         delta_x: Option<f64>,
-                         out_axis: &mut Option<Vec<f64>>,
-                         out_x_units: &mut String,
-                         out_real: &mut Option<Vec<f64>>,
-                         out_imag: &mut Option<Vec<f64>>|
-     -> Result<(), SpectraIoError> {
-        let taken = std::mem::replace(section, ActiveSection::None);
+    fn flush_section(&mut self) -> Result<(), SpectraIoError> {
+        let taken = std::mem::replace(&mut self.section, ActiveSection::None);
         match taken {
             ActiveSection::None => Ok(()),
             ActiveSection::XyData {
@@ -1068,23 +1132,29 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                             scaled.len(),
                             sec_fx,
                             sec_lx,
-                            delta_x,
+                            self.delta_x,
                             decoder.inferred_delta_x(sec_xf),
                             decoder.first_line_x,
                             decoder.last_line_x,
                             sec_xf,
                         )?;
-                        *out_axis = Some(axis);
-                        *out_x_units = sec_units;
-                        *out_real = Some(scaled);
+                        self.out_axis = Some(axis);
+                        self.out_x_units = sec_units;
+                        self.out_real = Some(scaled);
                     }
                     TableTarget::Imag => {
-                        *out_imag = Some(scaled);
+                        self.out_imag = Some(scaled);
                     }
                 }
                 Ok(())
             }
-            ActiveSection::XyPoints { xs, ys, x_units: sec_units, x_factor: sec_xf, y_factor: sec_yf } => {
+            ActiveSection::XyPoints {
+                xs,
+                ys,
+                x_units: sec_units,
+                x_factor: sec_xf,
+                y_factor: sec_yf,
+            } => {
                 if xs.is_empty() || ys.is_empty() {
                     return Err(jcamp_err("XYPOINTS/PEAK TABLE section contained no points"));
                 }
@@ -1099,13 +1169,78 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                     axis.push(sx);
                     real.push(sy);
                 }
-                *out_axis = Some(axis);
-                *out_x_units = sec_units;
-                *out_real = Some(real);
+                self.out_axis = Some(axis);
+                self.out_x_units = sec_units;
+                self.out_real = Some(real);
                 Ok(())
             }
         }
-    };
+    }
+
+    fn finalize(mut self, sha256: &str) -> Result<(JcampSpectrum1D, bool), SpectraIoError> {
+        let real = self
+            .out_real
+            .take()
+            .ok_or_else(|| jcamp_err("no XYDATA, NTUPLES, XYPOINTS, or PEAK TABLE data found"))?;
+        let mut ppm_axis = self
+            .out_axis
+            .take()
+            .ok_or_else(|| jcamp_err("missing X axis data"))?;
+        if ppm_axis.len() != real.len() || real.is_empty() {
+            return Err(jcamp_err("mismatched or empty X/Y arrays"));
+        }
+        if let Some(ref im) = self.out_imag
+            && im.len() != real.len()
+        {
+            return Err(jcamp_err(format!(
+                "IMAG page length ({}) does not match REAL page length ({})",
+                im.len(),
+                real.len()
+            )));
+        }
+        if let Some(n_decl) = self.npoints_decl
+            && n_decl == 0
+        {
+            return Err(jcamp_err("NPOINTS is 0"));
+        }
+
+        let freq_mhz = self.observe_freq_mhz.or(self.fallback_freq_mhz).unwrap_or(0.0);
+        convert_axis_units(
+            &mut ppm_axis,
+            &self.out_x_units,
+            freq_mhz,
+            self.shift_reference,
+            self.dollar_offset_ppm,
+        )?;
+
+        let dt_upper = self.datatype.to_ascii_uppercase();
+        let units_upper = self.out_x_units.trim().to_ascii_uppercase();
+        let is_fid = dt_upper.contains("FID")
+            || matches!(units_upper.as_str(), "SECONDS" | "SECOND" | "SEC" | "S");
+        let is_peak_table = dt_upper.contains("PEAK TABLE");
+
+        let spec = JcampSpectrum1D {
+            title: self.title,
+            nucleus: self.nucleus,
+            solvent: self.solvent,
+            observe_freq_mhz: freq_mhz,
+            ppm_axis,
+            real,
+            imag: self.out_imag,
+            is_fid,
+            sha256: sha256.to_string(),
+        };
+        Ok((spec, is_peak_table))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1D, SpectraIoError> {
+    let mut is_link = false;
+    let mut link_defaults = LinkDefaults::default();
+    let mut blk = BlockState::new(&link_defaults);
+    let mut saved_peak_table: Option<JcampSpectrum1D> = None;
+    let mut saved_fid: Option<JcampSpectrum1D> = None;
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         let line_no = line_idx + 1;
@@ -1113,14 +1248,7 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
 
         if let Some(rest) = line.strip_prefix("##") {
             // Any new LDR terminates an active data section.
-            flush_section(
-                &mut section,
-                delta_x,
-                &mut out_axis,
-                &mut out_x_units,
-                &mut out_real,
-                &mut out_imag,
-            )?;
+            blk.flush_section()?;
 
             let Some(eq) = rest.find('=') else {
                 continue;
@@ -1130,14 +1258,31 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
 
             match key.as_str() {
                 "TITLE" => {
-                    if title.is_empty() || !val_raw.is_empty() {
-                        title = strip_brackets(val_raw);
+                    if blk.title.is_empty() || !val_raw.is_empty() {
+                        blk.title = strip_brackets(val_raw);
                     }
                 }
                 "DATATYPE" => {
                     let dt = strip_brackets(val_raw);
-                    if !dt.eq_ignore_ascii_case("LINK") || datatype.is_empty() {
-                        datatype = dt;
+                    if dt.eq_ignore_ascii_case("LINK") {
+                        is_link = true;
+                        link_defaults = LinkDefaults {
+                            title: blk.title.clone(),
+                            nucleus: blk.nucleus.clone(),
+                            solvent: blk.solvent.clone(),
+                            observe_freq_mhz: blk.observe_freq_mhz,
+                            fallback_freq_mhz: blk.fallback_freq_mhz,
+                        };
+                    }
+                    if !dt.eq_ignore_ascii_case("LINK") || blk.datatype.is_empty() {
+                        blk.datatype = dt;
+                    }
+                }
+                "BLOCKS" => {
+                    if let Ok(n) = val_raw.trim().parse::<usize>()
+                        && n > 1
+                    {
+                        is_link = true;
                     }
                 }
                 "OBSERVEFREQUENCY" => {
@@ -1147,50 +1292,60 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                             "OBSERVE FREQUENCY must be > 0 (got {f})"
                         )));
                     }
-                    observe_freq_mhz = Some(f);
+                    blk.observe_freq_mhz = Some(f);
                 }
                 "$SFO1" | "$SF" | "$BF1" => {
                     if let Ok(f) = parse_finite_f64(val_raw, &key)
                         && f > 0.0
-                        && fallback_freq_mhz.is_none()
+                        && blk.fallback_freq_mhz.is_none()
                     {
-                        fallback_freq_mhz = Some(f);
+                        blk.fallback_freq_mhz = Some(f);
+                    }
+                }
+                "SHIFTREFERENCE" => {
+                    if let Some(sr) = parse_shift_reference(val_raw) {
+                        blk.shift_reference = Some(sr);
+                    }
+                }
+                "$OFFSET" => {
+                    if let Ok(off) = parse_finite_f64(val_raw, "$OFFSET") {
+                        blk.dollar_offset_ppm = Some(off);
                     }
                 }
                 "OBSERVENUCLEUS" => {
                     let n = normalize_jcamp_nucleus(val_raw);
                     if !n.is_empty() {
-                        nucleus = n;
+                        blk.nucleus = n;
                     }
                 }
                 "$NUC1" => {
-                    if nucleus.is_empty() {
-                        nucleus = normalize_jcamp_nucleus(val_raw);
+                    if blk.nucleus.is_empty() {
+                        blk.nucleus = normalize_jcamp_nucleus(val_raw);
                     }
                 }
                 "SOLVENTNAME" | "$SOLVENT" => {
                     let s = strip_brackets(val_raw).trim().to_string();
                     if !s.is_empty() {
-                        solvent = Some(s);
+                        blk.solvent = Some(s);
                     }
                 }
                 "XUNITS" => {
-                    x_units = strip_brackets(val_raw);
+                    blk.x_units = strip_brackets(val_raw);
                 }
                 "FIRSTX" => {
-                    first_x = Some(parse_finite_f64(val_raw, "FIRSTX")?);
+                    blk.first_x = Some(parse_finite_f64(val_raw, "FIRSTX")?);
                 }
                 "LASTX" => {
-                    last_x = Some(parse_finite_f64(val_raw, "LASTX")?);
+                    blk.last_x = Some(parse_finite_f64(val_raw, "LASTX")?);
                 }
                 "DELTAX" => {
-                    delta_x = Some(parse_finite_f64(val_raw, "DELTAX")?);
+                    blk.delta_x = Some(parse_finite_f64(val_raw, "DELTAX")?);
                 }
                 "XFACTOR" => {
-                    x_factor = parse_finite_f64(val_raw, "XFACTOR")?;
+                    blk.x_factor = parse_finite_f64(val_raw, "XFACTOR")?;
                 }
                 "YFACTOR" => {
-                    y_factor = parse_finite_f64(val_raw, "YFACTOR")?;
+                    blk.y_factor = parse_finite_f64(val_raw, "YFACTOR")?;
                 }
                 "NPOINTS" => {
                     let n = val_raw
@@ -1202,81 +1357,85 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                             "NPOINTS {n} exceeds maximum allowed points ({MAX_SPECTRUM_POINTS})"
                         )));
                     }
-                    npoints_decl = Some(n);
+                    blk.npoints_decl = Some(n);
                 }
                 "NTUPLES" => {
-                    ntuples = NtuplesMeta { active: true, ..NtuplesMeta::default() };
-                    if datatype.is_empty() && !val_raw.is_empty() {
-                        datatype = val_raw.to_string();
+                    blk.ntuples = NtuplesMeta { active: true, ..NtuplesMeta::default() };
+                    if (blk.datatype.is_empty() || blk.datatype.eq_ignore_ascii_case("LINK"))
+                        && !val_raw.is_empty()
+                    {
+                        blk.datatype = val_raw.to_string();
                     }
                 }
                 "ENDNTUPLES" => {
-                    ntuples.active = false;
+                    blk.ntuples.active = false;
                 }
-                "VARNAME" if ntuples.active => {
-                    ntuples.var_names = split_csv_list(val_raw);
+                "VARNAME" if blk.ntuples.active => {
+                    blk.ntuples.var_names = split_csv_list(val_raw);
                 }
-                "SYMBOL" if ntuples.active => {
-                    ntuples.symbols = split_csv_list(val_raw);
+                "SYMBOL" if blk.ntuples.active => {
+                    blk.ntuples.symbols = split_csv_list(val_raw);
                 }
-                "UNITS" if ntuples.active => {
-                    ntuples.units = split_csv_list(val_raw);
+                "UNITS" if blk.ntuples.active => {
+                    blk.ntuples.units = split_csv_list(val_raw);
                 }
-                "FIRST" if ntuples.active => {
-                    if ntuples.page_num.is_some() {
-                        ntuples.page_first = split_csv_f64(val_raw);
+                "FIRST" if blk.ntuples.active => {
+                    if blk.ntuples.page_num.is_some() {
+                        blk.ntuples.page_first = split_csv_f64(val_raw);
                     } else {
-                        ntuples.first = split_csv_f64(val_raw);
+                        blk.ntuples.first = split_csv_f64(val_raw);
                     }
                 }
-                "LAST" if ntuples.active => {
-                    if ntuples.page_num.is_some() {
-                        ntuples.page_last = split_csv_f64(val_raw);
+                "LAST" if blk.ntuples.active => {
+                    if blk.ntuples.page_num.is_some() {
+                        blk.ntuples.page_last = split_csv_f64(val_raw);
                     } else {
-                        ntuples.last = split_csv_f64(val_raw);
+                        blk.ntuples.last = split_csv_f64(val_raw);
                     }
                 }
-                "FACTOR" if ntuples.active => {
-                    if ntuples.page_num.is_some() {
-                        ntuples.page_factor = split_csv_f64(val_raw);
+                "FACTOR" if blk.ntuples.active => {
+                    if blk.ntuples.page_num.is_some() {
+                        blk.ntuples.page_factor = split_csv_f64(val_raw);
                     } else {
-                        ntuples.factor = split_csv_f64(val_raw);
+                        blk.ntuples.factor = split_csv_f64(val_raw);
                     }
                 }
-                "PAGE" if ntuples.active => {
-                    ntuples.page_num = parse_page_number(val_raw).or(Some(1));
-                    ntuples.page_first.clear();
-                    ntuples.page_last.clear();
-                    ntuples.page_factor.clear();
+                "PAGE" if blk.ntuples.active => {
+                    blk.ntuples.page_num = parse_page_number(val_raw).or(Some(1));
+                    blk.ntuples.page_first.clear();
+                    blk.ntuples.page_last.clear();
+                    blk.ntuples.page_factor.clear();
                 }
-                "DATATABLE" if ntuples.active => {
+                "DATATABLE" if blk.ntuples.active => {
                     if let Some((x_sym, y_sym)) = parse_xydata_descriptor(val_raw) {
-                        let x_idx = ntuples.find_symbol(&x_sym).unwrap_or(0);
-                        let y_idx = ntuples.find_symbol(&y_sym).unwrap_or(1);
-                        let y_var_name = ntuples.var_name_for(y_idx).unwrap_or("");
+                        let x_idx = blk.ntuples.find_symbol(&x_sym).unwrap_or(0);
+                        let y_idx = blk.ntuples.find_symbol(&y_sym).unwrap_or(1);
+                        let y_var_name = blk.ntuples.var_name_for(y_idx).unwrap_or("");
                         let y_is_imag_name = y_var_name.to_ascii_uppercase().contains("IMAG");
-                        let has_r_symbol = ntuples
+                        let has_r_symbol = blk
+                            .ntuples
                             .symbols
                             .iter()
                             .any(|s| s.eq_ignore_ascii_case("R"));
                         let target = if y_is_imag_name
                             || (y_sym.eq_ignore_ascii_case("I")
-                                && (out_real.is_some() || has_r_symbol))
-                            || (ntuples.page_num == Some(2) && out_real.is_some())
+                                && (blk.out_real.is_some() || has_r_symbol))
+                            || (blk.ntuples.page_num == Some(2) && blk.out_real.is_some())
                         {
                             TableTarget::Imag
                         } else {
                             TableTarget::Real
                         };
-                        let sec_units = ntuples
+                        let sec_units = blk
+                            .ntuples
                             .units_for(x_idx)
                             .map(str::to_string)
-                            .unwrap_or_else(|| x_units.clone());
-                        let sec_fx = ntuples.first_for(x_idx).or(first_x);
-                        let sec_lx = ntuples.last_for(x_idx).or(last_x);
-                        let sec_xf = ntuples.factor_for(x_idx).unwrap_or(x_factor);
-                        let sec_yf = ntuples.factor_for(y_idx).unwrap_or(y_factor);
-                        section = ActiveSection::XyData {
+                            .unwrap_or_else(|| blk.x_units.clone());
+                        let sec_fx = blk.ntuples.first_for(x_idx).or(blk.first_x);
+                        let sec_lx = blk.ntuples.last_for(x_idx).or(blk.last_x);
+                        let sec_xf = blk.ntuples.factor_for(x_idx).unwrap_or(blk.x_factor);
+                        let sec_yf = blk.ntuples.factor_for(y_idx).unwrap_or(blk.y_factor);
+                        blk.section = ActiveSection::XyData {
                             decoder: XyDataDecoder::default(),
                             target,
                             x_units: sec_units,
@@ -1286,13 +1445,14 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                             y_factor: sec_yf,
                         };
                     } else if val_raw.to_ascii_uppercase().contains("XY..XY") {
-                        let sec_units = ntuples
+                        let sec_units = blk
+                            .ntuples
                             .units_for(0)
                             .map(str::to_string)
-                            .unwrap_or_else(|| x_units.clone());
-                        let sec_xf = ntuples.factor_for(0).unwrap_or(x_factor);
-                        let sec_yf = ntuples.factor_for(1).unwrap_or(y_factor);
-                        section = ActiveSection::XyPoints {
+                            .unwrap_or_else(|| blk.x_units.clone());
+                        let sec_xf = blk.ntuples.factor_for(0).unwrap_or(blk.x_factor);
+                        let sec_yf = blk.ntuples.factor_for(1).unwrap_or(blk.y_factor);
+                        blk.section = ActiveSection::XyPoints {
                             xs: Vec::new(),
                             ys: Vec::new(),
                             x_units: sec_units,
@@ -1311,30 +1471,37 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                             "line {line_no}: unsupported XYDATA format {val_raw:?}"
                         )));
                     }
-                    section = ActiveSection::XyData {
+                    blk.section = ActiveSection::XyData {
                         decoder: XyDataDecoder::default(),
                         target: TableTarget::Real,
-                        x_units: x_units.clone(),
-                        first_x,
-                        last_x,
-                        x_factor,
-                        y_factor,
+                        x_units: blk.x_units.clone(),
+                        first_x: blk.first_x,
+                        last_x: blk.last_x,
+                        x_factor: blk.x_factor,
+                        y_factor: blk.y_factor,
                     };
                 }
                 "XYPOINTS" | "PEAKTABLE" => {
-                    section = ActiveSection::XyPoints {
+                    blk.section = ActiveSection::XyPoints {
                         xs: Vec::new(),
                         ys: Vec::new(),
-                        x_units: x_units.clone(),
-                        x_factor,
-                        y_factor,
+                        x_units: blk.x_units.clone(),
+                        x_factor: blk.x_factor,
+                        y_factor: blk.y_factor,
                     };
                 }
-                "END" => {
-                    // If we already decoded a spectrum, stop at its closing ##END=.
-                    // Otherwise (e.g. compound LINK block), continue to subsequent blocks.
-                    if out_real.is_some() {
-                        break;
+                "END" if blk.out_real.is_some() => {
+                    let finished = std::mem::replace(&mut blk, BlockState::new(&link_defaults));
+                    let (cand, is_peak_table) = finished.finalize(&sha256)?;
+                    if (!cand.is_fid && !is_peak_table) || !is_link {
+                        return Ok(cand);
+                    }
+                    if is_peak_table {
+                        if saved_peak_table.is_none() {
+                            saved_peak_table = Some(cand);
+                        }
+                    } else if saved_fid.is_none() {
+                        saved_fid = Some(cand);
                     }
                 }
                 _ => {}
@@ -1342,7 +1509,7 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
         } else if line.trim_start().starts_with("$$") {
             continue;
         } else {
-            match &mut section {
+            match &mut blk.section {
                 ActiveSection::None => {}
                 ActiveSection::XyData { decoder, .. } => {
                     decoder.feed_line(line, line_no)?;
@@ -1354,54 +1521,28 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
         }
     }
 
-    flush_section(
-        &mut section,
-        delta_x,
-        &mut out_axis,
-        &mut out_x_units,
-        &mut out_real,
-        &mut out_imag,
-    )?;
-
-    let real = out_real.ok_or_else(|| jcamp_err("no XYDATA, NTUPLES, XYPOINTS, or PEAK TABLE data found"))?;
-    let mut ppm_axis = out_axis.ok_or_else(|| jcamp_err("missing X axis data"))?;
-    if ppm_axis.len() != real.len() || real.is_empty() {
-        return Err(jcamp_err("mismatched or empty X/Y arrays"));
-    }
-    if let Some(ref im) = out_imag
-        && im.len() != real.len()
-    {
-        return Err(jcamp_err(format!(
-            "IMAG page length ({}) does not match REAL page length ({})",
-            im.len(),
-            real.len()
-        )));
-    }
-    if let Some(n_decl) = npoints_decl
-        && n_decl == 0
-    {
-        return Err(jcamp_err("NPOINTS is 0"));
+    blk.flush_section()?;
+    if blk.out_real.is_some() {
+        let (cand, is_peak_table) = blk.finalize(&sha256)?;
+        if !cand.is_fid && !is_peak_table {
+            return Ok(cand);
+        }
+        if is_peak_table {
+            if saved_peak_table.is_none() {
+                saved_peak_table = Some(cand);
+            }
+        } else if saved_fid.is_none() {
+            saved_fid = Some(cand);
+        }
     }
 
-    let freq_mhz = observe_freq_mhz.or(fallback_freq_mhz).unwrap_or(0.0);
-    convert_axis_units(&mut ppm_axis, &out_x_units, freq_mhz)?;
-
-    let dt_upper = datatype.to_ascii_uppercase();
-    let units_upper = out_x_units.trim().to_ascii_uppercase();
-    let is_fid = dt_upper.contains("FID")
-        || matches!(units_upper.as_str(), "SECONDS" | "SECOND" | "SEC" | "S");
-
-    Ok(JcampSpectrum1D {
-        title,
-        nucleus,
-        solvent,
-        observe_freq_mhz: freq_mhz,
-        ppm_axis,
-        real,
-        imag: out_imag,
-        is_fid,
-        sha256,
-    })
+    if let Some(pt) = saved_peak_table {
+        return Ok(pt);
+    }
+    if let Some(fid) = saved_fid {
+        return Ok(fid);
+    }
+    Err(jcamp_err("no XYDATA, NTUPLES, XYPOINTS, or PEAK TABLE data found"))
 }
 
 #[cfg(test)]

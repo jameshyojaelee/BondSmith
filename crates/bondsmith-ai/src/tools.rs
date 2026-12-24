@@ -274,6 +274,37 @@ impl PrivacyTier {
     }
 }
 
+/// Resolves the workspace root directory with unified precedence across `bondsmith-mcp`,
+/// `bondsmith-desktop --mcp`, and the in-app AI drawer:
+/// explicit CLI `--workspace-root` -> `$BONDSMITH_WORKSPACE_ROOT` -> `$OSI_VAULT_ROOT` ->
+/// `$HOME/OSI-Vault` (or `$USERPROFILE/OSI-Vault`) -> `<temp>/OSI-Vault`.
+#[must_use]
+pub fn resolve_workspace_root(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(root) = explicit
+        && !root.as_os_str().is_empty()
+        && !root.to_string_lossy().trim().is_empty()
+    {
+        return root;
+    }
+    if let Ok(v) = std::env::var("BONDSMITH_WORKSPACE_ROOT")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    if let Ok(v) = std::env::var("OSI_VAULT_ROOT")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home).join("OSI-Vault");
+    }
+    std::env::temp_dir().join("OSI-Vault")
+}
+
 /// Resolves the default OSI vault root directory:
 /// `$OSI_VAULT_ROOT` -> `$BONDSMITH_WORKSPACE_ROOT` -> `$HOME/OSI-Vault` -> `<temp>/OSI-Vault`.
 #[must_use]
@@ -297,22 +328,170 @@ pub fn default_osi_vault_root() -> PathBuf {
     std::env::temp_dir().join("OSI-Vault")
 }
 
+const WORKSPACE_ROOT_HINT: &str =
+    "(configure via --workspace-root <DIR> or BONDSMITH_WORKSPACE_ROOT)";
+
+fn detect_forbidden_unc_or_windows_path(path: &Path) -> Option<&'static str> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//?/") || raw.starts_with("//./") {
+        return Some("UNC or device namespace path");
+    }
+    if raw.starts_with('\\') {
+        return Some("non-absolute Windows root-relative path");
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || !matches!(bytes[2], b'/' | b'\\'))
+    {
+        return Some("non-absolute Windows drive-relative path");
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let mut has_prefix = false;
+        let mut has_root = false;
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(p) => {
+                    has_prefix = true;
+                    if matches!(
+                        p.kind(),
+                        Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                    ) {
+                        return Some("UNC or device namespace path");
+                    }
+                }
+                Component::RootDir => has_root = true,
+                _ => {}
+            }
+        }
+        if has_prefix != has_root {
+            return Some("non-absolute Windows path");
+        }
+    }
+    None
+}
+
+fn is_hidden_osi_segment(seg: &std::ffi::OsStr) -> bool {
+    seg.to_string_lossy()
+        .trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(".osi")
+}
+
+fn format_path_for_traversal_error(
+    path: &Path,
+    canon_root: Option<&Path>,
+    raw_root: Option<&Path>,
+    privacy_tier: PrivacyTier,
+) -> String {
+    if privacy_tier != PrivacyTier::SummaryOnly {
+        return path.display().to_string();
+    }
+    if let Some(cr) = canon_root
+        && let Ok(rel) = path.strip_prefix(cr)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.display().to_string();
+    }
+    if let Some(rr) = raw_root
+        && let Ok(rel) = path.strip_prefix(rr)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.display().to_string();
+    }
+    let raw = path.to_string_lossy();
+    let looks_host_prefixed = path.is_absolute()
+        || raw.starts_with(r"\\")
+        || raw.starts_with('\\')
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':');
+    if !looks_host_prefixed
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        let s = path.display().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "<redacted>".to_owned())
+}
+
+fn format_workspace_root_label(root: &Path, privacy_tier: PrivacyTier) -> String {
+    if privacy_tier == PrivacyTier::SummaryOnly {
+        "<workspace_root>".to_owned()
+    } else {
+        root.display().to_string()
+    }
+}
+
 /// Strictly confines `path` within `root` for both reads and writes:
+/// - Rejects UNC / DeviceNS prefixes and non-absolute Windows `C:foo` / `\foo` paths BEFORE any I/O
+/// - Rejects hidden `.osi` path segments (including trailing dots/spaces and mixed case)
 /// - Rejects leaf or non-system parent directory symlinks escaping `root`
+/// - Walks parent ancestors strictly on `ErrorKind::NotFound` (propagating permission/IO errors)
 /// - Canonicalizes the deepest existing ancestor and verifies `starts_with(canonical_root)`
 /// - Returns `AiError::InvalidArgs` containing `PATH_TRAVERSAL` whenever outside `root`
+///   (redacting raw host paths under `PrivacyTier::SummaryOnly`).
 pub fn validate_path_within_workspace(
     root: &Path,
     path: &Path,
     must_exist: bool,
 ) -> Result<PathBuf, AiError> {
+    validate_path_within_workspace_with_privacy(root, path, must_exist, PrivacyTier::SummaryOnly)
+}
+
+/// Strictly confines `path` within `root`, applying `privacy_tier` redaction to error diagnostics.
+pub fn validate_path_within_workspace_with_privacy(
+    root: &Path,
+    path: &Path,
+    must_exist: bool,
+    privacy_tier: PrivacyTier,
+) -> Result<PathBuf, AiError> {
+    // Reject UNC / DeviceNS prefixes and non-absolute Windows paths BEFORE any filesystem metadata/canonicalize call.
+    if let Some(reason) = detect_forbidden_unc_or_windows_path(path) {
+        let disp = format_path_for_traversal_error(path, None, Some(root), privacy_tier);
+        return Err(AiError::InvalidArgs {
+            tool: "workspace_root".to_owned(),
+            message: format!(
+                "PATH_TRAVERSAL: refusing {reason} `{disp}` {WORKSPACE_ROOT_HINT}"
+            ),
+        });
+    }
+
     let canon_root = std::fs::canonicalize(root).map_err(|e| AiError::InvalidArgs {
         tool: "workspace_root".to_owned(),
         message: format!(
-            "PATH_TRAVERSAL: workspace root `{}` is not accessible: {e}",
-            root.display()
+            "PATH_TRAVERSAL: workspace root `{}` is not accessible: {e} {WORKSPACE_ROOT_HINT}",
+            format_workspace_root_label(root, privacy_tier)
         ),
     })?;
+
+    let display_path = format_path_for_traversal_error(path, Some(&canon_root), Some(root), privacy_tier);
+    let display_root = format_workspace_root_label(&canon_root, privacy_tier);
+
+    // Reject any hidden `.osi` path segment in the user-supplied path (before resolving `..`).
+    let check_input_segments: &Path = path
+        .strip_prefix(&canon_root)
+        .or_else(|_| path.strip_prefix(root))
+        .unwrap_or(path);
+    for comp in check_input_segments.components() {
+        if let Component::Normal(part) = comp
+            && is_hidden_osi_segment(part)
+        {
+            return Err(AiError::InvalidArgs {
+                tool: "workspace_root".to_owned(),
+                message: format!(
+                    "PATH_TRAVERSAL: refusing access to hidden `.osi` path `{display_path}` {WORKSPACE_ROOT_HINT}"
+                ),
+            });
+        }
+    }
 
     let abs_target = if path.is_absolute() {
         path.to_path_buf()
@@ -334,18 +513,33 @@ pub fn validate_path_within_workspace(
             }
             Component::Normal(part) => {
                 normalized.push(part);
+                if !root.starts_with(&normalized)
+                    && !canon_root.starts_with(&normalized)
+                    && is_hidden_osi_segment(part)
+                {
+                    return Err(AiError::InvalidArgs {
+                        tool: "workspace_root".to_owned(),
+                        message: format!(
+                            "PATH_TRAVERSAL: refusing access to hidden `.osi` path `{display_path}` {WORKSPACE_ROOT_HINT}"
+                        ),
+                    });
+                }
                 if let Ok(meta) = std::fs::symlink_metadata(&normalized)
                     && meta.file_type().is_symlink()
                     && !is_allowed_system_parent_symlink(&normalized, &meta)
                     && !root.starts_with(&normalized)
                     && !canon_root.starts_with(&normalized)
                 {
+                    let disp_norm = format_path_for_traversal_error(
+                        &normalized,
+                        Some(&canon_root),
+                        Some(root),
+                        privacy_tier,
+                    );
                     return Err(AiError::InvalidArgs {
                         tool: "workspace_root".to_owned(),
                         message: format!(
-                            "PATH_TRAVERSAL: refusing symlink `{}` while accessing `{}`",
-                            normalized.display(),
-                            path.display()
+                            "PATH_TRAVERSAL: refusing symlink `{disp_norm}` while accessing `{display_path}` {WORKSPACE_ROOT_HINT}"
                         ),
                     });
                 }
@@ -363,24 +557,37 @@ pub fn validate_path_within_workspace(
         return Err(AiError::InvalidArgs {
             tool: "workspace_root".to_owned(),
             message: format!(
-                "PATH_TRAVERSAL: refusing symlink `{}`",
-                path.display()
+                "PATH_TRAVERSAL: refusing symlink `{display_path}` {WORKSPACE_ROOT_HINT}"
             ),
         });
     }
 
     // Canonicalize the deepest existing ancestor of `normalized` and append any non-existent tail.
+    // Only walk upward on `ErrorKind::NotFound`; propagate permission and other I/O errors!
     let mut existing = normalized.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while existing.symlink_metadata().is_err() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            break;
-        };
-        existing = parent;
+    loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    break;
+                };
+                existing = parent;
+            }
+            Err(e) => {
+                return Err(AiError::InvalidArgs {
+                    tool: "workspace_root".to_owned(),
+                    message: format!(
+                        "PATH_TRAVERSAL: cannot inspect path `{display_path}` within `{display_root}`: {e} {WORKSPACE_ROOT_HINT}"
+                    ),
+                });
+            }
+        }
     }
 
     if let Ok(meta) = std::fs::symlink_metadata(existing)
@@ -389,11 +596,16 @@ pub fn validate_path_within_workspace(
         && !root.starts_with(existing)
         && !canon_root.starts_with(existing)
     {
+        let disp_existing = format_path_for_traversal_error(
+            existing,
+            Some(&canon_root),
+            Some(root),
+            privacy_tier,
+        );
         return Err(AiError::InvalidArgs {
             tool: "workspace_root".to_owned(),
             message: format!(
-                "PATH_TRAVERSAL: refusing symlink ancestor `{}`",
-                existing.display()
+                "PATH_TRAVERSAL: refusing symlink ancestor `{disp_existing}` {WORKSPACE_ROOT_HINT}"
             ),
         });
     }
@@ -401,8 +613,7 @@ pub fn validate_path_within_workspace(
     let mut resolved = std::fs::canonicalize(existing).map_err(|e| AiError::InvalidArgs {
         tool: "workspace_root".to_owned(),
         message: format!(
-            "PATH_TRAVERSAL: cannot resolve path `{}` within workspace: {e}",
-            path.display()
+            "PATH_TRAVERSAL: cannot resolve path `{display_path}` within `{display_root}`: {e} {WORKSPACE_ROOT_HINT}"
         ),
     })?;
     for part in tail.into_iter().rev() {
@@ -413,9 +624,21 @@ pub fn validate_path_within_workspace(
         return Err(AiError::InvalidArgs {
             tool: "workspace_root".to_owned(),
             message: format!(
-                "PATH_TRAVERSAL: path `{}` is outside allowed workspace root `{}`",
-                path.display(),
-                canon_root.display()
+                "PATH_TRAVERSAL: path `{display_path}` is outside allowed workspace root `{display_root}` {WORKSPACE_ROOT_HINT}"
+            ),
+        });
+    }
+
+    if let Ok(rel) = resolved.strip_prefix(&canon_root)
+        && rel.components().any(|c| match c {
+            Component::Normal(seg) => is_hidden_osi_segment(seg),
+            _ => false,
+        })
+    {
+        return Err(AiError::InvalidArgs {
+            tool: "workspace_root".to_owned(),
+            message: format!(
+                "PATH_TRAVERSAL: refusing access to hidden `.osi` path `{display_path}` {WORKSPACE_ROOT_HINT}"
             ),
         });
     }
@@ -423,7 +646,7 @@ pub fn validate_path_within_workspace(
     if must_exist && !resolved.exists() {
         return Err(AiError::InvalidArgs {
             tool: "workspace_root".to_owned(),
-            message: format!("path `{}` does not exist", path.display()),
+            message: format!("path `{display_path}` does not exist"),
         });
     }
 
@@ -436,7 +659,7 @@ fn resolve_workspace_path(
     must_exist: bool,
 ) -> Result<PathBuf, AiError> {
     if let Some(ref root) = ctx.allowed_workspace_root {
-        validate_path_within_workspace(root, path, must_exist)
+        validate_path_within_workspace_with_privacy(root, path, must_exist, ctx.privacy_tier)
     } else {
         Ok(path.to_path_buf())
     }

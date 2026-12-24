@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -39,22 +42,22 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Workspace typecheck
-        run: cargo check --workspace
+        run: cargo check --workspace --locked
 
       - name: Style sheets & keymap collision tests
-        run: cargo test -p chem-model -- --nocapture
+        run: cargo test -p chem-model --locked -- --nocapture
 
       - name: Workspace test suite (includes bondsmith-memfs)
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --workspace --locked -- --test-threads=1
 
       - name: Mobile plugin test suite (tauri-plugin-bondsmith)
-        run: cargo test --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml
+        run: cargo test --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml --locked
 
       - name: WASM engine unit tests (bondsmith-wasm)
-        run: cargo test --manifest-path crates/bondsmith-wasm/Cargo.toml --lib
+        run: cargo test --manifest-path crates/bondsmith-wasm/Cargo.toml --lib --locked
 
       - name: Desktop host test suite (apps/desktop/src-tauri)
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
 
   license-gate:
     name: License, Advisory & Ban Gate (cargo-deny)

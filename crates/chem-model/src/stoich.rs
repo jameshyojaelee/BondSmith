@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::AtomId;
-use crate::scene::{BondOrder, Point2D, SceneAtom, SceneGraph, SuperatomGroup};
+use crate::scene::{BondOrder, Point2D, SceneAtom, SceneBond, SceneGraph, SuperatomGroup};
 use crate::scheme::{ArrowKind, SchemeArrow};
 
 /// Maximum recursion depth when expanding condensed superatom formulas.
@@ -194,9 +194,12 @@ pub fn calculate_component_formula(scene: &SceneGraph, atom_ids: &[AtomId]) -> F
         }
     }
 
+    let inferred_nh =
+        infer_aromatic_five_ring_nh_atoms(&atom_map, &scene.bonds, &bo_x2, &superatoms);
     let mut acc = FormulaAccumulator::default();
 
     for (&id, atom) in &atom_map {
+        let extra_h = u32::from(inferred_nh.contains(&id));
         // 1. Attached SuperatomGroup takes precedence over dummy attachment atom.
         //    Only add placeholder `atom.formal_charge` when internal subgraph atoms are all
         //    neutral so charged superatoms do not double-count charge.
@@ -237,7 +240,7 @@ pub fn calculate_component_formula(scene: &SceneGraph, atom_ids: &[AtomId]) -> F
                 if !is_priority_organic_superatom(trimmed)
                     && let Some(canonical) = canonical_element_symbol(trimmed)
                 {
-                    acc.add_atom_with_h(canonical, atom, atom_bo);
+                    acc.add_atom_with_h(canonical, atom, atom_bo, extra_h);
                     continue;
                 }
                 if accumulate_superatom_label(trimmed, &mut acc) {
@@ -265,7 +268,7 @@ pub fn calculate_component_formula(scene: &SceneGraph, atom_ids: &[AtomId]) -> F
 
         // 4. Standard periodic table element (including D / T).
         if let Some(canonical) = canonical_element_symbol(elem_trimmed) {
-            acc.add_atom_with_h(canonical, atom, atom_bo);
+            acc.add_atom_with_h(canonical, atom, atom_bo, extra_h);
             continue;
         }
 
@@ -833,7 +836,13 @@ impl FormulaAccumulator {
         self.exact_mass += exact_m * f64::from(count);
     }
 
-    fn add_atom_with_h(&mut self, canonical_symbol: &str, atom: &SceneAtom, atom_bo_x2: u32) {
+    fn add_atom_with_h(
+        &mut self,
+        canonical_symbol: &str,
+        atom: &SceneAtom,
+        atom_bo_x2: u32,
+        extra_aromatic_nh: u32,
+    ) {
         self.add_element(canonical_symbol, 1, atom.isotope);
 
         let attached_h = if atom.implicit_h > 0 || atom.explicit_h > 0 {
@@ -845,6 +854,7 @@ impl FormulaAccumulator {
                 atom.formal_charge,
                 atom.radical_electrons,
             )
+            .saturating_add(extra_aromatic_nh)
         };
         if attached_h > 0 {
             self.add_element("H", attached_h, None);
@@ -852,15 +862,143 @@ impl FormulaAccumulator {
     }
 
     fn finish(self) -> FormulaSummary {
+        /// CODATA 2022 electron rest mass in unified atomic mass units (Da).
+        const ELECTRON_MASS_DA: f64 = 0.000_548_579_909_065;
         let formula = format_hill_formula(&self.counts, self.net_charge);
         FormulaSummary {
             formula,
             average_mw: sanitize_non_negative(self.average_mw),
-            exact_mass: sanitize_non_negative(self.exact_mass),
+            exact_mass: sanitize_non_negative(
+                self.exact_mass - f64::from(self.net_charge) * ELECTRON_MASS_DA,
+            ),
             net_charge: self.net_charge,
             element_counts: self.counts,
         }
     }
+}
+
+/// Identifies uncharged aromatic nitrogens in 5-membered all-aromatic rings (e.g. pyrrole,
+/// indole, carbazole, imidazole, triazole, tetrazole) that require 1 implicit H to satisfy
+/// Hückel's 6 pi-electron rule when drawn solely with `BondOrder::Aromatic` bonds and no
+/// explicit/implicit hydrogen counts. Pyridine-like 6-membered ring nitrogens and azoles
+/// already saturated by O/S/N-R lone pairs receive 0 additional hydrogens.
+fn infer_aromatic_five_ring_nh_atoms(
+    atom_map: &BTreeMap<AtomId, &SceneAtom>,
+    bonds: &[SceneBond],
+    bo_x2: &BTreeMap<AtomId, u32>,
+    superatoms: &BTreeMap<AtomId, &SuperatomGroup>,
+) -> BTreeSet<AtomId> {
+    let mut adj: BTreeMap<AtomId, Vec<AtomId>> = BTreeMap::new();
+    for bond in bonds {
+        if bond.order != BondOrder::Aromatic
+            || bond.begin == bond.end
+            || !atom_map.contains_key(&bond.begin)
+            || !atom_map.contains_key(&bond.end)
+            || superatoms.contains_key(&bond.begin)
+            || superatoms.contains_key(&bond.end)
+        {
+            continue;
+        }
+        adj.entry(bond.begin).or_default().push(bond.end);
+        adj.entry(bond.end).or_default().push(bond.begin);
+    }
+    if adj.len() < 5 {
+        return BTreeSet::new();
+    }
+    for neighbors in adj.values_mut() {
+        neighbors.sort();
+        neighbors.dedup();
+    }
+
+    // Enumerate unique 5-membered all-aromatic rings canonically (start atom is minimum ID).
+    let mut cycles: BTreeSet<[AtomId; 5]> = BTreeSet::new();
+    let nodes: Vec<AtomId> = adj.keys().copied().collect();
+    for &v0 in &nodes {
+        let Some(n0) = adj.get(&v0) else { continue };
+        for &v1 in n0 {
+            if v1 <= v0 {
+                continue;
+            }
+            let Some(n1) = adj.get(&v1) else { continue };
+            for &v2 in n1 {
+                if v2 <= v0 || v2 == v1 {
+                    continue;
+                }
+                let Some(n2) = adj.get(&v2) else { continue };
+                for &v3 in n2 {
+                    if v3 <= v0 || v3 == v1 || v3 == v2 {
+                        continue;
+                    }
+                    let Some(n3) = adj.get(&v3) else { continue };
+                    for &v4 in n3 {
+                        if v4 <= v0 || v4 == v1 || v4 == v2 || v4 == v3 || v4 <= v1 {
+                            continue;
+                        }
+                        if n0.contains(&v4) {
+                            let mut key = [v0, v1, v2, v3, v4];
+                            key.sort();
+                            cycles.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let effective_symbol = |atom: &SceneAtom| -> Option<&'static str> {
+        if let Some(ref lbl) = atom.label_override {
+            let trimmed = lbl.trim();
+            if !trimmed.is_empty() && !is_priority_organic_superatom(trimmed)
+                && let Some(sym) = canonical_element_symbol(trimmed)
+            {
+                return Some(sym);
+            }
+        }
+        canonical_element_symbol(atom.element.trim())
+    };
+
+    let mut inferred_nh = BTreeSet::new();
+    for cycle in cycles {
+        let mut fixed_pi = 0usize;
+        let mut ambig_n = Vec::new();
+        let mut supported = true;
+
+        for id in cycle {
+            let Some(atom) = atom_map.get(&id) else {
+                supported = false;
+                break;
+            };
+            let Some(sym) = effective_symbol(atom) else {
+                supported = false;
+                break;
+            };
+            if inferred_nh.contains(&id) {
+                fixed_pi += 2;
+                continue;
+            }
+            let h_sum = atom.implicit_h.saturating_add(atom.explicit_h);
+            let total_bo = bo_x2.get(&id).copied().unwrap_or(0);
+            match (sym, atom.formal_charge, total_bo, h_sum) {
+                ("C" | "Si", _, _, _) => fixed_pi += 1,
+                ("O" | "S" | "Se", 0, _, 0) => fixed_pi += 2,
+                ("N", 0, 6, 0) if atom.radical_electrons == 0 => ambig_n.push(id),
+                ("N", _, _, _) => fixed_pi += 2,
+                _ => {
+                    supported = false;
+                    break;
+                }
+            }
+        }
+
+        if supported && !ambig_n.is_empty() && fixed_pi + ambig_n.len() < 6 {
+            let needed = (6 - fixed_pi - ambig_n.len()).min(ambig_n.len());
+            for id in ambig_n.into_iter().take(needed) {
+                inferred_nh.insert(id);
+            }
+        }
+    }
+
+    inferred_nh
 }
 
 fn bond_order_x2(order: BondOrder) -> u32 {
@@ -1049,12 +1187,16 @@ fn accumulate_superatom_subgraph(sup: &SuperatomGroup, acc: &mut FormulaAccumula
     // Account for the single bond connecting internal_attachment_atom to the parent graph.
     *bo_x2.entry(sub.internal_attachment_atom).or_insert(0) += 2;
 
+    let empty_superatoms: BTreeMap<AtomId, &SuperatomGroup> = BTreeMap::new();
+    let inferred_nh =
+        infer_aromatic_five_ring_nh_atoms(&atom_map, &sub.bonds, &bo_x2, &empty_superatoms);
+
     for (&id, atom) in &atom_map {
         acc.net_charge += i32::from(atom.formal_charge);
         let elem = atom.element.trim();
         if let Some(canonical) = canonical_element_symbol(elem) {
             let w = bo_x2.get(&id).copied().unwrap_or(0);
-            acc.add_atom_with_h(canonical, atom, w);
+            acc.add_atom_with_h(canonical, atom, w, u32::from(inferred_nh.contains(&id)));
         }
     }
 }

@@ -935,3 +935,224 @@ fn auto_assign_nucleus_guard_and_dept135_rejection() {
     assert_eq!(auto_assign_multiplets(&rep, &h_mults, "^1H", false).len(), 2);
     assert_eq!(auto_assign_multiplets(&rep, &h_mults, "H1", false).len(), 2);
 }
+
+// ============================================================================
+// Launch-Eve Fix-4 Regression Tests (AR-6 P0-4, P1-1)
+// ============================================================================
+
+#[test]
+fn kekule_pyridine_and_4_bromoanisole_preserve_exact_symmetry_groups() {
+    // Kekulé pyridine: N1=C2-C3=C4-C5=C6-N1 (all is_aromatic = false)
+    let kekule_pyridine = PredictMolecule {
+        atoms: vec![
+            atom_no_h(1, "N", false),
+            atom_no_h(2, "C", false),
+            atom_no_h(3, "C", false),
+            atom_no_h(4, "C", false),
+            atom_no_h(5, "C", false),
+            atom_no_h(6, "C", false),
+        ],
+        bonds: vec![
+            bond(1, 2, PredictBondOrder::Double),
+            bond(2, 3, PredictBondOrder::Single),
+            bond(3, 4, PredictBondOrder::Double),
+            bond(4, 5, PredictBondOrder::Single),
+            bond(5, 6, PredictBondOrder::Double),
+            bond(6, 1, PredictBondOrder::Single),
+        ],
+    };
+    let rep_pyr_kek = predict_nmr_1d(&kekule_pyridine);
+    let rep_pyr_arom = predict_nmr_1d(&build_pyridine());
+    assert_eq!(
+        rep_pyr_kek.grouped_proton_signals.len(),
+        3,
+        "Kekulé pyridine must yield 3 equivalent 1H groups (2H, 1H, 2H), got: {:?}",
+        rep_pyr_kek.grouped_proton_signals
+    );
+    let mut pyr_counts: Vec<u8> =
+        rep_pyr_kek.grouped_proton_signals.iter().map(|g| g.total_h).collect();
+    pyr_counts.sort_unstable();
+    assert_eq!(pyr_counts, vec![1, 2, 2]);
+    assert_eq!(
+        find_h(&rep_pyr_kek, 2).equivalent_group,
+        find_h(&rep_pyr_kek, 6).equivalent_group
+    );
+    assert_eq!(
+        find_h(&rep_pyr_kek, 3).equivalent_group,
+        find_h(&rep_pyr_kek, 5).equivalent_group
+    );
+    assert_eq!(rep_pyr_kek.grouped_proton_signals, rep_pyr_arom.grouped_proton_signals);
+
+    // Kekulé 4-bromoanisole must also yield 3 groups (2H, 2H, 3H) matching aromatic form!
+    let rep_ba_kek = predict_nmr_1d(&build_4_bromoanisole(true));
+    let rep_ba_arom = predict_nmr_1d(&build_4_bromoanisole(false));
+    assert_eq!(
+        rep_ba_kek.grouped_proton_signals.len(),
+        3,
+        "Kekulé 4-bromoanisole must yield 3 equivalent 1H groups (2H, 2H, 3H), got: {:?}",
+        rep_ba_kek.grouped_proton_signals
+    );
+    let mut ba_counts: Vec<u8> =
+        rep_ba_kek.grouped_proton_signals.iter().map(|g| g.total_h).collect();
+    ba_counts.sort_unstable();
+    assert_eq!(ba_counts, vec![2, 2, 3]);
+    assert_eq!(rep_ba_kek.grouped_proton_signals, rep_ba_arom.grouped_proton_signals);
+}
+
+#[test]
+fn formamide_formate_imine_polyhalo_and_orthoformate_shifts() {
+    // 1. DMF (HCON(CH3)2): formamide 13C C=O ~162.5 ppm (not aldehyde ~200 ppm)
+    let dmf = PredictMolecule {
+        atoms: vec![
+            atom_no_h(1, "C", false), // CHO
+            atom_no_h(2, "O", false), // =O
+            atom_no_h(3, "N", false),
+            atom_no_h(4, "C", false),
+            atom_no_h(5, "C", false),
+        ],
+        bonds: vec![
+            bond(1, 2, PredictBondOrder::Double),
+            bond(1, 3, PredictBondOrder::Single),
+            bond(3, 4, PredictBondOrder::Single),
+            bond(3, 5, PredictBondOrder::Single),
+        ],
+    };
+    let r_dmf = predict_nmr_1d(&dmf);
+    assert!((find_c(&r_dmf, 1).shift_ppm - 162.5).abs() < 1.5, "DMF C=O: {:?}", find_c(&r_dmf, 1));
+    assert!((find_h(&r_dmf, 1).shift_ppm - 8.02).abs() < 0.2, "DMF CHO: {:?}", find_h(&r_dmf, 1));
+
+    // 2. Methyl formate (HCOOCH3): formate ester 13C C=O ~161.5 ppm
+    let me_formate = PredictMolecule {
+        atoms: vec![
+            atom_no_h(1, "C", false),
+            atom_no_h(2, "O", false),
+            atom_no_h(3, "O", false),
+            atom_no_h(4, "C", false),
+        ],
+        bonds: vec![
+            bond(1, 2, PredictBondOrder::Double),
+            bond(1, 3, PredictBondOrder::Single),
+            bond(3, 4, PredictBondOrder::Single),
+        ],
+    };
+    let r_mf = predict_nmr_1d(&me_formate);
+    assert!((find_c(&r_mf, 1).shift_ppm - 161.5).abs() < 1.5, "Formate C=O: {:?}", find_c(&r_mf, 1));
+
+    // 3. Formic acid (HCOOH): 13C C=O ~166.0 ppm
+    let formic = PredictMolecule {
+        atoms: vec![
+            atom_no_h(1, "C", false),
+            atom_no_h(2, "O", false),
+            atom_no_h(3, "O", false),
+        ],
+        bonds: vec![
+            bond(1, 2, PredictBondOrder::Double),
+            bond(1, 3, PredictBondOrder::Single),
+        ],
+    };
+    let r_fa = predict_nmr_1d(&formic);
+    assert!((find_c(&r_fa, 1).shift_ppm - 166.0).abs() < 1.5, "Formic acid C=O: {:?}", find_c(&r_fa, 1));
+
+    // 4. Aryl imine (Ph-CH=N-Me) -> ~8.25 ppm & alkyl imine (Me-CH=N-Me) -> ~7.75 ppm
+    let aryl_imine = PredictMolecule {
+        atoms: vec![
+            atom_no_h(1, "C", true),
+            atom_no_h(2, "C", true),
+            atom_no_h(3, "C", true),
+            atom_no_h(4, "C", true),
+            atom_no_h(5, "C", true),
+            atom_no_h(6, "C", true),
+            atom_no_h(7, "C", false), // CH=N
+            atom_no_h(8, "N", false),
+            atom_no_h(9, "C", false),
+        ],
+        bonds: vec![
+            bond(1, 2, PredictBondOrder::Aromatic),
+            bond(2, 3, PredictBondOrder::Aromatic),
+            bond(3, 4, PredictBondOrder::Aromatic),
+            bond(4, 5, PredictBondOrder::Aromatic),
+            bond(5, 6, PredictBondOrder::Aromatic),
+            bond(6, 1, PredictBondOrder::Aromatic),
+            bond(1, 7, PredictBondOrder::Single),
+            bond(7, 8, PredictBondOrder::Double),
+            bond(8, 9, PredictBondOrder::Single),
+        ],
+    };
+    let r_aim = predict_nmr_1d(&aryl_imine);
+    assert!((find_h(&r_aim, 7).shift_ppm - 8.25).abs() < 0.25, "Aryl imine CH=N: {:?}", find_h(&r_aim, 7));
+
+    let alkyl_imine = PredictMolecule {
+        atoms: vec![
+            atom_no_h(1, "C", false),
+            atom_no_h(2, "C", false),
+            atom_no_h(3, "N", false),
+            atom_no_h(4, "C", false),
+        ],
+        bonds: vec![
+            bond(1, 2, PredictBondOrder::Single),
+            bond(2, 3, PredictBondOrder::Double),
+            bond(3, 4, PredictBondOrder::Single),
+        ],
+    };
+    let r_alkim = predict_nmr_1d(&alkyl_imine);
+    assert!((find_h(&r_alkim, 2).shift_ppm - 7.75).abs() < 0.25, "Alkyl imine CH=N: {:?}", find_h(&r_alkim, 2));
+
+    // 5. Polyhalomethanes: CCl4 (~96.1), CH2Br2 (~21.5), CHBr3 (~9.7), CBr4 (~-28.5), CH2I2 (~-54.0), CHI3 (~-139.9)
+    let make_cxn = |hal: &str, count: usize| {
+        let mut atoms = vec![atom_no_h(1, "C", false)];
+        let mut bonds = Vec::new();
+        for i in 0..count {
+            let id = (i + 2) as u64;
+            atoms.push(atom_no_h(id, hal, false));
+            bonds.push(bond(1, id, PredictBondOrder::Single));
+        }
+        PredictMolecule { atoms, bonds }
+    };
+    for (hal, cnt, want_ppm) in [
+        ("Cl", 4, 96.1),
+        ("Br", 2, 21.5),
+        ("Br", 3, 9.7),
+        ("Br", 4, -28.5),
+        ("I", 2, -54.0),
+        ("I", 3, -139.9),
+    ] {
+        let rep = predict_nmr_1d(&make_cxn(hal, cnt));
+        let got = find_c(&rep, 1).shift_ppm;
+        assert!(
+            (got - want_ppm).abs() < 1.5,
+            "C{hal}{cnt}: got {got} ppm, want ~{want_ppm} ppm"
+        );
+    }
+
+    // 6. Trimethyl orthoformate HC(OCH3)3: 13C ~114.2 ppm and 1H ~5.0 ppm
+    let orthoformate = PredictMolecule {
+        atoms: vec![
+            atom_no_h(1, "C", false), // central CH
+            atom_no_h(2, "O", false),
+            atom_no_h(3, "C", false),
+            atom_no_h(4, "O", false),
+            atom_no_h(5, "C", false),
+            atom_no_h(6, "O", false),
+            atom_no_h(7, "C", false),
+        ],
+        bonds: vec![
+            bond(1, 2, PredictBondOrder::Single),
+            bond(2, 3, PredictBondOrder::Single),
+            bond(1, 4, PredictBondOrder::Single),
+            bond(4, 5, PredictBondOrder::Single),
+            bond(1, 6, PredictBondOrder::Single),
+            bond(6, 7, PredictBondOrder::Single),
+        ],
+    };
+    let r_of = predict_nmr_1d(&orthoformate);
+    assert!(
+        (find_c(&r_of, 1).shift_ppm - 114.2).abs() < 1.5,
+        "Orthoformate 13C: {:?}",
+        find_c(&r_of, 1)
+    );
+    assert!(
+        (find_h(&r_of, 1).shift_ppm - 5.0).abs() < 0.25,
+        "Orthoformate 1H: {:?}",
+        find_h(&r_of, 1)
+    );
+}

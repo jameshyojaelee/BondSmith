@@ -5476,4 +5476,24 @@ mod tests {
         }
         let _ = fs::remove_file(&tmp_pid_file);
     }
+
+    #[test]
+    fn fix5_normalize_openai_base_url_maps_openrouter_root_to_api_v1() {
+        let (url1, is_local1) =
+            normalize_openai_base_url("https://openrouter.ai").expect("bare openrouter");
+        assert_eq!(url1, "https://openrouter.ai/api/v1");
+        assert!(!is_local1);
+
+        let (url2, _) =
+            normalize_openai_base_url("https://openrouter.ai/").expect("trailing slash openrouter");
+        assert_eq!(url2, "https://openrouter.ai/api/v1");
+
+        let (url3, _) = normalize_openai_base_url("https://openrouter.ai/api/v1/chat/completions")
+            .expect("openrouter chat/completions");
+        assert_eq!(url3, "https://openrouter.ai/api/v1");
+
+        let (openai_url, _) =
+            normalize_openai_base_url("https://api.openai.com").expect("bare openai");
+        assert_eq!(openai_url, "https://api.openai.com/v1");
+    }
 }

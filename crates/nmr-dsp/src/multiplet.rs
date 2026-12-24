@@ -97,7 +97,7 @@ impl Default for MultipletConfig {
         Self {
             snr_threshold: 10.0,
             min_rel_height: 0.02,
-            max_cluster_hz: 24.0,
+            max_cluster_hz: 18.5,
             j_tolerance_hz: 0.6,
             exclude_solvent_and_ref: true,
             expected_total_h: None,
@@ -215,16 +215,37 @@ pub fn solvent_exclusion_windows_for_nucleus(
                 Solvent::CdCl3 => windows.push((76.5, 77.8)),
                 Solvent::DmsoD6 => windows.push((38.8, 40.3)),
                 Solvent::Cd3Od => windows.push((48.2, 49.8)),
-                Solvent::C6D6 => windows.push((127.4, 128.7)),
-                Solvent::Cd3Cn => {
-                    windows.push((0.65, 2.0));
-                    windows.push((117.5, 119.0));
-                }
+                Solvent::D2O => {}
                 Solvent::AcetoneD6 => {
                     windows.push((29.2, 30.5));
                     windows.push((205.5, 207.2));
                 }
-                _ => {}
+                Solvent::C6D6 => windows.push((127.4, 128.7)),
+                Solvent::Cd2Cl2 => windows.push((53.1, 54.6)),
+                Solvent::Cd3Cn => {
+                    windows.push((0.65, 2.0));
+                    windows.push((117.5, 119.0));
+                }
+                Solvent::ThfD8 => {
+                    windows.push((66.5, 67.9));
+                    windows.push((24.6, 26.0));
+                }
+                Solvent::DmfD7 => {
+                    windows.push((162.4, 163.9));
+                    windows.push((34.1, 35.7));
+                    windows.push((29.0, 30.5));
+                }
+                Solvent::TolueneD8 => {
+                    windows.push((19.7, 21.2));
+                    windows.push((136.9, 138.1));
+                    windows.push((127.3, 129.5));
+                    windows.push((124.5, 125.8));
+                }
+                Solvent::PyridineD5 => {
+                    windows.push((149.6, 151.1));
+                    windows.push((135.2, 136.6));
+                    windows.push((123.1, 124.6));
+                }
             }
         }
         return windows;
@@ -247,10 +268,28 @@ pub fn solvent_exclusion_windows_for_nucleus(
                 windows.push((3.26, 3.36));
                 windows.push((4.78, 4.95));
             }
-            Solvent::C6D6 => windows.push((7.11, 7.21)),
-            Solvent::Cd3Cn => windows.push((1.90, 1.98)),
             Solvent::AcetoneD6 => windows.push((2.00, 2.10)),
-            _ => {}
+            Solvent::C6D6 => windows.push((7.11, 7.21)),
+            Solvent::Cd2Cl2 => windows.push((5.27, 5.37)),
+            Solvent::Cd3Cn => windows.push((1.90, 1.98)),
+            Solvent::ThfD8 => {
+                windows.push((3.53, 3.63));
+                windows.push((1.67, 1.78));
+            }
+            Solvent::DmfD7 => {
+                windows.push((7.98, 8.08));
+                windows.push((2.87, 2.97));
+                windows.push((2.70, 2.80));
+            }
+            Solvent::TolueneD8 => {
+                windows.push((2.03, 2.13));
+                windows.push((6.92, 7.15));
+            }
+            Solvent::PyridineD5 => {
+                windows.push((8.68, 8.80));
+                windows.push((7.52, 7.64));
+                windows.push((7.16, 7.28));
+            }
         }
     }
     windows
@@ -607,7 +646,7 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
 
     match m {
         2 => {
-            if min_h / max_h >= 0.20 {
+            if d[0] <= 18.5 && min_h / max_h >= 0.35 {
                 ("d".to_string(), vec![d[0]])
             } else {
                 ("m".to_string(), Vec::new())

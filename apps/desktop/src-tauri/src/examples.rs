@@ -731,6 +731,8 @@ pub fn build_phenylacetaldehyde_synthetic_1h_nmr() -> ImportedSpectrum1D {
         raw_fid_im: None,
         sweep_width_hz: Some((PPM_LEFT - PPM_RIGHT) * SF_MHZ),
         o1p_ppm: Some(0.5 * (PPM_LEFT + PPM_RIGHT)),
+        pulprog: None,
+        te_kelvin: None,
         source_label: "Synthetic 500 MHz ¹H NMR (CDCl₃, Offline Reference)".to_owned(),
     }
 }

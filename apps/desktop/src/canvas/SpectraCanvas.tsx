@@ -230,6 +230,20 @@ function resolveSpectrumNucleus(nucleus?: string | null): "1H" | "13C" | null {
   return null;
 }
 
+function resolveOverlayColor(hex: string, darkMode: boolean): string {
+  const norm = hex.trim().toLowerCase();
+  if (darkMode) {
+    if (norm === "#000000" || norm === "#000" || norm === "#111214") {
+      return "#eceef2";
+    }
+    return hex;
+  }
+  if (norm === "#f0e442") {
+    return "#B59F00";
+  }
+  return hex;
+}
+
 function truncateLabel(text: string, maxChars: number): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return trimmed;
@@ -693,6 +707,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       yRangePx: number,
       alpha: number,
       lineWidth: number,
+      darkMode: boolean,
+      fallbackColor: string,
     ): void => {
       const len = Math.min(trace.ppmPoints.length, trace.intensities.length);
       if (len === 0) return;
@@ -717,7 +733,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (visibleCount <= 0) return;
 
       ctx.save();
-      ctx.strokeStyle = trace.color;
+      ctx.strokeStyle = resolveOverlayColor(trace.color || fallbackColor, darkMode);
       ctx.globalAlpha = alpha;
       ctx.lineWidth = lineWidth;
       ctx.lineJoin = "bevel";
@@ -1103,6 +1119,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
 
       // Render experimental spectrum trace(s): single, overlay, or vertically stacked lanes
+      const useDarkOverlay = !isPrint && resolvedTheme === "dark";
       ctx.save();
       ctx.beginPath();
       ctx.rect(PAD_LEFT, padTop, plotW, expPlotH);
@@ -1182,7 +1199,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             laneH * (stats.hasNegative ? 0.44 : 0.14) -
             resolveTraceOffsetPx(trace.offsetY, laneH);
           const laneYRange = laneH * (stats.hasNegative ? 0.40 : 0.78) * s.yScale;
-          const traceColor = trace.color || pal.selection;
+          const traceColor = resolveOverlayColor(trace.color || pal.selection, useDarkOverlay);
 
           drawLaneBaselineAndLabel(laneTop, laneBaseY, trace.label, traceColor);
           drawOverlayTrace(
@@ -1195,6 +1212,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             laneYRange,
             isPrint ? 0.88 : 0.88,
             isPrint ? 1.0 : 1.25,
+            useDarkOverlay,
+            pal.selection,
           );
         }
       } else {
@@ -1216,6 +1235,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               traceYRange,
               isPrint ? 0.85 : 0.78,
               isPrint ? 1.0 : 1.25,
+              useDarkOverlay,
+              pal.selection,
             );
           }
         }
@@ -1236,7 +1257,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             : []),
           ...visibleOverlays.map((t) => ({
             label: truncateLabel(t.label, 22),
-            color: t.color || pal.selection,
+            color: resolveOverlayColor(t.color || pal.selection, useDarkOverlay),
           })),
         ];
         const rowH = 14;

@@ -23,6 +23,9 @@ pub const MAX_BRUKER_FID_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum Bruker parameter file size (`acqus`, `procs`) accepted (`16 MiB`).
 pub const MAX_BRUKER_PARAM_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum Bruker processed spectrum point count (`SI`) accepted (`4,194,304`).
+pub const MAX_BRUKER_SPECTRUM_POINTS: usize = 4 * 1024 * 1024;
+
 /// Sample storage type (`DTYPA` for `fid`, `DTYPP` for `1r`/`1i`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SampleType {
@@ -167,35 +170,67 @@ impl AcquisitionParams {
     /// Build typed parameters from a parsed `acqus`.
     ///
     /// # Errors
-    /// Returns [`SpectraIoError::MissingParameter`] when a required key is absent.
+    /// Returns [`SpectraIoError::MissingParameter`] when a required key is absent, non-finite,
+    /// non-positive (for `BF1`, `SFO1`, `SW`, `SW_h`), or exceeds resource caps (`TD`).
     pub fn from_params(p: &ParamSet) -> Result<Self, SpectraIoError> {
-        let req_f = |k: &str| p.get_f64(k).ok_or_else(|| SpectraIoError::missing("acqus", k));
+        const MAX_TD: usize = MAX_BRUKER_FID_BYTES / 4;
+        let req_pos_f = |k: &str| {
+            p.get_f64(k)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .ok_or_else(|| SpectraIoError::missing("acqus", k))
+        };
         let req_i = |k: &str| p.get_i64(k).ok_or_else(|| SpectraIoError::missing("acqus", k));
-        let td = usize::try_from(req_i("TD")?).map_err(|_| SpectraIoError::missing("acqus", "TD>=0"))?;
-        let sfo1 = req_f("SFO1")?;
-        let bf1 = req_f("BF1")?;
-        let o1 = p.get_f64("O1").unwrap_or((sfo1 - bf1) * 1e6);
+        let td = usize::try_from(req_i("TD")?)
+            .ok()
+            .filter(|&v| v <= MAX_TD)
+            .ok_or_else(|| SpectraIoError::missing("acqus", "TD"))?;
+        let sfo1 = req_pos_f("SFO1")?;
+        let bf1 = req_pos_f("BF1")?;
+        let sw_ppm = req_pos_f("SW")?;
+        let sw_hz = req_pos_f("SW_h")?;
+        let o1 = match p.get_f64("O1") {
+            Some(v) if v.is_finite() => v,
+            Some(_) => return Err(SpectraIoError::missing("acqus", "O1")),
+            None => {
+                let derived = (sfo1 - bf1) * 1e6;
+                if !derived.is_finite() {
+                    return Err(SpectraIoError::missing("acqus", "O1"));
+                }
+                derived
+            }
+        };
+        let o1p = match p.get_f64("O1P") {
+            Some(v) if v.is_finite() => v,
+            Some(_) => return Err(SpectraIoError::missing("acqus", "O1P")),
+            None => {
+                let derived = o1 / bf1;
+                if !derived.is_finite() {
+                    return Err(SpectraIoError::missing("acqus", "O1P"));
+                }
+                derived
+            }
+        };
         let nc = clamp_nc(p.get_i64("NC").unwrap_or(0));
         Ok(Self {
             td,
             dtypa: SampleType::from_code(p.get_i64("DTYPA").unwrap_or(0))?,
             bytorda: ByteOrder::from_code(p.get_i64("BYTORDA").unwrap_or(0)),
             nc,
-            sw_ppm: req_f("SW")?,
-            sw_hz: req_f("SW_h")?,
+            sw_ppm,
+            sw_hz,
             sfo1,
             bf1,
             o1,
-            o1p: p.get_f64("O1P").unwrap_or(o1 / bf1),
+            o1p,
             dspfvs: p.get_i64("DSPFVS").unwrap_or(0),
             decim: p.get_i64("DECIM").unwrap_or(0),
-            grpdly: p.get_f64("GRPDLY"),
+            grpdly: p.get_f64("GRPDLY").filter(|v| v.is_finite()),
             digmod: p.get_i64("DIGMOD").unwrap_or(0),
             aq_mod: p.get_i64("AQ_mod").unwrap_or(0),
             nuc1: p.get_str("NUC1").unwrap_or("").to_string(),
             solvent: p.get_str("SOLVENT").unwrap_or("").to_string(),
             pulprog: p.get_str("PULPROG").unwrap_or("").to_string(),
-            te_kelvin: p.get_f64("TE"),
+            te_kelvin: p.get_f64("TE").filter(|v| v.is_finite()),
         })
     }
 
@@ -311,30 +346,48 @@ impl ProcessingParams {
     /// Build typed parameters from a parsed `procs`.
     ///
     /// # Errors
-    /// Returns [`SpectraIoError::MissingParameter`] when a required key is absent.
+    /// Returns [`SpectraIoError::MissingParameter`] when a required key is absent, non-finite,
+    /// non-positive (for `SF`, `SW_p`), or exceeds [`MAX_BRUKER_SPECTRUM_POINTS`] (`SI`).
     pub fn from_params(p: &ParamSet) -> Result<Self, SpectraIoError> {
-        let req_f = |k: &str| p.get_f64(k).ok_or_else(|| SpectraIoError::missing("procs", k));
+        let req_pos_f = |k: &str| {
+            p.get_f64(k)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .ok_or_else(|| SpectraIoError::missing("procs", k))
+        };
+        let req_finite_f = |k: &str| {
+            p.get_f64(k)
+                .filter(|&v| v.is_finite())
+                .ok_or_else(|| SpectraIoError::missing("procs", k))
+        };
+        let opt_finite_f = |k: &str, default: f64| -> Result<f64, SpectraIoError> {
+            match p.get_f64(k) {
+                Some(v) if v.is_finite() => Ok(v),
+                Some(_) => Err(SpectraIoError::missing("procs", k)),
+                None => Ok(default),
+            }
+        };
         let si = p
             .get_i64("SI")
             .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v <= MAX_BRUKER_SPECTRUM_POINTS)
             .ok_or_else(|| SpectraIoError::missing("procs", "SI"))?;
         Ok(Self {
             si,
             dtypp: SampleType::from_code(p.get_i64("DTYPP").unwrap_or(0))?,
             bytordp: ByteOrder::from_code(p.get_i64("BYTORDP").unwrap_or(0)),
             nc_proc: clamp_nc(p.get_i64("NC_proc").unwrap_or(0)),
-            sw_p_hz: req_f("SW_p")?,
-            sf: req_f("SF")?,
-            offset_ppm: req_f("OFFSET")?,
-            phc0: p.get_f64("PHC0").unwrap_or(0.0),
-            phc1: p.get_f64("PHC1").unwrap_or(0.0),
-            lb: p.get_f64("LB").unwrap_or(0.0),
-            gb: p.get_f64("GB").unwrap_or(0.0),
-            ssb: p.get_f64("SSB").unwrap_or(0.0),
+            sw_p_hz: req_pos_f("SW_p")?,
+            sf: req_pos_f("SF")?,
+            offset_ppm: req_finite_f("OFFSET")?,
+            phc0: opt_finite_f("PHC0", 0.0)?,
+            phc1: opt_finite_f("PHC1", 0.0)?,
+            lb: opt_finite_f("LB", 0.0)?,
+            gb: opt_finite_f("GB", 0.0)?,
+            ssb: opt_finite_f("SSB", 0.0)?,
             wdw: p.get_i64("WDW").unwrap_or(0),
             bc_mod: p.get_i64("BC_mod").unwrap_or(0),
             pknl: p.get_bool("PKNL").unwrap_or(false),
-            fcor: p.get_f64("FCOR").unwrap_or(0.5),
+            fcor: opt_finite_f("FCOR", 0.5)?,
         })
     }
 
@@ -516,7 +569,7 @@ impl PartialEq for Bruker1D {
     }
 }
 
-fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SpectraIoError> {
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SpectraIoError> {
     use std::io::Read;
 
     let file = fs::File::open(path)
@@ -939,11 +992,17 @@ impl Bruker1D {
         let r_path = find_file_case_insensitive(pdir, "1r")
             .unwrap_or_else(|| pdir.join("1r"));
         let r_bytes = read_file_bounded(&r_path, MAX_BRUKER_FID_BYTES)?;
-        let real_unscaled = decode_samples(&r_bytes, procs.dtypp, procs.bytordp, "1r")?;
+        let mut real_unscaled = decode_samples(&r_bytes, procs.dtypp, procs.bytordp, "1r")?;
+        if procs.si > 0 && real_unscaled.len() > procs.si {
+            real_unscaled.truncate(procs.si);
+        }
         let real = scale_samples_checked(&real_unscaled, scale, "procs", "NC_proc")?;
         let imag = if let Some(i_path) = find_file_case_insensitive(pdir, "1i") {
             let i_bytes = read_file_bounded(&i_path, MAX_BRUKER_FID_BYTES)?;
-            let raw = decode_samples(&i_bytes, procs.dtypp, procs.bytordp, "1i")?;
+            let mut raw = decode_samples(&i_bytes, procs.dtypp, procs.bytordp, "1i")?;
+            if procs.si > 0 && raw.len() > procs.si {
+                raw.truncate(procs.si);
+            }
             Some(scale_samples_checked(&raw, scale, "procs", "NC_proc")?)
         } else {
             None

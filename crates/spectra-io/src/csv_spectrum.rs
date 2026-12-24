@@ -5,12 +5,11 @@
 //! descending order (high ppm → low ppm, standard NMR convention) while preserving exact
 //! `(ppm, real, imag)` pairings.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::bruker::sha256_hex;
+use crate::bruker::{read_file_bounded, sha256_hex};
 use crate::error::SpectraIoError;
 
 /// Maximum raw CSV/TSV file/text size accepted (`64 MiB`).
@@ -44,34 +43,7 @@ impl CsvSpectrum1D {
     /// non-finite rows, inconsistent column counts, or empty files.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, SpectraIoError> {
         let path = path.as_ref();
-        let meta = fs::metadata(path)
-            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
-        if meta.len() > MAX_CSV_BYTES as u64 {
-            return Err(SpectraIoError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "CSV spectrum exceeds maximum allowed size of {MAX_CSV_BYTES} bytes ({} bytes)",
-                        meta.len()
-                    ),
-                ),
-            });
-        }
-        let bytes = fs::read(path)
-            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
-        if bytes.len() > MAX_CSV_BYTES {
-            return Err(SpectraIoError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "CSV spectrum exceeds maximum allowed size of {MAX_CSV_BYTES} bytes ({} bytes)",
-                        bytes.len()
-                    ),
-                ),
-            });
-        }
+        let bytes = read_file_bounded(path, MAX_CSV_BYTES)?;
         let sha256 = sha256_hex(&bytes);
         let text = match String::from_utf8(bytes) {
             Ok(s) => s,
@@ -171,24 +143,11 @@ fn is_non_finite_literal(s: &str) -> bool {
     )
 }
 
-/// Returns `true` when a row is a text column header (e.g. `ppm,intensity`, `x,y,imag`) rather
-/// than a numeric or corrupted numeric data row.
-fn is_header_row(fields: &[&str]) -> bool {
-    if fields.len() < 2 || fields.len() > 3 {
-        return false;
-    }
-    fields.iter().all(|&raw| {
-        let cell = strip_quotes(raw).trim();
-        !cell.is_empty()
-            && !is_non_finite_literal(cell)
-            && cell.parse::<f64>().is_err()
-            && cell.chars().any(|c| c.is_ascii_alphabetic())
-    })
-}
-
-/// Returns `true` when a non-delimited leading line (e.g. `Ethanol 1H NMR Spectrum`) is a
-/// text title header before any data or delimited column header.
-fn is_title_line(fields: &[&str]) -> bool {
+/// Returns `true` when a leading row before the first numeric data row is a non-numeric
+/// title, column header, or units row (e.g. `Ethanol, CDCl3, 500 MHz`, `ppm,intensity`,
+/// `(ppm),(a.u.)`, `index\tppm\treal\timag`), while rejecting `NaN`/`Inf` and partially
+/// numeric corrupt rows (such as `10.0,not_a_number`).
+fn is_leading_non_numeric_row(fields: &[&str]) -> bool {
     !fields.is_empty()
         && fields.iter().all(|&raw| {
             let cell = strip_quotes(raw).trim();
@@ -218,7 +177,6 @@ fn parse_csv_with_meta(
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
     let mut delim: Option<Delimiter> = None;
-    let mut saw_delimited_header = false;
     let mut expected_cols: Option<usize> = None;
 
     let mut ppm_axis: Vec<f64> = Vec::new();
@@ -235,31 +193,60 @@ fn parse_csv_with_meta(
         let candidate_delim = delim.unwrap_or_else(|| detect_delimiter(trimmed));
         let fields = split_fields(trimmed, candidate_delim);
 
-        if expected_cols.is_none() {
-            if candidate_delim == Delimiter::Whitespace && is_title_line(&fields) {
-                // Skip non-delimited title/header lines without locking `delim` so a subsequent
-                // comma/tab/semicolon header or data line selects the real delimiter.
-                continue;
-            }
-            if !saw_delimited_header && is_header_row(&fields) {
-                saw_delimited_header = true;
-                delim = Some(candidate_delim);
-                continue;
-            }
+        if expected_cols.is_none() && is_leading_non_numeric_row(&fields) {
+            // Skip one or more leading title / column header / units rows without locking
+            // `delim` so a comma-containing title line above a TSV table never locks `Comma`.
+            continue;
         }
-        delim.get_or_insert(candidate_delim);
 
-        if fields.len() < 2 || fields.len() > 3 {
+        if fields.len() < 2 || fields.len() > 4 {
             return Err(csv_err(format!(
-                "line {line_no}: expected 2 or 3 columns, found {}",
+                "line {line_no}: expected 2, 3, or 4 columns, found {}",
                 fields.len()
             )));
         }
 
+        if ppm_axis.len() >= MAX_CSV_POINTS {
+            return Err(csv_err(format!(
+                "CSV spectrum exceeds maximum allowed points ({MAX_CSV_POINTS})"
+            )));
+        }
+
+        let (x, y_re, y_im) = match fields.len() {
+            2 => (
+                parse_finite_cell(fields[0], line_no, "ppm")?,
+                parse_finite_cell(fields[1], line_no, "real")?,
+                None,
+            ),
+            3 => (
+                parse_finite_cell(fields[0], line_no, "ppm")?,
+                parse_finite_cell(fields[1], line_no, "real")?,
+                Some(parse_finite_cell(fields[2], line_no, "imag")?),
+            ),
+            4 => {
+                // TopSpin `totxt` / `convbin2asc`: `(index, ppm, real, imag)` where col 0 is an
+                // integer point index.
+                let idx_cell = strip_quotes(fields[0]).trim();
+                if idx_cell.parse::<u64>().is_err() {
+                    return Err(csv_err(format!(
+                        "line {line_no}: 4-column row must have an integer index in column 0, got {idx_cell:?}"
+                    )));
+                }
+                (
+                    parse_finite_cell(fields[1], line_no, "ppm")?,
+                    parse_finite_cell(fields[2], line_no, "real")?,
+                    Some(parse_finite_cell(fields[3], line_no, "imag")?),
+                )
+            }
+            _ => unreachable!(),
+        };
+
+        // Lock delimiter and column count on the first valid numeric data row.
+        delim.get_or_insert(candidate_delim);
         match expected_cols {
             None => {
                 expected_cols = Some(fields.len());
-                if fields.len() == 3 {
+                if y_im.is_some() {
                     imag = Some(Vec::new());
                 }
             }
@@ -272,20 +259,10 @@ fn parse_csv_with_meta(
             Some(_) => {}
         }
 
-        if ppm_axis.len() >= MAX_CSV_POINTS {
-            return Err(csv_err(format!(
-                "CSV spectrum exceeds maximum allowed points ({MAX_CSV_POINTS})"
-            )));
-        }
-
-        let x = parse_finite_cell(fields[0], line_no, "ppm")?;
-        let y_re = parse_finite_cell(fields[1], line_no, "real")?;
         ppm_axis.push(x);
         real.push(y_re);
-
-        if let Some(im_vec) = imag.as_mut() {
-            let y_im = parse_finite_cell(fields[2], line_no, "imag")?;
-            im_vec.push(y_im);
+        if let (Some(im_vec), Some(im_val)) = (imag.as_mut(), y_im) {
+            im_vec.push(im_val);
         }
     }
 

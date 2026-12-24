@@ -1206,13 +1206,23 @@ impl EngineCore {
         })
     }
 
-    /// Parses any SMILES via lazy-loaded `libchem_rdkit` -> CoordGen 2D -> `SceneGraph` + exact properties.
+    /// Parses any SMILES via lazy-loaded `libchem_rdkit` -> CoordGen 2D -> `SceneGraph` + exact
+    /// properties, gracefully falling back to pure-Rust `chem_model::naming` when RDKit is unavailable.
     pub fn load_smiles(&mut self, smiles: &str) -> Result<CompoundPropertiesDto, String> {
         let clean = smiles.trim();
         if clean.is_empty() {
             return Err("SMILES input is empty".into());
         }
-        let bridge = chem_rdkit_bridge::bridge().map_err(|e| format!("RDKit bridge error: {e}"))?;
+        let Ok(bridge) = chem_rdkit_bridge::bridge() else {
+            let (next_scene, _note) =
+                crate::v04_dto::scene_without_rdkit(clean, &self.active_style_id, self.bond_len())?;
+            self.push_undo();
+            self.scene = next_scene;
+            self.prune_stale_assignments();
+            self.dirty = true;
+            self.refresh_properties(false);
+            return Ok(self.properties.clone());
+        };
         let mol = bridge
             .from_smiles(clean)
             .map_err(|e| format!("RDKit SMILES parse failed: {e}"))?;
@@ -1914,8 +1924,7 @@ impl EngineCore {
             }
         }
 
-        // Valid SMILES with stereochemistry, but not in RDKit's canonical atom order.
-        #[cfg(target_arch = "wasm32")]
+        // Valid SMILES with stereochemistry, even when RDKit is unavailable.
         if smiles.is_empty() {
             smiles = chem_model::naming::scene_to_smiles(&self.scene).unwrap_or_default();
         }
@@ -3018,17 +3027,17 @@ impl EngineCore {
         if clean.is_empty() {
             return Err("SMILES input is empty".into());
         }
-        #[cfg(target_arch = "wasm32")]
-        let frag =
-            crate::v04_dto::scene_without_rdkit(clean, &self.active_style_id, self.bond_len())?.0;
-        #[cfg(not(target_arch = "wasm32"))]
-        let frag = {
-            let bridge =
-                chem_rdkit_bridge::bridge().map_err(|e| format!("RDKit bridge error: {e}"))?;
-            let mol = bridge
-                .from_smiles(clean)
-                .map_err(|e| format!("RDKit SMILES parse failed: {e}"))?;
-            scene_from_molecule_2d(&mol, &self.active_style())
+        let frag = match chem_rdkit_bridge::bridge() {
+            Ok(bridge) => {
+                let mol = bridge
+                    .from_smiles(clean)
+                    .map_err(|e| format!("RDKit SMILES parse failed: {e}"))?;
+                scene_from_molecule_2d(&mol, &self.active_style())
+            }
+            Err(_) => {
+                crate::v04_dto::scene_without_rdkit(clean, &self.active_style_id, self.bond_len())?
+                    .0
+            }
         };
         let (dx, dy) = self.compute_insert_offset(&frag, x_pt, y_pt);
         let mut next = self.scene.clone();
@@ -5006,12 +5015,14 @@ impl EngineCore {
                 continue;
             };
             let atom_id = format!("a_{first_atom}");
+            let atom_ids: Vec<String> = sug.atom_ids.iter().map(|id| format!("a_{id}")).collect();
             let atom_label = labels_by_atom
                 .get(&atom_id)
                 .cloned()
                 .unwrap_or_else(|| atom_id.clone());
             out.push(crate::v04_dto::AutoAssignSuggestionDto {
                 atom_id,
+                atom_ids,
                 atom_label,
                 multiplet_id: m_rec.id.to_string(),
                 predicted_ppm: (sug.predicted_ppm * 100.0).round() / 100.0,
@@ -5732,6 +5743,19 @@ fn spectrum_record_from_session(
     }
 }
 
+fn is_safe_archive_path(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return false;
+    }
+    name.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 fn restore_bruker_session_from_record(
     pipeline: &mut Pipeline1D,
     spec: &SpectrumRecord,
@@ -5746,6 +5770,13 @@ fn restore_bruker_session_from_record(
     let try_embedded = || -> Result<RestoredRawBruker, String> {
         if spec.raw_files.is_empty() {
             return Err("no embedded raw_files".into());
+        }
+        // Validate every relative archive path BEFORE touching disk so hostile `.chemz`
+        // entries can never escape the temporary extraction directory.
+        for rel in spec.raw_files.keys() {
+            if !is_safe_archive_path(rel) {
+                return Err(format!("refusing unsafe embedded raw_files path `{rel}`"));
+            }
         }
         let dir = std::env::temp_dir().join(format!(
             "bondsmith-chemz-nmr-{}-{}",
@@ -5780,38 +5811,18 @@ fn restore_bruker_session_from_record(
         }
     };
 
+    // Security (AR-4b P1-2): NEVER auto-read `spec.meta.raw_ref` from untrusted `.chemz`
+    // archives on open (which could silently hit arbitrary local or UNC paths from `meta.json`).
     let RestoredRawBruker {
         exp,
         exp_dir,
         temp_dir,
         raw_files,
-    } = match try_embedded() {
-        Ok(loaded) => loaded,
-        Err(embedded_err) => {
-            if let Some(ref raw_ref) = spec.meta.raw_ref {
-                let p = PathBuf::from(raw_ref);
-                if p.exists() {
-                    let exp = Bruker1D::read_fast(&p)
-                        .map_err(|e| format!("Bruker1D::read_fast fallback failed ({embedded_err}; {e})"))?;
-                    let files = collect_bruker_raw_files(&p);
-                    RestoredRawBruker {
-                        exp,
-                        exp_dir: p,
-                        temp_dir: None,
-                        raw_files: files,
-                    }
-                } else {
-                    return Err(format!(
-                        "raw spectrum path not available ({embedded_err})"
-                    ));
-                }
-            } else {
-                return Err(format!(
-                    "spectrum has neither readable raw_files nor reachable raw_ref ({embedded_err})"
-                ));
-            }
-        }
-    };
+    } = try_embedded().map_err(|embedded_err| {
+        format!(
+            "embedded raw spectrum files unavailable ({embedded_err}); external raw_ref paths are not auto-read for security"
+        )
+    })?;
 
     let (recipe, zf_factor) = dsp_recipe_from_model(&spec.recipe, &exp);
     let processed = pipeline.process_bruker(&exp, &recipe).map_err(|e| {
@@ -6763,12 +6774,13 @@ mod tests {
         assert!(collected.contains_key("pdata/2/1r"));
         assert!(collected.contains_key("pdata/2/1i"));
 
-        // P0-1 fallback: restore_bruker_session_from_record falls back to raw_ref when raw_files fails.
+        // AR-4b P1-2: restore_bruker_session_from_record must NEVER auto-read untrusted `raw_ref`
+        // from `.chemz` archives, and must reject path-traversal keys in `raw_files`.
         let mut bad_raw = BTreeMap::new();
         bad_raw.insert("acqus".to_owned(), b"corrupt".to_vec());
         let fallback_rec = SpectrumRecord {
             meta: SpectrumMeta {
-                id: "spec_fallback".to_owned(),
+                id: "spec_no_raw_ref_autoread".to_owned(),
                 nucleus: "1H".to_owned(),
                 spectrometer_mhz: 500.0,
                 solvent: Some("D2O".to_owned()),
@@ -6782,9 +6794,25 @@ mod tests {
             raw_files: bad_raw,
         };
         let mut pipe = Pipeline1D::new();
-        let restored_fb = restore_bruker_session_from_record(&mut pipe, &fallback_rec)
-            .expect("should fall back to raw_ref when embedded raw_files fails");
-        assert!(restored_fb.processed.real.len() >= 16_384);
+        let err_raw_ref = restore_bruker_session_from_record(&mut pipe, &fallback_rec)
+            .expect_err("must refuse auto-reading external raw_ref when raw_files fails");
+        assert!(
+            err_raw_ref.contains("raw_ref"),
+            "expected security refusal mentioning raw_ref, got: {err_raw_ref}"
+        );
+
+        let mut traversal_raw = BTreeMap::new();
+        traversal_raw.insert("../escape.txt".to_owned(), b"evil".to_vec());
+        let traversal_rec = SpectrumRecord {
+            raw_files: traversal_raw,
+            ..fallback_rec
+        };
+        let err_trav = restore_bruker_session_from_record(&mut pipe, &traversal_rec)
+            .expect_err("must reject traversal key in raw_files");
+        assert!(
+            err_trav.contains("unsafe embedded raw_files path"),
+            "got: {err_trav}"
+        );
 
         // P0-2: MultipletDto serializes n_h as "normalized_h" and accepts alias "n_h".
         let dto = MultipletDto {

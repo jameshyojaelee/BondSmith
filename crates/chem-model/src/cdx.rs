@@ -1703,9 +1703,20 @@ fn hydrogen_count(label: &str, element: &str) -> Option<u8> {
 
 fn read_charge(obj: &Object<'_>) -> Result<i8, ImportError> {
     let raw = obj.int(PROP_CHARGE)?.unwrap_or(0);
-    // One program generation stored the charge in the top byte of a 32-bit value.
+    // One program generation stored the charge in the top byte of a 32-bit value,
+    // while others store a standard little-endian INT32.
     let value = match obj.prop(PROP_CHARGE).map(<[u8]>::len) {
-        Some(4) => raw >> 24,
+        Some(4) => {
+            let le_i32 = raw as i32;
+            if ((raw >> 24) == 0 || (raw >> 24) == -1)
+                && (raw & 0x00FF_FFFF) != 0
+                && (-15..=15).contains(&le_i32)
+            {
+                i64::from(le_i32)
+            } else {
+                raw >> 24
+            }
+        }
         _ => raw,
     };
     i8::try_from(value).map_err(|_| invalid(format!("invalid charge {value} on node {}", obj.id)))

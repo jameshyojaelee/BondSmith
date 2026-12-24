@@ -1,6 +1,6 @@
 # Contributing to BondSmith
 
-Thank you for your interest in contributing to **BondSmith**, part of the **Bio for Humanity** open-source scientific software suite.
+Thank you for your interest in contributing to **BondSmith**, part of the **Open Science Infra** open-source scientific software suite.
 
 ## 1. Clean-Room Development Policy & Developer Certificate of Origin (DCO)
 
@@ -46,9 +46,9 @@ Every pull request is automatically gated by CI (`.github/workflows/ci.yml`):
 2. **Zero Competitor Trademarks or Assets in Code, Presets & UI:**
    - Never use third-party commercial product trademarks or stationery names in crate names, code identifiers, style/keymap presets, or UI strings.
    - Use neutral scientific designations (`Organic Hover Keymap`, `Spectroscopy Keymap`, `ACS Journal Style (14.4 pt)`, `Multi-Scale Spectral Deconvolution`).
-   - All icons, layouts, style definitions, and keymaps must be 100% original Bio for Humanity assets derived solely from published scientific guidelines and open specifications.
+   - All icons, layouts, style definitions, and keymaps must be 100% original Open Science Infra assets derived solely from published scientific guidelines and open specifications.
 3. **Permissive Fonts & Clean Data Provenance:**
-   - Only metric-exact permissive fonts (`Arimo` Apache-2.0, `Liberation Sans`, `STIX Two`, `Inter`, `JetBrains Mono` SIL OFL 1.1) are bundled in `assets/fonts/`.
+   - Only metric-exact permissive fonts (`Arimo`, `Liberation Sans`, `STIX Two`, `Inter`, `JetBrains Mono`, all `OFL-1.1`) are bundled in `assets/fonts/`.
    - Core datasets and test fixtures must be strictly CC0 / Public Domain / CC-BY / MIT — never ODbL or academic-EULA-tainted artifacts.
 4. **Canonical Styles & Collision-Free Keymaps:**
    - All journal style constants live in `styles/*.toml` (citing official publisher author guidelines).

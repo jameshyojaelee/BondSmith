@@ -735,3 +735,156 @@ fn scientific_accuracy_formamide_empty_qed_and_pyridinium_clogp() {
         d_pyr.clogp
     );
 }
+
+#[test]
+fn pyridine_substituent_pka_and_nitroaromatic_clogp() {
+    let build_pyridine = |pos: Option<(usize, u8, u32)>| -> DescriptorGraph {
+        let mut g = DescriptorGraph::new();
+        let n0 = g.add_atom(DescriptorAtom::new(7, 0, true));
+        let mut ring = vec![n0];
+        for i in 1..6 {
+            let has_sub = pos.is_some_and(|(p, _, _)| p == i);
+            ring.push(g.add_atom(DescriptorAtom::new(6, u32::from(!has_sub), true)));
+        }
+        for i in 0..6 {
+            let kind = if i % 2 == 0 {
+                BondKind::Double
+            } else {
+                BondKind::Single
+            };
+            g.add_bond(ring[i], ring[(i + 1) % 6], kind, true);
+        }
+        if let Some((p, z, h)) = pos {
+            let sub = g.add_atom(DescriptorAtom::new(z, h, false));
+            g.add_bond(ring[p], sub, BondKind::Single, false);
+        }
+        g
+    };
+
+    // Unsubstituted pyridine (~5.23)
+    let d_unsub = compute_descriptors_from_graph(&build_pyridine(None));
+    let p_unsub = d_unsub
+        .pka_estimates
+        .iter()
+        .find(|e| e.group_name == "pyridine")
+        .unwrap();
+    assert!((5.1..=5.35).contains(&p_unsub.pka), "pyridine pKa={}", p_unsub.pka);
+
+    // 2-chloropyridine (~0.5–0.9, lit 0.49–0.72)
+    let d_2cl = compute_descriptors_from_graph(&build_pyridine(Some((1, 17, 0))));
+    let p_2cl = d_2cl
+        .pka_estimates
+        .iter()
+        .find(|e| e.group_name == "pyridine")
+        .unwrap();
+    assert!((0.5..=0.9).contains(&p_2cl.pka), "2-chloropyridine pKa={}", p_2cl.pka);
+
+    // 3-chloropyridine (~2.83) and 4-chloropyridine (~3.83)
+    let p_3cl = compute_descriptors_from_graph(&build_pyridine(Some((2, 17, 0))))
+        .pka_estimates
+        .into_iter()
+        .find(|e| e.group_name == "pyridine")
+        .unwrap();
+    assert!((2.6..=3.1).contains(&p_3cl.pka), "3-chloropyridine pKa={}", p_3cl.pka);
+
+    let p_4cl = compute_descriptors_from_graph(&build_pyridine(Some((3, 17, 0))))
+        .pka_estimates
+        .into_iter()
+        .find(|e| e.group_name == "pyridine")
+        .unwrap();
+    assert!((3.6..=4.1).contains(&p_4cl.pka), "4-chloropyridine pKa={}", p_4cl.pka);
+
+    // 2-fluoropyridine (~-0.37)
+    let p_2f = compute_descriptors_from_graph(&build_pyridine(Some((1, 9, 0))))
+        .pka_estimates
+        .into_iter()
+        .find(|e| e.group_name == "pyridine")
+        .unwrap();
+    assert!((-0.8..=0.1).contains(&p_2f.pka), "2-fluoropyridine pKa={}", p_2f.pka);
+
+    // DMAP (4-dimethylaminopyridine, lit ~9.6)
+    let mut dmap = build_pyridine(Some((3, 7, 0)));
+    let n_sub = 6;
+    let me1 = dmap.add_atom(DescriptorAtom::new(6, 3, false));
+    let me2 = dmap.add_atom(DescriptorAtom::new(6, 3, false));
+    dmap.add_bond(n_sub, me1, BondKind::Single, false);
+    dmap.add_bond(n_sub, me2, BondKind::Single, false);
+    let p_dmap = compute_descriptors_from_graph(&dmap)
+        .pka_estimates
+        .into_iter()
+        .find(|e| e.group_name == "pyridine")
+        .unwrap();
+    assert!((9.2..=9.7).contains(&p_dmap.pka), "DMAP pKa={}", p_dmap.pka);
+
+    // 4-methoxypyridine (~6.53)
+    let mut ome_py = build_pyridine(Some((3, 8, 0)));
+    let me = ome_py.add_atom(DescriptorAtom::new(6, 3, false));
+    ome_py.add_bond(6, me, BondKind::Single, false);
+    let p_ome = compute_descriptors_from_graph(&ome_py)
+        .pka_estimates
+        .into_iter()
+        .find(|e| e.group_name == "pyridine")
+        .unwrap();
+    assert!((6.3..=6.8).contains(&p_ome.pka), "4-methoxypyridine pKa={}", p_ome.pka);
+
+    // 2-picoline / 4-picoline (~5.97 / ~5.98)
+    let p_2me = compute_descriptors_from_graph(&build_pyridine(Some((1, 6, 3))))
+        .pka_estimates
+        .into_iter()
+        .find(|e| e.group_name == "pyridine")
+        .unwrap();
+    assert!((5.7..=6.2).contains(&p_2me.pka), "2-picoline pKa={}", p_2me.pka);
+
+    // Nitrobenzene cLogP (~1.65–1.90) identical in both zwitterionic and pentavalent forms.
+    let build_nitrobenzene = |zwitterionic: bool| -> DescriptorGraph {
+        let mut g = DescriptorGraph::new();
+        let c0 = g.add_atom(DescriptorAtom::new(6, 0, true));
+        let mut ring = vec![c0];
+        for _ in 1..6 {
+            ring.push(g.add_atom(DescriptorAtom::new(6, 1, true)));
+        }
+        for i in 0..6 {
+            let kind = if i % 2 == 0 {
+                BondKind::Double
+            } else {
+                BondKind::Single
+            };
+            g.add_bond(ring[i], ring[(i + 1) % 6], kind, true);
+        }
+        let mut n = DescriptorAtom::new(7, 0, false);
+        let mut o2 = DescriptorAtom::new(8, 0, false);
+        if zwitterionic {
+            n.formal_charge = 1;
+            o2.formal_charge = -1;
+        }
+        let n_id = g.add_atom(n);
+        let o1_id = g.add_atom(DescriptorAtom::new(8, 0, false));
+        let o2_id = g.add_atom(o2);
+        g.add_bond(c0, n_id, BondKind::Single, false);
+        g.add_bond(n_id, o1_id, BondKind::Double, false);
+        g.add_bond(
+            n_id,
+            o2_id,
+            if zwitterionic {
+                BondKind::Single
+            } else {
+                BondKind::Double
+            },
+            false,
+        );
+        g
+    };
+    let d_nb_zw = compute_descriptors_from_graph(&build_nitrobenzene(true));
+    let d_nb_pv = compute_descriptors_from_graph(&build_nitrobenzene(false));
+    assert!(
+        (1.65..=1.90).contains(&d_nb_zw.clogp),
+        "nitrobenzene zwitterionic cLogP={}",
+        d_nb_zw.clogp
+    );
+    assert!(
+        (d_nb_zw.clogp - d_nb_pv.clogp).abs() < 1e-6,
+        "zwitterionic ({}) and pentavalent ({}) nitrobenzene cLogP must match",
+        d_nb_zw.clogp,
+        d_nb_pv.clogp
+    );
+}

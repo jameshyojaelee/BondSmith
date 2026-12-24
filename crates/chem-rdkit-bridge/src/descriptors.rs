@@ -1045,6 +1045,13 @@ fn crippen_heavy_atom(ctx: &MolContext<'_>, idx: usize) -> (f64, f64) {
                         // C22/C23: aromatic C bonded to aromatic heteroatom (pyridine/imidazole/xanthine)
                         return (0.0812, 3.3500);
                     }
+                    let het_exo_nitro = ctx.heavy_adj[idx]
+                        .iter()
+                        .any(|e| !e.aromatic && ctx.is_nitro_n(e.neighbor));
+                    if het_exo_nitro {
+                        // Recalibrated aromatic C attached to -NO2 (Wildman–Crippen nitrobenzene ≈ 1.75)
+                        return (0.0080, 3.4500);
+                    }
                     return (-0.0244, 3.4500);
                 }
                 // Aromatic C bonded only to C: bridgehead (3 aromatic C) vs substituted (2 aromatic + 1 aliphatic)
@@ -1107,7 +1114,12 @@ fn crippen_heavy_atom(ctx: &MolContext<'_>, idx: usize) -> (f64, f64) {
         // ---- Nitrogen (Z = 7) ----
         7 => {
             if ctx.is_nitro_n(idx) {
-                (-0.3396, 3.2000) // N14: nitro nitrogen
+                let on_arom = ctx.heavy_adj[idx].iter().any(|e| ctx.is_aromatic(e.neighbor));
+                if on_arom {
+                    (0.0500, 3.2000) // Nitroaromatic N (recalibrated against Wildman–Crippen)
+                } else {
+                    (-0.3396, 3.2000) // N13: aliphatic nitro nitrogen
+                }
             } else if arom {
                 if q > 0 {
                     (-1.0190, 2.2620) // N10: protonated / quaternary aromatic N (e.g. pyridinium [nH+])
@@ -1146,7 +1158,24 @@ fn crippen_heavy_atom(ctx: &MolContext<'_>, idx: usize) -> (f64, f64) {
 
         // ---- Oxygen (Z = 8) ----
         8 => {
-            if arom {
+            if let Some(nitro_n) = ctx
+                .heavy_adj[idx]
+                .iter()
+                .map(|e| e.neighbor)
+                .find(|&nb| {
+                    ctx.heavy_adj[idx].len() == 1 && hs == 0 && ctx.is_nitro_n(nb)
+                })
+            {
+                // Treat both oxygens of `-N(=O)=O` and `-[N+](=O)[O-]` identically.
+                let on_arom = ctx.heavy_adj[nitro_n]
+                    .iter()
+                    .any(|e| ctx.is_aromatic(e.neighbor));
+                if on_arom {
+                    (0.1300, 1.6350) // Nitroaromatic O (nitrobenzene cLogP ≈ 1.75)
+                } else {
+                    (-0.1526, 1.6350) // Aliphatic nitro O (nitromethane cLogP ≈ -0.48)
+                }
+            } else if arom {
                 (0.1552, 1.0800) // O1: furan/oxazole aromatic O
             } else if nd > 0 {
                 // O9: carbonyl =O (ketone, aldehyde, acid, ester, amide, nitro)
@@ -2019,17 +2048,216 @@ fn estimate_pka(ctx: &MolContext<'_>) -> Vec<PkaEstimate> {
                 && na_bonds == 2
             {
                 handled[na] = true;
-                let (pka, group, note) = if is_diazine {
-                    (1.30, "diazine", "Pyrimidine/pyrazine aromatic nitrogen")
+                let (mut pka, group, mut note): (f64, &str, String) = if is_diazine {
+                    (
+                        1.30,
+                        "diazine",
+                        "Pyrimidine/pyrazine aromatic nitrogen".into(),
+                    )
                 } else {
-                    (5.23, "pyridine", "Pyridine sp2 ring nitrogen baseline (5.23)")
+                    let mut val: f64 = 5.23;
+                    let mut shifts = Vec::new();
+                    let (ortho, meta, para) = aromatic_substituent_positions(ctx, na);
+                    let is_amino = |sub: usize| {
+                        ctx.z(sub) == 7
+                            && !ctx.is_nitro_n(sub)
+                            && !ctx.is_amide_n(sub)
+                            && !ctx.is_aromatic(sub)
+                    };
+                    let is_alkyl = |sub: usize| {
+                        ctx.z(sub) == 6
+                            && !ctx.is_aromatic(sub)
+                            && !ctx.is_carbonyl_c(sub)
+                            && !ctx.is_cyano_c(sub)
+                    };
+                    for sub in ortho {
+                        match classify_aryl_substituent(ctx, sub) {
+                            ArSubstKind::Nitro => {
+                                val -= 5.20;
+                                shifts.push("2-NO2 (-5.20)");
+                            }
+                            ArSubstKind::Cyano => {
+                                val -= 5.50;
+                                shifts.push("2-CN (-5.50)");
+                            }
+                            ArSubstKind::Trifluoromethyl => {
+                                val -= 4.80;
+                                shifts.push("2-CF3 (-4.80)");
+                            }
+                            ArSubstKind::Halogen => match ctx.z(sub) {
+                                9 => {
+                                    val -= 5.60;
+                                    shifts.push("2-F (-5.60)");
+                                }
+                                17 => {
+                                    val -= 4.50;
+                                    shifts.push("2-Cl (-4.50)");
+                                }
+                                35 => {
+                                    val -= 4.30;
+                                    shifts.push("2-Br (-4.30)");
+                                }
+                                53 => {
+                                    val -= 3.40;
+                                    shifts.push("2-I (-3.40)");
+                                }
+                                _ => {
+                                    val -= 4.50;
+                                    shifts.push("2-halogen (-4.50)");
+                                }
+                            },
+                            ArSubstKind::Carbonyl => {
+                                val -= 1.70;
+                                shifts.push("2-carbonyl (-1.70)");
+                            }
+                            ArSubstKind::Alkoxy => {
+                                val -= 1.95;
+                                shifts.push("2-alkoxy (-1.95)");
+                            }
+                            ArSubstKind::Hydroxyl => {
+                                val -= 4.40;
+                                shifts.push("2-OH (-4.40)");
+                            }
+                            _ if is_amino(sub) => {
+                                val += 1.60;
+                                shifts.push("2-amino (+1.60)");
+                            }
+                            _ if is_alkyl(sub) => {
+                                val += 0.74;
+                                shifts.push("2-alkyl (+0.74)");
+                            }
+                            _ => {}
+                        }
+                    }
+                    for sub in meta {
+                        match classify_aryl_substituent(ctx, sub) {
+                            ArSubstKind::Nitro => {
+                                val -= 4.00;
+                                shifts.push("3-NO2 (-4.00)");
+                            }
+                            ArSubstKind::Cyano => {
+                                val -= 3.80;
+                                shifts.push("3-CN (-3.80)");
+                            }
+                            ArSubstKind::Trifluoromethyl => {
+                                val -= 2.80;
+                                shifts.push("3-CF3 (-2.80)");
+                            }
+                            ArSubstKind::Halogen => match ctx.z(sub) {
+                                9 => {
+                                    val -= 2.26;
+                                    shifts.push("3-F (-2.26)");
+                                }
+                                17 => {
+                                    val -= 2.40;
+                                    shifts.push("3-Cl (-2.40)");
+                                }
+                                35 => {
+                                    val -= 2.39;
+                                    shifts.push("3-Br (-2.39)");
+                                }
+                                53 => {
+                                    val -= 1.98;
+                                    shifts.push("3-I (-1.98)");
+                                }
+                                _ => {
+                                    val -= 2.40;
+                                    shifts.push("3-halogen (-2.40)");
+                                }
+                            },
+                            ArSubstKind::Carbonyl => {
+                                val -= 1.70;
+                                shifts.push("3-carbonyl (-1.70)");
+                            }
+                            ArSubstKind::Alkoxy => {
+                                val -= 0.35;
+                                shifts.push("3-alkoxy (-0.35)");
+                            }
+                            _ if is_amino(sub) => {
+                                val += 0.75;
+                                shifts.push("3-amino (+0.75)");
+                            }
+                            _ if is_alkyl(sub) => {
+                                val += 0.45;
+                                shifts.push("3-alkyl (+0.45)");
+                            }
+                            _ => {}
+                        }
+                    }
+                    for sub in para {
+                        match classify_aryl_substituent(ctx, sub) {
+                            ArSubstKind::Nitro => {
+                                val -= 3.60;
+                                shifts.push("4-NO2 (-3.60)");
+                            }
+                            ArSubstKind::Cyano => {
+                                val -= 3.30;
+                                shifts.push("4-CN (-3.30)");
+                            }
+                            ArSubstKind::Trifluoromethyl => {
+                                val -= 2.50;
+                                shifts.push("4-CF3 (-2.50)");
+                            }
+                            ArSubstKind::Halogen => match ctx.z(sub) {
+                                9 => {
+                                    val -= 1.40;
+                                    shifts.push("4-F (-1.40)");
+                                }
+                                17 => {
+                                    val -= 1.40;
+                                    shifts.push("4-Cl (-1.40)");
+                                }
+                                35 => {
+                                    val -= 1.48;
+                                    shifts.push("4-Br (-1.48)");
+                                }
+                                53 => {
+                                    val -= 1.20;
+                                    shifts.push("4-I (-1.20)");
+                                }
+                                _ => {
+                                    val -= 1.40;
+                                    shifts.push("4-halogen (-1.40)");
+                                }
+                            },
+                            ArSubstKind::Carbonyl => {
+                                val -= 1.70;
+                                shifts.push("4-carbonyl (-1.70)");
+                            }
+                            ArSubstKind::Alkoxy => {
+                                val += 1.30;
+                                shifts.push("4-alkoxy (+1.30)");
+                            }
+                            _ if is_amino(sub) => {
+                                val += 4.40;
+                                shifts.push("4-amino (+4.40)");
+                            }
+                            _ if is_alkyl(sub) => {
+                                val += 0.75;
+                                shifts.push("4-alkyl (+0.75)");
+                            }
+                            _ => {}
+                        }
+                    }
+                    let msg = if shifts.is_empty() {
+                        "Pyridine sp2 ring nitrogen baseline (5.23)".into()
+                    } else {
+                        format!("Pyridine (5.23) + {}", shifts.join(", "))
+                    };
+                    (val, "pyridine", msg)
                 };
+                if !is_diazine {
+                    pka = round2(pka.clamp(-1.0, 11.0));
+                }
+                if note.is_empty() {
+                    note = "Pyridine ring nitrogen".into();
+                }
                 out.push(PkaEstimate {
                     atom_index: na,
                     group_name: group.into(),
                     kind: PkaKind::Basic,
                     pka,
-                    note: note.into(),
+                    note,
                 });
             }
         }

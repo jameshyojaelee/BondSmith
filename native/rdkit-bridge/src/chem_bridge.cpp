@@ -652,7 +652,7 @@ CHEM_BRIDGE_API int32_t chem_bridge_build_info_json(char **out_json, char **out_
 #endif
     o.boolean("coordgen", true);
     o.boolean("inchi", true);
-    o.boolean("chemdraw_support", false);
+    o.boolean("proprietary_cdx_support", false);
     o.close();
   });
   if (st != CHEM_BRIDGE_OK) return st;

@@ -108,6 +108,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
     const activeEl = listRef.current?.querySelector<HTMLElement>(".palette-row.is-active");
     activeEl?.scrollIntoView({ block: "nearest" });
   }, [activeIndex, open, matches]);

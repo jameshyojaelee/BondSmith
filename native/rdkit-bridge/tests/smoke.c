@@ -44,7 +44,7 @@ int main(void) {
   CHECK(chem_bridge_build_info_json(&info, &err) == CHEM_BRIDGE_OK, "build info");
   expect_contains(info, "\"coordgen\":\"3.0.2\"", "build info");
   expect_contains(info, "\"inchi\":\"1.07.3\"", "build info");
-  expect_contains(info, "\"chemdraw_support\":false", "build info");
+  expect_contains(info, "\"proprietary_cdx_support\":false", "build info");
   printf("info %s\n", info ? info : "(null)");
   chem_bridge_free_string(info);
 

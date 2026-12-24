@@ -533,17 +533,18 @@ chord = "Mod+E"
 action = "superatom.expand"
 description = "Expand Superatom"
 
+# Export and Quick-Insert chords mirror apps/desktop/src/data/keymaps.ts and App.tsx.
 [[bindings]]
 scope = "DrawOpenSpace"
 chord = "Shift+Mod+E"
-action = "superatom.contract"
-description = "Contract Superatom"
+action = "ui.export_options"
+description = "Export Options (CDX / CDXML / MOL / SDF / XYZ / SVG / PDF / PNG)"
 
 [[bindings]]
 scope = "DrawOpenSpace"
-chord = "Alt+Mod+N"
+chord = "Shift+Mod+N"
 action = "structure.name_to_structure"
-description = "Name to Structure"
+description = "Quick-Insert: Name / CAS-to-Structure & Templates"
 
 [[bindings]]
 scope = "DrawOpenSpace"

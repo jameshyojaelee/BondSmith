@@ -1695,12 +1695,21 @@ fn hrms_protonated_formula_nucleus_and_integrals() {
     let acs = draft_experimental_section(&req_acs, &aspirin).unwrap();
     assert!(acs.plain_text.contains("Calcd for C9H9O4+ 181.0495"), "got: {}", acs.plain_text);
     assert!(!acs.plain_text.contains("C9H8O4H+"));
-    assert!(acs.plain_text.contains("0.4H"), "fractional integral must not round to 0H: {}", acs.plain_text);
+    assert!(
+        acs.plain_text.contains("1H NMR (400 MHz, CDCl3) δ 7.36 (m, 1H)."),
+        "ACS must omit colon before delta and clamp fractional H count to >= 1H: {}",
+        acs.plain_text
+    );
     assert!(!acs.plain_text.contains("0H"));
 
     let mut req_nature = req_acs.clone();
     req_nature.journal = ExperimentalJournalStyle::Nature;
     let nature = draft_experimental_section(&req_nature, &aspirin).unwrap();
+    assert!(
+        nature.plain_text.contains("1H NMR (400 MHz, CDCl3): δ 7.36 (m, 1H)."),
+        "Nature style must include colon before delta: {}",
+        nature.plain_text
+    );
     assert!(
         nature.plain_text.contains("[M + H]+ (C9H9O4+) 181.0495"),
         "Nature style must use protonated formula C9H9O4+, got: {}",
@@ -1715,7 +1724,7 @@ fn hrms_protonated_formula_nucleus_and_integrals() {
     let bz = draft_experimental_section(&req_bz, &benzene).unwrap();
     assert!(bz.plain_text.contains("Calcd for C6H7+ 79.0542"), "got: {}", bz.plain_text);
 
-    // Nucleus "C" -> 13C NMR (1 decimal), omits `(1H)` on 13C peaks
+    // Nucleus "C" -> 13C NMR (1 decimal), omits `(1H)` and omits `(s)` on 13C peaks
     let req_c13 = ExperimentalDraftRequest {
         smiles: "CC(=O)Oc1ccccc1C(=O)O".to_owned(),
         compound_name: "Aspirin".to_owned(),
@@ -1727,7 +1736,7 @@ fn hrms_protonated_formula_nucleus_and_integrals() {
             ppm: 170.24,
             rel_intensity: 1.0,
             polarity: "positive".to_owned(),
-            multiplicity: None,
+            multiplicity: Some("s".to_owned()),
             integral: Some(1.0),
             j_hz: None,
             ppm_range: None,
@@ -1736,8 +1745,9 @@ fn hrms_protonated_formula_nucleus_and_integrals() {
         appearance: None,
     };
     let c13 = draft_experimental_section(&req_c13, &aspirin).unwrap();
-    assert!(c13.plain_text.contains("13C NMR (125 MHz, CDCl3): δ 170.2."), "got: {}", c13.plain_text);
+    assert!(c13.plain_text.contains("13C NMR (125 MHz, CDCl3) δ 170.2."), "got: {}", c13.plain_text);
     assert!(!c13.plain_text.contains("1H"), "13C draft must never print (1H): {}", c13.plain_text);
+    assert!(!c13.plain_text.contains("(s)"), "13C draft must omit (s): {}", c13.plain_text);
 }
 
 #[test]
@@ -4131,7 +4141,8 @@ fn r3_live_bridge_fresh_refetch_resources_hydration_and_compact_nmr_axis() {
     let axis = compact_nmr.resolved_ppm_axis();
     assert_eq!(axis.len(), 16_384);
     assert!((axis[0] - 10.0).abs() < 1e-9);
-    assert!((axis[16_383] - 0.0).abs() < 1e-9);
+    let expected_last = 10.0 - 16_383.0 * (10.0 / 16_384.0);
+    assert!((axis[16_383] - expected_last).abs() < 1e-9);
     let proc_summary = process_live_nmr_snapshot(&compact_nmr, 20).expect("compact NMR");
     assert!(proc_summary.peaks.iter().any(|p| (p.ppm - 2.35).abs() < 0.03));
 
@@ -6959,4 +6970,383 @@ fn osi_v2_summary_only_redacts_paths_and_emits_sidecar_and_consistency_enum() {
     }
 
     let _ = fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn fix5_workspace_confinement_unc_osi_privacy_hint_and_resolve_root() {
+    use bondsmith_ai::tools::{
+        PrivacyTier, resolve_workspace_root, validate_path_within_workspace,
+        validate_path_within_workspace_with_privacy,
+    };
+
+    // 1. Explicit CLI override always wins in resolve_workspace_root.
+    let explicit = PathBuf::from("/explicit/lab-vault");
+    assert_eq!(resolve_workspace_root(Some(explicit.clone())), explicit);
+
+    let base = temp_dir("fix5-ws");
+    let vault = base.join("secret_user_vault");
+    let outside = base.join("outside_dir");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let outside_file = outside.join("notebook.chemz");
+    fs::write(&outside_file, b"x").unwrap();
+
+    // 2. UNC, DeviceNS, and non-absolute Windows paths rejected BEFORE any filesystem I/O.
+    for hostile in [
+        r"\\evil-server\share\leak.chemz",
+        r"\\?\C:\Windows\System32\cmd.exe",
+        r"\\.\pipe\docker_engine",
+        "//?/C:/secret.txt",
+        "//./pipe/test",
+        r"C:relative.chemz",
+        r"\root_relative.chemz",
+    ] {
+        let err = validate_path_within_workspace(&vault, Path::new(hostile), false)
+            .expect_err(&format!("must reject hostile path {hostile}"));
+        let msg = err.to_string();
+        assert!(msg.contains("PATH_TRAVERSAL"), "hostile {hostile}: {msg}");
+        assert!(
+            msg.contains("--workspace-root <DIR> or BONDSMITH_WORKSPACE_ROOT"),
+            "missing standalone hint for {hostile}: {msg}"
+        );
+    }
+
+    // 3. Hidden `.osi` segments (case-insensitive + trailing dots/spaces) rejected.
+    for osi_path in [
+        ".osi",
+        ".osi/config.json",
+        "sub/.OSI/token",
+        "sub/.osi./secret",
+        "sub/.osi /secret",
+    ] {
+        let err = validate_path_within_workspace(&vault, Path::new(osi_path), false)
+            .expect_err(&format!("must reject hidden .osi path {osi_path}"));
+        let msg = err.to_string();
+        assert!(msg.contains("PATH_TRAVERSAL"), "osi {osi_path}: {msg}");
+        assert!(msg.contains(".osi"), "osi {osi_path}: {msg}");
+    }
+    // Non-`.osi` filenames such as `.osi-molecule.json` or `compound.osi-molecule.json` remain allowed.
+    assert!(
+        validate_path_within_workspace(&vault, Path::new("compound.osi-molecule.json"), false)
+            .is_ok()
+    );
+
+    // 4. SummaryOnly redacts host paths / canon_root -> `<workspace_root>` and includes standalone hint.
+    let err_summary = validate_path_within_workspace_with_privacy(
+        &vault,
+        &outside_file,
+        true,
+        PrivacyTier::SummaryOnly,
+    )
+    .expect_err("outside path must fail");
+    let msg_summary = err_summary.to_string();
+    assert!(msg_summary.contains("PATH_TRAVERSAL"), "got: {msg_summary}");
+    assert!(
+        msg_summary.contains("<workspace_root>"),
+        "SummaryOnly must replace canon_root with <workspace_root>: {msg_summary}"
+    );
+    assert!(
+        !msg_summary.contains("secret_user_vault") && !msg_summary.contains("outside_dir"),
+        "SummaryOnly must NOT leak raw host directory names: {msg_summary}"
+    );
+    assert!(
+        msg_summary.contains("notebook.chemz"),
+        "SummaryOnly should preserve safe basename handle: {msg_summary}"
+    );
+    assert!(
+        msg_summary.contains("(configure via --workspace-root <DIR> or BONDSMITH_WORKSPACE_ROOT)"),
+        "SummaryOnly must append standalone configuration hint: {msg_summary}"
+    );
+
+    // 5. Parent walk propagates permission errors on Unix instead of walking past unreadable dirs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let locked = vault.join("locked_dir");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("child.txt"), b"data").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let probe = std::fs::symlink_metadata(locked.join("child.txt"));
+        if let Err(e) = probe
+            && e.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            let err = validate_path_within_workspace(
+                &vault,
+                &locked.join("child.txt"),
+                false,
+            )
+            .expect_err("permission denied must propagate rather than walking up");
+            assert!(err.to_string().contains("PATH_TRAVERSAL"), "got: {err}");
+        }
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn fix5_scheme_builder_rejects_unknown_fields_and_empty_item_rows_without_wiping_scene() {
+    if !require_rdkit_or_skip() {
+        return;
+    }
+    let mut existing = SceneGraph::new("acs_journal_14_4pt");
+    existing.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+    existing.atoms.push(SceneAtom::new(AtomId(2), "O", 14.4, 0.0));
+    existing.bonds.push(SceneBond::new(
+        BondId(1),
+        AtomId(1),
+        AtomId(2),
+        BondOrder::Double,
+    ));
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new().with_scene(existing.clone());
+
+    // Unknown top-level field rejected.
+    let err_top = engine
+        .execute(
+            "build_reaction_scheme",
+            json!({
+                "steps": [{ "smiles": "CCO" }]
+            }),
+            &mut ctx,
+        )
+        .expect_err("unknown field `steps` must be rejected");
+    assert!(err_top.to_string().contains("unknown field") || err_top.to_string().contains("steps"));
+    assert_eq!(ctx.active_scene.as_ref().unwrap().atoms.len(), 2);
+
+    // Unknown field inside row rejected.
+    let err_row = engine
+        .execute(
+            "build_reaction_scheme",
+            json!({
+                "rows": [{ "molecules": ["CCO"] }]
+            }),
+            &mut ctx,
+        )
+        .expect_err("unknown field `molecules` inside row must be rejected");
+    assert!(err_row.to_string().contains("unknown field") || err_row.to_string().contains("molecules"));
+    assert_eq!(ctx.active_scene.as_ref().unwrap().atoms.len(), 2);
+
+    // Non-empty rows producing 0 items rejected and active_scene preserved.
+    let err_empty = engine
+        .execute(
+            "build_reaction_scheme",
+            json!({
+                "rows": [{ "items": [] }]
+            }),
+            &mut ctx,
+        )
+        .expect_err("empty items in rows must error instead of wiping active_scene");
+    assert!(err_empty.to_string().contains("0 items"), "got: {err_empty}");
+    assert_eq!(ctx.active_scene.as_ref().unwrap().atoms.len(), 2);
+
+    // Non-empty panels producing 0 items rejected and active_scene preserved.
+    let err_empty_panel = engine
+        .execute(
+            "build_reaction_scheme",
+            json!({
+                "panels": [{ "header": "A", "rows": [] }]
+            }),
+            &mut ctx,
+        )
+        .expect_err("empty panel rows must error instead of wiping active_scene");
+    assert!(err_empty_panel.to_string().contains("0 items"), "got: {err_empty_panel}");
+    assert_eq!(ctx.active_scene.as_ref().unwrap().atoms.len(), 2);
+}
+
+#[test]
+fn fix5_nmr_assist_water_peak_preservation_and_experimental_j_sorting() {
+    use bondsmith_ai::{LiveNmrSnapshot, process_live_nmr_snapshot};
+
+    // 1. CDCl3 analyte peak at 1.56 ppm (aliphatic CH2) and CD3CN peak at 2.13 ppm (acetyl CH3)
+    //    must NOT be deleted by unconditional h1_water_ppm exclusion, while residual CDCl3 (7.26)
+    //    and DMSO-d6 water (3.33) ARE excluded.
+    let (_axis, cdcl3_spec) = synthetic_lorentzian_spectrum(
+        400.0,
+        10.0,
+        0.0,
+        16_384,
+        &[(7.26, 15.0), (1.56, 12.0), (0.90, 10.0)],
+        0.8,
+    );
+    let snap_cdcl3 = LiveNmrSnapshot {
+        ppm_axis: Vec::new(),
+        intensity: cdcl3_spec,
+        offset_ppm: Some(10.0),
+        sw_ppm: Some(10.0),
+        nucleus: "1H".to_owned(),
+        spectrometer_mhz: 400.0,
+        solvent: "CDCl3".to_owned(),
+        ph0_deg: 0.0,
+        ph1_deg: 0.0,
+        manual_shift_delta_ppm: 0.0,
+        baseline_applied: false,
+        experiment_title: Some("CDCl3 Aliphatic".to_owned()),
+        is_dept_or_phase_edited: false,
+        temperature_k: None,
+    };
+    let out_cdcl3 = process_live_nmr_snapshot(&snap_cdcl3, 20).expect("CDCl3 snapshot");
+    assert!(
+        out_cdcl3.peaks.iter().any(|p| (p.ppm - 1.56).abs() < 0.03),
+        "CDCl3 analyte peak near 1.56 ppm must be preserved: {:?}",
+        out_cdcl3.peaks
+    );
+    assert!(
+        out_cdcl3.excluded_peaks.iter().any(|e| (e.ppm - 7.26).abs() < 0.03),
+        "CDCl3 residual 7.26 ppm should still be excluded: {:?}",
+        out_cdcl3.excluded_peaks
+    );
+
+    let (_axis2, cd3cn_spec) = synthetic_lorentzian_spectrum(
+        400.0,
+        10.0,
+        0.0,
+        16_384,
+        &[(2.13, 14.0), (1.94, 15.0)],
+        0.8,
+    );
+    let snap_cd3cn = LiveNmrSnapshot {
+        intensity: cd3cn_spec,
+        solvent: "CD3CN".to_owned(),
+        experiment_title: Some("CD3CN Acetyl".to_owned()),
+        ..snap_cdcl3.clone()
+    };
+    let out_cd3cn = process_live_nmr_snapshot(&snap_cd3cn, 20).expect("CD3CN snapshot");
+    assert!(
+        out_cd3cn.peaks.iter().any(|p| (p.ppm - 2.13).abs() < 0.03),
+        "CD3CN analyte peak near 2.13 ppm must be preserved: {:?}",
+        out_cd3cn.peaks
+    );
+
+    let (_axis3, dmso_spec) = synthetic_lorentzian_spectrum(
+        400.0,
+        10.0,
+        0.0,
+        16_384,
+        &[(7.50, 12.0), (3.33, 20.0), (2.50, 15.0)],
+        0.8,
+    );
+    let snap_dmso = LiveNmrSnapshot {
+        intensity: dmso_spec,
+        solvent: "DMSO-d6".to_owned(),
+        experiment_title: Some("DMSO Water".to_owned()),
+        ..snap_cdcl3
+    };
+    let out_dmso = process_live_nmr_snapshot(&snap_dmso, 20).expect("DMSO snapshot");
+    assert!(
+        out_dmso.excluded_peaks.iter().any(|e| (e.ppm - 3.33).abs() < 0.05),
+        "DMSO-d6 water peak at 3.33 ppm should be excluded: {:?}",
+        out_dmso.excluded_peaks
+    );
+
+    // 2. Descending sorted finite positive J-couplings in draft_experimental_section.
+    if require_rdkit_or_skip() {
+        let bridge = chem_rdkit_bridge::bridge().unwrap();
+        let aspirin = bridge.from_smiles("CC(=O)Oc1ccccc1C(=O)O").unwrap();
+        let req = ExperimentalDraftRequest {
+            smiles: "CC(=O)Oc1ccccc1C(=O)O".to_owned(),
+            compound_name: "Compound 1".to_owned(),
+            journal: ExperimentalJournalStyle::Acs,
+            nucleus: "1H".to_owned(),
+            spectrometer_mhz: 500.0,
+            solvent: "CDCl3".to_owned(),
+            peaks: vec![NmrPeak {
+                ppm: 4.25,
+                rel_intensity: 1.0,
+                polarity: "positive".to_owned(),
+                multiplicity: Some("dd".to_owned()),
+                integral: Some(1.0),
+                j_hz: Some(vec![2.2, -1.5, f64::NAN, 8.4, 0.0]),
+                ppm_range: None,
+            }],
+            yield_text: None,
+            appearance: None,
+        };
+        let draft = draft_experimental_section(&req, &aspirin).unwrap();
+        assert!(
+            draft.plain_text.contains("1H NMR (500 MHz, CDCl3) δ 4.25 (dd, J = 8.4, 2.2 Hz, 1H)."),
+            "expected descending finite positive J and ACS format, got: {}",
+            draft.plain_text
+        );
+    }
+}
+
+#[test]
+fn fix5_providers_gemini_curated_models_openrouter_and_actionable_http_errors() {
+    // 1. Curated Gemini models use gemini-2.5-flash-lite, NOT deprecated gemini-2.0-flash.
+    let gemini_settings = AiSettings {
+        active_provider: ProviderKind::GeminiApi,
+        gemini_api_key: None,
+        ..AiSettings::default()
+    };
+    let models = bondsmith_ai::list_models(&gemini_settings).expect("curated gemini models");
+    assert!(
+        models.iter().any(|m| m.id == "gemini-2.5-flash-lite"),
+        "expected gemini-2.5-flash-lite in curated models: {models:?}"
+    );
+    assert!(
+        !models.iter().any(|m| m.id == "gemini-2.0-flash"),
+        "deprecated gemini-2.0-flash must be removed: {models:?}"
+    );
+
+    // 2. Actionable error guidance prefixes for HTTP 401, 403, 429, and connection refusal.
+    let client = AiClient::new();
+    let msg = [ChatMessage {
+        role: ChatRole::User,
+        content: "hi".to_owned(),
+    }];
+
+    for (code, expected_prefix) in [
+        (
+            401u16,
+            "Invalid or unauthorized API key — check AI & MCP -> Providers",
+        ),
+        (
+            403u16,
+            "Invalid or unauthorized API key — check AI & MCP -> Providers",
+        ),
+        (
+            429u16,
+            "Rate limited by provider — wait a moment and retry",
+        ),
+    ] {
+        let srv = MockHttpServer::start(vec![(code, json!({ "error": "rejected" }))]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_base_url: format!("{}/v1", srv.base_url),
+            openai_api_key: Some(SecretString::new("sk-test-key-1234567890")),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let err = client
+            .chat(&settings, &msg, &mut ctx)
+            .expect_err("expected HTTP error");
+        let text = err.to_string();
+        assert!(
+            text.contains(expected_prefix),
+            "HTTP {code} must include guidance prefix `{expected_prefix}`, got: {text}"
+        );
+        let _ = srv.finish();
+    }
+
+    // Connection refused -> reachability guidance prefix.
+    let unused_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = unused_listener.local_addr().unwrap().port();
+    drop(unused_listener);
+    let offline_settings = AiSettings {
+        active_provider: ProviderKind::OpenAiCompatibleApi,
+        openai_base_url: format!("http://127.0.0.1:{closed_port}/v1"),
+        ..AiSettings::default()
+    };
+    let mut ctx = ToolContext::new();
+    let conn_err = client
+        .chat(&offline_settings, &msg, &mut ctx)
+        .expect_err("expected connection error");
+    assert!(
+        conn_err
+            .to_string()
+            .contains("Cannot reach provider — check internet connection or local server"),
+        "expected reachability prefix, got: {conn_err}"
+    );
 }

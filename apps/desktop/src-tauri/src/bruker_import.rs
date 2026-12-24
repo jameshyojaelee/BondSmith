@@ -198,12 +198,16 @@ pub fn extract_zip(zip_path: &Path) -> Result<PathBuf, String> {
             archive.len()
         ));
     }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dest = std::env::temp_dir().join(format!("bondsmith-bruker-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&dest).map_err(|e| format!("temp dir: {e}"))?;
+    let dest = std::env::temp_dir().join(format!("bondsmith-bruker-{}", uuid::Uuid::now_v7()));
+    let mut dir_builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir_builder.mode(0o700);
+    }
+    dir_builder
+        .create(&dest)
+        .map_err(|e| format!("temp dir: {e}"))?;
 
     let result = (|| -> Result<(), String> {
         let mut total: u64 = 0;
@@ -286,13 +290,13 @@ fn unsupported(original: &Path, inspected: &Path) -> String {
 
     if matches!(ext.as_deref(), Some("jdf")) {
         return format!(
-            "`{}` is a JEOL (.jdf) spectrum. JEOL import is not supported yet; BondSmith currently imports Bruker 1D folders (fid + acqus, or pdata/1/1r) or a .zip of them.",
+            "`{}` is a JEOL (.jdf) spectrum. JEOL binary import is not supported yet; export as JCAMP-DX (.jdx) or CSV, or drop a Bruker 1D / Varian .fid folder or .zip archive.",
             original.display()
         );
     }
-    if matches!(ext.as_deref(), Some("jdx" | "dx")) {
+    if matches!(ext.as_deref(), Some("jdx" | "dx" | "jcamp")) {
         return format!(
-            "`{}` is a JCAMP-DX (.jdx/.dx) file. JCAMP-DX import is not supported yet; BondSmith currently imports Bruker 1D folders (fid + acqus, or pdata/1/1r) or a .zip of them.",
+            "`{}` is a JCAMP-DX file, not a Bruker 1D folder. Use Open 1D Spectrum (or drag-and-drop it onto the Spectra pane) to load JCAMP-DX spectra.",
             original.display()
         );
     }
@@ -301,7 +305,7 @@ fn unsupported(original: &Path, inspected: &Path) -> String {
         .is_some_and(|e| e.len() == 5 && e.starts_with('m') && e.ends_with("nova"))
     {
         return format!(
-            "`{}` is a proprietary third-party NMR workspace file, which cannot be imported directly. Export or drop the raw Bruker 1D folder (fid + acqus) or a .zip of it instead.",
+            "`{}` is a proprietary third-party NMR workspace file, which cannot be imported directly. Export as JCAMP-DX (.jdx) / CSV, or drop the raw Bruker 1D or Varian .fid folder (or a .zip of it) instead.",
             original.display()
         );
     }
@@ -315,7 +319,7 @@ fn unsupported(original: &Path, inspected: &Path) -> String {
         || check_dir.is_some_and(|d| dir_contains_hint(d, "procpar", 2))
     {
         return format!(
-            "`{}` looks like a Varian / Agilent NMR dataset (procpar). Varian import is not supported yet; BondSmith currently imports Bruker 1D folders (fid + acqus, or pdata/1/1r) or a .zip of them.",
+            "`{}` is a Varian / Agilent NMR dataset (procpar), not a Bruker 1D folder. Use Open 1D Spectrum (or drag-and-drop the .fid folder or .zip) to load Varian/Agilent datasets.",
             original.display()
         );
     }
@@ -324,13 +328,13 @@ fn unsupported(original: &Path, inspected: &Path) -> String {
             .is_some_and(|d| dir_contains_hint(d, "ser", 2) || dir_contains_hint(d, "acqu2s", 2))
     {
         return format!(
-            "`{}` looks like a Bruker 2D NMR dataset (ser / acqu2s). 2D NMR import is not supported yet; BondSmith currently imports Bruker 1D folders (fid + acqus, or pdata/1/1r) or a .zip of them.",
+            "`{}` looks like a Bruker 2D NMR dataset (ser / acqu2s). 2D NMR import is not supported yet; BondSmith imports 1D spectra from Bruker, Varian/Agilent (.fid), JCAMP-DX (.jdx), and CSV/TSV.",
             original.display()
         );
     }
     format!(
-        "No Bruker 1D experiment found in `{}`. BondSmith imports Bruker 1D folders \
-         (fid + acqus, or pdata/1/1r), their parent sample folders, or a .zip of them.",
+        "No Bruker 1D experiment found in `{}`. BondSmith imports 1D spectra from Bruker folders \
+         (fid + acqus, or pdata/1/1r), Varian/Agilent (.fid), JCAMP-DX (.jdx/.dx), CSV/TSV, or .zip archives.",
         original.display()
     )
 }
