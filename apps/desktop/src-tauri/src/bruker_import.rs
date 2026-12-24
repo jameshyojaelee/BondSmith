@@ -406,7 +406,7 @@ pub fn describe_experiments(effective_root: &Path, exps: &[PathBuf]) -> Vec<Bruk
             let rel = p
                 .strip_prefix(base)
                 .ok()
-                .map(|r| r.to_string_lossy().into_owned())
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .filter(|r| !r.is_empty())
                 .unwrap_or_else(|| {
                     p.file_name()
