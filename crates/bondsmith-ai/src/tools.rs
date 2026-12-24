@@ -331,13 +331,25 @@ pub fn default_osi_vault_root() -> PathBuf {
 const WORKSPACE_ROOT_HINT: &str =
     "(configure via --workspace-root <DIR> or BONDSMITH_WORKSPACE_ROOT)";
 
+fn is_verbatim_local_drive(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 7
+        && (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && matches!(bytes[6], b'\\' | b'/')
+}
+
 fn detect_forbidden_unc_or_windows_path(path: &Path) -> Option<&'static str> {
     let raw = path.to_string_lossy();
-    if raw.starts_with(r"\\") || raw.starts_with("//?/") || raw.starts_with("//./") {
-        return Some("UNC or device namespace path");
-    }
-    if raw.starts_with('\\') {
-        return Some("non-absolute Windows root-relative path");
+    let allow_verbatim_local_drive = cfg!(windows) && is_verbatim_local_drive(&raw);
+    if !allow_verbatim_local_drive {
+        if raw.starts_with(r"\\") || raw.starts_with("//?/") || raw.starts_with("//./") {
+            return Some("UNC or device namespace path");
+        }
+        if raw.starts_with('\\') {
+            return Some("non-absolute Windows root-relative path");
+        }
     }
     let bytes = raw.as_bytes();
     if bytes.len() >= 2
