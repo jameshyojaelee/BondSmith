@@ -967,13 +967,13 @@ impl AiClient {
                 .header("anthropic-version", "2023-06-01")
                 .json(&body)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, Some(&api_key));
                 return Err(AiError::Provider {
                     provider: "anthropic".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
             let payload: Value = resp.json().map_err(|e| {
@@ -1106,13 +1106,13 @@ impl AiClient {
             }
             let resp = req
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, api_key.as_deref());
                 return Err(AiError::Provider {
                     provider: "openai_compatible".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
             let payload: Value = resp.json().map_err(|e| {
@@ -1253,13 +1253,13 @@ impl AiClient {
                 .header("x-goog-api-key", &api_key)
                 .json(&body)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, Some(&api_key));
                 return Err(AiError::Provider {
                     provider: "gemini".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
             let payload: Value = resp.json().map_err(|e| {
@@ -1369,7 +1369,7 @@ impl AiClient {
                 .post(&url)
                 .json(&body)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_text = read_bounded_error_body(resp, None);
@@ -1384,7 +1384,7 @@ impl AiClient {
                 }
                 return Err(AiError::Provider {
                     provider: "ollama".to_owned(),
-                    message: format!("HTTP {status}: {err_text}"),
+                    message: format_http_status_error(status, &err_text),
                 });
             }
             let payload: Value = resp.json().map_err(|e| {
@@ -1481,13 +1481,13 @@ impl AiClient {
                 .post(url)
                 .json(&body)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, None);
                 return Err(AiError::Provider {
                     provider: "ollama".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
             let payload: Value = resp.json().map_err(|e| {
@@ -2075,13 +2075,13 @@ impl AiClient {
                 .header("anthropic-version", "2023-06-01")
                 .json(&body)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, Some(&api_key));
                 return Err(AiError::Provider {
                     provider: "anthropic".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
 
@@ -2360,13 +2360,13 @@ impl AiClient {
             }
             let resp = req
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, api_key.as_deref());
                 return Err(AiError::Provider {
                     provider: "openai_compatible".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
 
@@ -2626,13 +2626,13 @@ impl AiClient {
                 .header("x-goog-api-key", &api_key)
                 .json(&body)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, Some(&api_key));
                 return Err(AiError::Provider {
                     provider: "gemini".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
 
@@ -2797,7 +2797,7 @@ impl AiClient {
                 .post(&url)
                 .json(&body)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, None);
@@ -2812,7 +2812,7 @@ impl AiClient {
                 }
                 return Err(AiError::Provider {
                     provider: "ollama".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
 
@@ -2961,13 +2961,13 @@ impl AiClient {
                 .post(url)
                 .json(&body)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bounded_error_body(resp, None);
                 return Err(AiError::Provider {
                     provider: "ollama".to_owned(),
-                    message: format!("HTTP {status}: {err_body}"),
+                    message: format_http_status_error(status, &err_body),
                 });
             }
 
@@ -4109,12 +4109,12 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
             let resp = client
                 .get(&url)
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 return Err(AiError::Provider {
                     provider: "ollama".to_owned(),
-                    message: format!("HTTP {status} from /api/tags"),
+                    message: format_http_status_error(status, "from /api/tags"),
                 });
             }
             let payload: Value = resp
@@ -4154,12 +4154,12 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
             }
             let resp = req
                 .send()
-                .map_err(|e| AiError::Http(e.without_url().to_string()))?;
+                .map_err(format_http_transport_error)?;
             let status = resp.status();
             if !status.is_success() {
                 return Err(AiError::Provider {
                     provider: "openai_compatible".to_owned(),
-                    message: format!("HTTP {status} from /models"),
+                    message: format_http_status_error(status, "from /models"),
                 });
             }
             let payload: Value = resp
@@ -4529,14 +4529,20 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                 Ok(resp) => ConnectionTestResult {
                     ok: false,
                     latency_ms: elapsed_ms(started),
-                    summary: format!("Anthropic API probe failed: HTTP {}", resp.status()),
+                    summary: format!(
+                        "Anthropic API probe failed: {}",
+                        format_http_status_error(resp.status(), "")
+                    ),
                     detected_version: None,
                     models: curated_anthropic_models(),
                 },
                 Err(e) => ConnectionTestResult {
                     ok: false,
                     latency_ms: elapsed_ms(started),
-                    summary: format!("Anthropic API probe error: {}", e.without_url()),
+                    summary: format!(
+                        "Anthropic API probe error: {}",
+                        format_http_transport_message(&e)
+                    ),
                     detected_version: None,
                     models: curated_anthropic_models(),
                 },
@@ -4603,14 +4609,20 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                 Ok(resp) => ConnectionTestResult {
                     ok: false,
                     latency_ms: elapsed_ms(started),
-                    summary: format!("Gemini API probe failed: HTTP {}", resp.status()),
+                    summary: format!(
+                        "Gemini API probe failed: {}",
+                        format_http_status_error(resp.status(), "")
+                    ),
                     detected_version: None,
                     models: curated_gemini_models(),
                 },
                 Err(e) => ConnectionTestResult {
                     ok: false,
                     latency_ms: elapsed_ms(started),
-                    summary: format!("Gemini API probe error: {}", e.without_url()),
+                    summary: format!(
+                        "Gemini API probe error: {}",
+                        format_http_transport_message(&e)
+                    ),
                     detected_version: None,
                     models: curated_gemini_models(),
                 },
@@ -4688,8 +4700,8 @@ fn curated_gemini_models() -> Vec<ModelInfo> {
             local: false,
         },
         ModelInfo {
-            id: "gemini-2.0-flash".to_owned(),
-            label: "Gemini 2.0 Flash".to_owned(),
+            id: "gemini-2.5-flash-lite".to_owned(),
+            label: "Gemini 2.5 Flash-Lite".to_owned(),
             supports_vision: true,
             local: false,
         },
@@ -4902,6 +4914,50 @@ pub(crate) fn read_next_sse_event<R: BufRead>(
             has_data = true;
         }
     }
+}
+
+fn format_http_status_error(status: reqwest::StatusCode, err_body: &str) -> String {
+    let trimmed = err_body.trim();
+    let detail = if trimmed.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {trimmed}")
+    };
+    match status.as_u16() {
+        401 | 403 => {
+            format!("Invalid or unauthorized API key — check AI & MCP -> Providers ({detail})")
+        }
+        429 => {
+            format!("Rate limited by provider — wait a moment and retry ({detail})")
+        }
+        _ => detail,
+    }
+}
+
+fn format_http_transport_message(err: &reqwest::Error) -> String {
+    let raw = err.to_string();
+    let clean = if let Some(url) = err.url() {
+        raw.replace(&format!(" for url ({url})"), "")
+            .replace(url.as_str(), "<redacted-url>")
+    } else {
+        raw
+    };
+    let lower = clean.to_ascii_lowercase();
+    let is_reachability = err.is_connect()
+        || err.is_timeout()
+        || lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("connection refused")
+        || lower.contains("connect error");
+    if is_reachability {
+        format!("Cannot reach provider — check internet connection or local server ({clean})")
+    } else {
+        clean
+    }
+}
+
+fn format_http_transport_error(err: reqwest::Error) -> AiError {
+    AiError::Http(format_http_transport_message(&err))
 }
 
 fn read_bounded_error_body(
@@ -5128,7 +5184,8 @@ fn resolve_ollama_base_url(settings: &AiSettings) -> Result<String, AiError> {
 /// - Detects loopback hosts (`localhost`, `127.0.0.1`/127.x, `::1`), strictly rejecting spoofs
 ///   like `localhost.evil.com`.
 /// - Strips a pasted trailing `/chat/completions`.
-/// - Appends `/v1` when the URL path is empty or `/`.
+/// - Maps bare `https://openrouter.ai` (empty or `/` path) to `https://openrouter.ai/api/v1`.
+/// - Appends `/v1` when the URL path is empty or `/` for other hosts.
 pub(crate) fn normalize_openai_base_url(raw: &str) -> Result<(String, bool), AiError> {
     let (mut url, is_loopback) = validate_provider_base_url(raw, "OpenAI-compatible")?;
 
@@ -5137,7 +5194,14 @@ pub(crate) fn normalize_openai_base_url(raw: &str) -> Result<(String, bool), AiE
         path = stripped.trim_end_matches('/').to_owned();
     }
     if path.is_empty() || path == "/" {
-        url.set_path("/v1");
+        let is_openrouter = url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("openrouter.ai"));
+        if is_openrouter {
+            url.set_path("/api/v1");
+        } else {
+            url.set_path("/v1");
+        }
     } else {
         url.set_path(&path);
     }
