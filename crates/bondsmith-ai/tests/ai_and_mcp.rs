@@ -1306,7 +1306,8 @@ fi
 #[test]
 fn active_defaults_and_strict_tool_schemas() {
     let defaults = AiSettings::default();
-    assert_eq!(defaults.anthropic_model, "claude-sonnet-4-6");
+    assert_eq!(defaults.anthropic_model, "claude-sonnet-5-5");
+    assert_eq!(defaults.claude_cli_model.as_deref(), Some("claude-sonnet-5-5"));
     assert_eq!(defaults.openai_model, "gpt-5-mini");
     assert_eq!(defaults.gemini_model, "gemini-2.5-flash");
 
@@ -7349,4 +7350,320 @@ fn fix5_providers_gemini_curated_models_openrouter_and_actionable_http_errors() 
             .contains("Cannot reach provider — check internet connection or local server"),
         "expected reachability prefix, got: {conn_err}"
     );
+}
+
+#[test]
+fn expanded_claude_5_5_and_cli_model_selection_catalog_and_compat() {
+    use bondsmith_ai::list_models;
+    use bondsmith_ai::providers::infer_vision_support;
+
+    // 1. infer_vision_support recognizes Claude 5.x, Fable/Mythos, and GPT-6 series.
+    assert!(infer_vision_support("claude-sonnet-5-5"));
+    assert!(infer_vision_support("claude-opus-5-5"));
+    assert!(infer_vision_support("claude-fable-5-2"));
+    assert!(infer_vision_support("claude-mythos-5-2[1m]"));
+    assert!(infer_vision_support("claude-5-preview"));
+    assert!(infer_vision_support("gpt-6.3-astra"));
+
+    // 2. ClaudeCli list_models puts pinned 5.5 & 5.2 ahead of 5.6, 4.6, rolling aliases, and CLI default.
+    let claude_cli_models = list_models(&AiSettings {
+        active_provider: ProviderKind::ClaudeCli,
+        ..AiSettings::default()
+    })
+    .expect("claude cli list_models");
+    let claude_cli_ids: Vec<&str> = claude_cli_models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        claude_cli_ids,
+        vec![
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2[1m]",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "sonnet",
+            "opus",
+            "haiku",
+            "claude-subscription",
+        ]
+    );
+
+    // 3. AnthropicApi curated fallback exposes pinned 5.5, 5.2, 5.6, and 4.6 series with vision enabled.
+    let anthropic_curated = list_models(&AiSettings {
+        active_provider: ProviderKind::AnthropicApi,
+        anthropic_api_key: None,
+        anthropic_base_url: Some("https://api.example.invalid".to_owned()),
+        ..AiSettings::default()
+    })
+    .expect("anthropic curated list_models");
+    let anthropic_ids: Vec<&str> = anthropic_curated.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        anthropic_ids,
+        vec![
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2[1m]",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+        ]
+    );
+    assert!(anthropic_curated.iter().all(|m| m.supports_vision));
+
+    // 4. AnthropicApi live `/v1/models` preserves all live models (including older generations),
+    //    and falls back to curated when live returns an empty list.
+    {
+        let srv = MockHttpServer::start(vec![
+            (
+                200,
+                json!({
+                    "data": [
+                        { "id": "claude-sonnet-5-6", "display_name": "Claude Sonnet 5.6" },
+                        { "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5" },
+                        { "id": "claude-3-5-sonnet-20241022", "display_name": "Claude 3.5 Sonnet" }
+                    ]
+                }),
+            ),
+            (200, json!({ "data": [] })),
+        ]);
+        let live_settings = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new("sk-ant-live-models-test")),
+            anthropic_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let live = list_models(&live_settings).expect("live anthropic models");
+        let live_ids: Vec<&str> = live.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            live_ids,
+            vec![
+                "claude-sonnet-5-6",
+                "claude-sonnet-5-5",
+                "claude-3-5-sonnet-20241022",
+            ],
+            "live Anthropic /v1/models must preserve all returned models verbatim"
+        );
+
+        let fallback = list_models(&live_settings).expect("empty live fallback");
+        assert!(fallback.iter().any(|m| m.id == "claude-sonnet-5-5"));
+        assert!(fallback.iter().any(|m| m.id == "claude-mythos-5-2[1m]"));
+        let _ = srv.finish();
+    }
+
+    // 5. CodexCli and GeminiCli list_models expose the expanded pinned catalogs alongside CLI default.
+    let codex_models = list_models(&AiSettings {
+        active_provider: ProviderKind::CodexCli,
+        ..AiSettings::default()
+    })
+    .expect("codex cli list_models");
+    let codex_ids: Vec<&str> = codex_models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        codex_ids,
+        vec![
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.3-codex",
+            "codex-subscription",
+        ]
+    );
+
+    let gemini_models = list_models(&AiSettings {
+        active_provider: ProviderKind::GeminiCli,
+        ..AiSettings::default()
+    })
+    .expect("gemini cli list_models");
+    let gemini_ids: Vec<&str> = gemini_models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        gemini_ids,
+        vec![
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-3.8-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-subscription",
+        ]
+    );
+
+    // 5b. validate_model_name allows [1m] tags and rejects leading `-` flags and shell metacharacters.
+    assert_eq!(
+        bondsmith_ai::validate_model_name("claude-mythos-5-2[1m]").unwrap(),
+        "claude-mythos-5-2[1m]"
+    );
+    assert!(bondsmith_ai::validate_model_name("--model").is_err());
+    assert!(bondsmith_ai::validate_model_name("claude-sonnet-5-5;id").is_err());
+
+    // 6. Backwards-compatible AiSettings deserialization without codex_cli_model / gemini_cli_model,
+    //    and round-trip preservation + redacted_summary when populated.
+    let legacy_json = r#"{
+        "active_provider": "claude_cli",
+        "anthropic_model": "claude-sonnet-4-6"
+    }"#;
+    let legacy: AiSettings = serde_json::from_str(legacy_json).expect("legacy AiSettings");
+    assert_eq!(legacy.codex_cli_model, None);
+    assert_eq!(legacy.gemini_cli_model, None);
+
+    let configured = AiSettings {
+        active_provider: ProviderKind::CodexCli,
+        codex_cli_model: Some("gpt-5.4".to_owned()),
+        gemini_cli_model: Some("gemini-2.5-pro".to_owned()),
+        ..AiSettings::default()
+    };
+    let serialized = serde_json::to_string(&configured).expect("serialize");
+    let roundtrip: AiSettings = serde_json::from_str(&serialized).expect("deserialize");
+    assert_eq!(roundtrip.codex_cli_model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(roundtrip.gemini_cli_model.as_deref(), Some("gemini-2.5-pro"));
+    let summary = roundtrip.redacted_summary();
+    assert_eq!(summary.codex_cli_model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(summary.gemini_cli_model.as_deref(), Some("gemini-2.5-pro"));
+
+    // 7. CodexCli & GeminiCli pass `--model <m>` when non-default model is set and omit it for defaults.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("cli-model-args");
+        let codex_args_log = dir.join("codex-args.txt");
+        let mock_codex = dir.join("mock-codex");
+        fs::write(
+            &mock_codex,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"1\",\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\n",
+                codex_args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gemini_args_log = dir.join("gemini-args.txt");
+        let mock_gemini = dir.join("mock-gemini");
+        fs::write(
+            &mock_gemini,
+            format!(
+                "#!/bin/sh\nline=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-p\" ]; then\n    line=\"$line -p <prompt>\"\n    shift\n    [ $# -gt 0 ] && shift\n  else\n    line=\"$line $1\"\n    shift\n  fi\ndone\nprintf '%s\\n' \"$line\" >> '{}'\necho ok\n",
+                gemini_args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_gemini, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = AiClient::new();
+        let msg = [ChatMessage {
+            role: ChatRole::User,
+            content: "hi".to_owned(),
+        }];
+        let mut ctx = ToolContext::new();
+
+        // Codex with explicit model -> passes `--model gpt-5.4` before `-`.
+        let r_codex_custom = client
+            .chat(
+                &AiSettings {
+                    active_provider: ProviderKind::CodexCli,
+                    codex_cli_path: Some(mock_codex.to_string_lossy().into_owned()),
+                    codex_cli_model: Some("gpt-5.4".to_owned()),
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+            )
+            .expect("codex custom model");
+        assert_eq!(r_codex_custom.model, "gpt-5.4");
+
+        // Codex with sentinel default -> omits `--model`.
+        let r_codex_default = client
+            .chat(
+                &AiSettings {
+                    active_provider: ProviderKind::CodexCli,
+                    codex_cli_path: Some(mock_codex.to_string_lossy().into_owned()),
+                    codex_cli_model: Some("codex-subscription".to_owned()),
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+            )
+            .expect("codex default model");
+        assert_eq!(r_codex_default.model, "codex-subscription");
+
+        let codex_calls: Vec<String> = fs::read_to_string(&codex_args_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(codex_calls.len(), 2);
+        assert!(
+            codex_calls[0].contains("--model gpt-5.4 -"),
+            "expected `--model gpt-5.4 -` in codex args, got: {}",
+            codex_calls[0]
+        );
+        assert!(
+            !codex_calls[1].contains("--model"),
+            "default codex-subscription must not pass --model, got: {}",
+            codex_calls[1]
+        );
+
+        // Gemini with explicit model -> passes `--model gemini-2.5-pro`.
+        let r_gemini_custom = client
+            .chat(
+                &AiSettings {
+                    active_provider: ProviderKind::GeminiCli,
+                    gemini_cli_path: Some(mock_gemini.to_string_lossy().into_owned()),
+                    gemini_cli_model: Some("gemini-2.5-pro".to_owned()),
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+            )
+            .expect("gemini custom model");
+        assert_eq!(r_gemini_custom.model, "gemini-2.5-pro");
+
+        // Gemini with sentinel default -> omits `--model`.
+        let r_gemini_default = client
+            .chat(
+                &AiSettings {
+                    active_provider: ProviderKind::GeminiCli,
+                    gemini_cli_path: Some(mock_gemini.to_string_lossy().into_owned()),
+                    gemini_cli_model: Some("default".to_owned()),
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+            )
+            .expect("gemini default model");
+        assert_eq!(r_gemini_default.model, "gemini-subscription");
+
+        let gemini_calls: Vec<String> = fs::read_to_string(&gemini_args_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(gemini_calls.len(), 2);
+        assert!(
+            gemini_calls[0].contains("--model gemini-2.5-pro -p "),
+            "expected `--model gemini-2.5-pro -p` in gemini args, got: {}",
+            gemini_calls[0]
+        );
+        assert!(
+            !gemini_calls[1].contains("--model"),
+            "default gemini model must not pass --model, got: {}",
+            gemini_calls[1]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

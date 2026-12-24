@@ -38,7 +38,10 @@ use serde_json::{Value, json};
 
 #[cfg(not(target_os = "ios"))]
 use crate::config::default_config_dir;
-use crate::config::{AiSettings, ProviderKind, non_empty_env, url_host_is};
+use crate::config::{
+    AiSettings, ProviderKind, is_cli_default_model_sentinel, non_empty_env, url_host_is,
+    validate_model_name,
+};
 use crate::error::AiError;
 use crate::tools::{ToolContext, ToolEngine, ToolSpec, format_structure_warnings_summary};
 
@@ -1824,9 +1827,12 @@ impl AiClient {
             // `~/.claude.json` MCP servers can never be triggered.
             let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
 
-            let configured_model = normalize_claude_cli_model(settings.claude_cli_model.as_deref());
-            let reported_model = configured_model.unwrap_or("claude-subscription").to_owned();
-            let mut effective_model: Option<String> = configured_model.map(ToOwned::to_owned);
+            let configured_model = normalize_cli_model(settings.claude_cli_model.as_deref())?;
+            let reported_model = configured_model
+                .as_deref()
+                .unwrap_or("claude-subscription")
+                .to_owned();
+            let mut effective_model: Option<String> = configured_model;
 
             self.run_cli_multi_turn(
                 ProviderKind::ClaudeCli,
@@ -1913,9 +1919,15 @@ impl AiClient {
             let path_env = augmented_path_env();
             let work_dir = ensure_cli_working_dir()?;
 
+            let configured_model = normalize_cli_model(settings.codex_cli_model.as_deref())?;
+            let reported_model = configured_model
+                .as_deref()
+                .unwrap_or("codex-subscription")
+                .to_owned();
+
             self.run_cli_multi_turn(
                 ProviderKind::CodexCli,
-                "codex-subscription",
+                &reported_model,
                 messages,
                 ctx,
                 max_rounds,
@@ -1928,8 +1940,11 @@ impl AiClient {
                         "--ephemeral",
                         "-s",
                         "read-only",
-                        "-",
                     ]);
+                    if let Some(ref model) = configured_model {
+                        cmd.arg("--model").arg(model);
+                    }
+                    cmd.arg("-");
                     let output = run_command_with_timeout(
                         cmd,
                         Some(prompt.as_bytes()),
@@ -1978,9 +1993,15 @@ impl AiClient {
             let path_env = augmented_path_env();
             let work_dir = ensure_cli_working_dir()?;
 
+            let configured_model = normalize_cli_model(settings.gemini_cli_model.as_deref())?;
+            let reported_model = configured_model
+                .as_deref()
+                .unwrap_or("gemini-subscription")
+                .to_owned();
+
             self.run_cli_multi_turn(
                 ProviderKind::GeminiCli,
-                "gemini-subscription",
+                &reported_model,
                 messages,
                 ctx,
                 max_rounds,
@@ -1988,7 +2009,11 @@ impl AiClient {
                     let mut cmd = Command::new(&bin);
                     cmd.current_dir(&work_dir)
                         .env("PATH", &path_env)
-                        .args(["--approval-mode", "plan", "-p", prompt]);
+                        .args(["--approval-mode", "plan"]);
+                    if let Some(ref model) = configured_model {
+                        cmd.arg("--model").arg(model);
+                    }
+                    cmd.args(["-p", prompt]);
                     let output =
                         run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "gemini_cli")?;
                     if !output.status.success() {
@@ -3182,9 +3207,12 @@ impl AiClient {
 
             let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
 
-            let configured_model = normalize_claude_cli_model(settings.claude_cli_model.as_deref());
-            let reported_model = configured_model.unwrap_or("claude-subscription").to_owned();
-            let mut effective_model: Option<String> = configured_model.map(ToOwned::to_owned);
+            let configured_model = normalize_cli_model(settings.claude_cli_model.as_deref())?;
+            let reported_model = configured_model
+                .as_deref()
+                .unwrap_or("claude-subscription")
+                .to_owned();
+            let mut effective_model: Option<String> = configured_model;
 
             self.run_cli_multi_turn_stream(
                 ProviderKind::ClaudeCli,
@@ -3283,9 +3311,15 @@ impl AiClient {
             let path_env = augmented_path_env();
             let work_dir = ensure_cli_working_dir()?;
 
+            let configured_model = normalize_cli_model(settings.codex_cli_model.as_deref())?;
+            let reported_model = configured_model
+                .as_deref()
+                .unwrap_or("codex-subscription")
+                .to_owned();
+
             self.run_cli_multi_turn_stream(
                 ProviderKind::CodexCli,
-                "codex-subscription",
+                &reported_model,
                 messages,
                 ctx,
                 max_rounds,
@@ -3300,8 +3334,11 @@ impl AiClient {
                         "--ephemeral",
                         "-s",
                         "read-only",
-                        "-",
                     ]);
+                    if let Some(ref model) = configured_model {
+                        cmd.arg("--model").arg(model);
+                    }
+                    cmd.arg("-");
                     let mut last_emitted = String::new();
                     let output = run_command_streaming_with_cancel(
                         cmd,
@@ -3366,9 +3403,15 @@ impl AiClient {
             let path_env = augmented_path_env();
             let work_dir = ensure_cli_working_dir()?;
 
+            let configured_model = normalize_cli_model(settings.gemini_cli_model.as_deref())?;
+            let reported_model = configured_model
+                .as_deref()
+                .unwrap_or("gemini-subscription")
+                .to_owned();
+
             self.run_cli_multi_turn_stream(
                 ProviderKind::GeminiCli,
-                "gemini-subscription",
+                &reported_model,
                 messages,
                 ctx,
                 max_rounds,
@@ -3378,7 +3421,11 @@ impl AiClient {
                     let mut cmd = Command::new(&bin);
                     cmd.current_dir(&work_dir)
                         .env("PATH", &path_env)
-                        .args(["--approval-mode", "plan", "-p", prompt]);
+                        .args(["--approval-mode", "plan"]);
+                    if let Some(ref model) = configured_model {
+                        cmd.arg("--model").arg(model);
+                    }
+                    cmd.args(["-p", prompt]);
                     let output = run_command_streaming_with_cancel(
                         cmd,
                         None,
@@ -3593,15 +3640,14 @@ fn format_cli_error(output: &Output) -> String {
 }
 
 #[cfg(not(target_os = "ios"))]
-fn normalize_claude_cli_model(raw: Option<&str>) -> Option<&str> {
-    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    if trimmed.eq_ignore_ascii_case("claude-subscription")
-        || trimmed.eq_ignore_ascii_case("default")
-    {
-        None
-    } else {
-        Some(trimmed)
+fn normalize_cli_model(raw: Option<&str>) -> Result<Option<String>, AiError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if is_cli_default_model_sentinel(trimmed) {
+        return Ok(None);
     }
+    validate_model_name(trimmed).map(Some)
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -4238,44 +4284,9 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
             }
             Ok(curated_gemini_models())
         }
-        ProviderKind::ClaudeCli => Ok(vec![
-            ModelInfo {
-                id: "sonnet".to_owned(),
-                label: "Claude Sonnet (Recommended)".to_owned(),
-                supports_vision: false,
-                local: false,
-            },
-            ModelInfo {
-                id: "opus".to_owned(),
-                label: "Claude Opus".to_owned(),
-                supports_vision: false,
-                local: false,
-            },
-            ModelInfo {
-                id: "haiku".to_owned(),
-                label: "Claude Haiku (Fast)".to_owned(),
-                supports_vision: false,
-                local: false,
-            },
-            ModelInfo {
-                id: "claude-subscription".to_owned(),
-                label: "Claude Code CLI Default (~/.claude)".to_owned(),
-                supports_vision: false,
-                local: false,
-            },
-        ]),
-        ProviderKind::CodexCli => Ok(vec![ModelInfo {
-            id: "codex-subscription".to_owned(),
-            label: "OpenAI Codex CLI (Subscription Default)".to_owned(),
-            supports_vision: false,
-            local: false,
-        }]),
-        ProviderKind::GeminiCli => Ok(vec![ModelInfo {
-            id: "gemini-subscription".to_owned(),
-            label: "Gemini CLI (Subscription Default)".to_owned(),
-            supports_vision: false,
-            local: false,
-        }]),
+        ProviderKind::ClaudeCli => Ok(curated_claude_cli_models()),
+        ProviderKind::CodexCli => Ok(curated_codex_cli_models()),
+        ProviderKind::GeminiCli => Ok(curated_gemini_cli_models()),
     }
 }
 
@@ -4631,27 +4642,98 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
     }
 }
 
-fn curated_anthropic_models() -> Vec<ModelInfo> {
-    vec![
-        ModelInfo {
-            id: "claude-sonnet-4-6".to_owned(),
-            label: "Claude Sonnet 4.6".to_owned(),
-            supports_vision: true,
-            local: false,
-        },
-        ModelInfo {
-            id: "claude-opus-4-6".to_owned(),
-            label: "Claude Opus 4.6".to_owned(),
-            supports_vision: true,
-            local: false,
-        },
-        ModelInfo {
-            id: "claude-haiku-4-5".to_owned(),
-            label: "Claude Haiku 4.5".to_owned(),
-            supports_vision: true,
-            local: false,
-        },
+fn curated_claude_cli_models() -> Vec<ModelInfo> {
+    [
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5 (Recommended)"),
+        ("claude-opus-5-5", "Claude Opus 5.5 (5.5 Flagship)"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5 (5.5 Fast)"),
+        ("claude-fable-5-2", "Claude Fable 5.2"),
+        ("claude-mythos-5-2[1m]", "Claude Mythos 5.2 (1M)"),
+        ("claude-opus-5-6", "Claude Opus 5.6"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+        ("claude-opus-4-6", "Claude Opus 4.6"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("sonnet", "Claude Sonnet (latest alias)"),
+        ("opus", "Claude Opus (latest alias)"),
+        ("haiku", "Claude Haiku (latest alias)"),
+        ("claude-subscription", "CLI default (~/.claude/settings.json)"),
     ]
+    .into_iter()
+    .map(|(id, label)| ModelInfo {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        supports_vision: false,
+        local: false,
+    })
+    .collect()
+}
+
+fn curated_codex_cli_models() -> Vec<ModelInfo> {
+    [
+        ("gpt-6.3-astra", "GPT-6.3 Astra (Flagship)"),
+        ("gpt-6.2-astra", "GPT-6.2 Astra"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
+        ("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ("gpt-6-astra", "GPT-6 Astra"),
+        ("gpt-6-sol", "GPT-6 Sol"),
+        ("gpt-6-luna", "GPT-6 Luna"),
+        ("gpt-5.4", "GPT-5.4"),
+        ("gpt-5.4-mini", "GPT-5.4 Mini"),
+        ("gpt-5.3-codex", "GPT-5.3 Codex"),
+        ("codex-subscription", "CLI default (~/.codex/config.toml)"),
+    ]
+    .into_iter()
+    .map(|(id, label)| ModelInfo {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        supports_vision: false,
+        local: false,
+    })
+    .collect()
+}
+
+fn curated_gemini_cli_models() -> Vec<ModelInfo> {
+    [
+        ("gemini-4-neon", "Gemini 4 Neon"),
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
+        ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
+        ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+        ("gemini-subscription", "CLI default (~/.gemini/settings.json)"),
+    ]
+    .into_iter()
+    .map(|(id, label)| ModelInfo {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        supports_vision: false,
+        local: false,
+    })
+    .collect()
+}
+
+fn curated_anthropic_models() -> Vec<ModelInfo> {
+    [
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5 (Recommended)"),
+        ("claude-opus-5-5", "Claude Opus 5.5 (5.5 Flagship)"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5 (5.5 Fast)"),
+        ("claude-fable-5-2", "Claude Fable 5.2"),
+        ("claude-mythos-5-2[1m]", "Claude Mythos 5.2 (1M)"),
+        ("claude-opus-5-6", "Claude Opus 5.6"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+        ("claude-opus-4-6", "Claude Opus 4.6"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+    ]
+    .into_iter()
+    .map(|(id, label)| ModelInfo {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        supports_vision: true,
+        local: false,
+    })
+    .collect()
 }
 
 fn parse_gemini_models_response(payload: &Value) -> Vec<ModelInfo> {
@@ -4686,41 +4768,45 @@ fn parse_gemini_models_response(payload: &Value) -> Vec<ModelInfo> {
 }
 
 fn curated_gemini_models() -> Vec<ModelInfo> {
-    vec![
-        ModelInfo {
-            id: "gemini-2.5-flash".to_owned(),
-            label: "Gemini 2.5 Flash".to_owned(),
-            supports_vision: true,
-            local: false,
-        },
-        ModelInfo {
-            id: "gemini-2.5-pro".to_owned(),
-            label: "Gemini 2.5 Pro".to_owned(),
-            supports_vision: true,
-            local: false,
-        },
-        ModelInfo {
-            id: "gemini-2.5-flash-lite".to_owned(),
-            label: "Gemini 2.5 Flash-Lite".to_owned(),
-            supports_vision: true,
-            local: false,
-        },
+    [
+        ("gemini-4-neon", "Gemini 4 Neon"),
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
+        ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
+        ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+        ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite"),
     ]
+    .into_iter()
+    .map(|(id, label)| ModelInfo {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        supports_vision: true,
+        local: false,
+    })
+    .collect()
 }
 
-fn infer_vision_support(model_id: &str) -> bool {
+/// Infers whether a model identifier supports multimodal image input.
+#[must_use]
+pub fn infer_vision_support(model_id: &str) -> bool {
     let lower = model_id.to_ascii_lowercase();
     [
         "gpt-4o",
         "gpt-4.1",
         "gpt-5",
+        "gpt-6",
         "o3",
         "o4",
         "claude-3",
         "claude-4",
+        "claude-5",
         "claude-sonnet",
         "claude-opus",
         "claude-haiku",
+        "claude-fable",
+        "claude-mythos",
         "gemini",
         "vision",
         "llava",

@@ -130,7 +130,10 @@ pub fn apply_settings_update(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    let model = text(&req.model);
+    let model = match text(&req.model) {
+        Some(m) => Some(bondsmith_ai::validate_model_name(&m).map_err(|e| e.to_string())?),
+        None => None,
+    };
     let base_url = text(&req.base_url);
     let update_key = |stored: &mut Option<SecretString>| {
         if let Some(key) = text(&req.api_key) {

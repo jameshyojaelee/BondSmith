@@ -23,8 +23,9 @@ use bondsmith_ai::{
     DetectedProvider, ImageAttachment, LiveBridgeInfo, LiveNmrSnapshot, McpClientKind,
     McpClientSnippet, ModelInfo, MultimodalChatMessage, ProviderKind, SecretString, StreamEvent,
     ToolContext, default_live_bridge_path, default_settings_path, detect_available_providers,
-    format_atom_topology_table, generate_all_client_snippets, list_models, load_settings,
-    merge_mcp_server_into_json_file, save_settings, test_connection,
+    format_atom_topology_table, generate_all_client_snippets, is_cli_default_model_sentinel,
+    list_models, load_settings, merge_mcp_server_into_json_file, save_settings, test_connection,
+    validate_model_name as validate_ai_model_name,
 };
 use chem_model::SceneGraph;
 use serde::{Deserialize, Serialize};
@@ -113,14 +114,36 @@ fn next_key(
     if clear { None } else { existing }
 }
 
+/// Validates a model identifier for CLI subprocesses and direct APIs.
+/// Allows `[` and `]` for context-window tags like `claude-mythos-5-2[1m]` while
+/// blocking leading `-` flag injection and shell metacharacters.
+pub fn validate_model_name(raw: &str) -> Result<String, String> {
+    validate_ai_model_name(raw).map_err(|e| e.to_string())
+}
+
+fn resolve_cli_model_override(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(m) = raw else {
+        return Ok(None);
+    };
+    if is_cli_default_model_sentinel(&m) {
+        return Ok(None);
+    }
+    validate_model_name(&m).map(Some)
+}
+
 /// Applies one provider's settings update in place (pure: no I/O).
-pub fn apply_settings_update(settings: &mut AiSettings, req: &AiSaveSettingsRequest) {
-    settings.active_provider = req.provider;
+/// Validates any non-empty model name before mutating `settings`.
+pub fn apply_settings_update(
+    settings: &mut AiSettings,
+    req: &AiSaveSettingsRequest,
+) -> Result<(), String> {
     let model = non_empty(req.model.as_ref());
     let base_url = non_empty(req.base_url.as_ref());
     match req.provider {
         ProviderKind::AnthropicApi => {
-            if let Some(m) = model {
+            let validated_model = model.as_deref().map(validate_model_name).transpose()?;
+            settings.active_provider = req.provider;
+            if let Some(m) = validated_model {
                 settings.anthropic_model = m;
             }
             if let Some(raw_url) = req.base_url.as_ref() {
@@ -133,7 +156,9 @@ pub fn apply_settings_update(settings: &mut AiSettings, req: &AiSaveSettingsRequ
             );
         }
         ProviderKind::OpenAiCompatibleApi => {
-            if let Some(m) = model {
+            let validated_model = model.as_deref().map(validate_model_name).transpose()?;
+            settings.active_provider = req.provider;
+            if let Some(m) = validated_model {
                 settings.openai_model = m;
             }
             settings.openai_base_url =
@@ -145,7 +170,9 @@ pub fn apply_settings_update(settings: &mut AiSettings, req: &AiSaveSettingsRequ
             );
         }
         ProviderKind::GeminiApi => {
-            if let Some(m) = model {
+            let validated_model = model.as_deref().map(validate_model_name).transpose()?;
+            settings.active_provider = req.provider;
+            if let Some(m) = validated_model {
                 settings.gemini_model = m;
             }
             if let Some(raw_url) = req.base_url.as_ref() {
@@ -158,21 +185,31 @@ pub fn apply_settings_update(settings: &mut AiSettings, req: &AiSaveSettingsRequ
             );
         }
         ProviderKind::OllamaLocal => {
-            if let Some(m) = model {
+            let validated_model = model.as_deref().map(validate_model_name).transpose()?;
+            settings.active_provider = req.provider;
+            if let Some(m) = validated_model {
                 settings.ollama_model = m;
             }
             settings.ollama_base_url =
                 base_url.unwrap_or_else(|| AiSettings::default().ollama_base_url);
         }
         ProviderKind::ClaudeCli => {
-            settings.claude_cli_model = model.filter(|m| {
-                !m.eq_ignore_ascii_case("claude-subscription")
-                    && !m.eq_ignore_ascii_case("default")
-            });
+            let validated = resolve_cli_model_override(model)?;
+            settings.active_provider = req.provider;
+            settings.claude_cli_model = validated;
         }
-        // Subscription CLIs authenticate through their own login; only the active choice is stored.
-        ProviderKind::CodexCli | ProviderKind::GeminiCli => {}
+        ProviderKind::CodexCli => {
+            let validated = resolve_cli_model_override(model)?;
+            settings.active_provider = req.provider;
+            settings.codex_cli_model = validated;
+        }
+        ProviderKind::GeminiCli => {
+            let validated = resolve_cli_model_override(model)?;
+            settings.active_provider = req.provider;
+            settings.gemini_cli_model = validated;
+        }
     }
+    Ok(())
 }
 
 /// Persists the chosen provider (secrets stay in the local `0600` settings file only).
@@ -183,7 +220,7 @@ pub async fn ai_save_settings(req: AiSaveSettingsRequest) -> Result<AiSettingsSu
         // Never overwrite a settings file we failed to parse (it may hold the user's keys).
         let mut settings =
             load_settings(&path).map_err(|e| format!("cannot read AI settings: {e}"))?;
-        apply_settings_update(&mut settings, &req);
+        apply_settings_update(&mut settings, &req)?;
         save_settings(&path, &settings).map_err(|e| format!("cannot save AI settings: {e}"))?;
         Ok(settings.redacted_summary())
     })
@@ -1873,7 +1910,7 @@ mod tests {
             api_key: Some(String::new()),
             clear_api_key: false,
         };
-        apply_settings_update(&mut s, &req);
+        apply_settings_update(&mut s, &req).expect("apply anthropic settings");
         assert_eq!(s.active_provider, ProviderKind::AnthropicApi);
         assert_eq!(s.anthropic_model, "claude-test");
         assert_eq!(s.anthropic_base_url, None);
@@ -1883,7 +1920,7 @@ mod tests {
         );
 
         req.api_key = Some("sk-ant-new-secret-9999".into());
-        apply_settings_update(&mut s, &req);
+        apply_settings_update(&mut s, &req).expect("apply updated anthropic key");
         assert_eq!(
             s.anthropic_api_key.as_ref().map(SecretString::expose),
             Some("sk-ant-new-secret-9999")
@@ -1891,7 +1928,7 @@ mod tests {
 
         req.api_key = None;
         req.clear_api_key = true;
-        apply_settings_update(&mut s, &req);
+        apply_settings_update(&mut s, &req).expect("clear anthropic key");
         assert!(s.anthropic_api_key.is_none());
 
         let ollama = AiSaveSettingsRequest {
@@ -1901,7 +1938,7 @@ mod tests {
             api_key: None,
             clear_api_key: false,
         };
-        apply_settings_update(&mut s, &ollama);
+        apply_settings_update(&mut s, &ollama).expect("apply ollama settings");
         assert_eq!(s.ollama_base_url, AiSettings::default().ollama_base_url);
     }
 
@@ -2254,7 +2291,8 @@ mod tests {
                 api_key: None,
                 clear_api_key: false,
             },
-        );
+        )
+        .expect("apply anthropic api update");
         assert_eq!(
             s.anthropic_base_url.as_deref(),
             Some("https://proxy.lab.internal/anthropic"),
@@ -2269,7 +2307,8 @@ mod tests {
                 api_key: None,
                 clear_api_key: false,
             },
-        );
+        )
+        .expect("apply gemini api update");
         assert_eq!(
             s.gemini_base_url.as_deref(),
             Some("https://proxy.lab.internal/gemini"),
@@ -2318,5 +2357,197 @@ mod tests {
         );
 
         server.stop();
+    }
+
+    #[test]
+    fn cli_model_settings_update_persists_and_clears_defaults() {
+        let mut s = AiSettings::default();
+        assert_eq!(s.claude_cli_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(s.anthropic_model, "claude-sonnet-5-5");
+
+        // CodexCli: store explicit model, then clear on sentinel/default/blank.
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::CodexCli,
+                model: Some("gpt-6.3-astra".to_owned()),
+                base_url: None,
+                api_key: None,
+                clear_api_key: false,
+            },
+        )
+        .expect("apply codex cli model");
+        assert_eq!(s.active_provider, ProviderKind::CodexCli);
+        assert_eq!(s.codex_cli_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(
+            s.redacted_summary().codex_cli_model.as_deref(),
+            Some("gpt-6.3-astra")
+        );
+
+        for clear_val in [
+            Some("__cli_default__".to_owned()),
+            Some("codex-subscription".to_owned()),
+            Some("default".to_owned()),
+            Some("   ".to_owned()),
+            None,
+        ] {
+            s.codex_cli_model = Some("gpt-6.3-astra".to_owned());
+            apply_settings_update(
+                &mut s,
+                &AiSaveSettingsRequest {
+                    provider: ProviderKind::CodexCli,
+                    model: clear_val,
+                    base_url: None,
+                    api_key: None,
+                    clear_api_key: false,
+                },
+            )
+            .expect("clear codex cli model");
+            assert_eq!(s.codex_cli_model, None);
+        }
+
+        // GeminiCli: store explicit model, then clear on sentinel/default/blank.
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::GeminiCli,
+                model: Some("gemini-4-neon".to_owned()),
+                base_url: None,
+                api_key: None,
+                clear_api_key: false,
+            },
+        )
+        .expect("apply gemini cli model");
+        assert_eq!(s.active_provider, ProviderKind::GeminiCli);
+        assert_eq!(s.gemini_cli_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(
+            s.redacted_summary().gemini_cli_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        for clear_val in [
+            Some("__cli_default__".to_owned()),
+            Some("gemini-subscription".to_owned()),
+            Some("default".to_owned()),
+            Some("".to_owned()),
+            None,
+        ] {
+            s.gemini_cli_model = Some("gemini-4-neon".to_owned());
+            apply_settings_update(
+                &mut s,
+                &AiSaveSettingsRequest {
+                    provider: ProviderKind::GeminiCli,
+                    model: clear_val,
+                    base_url: None,
+                    api_key: None,
+                    clear_api_key: false,
+                },
+            )
+            .expect("clear gemini cli model");
+            assert_eq!(s.gemini_cli_model, None);
+        }
+
+        // ClaudeCli: store pinned 5.5 and 5.2 [1m] context-window models.
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::ClaudeCli,
+                model: Some("claude-mythos-5-2[1m]".to_owned()),
+                base_url: None,
+                api_key: None,
+                clear_api_key: false,
+            },
+        )
+        .expect("apply claude mythos 1m model");
+        assert_eq!(s.claude_cli_model.as_deref(), Some("claude-mythos-5-2[1m]"));
+        assert_eq!(
+            s.redacted_summary().claude_cli_model.as_deref(),
+            Some("claude-mythos-5-2[1m]")
+        );
+
+        // Rejects leading-dash flag injection and shell metacharacters without mutating settings.
+        let before = s.clone();
+        assert!(
+            apply_settings_update(
+                &mut s,
+                &AiSaveSettingsRequest {
+                    provider: ProviderKind::ClaudeCli,
+                    model: Some("--dangerously-skip-permissions".to_owned()),
+                    base_url: None,
+                    api_key: None,
+                    clear_api_key: false,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            apply_settings_update(
+                &mut s,
+                &AiSaveSettingsRequest {
+                    provider: ProviderKind::CodexCli,
+                    model: Some("gpt-6.3-astra;whoami".to_owned()),
+                    base_url: None,
+                    api_key: None,
+                    clear_api_key: false,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(s, before, "rejected updates must leave settings untouched");
+    }
+
+    #[test]
+    fn model_name_validation_allows_1m_brackets_and_blocks_flag_or_shell_injection() {
+        for valid in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2[1m]",
+            "claude-opus-5-5[1m]",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "sonnet",
+            "opus",
+            "haiku",
+            "gpt-6.3-astra",
+            "gpt-5.4-mini",
+            "gpt-5.3-codex",
+            "gemini-4-neon",
+            "gemini-3.1-pro-preview",
+            "qwen2.5:14b",
+            "anthropic/claude-sonnet-5-5",
+            "  claude-mythos-5-2[1m]  ",
+        ] {
+            let parsed = validate_model_name(valid)
+                .unwrap_or_else(|e| panic!("expected valid model `{valid}`, got err: {e}"));
+            assert_eq!(parsed, valid.trim());
+        }
+
+        let too_long = "a".repeat(129);
+        for invalid in [
+            "",
+            "   ",
+            "-m",
+            "--model",
+            "--dangerously-skip-permissions",
+            "[1m]",
+            "claude-sonnet-5-5;rm -rf /",
+            "claude-sonnet-5-5|cat /etc/passwd",
+            "claude-sonnet-5-5 && id",
+            "claude-sonnet-5-5$(whoami)",
+            "claude-sonnet-5-5`id`",
+            "claude sonnet 5 5",
+            "claude-sonnet-5-5\n--help",
+            "claude-sonnet-5-5'\"",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_model_name(invalid).is_err(),
+                "expected invalid model `{invalid}` to be rejected"
+            );
+        }
     }
 }

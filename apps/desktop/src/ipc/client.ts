@@ -1603,6 +1603,8 @@ export interface AiSettingsSummary {
   readonly ollama_base_url: string;
   readonly ollama_model: string;
   readonly claude_cli_model?: string | null;
+  readonly codex_cli_model?: string | null;
+  readonly gemini_cli_model?: string | null;
   readonly max_tool_rounds: number;
 }
 

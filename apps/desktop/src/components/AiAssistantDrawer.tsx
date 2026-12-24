@@ -176,6 +176,70 @@ const MCP_CLIENTS: readonly { readonly id: McpClientKind; readonly label: string
 
 const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
+interface ModelPreset {
+  readonly label: string;
+  readonly value: string;
+  readonly title?: string;
+}
+
+const MODEL_PRESETS: Readonly<Partial<Record<AiProviderKind, readonly ModelPreset[]>>> = {
+  claude_cli: [
+    { label: "Sonnet 5.5", value: "claude-sonnet-5-5", title: "Claude Sonnet 5.5 (Recommended for chemistry)" },
+    { label: "Opus 5.5", value: "claude-opus-5-5" },
+    { label: "Haiku 5.5", value: "claude-haiku-5-5" },
+    { label: "Sonnet 4.5", value: "claude-sonnet-4-5" },
+    { label: "Opus 4.5", value: "claude-opus-4-5" },
+    { label: "sonnet", value: "sonnet", title: "Claude CLI sonnet alias" },
+    { label: "opus", value: "opus", title: "Claude CLI opus alias" },
+    { label: "haiku", value: "haiku", title: "Claude CLI haiku alias" },
+    { label: "Sonnet 5.6", value: "claude-sonnet-5-6" },
+    { label: "Opus 5.6", value: "claude-opus-5-6" },
+  ],
+  anthropic_api: [
+    { label: "Sonnet 5.5", value: "claude-sonnet-5-5", title: "Claude Sonnet 5.5 (Recommended for chemistry)" },
+    { label: "Opus 5.5", value: "claude-opus-5-5" },
+    { label: "Haiku 5.5", value: "claude-haiku-5-5" },
+    { label: "Sonnet 4.5", value: "claude-sonnet-4-5" },
+    { label: "Opus 4.5", value: "claude-opus-4-5" },
+    { label: "Sonnet 4.6", value: "claude-sonnet-4-6" },
+    { label: "Opus 4.6", value: "claude-opus-4-6" },
+    { label: "Sonnet 5.6", value: "claude-sonnet-5-6" },
+    { label: "Opus 5.6", value: "claude-opus-5-6" },
+  ],
+  codex_cli: [
+    { label: "Default", value: "", title: "Use Codex CLI default model" },
+    { label: "gpt-5.4", value: "gpt-5.4" },
+    { label: "gpt-5.3-codex", value: "gpt-5.3-codex" },
+    { label: "o4-mini", value: "o4-mini" },
+  ],
+  gemini_cli: [
+    { label: "Default", value: "", title: "Use Gemini CLI default model" },
+    { label: "gemini-2.5-pro", value: "gemini-2.5-pro" },
+    { label: "gemini-2.5-flash", value: "gemini-2.5-flash" },
+    { label: "gemini-2.5-flash-lite", value: "gemini-2.5-flash-lite" },
+  ],
+  open_ai_compatible_api: [
+    { label: "gpt-4.1", value: "gpt-4.1" },
+    { label: "gpt-5", value: "gpt-5" },
+    { label: "o4-mini", value: "o4-mini" },
+  ],
+  gemini_api: [
+    { label: "gemini-2.5-flash", value: "gemini-2.5-flash" },
+    { label: "gemini-2.5-pro", value: "gemini-2.5-pro" },
+    { label: "gemini-2.5-flash-lite", value: "gemini-2.5-flash-lite" },
+  ],
+};
+
+const CLAUDE_CHEMISTRY_TIP =
+  "Tip: if Claude 5.6 warns on chemistry prompts, pick Sonnet 5.5, Opus 5.5, or the 4.5 series.";
+
+function cliDefaultSentinel(kind: AiProviderKind): string | null {
+  if (kind === "claude_cli") return "claude-subscription";
+  if (kind === "codex_cli") return "codex-subscription";
+  if (kind === "gemini_cli") return "gemini-subscription";
+  return null;
+}
+
 function isCli(kind: AiProviderKind): boolean {
   return kind === "claude_cli" || kind === "codex_cli" || kind === "gemini_cli";
 }
@@ -222,6 +286,10 @@ function savedModel(kind: AiProviderKind, s: AiSettingsSummary | null): string {
       return s.ollama_model ?? "";
     case "claude_cli":
       return s.claude_cli_model ?? "";
+    case "codex_cli":
+      return s.codex_cli_model ?? "";
+    case "gemini_cli":
+      return s.gemini_cli_model ?? "";
     default:
       return "";
   }
@@ -1215,53 +1283,100 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                   <div className="ai-provider-card-blurb">{detected?.detail || card.blurb}</div>
                   {isSelected && (
                     <div className="ai-provider-form">
-                      {card.kind === "claude_cli" ? (
-                        <>
-                          <p className="ai-muted">
-                            Uses your local Claude subscription sign-in (no API key). Leave blank for CLI default (auto-falls back to <code>sonnet</code> if unavailable).
-                          </p>
-                          <label className="ai-field">
-                            <span>Claude CLI Model (optional)</span>
-                            <input
-                              type="text"
-                              value={modelDraft}
-                              placeholder="sonnet, opus, haiku (or blank for CLI default)"
-                              onChange={(e) => {
-                                modelDraftTouchedRef.current = e.target.value.trim().length > 0;
-                                setModelDraft(e.target.value);
-                              }}
-                              list="ai-models-claude_cli"
-                              spellCheck={false}
-                            />
-                            <datalist id="ai-models-claude_cli">
-                              {["sonnet", "opus", "haiku", "claude-subscription"].map((m) => (
-                                <option key={m} value={m} />
-                              ))}
-                            </datalist>
-                          </label>
-                        </>
-                      ) : isCli(card.kind) ? (
-                        <p className="ai-muted">Uses the CLI's own sign-in and default model. No key needed.</p>
-                      ) : (
-                        <label className="ai-field">
-                          <span>Model (or custom override)</span>
-                          <input
-                            type="text"
-                            value={modelDraft}
-                            onChange={(e) => {
-                              modelDraftTouchedRef.current = e.target.value.trim().length > 0;
-                              setModelDraft(e.target.value);
-                            }}
-                            list={`ai-models-${card.kind}`}
-                            spellCheck={false}
-                          />
-                          <datalist id={`ai-models-${card.kind}`}>
-                            {[...new Set([...(detected?.models ?? []), ...liveModels.map((m) => m.id)])].map((m) => (
-                              <option key={m} value={m} />
-                            ))}
-                          </datalist>
-                        </label>
+                      {card.kind === "claude_cli" && (
+                        <p className="ai-muted">
+                          Uses your local Claude subscription sign-in (no API key). Leave blank for CLI default (auto-falls back to <code>sonnet</code> if unavailable).
+                        </p>
                       )}
+                      {card.kind === "codex_cli" && (
+                        <p className="ai-muted">
+                          Uses your local Codex CLI sign-in (no API key). Leave blank for the CLI default model.
+                        </p>
+                      )}
+                      {card.kind === "gemini_cli" && (
+                        <p className="ai-muted">
+                          Uses your local Gemini CLI sign-in (no API key). Leave blank for the CLI default model.
+                        </p>
+                      )}
+                      {(() => {
+                        const presets = MODEL_PRESETS[card.kind] ?? [];
+                        const sentinel = cliDefaultSentinel(card.kind);
+                        const datalistOptions = [
+                          ...new Set([
+                            ...presets.map((p) => p.value).filter((v) => v.length > 0),
+                            ...(sentinel ? [sentinel] : []),
+                            ...(detected?.models ?? []),
+                            ...(card.kind === activeKind ? liveModels.map((m) => m.id) : []),
+                          ]),
+                        ];
+                        const fieldLabel =
+                          card.kind === "claude_cli"
+                            ? "Claude CLI Model (optional)"
+                            : card.kind === "codex_cli"
+                              ? "Codex CLI Model (optional)"
+                              : card.kind === "gemini_cli"
+                                ? "Gemini CLI Model (optional)"
+                                : "Model (or custom override)";
+                        const placeholder =
+                          card.kind === "claude_cli"
+                            ? "claude-sonnet-5-5, claude-opus-4-5, sonnet (or blank for CLI default)"
+                            : card.kind === "codex_cli"
+                              ? "gpt-5.4, gpt-5.3-codex, o4-mini (or blank for CLI default)"
+                              : card.kind === "gemini_cli"
+                                ? "gemini-2.5-pro, gemini-2.5-flash (or blank for CLI default)"
+                                : undefined;
+                        return (
+                          <>
+                            <label className="ai-field">
+                              <span>{fieldLabel}</span>
+                              <input
+                                type="text"
+                                value={modelDraft}
+                                placeholder={placeholder}
+                                onChange={(e) => {
+                                  modelDraftTouchedRef.current = e.target.value.trim().length > 0;
+                                  setModelDraft(e.target.value);
+                                }}
+                                list={`ai-models-${card.kind}`}
+                                spellCheck={false}
+                              />
+                              <datalist id={`ai-models-${card.kind}`}>
+                                {datalistOptions.map((m) => (
+                                  <option key={m} value={m} />
+                                ))}
+                              </datalist>
+                            </label>
+                            {presets.length > 0 && (
+                              <div className="ai-baseurl-presets" role="group" aria-label="Model presets">
+                                {presets.map((preset) => {
+                                  const trimmedDraft = modelDraft.trim();
+                                  const isPresetActive =
+                                    preset.value === ""
+                                      ? trimmedDraft === "" || (sentinel !== null && trimmedDraft === sentinel)
+                                      : trimmedDraft === preset.value;
+                                  return (
+                                    <button
+                                      key={preset.label}
+                                      type="button"
+                                      title={preset.title ?? (preset.value || preset.label)}
+                                      className={`ai-preset-chip ${isPresetActive ? "is-active" : ""}`}
+                                      onClick={() => {
+                                        modelDraftTouchedRef.current = preset.value.length > 0;
+                                        setModelDraft(preset.value);
+                                      }}
+                                    >
+                                      {preset.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {(card.kind === "claude_cli" || card.kind === "anthropic_api") && (
+                              <p className="ai-model-tip">{CLAUDE_CHEMISTRY_TIP}</p>
+                            )}
+                          </>
+                        );
+                      })()}
                       {hasBaseUrl(card.kind) && (
                         <>
                           <label className="ai-field">

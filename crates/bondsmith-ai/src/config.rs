@@ -113,7 +113,56 @@ const fn default_max_tool_rounds() -> usize {
 }
 
 fn default_anthropic_model() -> String {
-    "claude-sonnet-4-6".to_owned()
+    "claude-sonnet-5-5".to_owned()
+}
+
+fn default_claude_cli_model() -> Option<String> {
+    Some("claude-sonnet-5-5".to_owned())
+}
+
+/// Returns `true` when `raw` is empty or one of the CLI-default sentinel strings
+/// that mean "inherit the CLI's own default model instead of passing `--model`".
+#[must_use]
+pub fn is_cli_default_model_sentinel(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("__cli_default__")
+        || trimmed.eq_ignore_ascii_case("claude-subscription")
+        || trimmed.eq_ignore_ascii_case("codex-subscription")
+        || trimmed.eq_ignore_ascii_case("gemini-subscription")
+}
+
+/// Validates a model identifier for CLI subprocesses and direct APIs.
+///
+/// - Must be 1..=128 characters after trimming.
+/// - Must start with an ASCII letter or digit (blocks leading `-` flag injection).
+/// - Allows ASCII alphanumerics plus `-`, `_`, `.`, `:`, `/`, `[`, `]` (supporting
+///   context-window tags like `claude-mythos-5-2[1m]`, Ollama `qwen2.5:14b`, and
+///   OpenRouter `anthropic/claude-sonnet-5-5`) while rejecting shell metacharacters
+///   and whitespace.
+pub fn validate_model_name(raw: &str) -> Result<String, AiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(AiError::Config(
+            "Model name must be 1..=128 characters".to_owned(),
+        ));
+    }
+    let first = trimmed.chars().next().unwrap_or('-');
+    if !first.is_ascii_alphanumeric() {
+        return Err(AiError::Config(
+            "Model name must start with an ASCII letter or digit".to_owned(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '[' | ']'))
+    {
+        return Err(AiError::Config(
+            "Model name contains disallowed characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn default_openai_base_url() -> String {
@@ -170,12 +219,16 @@ pub struct AiSettings {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cli_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_claude_cli_model")]
     pub claude_cli_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_cli_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_cli_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_cli_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_cli_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_binary_path: Option<String>,
 
@@ -199,9 +252,11 @@ impl Default for AiSettings {
             ollama_base_url: default_ollama_base_url(),
             ollama_model: default_ollama_model(),
             claude_cli_path: None,
-            claude_cli_model: None,
+            claude_cli_model: default_claude_cli_model(),
             codex_cli_path: None,
+            codex_cli_model: None,
             gemini_cli_path: None,
+            gemini_cli_model: None,
             mcp_binary_path: None,
             max_tool_rounds: default_max_tool_rounds(),
         }
@@ -286,6 +341,8 @@ impl AiSettings {
             ollama_base_url: self.ollama_base_url.clone(),
             ollama_model: self.ollama_model.clone(),
             claude_cli_model: self.claude_cli_model.clone(),
+            codex_cli_model: self.codex_cli_model.clone(),
+            gemini_cli_model: self.gemini_cli_model.clone(),
             max_tool_rounds: self.max_tool_rounds,
         }
     }
@@ -306,6 +363,10 @@ pub struct AiSettingsSummary {
     pub ollama_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cli_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_cli_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_cli_model: Option<String>,
     pub max_tool_rounds: usize,
 }
 

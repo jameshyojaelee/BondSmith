@@ -15,7 +15,8 @@ pub mod tools;
 pub use config::{
     AiSettings, AiSettingsSummary, LiveBridgeDiscovery, LiveBridgeInfo, ProviderKind, SecretString,
     default_config_dir, default_live_bridge_path, default_settings_path, discover_live_bridge,
-    is_process_alive, load_settings, redact_secret, save_settings, validate_loopback_bridge_url,
+    is_cli_default_model_sentinel, is_process_alive, load_settings, redact_secret, save_settings,
+    validate_loopback_bridge_url, validate_model_name,
 };
 pub use error::AiError;
 pub use mcp_configs::{
