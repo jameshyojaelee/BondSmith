@@ -24,6 +24,19 @@ import {
   type StructureWarningDto,
 } from "../ipc/client";
 import { hasNativeBondSmithPlugin } from "../ipc/osiBridge";
+import {
+  CUSTOM_MODEL,
+  DEFAULT_CLAUDE_MODEL,
+  buildProviderModelOptions,
+  formatModelOptionLabel,
+  getDefaultModelForProvider,
+  isClaude56OrRollingSelection,
+  isClaudeProvider,
+  isCliDefaultValue,
+  isCliProvider,
+  resolveEffectiveModel,
+  resolvePickerChoice,
+} from "../data/aiModels";
 
 type DrawerTab = "assistant" | "providers" | "mcp";
 
@@ -176,72 +189,8 @@ const MCP_CLIENTS: readonly { readonly id: McpClientKind; readonly label: string
 
 const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
-interface ModelPreset {
-  readonly label: string;
-  readonly value: string;
-  readonly title?: string;
-}
-
-const MODEL_PRESETS: Readonly<Partial<Record<AiProviderKind, readonly ModelPreset[]>>> = {
-  claude_cli: [
-    { label: "Sonnet 5.5", value: "claude-sonnet-5-5", title: "Claude Sonnet 5.5 (Recommended for chemistry)" },
-    { label: "Opus 5.5", value: "claude-opus-5-5" },
-    { label: "Haiku 5.5", value: "claude-haiku-5-5" },
-    { label: "Sonnet 4.5", value: "claude-sonnet-4-5" },
-    { label: "Opus 4.5", value: "claude-opus-4-5" },
-    { label: "sonnet", value: "sonnet", title: "Claude CLI sonnet alias" },
-    { label: "opus", value: "opus", title: "Claude CLI opus alias" },
-    { label: "haiku", value: "haiku", title: "Claude CLI haiku alias" },
-    { label: "Sonnet 5.6", value: "claude-sonnet-5-6" },
-    { label: "Opus 5.6", value: "claude-opus-5-6" },
-  ],
-  anthropic_api: [
-    { label: "Sonnet 5.5", value: "claude-sonnet-5-5", title: "Claude Sonnet 5.5 (Recommended for chemistry)" },
-    { label: "Opus 5.5", value: "claude-opus-5-5" },
-    { label: "Haiku 5.5", value: "claude-haiku-5-5" },
-    { label: "Sonnet 4.5", value: "claude-sonnet-4-5" },
-    { label: "Opus 4.5", value: "claude-opus-4-5" },
-    { label: "Sonnet 4.6", value: "claude-sonnet-4-6" },
-    { label: "Opus 4.6", value: "claude-opus-4-6" },
-    { label: "Sonnet 5.6", value: "claude-sonnet-5-6" },
-    { label: "Opus 5.6", value: "claude-opus-5-6" },
-  ],
-  codex_cli: [
-    { label: "Default", value: "", title: "Use Codex CLI default model" },
-    { label: "gpt-5.4", value: "gpt-5.4" },
-    { label: "gpt-5.3-codex", value: "gpt-5.3-codex" },
-    { label: "o4-mini", value: "o4-mini" },
-  ],
-  gemini_cli: [
-    { label: "Default", value: "", title: "Use Gemini CLI default model" },
-    { label: "gemini-2.5-pro", value: "gemini-2.5-pro" },
-    { label: "gemini-2.5-flash", value: "gemini-2.5-flash" },
-    { label: "gemini-2.5-flash-lite", value: "gemini-2.5-flash-lite" },
-  ],
-  open_ai_compatible_api: [
-    { label: "gpt-4.1", value: "gpt-4.1" },
-    { label: "gpt-5", value: "gpt-5" },
-    { label: "o4-mini", value: "o4-mini" },
-  ],
-  gemini_api: [
-    { label: "gemini-2.5-flash", value: "gemini-2.5-flash" },
-    { label: "gemini-2.5-pro", value: "gemini-2.5-pro" },
-    { label: "gemini-2.5-flash-lite", value: "gemini-2.5-flash-lite" },
-  ],
-};
-
-const CLAUDE_CHEMISTRY_TIP =
-  "Tip: if Claude 5.6 warns on chemistry prompts, pick Sonnet 5.5, Opus 5.5, or the 4.5 series.";
-
-function cliDefaultSentinel(kind: AiProviderKind): string | null {
-  if (kind === "claude_cli") return "claude-subscription";
-  if (kind === "codex_cli") return "codex-subscription";
-  if (kind === "gemini_cli") return "gemini-subscription";
-  return null;
-}
-
 function isCli(kind: AiProviderKind): boolean {
-  return kind === "claude_cli" || kind === "codex_cli" || kind === "gemini_cli";
+  return isCliProvider(kind);
 }
 
 function hasApiKey(kind: AiProviderKind): boolean {
@@ -389,7 +338,8 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [selectedKind, setSelectedKind] = useState<AiProviderKind | null>(null);
-  const [modelDraft, setModelDraft] = useState("");
+  const [modelChoice, setModelChoice] = useState<string>(DEFAULT_CLAUDE_MODEL);
+  const [customModelDraft, setCustomModelDraft] = useState("");
   const [baseUrlDraft, setBaseUrlDraft] = useState("");
   const [keyDraft, setKeyDraft] = useState("");
   const [saving, setSaving] = useState(false);
@@ -411,7 +361,11 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   const settings = providers?.settings ?? null;
   const activeKind: AiProviderKind = settings?.active_provider ?? "claude_cli";
   const activeTitle = PROVIDER_CARDS.find((c) => c.kind === activeKind)?.title ?? "Claude Subscription CLI";
+  const activeSavedModel = savedModel(activeKind, settings);
+  const activeDisplayModel =
+    activeSavedModel || (isClaudeProvider(activeKind) ? DEFAULT_CLAUDE_MODEL : isCli(activeKind) ? "CLI default" : "");
   const badge = privacyBadge(activeKind, settings);
+  const showActiveClaude56Hint = isClaude56OrRollingSelection(activeKind, activeSavedModel, "");
 
   const detect = useCallback(async () => {
     setDetecting(true);
@@ -593,6 +547,16 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       const detected = providers?.providers.find((p) => p.kind === kind);
       const savedUrl = savedBaseUrl(kind, settings);
       const savedMod = savedModel(kind, settings);
+      const options = buildProviderModelOptions(
+        kind,
+        kind === activeKind ? liveModels : undefined,
+        detected?.models,
+      );
+      const applyModel = (value: string | null | undefined) => {
+        const resolved = resolvePickerChoice(kind, value, options);
+        setModelChoice(resolved.choice);
+        setCustomModelDraft(resolved.custom);
+      };
       if (
         kind === "open_ai_compatible_api" &&
         detected?.available &&
@@ -600,31 +564,47 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         !redactedKey(kind, settings)
       ) {
         setBaseUrlDraft(isLoopbackUrl(savedUrl) ? savedUrl : "http://127.0.0.1:1234/v1");
-        if (!preserveModel) setModelDraft(detected.models?.[0] || savedMod);
+        if (!preserveModel) applyModel(detected.models?.[0] || savedMod);
       } else if (
         kind === "ollama_local" &&
         detected?.models?.length &&
         (!savedMod || !detected.models.includes(savedMod))
       ) {
         setBaseUrlDraft(savedUrl);
-        if (!preserveModel) setModelDraft(detected.models[0]!);
+        if (!preserveModel) applyModel(detected.models[0]!);
       } else {
-        if (!preserveModel) setModelDraft(savedMod);
+        if (!preserveModel) {
+          const initial =
+            savedMod === "" && settings === null ? getDefaultModelForProvider(kind) : savedMod;
+          applyModel(initial);
+        }
         setBaseUrlDraft(savedUrl);
       }
       setKeyDraft("");
     },
-    [modelDraft, providers, selectedKind, settings],
+    [activeKind, liveModels, providers, selectedKind, settings],
   );
+
+  useEffect(() => {
+    if (!open || tab !== "providers") return;
+    if (selectedKind === null && providers) {
+      selectProvider(activeKind);
+    }
+  }, [open, tab, selectedKind, providers, activeKind, selectProvider]);
 
   const save = useCallback(
     async (clearKey: boolean) => {
       if (!selectedKind) return;
+      const effectiveModel = resolveEffectiveModel(modelChoice, customModelDraft);
+      if (modelChoice === CUSTOM_MODEL && !effectiveModel) {
+        onToast("error", "Enter a custom model ID or select a preset");
+        return;
+      }
       setSaving(true);
       try {
         const summary = await aiSaveSettings({
           provider: selectedKind,
-          model: modelDraft.trim() || null,
+          model: effectiveModel,
           base_url: baseUrlDraft.trim() || null,
           api_key: keyDraft.trim() || null,
           clear_api_key: clearKey,
@@ -642,7 +622,36 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         setSaving(false);
       }
     },
-    [selectedKind, modelDraft, baseUrlDraft, keyDraft, onToast, refreshModels],
+    [selectedKind, modelChoice, customModelDraft, baseUrlDraft, keyDraft, onToast, refreshModels],
+  );
+
+  const quickSwitchClaudeModel = useCallback(
+    async (targetModel: "claude-sonnet-5-5" | "claude-opus-5-5", persistImmediately: boolean) => {
+      if (!persistImmediately) {
+        modelDraftTouchedRef.current = true;
+        setModelChoice(targetModel);
+        setCustomModelDraft("");
+        return;
+      }
+      setSaving(true);
+      try {
+        const summary = await aiSaveSettings({
+          provider: activeKind,
+          model: targetModel,
+        });
+        setProviders((prev) => (prev ? { ...prev, settings: summary } : prev));
+        if (selectedKind === activeKind) {
+          setModelChoice(targetModel);
+          setCustomModelDraft("");
+        }
+        onToast("ok", `Switched Claude model to ${targetModel}`);
+      } catch (err) {
+        onToast("error", `Switch failed: ${errorText(err)}`);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [activeKind, selectedKind, onToast],
   );
 
   const cancelStream = useCallback(
@@ -994,6 +1003,11 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         <section className="ai-pane ai-assistant">
           <div className="ai-provider-strip">
             <span className="ai-provider-name">{activeTitle}</span>
+            {activeDisplayModel && (
+              <span className="ai-provider-model" title={`Active model: ${activeDisplayModel}`}>
+                {activeDisplayModel}
+              </span>
+            )}
             <span className={`ai-badge ${badge.tone}`}>{badge.label}</span>
             {messages.length > 0 && (
               <button
@@ -1010,6 +1024,32 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
               Change
             </button>
           </div>
+
+          {showActiveClaude56Hint && (
+            <div className="ai-claude-tip" data-testid="ai-claude-56-hint" role="note">
+              <span>
+                Note: Claude 5.6 (and latest aliases) can trigger extra warnings on routine chemistry or biology prompts.
+              </span>
+              <div className="ai-claude-tip-actions">
+                <button
+                  type="button"
+                  className="ai-preset-chip"
+                  disabled={saving}
+                  onClick={() => void quickSwitchClaudeModel("claude-sonnet-5-5", true)}
+                >
+                  Use Sonnet 5.5
+                </button>
+                <button
+                  type="button"
+                  className="ai-preset-chip"
+                  disabled={saving}
+                  onClick={() => void quickSwitchClaudeModel("claude-opus-5-5", true)}
+                >
+                  Use Opus 5.5
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="ai-quick-actions">
             {QUICK_ACTIONS.map((q) => {
@@ -1231,38 +1271,49 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
           )}
 
           {/* Live Model Picker */}
-          <div className="ai-live-models-bar">
-            <label className="ai-field" style={{ flex: 1 }}>
-              <span>Live Model Picker ({liveModels.length})</span>
-              <select
-                className="solvent-select"
-                aria-label="Live AI model picker"
-                value={modelDraft}
-                onChange={(e) => {
-                  modelDraftTouchedRef.current = e.target.value.trim().length > 0;
-                  setModelDraft(e.target.value);
-                }}
-              >
-                <option value="">Default / custom override…</option>
-                {liveModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                    {m.supports_vision ? " · Vision" : ""}
-                    {m.local ? " · Local" : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              className="chrome-pill-btn"
-              style={{ alignSelf: "flex-end" }}
-              disabled={loadingModels}
-              onClick={() => void refreshModels()}
-            >
-              {loadingModels ? "…" : "Models"}
-            </button>
-          </div>
+          {(() => {
+            const liveKind = selectedKind ?? activeKind;
+            const liveDetected = providers?.providers.find((p) => p.kind === liveKind);
+            const liveOptions = buildProviderModelOptions(
+              liveKind,
+              liveKind === activeKind ? liveModels : undefined,
+              liveDetected?.models,
+            );
+            return (
+              <div className="ai-live-models-bar">
+                <label className="ai-field" style={{ flex: 1 }}>
+                  <span>Model Picker ({liveOptions.length})</span>
+                  <select
+                    className="solvent-select"
+                    aria-label="Live AI model picker"
+                    value={modelChoice}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      if (selectedKind === null) setSelectedKind(activeKind);
+                      modelDraftTouchedRef.current = !isCliDefaultValue(next);
+                      setModelChoice(next);
+                      if (next !== CUSTOM_MODEL) setCustomModelDraft("");
+                    }}
+                  >
+                    {liveOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {formatModelOptionLabel(opt)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="chrome-pill-btn"
+                  style={{ alignSelf: "flex-end" }}
+                  disabled={loadingModels}
+                  onClick={() => void refreshModels()}
+                >
+                  {loadingModels ? "…" : "Models"}
+                </button>
+              </div>
+            );
+          })()}
 
           {providers?.settings_note && <p className="ai-warn">{providers.settings_note}</p>}
           <div className="ai-provider-list">
@@ -1285,94 +1336,110 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                     <div className="ai-provider-form">
                       {card.kind === "claude_cli" && (
                         <p className="ai-muted">
-                          Uses your local Claude subscription sign-in (no API key). Leave blank for CLI default (auto-falls back to <code>sonnet</code> if unavailable).
+                          Uses your local Claude subscription sign-in (no API key). Defaults to pinned <code>claude-sonnet-5-5</code>.
                         </p>
                       )}
                       {card.kind === "codex_cli" && (
                         <p className="ai-muted">
-                          Uses your local Codex CLI sign-in (no API key). Leave blank for the CLI default model.
+                          Uses your local Codex CLI sign-in (no API key). Pick a pinned model or CLI default.
                         </p>
                       )}
                       {card.kind === "gemini_cli" && (
                         <p className="ai-muted">
-                          Uses your local Gemini CLI sign-in (no API key). Leave blank for the CLI default model.
+                          Uses your local Gemini CLI sign-in (no API key). Pick a pinned model or CLI default.
                         </p>
                       )}
                       {(() => {
-                        const presets = MODEL_PRESETS[card.kind] ?? [];
-                        const sentinel = cliDefaultSentinel(card.kind);
-                        const datalistOptions = [
-                          ...new Set([
-                            ...presets.map((p) => p.value).filter((v) => v.length > 0),
-                            ...(sentinel ? [sentinel] : []),
-                            ...(detected?.models ?? []),
-                            ...(card.kind === activeKind ? liveModels.map((m) => m.id) : []),
-                          ]),
-                        ];
+                        const options = buildProviderModelOptions(
+                          card.kind,
+                          card.kind === activeKind ? liveModels : undefined,
+                          detected?.models,
+                        );
+                        const selectedOption = options.find((opt) => opt.value === modelChoice);
+                        const showClaude56Hint = isClaude56OrRollingSelection(
+                          card.kind,
+                          modelChoice,
+                          customModelDraft,
+                        );
                         const fieldLabel =
                           card.kind === "claude_cli"
-                            ? "Claude CLI Model (optional)"
+                            ? "Claude CLI Model"
                             : card.kind === "codex_cli"
-                              ? "Codex CLI Model (optional)"
+                              ? "Codex CLI Model"
                               : card.kind === "gemini_cli"
-                                ? "Gemini CLI Model (optional)"
-                                : "Model (or custom override)";
-                        const placeholder =
-                          card.kind === "claude_cli"
-                            ? "claude-sonnet-5-5, claude-opus-4-5, sonnet (or blank for CLI default)"
-                            : card.kind === "codex_cli"
-                              ? "gpt-5.4, gpt-5.3-codex, o4-mini (or blank for CLI default)"
-                              : card.kind === "gemini_cli"
-                                ? "gemini-2.5-pro, gemini-2.5-flash (or blank for CLI default)"
-                                : undefined;
+                                ? "Gemini CLI Model"
+                                : "Model";
+                        const customPlaceholder =
+                          card.kind === "claude_cli" || card.kind === "anthropic_api"
+                            ? "e.g. claude-opus-5-5[1m] or claude-mythos-5-2[1m]"
+                            : card.kind === "codex_cli" || card.kind === "open_ai_compatible_api"
+                              ? "e.g. gpt-6.3-astra or anthropic/claude-sonnet-5-5"
+                              : card.kind === "gemini_cli" || card.kind === "gemini_api"
+                                ? "e.g. gemini-4-neon or gemini-3.1-pro-preview"
+                                : "e.g. qwen2.5:14b";
                         return (
                           <>
                             <label className="ai-field">
                               <span>{fieldLabel}</span>
-                              <input
-                                type="text"
-                                value={modelDraft}
-                                placeholder={placeholder}
+                              <select
+                                className="solvent-select"
+                                aria-label={fieldLabel}
+                                value={modelChoice}
                                 onChange={(e) => {
-                                  modelDraftTouchedRef.current = e.target.value.trim().length > 0;
-                                  setModelDraft(e.target.value);
+                                  const next = e.target.value;
+                                  modelDraftTouchedRef.current = !isCliDefaultValue(next);
+                                  setModelChoice(next);
+                                  if (next !== CUSTOM_MODEL) setCustomModelDraft("");
                                 }}
-                                list={`ai-models-${card.kind}`}
-                                spellCheck={false}
-                              />
-                              <datalist id={`ai-models-${card.kind}`}>
-                                {datalistOptions.map((m) => (
-                                  <option key={m} value={m} />
+                              >
+                                {options.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {formatModelOptionLabel(opt)}
+                                  </option>
                                 ))}
-                              </datalist>
+                              </select>
                             </label>
-                            {presets.length > 0 && (
-                              <div className="ai-baseurl-presets" role="group" aria-label="Model presets">
-                                {presets.map((preset) => {
-                                  const trimmedDraft = modelDraft.trim();
-                                  const isPresetActive =
-                                    preset.value === ""
-                                      ? trimmedDraft === "" || (sentinel !== null && trimmedDraft === sentinel)
-                                      : trimmedDraft === preset.value;
-                                  return (
-                                    <button
-                                      key={preset.label}
-                                      type="button"
-                                      title={preset.title ?? (preset.value || preset.label)}
-                                      className={`ai-preset-chip ${isPresetActive ? "is-active" : ""}`}
-                                      onClick={() => {
-                                        modelDraftTouchedRef.current = preset.value.length > 0;
-                                        setModelDraft(preset.value);
-                                      }}
-                                    >
-                                      {preset.label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
+                            {selectedOption?.subtitle && (
+                              <p className="ai-model-tip">{selectedOption.subtitle}</p>
                             )}
-                            {(card.kind === "claude_cli" || card.kind === "anthropic_api") && (
-                              <p className="ai-model-tip">{CLAUDE_CHEMISTRY_TIP}</p>
+                            {modelChoice === CUSTOM_MODEL && (
+                              <label className="ai-field">
+                                <span>Custom Model ID</span>
+                                <input
+                                  type="text"
+                                  data-testid="ai-custom-model-input"
+                                  value={customModelDraft}
+                                  placeholder={customPlaceholder}
+                                  onChange={(e) => {
+                                    modelDraftTouchedRef.current = e.target.value.trim().length > 0;
+                                    setCustomModelDraft(e.target.value);
+                                  }}
+                                  spellCheck={false}
+                                />
+                              </label>
+                            )}
+                            {showClaude56Hint && (
+                              <div className="ai-claude-tip" data-testid="ai-claude-56-hint" role="note">
+                                <span>
+                                  Note: Claude 5.6 (and latest aliases) can trigger extra warnings on routine chemistry or biology prompts.
+                                </span>
+                                <div className="ai-claude-tip-actions">
+                                  <button
+                                    type="button"
+                                    className="ai-preset-chip"
+                                    onClick={() => void quickSwitchClaudeModel("claude-sonnet-5-5", false)}
+                                  >
+                                    Use Sonnet 5.5
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="ai-preset-chip"
+                                    onClick={() => void quickSwitchClaudeModel("claude-opus-5-5", false)}
+                                  >
+                                    Use Opus 5.5
+                                  </button>
+                                </div>
+                              </div>
                             )}
                           </>
                         );
