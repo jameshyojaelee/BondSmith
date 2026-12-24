@@ -43,6 +43,24 @@ const PINNED_CLAUDE_MODELS: readonly AiModelPreset[] = [
     subtitle: "Pinned 5.2 with 1M context window",
   },
   {
+    value: "claude-opus-5",
+    label: "Claude Opus 5",
+    badge: "5 Series",
+    subtitle: "Pinned 5 series: deep chemistry reasoning without 5.6 warnings",
+  },
+  {
+    value: "claude-sonnet-5",
+    label: "Claude Sonnet 5",
+    badge: "5 Series",
+    subtitle: "Pinned 5 series: balanced chemistry & NMR reasoning",
+  },
+  {
+    value: "claude-haiku-5",
+    label: "Claude Haiku 5",
+    badge: "5 Fast",
+    subtitle: "Pinned 5 series: fast structure & annotation edits",
+  },
+  {
     value: "claude-opus-5-6",
     label: "Claude Opus 5.6",
     badge: "5.6",

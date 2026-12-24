@@ -35,6 +35,9 @@ test("Claude presets put 5.5 & 5.2 ahead of 5.6, 4.6, rolling aliases, CLI defau
     "claude-haiku-5-5",
     "claude-fable-5-2",
     "claude-mythos-5-2[1m]",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
     "claude-opus-5-6",
     "claude-sonnet-5-6",
     "claude-opus-4-6",
@@ -94,6 +97,9 @@ test("isClaude56OrRollingSelection flags Claude 5.6 and rolling opus/sonnet only
   assert.equal(isClaude56OrRollingSelection("claude_cli", "claude-haiku-5-5", ""), false);
   assert.equal(isClaude56OrRollingSelection("claude_cli", "claude-fable-5-2", ""), false);
   assert.equal(isClaude56OrRollingSelection("claude_cli", "claude-mythos-5-2[1m]", ""), false);
+  assert.equal(isClaude56OrRollingSelection("claude_cli", "claude-opus-5", ""), false);
+  assert.equal(isClaude56OrRollingSelection("claude_cli", "claude-sonnet-5", ""), false);
+  assert.equal(isClaude56OrRollingSelection("claude_cli", "claude-haiku-5", ""), false);
   assert.equal(isClaude56OrRollingSelection("claude_cli", "claude-opus-4-6", ""), false);
   assert.equal(isClaude56OrRollingSelection("claude_cli", "haiku", ""), false);
   assert.equal(isClaude56OrRollingSelection("claude_cli", CLI_DEFAULT_MODEL, ""), false);
