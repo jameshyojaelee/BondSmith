@@ -14,12 +14,12 @@
 
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/bondsmith-commercial-poster.png" />
-    <img src="assets/bondsmith-commercial.webp" alt="BondSmith (main / next release) 51 s showcase film: publication-grade chemical drawing (ACS, RSC, Nature styles), bidirectional .cdx/.mol/.sdf interop, offline Name/CAS-to-Structure, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS with shift prediction, Voigt deconvolution, Fulmer impurities, qNMR, and CASE regioisomer ranking, plus 28 local MCP tools." width="100%" />
+    <img src="assets/bondsmith-commercial.webp" alt="BondSmith v1.1.0 51 s showcase film: publication-grade chemical drawing (ACS, RSC, Nature styles), bidirectional .cdx/.mol/.sdf interop, offline Name/CAS-to-Structure, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS with shift prediction, Voigt deconvolution, Fulmer impurities, qNMR, and CASE regioisomer ranking, plus 28 local MCP tools." width="100%" />
   </picture>
 
   <p>
     <sub><strong>51 s Film</strong> · Publication-grade chemical CAD (ACS 14.4 pt / RSC / Nature) + bidirectional <code>.cdx</code>/<code>.mol</code>/<code>.sdf</code>, LaTeX <code>chemfig</code>/TikZ, NMReData v2.0, SI PDF &amp; <code>.docx</code> → multi-vendor 120fps 1D &amp; 2D NMR (Bruker 1D/2D / Varian 1D/2D / JEOL <code>.jdf</code> / Magritek / NMRPipe 2D / JCAMP-DX / CSV) + <code>.mzML</code> LC-MS/HRMS → In-app AI, CASE referee &amp; <strong>28 local MCP tools</strong> · <a href="https://jameshyojaelee.github.io/BondSmith/guide/"><strong>Guide Book</strong></a> · Part of <a href="https://openscienceinfra.com"><strong>Open Science Infra</strong></a> (alongside <code>FigSmith</code>, <code>pStash</code>, <code>Pixelogy</code>, <code>FlowCyto</code>, and <code>SigCurve</code>)</sub><br/>
-    <sub>Latest prebuilt installer (<code>v0.4.0</code> · core 1D NMR &amp; CAD, 16 MCP tools): <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-arm64.dmg"><strong>macOS Apple Silicon (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-x64.dmg"><strong>macOS Intel (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Windows-x64-Setup.exe"><strong>Windows (.exe)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.deb"><strong>Linux (.deb)</strong></a> / <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.AppImage"><strong>.AppImage</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases">All releases</a> · <a href="#build-from-source"><strong>Build <code>main</code> for all 28 MCP tools &amp; 2D NMR</strong></a></sub>
+    <sub>Direct installers (<code>v1.1.0</code> · all 28 MCP tools, 1D/2D NMR, <code>.mzML</code>, DFT-GIAO DP4+ &amp; 25-Gate CASE): <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-arm64.dmg"><strong>macOS Apple Silicon (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-x64.dmg"><strong>macOS Intel (.dmg)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Windows-x64-Setup.exe"><strong>Windows (.exe)</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.deb"><strong>Linux (.deb)</strong></a> / <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.AppImage"><strong>.AppImage</strong></a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases">All releases</a></sub>
   </p>
 
   <p>
@@ -28,7 +28,7 @@
     <img src="https://img.shields.io/badge/PubChem-6%2C589%2F6%2C589%20Exact-c81e32?style=flat-square&labelColor=111318" alt="PubChem: 6,589/6,589 Exact" />
     <img src="https://img.shields.io/badge/Bruker%201D-45%2F45%20Verified-272c36?style=flat-square&labelColor=111318" alt="Bruker 1D: 45/45 Verified" />
     <img src="https://img.shields.io/badge/256K%20Drag--Phase-0.55%20ms-272c36?style=flat-square&labelColor=111318" alt="256K Drag-Phase: 0.55 ms" />
-    <img src="https://img.shields.io/badge/main-1D%2F2D%20NMR%20%2B%20Interop%20%2B%2028%20MCP-c81e32?style=flat-square&labelColor=111318" alt="main: 1D/2D NMR + Interop + 28 MCP" />
+    <img src="https://img.shields.io/badge/v1.1.0-1D%2F2D%20NMR%20%2B%20Interop%20%2B%2028%20MCP-c81e32?style=flat-square&labelColor=111318" alt="v1.1.0: 1D/2D NMR + Interop + 28 MCP" />
   </p>
 </div>
 
@@ -66,9 +66,9 @@
 | **Synthetic Stress & Solvent Referencing** | `500` extreme FIDs (`12` Fulmer solvents, `baseopt`, presat, low-SNR) | **`499 / 500` PASS** · `|ΔPH0|` p50 `0.076°` · `1H` solvent `≤ 0.00006 ppm` |
 | **Real-Time DSP & App Startup (macOS arm64)** | `64K` FFT / `256K` drag-phase / `64K` `arPLS` / Tauri v2 GUI | **`0.32 ms` FFT · `0.55 ms` drag-phase · `10.7 ms` arPLS · `224 ms` launch** |
 
-## MCP Quickstart (28 Local Tools on `main`)
+## MCP Quickstart (28 Local Tools)
 
-BondSmith bundles the stdio `bondsmith-mcp` server (also invokable via the desktop binary with `--mcp`, e.g. on Linux `.AppImage`): **28 local tools** when built from `main` (and the upcoming next release), and **16 core tools** in the prebuilt `v0.4.0` installers. All MCP file reads and exports are strictly confined to `--workspace-root <DIR>` (or `BONDSMITH_WORKSPACE_ROOT`), defaulting to `~/OSI-Vault`.
+BondSmith v1.1.0 bundles the stdio `bondsmith-mcp` server (also invokable via the desktop binary with `--mcp`, e.g. on Linux `.AppImage`) exposing **28 local deterministic tools**. All MCP file reads and exports are strictly confined to `--workspace-root <DIR>` (or `BONDSMITH_WORKSPACE_ROOT`), defaulting to `~/OSI-Vault`.
 
 ```json
 {
@@ -85,9 +85,9 @@ BondSmith bundles the stdio `bondsmith-mcp` server (also invokable via the deskt
 - **Linux:** `/usr/bin/bondsmith-mcp` (`.deb`) or `/path/to/BondSmith-Linux-x64.AppImage` with `["--mcp", "--workspace-root", "/path/to/your/lab-data"]`
 - **Environment override:** set `BONDSMITH_WORKSPACE_ROOT=/path/to/your/lab-data` instead of passing `--workspace-root`.
 
-**28 deterministic offline tools on `main` / next release (`16` core tools in prebuilt `v0.4.0`):**
-- **Core Structure, Scheme, 1D NMR & Bench (16 · in `v0.4.0` & `main`):** `analyze_molecule`, `add_molecule_to_canvas`, `build_reaction_scheme`, `style_and_annotate_scene`, `export_publication_figure` (SVG/PDF/PNG/CDX/CDXML/MOL/SDF/XYZ; plus `chemfig`/TikZ/NMReData v2.0 on `main`), `process_bruker_1d_nmr`, `check_nmr_structure_consistency`, `draft_experimental_section`, `inspect_study`, `lookup_reagent`, `validate_structure`, `resolve_name_or_cas`, `predict_nmr_shifts`, `auto_assign_nmr`, `compute_medchem_descriptors`, `calculate_stoichiometry`.
-- **2D NMR, Quantitative DSP, CASE, SI & Biopolymers (7 · new on `main` / next release):**
+**28 deterministic offline tools bundled in `v1.1.0`:**
+- **Core Structure, Scheme, 1D NMR & Bench (16):** `analyze_molecule`, `add_molecule_to_canvas`, `build_reaction_scheme`, `style_and_annotate_scene`, `export_publication_figure` (SVG/PDF/PNG/CDX/CDXML/MOL/SDF/XYZ/`chemfig`/TikZ/NMReData v2.0), `process_bruker_1d_nmr`, `check_nmr_structure_consistency`, `draft_experimental_section`, `inspect_study`, `lookup_reagent`, `validate_structure`, `resolve_name_or_cas`, `predict_nmr_shifts`, `auto_assign_nmr`, `compute_medchem_descriptors`, `calculate_stoichiometry`.
+- **2D NMR, Quantitative DSP, CASE, SI & Biopolymers (7):**
   - `process_2d_nmr`: Loads Bruker 2D (`ser`/`2rr`), Varian 2D (`fid`+`procpar`), or NMRPipe 2D (`.ft2`/`.ft1`), runs `Pipeline2D`, and picks cross-peaks with SNR and diagonal guards.
   - `rank_regioisomers_case`: Deterministically ranks up to 64 candidate regioisomers or diastereomers against HRMS, 1D ¹H/¹³C, multiplicity-edited HSQC, HMBC, and 3D NOESY/ROESY evidence with structured citations.
   - `deconvolve_nmr_region`: Fits overlapping 1D peaks into analytical pseudo-Voigt, Lorentzian, or Gaussian components via bounded Levenberg-Marquardt nonlinear least squares.
@@ -95,7 +95,7 @@ BondSmith bundles the stdio `bondsmith-mcp` server (also invokable via the deskt
   - `compute_qnmr_purity`: Computes quantitative `1H` NMR purity (`% w/w`), mmol amount, external-calibration concentration (`mmol/L`), and signal-to-signal RSD.
   - `compile_supporting_info`: Compiles multi-compound Supporting Information PDF 1.4 (`.pdf`), OOXML Experimental Section (`.docx`), or FAIR NMReData v2.0 archive (`.sdf`).
   - `build_biopolymer_helm`: Builds peptides, DNA, RNA, modified oligonucleotides (`2'-OMe`, `2'-F`, `LNA`, phosphorothioate), and HELM 1.0 biopolymers with formulas, exact/average MW, multi-charge ESI envelopes, SMILES, and 2D scenes.
-- **DFT-GIAO, 3D Forward NMR, Adductomics & 25-Gate Verification (5 · new on `main` / next release):**
+- **DFT-GIAO, 3D Forward NMR, Adductomics & 25-Gate Verification (5 · new in `v1.1.0`):**
   - `generate_dft_giao_deck`: Writes ORCA or Gaussian GIAO NMR input decks for conformer ensembles, plus xTB/CREST conformer-search decks (the quantum-chemistry program itself runs separately).
   - `analyze_dft_giao_nmr`: Parses finished ORCA/Gaussian outputs, Boltzmann-averages shieldings into scaled shifts, and scores candidate structures with DP4+.
   - `predict_nmr_3d_forward`: Predicts conformer-averaged shifts and vicinal `3J(H,H)` couplings from 3D geometry (ring current, bond anisotropy, γ-gauche, and Haasnoot-Altona Karplus terms).

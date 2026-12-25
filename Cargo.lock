@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "bondsmith-ai"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "chem-layout",
  "chem-model",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "bondsmith-memfs"
-version = "0.4.0"
+version = "1.1.0"
 
 [[package]]
 name = "bumpalo"
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "chem-clipboard"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "chem-layout"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "chem-model",
  "chem-rdkit-bridge",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "chem-model"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "bondsmith-memfs",
  "serde",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "chem-rdkit-bridge"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "libloading",
  "serde",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "chem-render"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "chem-clipboard",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-dsp"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "criterion",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "spectra-io"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "bondsmith-memfs",
@@ -2513,7 +2513,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "verify-oracle"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "chem-clipboard",
  "chem-layout",

@@ -10,16 +10,16 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-chem-clipboard = { path = "../chem-clipboard", version = "0.4.0" }
-chem-layout = { path = "../chem-layout", version = "0.4.0" }
-chem-model = { path = "../chem-model", version = "0.4.0" }
-chem-rdkit-bridge = { path = "../chem-rdkit-bridge", version = "0.4.0" }
-chem-render = { path = "../chem-render", version = "0.4.0" }
-nmr-dsp = { path = "../nmr-dsp", version = "0.4.0" }
+chem-clipboard = { path = "../chem-clipboard", version = "1.1.0" }
+chem-layout = { path = "../chem-layout", version = "1.1.0" }
+chem-model = { path = "../chem-model", version = "1.1.0" }
+chem-rdkit-bridge = { path = "../chem-rdkit-bridge", version = "1.1.0" }
+chem-render = { path = "../chem-render", version = "1.1.0" }
+nmr-dsp = { path = "../nmr-dsp", version = "1.1.0" }
 num-complex = { version = "0.4", features = ["serde"] }
 serde = { workspace = true }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
-spectra-io = { path = "../spectra-io", version = "0.4.0" }
+spectra-io = { path = "../spectra-io", version = "1.1.0" }
 thiserror = { workspace = true }
 
 [lints]

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.4.0)'
+        description: 'Release tag name (e.g. v1.1.0)'
         required: false
         default: ''
 
@@ -584,6 +584,8 @@ jobs:
           - **Multi-Vendor 1D & 2D NMR + `.mzML` LC-MS/HRMS:** Zero vendor DLLs for Bruker 1D/2D (`fid`/`ser`/`1r`/`2rr`, `DTYPA 0/1/2`, `DSPFVS 10-13`, `baseopt`), Varian / Agilent 1D/2D (`fid` + `procpar`), JEOL `.jdf`, Magritek Spinsolve, NMRPipe 2D (`.ft2`/`.ft1`), JCAMP-DX (`.jdx`/`.dx`), `.csv`/`.tsv`, and HUPO-PSI `.mzML` LC-MS/HRMS. Includes 120fps 2D contour viewports (`HSQC`/`HMBC`/`COSY`/`NOESY`/`ROESY`/`TOCSY`/`DOSY`), 1D Overlay & Vertical Stacking, pseudo-2D (`T1`/`T2`/`DOSY`/kinetics), heteronuclear NMR (`19F`/`31P`/`11B`/`15N`/`29Si`), Voigt/Lorentzian/Gaussian line-shape deconvolution, Fulmer (2010) trace impurities (22 contaminants x 10 solvents), and internal/external-standard qNMR purity.
           - **Offline ¹H/¹³C Shift Prediction, Hungarian Auto-Assign & CASE Regioisomer Referee:** Deterministic offline ¹H and ¹³C shift prediction paired with exact `O(N³)` Hungarian optimal multiplet-to-atom assignment, bidirectional canvas/spectrum highlighting, multimodal offline CASE regioisomer/diastereomer ranking (HRMS + 1D + HSQC + HMBC + 3D NOESY), journal experimental drafting (`ACS`/`Nature`/`RSC`), and lossless `.chemz` persistence.
           - **Med-Chem Scorecard, Isotope Simulator, Live Stoichiometry & 5 Publisher Styles:** Real-time Lipinski/Veber/QED/TPSA/LogP/pKₐ scorecard, high-res ESI adduct isotope pattern simulator, live reaction stoichiometry table (Markdown/CSV/TSV copy), event-driven 3D conformer ensemble viewer (Ball-and-Stick / Stick / Space-Fill + geometry measurement + `.xyz` export), unsaved-changes close protection, and 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
+          - **DFT-GIAO Boltzmann NMR & DP4+, 3D Forward NMR, LC-HRMS/MS Adductomics & 25-Gate RDKit CASE:** Export ORCA 6 / Gaussian 16 GIAO NMR decks and xTB/CREST conformer inputs, parse outputs into Boltzmann-averaged CHESHIRE-scaled shifts and Grimblat/Sarotti DP4+ stereochemical probabilities; predict conformer-averaged 3D shifts and Haasnoot-Altona Karplus `³J` couplings; build covalent DNA/RNA/protein/GSH adduct panels and screen `.mzML` MS1/MS2 runs with tiered confidence; and audit up to 64 CASE candidates across 25 deterministic RDKit structure/spectral gates (`G01`–`G25`) with closed-loop repair directives.
+          - **Standalone Browser WASM Web App (`/BondSmith/app/`):** Run the core Rust chemical drawing, template/HELM/Name-to-Structure, and 1D NMR engine directly in the browser with zero install alongside the native desktop installers.
           - **Streaming Multimodal BYO AI + 28 Local `bondsmith-mcp` Tools:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 28 deterministic local chemistry, 1D/2D NMR, deconvolution, impurity, qNMR, CASE, SI, HELM, DFT-GIAO, 3D forward NMR, adductomics, and 25-gate verification tools, a hardened Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), and SHA-256 verified installers & updates.
           EOF
 

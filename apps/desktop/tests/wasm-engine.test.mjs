@@ -579,7 +579,7 @@ test("every command the client sends exists in the engine or belongs to the nati
 test("AI, MCP and updates stay native", async () => {
   await assert.rejects(client.aiDetectProviders(), /desktop app/);
   await assert.rejects(client.mcpGetHubInfo(), /Desktop only/);
-  assert.equal((await client.appCheckUpdate("0.4.0")).status, "offline_or_private");
+  assert.equal((await client.appCheckUpdate("1.1.0")).status, "offline_or_private");
   assert.deepEqual(await client.aiListModels(), []);
 });
 

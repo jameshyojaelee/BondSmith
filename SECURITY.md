@@ -6,8 +6,8 @@ Security fixes are provided for the latest minor release line of BondSmith.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.4.x` (latest) | Yes |
-| `< 0.4.0` | No |
+| `1.1.x` (latest) | Yes |
+| `< 1.1.0` | No |
 
 ## Reporting a Vulnerability
 

@@ -18,7 +18,7 @@ uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-bondsmith-memfs = { path = "../bondsmith-memfs", version = "0.4.0" }
+bondsmith-memfs = { path = "../bondsmith-memfs", version = "1.1.0" }
 
 [lints]
 workspace = true

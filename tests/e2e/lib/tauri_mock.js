@@ -1402,7 +1402,7 @@
 
   const handlers = {
     get_runtime_status: () => ({
-      app_name: 'BondSmith', version: '0.4.0-e2e', promotion_status: 'native_mac_os26_plus', low_power_mode: false, rdkit_ready: true,
+      app_name: 'BondSmith', version: '1.1.0-e2e', promotion_status: 'native_mac_os26_plus', low_power_mode: false, rdkit_ready: true,
       linux_guard: { platform: 'macos', effective_mode: 'auto', crash_sentinel_stepped_down: false, notice: null },
     }),
     list_dev_bmrb_fixtures: () => [
@@ -1694,8 +1694,8 @@
       return { enabled: mock.liveBridgeEnabled, port: mock.liveBridgePort };
     },
     app_check_update: () => ({
-      current_version: '0.4.0',
-      latest_version: '0.4.0',
+      current_version: '1.1.0',
+      latest_version: '1.1.0',
       update_available: false,
       release_url: 'https://github.com/jameshyojaelee/BondSmith/releases',
       download_url: null,
@@ -2635,7 +2635,7 @@
       const fmt = String(a.format || 'smiles');
       let text = c.smiles || 'CC(=O)Oc1ccccc1C(=O)O';
       if (fmt === 'mol_v2000') {
-        text = `${c.label}\n  BondSmith 0.4.0\n\n  3  2  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    1.4000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    2.1000    1.2124    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n  1  2  1  0  0  0  0\n  2  3  2  0  0  0  0\nM  END\n`;
+        text = `${c.label}\n  BondSmith 1.1.0\n\n  3  2  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    1.4000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    2.1000    1.2124    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n  1  2  1  0  0  0  0\n  2  3  2  0  0  0  0\nM  END\n`;
       } else if (fmt === 'cdxml') {
         text = `<?xml version="1.0" encoding="UTF-8"?>\n<CDXML CreationProgram="BondSmith"><page><fragment id="1"><n id="2" p="0 0" Element="6"/></fragment></page></CDXML>`;
       }

@@ -326,7 +326,7 @@ const SAMPLE_STRUCTURES: readonly SampleStructure[] = [
   { label: "Naphthalene", smiles: "c1ccc2ccccc2c1" },
 ];
 
-const APP_VERSION_FALLBACK = "0.4.0";
+const APP_VERSION_FALLBACK = "1.1.0";
 
 const INITIAL_PROPERTIES: CompoundPropertiesDto = {
   compound_id: "cmpd_001",
