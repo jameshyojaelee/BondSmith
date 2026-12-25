@@ -61,6 +61,78 @@ export interface SpectraImpurityMarker {
   readonly confidence: number;
 }
 
+export interface IntegralBiasParams {
+  readonly bias: number;
+  readonly slope: number;
+}
+
+export interface ZoomInsetBox {
+  readonly id: string;
+  readonly ppmHigh: number;
+  readonly ppmLow: number;
+  /** Normalized `[0, 1]` placement inside the main experimental plot box. */
+  readonly xNorm: number;
+  readonly yNorm: number;
+  readonly wNorm: number;
+  readonly hNorm: number;
+  readonly title?: string;
+  readonly yGain?: number;
+}
+
+export type ChromatogramDetectorKind =
+  | "UV-DAD"
+  | "ELSD"
+  | "CAD"
+  | "TIC"
+  | "EIC"
+  | "Chiral-HPLC"
+  | "Chiral-SFC";
+
+export interface ChromatogramPeakAnnotation {
+  readonly rtMin: number;
+  readonly rtStartMin?: number;
+  readonly rtEndMin?: number;
+  readonly areaPct?: number;
+  readonly label?: string;
+  readonly enantiomer?: 1 | 2;
+}
+
+export interface ChromatogramChannelTrace {
+  readonly id: string;
+  readonly label: string;
+  readonly detector: ChromatogramDetectorKind;
+  readonly wavelengthNm?: number;
+  readonly color?: string;
+  readonly rtMin: readonly number[];
+  readonly intensities: readonly number[];
+  readonly peaks?: readonly ChromatogramPeakAnnotation[];
+  readonly visible?: boolean;
+}
+
+export interface ChiralEeSummary {
+  readonly eePct: number;
+  readonly erText: string;
+  readonly majorEnantiomer: 1 | 2;
+  readonly e1RtMin: number;
+  readonly e2RtMin: number;
+  readonly e1Pct: number;
+  readonly e2Pct: number;
+  readonly resolutionRs?: number | null;
+  readonly columnName?: string;
+  readonly mobilePhase?: string;
+}
+
+export interface ChromatogramOverlayView {
+  readonly mode: "standard" | "chiral_mirror";
+  readonly title?: string;
+  readonly xUnit?: string;
+  readonly rtStartMin?: number;
+  readonly rtEndMin?: number;
+  readonly traces: readonly ChromatogramChannelTrace[];
+  readonly racemateTrace?: ChromatogramChannelTrace | null;
+  readonly chiralEe?: ChiralEeSummary | null;
+}
+
 export interface SpectraState {
   readonly ppmLeft: number;
   readonly ppmRight: number;
@@ -163,6 +235,19 @@ export interface SpectraCanvasProps {
   readonly deconvOverlay?: SpectraDeconvOverlay;
   /** Optional Fulmer trace impurity markers rendered as muted non-overlapping pills. */
   readonly impurityMarkers?: readonly SpectraImpurityMarker[];
+  /** Optional callback when an integral region's left/right bounds are dragged on canvas. */
+  readonly onUpdateIntegralBounds?: (multipletId: string, ppmHigh: number, ppmLow: number) => void;
+  /** Optional callback when an integral region's bias/slope tilt is adjusted on canvas. */
+  readonly onUpdateIntegralBias?: (multipletId: string, bias: number, slope: number) => void;
+  /** Optional controlled per-multiplet integral bias/slope map. */
+  readonly integralBiases?: Readonly<Record<string, IntegralBiasParams>>;
+  /** Optional WYSIWYG zoom inset boxes (created via Alt+drag or supplied by host). */
+  readonly extraInsets?: readonly ZoomInsetBox[];
+  readonly onAddZoomInset?: (inset: ZoomInsetBox) => void;
+  readonly onUpdateZoomInset?: (inset: ZoomInsetBox) => void;
+  readonly onRemoveZoomInset?: (id: string) => void;
+  /** Optional 1D Chromatography (UV-DAD / ELSD) or Chiral HPLC/SFC %ee mirror overlay. */
+  readonly chromatogramOverlay?: ChromatogramOverlayView | null;
 }
 
 const PAD_LEFT = 18;
@@ -216,6 +301,35 @@ interface IntegralBadgeBox {
   readonly w: number;
   readonly h: number;
   readonly currentH: number;
+}
+
+interface IntegralRegionHit {
+  readonly id: string;
+  readonly label: string;
+  readonly ppmHigh: number;
+  readonly ppmLow: number;
+  readonly xMin: number;
+  readonly xMax: number;
+  readonly bracketY: number;
+  readonly stepBaseY: number;
+  readonly stepH: number;
+  readonly topHandleX: number;
+  readonly topHandleY: number;
+  readonly bias: number;
+  readonly slope: number;
+}
+
+interface ZoomInsetHit {
+  readonly inset: ZoomInsetBox;
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly headerH: number;
+  readonly closeX: number;
+  readonly closeY: number;
+  readonly closeSize: number;
+  readonly resizeSize: number;
 }
 
 interface PredictedStickHit {
@@ -326,6 +440,119 @@ function sampleEnvelopeLocalPeakValue(
     if (Number.isFinite(vMax) && vMax > best) best = vMax;
   }
   return best;
+}
+
+interface CumulativeIntegralSample {
+  readonly ppm: number;
+  readonly frac: number;
+}
+
+/**
+ * Computes the true numerical cumulative integral curve directly from actual spectral samples
+ * inside `[ppmLow, ppmHigh]` with linear chord + interactive bias/slope baseline subtraction:
+ * `I_cum(k) = sum_{j<=k} (y[j] - (b0 + b1 * x[j]))`.
+ */
+function computeTrueCumulativeIntegral(
+  env: DecodedNmrEnvelope | null,
+  ppmHigh: number,
+  ppmLow: number,
+  bias = 0,
+  slope = 0,
+): readonly CumulativeIntegralSample[] {
+  if (!env || env.numBins < 2) return [];
+  const span = env.ppmLeft - env.ppmRight;
+  if (Math.abs(span) < 1e-7) return [];
+  const hi = Math.max(ppmHigh, ppmLow);
+  const lo = Math.min(ppmHigh, ppmLow);
+  const n = env.numBins;
+
+  const fracStart = Math.max(0, Math.min(1, (env.ppmLeft - hi) / span));
+  const fracEnd = Math.max(0, Math.min(1, (env.ppmLeft - lo) / span));
+  const iStart = Math.max(0, Math.min(n - 1, Math.floor(Math.min(fracStart, fracEnd) * (n - 1))));
+  const iEnd = Math.max(0, Math.min(n - 1, Math.ceil(Math.max(fracStart, fracEnd) * (n - 1))));
+  const count = iEnd - iStart + 1;
+  if (count < 2) return [];
+
+  const bins = env.minMaxBins;
+  const ys = new Float64Array(count);
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let k = 0; k < count; k++) {
+    const idx = iStart + k;
+    const vMin = bins[idx * 2] ?? 0;
+    const vMax = bins[idx * 2 + 1] ?? 0;
+    const mid = Number.isFinite(vMin) && Number.isFinite(vMax) ? 0.5 * (vMin + vMax) : 0;
+    ys[k] = mid;
+    if (mid < minY) minY = mid;
+    if (mid > maxY) maxY = mid;
+  }
+
+  // Median of up to 3 endpoint samples stabilizes the linear chord against single-bin noise.
+  const medianAt = (center: number): number => {
+    const loIdx = Math.max(0, center - 1);
+    const hiIdx = Math.min(count - 1, center + 1);
+    const vals: number[] = [];
+    for (let j = loIdx; j <= hiIdx; j++) vals.push(ys[j]!);
+    vals.sort((a, b) => a - b);
+    return vals[vals.length >> 1] ?? 0;
+  };
+  const yLeft = medianAt(0);
+  const yRight = medianAt(count - 1);
+  const regionSpanY = Math.max(
+    1e-9,
+    maxY - minY,
+    0.05 * Math.max(Math.abs(env.yMax), Math.abs(env.yMin)),
+  );
+
+  const chordCum = new Float64Array(count);
+  const adjCum = new Float64Array(count);
+  const b0Chord = yLeft;
+  const b1Chord = yRight - yLeft;
+  const b0Adj = yLeft + bias * regionSpanY * 0.25;
+  const b1Adj = b1Chord + slope * regionSpanY * 0.5;
+
+  let prevChord = ys[0]! - b0Chord;
+  let prevAdj = ys[0]! - b0Adj;
+  let chordAcc = 0;
+  let adjAcc = 0;
+  let maxAbsChord = 0;
+  const invDenomCount = 1 / Math.max(1, count - 1);
+
+  for (let k = 1; k < count; k++) {
+    const u = k * invDenomCount;
+    const curChord = ys[k]! - (b0Chord + b1Chord * u);
+    const curAdj = ys[k]! - (b0Adj + b1Adj * u);
+    chordAcc += 0.5 * (prevChord + curChord);
+    adjAcc += 0.5 * (prevAdj + curAdj);
+    chordCum[k] = chordAcc;
+    adjCum[k] = adjAcc;
+    const absC = Math.abs(chordAcc);
+    if (absC > maxAbsChord) maxAbsChord = absC;
+    prevChord = curChord;
+    prevAdj = curAdj;
+  }
+
+  const endChord = chordCum[count - 1] ?? 0;
+  const normDenom = Math.max(1e-9, Math.abs(endChord), maxAbsChord);
+  const sign = endChord < -1e-9 ? -1 : 1;
+
+  const stride = Math.max(1, Math.floor(count / 96));
+  const out: CumulativeIntegralSample[] = [];
+  for (let k = 0; k < count; k += stride) {
+    const idx = iStart + k;
+    const ppm = env.ppmLeft - (idx / Math.max(1, n - 1)) * span;
+    const rawFrac = (sign * adjCum[k]!) / normDenom;
+    const frac = Math.max(-0.35, Math.min(1.45, Number.isFinite(rawFrac) ? rawFrac : 0));
+    out.push({ ppm, frac });
+  }
+  if ((count - 1) % stride !== 0) {
+    const idx = iEnd;
+    const ppm = env.ppmLeft - (idx / Math.max(1, n - 1)) * span;
+    const rawFrac = (sign * adjCum[count - 1]!) / normDenom;
+    const frac = Math.max(-0.35, Math.min(1.45, Number.isFinite(rawFrac) ? rawFrac : 0));
+    out.push({ ppm, frac });
+  }
+  return out;
 }
 
 function snapToLocalExtremum(
@@ -660,6 +887,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onBaselineKnotsChange,
   deconvOverlay,
   impurityMarkers,
+  onUpdateIntegralBounds,
+  onUpdateIntegralBias,
+  integralBiases,
+  extraInsets,
+  onAddZoomInset,
+  onUpdateZoomInset,
+  onRemoveZoomInset,
+  chromatogramOverlay = null,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -678,6 +913,42 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const layer0CanvasRef = useRef<HTMLCanvasElement | null>(null);
   const layer0DirtyRef = useRef<boolean>(true);
   const integralBoxesRef = useRef<IntegralBadgeBox[]>([]);
+  const integralRegionsRef = useRef<IntegralRegionHit[]>([]);
+  const zoomInsetHitsRef = useRef<ZoomInsetHit[]>([]);
+  const localInsetsRef = useRef<ZoomInsetBox[]>([]);
+  const localIntegralBoundsRef = useRef<Map<string, { ppmHigh: number; ppmLow: number }>>(new Map());
+  const localIntegralBiasesRef = useRef<Map<string, IntegralBiasParams>>(new Map());
+  const hoveredIntegralHandleRef = useRef<{ id: string; part: "left" | "right" | "bias" } | null>(null);
+  const hoveredInsetActionRef = useRef<{ id: string; part: "move" | "resize" | "close" } | null>(null);
+  const integralHandleDragRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    id: string;
+    part: "left" | "right" | "bias";
+    mode: "bounds" | "bias";
+    startClientX: number;
+    startClientY: number;
+    origHigh: number;
+    origLow: number;
+    origBias: number;
+    origSlope: number;
+    curHigh: number;
+    curLow: number;
+    curBias: number;
+    curSlope: number;
+    moved: boolean;
+  } | null>(null);
+  const insetDragRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    id: string;
+    part: "move" | "resize";
+    startClientX: number;
+    startClientY: number;
+    origInset: ZoomInsetBox;
+    curInset: ZoomInsetBox;
+    moved: boolean;
+  } | null>(null);
   const peakMarkerHitsRef = useRef<PeakMarkerHit[]>([]);
   const impurityPillHitsRef = useRef<ImpurityPillHit[]>([]);
   const predictedStickHitsRef = useRef<PredictedStickHit[]>([]);
@@ -747,6 +1018,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   deconvOverlayRef.current = deconvOverlay;
   const impurityMarkersRef = useRef<readonly SpectraImpurityMarker[] | undefined>(impurityMarkers);
   impurityMarkersRef.current = impurityMarkers;
+  const integralBiasesRef = useRef<Readonly<Record<string, IntegralBiasParams>> | undefined>(integralBiases);
+  integralBiasesRef.current = integralBiases;
+  const extraInsetsRef = useRef<readonly ZoomInsetBox[] | undefined>(extraInsets);
+  extraInsetsRef.current = extraInsets;
+  const chromatogramOverlayRef = useRef<ChromatogramOverlayView | null>(chromatogramOverlay);
+  chromatogramOverlayRef.current = chromatogramOverlay;
 
   const envelopeRef = useRef<DecodedNmrEnvelope | null>(null);
   const cursorPxRef = useRef<{ x: number; y: number } | null>(null);
@@ -775,7 +1052,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     pointerType: string;
     startX: number;
     currentX: number;
-    mode: "zoom" | "integrate";
+    mode: "zoom" | "integrate" | "inset";
   } | null>(null);
   const panDragRef = useRef<{
     pointerId: number;
@@ -828,6 +1105,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onAddManualPeak,
     onDeleteManualPeak,
     onBaselineKnotsChange,
+    onUpdateIntegralBounds,
+    onUpdateIntegralBias,
+    onAddZoomInset,
+    onUpdateZoomInset,
+    onRemoveZoomInset,
   });
   callbacksRef.current = {
     onUpdateState,
@@ -848,6 +1130,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onAddManualPeak,
     onDeleteManualPeak,
     onBaselineKnotsChange,
+    onUpdateIntegralBounds,
+    onUpdateIntegralBias,
+    onAddZoomInset,
+    onUpdateZoomInset,
+    onRemoveZoomInset,
   };
 
   const requestBinaryFrame = useRef<() => void>(() => {});
@@ -975,7 +1262,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     predictedShifts,
     deconvOverlay,
     impurityMarkers,
+    integralBiases,
+    chromatogramOverlay,
   ]);
+
+  // Clear stale local integral overrides once host `multiplets` prop updates
+  useEffect(() => {
+    localIntegralBoundsRef.current.clear();
+  }, [multiplets]);
 
   // Layer-1-only overlays & interactive modes redraw without re-rasterizing Layer 0.
   useEffect(() => {
@@ -987,6 +1281,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     baselineKnotsPpm,
     baselineSplineMode,
     state.pivotPpm,
+    extraInsets,
   ]);
 
   useEffect(() => {
@@ -1406,6 +1701,348 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       ctx.fillStyle = isPrint ? "#FFFFFF" : pal.paper;
       ctx.fillRect(0, 0, cssW, cssH);
 
+      // Optional 1D Chromatography (UV-DAD 214/254 nm, ELSD) or Chiral HPLC/SFC %ee Mirror Overlay
+      const chroma = chromatogramOverlayRef.current;
+      const visibleChromaTraces = chroma
+        ? chroma.traces.filter(
+            (t) =>
+              t.visible !== false &&
+              t.rtMin.length >= 2 &&
+              t.intensities.length >= 2,
+          )
+        : [];
+      if (chroma && visibleChromaTraces.length > 0) {
+        integralBoxesRef.current = [];
+        integralRegionsRef.current = [];
+        peakMarkerHitsRef.current = [];
+        impurityPillHitsRef.current = [];
+        predictedStickHitsRef.current = [];
+
+        const isMirror = chroma.mode === "chiral_mirror";
+        const racemate =
+          isMirror &&
+          chroma.racemateTrace &&
+          chroma.racemateTrace.rtMin.length >= 2 &&
+          chroma.racemateTrace.intensities.length >= 2
+            ? chroma.racemateTrace
+            : null;
+        const allChroma = racemate ? [...visibleChromaTraces, racemate] : visibleChromaTraces;
+
+        let minRt = chroma.rtStartMin ?? Infinity;
+        let maxRt = chroma.rtEndMin ?? -Infinity;
+        if (!Number.isFinite(minRt) || !Number.isFinite(maxRt) || maxRt <= minRt) {
+          minRt = Infinity;
+          maxRt = -Infinity;
+          for (const tr of allChroma) {
+            const len = Math.min(tr.rtMin.length, tr.intensities.length);
+            for (let i = 0; i < len; i++) {
+              const t = tr.rtMin[i]!;
+              if (!Number.isFinite(t)) continue;
+              if (t < minRt) minRt = t;
+              if (t > maxRt) maxRt = t;
+            }
+          }
+          if (!Number.isFinite(minRt) || !Number.isFinite(maxRt) || maxRt <= minRt) {
+            minRt = 0;
+            maxRt = 20;
+          }
+        }
+        const rtSpan = Math.max(1e-4, maxRt - minRt);
+        const rtToX = (rt: number): number => PAD_LEFT + ((rt - minRt) / rtSpan) * plotW;
+
+        const rawRtStep = rtSpan / Math.max(4, Math.floor(plotW / 90));
+        const rtMag = 10 ** Math.floor(Math.log10(rawRtStep));
+        const rtNorm = rawRtStep / rtMag;
+        const niceRtStep =
+          rtNorm < 1.5 ? rtMag : rtNorm < 3.5 ? 2 * rtMag : rtNorm < 7.5 ? 5 * rtMag : 10 * rtMag;
+        const firstRtTick = Math.ceil(minRt / niceRtStep) * niceRtStep;
+        const rtDec = niceRtStep < 0.1 ? 2 : niceRtStep < 1 ? 1 : 0;
+
+        ctx.font = '500 10.5px "JetBrains Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (let tick = firstRtTick; tick <= maxRt + 1e-6; tick += niceRtStep) {
+          const x = rtToX(tick);
+          if (x < PAD_LEFT - 1 || x > cssW - PAD_RIGHT + 1) continue;
+          if (!isPrint) {
+            ctx.strokeStyle = pal.grid;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x, padTop);
+            ctx.lineTo(x, axisY);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, axisY);
+          ctx.lineTo(x, axisY + 5);
+          ctx.stroke();
+          ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
+          ctx.fillText(tick.toFixed(rtDec), x, axisY + 8);
+        }
+
+        ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(PAD_LEFT, axisY);
+        ctx.lineTo(cssW - PAD_RIGHT, axisY);
+        ctx.stroke();
+        ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
+        ctx.textAlign = "right";
+        ctx.fillText(`t_R (${chroma.xUnit ?? "min"})`, cssW - PAD_RIGHT, axisY + 22);
+
+        const useDarkChroma = !isPrint && resolvedTheme === "dark";
+        const paletteChroma = useDarkChroma ? OKABE_ITO_DECONV_DARK : OKABE_ITO_DECONV_LIGHT;
+        const baseChromaY = isMirror ? padTop + expPlotH * 0.52 : padTop + expPlotH * 0.88;
+        const upperH = isMirror ? expPlotH * 0.40 * Math.min(2.2, Math.max(0.4, s.yScale)) : expPlotH * 0.74 * Math.min(2.2, Math.max(0.4, s.yScale));
+        const lowerH = expPlotH * 0.38 * Math.min(2.2, Math.max(0.4, s.yScale));
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(PAD_LEFT, padTop, plotW, expPlotH);
+        ctx.clip();
+
+        if (isMirror) {
+          ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(PAD_LEFT, baseChromaY);
+          ctx.lineTo(cssW - PAD_RIGHT, baseChromaY);
+          ctx.stroke();
+
+          if (chroma.chiralEe) {
+            const ee = chroma.chiralEe;
+            ctx.save();
+            ctx.strokeStyle = useDarkChroma ? "rgba(148, 163, 184, 0.42)" : "rgba(71, 85, 105, 0.35)";
+            ctx.setLineDash([3, 3]);
+            ctx.lineWidth = 1;
+            for (const ert of [ee.e1RtMin, ee.e2RtMin]) {
+              const ex = rtToX(ert);
+              if (ex >= PAD_LEFT && ex <= cssW - PAD_RIGHT) {
+                ctx.beginPath();
+                ctx.moveTo(ex, padTop + 8);
+                ctx.lineTo(ex, expPlotBottom - 6);
+                ctx.stroke();
+              }
+            }
+            ctx.restore();
+          }
+        }
+
+        const drawChromaTrace = (
+          tr: ChromatogramChannelTrace,
+          color: string,
+          direction: 1 | -1,
+          ampH: number,
+          fillAlpha: number,
+        ): void => {
+          const len = Math.min(tr.rtMin.length, tr.intensities.length);
+          if (len < 2) return;
+          let maxAbs = 0;
+          for (let i = 0; i < len; i++) {
+            const v = tr.intensities[i]!;
+            if (Number.isFinite(v) && Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
+          }
+          if (!(maxAbs > 0)) return;
+          const yScalePx = ampH / maxAbs;
+
+          if (fillAlpha > 0) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(rtToX(tr.rtMin[0]!), baseChromaY);
+            for (let i = 0; i < len; i++) {
+              const rt = tr.rtMin[i]!;
+              const v = tr.intensities[i]!;
+              if (!Number.isFinite(rt) || !Number.isFinite(v)) continue;
+              ctx.lineTo(rtToX(rt), baseChromaY - direction * v * yScalePx);
+            }
+            ctx.lineTo(rtToX(tr.rtMin[len - 1]!), baseChromaY);
+            ctx.closePath();
+            ctx.fillStyle = color;
+            ctx.globalAlpha = fillAlpha;
+            ctx.fill();
+            ctx.restore();
+          }
+
+          ctx.save();
+          ctx.strokeStyle = isPrint ? "#000000" : color;
+          ctx.lineWidth = isPrint ? 1.0 : 1.45;
+          ctx.lineJoin = "round";
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < len; i++) {
+            const rt = tr.rtMin[i]!;
+            const v = tr.intensities[i]!;
+            if (!Number.isFinite(rt) || !Number.isFinite(v)) {
+              started = false;
+              continue;
+            }
+            const x = rtToX(rt);
+            const y = baseChromaY - direction * v * yScalePx;
+            if (!started) {
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+          }
+          ctx.stroke();
+          ctx.restore();
+
+          // Peak apex ticks & area% annotations
+          if (tr.peaks && tr.peaks.length > 0) {
+            ctx.save();
+            ctx.font = '600 9.2px "JetBrains Mono", monospace';
+            ctx.textAlign = "center";
+            ctx.textBaseline = direction === 1 ? "bottom" : "top";
+            for (const pk of tr.peaks) {
+              if (!Number.isFinite(pk.rtMin)) continue;
+              const px = rtToX(pk.rtMin);
+              if (px < PAD_LEFT + 4 || px > cssW - PAD_RIGHT - 4) continue;
+              // Sample nearest intensity for apex height
+              let apexVal = 0;
+              let bestDt = Infinity;
+              for (let i = 0; i < len; i++) {
+                const dt = Math.abs(tr.rtMin[i]! - pk.rtMin);
+                if (dt < bestDt) {
+                  bestDt = dt;
+                  apexVal = tr.intensities[i] ?? 0;
+                }
+              }
+              const py = baseChromaY - direction * apexVal * yScalePx;
+              const lbl =
+                pk.label ??
+                (pk.enantiomer
+                  ? `E${pk.enantiomer} ${pk.rtMin.toFixed(2)}m${pk.areaPct !== undefined ? ` (${pk.areaPct.toFixed(1)}%)` : ""}`
+                  : `${pk.rtMin.toFixed(2)}m${pk.areaPct !== undefined ? ` · ${pk.areaPct.toFixed(1)}%` : ""}`);
+              ctx.fillStyle = isPrint ? "#000000" : color;
+              const labelY =
+                direction === 1
+                  ? Math.max(padTop + 14, py - 5)
+                  : Math.min(expPlotBottom - 14, py + 5);
+              ctx.fillText(lbl, px, labelY);
+            }
+            ctx.restore();
+          }
+        };
+
+        for (let idx = 0; idx < visibleChromaTraces.length; idx++) {
+          const tr = visibleChromaTraces[idx]!;
+          const col = resolveOverlayColor(
+            tr.color ?? paletteChroma[idx % paletteChroma.length]!,
+            useDarkChroma,
+          );
+          drawChromaTrace(tr, col, 1, upperH, isMirror ? 0.14 : 0.08);
+        }
+
+        if (racemate) {
+          const racCol = resolveOverlayColor(
+            racemate.color ?? (useDarkChroma ? "#f87171" : "#b91c1c"),
+            useDarkChroma,
+          );
+          drawChromaTrace(racemate, racCol, -1, lowerH, 0.12);
+          ctx.save();
+          ctx.fillStyle = racCol;
+          ctx.font = '600 9px "JetBrains Mono", monospace';
+          ctx.textAlign = "left";
+          ctx.textBaseline = "bottom";
+          ctx.fillText(`▾ Racemate (${racemate.label})`, PAD_LEFT + 6, expPlotBottom - 4);
+          ctx.restore();
+        }
+
+        ctx.restore();
+
+        // Top-right Chiral %ee summary card OR UV-DAD/ELSD channel legend
+        if (isMirror && chroma.chiralEe) {
+          const ee = chroma.chiralEe;
+          const line1 = `${ee.eePct.toFixed(1)}% ee · er ${ee.erText}`;
+          const line2Parts = [`E1 ${ee.e1Pct.toFixed(1)}% (${ee.e1RtMin.toFixed(2)}m)`, `E2 ${ee.e2Pct.toFixed(1)}% (${ee.e2RtMin.toFixed(2)}m)`];
+          if (ee.resolutionRs != null && Number.isFinite(ee.resolutionRs)) {
+            line2Parts.push(`Rs ${ee.resolutionRs.toFixed(2)}`);
+          }
+          const line2 = line2Parts.join(" · ");
+          const line3 = [ee.columnName, ee.mobilePhase].filter(Boolean).join(" · ");
+          const lines = line3 ? [line1, line2, line3] : [line1, line2];
+          const maxLen = Math.max(...lines.map((l) => l.length));
+          const cardW = Math.min(Math.floor(plotW * 0.56), Math.max(154, Math.ceil(maxLen * 5.8 + 20)));
+          const cardH = 12 + lines.length * 14;
+          const cardX = cssW - PAD_RIGHT - cardW - 6;
+          const cardY = padTop + 6;
+          ctx.save();
+          traceRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 6);
+          ctx.fillStyle = isPrint
+            ? "rgba(255,255,255,0.96)"
+            : useDarkChroma
+              ? "rgba(16, 18, 24, 0.88)"
+              : "rgba(255, 255, 255, 0.92)";
+          ctx.fill();
+          ctx.strokeStyle = isPrint ? "#000000" : pal.selection;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.font = '700 10.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = isPrint ? "#000000" : pal.selection;
+          ctx.fillText(line1, cardX + 9, cardY + 13);
+          ctx.font = '500 9px "JetBrains Mono", monospace';
+          ctx.fillStyle = isPrint ? "#111111" : pal.ink;
+          ctx.fillText(line2, cardX + 9, cardY + 27);
+          if (line3) {
+            ctx.fillStyle = isPrint ? "#444444" : pal.axisLabel;
+            ctx.fillText(truncateLabel(line3, 44), cardX + 9, cardY + 41);
+          }
+          ctx.restore();
+        } else {
+          const entries = visibleChromaTraces.map((tr, i) => ({
+            label:
+              tr.wavelengthNm != null
+                ? `${tr.detector} ${tr.wavelengthNm} nm`
+                : `${tr.detector} · ${truncateLabel(tr.label, 16)}`,
+            color: resolveOverlayColor(
+              tr.color ?? paletteChroma[i % paletteChroma.length]!,
+              useDarkChroma,
+            ),
+          }));
+          const rowH = 14;
+          const maxLen = Math.max(10, ...entries.map((e) => e.label.length));
+          const cardW = Math.min(Math.floor(plotW * 0.44), Math.ceil(maxLen * 5.8 + 26));
+          const cardH = 10 + entries.length * rowH;
+          const cardX = cssW - PAD_RIGHT - cardW - 6;
+          const cardY = padTop + 6;
+          ctx.save();
+          traceRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 5);
+          ctx.fillStyle = isPrint
+            ? "rgba(255,255,255,0.94)"
+            : useDarkChroma
+              ? "rgba(16, 18, 24, 0.86)"
+              : "rgba(255, 255, 255, 0.90)";
+          ctx.fill();
+          ctx.strokeStyle = isPrint
+            ? "rgba(0,0,0,0.2)"
+            : useDarkChroma
+              ? "rgba(236,238,242,0.16)"
+              : "rgba(17,18,20,0.14)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          entries.forEach((ent, idx) => {
+            const ry = cardY + 5 + idx * rowH + rowH * 0.5;
+            ctx.fillStyle = ent.color;
+            ctx.fillRect(cardX + 7, ry - 1.5, 9, 3);
+            ctx.fillStyle = isPrint ? "#111111" : pal.ink;
+            ctx.fillText(ent.label, cardX + 20, ry);
+          });
+          ctx.restore();
+        }
+
+        ctx.restore();
+        layer0DirtyRef.current = false;
+        return;
+      }
+
       const ppmL = env?.ppmLeft ?? s.ppmLeft;
       const ppmR = env?.ppmRight ?? s.ppmRight;
       const span = Math.max(MIN_BOX_ZOOM_SPAN_PPM, ppmL - ppmR);
@@ -1455,9 +2092,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       ctx.textAlign = "right";
       ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, axisY + 22);
 
-      // Draw multiplet bands, peak ticks, brackets & integral step curves with greedy horizontal de-overlapping
+      // Draw multiplet bands, peak ticks, brackets & true numerical cumulative integral curves
       const isProton = isProtonSpectrum(s.nucleus);
       const boxes: IntegralBadgeBox[] = [];
+      const regionHits: IntegralRegionHit[] = [];
       const peakHits: PeakMarkerHit[] = [];
       if (mults.length > 0 && !isPrint) {
         const armedId = armedMultipletRef.current;
@@ -1465,12 +2103,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const assignedSet = assignedMultipletsRef.current;
         const visible = mults
           .map((m) => {
-            const xHi = ppmToX(m.ppm_high, cssW, ppmL, ppmR);
-            const xLo = ppmToX(m.ppm_low, cssW, ppmL, ppmR);
+            const boundOverride = localIntegralBoundsRef.current.get(m.id);
+            const effHigh = boundOverride ? Math.max(boundOverride.ppmHigh, boundOverride.ppmLow) : Math.max(m.ppm_high, m.ppm_low);
+            const effLow = boundOverride ? Math.min(boundOverride.ppmHigh, boundOverride.ppmLow) : Math.min(m.ppm_high, m.ppm_low);
+            const xHi = ppmToX(effHigh, cssW, ppmL, ppmR);
+            const xLo = ppmToX(effLow, cssW, ppmL, ppmR);
             const xMin = Math.max(PAD_LEFT, Math.min(xHi, xLo));
             const xMax = Math.min(cssW - PAD_RIGHT, Math.max(xHi, xLo));
-            const xMid = ppmToX(m.ppm_center, cssW, ppmL, ppmR);
-            return { m, xMin, xMax, xMid };
+            const xMid = ppmToX(0.5 * (effHigh + effLow), cssW, ppmL, ppmR);
+            return { m, effHigh, effLow, xMin, xMax, xMid };
           })
           .filter((item) => item.xMax >= PAD_LEFT && item.xMin <= cssW - PAD_RIGHT)
           .sort((a, b) => a.xMid - b.xMid);
@@ -1479,13 +2120,16 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const badgeRowEndX = [-Infinity, -Infinity];
         const minLabelGap = 4;
 
-        for (const { m, xMin, xMax, xMid } of visible) {
+        for (const { m, effHigh, effLow, xMin, xMax, xMid } of visible) {
           const isArmed = armedId === m.id;
           const isHl = hlSet?.has(m.id) ?? false;
           const isAssigned = assignedSet?.has(m.id) ?? false;
           const bandW = Math.max(6, xMax - xMin);
           const displayLabel = multipletDisplayLabel(m);
           const rawNormH = multipletNormalizedH(m);
+          const biasState =
+            localIntegralBiasesRef.current.get(m.id) ??
+            integralBiasesRef.current?.[m.id] ?? { bias: 0, slope: 0 };
 
           // Translucent vertical multiplet band
           ctx.fillStyle = isArmed || isHl
@@ -1544,35 +2188,74 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
           if (!isProton) continue;
 
-          // Sigmoid-like integral step curve over the multiplet region (1H only)
+          // True numerical cumulative integral curve from actual spectral samples with chord + bias/slope baseline subtraction
           const stepHVal = rawNormH ?? 1.0;
-          const stepBaseY = Math.min(expPlotBottom - 10, activeBaselineY + 8);
-          const stepMaxH = isStacked ? Math.min(22, Math.max(8, laneH * 0.34)) : 28;
-          const stepH = Math.min(stepMaxH, Math.max(8, stepHVal * 7));
-          ctx.strokeStyle = isArmed || isHl ? pal.selection : "#0f766e";
-          ctx.lineWidth = 1.25;
-          ctx.beginPath();
-          ctx.moveTo(xMin, stepBaseY);
-          ctx.bezierCurveTo(
-            xMin + bandW * 0.45,
-            stepBaseY,
-            xMin + bandW * 0.55,
-            stepBaseY - stepH,
-            xMax,
-            stepBaseY - stepH,
+          const stepBaseY = Math.min(expPlotBottom - 18, activeBaselineY + 6);
+          const stepMaxH = isStacked ? Math.min(26, Math.max(10, laneH * 0.36)) : Math.min(48, Math.max(16, expPlotH * 0.22));
+          const stepH = Math.min(stepMaxH, Math.max(10, stepHVal * 9));
+          const cumSamples = computeTrueCumulativeIntegral(
+            env,
+            effHigh,
+            effLow,
+            biasState.bias,
+            biasState.slope,
           );
+          const integralStroke = isArmed || isHl ? pal.selection : "#0f766e";
+          ctx.strokeStyle = integralStroke;
+          ctx.lineWidth = 1.35;
+          ctx.lineJoin = "round";
+          ctx.beginPath();
+          if (cumSamples.length >= 2) {
+            for (let si = 0; si < cumSamples.length; si++) {
+              const pt = cumSamples[si]!;
+              const sx = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, ppmToX(pt.ppm, cssW, ppmL, ppmR)));
+              const sy = Math.max(padTop + 6, Math.min(expPlotBottom - 4, stepBaseY - pt.frac * stepH));
+              if (si === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            }
+          } else {
+            ctx.moveTo(xMin, stepBaseY);
+            ctx.lineTo(xMax, stepBaseY - stepH);
+          }
           ctx.stroke();
 
-          // Multiplet bracket & clickable H-count badge just above the experimental bottom edge (2-row greedy de-overlap)
+          // Subtle top tilt handle anchor at curve midpoint (interactive on Layer 1)
+          const midSample =
+            cumSamples.length > 0 ? cumSamples[cumSamples.length >> 1]! : { ppm: 0.5 * (effHigh + effLow), frac: 0.5 };
+          const topHandleX = Math.max(PAD_LEFT + 3, Math.min(cssW - PAD_RIGHT - 3, ppmToX(midSample.ppm, cssW, ppmL, ppmR)));
+          const topHandleY = Math.max(padTop + 8, Math.min(expPlotBottom - 20, stepBaseY - midSample.frac * stepH));
+
+          // Multiplet bracket with left/right edge drag handles & clickable H-count badge
           const bracketY = expPlotBottom - 16;
-          ctx.strokeStyle = isArmed || isHl ? pal.selection : "#0f766e";
+          ctx.strokeStyle = integralStroke;
           ctx.lineWidth = 1.2;
           ctx.beginPath();
-          ctx.moveTo(xMin, bracketY - 3);
+          ctx.moveTo(xMin, bracketY - 4);
           ctx.lineTo(xMin, bracketY);
           ctx.lineTo(xMax, bracketY);
-          ctx.lineTo(xMax, bracketY - 3);
+          ctx.lineTo(xMax, bracketY - 4);
           ctx.stroke();
+
+          // Subtle draggable left/right bound grip ticks
+          ctx.fillStyle = integralStroke;
+          ctx.fillRect(xMin - 1.5, bracketY - 4.5, 3, 5);
+          ctx.fillRect(xMax - 1.5, bracketY - 4.5, 3, 5);
+
+          regionHits.push({
+            id: m.id,
+            label: displayLabel,
+            ppmHigh: effHigh,
+            ppmLow: effLow,
+            xMin,
+            xMax,
+            bracketY,
+            stepBaseY,
+            stepH,
+            topHandleX,
+            topHandleY,
+            bias: biasState.bias,
+            slope: biasState.slope,
+          });
 
           const hText = rawNormH != null ? `${rawNormH.toFixed(1)}H` : "—";
           const bw = Math.max(28, Math.ceil(hText.length * 6.2 + 8));
@@ -1601,6 +2284,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           boxes.push({ id: m.id, label: displayLabel, x: bx, y: by, w: bw, h: 13, currentH: rawNormH ?? 1.0 });
         }
       }
+      integralRegionsRef.current = regionHits;
       // Render manually picked peak ticks & register hit targets so Shift+click / right-click can delete them
       const manPeaks = manualPeaksRef.current;
       if (manPeaks && manPeaks.length > 0) {
@@ -2834,15 +3518,334 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
 
+      // Interactive Integral Bounds & Bias/Slope Tilt Handles (Layer 1 for crisp 120fps feedback)
+      if (!assignModeRef.current && !isPrint && !chromatogramOverlayRef.current && integralRegionsRef.current.length > 0) {
+        const activeDrag = integralHandleDragRef.current;
+        const hoveredHandle = hoveredIntegralHandleRef.current;
+        for (const reg of integralRegionsRef.current) {
+          const isHot = hoveredHandle?.id === reg.id || activeDrag?.id === reg.id;
+          if (!isHot) {
+            // Subtle top tilt anchor diamond so users discover bias/slope leveling
+            ctx.save();
+            ctx.fillStyle = "rgba(15, 118, 110, 0.45)";
+            ctx.beginPath();
+            ctx.arc(reg.topHandleX, reg.topHandleY, 2.3, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+            continue;
+          }
+          const leftHot = (hoveredHandle?.id === reg.id && hoveredHandle.part === "left") || (activeDrag?.id === reg.id && activeDrag.part === "left");
+          const rightHot = (hoveredHandle?.id === reg.id && hoveredHandle.part === "right") || (activeDrag?.id === reg.id && activeDrag.part === "right");
+          const biasHot = (hoveredHandle?.id === reg.id && hoveredHandle.part === "bias") || (activeDrag?.id === reg.id && activeDrag.mode === "bias");
+
+          ctx.save();
+          // Vertical edge guide lines when dragging/hovering edge handles
+          if (leftHot || rightHot) {
+            const gx = leftHot ? reg.xMin : reg.xMax;
+            ctx.strokeStyle = pal.selection;
+            ctx.lineWidth = 1.25;
+            ctx.setLineDash([3, 2]);
+            ctx.beginPath();
+            ctx.moveTo(gx, metrics.padTop);
+            ctx.lineTo(gx, metrics.expPlotBottom);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          const drawEdgeKnob = (kx: number, active: boolean): void => {
+            ctx.fillStyle = active ? pal.selection : "#0f766e";
+            ctx.strokeStyle = pal.paper;
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            ctx.arc(kx, reg.bracketY - 2, active ? 4.8 : 3.6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          };
+          drawEdgeKnob(reg.xMin, leftHot);
+          drawEdgeKnob(reg.xMax, rightHot);
+
+          // Top bias/slope tilt diamond handle
+          const tr = biasHot ? 5.2 : 3.8;
+          ctx.beginPath();
+          ctx.moveTo(reg.topHandleX, reg.topHandleY - tr);
+          ctx.lineTo(reg.topHandleX + tr, reg.topHandleY);
+          ctx.lineTo(reg.topHandleX, reg.topHandleY + tr);
+          ctx.lineTo(reg.topHandleX - tr, reg.topHandleY);
+          ctx.closePath();
+          ctx.fillStyle = biasHot ? pal.accent : "#0f766e";
+          ctx.fill();
+          ctx.strokeStyle = pal.paper;
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+
+          // Live feedback pill
+          const pillMsg =
+            activeDrag?.id === reg.id && activeDrag.mode === "bias"
+              ? `Bias ${activeDrag.curBias >= 0 ? "+" : ""}${activeDrag.curBias.toFixed(2)} · Slope ${activeDrag.curSlope >= 0 ? "+" : ""}${activeDrag.curSlope.toFixed(2)}`
+              : activeDrag?.id === reg.id
+                ? `Bounds δ ${activeDrag.curHigh.toFixed(2)}–${activeDrag.curLow.toFixed(2)} ppm`
+                : biasHot
+                  ? "Drag: Bias · Horizontal: Slope"
+                  : "Drag edge: Bounds · ⇧Drag: Tilt";
+          const pw = Math.ceil(pillMsg.length * 5.7 + 12);
+          const ph = 16;
+          const anchorX = biasHot ? reg.topHandleX : leftHot ? reg.xMin : reg.xMax;
+          const anchorY = biasHot ? reg.topHandleY - 12 : reg.bracketY - 14;
+          const px = Math.max(PAD_LEFT + 2, Math.min(cssW - PAD_RIGHT - pw - 2, anchorX - pw * 0.5));
+          const py = Math.max(metrics.padTop + 2, anchorY - ph);
+          traceRoundedRectPath(ctx, px, py, pw, ph, 4);
+          ctx.fillStyle = pal.pillBg;
+          ctx.fill();
+          ctx.fillStyle = pal.pillText;
+          ctx.font = '600 9.2px "JetBrains Mono", monospace';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(pillMsg, px + pw * 0.5, py + ph * 0.5);
+          ctx.restore();
+        }
+      }
+
+      // On-Canvas WYSIWYG Zoom Inset Boxes (Alt+Drag created or host-supplied) with local auto-normalized gain & leader callouts
+      const rawInsets = extraInsetsRef.current ?? localInsetsRef.current;
+      const insetHits: ZoomInsetHit[] = [];
+      if (!assignModeRef.current && !chromatogramOverlayRef.current && rawInsets.length > 0) {
+        const activeInsetDrag = insetDragRef.current;
+        for (let ii = 0; ii < rawInsets.length; ii++) {
+          const baseInset = rawInsets[ii]!;
+          const inset =
+            activeInsetDrag && activeInsetDrag.id === baseInset.id
+              ? activeInsetDrag.curInset
+              : baseInset;
+          const ix = PAD_LEFT + Math.max(0.01, Math.min(0.84, inset.xNorm)) * plotW;
+          const iy = metrics.padTop + Math.max(0.01, Math.min(0.76, inset.yNorm)) * metrics.expPlotH;
+          const iw = Math.max(110, Math.min(plotW * 0.72, inset.wNorm * plotW));
+          const ih = Math.max(76, Math.min(metrics.expPlotH * 0.72, inset.hNorm * metrics.expPlotH));
+          const headerH = isPrint ? 15 : 18;
+          const closeSize = 13;
+          const resizeSize = 11;
+          const closeX = ix + iw - closeSize - 4;
+          const closeY = iy + Math.floor((headerH - closeSize) * 0.5);
+
+          const hi = Math.max(inset.ppmHigh, inset.ppmLow);
+          const lo = Math.min(inset.ppmHigh, inset.ppmLow);
+          const srcXHi = ppmToX(hi, cssW, ppmL, ppmR);
+          const srcXLo = ppmToX(lo, cssW, ppmL, ppmR);
+          const clampedSrcL = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, Math.min(srcXHi, srcXLo)));
+          const clampedSrcR = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, Math.max(srcXHi, srcXLo)));
+
+          // Crisp leader callout lines from inset bottom corners to source region on main trace
+          ctx.save();
+          ctx.strokeStyle = isPrint
+            ? "rgba(0, 0, 0, 0.45)"
+            : isDark
+              ? "rgba(148, 163, 184, 0.52)"
+              : "rgba(71, 85, 105, 0.45)";
+          ctx.lineWidth = 0.9;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(ix + 4, iy + ih);
+          ctx.lineTo(clampedSrcL, metrics.activeBaselineY);
+          ctx.moveTo(ix + iw - 4, iy + ih);
+          ctx.lineTo(clampedSrcR, metrics.activeBaselineY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Source highlight bracket on main baseline
+          ctx.strokeStyle = isPrint ? "#000000" : pal.selection;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(clampedSrcL, metrics.activeBaselineY + 3);
+          ctx.lineTo(clampedSrcL, metrics.activeBaselineY + 7);
+          ctx.lineTo(clampedSrcR, metrics.activeBaselineY + 7);
+          ctx.lineTo(clampedSrcR, metrics.activeBaselineY + 3);
+          ctx.stroke();
+
+          // Inset card frame
+          const insetHot = hoveredInsetActionRef.current?.id === inset.id || activeInsetDrag?.id === inset.id;
+          traceRoundedRectPath(ctx, ix, iy, iw, ih, isPrint ? 1 : 5);
+          ctx.fillStyle = isPrint ? "#FFFFFF" : pal.paper;
+          ctx.fill();
+          ctx.strokeStyle = isPrint
+            ? "#000000"
+            : insetHot
+              ? pal.selection
+              : isDark
+                ? "rgba(236, 238, 242, 0.28)"
+                : "rgba(17, 18, 20, 0.24)";
+          ctx.lineWidth = insetHot ? 1.4 : 1;
+          ctx.stroke();
+
+          // Header bar
+          if (!isPrint) {
+            ctx.fillStyle = isDark ? "rgba(255, 255, 255, 0.05)" : "rgba(15, 23, 42, 0.04)";
+            ctx.fillRect(ix + 1, iy + 1, iw - 2, headerH - 1);
+            ctx.strokeStyle = isDark ? "rgba(236, 238, 242, 0.12)" : "rgba(17, 18, 20, 0.1)";
+            ctx.lineWidth = 0.8;
+            ctx.beginPath();
+            ctx.moveTo(ix, iy + headerH);
+            ctx.lineTo(ix + iw, iy + headerH);
+            ctx.stroke();
+          }
+
+          const titleText = inset.title ?? `δ ${hi.toFixed(2)}–${lo.toFixed(2)} ppm`;
+          ctx.fillStyle = isPrint ? "#000000" : pal.ink;
+          ctx.font = '600 9px "JetBrains Mono", monospace';
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(truncateLabel(titleText, Math.max(10, Math.floor((iw - 28) / 5.5))), ix + 6, iy + headerH * 0.5);
+
+          if (!isPrint) {
+            const closeHot = hoveredInsetActionRef.current?.id === inset.id && hoveredInsetActionRef.current.part === "close";
+            ctx.fillStyle = closeHot ? pal.danger : pal.axisLabel;
+            ctx.font = '700 11px "JetBrains Mono", monospace';
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText("×", closeX + closeSize * 0.5, closeY + closeSize * 0.5);
+          }
+
+          // Local auto-normalized spectral trace inside inset
+          const innerL = ix + 6;
+          const innerR = ix + iw - 6;
+          const innerT = iy + headerH + 4;
+          const innerB = iy + ih - 15;
+          const innerW = Math.max(8, innerR - innerL);
+          const innerH = Math.max(12, innerB - innerT);
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(innerL, innerT, innerW, innerH + 2);
+          ctx.clip();
+
+          if (env && env.numBins >= 2) {
+            const envSpan = Math.max(1e-7, env.ppmLeft - env.ppmRight);
+            const f0 = Math.max(0, Math.min(1, (env.ppmLeft - hi) / envSpan));
+            const f1 = Math.max(0, Math.min(1, (env.ppmLeft - lo) / envSpan));
+            const bStart = Math.max(0, Math.min(env.numBins - 1, Math.floor(Math.min(f0, f1) * (env.numBins - 1))));
+            const bEnd = Math.max(0, Math.min(env.numBins - 1, Math.ceil(Math.max(f0, f1) * (env.numBins - 1))));
+            let localMaxPos = 0;
+            let localMinNeg = 0;
+            for (let bi = bStart; bi <= bEnd; bi++) {
+              const vMin = env.minMaxBins[bi * 2] ?? 0;
+              const vMax = env.minMaxBins[bi * 2 + 1] ?? 0;
+              if (Number.isFinite(vMax) && vMax > localMaxPos) localMaxPos = vMax;
+              if (Number.isFinite(vMin) && vMin < localMinNeg) localMinNeg = vMin;
+            }
+            const localHasNeg = localMinNeg < -0.25 * Math.max(1e-9, localMaxPos);
+            const localMaxAbs = Math.max(1e-9, localMaxPos, Math.abs(localMinNeg));
+            const gain = inset.yGain && Number.isFinite(inset.yGain) && inset.yGain > 0 ? inset.yGain : 1;
+            const localBaseY = localHasNeg ? innerT + innerH * 0.54 : innerB - 2;
+            const localAmp = innerH * (localHasNeg ? 0.42 : 0.84) * gain;
+            const localScale = localAmp / localMaxAbs;
+
+            ctx.strokeStyle = isPrint ? "#000000" : pal.trace;
+            ctx.lineWidth = isPrint ? 0.85 : 1.1;
+            ctx.lineJoin = "bevel";
+            ctx.beginPath();
+            const localSpan = Math.max(1e-7, hi - lo);
+            let started = false;
+            for (let bi = bStart; bi <= bEnd; bi++) {
+              const ppmBin = env.ppmLeft - (bi / Math.max(1, env.numBins - 1)) * envSpan;
+              const bx = innerL + ((hi - ppmBin) / localSpan) * innerW;
+              const yLow = localBaseY - (env.minMaxBins[bi * 2] ?? 0) * localScale;
+              const yHigh = localBaseY - (env.minMaxBins[bi * 2 + 1] ?? 0) * localScale;
+              if (!started) {
+                ctx.moveTo(bx, yLow);
+                ctx.lineTo(bx, yHigh);
+                started = true;
+              } else {
+                ctx.lineTo(bx, yLow);
+                ctx.lineTo(bx, yHigh);
+              }
+            }
+            ctx.stroke();
+          }
+          ctx.restore();
+
+          // Inset mini bottom axis + 3 ticks (high, mid, low ppm)
+          ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          ctx.moveTo(innerL, innerB);
+          ctx.lineTo(innerR, innerB);
+          ctx.stroke();
+          ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
+          ctx.font = '500 8.5px "JetBrains Mono", monospace';
+          ctx.textBaseline = "top";
+          const midPpm = 0.5 * (hi + lo);
+          const insetDec = hi - lo < 0.2 ? 3 : 2;
+          ctx.textAlign = "left";
+          ctx.fillText(hi.toFixed(insetDec), innerL, innerB + 2);
+          ctx.textAlign = "center";
+          ctx.fillText(midPpm.toFixed(insetDec), innerL + innerW * 0.5, innerB + 2);
+          ctx.textAlign = "right";
+          ctx.fillText(lo.toFixed(insetDec), innerR, innerB + 2);
+
+          // Resize corner grip (non-print)
+          if (!isPrint) {
+            ctx.strokeStyle = isDark ? "rgba(236, 238, 242, 0.35)" : "rgba(17, 18, 20, 0.28)";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(ix + iw - 9, iy + ih - 2);
+            ctx.lineTo(ix + iw - 2, iy + ih - 9);
+            ctx.moveTo(ix + iw - 5, iy + ih - 2);
+            ctx.lineTo(ix + iw - 2, iy + ih - 5);
+            ctx.stroke();
+          }
+
+          ctx.restore();
+          insetHits.push({
+            inset,
+            x: ix,
+            y: iy,
+            w: iw,
+            h: ih,
+            headerH,
+            closeX,
+            closeY,
+            closeSize,
+            resizeSize,
+          });
+        }
+      }
+      zoomInsetHitsRef.current = insetHits;
+
       if (boxZoomDragRef.current) {
         const drag = boxZoomDragRef.current;
         const xA = Math.min(drag.startX, drag.currentX);
         const xB = Math.max(drag.startX, drag.currentX);
-        ctx.fillStyle = drag.mode === "integrate" ? "rgba(15, 118, 110, 0.14)" : pal.selectionFaint;
+        const isInsetDrag = drag.mode === "inset";
+        ctx.fillStyle =
+          drag.mode === "integrate"
+            ? "rgba(15, 118, 110, 0.14)"
+            : isInsetDrag
+              ? "rgba(217, 119, 6, 0.14)"
+              : pal.selectionFaint;
         ctx.fillRect(xA, padTop, xB - xA, plotH);
-        ctx.strokeStyle = drag.mode === "integrate" ? "#0f766e" : pal.selection;
+        ctx.strokeStyle =
+          drag.mode === "integrate"
+            ? "#0f766e"
+            : isInsetDrag
+              ? "#d97706"
+              : pal.selection;
         ctx.lineWidth = 1.25;
+        if (isInsetDrag) ctx.setLineDash([4, 3]);
         ctx.strokeRect(xA, padTop, xB - xA, plotH);
+        if (isInsetDrag) {
+          ctx.setLineDash([]);
+          const pA = xToPpm(xA, cssW);
+          const pB = xToPpm(xB, cssW);
+          const lbl = `Zoom Inset δ ${Math.max(pA, pB).toFixed(2)}–${Math.min(pA, pB).toFixed(2)} ppm`;
+          const pw = Math.ceil(lbl.length * 5.8 + 12);
+          const px = Math.max(PAD_LEFT + 2, Math.min(cssW - PAD_RIGHT - pw - 2, 0.5 * (xA + xB) - pw * 0.5));
+          traceRoundedRectPath(ctx, px, padTop + 6, pw, 16, 4);
+          ctx.fillStyle = "#d97706";
+          ctx.fill();
+          ctx.fillStyle = "#ffffff";
+          ctx.font = '600 9.2px "JetBrains Mono", monospace';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(lbl, px + pw * 0.5, padTop + 14);
+        }
       }
 
       if (s.crosshairEnabled && cursorPxRef.current && !isPrint) {
@@ -3099,10 +4102,75 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       return null;
     };
 
+    const findIntegralHandleAt = (
+      xCss: number,
+      yCss: number,
+      touchOrPen: boolean,
+    ): { readonly region: IntegralRegionHit; readonly part: "left" | "right" | "bias" } | null => {
+      if (assignModeRef.current || printLockRef.current || chromatogramOverlayRef.current) return null;
+      const regs = integralRegionsRef.current;
+      if (regs.length === 0) return null;
+      const tol = touchOrPen ? 14 : 8;
+      // Check top bias/slope diamond first
+      for (let i = regs.length - 1; i >= 0; i--) {
+        const r = regs[i]!;
+        if (Math.hypot(xCss - r.topHandleX, yCss - r.topHandleY) <= tol) {
+          return { region: r, part: "bias" };
+        }
+      }
+      // Then check left/right edge bound handles along the bracket
+      for (let i = regs.length - 1; i >= 0; i--) {
+        const r = regs[i]!;
+        if (Math.abs(yCss - (r.bracketY - 2)) <= tol + 4) {
+          if (Math.abs(xCss - r.xMin) <= tol) return { region: r, part: "left" };
+          if (Math.abs(xCss - r.xMax) <= tol) return { region: r, part: "right" };
+        }
+      }
+      return null;
+    };
+
+    const findZoomInsetHitAt = (
+      xCss: number,
+      yCss: number,
+    ): { readonly hit: ZoomInsetHit; readonly part: "close" | "resize" | "move" } | null => {
+      if (assignModeRef.current || printLockRef.current || chromatogramOverlayRef.current) return null;
+      const hits = zoomInsetHitsRef.current;
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const h = hits[i]!;
+        if (xCss < h.x || xCss > h.x + h.w || yCss < h.y || yCss > h.y + h.h) continue;
+        if (
+          xCss >= h.closeX - 3 &&
+          xCss <= h.closeX + h.closeSize + 3 &&
+          yCss >= h.closeY - 3 &&
+          yCss <= h.closeY + h.closeSize + 3
+        ) {
+          return { hit: h, part: "close" };
+        }
+        if (xCss >= h.x + h.w - h.resizeSize - 3 && yCss >= h.y + h.h - h.resizeSize - 3) {
+          return { hit: h, part: "resize" };
+        }
+        return { hit: h, part: "move" };
+      }
+      return null;
+    };
+
     const updateDynamicCursor = (): void => {
       const s = stateRef.current;
       let next = "default";
-      if (pivotDragRef.current || hoveredPivotRef.current) {
+      if (insetDragRef.current) {
+        next = insetDragRef.current.part === "resize" ? "nwse-resize" : "grabbing";
+      } else if (integralHandleDragRef.current) {
+        next = integralHandleDragRef.current.mode === "bias" ? "ns-resize" : "ew-resize";
+      } else if (hoveredInsetActionRef.current) {
+        next =
+          hoveredInsetActionRef.current.part === "close"
+            ? "pointer"
+            : hoveredInsetActionRef.current.part === "resize"
+              ? "nwse-resize"
+              : "grab";
+      } else if (hoveredIntegralHandleRef.current) {
+        next = hoveredIntegralHandleRef.current.part === "bias" ? "ns-resize" : "ew-resize";
+      } else if (pivotDragRef.current || hoveredPivotRef.current) {
         next = "ew-resize";
       } else if (baselineKnotDragRef.current) {
         next = "grabbing";
@@ -3415,6 +4483,81 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
 
+      // Check interactive on-canvas WYSIWYG Zoom Inset boxes (close / resize / move)
+      if (!assignModeRef.current && e.button === 0 && !e.altKey) {
+        const insetHit = findZoomInsetHitAt(xCss, yCss);
+        if (insetHit) {
+          if (insetHit.part === "close") {
+            const removeId = insetHit.hit.inset.id;
+            localInsetsRef.current = localInsetsRef.current.filter((item) => item.id !== removeId);
+            callbacksRef.current.onRemoveZoomInset?.(removeId);
+            hoveredInsetActionRef.current = null;
+            updateDynamicCursor();
+            scheduler.markDirty();
+            return;
+          }
+          canvas.setPointerCapture(e.pointerId);
+          insetDragRef.current = {
+            pointerId: e.pointerId,
+            pointerType,
+            id: insetHit.hit.inset.id,
+            part: insetHit.part,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            origInset: insetHit.hit.inset,
+            curInset: insetHit.hit.inset,
+            moved: false,
+          };
+          updateDynamicCursor();
+          scheduler.markDirty();
+          return;
+        }
+      }
+
+      // Check interactive Integral Bounds (left/right edge handles) & Bias/Slope tilt handles
+      if (isNeutralMode && e.button === 0 && !e.altKey && isProtonSpectrum(s.nucleus)) {
+        const ih = findIntegralHandleAt(xCss, yCss, touchOrPen);
+        if (ih) {
+          canvas.setPointerCapture(e.pointerId);
+          const mode: "bounds" | "bias" = ih.part === "bias" || e.shiftKey ? "bias" : "bounds";
+          integralHandleDragRef.current = {
+            pointerId: e.pointerId,
+            pointerType,
+            id: ih.region.id,
+            part: ih.part,
+            mode,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            origHigh: ih.region.ppmHigh,
+            origLow: ih.region.ppmLow,
+            origBias: ih.region.bias,
+            origSlope: ih.region.slope,
+            curHigh: ih.region.ppmHigh,
+            curLow: ih.region.ppmLow,
+            curBias: ih.region.bias,
+            curSlope: ih.region.slope,
+            moved: false,
+          };
+          updateDynamicCursor();
+          scheduler.markDirty();
+          return;
+        }
+      }
+
+      // Alt+drag spawns an on-canvas WYSIWYG zoom inset box (outside Phase HUD)
+      if (!assignModeRef.current && !chromatogramOverlayRef.current && e.altKey && e.button === 0 && s.activeHud !== "phase") {
+        canvas.setPointerCapture(e.pointerId);
+        boxZoomDragRef.current = {
+          pointerId: e.pointerId,
+          pointerType,
+          startX: xCss,
+          currentX: xCss,
+          mode: "inset",
+        };
+        scheduler.markDirty();
+        return;
+      }
+
       // Check clickable integral calibration badge (1H spectra only, when not in assign/phase/zoom mode)
       const hitBadge =
         isNeutralMode && isProtonSpectrum(s.nucleus)
@@ -3655,9 +4798,83 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         return;
       }
 
-      const isDragging = Boolean(phaseDragRef.current || boxZoomDragRef.current || panDragRef.current);
+      if (insetDragRef.current) {
+        const drag = insetDragRef.current;
+        if (drag.pointerId !== e.pointerId) return;
+        const plotWNow = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
+        const plotHNow = Math.max(1, plotMetricsRef.current.expPlotH);
+        const dxNorm = (e.clientX - drag.startClientX) / plotWNow;
+        const dyNorm = (e.clientY - drag.startClientY) / plotHNow;
+        if (Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) > 2) {
+          drag.moved = true;
+        }
+        if (drag.part === "move") {
+          const nextX = Math.max(0.01, Math.min(0.99 - drag.origInset.wNorm, drag.origInset.xNorm + dxNorm));
+          const nextY = Math.max(0.01, Math.min(0.98 - drag.origInset.hNorm, drag.origInset.yNorm + dyNorm));
+          drag.curInset = { ...drag.origInset, xNorm: nextX, yNorm: nextY };
+        } else {
+          const nextW = Math.max(0.18, Math.min(0.72, drag.origInset.wNorm + dxNorm));
+          const nextH = Math.max(0.18, Math.min(0.72, drag.origInset.hNorm + dyNorm));
+          drag.curInset = { ...drag.origInset, wNorm: nextW, hNorm: nextH };
+        }
+        scheduler.markDirty();
+        return;
+      }
+
+      if (integralHandleDragRef.current) {
+        const drag = integralHandleDragRef.current;
+        if (drag.pointerId !== e.pointerId) return;
+        const dist = Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY);
+        if (dist > 2) drag.moved = true;
+        if (drag.mode === "bias") {
+          const nextBias = Math.max(-2.5, Math.min(2.5, drag.origBias + (drag.startClientY - e.clientY) * 0.008));
+          const nextSlope = Math.max(-2.5, Math.min(2.5, drag.origSlope + (e.clientX - drag.startClientX) * 0.008));
+          drag.curBias = nextBias;
+          drag.curSlope = nextSlope;
+          localIntegralBiasesRef.current.set(drag.id, { bias: nextBias, slope: nextSlope });
+        } else {
+          const curPpm = xToPpm(xCss, rect.width);
+          if (drag.part === "left") {
+            const clampedHigh = Math.max(drag.origLow + MIN_BOX_ZOOM_SPAN_PPM, curPpm);
+            drag.curHigh = clampedHigh;
+          } else {
+            const clampedLow = Math.min(drag.origHigh - MIN_BOX_ZOOM_SPAN_PPM, curPpm);
+            drag.curLow = clampedLow;
+          }
+          localIntegralBoundsRef.current.set(drag.id, { ppmHigh: drag.curHigh, ppmLow: drag.curLow });
+        }
+        layer0DirtyRef.current = true;
+        scheduler.markDirty();
+        return;
+      }
+
+      const isDragging = Boolean(
+        phaseDragRef.current ||
+          boxZoomDragRef.current ||
+          panDragRef.current ||
+          insetDragRef.current ||
+          integralHandleDragRef.current,
+      );
       let hoverChanged = false;
       if (!isDragging) {
+        const hitInset = findZoomInsetHitAt(xCss, yCss);
+        const nextInsetHov = hitInset ? { id: hitInset.hit.inset.id, part: hitInset.part } : null;
+        if (
+          hoveredInsetActionRef.current?.id !== nextInsetHov?.id ||
+          hoveredInsetActionRef.current?.part !== nextInsetHov?.part
+        ) {
+          hoveredInsetActionRef.current = nextInsetHov;
+          hoverChanged = true;
+        }
+        const hitIntHandle = findIntegralHandleAt(xCss, yCss, isTouchOrPen(e.pointerType || "mouse"));
+        const nextIntHov = hitIntHandle ? { id: hitIntHandle.region.id, part: hitIntHandle.part } : null;
+        if (
+          hoveredIntegralHandleRef.current?.id !== nextIntHov?.id ||
+          hoveredIntegralHandleRef.current?.part !== nextIntHov?.part
+        ) {
+          hoveredIntegralHandleRef.current = nextIntHov;
+          hoverChanged = true;
+        }
         const hitStick = findPredictedStickAt(xCss, yCss);
         const nextAtomId = hitStick?.atomId ?? null;
         if (hoveredPredictedAtomRef.current !== nextAtomId) {
@@ -3808,6 +5025,43 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         return;
       }
 
+      if (insetDragRef.current && insetDragRef.current.pointerId === e.pointerId) {
+        const drag = insetDragRef.current;
+        insetDragRef.current = null;
+        if (!cancelled && drag.moved) {
+          if (extraInsetsRef.current === undefined) {
+            localInsetsRef.current = localInsetsRef.current.map((item) =>
+              item.id === drag.id ? drag.curInset : item,
+            );
+          }
+          callbacksRef.current.onUpdateZoomInset?.(drag.curInset);
+          if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("light");
+        }
+        updateDynamicCursor();
+        scheduler.markDirty();
+        return;
+      }
+
+      if (integralHandleDragRef.current && integralHandleDragRef.current.pointerId === e.pointerId) {
+        const drag = integralHandleDragRef.current;
+        integralHandleDragRef.current = null;
+        if (cancelled) {
+          localIntegralBoundsRef.current.delete(drag.id);
+          localIntegralBiasesRef.current.set(drag.id, { bias: drag.origBias, slope: drag.origSlope });
+          layer0DirtyRef.current = true;
+        } else if (drag.moved) {
+          if (drag.mode === "bias") {
+            callbacksRef.current.onUpdateIntegralBias?.(drag.id, drag.curBias, drag.curSlope);
+          } else {
+            callbacksRef.current.onUpdateIntegralBounds?.(drag.id, drag.curHigh, drag.curLow);
+          }
+          if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("light");
+        }
+        updateDynamicCursor();
+        scheduler.markDirty();
+        return;
+      }
+
       if (pivotDragRef.current && pivotDragRef.current.pointerId === e.pointerId) {
         const drag = pivotDragRef.current;
         pivotDragRef.current = null;
@@ -3940,6 +5194,29 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             callbacksRef.current.onAddIntegralRegion(Math.max(leftPpm, rightPpm), Math.min(leftPpm, rightPpm));
             callbacksRef.current.onUpdateState({ integrateActive: false });
             if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("light");
+          } else if (drag.mode === "inset") {
+            const hi = Math.max(leftPpm, rightPpm);
+            const lo = Math.min(leftPpm, rightPpm);
+            if (hi - lo >= MIN_BOX_ZOOM_SPAN_PPM) {
+              const existing = extraInsetsRef.current ?? localInsetsRef.current;
+              const slot = existing.length % 3;
+              const newInset: ZoomInsetBox = {
+                id: `inset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                ppmHigh: hi,
+                ppmLow: lo,
+                xNorm: [0.04, 0.34, 0.62][slot] ?? 0.04,
+                yNorm: 0.04 + Math.floor(existing.length / 3) * 0.08,
+                wNorm: 0.34,
+                hNorm: 0.34,
+                title: `δ ${hi.toFixed(2)}–${lo.toFixed(2)} ppm`,
+              };
+              if (extraInsetsRef.current === undefined) {
+                localInsetsRef.current = [...localInsetsRef.current, newInset];
+              }
+              callbacksRef.current.onAddZoomInset?.(newInset);
+              if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("selection");
+            }
+            scheduler.markDirty();
           } else {
             if (leftPpm - rightPpm < MIN_BOX_ZOOM_SPAN_PPM) {
               const mid = 0.5 * (leftPpm + rightPpm);
@@ -3986,6 +5263,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
       if (hoveredImpurityIdxRef.current !== null) {
         hoveredImpurityIdxRef.current = null;
+        hoverCleared = true;
+      }
+      if (hoveredIntegralHandleRef.current !== null) {
+        hoveredIntegralHandleRef.current = null;
+        hoverCleared = true;
+      }
+      if (hoveredInsetActionRef.current !== null) {
+        hoveredInsetActionRef.current = null;
         hoverCleared = true;
       }
       updateDynamicCursor();
@@ -4068,14 +5353,22 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       {!assignMode && (
         <div ref={topHudRef} className="spectra-badge-bar">
-          <span className="spectra-pill-badge">
-            {state.nucleus} {state.spectrometerMhz.toFixed(1)} MHz · {state.solventName} (
-            {state.solventRefMatched && state.solventRefPpm != null
-              ? `${state.solventRefPpm.toFixed(2)} ppm · Fulmer 2010`
-              : "unreferenced"}
-            )
-          </span>
-          {!state.loadedFolder && (
+          {chromatogramOverlay ? (
+            <span className="spectra-pill-badge">
+              {chromatogramOverlay.mode === "chiral_mirror"
+                ? `Chiral %ee Mirror${chromatogramOverlay.chiralEe ? ` · ${chromatogramOverlay.chiralEe.eePct.toFixed(1)}% ee` : ""}`
+                : chromatogramOverlay.title ?? "1D Chromatography (UV-DAD / ELSD)"}
+            </span>
+          ) : (
+            <span className="spectra-pill-badge">
+              {state.nucleus} {state.spectrometerMhz.toFixed(1)} MHz · {state.solventName} (
+              {state.solventRefMatched && state.solventRefPpm != null
+                ? `${state.solventRefPpm.toFixed(2)} ppm · Fulmer 2010`
+                : "unreferenced"}
+              )
+            </span>
+          )}
+          {!state.loadedFolder && !chromatogramOverlay && (
             <span className="spectra-pill-badge subtle">Synthetic preview</span>
           )}
           <span className="spectra-badge-spacer" />
@@ -4401,7 +5694,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         </div>
       )}
 
-      {!state.loadedFolder && !assignMode && (
+      {!state.loadedFolder && !assignMode && !chromatogramOverlay && (
         <div className="spectra-empty-card" role="region" aria-label="Import NMR data">
           <strong>Import a 1D NMR spectrum</strong>
           <span>

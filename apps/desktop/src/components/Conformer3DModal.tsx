@@ -1,4 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  measure3DGeometry,
+  type RuntimeCapabilities,
+} from "../ipc/client";
 
 export interface Atom3DDto {
   readonly id: string;
@@ -85,6 +89,7 @@ export interface Conformer3DModalProps {
   readonly onSelectConformer?: (index: number) => void;
   readonly onGenerateEnsemble?: (count?: number) => void | Promise<void>;
   readonly noeDistances?: readonly BoltzmannNoeDistanceDto[];
+  readonly capabilities?: RuntimeCapabilities;
 }
 
 type Mat3 = [
@@ -666,78 +671,25 @@ function formatAtomShortLabel(atom: Atom3DDto, index: number): string {
   return `${atom.element}${index + 1}`;
 }
 
-function dist3d(a: Atom3DDto, b: Atom3DDto): number {
-  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-}
-
-function angle3dDeg(a: Atom3DDto, b: Atom3DDto, c: Atom3DDto): number | null {
-  const ux = a.x - b.x;
-  const uy = a.y - b.y;
-  const uz = a.z - b.z;
-  const vx = c.x - b.x;
-  const vy = c.y - b.y;
-  const vz = c.z - b.z;
-  const lu = Math.hypot(ux, uy, uz);
-  const lv = Math.hypot(vx, vy, vz);
-  if (lu < 1e-9 || lv < 1e-9) return null;
-  const cosTheta = clamp((ux * vx + uy * vy + uz * vz) / (lu * lv), -1, 1);
-  return (Math.acos(cosTheta) * 180) / Math.PI;
-}
-
-function dihedral3dDeg(a: Atom3DDto, b: Atom3DDto, c: Atom3DDto, d: Atom3DDto): number | null {
-  const b1x = b.x - a.x;
-  const b1y = b.y - a.y;
-  const b1z = b.z - a.z;
-  const b2x = c.x - b.x;
-  const b2y = c.y - b.y;
-  const b2z = c.z - b.z;
-  const b3x = d.x - c.x;
-  const b3y = d.y - c.y;
-  const b3z = d.z - c.z;
-
-  const b2Len = Math.hypot(b2x, b2y, b2z);
-  if (b2Len < 1e-12) return null;
-  const u2x = b2x / b2Len;
-  const u2y = b2y / b2Len;
-  const u2z = b2z / b2Len;
-
-  const n1x = b1y * b2z - b1z * b2y;
-  const n1y = b1z * b2x - b1x * b2z;
-  const n1z = b1x * b2y - b1y * b2x;
-  const n2x = b2y * b3z - b2z * b3y;
-  const n2y = b2z * b3x - b2x * b3z;
-  const n2z = b2x * b3y - b2y * b3x;
-
-  const n1Len = Math.hypot(n1x, n1y, n1z);
-  const n2Len = Math.hypot(n2x, n2y, n2z);
-  if (n1Len < 1e-12 || n2Len < 1e-12) return null;
-
-  const n1ux = n1x / n1Len;
-  const n1uy = n1y / n1Len;
-  const n1uz = n1z / n1Len;
-  const n2ux = n2x / n2Len;
-  const n2uy = n2y / n2Len;
-  const n2uz = n2z / n2Len;
-
-  const cx = n1uy * n2uz - n1uz * n2uy;
-  const cy = n1uz * n2ux - n1ux * n2uz;
-  const cz = n1ux * n2uy - n1uy * n2ux;
-
-  const x = n1ux * n2ux + n1uy * n2uy + n1uz * n2uz;
-  const y = u2x * cx + u2y * cy + u2z * cz;
-  let deg = (Math.atan2(y, x) * 180) / Math.PI;
-  if (!Number.isFinite(deg)) return null;
-  if (deg <= -180 + 1e-9) deg = 180;
-  else if (Math.abs(deg) < 1e-9) deg = 0;
-  return deg;
-}
-
-function classifyDihedralTag(deg: number): DihedralTag {
-  const absDeg = Math.abs(deg);
-  if (absDeg < 30) return "cis";
-  if (absDeg < 90) return "gauche";
-  if (absDeg < 150) return "anticlinal";
-  return "anti";
+function mapConformationClassToDihedralTag(
+  cls: string | null | undefined,
+  deg: number | null | undefined,
+): DihedralTag | null {
+  if (cls) {
+    const l = cls.toLowerCase();
+    if (l.includes("syn") || l === "cis") return "cis";
+    if (l.includes("gauche")) return "gauche";
+    if (l.includes("anticlinal")) return "anticlinal";
+    if (l.includes("anti")) return "anti";
+  }
+  if (typeof deg === "number" && Number.isFinite(deg)) {
+    const a = Math.abs(deg);
+    if (a < 30) return "cis";
+    if (a < 90) return "gauche";
+    if (a < 150) return "anticlinal";
+    return "anti";
+  }
+  return null;
 }
 
 function classifyNoeBucket(rEff: number): NoeIntensityBucket {
@@ -761,109 +713,6 @@ function resolveForceFieldBadge(
     return { label: "ETKDGv3 + MMFF94s", isEtkdg: true, raw };
   }
   return { label: "Pure-Rust Fallback", isEtkdg: false, raw: raw || "pure_rust_fallback" };
-}
-
-function computeLocalBoltzmannNoes(
-  activeConformer: Conformer3DDto | null,
-  ensemble: ConformerEnsembleDto | null | undefined,
-): readonly BoltzmannNoeDistanceDto[] {
-  const frames: readonly { readonly atoms: readonly Atom3DDto[]; readonly weight: number }[] =
-    ensemble && ensemble.conformers.length > 0
-      ? ensemble.conformers.map((c) => ({
-          atoms: c.conformer.atoms,
-          weight: Number.isFinite(c.boltzmann_weight) && c.boltzmann_weight > 0 ? c.boltzmann_weight : 0,
-        }))
-      : activeConformer
-        ? [{ atoms: activeConformer.atoms, weight: 1.0 }]
-        : [];
-
-  if (frames.length === 0) return [];
-  const refAtoms = frames[0]!.atoms;
-  const hIndices: number[] = [];
-  for (let i = 0; i < refAtoms.length; i += 1) {
-    if (refAtoms[i]?.element === "H") {
-      hIndices.push(i);
-    }
-  }
-  if (hIndices.length < 2) return [];
-
-  const parentOf = new Map<number, number>();
-  const refBonds = ensemble?.conformers[0]?.conformer.bonds ?? activeConformer?.bonds ?? [];
-  for (const b of refBonds) {
-    const a = refAtoms[b.from_index];
-    const c = refAtoms[b.to_index];
-    if (!a || !c) continue;
-    if (a.element === "H" && c.element !== "H") parentOf.set(b.from_index, b.to_index);
-    if (c.element === "H" && a.element !== "H") parentOf.set(b.to_index, b.from_index);
-  }
-
-  let totalWeight = 0;
-  for (const f of frames) totalWeight += f.weight;
-  const normFrames =
-    totalWeight > 1e-12
-      ? frames.map((f) => ({ atoms: f.atoms, weight: f.weight / totalWeight }))
-      : frames.map((f) => ({ atoms: f.atoms, weight: 1 / frames.length }));
-
-  const out: BoltzmannNoeDistanceDto[] = [];
-  for (let aIdx = 0; aIdx < hIndices.length; aIdx += 1) {
-    const i = hIndices[aIdx]!;
-    for (let bIdx = aIdx + 1; bIdx < hIndices.length; bIdx += 1) {
-      const j = hIndices[bIdx]!;
-      const pI = parentOf.get(i) ?? null;
-      const pJ = parentOf.get(j) ?? null;
-      if (pI !== null && pI === pJ) continue;
-
-      let sumInvR6 = 0;
-      let minD = Infinity;
-      let maxD = 0;
-      let valid = true;
-      for (const frame of normFrames) {
-        const ai = frame.atoms[i];
-        const aj = frame.atoms[j];
-        if (!ai || !aj) {
-          valid = false;
-          break;
-        }
-        const d = dist3d(ai, aj);
-        if (d < 0.25) {
-          valid = false;
-          break;
-        }
-        if (d < minD) minD = d;
-        if (d > maxD) maxD = d;
-        sumInvR6 += frame.weight * Math.pow(d, -6);
-      }
-      if (!valid || sumInvR6 <= 0) continue;
-      const rEff = Math.pow(sumInvR6, -1 / 6);
-      if (!Number.isFinite(rEff) || rEff > 5.0) continue;
-
-      const labelI =
-        pI !== null && refAtoms[pI]
-          ? `H(${refAtoms[pI]!.element}${pI + 1})`
-          : `H${i + 1}`;
-      const labelJ =
-        pJ !== null && refAtoms[pJ]
-          ? `H(${refAtoms[pJ]!.element}${pJ + 1})`
-          : `H${j + 1}`;
-
-      out.push({
-        atom_i: i,
-        atom_j: j,
-        label_i: labelI,
-        label_j: labelJ,
-        heavy_parent_i: pI,
-        heavy_parent_j: pJ,
-        r_eff_angstrom: rEff,
-        min_distance_angstrom: minD,
-        max_distance_angstrom: maxD,
-        relative_intensity: Math.pow(2.0 / rEff, 6),
-        intensity_class: classifyNoeBucket(rEff),
-      });
-    }
-  }
-
-  out.sort((u, v) => u.r_eff_angstrom - v.r_eff_angstrom);
-  return out.slice(0, 60);
 }
 
 function traceRoundedRect(
@@ -1036,7 +885,9 @@ export const Conformer3DModal: React.FC<Conformer3DModalProps> = ({
   onSelectConformer,
   onGenerateEnsemble,
   noeDistances,
+  capabilities,
 }) => {
+  const rdkitAvailable = capabilities ? capabilities.rdkit : true;
   const [renderStyle, setRenderStyle] = useState<ConformerRenderStyle>("ball_and_stick");
   const [showLabels, setShowLabels] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -1090,13 +941,14 @@ export const Conformer3DModal: React.FC<Conformer3DModalProps> = ({
   const isOpen = open !== undefined ? open : activeConformer !== null;
   const exportHandler = onExportXyz ?? onCopyXyz;
 
+  // Delegate Boltzmann NOE distances to Rust `chem_generate_etkdg_ensemble` output (no duplicated TS r^-6 loop).
   const resolvedNoeDistances = useMemo<readonly BoltzmannNoeDistanceDto[]>(() => {
     if (noeDistances && noeDistances.length > 0) return noeDistances;
     if (ensemble?.noe_distances && ensemble.noe_distances.length > 0) {
       return ensemble.noe_distances;
     }
-    return computeLocalBoltzmannNoes(activeConformer, ensemble);
-  }, [noeDistances, ensemble, activeConformer]);
+    return [];
+  }, [noeDistances, ensemble]);
 
   const highlightedNoe = useMemo(() => {
     if (!selectedNoeKey) return null;
@@ -1105,36 +957,39 @@ export const Conformer3DModal: React.FC<Conformer3DModalProps> = ({
     );
   }, [selectedNoeKey, resolvedNoeDistances]);
 
-  const measurement = useMemo<GeometryMeasurement>(() => {
-    if (!activeConformer || pickedAtoms.length < 2) {
-      return { distanceAng: null, angleDeg: null, dihedralDeg: null, dihedralTag: null };
-    }
-    const a0 = activeConformer.atoms[pickedAtoms[0]!];
-    const a1 = activeConformer.atoms[pickedAtoms[1]!];
-    if (!a0 || !a1) {
-      return { distanceAng: null, angleDeg: null, dihedralDeg: null, dihedralTag: null };
-    }
-    const distanceAng = dist3d(a0, a1);
-    let angleDeg: number | null = null;
-    let dihedralDeg: number | null = null;
-    let dihedralTag: DihedralTag | null = null;
+  const [measurement, setMeasurement] = useState<GeometryMeasurement>({
+    distanceAng: null,
+    angleDeg: null,
+    dihedralDeg: null,
+    dihedralTag: null,
+  });
 
-    if (pickedAtoms.length >= 3) {
-      const a2 = activeConformer.atoms[pickedAtoms[2]!];
-      if (a2) {
-        angleDeg = angle3dDeg(a0, a1, a2);
-        if (pickedAtoms.length >= 4) {
-          const a3 = activeConformer.atoms[pickedAtoms[3]!];
-          if (a3) {
-            dihedralDeg = dihedral3dDeg(a0, a1, a2, a3);
-            if (dihedralDeg !== null) {
-              dihedralTag = classifyDihedralTag(dihedralDeg);
-            }
-          }
-        }
-      }
+  // Delegate 3D distance / angle / dihedral geometry computation to Rust `chem_measure_3d_geometry`.
+  useEffect(() => {
+    if (!activeConformer || pickedAtoms.length < 2) {
+      setMeasurement({ distanceAng: null, angleDeg: null, dihedralDeg: null, dihedralTag: null });
+      return;
     }
-    return { distanceAng, angleDeg, dihedralDeg, dihedralTag };
+    let cancelled = false;
+    const coords = activeConformer.atoms.map((a) => ({ x: a.x, y: a.y, z: a.z }));
+    void measure3DGeometry({ atom_indices: pickedAtoms, atoms: coords })
+      .then((res) => {
+        if (cancelled) return;
+        setMeasurement({
+          distanceAng: res.distance_angstrom ?? null,
+          angleDeg: res.angle_deg ?? null,
+          dihedralDeg: res.dihedral_deg ?? null,
+          dihedralTag: mapConformationClassToDihedralTag(res.conformation_class, res.dihedral_deg),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMeasurement({ distanceAng: null, angleDeg: null, dihedralDeg: null, dihedralTag: null });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activeConformer, pickedAtoms]);
 
   const forceFieldBadge = useMemo(
@@ -1883,11 +1738,27 @@ export const Conformer3DModal: React.FC<Conformer3DModalProps> = ({
               <button
                 type="button"
                 className="secondary-btn"
-                disabled={ensembleBusy || loading}
+                disabled={ensembleBusy || loading || !rdkitAvailable}
+                title={
+                  rdkitAvailable
+                    ? "Sample ETKDGv3 multi-conformer ensemble with MMFF94s Boltzmann weights"
+                    : "ETKDGv3 ensemble sampling requires BondSmith Desktop with RDKit"
+                }
                 onClick={() => void handleGenerateEnsembleClick()}
-                style={{ padding: "3px 9px", fontSize: 10.5, flexShrink: 0 }}
+                style={{
+                  padding: "3px 9px",
+                  fontSize: 10.5,
+                  flexShrink: 0,
+                  ...(!rdkitAvailable ? { opacity: 0.45, cursor: "not-allowed" } : {}),
+                }}
               >
-                {ensembleBusy ? "Sampling…" : ensembleList.length > 0 ? "Resample Ensemble" : "Generate Ensemble"}
+                {ensembleBusy
+                  ? "Sampling…"
+                  : !rdkitAvailable
+                    ? "ETKDGv3 (Desktop)"
+                    : ensembleList.length > 0
+                      ? "Resample Ensemble"
+                      : "Generate Ensemble"}
               </button>
             )}
           </div>

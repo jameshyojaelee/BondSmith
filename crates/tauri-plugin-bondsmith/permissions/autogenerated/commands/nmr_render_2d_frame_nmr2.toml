@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-render-2d-frame-nmr2"
+description = "Enables the nmr_render_2d_frame_nmr2 command without any pre-configured scope."
+commands.allow = ["nmr_render_2d_frame_nmr2"]
+
+[[permission]]
+identifier = "deny-nmr-render-2d-frame-nmr2"
+description = "Denies the nmr_render_2d_frame_nmr2 command without any pre-configured scope."
+commands.deny = ["nmr_render_2d_frame_nmr2"]

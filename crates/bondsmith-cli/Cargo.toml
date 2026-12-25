@@ -1,0 +1,37 @@
+[package]
+name = "bondsmith-cli"
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+publish = false
+authors = ["Bio for Humanity / BondSmith Contributors"]
+repository = "https://github.com/jameshyojaelee/BondSmith"
+description = "Headless BondSmith CLI, metadata-only local PhD Vault indexer, deterministic macro recorder, and semantic study diff engine"
+
+[lib]
+name = "bondsmith_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bondsmith"
+path = "src/main.rs"
+
+[dependencies]
+chem-layout = { path = "../chem-layout" }
+chem-model = { path = "../chem-model" }
+chem-render = { path = "../chem-render" }
+flate2 = "1.1"
+nmr-dsp = { path = "../nmr-dsp" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+spectra-io = { path = "../spectra-io" }
+thiserror = "2.0"
+
+[lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

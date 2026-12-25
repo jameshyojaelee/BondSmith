@@ -2,7 +2,7 @@
 //!
 //! Compiled on all targets so unit tests execute on desktop hosts as well as iOS.
 
-use crate::types::{ClipboardError, ClipboardPayload};
+use crate::types::{ClipboardError, ClipboardPayload, ClipboardWritePayload};
 
 /// Multi-representation clipboard payload formatted for the iOS `UIPasteboard` bridge
 /// (`plugin:osi-platform|write_clipboard_multi_uti`).
@@ -12,6 +12,10 @@ pub struct IosClipboardPayload {
     pub svg_string: String,
     pub png_base64: String,
     pub scene_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdx_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdxml_string: Option<String>,
 }
 
 /// Validates `payload` and serializes its multi-UTI representations for iOS `UIPasteboard`:
@@ -34,6 +38,30 @@ pub fn serialize_ios_clipboard(
         svg_string,
         png_base64: encode_base64(&payload.png_600dpi),
         scene_json,
+        cdx_base64: None,
+        cdxml_string: None,
+    })
+}
+
+/// Validates a full [`ClipboardWritePayload`] (including optional binary `CDX` and `CDXML`) and
+/// serializes its multi-UTI representations for iOS `UIPasteboard`.
+pub fn serialize_ios_clipboard_write(
+    payload: &ClipboardWritePayload,
+) -> Result<IosClipboardPayload, ClipboardError> {
+    payload.validate()?;
+
+    let svg_string = String::from_utf8(payload.svg.clone())
+        .map_err(|_| ClipboardError::InvalidPayload("svg must be valid UTF-8".to_owned()))?;
+    let scene_json = String::from_utf8(payload.scene_json.clone())
+        .map_err(|_| ClipboardError::InvalidPayload("scene_json must be valid UTF-8".to_owned()))?;
+
+    Ok(IosClipboardPayload {
+        pdf_base64: encode_base64(&payload.pdf_1_4),
+        svg_string,
+        png_base64: encode_base64(&payload.png_600dpi),
+        scene_json,
+        cdx_base64: payload.cdx_bytes.as_deref().map(encode_base64),
+        cdxml_string: payload.cdxml.clone(),
     })
 }
 
@@ -169,11 +197,27 @@ mod tests {
             payload.scene_json.as_slice()
         );
 
-        let mut invalid = payload;
+        let mut invalid = payload.clone();
         invalid.pdf_1_4 = b"%PDF-1.7\n%%EOF\n".to_vec();
         assert!(
             serialize_ios_clipboard(&invalid).is_err(),
             "serialize_ios_clipboard must validate payload via ClipboardPayload::validate()"
         );
+
+        let mut cdx = Vec::new();
+        cdx.extend_from_slice(crate::types::CDX_MAGIC);
+        cdx.extend_from_slice(&[4, 3, 2, 1]);
+        cdx.extend_from_slice(&[0; 10]);
+        cdx.extend_from_slice(&[0x00, 0x80, 0, 0, 0, 0]);
+        cdx.extend_from_slice(&[0x00, 0x00]);
+        let cdxml = "<CDXML><page/></CDXML>".to_owned();
+        let rich = payload.with_cdx(cdx.clone()).with_cdxml(cdxml.clone());
+        let ios_rich =
+            serialize_ios_clipboard_write(&rich).expect("valid write payload with CDX/CDXML");
+        assert_eq!(
+            decode_base64(ios_rich.cdx_base64.as_deref().expect("cdx_base64")).unwrap(),
+            cdx
+        );
+        assert_eq!(ios_rich.cdxml_string.as_deref(), Some(cdxml.as_str()));
     }
 }

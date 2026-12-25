@@ -1,4 +1,10 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  getKeymapBindings,
+  isEditableElement,
+  readHoverKeysPreference,
+  readKeymapProfile,
+} from "../data/keymaps";
 import { cmToPt, getStyleSpec, type StyleSheetId } from "../data/styles";
 import {
   previewDrawEdit,
@@ -166,6 +172,10 @@ export interface DrawCanvasProps {
   readonly showAtomNumbers?: boolean;
   /** Enables curved-arrow mechanism snap rings for lone pairs, bonds, and atoms (default `true`). */
   readonly enableMechanismSnap?: boolean;
+  /** Optional callback when enter-free type-on-hover commits an abbreviation (e.g. `OTBDPS`, `NHBoc`, `BPin`). */
+  readonly onCommitHoverAbbrev?: (atomId: string, abbrev: string) => void;
+  /** Optional callback for synthesis draw actions (`structure.insert_chair`, `structure.flip_chair_2d`, `superatom.toggle_expand`, `view.toggle_atom_numbers`, `atom.properties_popover`, `superatom.auto_abbreviate`). */
+  readonly onDrawAction?: (actionId: string) => void;
 }
 
 interface Camera {
@@ -181,6 +191,249 @@ const PALM_CONTACT_MAX_PX = 36;
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_MOVE_SLOP_PX = 8;
 const PEN_DRAG_SLOP_PX = 5;
+const HOVER_ABBREV_SINGLE_COMMIT_MS = 380;
+const HOVER_ABBREV_MULTI_COMMIT_MS = 680;
+
+/** Canonical chemistry capitalization table for enter-free type-on-hover abbreviations. */
+const HOVER_ABBREV_CANONICAL: Readonly<Record<string, string>> = {
+  otbdps: "OTBDPS",
+  nhboc: "NHBoc",
+  bpin: "BPin",
+  osem: "OSEM",
+  co2tbu: "CO2tBu",
+  pph3: "PPh3",
+  otbs: "OTBS",
+  otbdms: "OTBDMS",
+  otms: "OTMS",
+  otips: "OTIPS",
+  otes: "OTES",
+  obn: "OBn",
+  obz: "OBz",
+  oac: "OAc",
+  omom: "OMOM",
+  othp: "OTHP",
+  opmb: "OPMB",
+  opiv: "OPiv",
+  ots: "OTs",
+  oms: "OMs",
+  otf: "OTf",
+  ome: "OMe",
+  oet: "OEt",
+  oipr: "OiPr",
+  otbu: "OtBu",
+  oph: "OPh",
+  ocf3: "OCF3",
+  oh: "OH",
+  nh2: "NH2",
+  nhme: "NHMe",
+  nhet: "NHEt",
+  nme2: "NMe2",
+  net2: "NEt2",
+  nhac: "NHAc",
+  nhbz: "NHBz",
+  nhcbz: "NHCbz",
+  nhfmoc: "NHFmoc",
+  nhts: "NHTs",
+  nhms: "NHMs",
+  nhtf: "NHTf",
+  nhbn: "NHBn",
+  nbn2: "NBn2",
+  nboc2: "NBoc2",
+  nphth: "NPhth",
+  n3: "N3",
+  no2: "NO2",
+  cn: "CN",
+  nc: "NC",
+  cf3: "CF3",
+  chf2: "CHF2",
+  ccl3: "CCl3",
+  ch2oh: "CH2OH",
+  cho: "CHO",
+  cooh: "COOH",
+  co2h: "CO2H",
+  co2me: "CO2Me",
+  co2et: "CO2Et",
+  co2bn: "CO2Bn",
+  co2allyl: "CO2Allyl",
+  conh2: "CONH2",
+  conme2: "CONMe2",
+  so2me: "SO2Me",
+  so2ph: "SO2Ph",
+  so2cf3: "SO2CF3",
+  sotbu: "SOtBu",
+  sme: "SMe",
+  sph: "SPh",
+  sbn: "SBn",
+  sh: "SH",
+  bf3k: "BF3K",
+  boh2: "B(OH)2",
+  bmida: "BMIDA",
+  snme3: "SnMe3",
+  snbu3: "SnBu3",
+  sime3: "TMS",
+  siph3: "SiPh3",
+  tbu: "t-Bu",
+  "t-bu": "t-Bu",
+  nbu: "n-Bu",
+  "n-bu": "n-Bu",
+  sbu: "s-Bu",
+  "s-bu": "s-Bu",
+  ibu: "i-Bu",
+  "i-bu": "i-Bu",
+  ipr: "i-Pr",
+  "i-pr": "i-Pr",
+  npr: "n-Pr",
+  "n-pr": "n-Pr",
+  me: "Me",
+  et: "Et",
+  ph: "Ph",
+  bn: "Bn",
+  bz: "Bz",
+  ac: "Ac",
+  boc: "Boc",
+  cbz: "Cbz",
+  fmoc: "Fmoc",
+  piv: "Piv",
+  sem: "SEM",
+  mom: "MOM",
+  thp: "THP",
+  pmb: "PMB",
+  tms: "TMS",
+  tbs: "TBS",
+  tbdms: "TBDMS",
+  tbdps: "TBDPS",
+  tips: "TIPS",
+  tes: "TES",
+  ts: "Ts",
+  ms: "Ms",
+  tf: "Tf",
+  ns: "Ns",
+  mes: "Mes",
+  cy: "Cy",
+  py: "Py",
+  pcy3: "PCy3",
+  pbu3: "PBu3",
+  dppf: "dppf",
+  cl: "Cl",
+  br: "Br",
+  si: "Si",
+  sn: "Sn",
+  li: "Li",
+  mgbr: "MgBr",
+  mgcl: "MgCl",
+  znbr: "ZnBr",
+  pd: "Pd",
+  cu: "Cu",
+  fe: "Fe",
+  ru: "Ru",
+  rh: "Rh",
+  ir: "Ir",
+  ni: "Ni",
+  pt: "Pt",
+};
+
+const HOVER_ABBREV_KEYS = Object.keys(HOVER_ABBREV_CANONICAL);
+
+function canonicalizeHoverAbbrev(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return "";
+  const lower = clean.toLowerCase();
+  const exact = HOVER_ABBREV_CANONICAL[lower];
+  if (exact) return exact;
+  if (clean.length === 1) return clean.toUpperCase();
+  return clean[0]!.toUpperCase() + clean.slice(1);
+}
+
+function hasHoverAbbrevPrefixMatch(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  if (!lower) return false;
+  return HOVER_ABBREV_KEYS.some((k) => k.startsWith(lower));
+}
+
+function lookupSingleCharHoverAtomAction(ch: string): string | null {
+  const bindings = getKeymapBindings(readKeymapProfile());
+  const hit = bindings.find((b) => b.scope === "DrawHoverAtom" && b.chord === ch);
+  return hit?.action ?? null;
+}
+
+const HOVER_OVERLAY_STYLES = `
+.hover-abbrev-ghost-pill {
+  position: absolute;
+  z-index: 32;
+  transform: translate(-50%, calc(-100% - 14px));
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1.5px solid var(--accent);
+  box-shadow: 0 8px 22px rgba(var(--shadow-rgb), 0.22);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.hover-abbrev-ghost-pill .ghost-hint {
+  font-family: var(--font-ui);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+.atom-props-popover {
+  position: absolute;
+  z-index: 36;
+  min-width: 196px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 14px 36px rgba(var(--shadow-rgb), 0.24);
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.atom-props-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 11.5px;
+}
+.atom-props-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.atom-props-btn-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.atom-props-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--ink-primary);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.atom-props-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+`;
 
 function triggerOsiHaptic(style: "light" | "medium" | "selection" | "success"): void {
   if (typeof window === "undefined" || !("__OSI_HOST__" in window && (window as unknown as { __OSI_HOST__?: unknown }).__OSI_HOST__)) return;
@@ -1060,6 +1313,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     showCipLabels,
     showAtomNumbers,
     enableMechanismSnap = true,
+    onCommitHoverAbbrev,
+    onDrawAction,
   },
   ref,
 ) {
@@ -1162,6 +1417,34 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const ctxMenuOpenRef = useRef<boolean>(false);
   ctxMenuOpenRef.current = ctxMenu !== null;
   const [hoverChip, setHoverChip] = useState<{ text: string; severity?: WarningSeverity; x: number; y: number } | null>(null);
+  const [hoverAbbrevState, setHoverAbbrevState] = useState<{
+    readonly atomId: string;
+    readonly raw: string;
+    readonly preview: string;
+    readonly wx: number;
+    readonly wy: number;
+    readonly sx: number;
+    readonly sy: number;
+  } | null>(null);
+  const hoverAbbrevRef = useRef<{
+    atomId: string;
+    raw: string;
+    wx: number;
+    wy: number;
+    sx: number;
+    sy: number;
+  } | null>(null);
+  const hoverAbbrevTimerRef = useRef<number | null>(null);
+  const [atomPropsPopover, setAtomPropsPopover] = useState<{
+    readonly atomId: string;
+    readonly label: string;
+    readonly charge: number;
+    readonly wx: number;
+    readonly wy: number;
+    readonly sx: number;
+    readonly sy: number;
+  } | null>(null);
+  const atomPropsPopoverRef = useRef<HTMLDivElement | null>(null);
   const miniBarRef = useRef<HTMLDivElement | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const [miniBarSize, setMiniBarSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
@@ -1182,6 +1465,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     onStyle,
     onAtomClick,
     onAtomHover,
+    onCommitHoverAbbrev,
+    onDrawAction,
   });
   callbacksRef.current = {
     onHoverChange,
@@ -1199,6 +1484,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     onStyle,
     onAtomClick,
     onAtomHover,
+    onCommitHoverAbbrev,
+    onDrawAction,
   };
 
   const markDirty = (): void => schedulerRef.current?.markDirty();
@@ -4794,7 +5081,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const firstBond = sceneJson?.bonds?.find((b) => b.id === currentSel.bonds[0]);
 
   useEffect(() => {
-    if (!ctxMenu && !zoomMenuOpen && miniPopover === "none") return;
+    if (!ctxMenu && !zoomMenuOpen && miniPopover === "none" && !atomPropsPopover) return;
     const onDocKeyDown = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -4802,6 +5089,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         setCtxMenu(null);
         setZoomMenuOpen(false);
         setMiniPopover("none");
+        setAtomPropsPopover(null);
       }
     };
     const onDocPointerDown = (e: PointerEvent): void => {
@@ -4810,9 +5098,11 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       if (ctxMenuRef.current?.contains(target)) return;
       if (miniBarRef.current?.contains(target)) return;
       if (zoomHudRef.current?.contains(target)) return;
+      if (atomPropsPopoverRef.current?.contains(target)) return;
       setCtxMenu(null);
       setZoomMenuOpen(false);
       setMiniPopover("none");
+      setAtomPropsPopover(null);
     };
     document.addEventListener("keydown", onDocKeyDown, true);
     document.addEventListener("pointerdown", onDocPointerDown, true);
@@ -4820,7 +5110,254 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       document.removeEventListener("keydown", onDocKeyDown, true);
       document.removeEventListener("pointerdown", onDocPointerDown, true);
     };
-  }, [ctxMenu, zoomMenuOpen, miniPopover]);
+  }, [ctxMenu, zoomMenuOpen, miniPopover, atomPropsPopover]);
+
+  // Enter-free type-on-hover abbreviation buffer + synthesis shortcuts (0, Shift+F, Mod+E, ', /, Shift+Mod+A)
+  useEffect(() => {
+    if (readOnly) return;
+
+    const clearHoverBuffer = (): void => {
+      if (hoverAbbrevTimerRef.current !== null) {
+        window.clearTimeout(hoverAbbrevTimerRef.current);
+        hoverAbbrevTimerRef.current = null;
+      }
+      hoverAbbrevRef.current = null;
+      setHoverAbbrevState(null);
+    };
+
+    const flashAtomNow = (atomId: string): void => {
+      flashRef.current = { id: atomId, until: performance.now() + 260 };
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => {
+        flashRef.current = null;
+        markDirty();
+      }, 280);
+      markDirty();
+    };
+
+    const commitHoverBuffer = (): void => {
+      const buf = hoverAbbrevRef.current;
+      clearHoverBuffer();
+      if (!buf || !buf.raw.trim()) return;
+      const raw = buf.raw.trim();
+      if (raw.length === 1) {
+        const singleAction = lookupSingleCharHoverAtomAction(raw.toLowerCase());
+        if (singleAction && callbacksRef.current.onAction) {
+          callbacksRef.current.onAction(singleAction, buf.atomId);
+          flashAtomNow(buf.atomId);
+          return;
+        }
+      }
+      const canonical = canonicalizeHoverAbbrev(raw);
+      if (!canonical) return;
+      if (callbacksRef.current.onCommitHoverAbbrev) {
+        callbacksRef.current.onCommitHoverAbbrev(buf.atomId, canonical);
+      } else {
+        void callbacksRef.current.onEdit({
+          op: "set_label",
+          atom_id: buf.atomId,
+          x: buf.wx,
+          y: buf.wy,
+          text: canonical,
+        });
+      }
+      flashAtomNow(buf.atomId);
+      callbacksRef.current.onHint?.(`Applied ${canonical} · ⌘Z`);
+    };
+
+    const scheduleBufferCommit = (delayMs: number): void => {
+      if (hoverAbbrevTimerRef.current !== null) {
+        window.clearTimeout(hoverAbbrevTimerRef.current);
+      }
+      hoverAbbrevTimerRef.current = window.setTimeout(() => {
+        commitHoverBuffer();
+      }, delayMs);
+    };
+
+    const openAtomPropsFor = (atomId: string): void => {
+      const hit = hitCacheRef.current.atom(atomId);
+      const atomJson = sceneJsonRef.current?.atoms?.find((a) => a.id === atomId);
+      const wx = hit?.anchorX ?? atomJson?.position?.x ?? 0;
+      const wy = hit?.anchorY ?? atomJson?.position?.y ?? 0;
+      const [sxRaw, syRaw] = worldToLocalPx(wx, wy);
+      const rect = cachedRectRef.current;
+      const sx = Math.max(12, Math.min(Math.max(12, rect.width - 216), sxRaw + 16));
+      const sy = Math.max(12, Math.min(Math.max(12, rect.height - 150), syRaw - 24));
+      const rawCharge = (atomJson as { readonly formal_charge?: number; readonly charge?: number } | undefined);
+      setAtomPropsPopover({
+        atomId,
+        label: atomJson?.label_override ?? atomJson?.element ?? "C",
+        charge: rawCharge?.formal_charge ?? rawCharge?.charge ?? 0,
+        wx,
+        wy,
+        sx,
+        sy,
+      });
+    };
+
+    const onCaptureKeyDown = (e: KeyboardEvent): void => {
+      if (readOnlyRef.current || printLockRef.current || editorOpenRef.current || ctxMenuOpenRef.current) return;
+      if (isEditableElement(e.target)) return;
+      if (pressRef.current && pressRef.current.mode !== "pending") return;
+
+      const isMac = typeof navigator !== "undefined" && navigator.platform.toUpperCase().includes("MAC");
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      const hovered = hoveredRef.current;
+      const hoveredAtomId = isAtomish(hovered) ? hitCacheRef.current.atomIdFor(hovered.id) : null;
+
+      // Active enter-free hover abbreviation buffer controls
+      const activeBuf = hoverAbbrevRef.current;
+      if (activeBuf) {
+        if (hoveredAtomId !== activeBuf.atomId) {
+          commitHoverBuffer();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          clearHoverBuffer();
+          return;
+        } else if (e.key === "Enter" || e.key === " " || e.code === "Space") {
+          e.preventDefault();
+          e.stopPropagation();
+          commitHoverBuffer();
+          return;
+        } else if (e.key === "Backspace") {
+          e.preventDefault();
+          e.stopPropagation();
+          const nextRaw = activeBuf.raw.slice(0, -1);
+          if (!nextRaw) {
+            clearHoverBuffer();
+          } else {
+            activeBuf.raw = nextRaw;
+            setHoverAbbrevState({
+              ...activeBuf,
+              preview: canonicalizeHoverAbbrev(nextRaw),
+            });
+            scheduleBufferCommit(
+              nextRaw.length === 1 ? HOVER_ABBREV_SINGLE_COMMIT_MS : HOVER_ABBREV_MULTI_COMMIT_MS,
+            );
+          }
+          return;
+        } else if (!mod && !e.altKey && e.key.length === 1 && /^[a-zA-Z0-9-]$/.test(e.key)) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (activeBuf.raw.length < 14) {
+            const nextRaw = activeBuf.raw + e.key;
+            activeBuf.raw = nextRaw;
+            setHoverAbbrevState({
+              ...activeBuf,
+              preview: canonicalizeHoverAbbrev(nextRaw),
+            });
+            scheduleBufferCommit(HOVER_ABBREV_MULTI_COMMIT_MS);
+          }
+          return;
+        } else if (!mod && !e.altKey) {
+          commitHoverBuffer();
+        }
+      }
+
+      // Synthesis shortcuts: Mod+E (Expand/Contract Superatom) & Shift+Mod+A (SMARTS Auto-Abbreviate)
+      if (mod && !e.altKey) {
+        const keyLower = e.key.toLowerCase();
+        if (!e.shiftKey && keyLower === "e") {
+          if (callbacksRef.current.onDrawAction) {
+            e.preventDefault();
+            e.stopPropagation();
+            callbacksRef.current.onDrawAction("superatom.toggle_expand");
+          }
+          return;
+        }
+        if (e.shiftKey && keyLower === "a") {
+          if (callbacksRef.current.onDrawAction) {
+            e.preventDefault();
+            e.stopPropagation();
+            callbacksRef.current.onDrawAction("superatom.auto_abbreviate");
+          }
+          return;
+        }
+      }
+
+      if (mod || e.altKey) return;
+
+      // Synthesis shortcuts without Mod: 0 (Chair), Shift+F (2D Chair Flip), ' (Atom #), / (Atom Properties Popover)
+      if (e.key === "0" && !e.shiftKey) {
+        if (callbacksRef.current.onDrawAction) {
+          e.preventDefault();
+          e.stopPropagation();
+          callbacksRef.current.onDrawAction("structure.insert_chair");
+        }
+        return;
+      }
+      if (e.shiftKey && (e.key === "F" || e.code === "KeyF")) {
+        if (callbacksRef.current.onDrawAction) {
+          e.preventDefault();
+          e.stopPropagation();
+          callbacksRef.current.onDrawAction("structure.flip_chair_2d");
+        }
+        return;
+      }
+      if (e.key === "'" && !e.shiftKey) {
+        if (callbacksRef.current.onDrawAction) {
+          e.preventDefault();
+          e.stopPropagation();
+          callbacksRef.current.onDrawAction("view.toggle_atom_numbers");
+        }
+        return;
+      }
+      if (e.key === "/" && !e.shiftKey) {
+        const targetAtom =
+          hoveredAtomId ??
+          (selectionRef.current.atoms.size === 1 ? [...selectionRef.current.atoms][0]! : null);
+        if (targetAtom) {
+          e.preventDefault();
+          e.stopPropagation();
+          openAtomPropsFor(targetAtom);
+          if (callbacksRef.current.onDrawAction) {
+            callbacksRef.current.onDrawAction("atom.properties_popover");
+          } else {
+            callbacksRef.current.onAction?.("atom.properties_popover", targetAtom);
+          }
+        } else if (callbacksRef.current.onDrawAction) {
+          e.preventDefault();
+          e.stopPropagation();
+          callbacksRef.current.onDrawAction("atom.properties_popover");
+        }
+        return;
+      }
+
+      // Start enter-free type-on-hover buffer on unshifted lowercase letter when hovering an atom
+      if (
+        hoveredAtomId &&
+        !e.shiftKey &&
+        e.key.length === 1 &&
+        /^[a-z]$/.test(e.key) &&
+        readHoverKeysPreference() &&
+        hasHoverAbbrevPrefixMatch(e.key)
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const hitAtom = hitCacheRef.current.atom(hoveredAtomId) ?? hovered;
+        const wx = hitAtom?.anchorX ?? 0;
+        const wy = hitAtom?.anchorY ?? 0;
+        const [sx, sy] = worldToLocalPx(wx, wy);
+        const nextBuf = { atomId: hoveredAtomId, raw: e.key, wx, wy, sx, sy };
+        hoverAbbrevRef.current = nextBuf;
+        setHoverAbbrevState({
+          ...nextBuf,
+          preview: canonicalizeHoverAbbrev(e.key),
+        });
+        scheduleBufferCommit(HOVER_ABBREV_SINGLE_COMMIT_MS);
+      }
+    };
+
+    window.addEventListener("keydown", onCaptureKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onCaptureKeyDown, true);
+      if (hoverAbbrevTimerRef.current !== null) {
+        window.clearTimeout(hoverAbbrevTimerRef.current);
+        hoverAbbrevTimerRef.current = null;
+      }
+    };
+  }, [readOnly]);
 
   return (
     <div
@@ -4829,10 +5366,99 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       style={{ touchAction: "none" }}
       aria-label={readOnly ? "BondSmith Assign Structure Canvas" : "BondSmith Draw Canvas"}
     >
+      <style>{HOVER_OVERLAY_STYLES}</style>
       <canvas ref={canvasRef} className="viewport-canvas" style={{ touchAction: "none" }} />
 
       {readOnly && armedHint && (
         <div className="assign-armed-banner">{armedHint}</div>
+      )}
+
+      {/* Enter-free type-on-hover abbreviation ghost pill */}
+      {hoverAbbrevState && !printPreviewLock && !readOnly && (
+        <div
+          className="hover-abbrev-ghost-pill"
+          style={{ left: hoverAbbrevState.sx, top: hoverAbbrevState.sy }}
+          role="status"
+          aria-live="polite"
+        >
+          <span>{hoverAbbrevState.preview}</span>
+          <span className="ghost-hint">Space / ↩ / pause</span>
+        </div>
+      )}
+
+      {/* Atom Properties Popover (opened via `/` shortcut) */}
+      {atomPropsPopover && !printPreviewLock && !readOnly && (
+        <div
+          ref={atomPropsPopoverRef}
+          className="atom-props-popover"
+          style={{ left: atomPropsPopover.sx, top: atomPropsPopover.sy }}
+          role="dialog"
+          aria-label="Atom properties"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="atom-props-header">
+            <span>Atom Properties · {atomPropsPopover.label}</span>
+            <button
+              type="button"
+              className="atom-props-btn"
+              aria-label="Close atom properties"
+              onClick={() => setAtomPropsPopover(null)}
+            >
+              ×
+            </button>
+          </div>
+          <div className="atom-props-row">
+            <span>Formal Charge ({atomPropsPopover.charge >= 0 ? `+${atomPropsPopover.charge}` : atomPropsPopover.charge})</span>
+            <span className="atom-props-btn-row">
+              <button
+                type="button"
+                className="atom-props-btn"
+                onClick={() => {
+                  onAction?.("atom.charge_decrement", atomPropsPopover.atomId);
+                  setAtomPropsPopover((p) => (p ? { ...p, charge: p.charge - 1 } : null));
+                }}
+              >
+                −1
+              </button>
+              <button
+                type="button"
+                className="atom-props-btn"
+                onClick={() => {
+                  onAction?.("atom.charge_increment", atomPropsPopover.atomId);
+                  setAtomPropsPopover((p) => (p ? { ...p, charge: p.charge + 1 } : null));
+                }}
+              >
+                +1
+              </button>
+            </span>
+          </div>
+          <div className="atom-props-row">
+            <span>Quick Isotope / Label</span>
+            <span className="atom-props-btn-row">
+              <button
+                type="button"
+                className="atom-props-btn"
+                onClick={() => {
+                  onAction?.("atom.set_element.D", atomPropsPopover.atomId);
+                  setAtomPropsPopover(null);
+                }}
+              >
+                D (²H)
+              </button>
+              <button
+                type="button"
+                className="atom-props-btn"
+                onClick={() => {
+                  const id = atomPropsPopover.atomId;
+                  setAtomPropsPopover(null);
+                  onAction?.("atom.inline_label_edit", id);
+                }}
+              >
+                Edit Label…
+              </button>
+            </span>
+          </div>
+        </div>
       )}
 
       {/* Subtle delayed near-cursor hover chip */}

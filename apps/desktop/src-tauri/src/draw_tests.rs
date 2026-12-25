@@ -525,7 +525,7 @@ fn keymap_contract_every_bound_draw_action_is_implemented() {
         }
         let mut e = EngineCore::new();
         // Aspirin: a_13 = methyl carbon, b_1 = ring double bond, b_13 = acetyl C-CH3 single bond.
-        let target = if action.starts_with("atom.") {
+        let target = if action.starts_with("atom.") || action.starts_with("superatom.") {
             Some("a_13")
         } else if action.starts_with("bond.double_offset") {
             Some("b_1")
@@ -538,6 +538,13 @@ fn keymap_contract_every_bound_draw_action_is_implemented() {
             e.apply_draw_action("atom.set_element.N", Some("a_13")).unwrap();
             if action == "history.redo" {
                 e.apply_draw_action("history.undo", None).unwrap();
+            }
+        } else if action == "structure.flip_chair_2d" {
+            e.apply_draw_action("atom.sprout_chair", Some("a_13")).unwrap();
+        } else if action.starts_with("superatom.") {
+            edit(&mut e, r#"{"op":"set_label","atom_id":"a_13","text":"Boc"}"#);
+            if action == "superatom.contract" {
+                e.apply_draw_action("superatom.expand", Some("a_13")).unwrap();
             }
         }
         let r = e

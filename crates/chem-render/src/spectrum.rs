@@ -12,13 +12,17 @@
 //! - Superimposed (`Overlay`) or lane-separated (`Stacked`) multi-spectrum figures
 //! - Dashed ghost ticks for solvent / impurity shifts, visually distinct from analyte peaks
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use chem_layout::{PathVerb, RichTextStyle, TextShaper, Vec2};
-use chem_model::{RichText, TextAlign};
+use chem_layout::{
+    DisplayLine, DisplayPolygon, DisplayScene, DisplayVectorPath, FontRegistry, LayoutOptions,
+    LineCap, PathVerb, RichTextStyle, TextShaper, Vec2, VectorPathLayer, compile_scene,
+};
+use chem_model::{JournalStyle, RichText, SceneGraph, TextAlign};
 use krilla::color::rgb;
 use krilla::configure::{ConfigurationBuilder, PdfVersion};
-use krilla::geom::{PathBuilder, Size};
+use krilla::geom::{PathBuilder, Size, Transform};
 use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
@@ -27,6 +31,14 @@ use krilla::surface::Surface;
 use krilla::{Document, SerializeSettings};
 
 use crate::RenderError;
+
+thread_local! {
+    static SPECTRUM_SHAPER: RefCell<TextShaper> = RefCell::new(TextShaper::new());
+}
+
+fn with_spectrum_shaper<R>(f: impl FnOnce(&mut TextShaper) -> R) -> R {
+    SPECTRUM_SHAPER.with(|cell| f(&mut cell.borrow_mut()))
+}
 
 const COLOR_AXIS: u32 = 0x1F29_37FF;
 const COLOR_TRACE: u32 = 0x0F17_2AFF;
@@ -120,6 +132,43 @@ pub struct SpectrumImpurityMark {
     pub ppm: f64,
     /// Tag text; blank labels fall back to the shift value.
     pub label: String,
+}
+
+/// Assigned chemical structure vignette stamped onto a standalone 1D or 2D spectrum plate.
+#[derive(Clone, Debug)]
+pub struct SpectrumPlateStamp {
+    /// Chemical structure graph (with optional `atom_number`, `cip`, and assignment `badge`s).
+    pub scene: SceneGraph,
+    /// Journal style sheet governing bond length, line weights, and typography.
+    pub style: JournalStyle,
+    /// Optional bold manuscript compound code centered beneath the structure (e.g., `"4b"`).
+    pub compound_code: Option<String>,
+    /// Optional normalized `[x, y, width, height]` placement inside the plot frame (`[0, 1]`).
+    /// When `None`, placed automatically in the clearest open upper region avoiding peaks & insets.
+    pub box_norm: Option<[f64; 4]>,
+    /// Render assigned atom numbers (`SceneAtom::atom_number`) on the stamped structure.
+    pub show_atom_numbers: bool,
+    /// Render italic CIP stereodescriptors (`(R)`, `(S)`, `(E)`, `(Z)`) on the stamped structure.
+    pub show_cip_labels: bool,
+}
+
+impl SpectrumPlateStamp {
+    /// Creates an assigned chemical structure stamp with atom numbers and CIP labels enabled.
+    #[must_use]
+    pub fn assigned(
+        scene: SceneGraph,
+        style: JournalStyle,
+        compound_code: Option<String>,
+    ) -> Self {
+        Self {
+            scene,
+            style,
+            compound_code,
+            box_norm: None,
+            show_atom_numbers: true,
+            show_cip_labels: true,
+        }
+    }
 }
 
 /// Complete specification for exporting a publication-grade 1D NMR spectrum figure.
@@ -385,26 +434,61 @@ fn format_ppm_tick(val: f64, step: f64) -> String {
 }
 
 /// Collects finite `(ppm, intensity)` points inside `[ppm_min, ppm_max]`, sorted descending
-/// in ppm (left -> right on the reversed NMR chemical shift axis).
+/// in ppm (left -> right on the reversed NMR chemical shift axis), with exact linear boundary
+/// interpolation whenever a cropped sub-window clips across finite samples outside `[ppm_min, ppm_max]`.
 fn collect_window_points(
     ppm_axis: &[f64],
     intensity: &[f64],
     ppm_min: f64,
     ppm_max: f64,
 ) -> Vec<(f64, f64)> {
-    let mut pts: Vec<(f64, f64)> = ppm_axis
+    let mut all_finite: Vec<(f64, f64)> = ppm_axis
         .iter()
         .zip(intensity)
-        .filter_map(|(&p, &y)| {
-            if p.is_finite() && y.is_finite() && p >= ppm_min && p <= ppm_max {
-                Some((p, y))
-            } else {
-                None
-            }
-        })
+        .filter_map(|(&p, &y)| (p.is_finite() && y.is_finite()).then_some((p, y)))
         .collect();
     // Sort descending in ppm so x increases monotonically left -> right.
-    pts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    all_finite.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let interp_at = |(p0, y0): (f64, f64), (p1, y1): (f64, f64), boundary: f64| -> Option<(f64, f64)> {
+        let dp = p1 - p0;
+        if dp.abs() <= 1e-15 {
+            return None;
+        }
+        let t = ((boundary - p0) / dp).clamp(0.0, 1.0);
+        // Convex combination `(1 - t)*y0 + t*y1` avoids overflow even near `1e308`.
+        let y = (1.0 - t) * y0 + t * y1;
+        y.is_finite().then_some((boundary, y))
+    };
+
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    // Left crop boundary (`ppm_max` in descending order): find pair `(outside > ppm_max, <= ppm_max)`.
+    for pair in all_finite.windows(2) {
+        if pair[0].0 > ppm_max && pair[1].0 < ppm_max {
+            if let Some(left_pt) = interp_at(pair[0], pair[1], ppm_max) {
+                pts.push(left_pt);
+            }
+            break;
+        }
+    }
+
+    pts.extend(
+        all_finite
+            .iter()
+            .copied()
+            .filter(|&(p, _)| p >= ppm_min && p <= ppm_max),
+    );
+
+    // Right crop boundary (`ppm_min` in descending order): find pair `(>= ppm_min, outside < ppm_min)`.
+    for pair in all_finite.windows(2) {
+        if pair[0].0 > ppm_min && pair[1].0 < ppm_min {
+            if let Some(right_pt) = interp_at(pair[0], pair[1], ppm_min) {
+                pts.push(right_pt);
+            }
+            break;
+        }
+    }
+
     pts
 }
 
@@ -1036,12 +1120,11 @@ fn build_main_plot(spec: &SpectrumExportSpec, full: &PlotFrame, bottom_pad: f64)
         .impurity_marks
         .iter()
         .any(|m| m.ppm.is_finite() && m.ppm >= spec.ppm_min && m.ppm <= spec.ppm_max);
-    // Fonts are only needed for the figure elements whose size depends on the text.
-    let mut shaper = (has_impurities || !overlays.is_empty()).then(TextShaper::new);
 
     let mut plot = if spec.stack_mode == SpectrumStackExportMode::Stacked && !overlays.is_empty() {
-        let shaper = shaper.get_or_insert_with(TextShaper::new);
-        build_stacked_lanes(shaper, spec, full, &main_pts, &overlays, has_impurities)
+        with_spectrum_shaper(|shaper| {
+            build_stacked_lanes(shaper, spec, full, &main_pts, &overlays, has_impurities)
+        })
     } else {
         let draw = |frame: &PlotFrame| {
             let mut ops = PlotOps::default();
@@ -1059,10 +1142,9 @@ fn build_main_plot(spec: &SpectrumExportSpec, full: &PlotFrame, bottom_pad: f64)
         let (mut ops, mut overlay_lines) = draw(&frame);
         let mut legend = None;
         if !overlays.is_empty() {
-            let shaper = shaper.get_or_insert_with(TextShaper::new);
             let mut entries = vec![(primary_label(spec), COLOR_TRACE)];
             entries.extend(overlays.iter().map(|o| (o.label.clone(), o.color_rgba)));
-            let lg = build_legend(shaper, &entries, full);
+            let lg = with_spectrum_shaper(|shaper| build_legend(shaper, &entries, full));
             // Lower the traces below the legend only when it would otherwise hide signal, and
             // never by more than half the plot height.
             let lowered = lg.frame.h + 3.0;
@@ -1090,8 +1172,9 @@ fn build_main_plot(spec: &SpectrumExportSpec, full: &PlotFrame, bottom_pad: f64)
         } else {
             plot.primary_base_y - full.h * 0.2
         };
-        let shaper = shaper.get_or_insert_with(TextShaper::new);
-        plot.impurities = tagged_impurities(shaper, &spec.impurity_marks, full, y_top);
+        plot.impurities = with_spectrum_shaper(|shaper| {
+            tagged_impurities(shaper, &spec.impurity_marks, full, y_top)
+        });
     }
     plot
 }
@@ -1780,15 +1863,16 @@ pub fn render_spectrum_pdf(spec: &SpectrumExportSpec) -> Result<Vec<u8>, RenderE
     })?;
     let mut page = document.start_page_with(PageSettings::new(page_size));
     let mut surface = page.surface();
-    let mut shaper = TextShaper::new();
 
-    for op in dl.groups.iter().flat_map(|g| &g.ops) {
-        match op {
-            DrawOp::Rect(r) => draw_pdf_rect(&mut surface, r),
-            DrawOp::Line(p) => draw_pdf_polyline(&mut surface, p),
-            DrawOp::Label(l) => draw_pdf_label(&mut surface, &mut shaper, l),
+    with_spectrum_shaper(|shaper| {
+        for op in dl.groups.iter().flat_map(|g| &g.ops) {
+            match op {
+                DrawOp::Rect(r) => draw_pdf_rect(&mut surface, r),
+                DrawOp::Line(p) => draw_pdf_polyline(&mut surface, p),
+                DrawOp::Label(l) => draw_pdf_label(&mut surface, shaper, l),
+            }
         }
-    }
+    });
 
     surface.finish();
     page.finish();
@@ -1802,6 +1886,471 @@ pub fn render_spectrum_pdf(spec: &SpectrumExportSpec) -> Result<Vec<u8>, RenderE
         ));
     }
     Ok(pdf_bytes)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Stamped Assigned Chemical Structure Plates (shared with `spectrum2d`)
+// -------------------------------------------------------------------------------------------------
+
+pub(crate) struct CompiledPlateStamp {
+    pub display: DisplayScene,
+    pub rect_x: f64,
+    pub rect_y: f64,
+    pub scale: f64,
+    pub code_label: Option<(f64, f64, String)>,
+}
+
+pub(crate) fn compile_plate_stamp(
+    stamp: &SpectrumPlateStamp,
+    box_rect: (f64, f64, f64, f64),
+    fonts: &mut FontRegistry,
+) -> Result<Option<CompiledPlateStamp>, RenderError> {
+    if stamp.scene.atoms.is_empty() && stamp.scene.shapes.is_empty() && stamp.scene.text_boxes.is_empty()
+    {
+        return Ok(None);
+    }
+    let has_colors = stamp.scene.atoms.iter().any(|a| a.color.is_some() || a.badge.is_some())
+        || stamp.scene.bonds.iter().any(|b| b.color.is_some())
+        || !stamp.scene.ring_fills.is_empty();
+    let opts = LayoutOptions {
+        monochrome: !has_colors,
+        padding_pt: 2.0,
+        show_cip_labels: stamp.show_cip_labels,
+        show_atom_numbers: stamp.show_atom_numbers,
+    };
+    let display = compile_scene(&stamp.scene, &stamp.style, fonts, opts)?;
+    let (bx, by, bw, bh) = box_rect;
+    let code = stamp
+        .compound_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let code_h = if code.is_some() { 11.0 } else { 0.0 };
+    let avail_w = (bw - 6.0).max(16.0);
+    let avail_h = (bh - code_h - 6.0).max(16.0);
+    let sw = f64::from(display.bounds.width()).max(1.0);
+    let sh = f64::from(display.bounds.height()).max(1.0);
+    let scale = (avail_w / sw).min(avail_h / sh).min(1.0);
+    let drawn_w = sw * scale;
+    let drawn_h = sh * scale;
+    let rect_x = bx + 0.5 * (bw - drawn_w);
+    let rect_y = by + 0.5 * (bh - code_h - drawn_h).max(2.0);
+    let code_label = code.map(|c| (bx + 0.5 * bw, rect_y + drawn_h + 8.5, c));
+    Ok(Some(CompiledPlateStamp {
+        display,
+        rect_x,
+        rect_y,
+        scale,
+        code_label,
+    }))
+}
+
+pub(crate) fn write_svg_plate_stamp(svg: &mut String, group_id: &str, cs: &CompiledPlateStamp) {
+    let s = cs.scale;
+    let ox = cs.rect_x - f64::from(cs.display.bounds.min_x) * s;
+    let oy = cs.rect_y - f64::from(cs.display.bounds.min_y) * s;
+    let _ = writeln!(svg, "  <g id=\"{group_id}\">");
+    let map = |p: [f32; 2]| -> (f64, f64) { (ox + f64::from(p[0]) * s, oy + f64::from(p[1]) * s) };
+
+    let write_poly = |svg: &mut String, poly: &DisplayPolygon| {
+        if poly.points.len() < 3 {
+            return;
+        }
+        let mut d = String::new();
+        for (i, &pt) in poly.points.iter().enumerate() {
+            let (x, y) = map(pt);
+            let cmd = if i == 0 { 'M' } else { 'L' };
+            let _ = write!(d, "{cmd}{x:.2} {y:.2}");
+        }
+        d.push('Z');
+        let fill = rgba_hex(poly.color_rgba);
+        let _ = writeln!(
+            svg,
+            "    <path d=\"{d}\" fill=\"{fill}\" stroke=\"none\"{}/>",
+            opacity_attr("fill-opacity", Some(poly.color_rgba))
+        );
+    };
+    let write_line = |svg: &mut String, l: &DisplayLine| {
+        let (x1, y1) = map([l.x1, l.y1]);
+        let (x2, y2) = map([l.x2, l.y2]);
+        let color = rgba_hex(l.color_rgba);
+        let dash = if l.dashed {
+            " stroke-dasharray=\"2.4,1.8\""
+        } else {
+            ""
+        };
+        let cap = match l.cap {
+            LineCap::Round => "round",
+            LineCap::Butt => "butt",
+            LineCap::Square => "square",
+        };
+        let _ = writeln!(
+            svg,
+            "    <path d=\"M{x1:.2} {y1:.2}L{x2:.2} {y2:.2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{:.2}\" stroke-linecap=\"{cap}\"{dash}{}/>",
+            f64::from(l.width_pt) * s,
+            opacity_attr("stroke-opacity", Some(l.color_rgba))
+        );
+    };
+    let write_vpath = |svg: &mut String, vp: &DisplayVectorPath| {
+        let mut d = String::new();
+        for &verb in &vp.verbs {
+            match verb {
+                PathVerb::MoveTo(p) => {
+                    let (x, y) = map(p);
+                    let _ = write!(d, "M{x:.2} {y:.2}");
+                }
+                PathVerb::LineTo(p) => {
+                    let (x, y) = map(p);
+                    let _ = write!(d, "L{x:.2} {y:.2}");
+                }
+                PathVerb::QuadTo(c, p) => {
+                    let (cx, cy) = map(c);
+                    let (x, y) = map(p);
+                    let _ = write!(d, "Q{cx:.2} {cy:.2} {x:.2} {y:.2}");
+                }
+                PathVerb::CurveTo(c1, c2, p) => {
+                    let (c1x, c1y) = map(c1);
+                    let (c2x, c2y) = map(c2);
+                    let (x, y) = map(p);
+                    let _ = write!(d, "C{c1x:.2} {c1y:.2} {c2x:.2} {c2y:.2} {x:.2} {y:.2}");
+                }
+                PathVerb::Close => d.push('Z'),
+            }
+        }
+        if d.is_empty() {
+            return;
+        }
+        let fill = vp.fill_rgba.map_or_else(|| "none".to_owned(), rgba_hex);
+        let stroke = vp.stroke_rgba.map_or_else(|| "none".to_owned(), rgba_hex);
+        let dash = if vp.dashed {
+            " stroke-dasharray=\"2.4,1.8\""
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            svg,
+            "    <path d=\"{d}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{:.2}\"{dash}{}{}/>",
+            f64::from(vp.stroke_width_pt) * s,
+            opacity_attr("fill-opacity", vp.fill_rgba),
+            opacity_attr("stroke-opacity", vp.stroke_rgba),
+        );
+    };
+
+    for poly in &cs.display.backdrop_polygons {
+        write_poly(svg, poly);
+    }
+    for l in &cs.display.backdrop_lines {
+        write_line(svg, l);
+    }
+    for vp in cs
+        .display
+        .vector_paths
+        .iter()
+        .filter(|v| v.layer == VectorPathLayer::Backdrop)
+    {
+        write_vpath(svg, vp);
+    }
+    for l in &cs.display.lines {
+        write_line(svg, l);
+    }
+    for vp in cs
+        .display
+        .vector_paths
+        .iter()
+        .filter(|v| v.layer == VectorPathLayer::Front)
+    {
+        write_vpath(svg, vp);
+    }
+    for poly in &cs.display.polygons {
+        write_poly(svg, poly);
+    }
+    for glyph in &cs.display.glyph_outlines {
+        let mut d = String::new();
+        for &verb in &glyph.verbs {
+            match verb {
+                PathVerb::MoveTo(p) => {
+                    let (x, y) = map(p);
+                    let _ = write!(d, "M{x:.2} {y:.2}");
+                }
+                PathVerb::LineTo(p) => {
+                    let (x, y) = map(p);
+                    let _ = write!(d, "L{x:.2} {y:.2}");
+                }
+                PathVerb::QuadTo(c, p) => {
+                    let (cx, cy) = map(c);
+                    let (x, y) = map(p);
+                    let _ = write!(d, "Q{cx:.2} {cy:.2} {x:.2} {y:.2}");
+                }
+                PathVerb::CurveTo(c1, c2, p) => {
+                    let (c1x, c1y) = map(c1);
+                    let (c2x, c2y) = map(c2);
+                    let (x, y) = map(p);
+                    let _ = write!(d, "C{c1x:.2} {c1y:.2} {c2x:.2} {c2y:.2} {x:.2} {y:.2}");
+                }
+                PathVerb::Close => d.push('Z'),
+            }
+        }
+        if !d.is_empty() {
+            let fill = rgba_hex(glyph.color_rgba);
+            let _ = writeln!(
+                svg,
+                "    <path d=\"{d}\" fill=\"{fill}\" stroke=\"none\"{}/>",
+                opacity_attr("fill-opacity", Some(glyph.color_rgba))
+            );
+        }
+    }
+    if let Some((cx, cy, ref code)) = cs.code_label {
+        write_svg_label(
+            svg,
+            &LabelOp {
+                x: cx,
+                y: cy,
+                text: code.clone(),
+                size_pt: 7.5,
+                bold: true,
+                align: TextAlign::Center,
+                color_rgba: COLOR_AXIS,
+            },
+        );
+    }
+    svg.push_str("  </g>\n");
+}
+
+pub(crate) fn draw_pdf_plate_stamp(
+    surface: &mut Surface<'_>,
+    cs: &CompiledPlateStamp,
+    shaper: &mut TextShaper,
+) {
+    let s = cs.scale as f32;
+    surface.push_transform(&Transform::from_row(
+        s,
+        0.0,
+        0.0,
+        s,
+        cs.rect_x as f32 - cs.display.bounds.min_x * s,
+        cs.rect_y as f32 - cs.display.bounds.min_y * s,
+    ));
+    let draw_poly = |surface: &mut Surface<'_>, poly: &DisplayPolygon| {
+        if poly.points.len() < 3 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(poly.points[0][0], poly.points[0][1]);
+        for p in &poly.points[1..] {
+            pb.line_to(p[0], p[1]);
+        }
+        pb.close();
+        crate::spectrum2d::fill_builder(surface, pb, poly.color_rgba);
+    };
+    let draw_line = |surface: &mut Surface<'_>, l: &DisplayLine| {
+        if !(l.width_pt > 0.0 && [l.x1, l.y1, l.x2, l.y2].iter().all(|v| v.is_finite())) {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(l.x1, l.y1);
+        pb.line_to(l.x2, l.y2);
+        let cap = match l.cap {
+            LineCap::Round => KrillaLineCap::Round,
+            LineCap::Butt => KrillaLineCap::Butt,
+            LineCap::Square => KrillaLineCap::Square,
+        };
+        crate::spectrum2d::stroke_builder(
+            surface,
+            pb,
+            l.color_rgba,
+            l.width_pt,
+            cap,
+            l.dashed.then_some([2.4, 1.8]),
+        );
+    };
+    let draw_vpath = |surface: &mut Surface<'_>, vp: &DisplayVectorPath| {
+        let build = || {
+            let mut pb = PathBuilder::new();
+            for &verb in &vp.verbs {
+                match verb {
+                    PathVerb::MoveTo(p) => pb.move_to(p[0], p[1]),
+                    PathVerb::LineTo(p) => pb.line_to(p[0], p[1]),
+                    PathVerb::QuadTo(c, p) => pb.quad_to(c[0], c[1], p[0], p[1]),
+                    PathVerb::CurveTo(c1, c2, p) => pb.cubic_to(c1[0], c1[1], c2[0], c2[1], p[0], p[1]),
+                    PathVerb::Close => pb.close(),
+                }
+            }
+            pb
+        };
+        if let Some(fill) = vp.fill_rgba {
+            crate::spectrum2d::fill_builder(surface, build(), fill);
+        }
+        if let Some(stroke) = vp.stroke_rgba.filter(|_| vp.stroke_width_pt > 0.0) {
+            let cap = match vp.stroke_cap {
+                LineCap::Round => KrillaLineCap::Round,
+                LineCap::Butt => KrillaLineCap::Butt,
+                LineCap::Square => KrillaLineCap::Square,
+            };
+            crate::spectrum2d::stroke_builder(
+                surface,
+                build(),
+                stroke,
+                vp.stroke_width_pt,
+                cap,
+                vp.dashed.then_some([2.4, 1.8]),
+            );
+        }
+    };
+
+    for poly in &cs.display.backdrop_polygons {
+        draw_poly(surface, poly);
+    }
+    for l in &cs.display.backdrop_lines {
+        draw_line(surface, l);
+    }
+    for vp in cs
+        .display
+        .vector_paths
+        .iter()
+        .filter(|v| v.layer == VectorPathLayer::Backdrop)
+    {
+        draw_vpath(surface, vp);
+    }
+    for l in &cs.display.lines {
+        draw_line(surface, l);
+    }
+    for vp in cs
+        .display
+        .vector_paths
+        .iter()
+        .filter(|v| v.layer == VectorPathLayer::Front)
+    {
+        draw_vpath(surface, vp);
+    }
+    for poly in &cs.display.polygons {
+        draw_poly(surface, poly);
+    }
+    draw_outlines(surface, &cs.display.glyph_outlines);
+    surface.pop();
+
+    if let Some((cx, cy, ref code)) = cs.code_label {
+        draw_pdf_label(
+            surface,
+            shaper,
+            &LabelOp {
+                x: cx,
+                y: cy,
+                text: code.clone(),
+                size_pt: 7.5,
+                bold: true,
+                align: TextAlign::Center,
+                color_rgba: COLOR_AXIS,
+            },
+        );
+    }
+}
+
+fn select_1d_stamp_rect(dl: &SpectrumDrawList, spec: &SpectrumExportSpec, bn: Option<[f64; 4]>) -> (f64, f64, f64, f64) {
+    let full = PlotFrame {
+        left: 18.0,
+        top: 24.0,
+        w: (spec.width_pt - 36.0).max(40.0),
+        h: (spec.height_pt - 54.0).max(40.0),
+        ppm_min: spec.ppm_min,
+        ppm_max: spec.ppm_max,
+        baseline_frac: 0.83,
+        headroom_frac: 0.16,
+        is_inset: false,
+    };
+    if let Some(b) = bn {
+        let r = inset_rect(&full, b);
+        return (r.x, r.y, r.w, r.h);
+    }
+    // Collect existing inset and legend rectangles so the stamped structure never overlaps them.
+    let taken: Vec<RectOp> = dl
+        .groups
+        .iter()
+        .filter(|g| g.id != "nmr-frames")
+        .flat_map(|g| {
+            g.ops.iter().filter_map(|op| match op {
+                DrawOp::Rect(r) => Some(r.clone()),
+                _ => None,
+            })
+        })
+        .collect();
+    let cand = free_inset_box(&full, &taken, &[], full.left + 0.82 * full.w);
+    let r = inset_rect(&full, [cand[0], cand[1], cand[2].min(0.32), cand[3].min(0.38)]);
+    (r.x, r.y, r.w, r.h)
+}
+
+/// Renders a WYSIWYG 1D NMR spectrum plate SVG with an optional stamped assigned chemical structure.
+pub fn render_spectrum_plate_svg(
+    spec: &SpectrumExportSpec,
+    stamp: Option<&SpectrumPlateStamp>,
+    fonts: &mut FontRegistry,
+) -> Result<String, RenderError> {
+    let dl = build_draw_list(spec)?;
+    let compiled_stamp = match stamp {
+        Some(st) => {
+            let rect = select_1d_stamp_rect(&dl, spec, st.box_norm);
+            compile_plate_stamp(st, rect, fonts)?
+        }
+        None => None,
+    };
+    let mut svg = render_spectrum_svg(spec)?;
+    if let Some(ref cs) = compiled_stamp
+        && let Some(close_pos) = svg.rfind("</svg>")
+    {
+        let mut stamp_xml = String::new();
+        write_svg_plate_stamp(&mut stamp_xml, "nmr-structure-stamp", cs);
+        svg.insert_str(close_pos, &stamp_xml);
+    }
+    Ok(svg)
+}
+
+/// Renders a WYSIWYG 1D NMR spectrum plate as strict **PDF 1.4** (`%PDF-1.4`) with an optional
+/// stamped assigned chemical structure.
+pub fn render_spectrum_plate_pdf(
+    spec: &SpectrumExportSpec,
+    stamp: Option<&SpectrumPlateStamp>,
+    fonts: &mut FontRegistry,
+) -> Result<Vec<u8>, RenderError> {
+    let dl = build_draw_list(spec)?;
+    let compiled_stamp = match stamp {
+        Some(st) => {
+            let rect = select_1d_stamp_rect(&dl, spec, st.box_norm);
+            compile_plate_stamp(st, rect, fonts)?
+        }
+        None => None,
+    };
+
+    let mut document = crate::spectrum2d::new_pdf_1_4(
+        Metadata::new()
+            .creator("BondSmith".to_owned())
+            .producer("BondSmith chem-render 1D NMR Plate (krilla PDF 1.4)".to_owned())
+            .title(spec.title.clone()),
+    )?;
+    let page_size = Size::from_wh(dl.width as f32, dl.height as f32).ok_or_else(|| {
+        RenderError::Pdf(format!(
+            "invalid spectrum page size {}x{}",
+            dl.width, dl.height
+        ))
+    })?;
+    let mut page = document.start_page_with(PageSettings::new(page_size));
+    let mut surface = page.surface();
+
+    with_spectrum_shaper(|shaper| {
+        for op in dl.groups.iter().flat_map(|g| &g.ops) {
+            match op {
+                DrawOp::Rect(r) => draw_pdf_rect(&mut surface, r),
+                DrawOp::Line(p) => draw_pdf_polyline(&mut surface, p),
+                DrawOp::Label(l) => draw_pdf_label(&mut surface, shaper, l),
+            }
+        }
+        if let Some(ref cs) = compiled_stamp {
+            draw_pdf_plate_stamp(&mut surface, cs, shaper);
+        }
+    });
+
+    surface.finish();
+    page.finish();
+    crate::spectrum2d::finish_pdf_1_4(document)
 }
 
 fn draw_outlines(surface: &mut Surface<'_>, outlines: &[chem_layout::GlyphOutline]) {

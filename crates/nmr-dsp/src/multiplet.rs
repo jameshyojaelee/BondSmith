@@ -7,6 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::deconv::{
+    DeconvConfig, DeconvPeak, LineShapeModel, MAX_DECONV_PEAKS, deconvolve_region,
+    detect_active_signal_regions, subtract_deconv_components,
+};
 use crate::phase::is_phase_edited_pulprog;
 use crate::reference::{Solvent, parse_solvent, stride4_mad_sigma};
 
@@ -115,10 +119,15 @@ impl Default for MultipletConfig {
 impl MultipletConfig {
     /// Build a nucleus- and pulse-program-aware [`MultipletConfig`].
     ///
-    /// For `13C` experiments, disables proton multiplet clustering (`max_cluster_hz = 0.0`)
-    /// and selects `13C` solvent exclusion windows. For phase-edited pulse programs
-    /// (`DEPT`, `APT`, `JMOD`), enables bipolar peak picking so inverted `CH2` peaks are
-    /// detected alongside positive `CH`/`CH3` resonances.
+    /// * For `13C` experiments (`13C`, `13C{1H}`), selects `13C` solvent exclusion windows and
+    ///   enables heteronuclear `19F`/`31P` multiplet detection (`-CF3` quartets, `-CF2-` triplets,
+    ///   `C–F`/`C–P` doublets across `18–320 Hz`) while keeping uncoupled close aromatic/aliphatic
+    ///   carbon singlets separated. When `nucleus` or `pulprog` explicitly flags heteronuclear
+    ///   coupling without `19F`/`31P` decoupling, widens `max_cluster_hz = 320.0`.
+    /// * For `1H` experiments with explicit heteronuclear `19F`/`31P` coupling annotations, widens
+    ///   `max_cluster_hz = 65.0` to capture `2J_HF` (`~42–58 Hz`) and `3J_HF` splittings directly.
+    /// * For phase-edited pulse programs (`DEPT`, `APT`, `JMOD`), enables bipolar peak picking so
+    ///   inverted `CH2` peaks are detected alongside positive `CH`/`CH3` resonances.
     #[must_use]
     pub fn for_experiment(nucleus: &str, pulprog: &str) -> Self {
         let nuc_clean = nucleus.trim().trim_matches(['<', '>']);
@@ -129,13 +138,90 @@ impl MultipletConfig {
             ..Self::default()
         };
         if is_c13_nucleus(cfg.nucleus.as_deref()) {
-            cfg.max_cluster_hz = 0.0;
+            cfg.max_cluster_hz = if is_explicit_hetero_coupled_c13(nuc_clean, pp_clean) {
+                320.0
+            } else {
+                0.0
+            };
+            cfg.j_tolerance_hz = 1.2;
             cfg.snr_threshold = 6.0;
-        } else if is_phase_edited_peak_picking(cfg.pulprog.as_deref()) {
-            cfg.snr_threshold = 6.0;
+        } else {
+            if is_explicit_hetero_coupled_h1(nuc_clean, pp_clean) {
+                cfg.max_cluster_hz = 65.0;
+            }
+            if is_phase_edited_peak_picking(cfg.pulprog.as_deref()) {
+                cfg.snr_threshold = 6.0;
+            }
         }
         cfg
     }
+
+    /// Build a `1H` [`MultipletConfig`] with heteronuclear `19F`/`31P` coupling clustering
+    /// enabled (`max_cluster_hz = 65.0` Hz, covering `2J_HF ≈ 42–58 Hz` and `3J_HF`).
+    #[must_use]
+    pub fn hetero_coupled_1h() -> Self {
+        Self {
+            max_cluster_hz: 65.0,
+            nucleus: Some("1H".to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// Enable or disable wide `1H` heteronuclear (`2J_HF` / `J_HP`) multiplet clustering.
+    #[must_use]
+    pub fn with_hetero_coupled_1h(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.max_cluster_hz = self.max_cluster_hz.max(65.0);
+        } else if (self.max_cluster_hz - 65.0).abs() < 1e-9 {
+            self.max_cluster_hz = 18.5;
+        }
+        self
+    }
+}
+
+fn is_explicit_hetero_coupled_c13(nucleus: &str, pulprog: &str) -> bool {
+    let n = nucleus.to_ascii_lowercase();
+    let p = pulprog.to_ascii_lowercase();
+    let f_or_p_dec = n.contains("19f}")
+        || n.contains(",19f")
+        || n.contains("31p}")
+        || n.contains(",31p")
+        || p.contains("fdec")
+        || p.contains("19fdec")
+        || p.contains("31pdec");
+    if f_or_p_dec {
+        return false;
+    }
+    n.contains("+19f")
+        || n.contains("+31p")
+        || n.contains("cf")
+        || n.contains("cp")
+        || p.contains("19f")
+        || p.contains("31p")
+        || p.contains("_cf")
+        || p.contains("_cp")
+}
+
+fn is_explicit_c13_f_p_decoupled(nucleus: Option<&str>, pulprog: Option<&str>) -> bool {
+    let n = nucleus.unwrap_or("").to_ascii_lowercase();
+    let p = pulprog.unwrap_or("").to_ascii_lowercase();
+    (n.contains("19f}") || n.contains(",19f") || p.contains("19fdec") || p.contains("fdec"))
+        && (n.contains("31p}") || n.contains(",31p") || !n.contains("31p"))
+}
+
+fn is_explicit_hetero_coupled_h1(nucleus: &str, pulprog: &str) -> bool {
+    let n = nucleus.to_ascii_lowercase();
+    let p = pulprog.to_ascii_lowercase();
+    if n.contains("{19f}") || n.contains("{31p}") || p.contains("fdec") || p.contains("ig") {
+        return false;
+    }
+    n.contains("hf")
+        || n.contains("hp")
+        || n.contains("+19f")
+        || n.contains("+31p")
+        || p.contains("hf")
+        || p.contains("19f")
+        || p.contains("31p")
 }
 
 fn is_c13_nucleus(nucleus: Option<&str>) -> bool {
@@ -640,7 +726,22 @@ pub fn calibrate_integrals(regions: &mut [IntegralRegion1D], ref_idx: usize, ref
 }
 
 /// Classify a sorted (descending Hz) multiplet cluster into `(multiplicity, j_hz)`.
-fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String, Vec<f64>) {
+#[must_use]
+pub fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String, Vec<f64>) {
+    classify_multiplet_with_max_j(lines_hz, heights, j_tol, 18.5)
+}
+
+/// Classify a sorted (descending Hz) multiplet cluster into `(multiplicity, j_hz)` with
+/// configurable upper scalar coupling bound `max_j_hz` (supporting both `1H` homonuclear
+/// multiplets up to 32 lines via recursive $2^k$ multiplet-tree peeling and heteronuclear
+/// `2J_HF` / `1J_CF` / `1J_CP` splittings).
+#[must_use]
+pub fn classify_multiplet_with_max_j(
+    lines_hz: &[f64],
+    heights: &[f64],
+    j_tol: f64,
+    max_j_hz: f64,
+) -> (String, Vec<f64>) {
     let m = lines_hz.len();
     if m == 0 {
         return ("m".to_string(), Vec::new());
@@ -652,6 +753,11 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
     let d: Vec<f64> = lines_hz.windows(2).map(|w| (w[0] - w[1]).abs()).collect();
     let max_h = heights.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
     let min_h = heights.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_j_cap = if max_j_hz.is_finite() && max_j_hz > 0.0 {
+        max_j_hz
+    } else {
+        18.5
+    };
 
     let all_spacings_equal = |spacings: &[f64]| -> bool {
         let mn = spacings.iter().copied().fold(f64::INFINITY, f64::min);
@@ -661,14 +767,14 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
 
     match m {
         2 => {
-            if d[0] <= 18.5 && min_h / max_h >= 0.35 {
+            if d[0] <= max_j_cap && min_h / max_h >= 0.35 {
                 ("d".to_string(), vec![d[0]])
             } else {
                 ("m".to_string(), Vec::new())
             }
         }
         3 => {
-            let equal = (d[0] - d[1]).abs() <= j_tol;
+            let equal = (d[0] - d[1]).abs() <= j_tol && 0.5 * (d[0] + d[1]) <= max_j_cap;
             // Approx 1:2:1 triplet (center taller than both wings; generous bounds for
             // AA'BB' magnetic inequivalence, roofing, and shimming).
             let shape_ok = heights[1] > heights[0]
@@ -691,9 +797,9 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
                 && (heights[0] / heights[1]) >= 0.12
                 && (heights[3] / heights[2]) >= 0.12
                 && (heights[1].min(heights[2]) / heights[1].max(heights[2])) >= 0.50;
-            if eq3 && q_shape {
-                let j = (d[0] + d[1] + d[2]) / 3.0;
-                return ("q".to_string(), vec![j]);
+            let j_q = (d[0] + d[1] + d[2]) / 3.0;
+            if eq3 && q_shape && j_q <= max_j_cap {
+                return ("q".to_string(), vec![j_q]);
             }
 
             // 2. Check doublet of doublets (dd): d12 ≈ d34 and d13 ≈ d24, roughly 1:1:1:1
@@ -710,11 +816,12 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
                 if j_small > j_big {
                     std::mem::swap(&mut j_big, &mut j_small);
                 }
-                if (j_big - j_small).abs() > j_tol {
+                if (j_big - j_small).abs() > j_tol && j_big <= max_j_cap {
                     return ("dd".to_string(), vec![j_big, j_small]);
                 }
             }
-            ("m".to_string(), Vec::new())
+            peel_multiplet_tree(lines_hz, heights, j_tol, max_j_cap)
+                .unwrap_or_else(|| ("m".to_string(), Vec::new()))
         }
         5 => {
             // Quintet (p): 4 equal spacings & approx 1:4:6:4:1 bell profile
@@ -725,28 +832,28 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
                 && heights[2] >= heights[3] * 0.90
                 && heights[2] > heights[0] * 2.0
                 && heights[2] > heights[4] * 2.0;
-            if eq4 && bell {
-                let j = d.iter().sum::<f64>() / 4.0;
-                ("p".to_string(), vec![j])
+            let j_p = d.iter().sum::<f64>() / 4.0;
+            if eq4 && bell && j_p <= max_j_cap {
+                ("p".to_string(), vec![j_p])
             } else {
-                ("m".to_string(), Vec::new())
+                peel_multiplet_tree(lines_hz, heights, j_tol, max_j_cap)
+                    .unwrap_or_else(|| ("m".to_string(), Vec::new()))
             }
         }
         6 => {
             // 1. Check sextet (sext): 5 equal spacings & 1:5:10:10:5:1 bell profile
+            let j_sext = d.iter().sum::<f64>() / 5.0;
             if all_spacings_equal(&d)
+                && j_sext <= max_j_cap
                 && heights[1] > heights[0] * 1.5
                 && heights[4] > heights[5] * 1.5
                 && heights[2] > heights[1] * 1.2
                 && heights[3] > heights[4] * 1.2
             {
-                let j = d.iter().sum::<f64>() / 5.0;
-                return ("sext".to_string(), vec![j]);
+                return ("sext".to_string(), vec![j_sext]);
             }
 
             // 2. Check td (J_t > J_d): lines = {-Jt-Jd/2, -Jt+Jd/2, -Jd/2, +Jd/2, +Jt-Jd/2, +Jt+Jd/2}
-            //    Spacings: d[0] ≈ d[2] ≈ d[4] = J_d, and (l0-l2) ≈ (l1-l3) ≈ (l2-l4) ≈ (l3-l5) = J_t
-            //    Heights: 1:1:2:2:1:1 (middle pair taller than outer pairs).
             let td_d = [d[0], d[2], d[4]];
             let td_t = [
                 (lines_hz[0] - lines_hz[2]).abs(),
@@ -761,14 +868,12 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
             if all_spacings_equal(&td_d) && all_spacings_equal(&td_t) && td_shape {
                 let jt = td_t.iter().sum::<f64>() / 4.0;
                 let jd = td_d.iter().sum::<f64>() / 3.0;
-                if jt > jd + j_tol {
+                if jt > jd + j_tol && jt <= max_j_cap {
                     return ("td".to_string(), vec![jt, jd]);
                 }
             }
 
             // 3. Check non-overlapping dt (J_d > 2 * J_t): two 1:2:1 triplets
-            //    d[0] ≈ d[1] ≈ d[3] ≈ d[4] = J_t; (l0-l3) ≈ (l1-l4) ≈ (l2-l5) = J_d
-            //    Heights: 1:2:1:1:2:1 (h[1] and h[4] are the triplet centers).
             let dt_nonov_t = [d[0], d[1], d[3], d[4]];
             let dt_nonov_d = [
                 (lines_hz[0] - lines_hz[3]).abs(),
@@ -782,16 +887,12 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
             if all_spacings_equal(&dt_nonov_t) && all_spacings_equal(&dt_nonov_d) && dt_shape {
                 let jd = dt_nonov_d.iter().sum::<f64>() / 3.0;
                 let jt = dt_nonov_t.iter().sum::<f64>() / 4.0;
-                if jd > jt + j_tol {
+                if jd > jt + j_tol && jd <= max_j_cap {
                     return ("dt".to_string(), vec![jd, jt]);
                 }
             }
 
             // 4. Check overlapping dt (J_t < J_d < 2 * J_t):
-            //    Ordered lines: {-Jd/2-Jt, -Jd/2, +Jd/2-Jt, -Jd/2+Jt, +Jd/2, +Jd/2+Jt}
-            //    Triplet 1 = {l0, l1, l3} (spacing J_t), Triplet 2 = {l2, l4, l5} (spacing J_t),
-            //    Doublet pairs = (l0, l2), (l1, l4), (l3, l5) (spacing J_d).
-            //    Heights: 1:2:1:1:2:1 (h[1] and h[4] are the triplet centers).
             let dt_ov_t = [
                 (lines_hz[0] - lines_hz[1]).abs(),
                 (lines_hz[1] - lines_hz[3]).abs(),
@@ -810,31 +911,437 @@ fn classify_multiplet(lines_hz: &[f64], heights: &[f64], j_tol: f64) -> (String,
             if all_spacings_equal(&dt_ov_t) && all_spacings_equal(&dt_ov_d) && dt_ov_shape {
                 let jd = dt_ov_d.iter().sum::<f64>() / 3.0;
                 let jt = dt_ov_t.iter().sum::<f64>() / 4.0;
-                if jd > jt + j_tol {
+                if jd > jt + j_tol && jd <= max_j_cap {
                     return ("dt".to_string(), vec![jd, jt]);
                 }
             }
 
-            ("m".to_string(), Vec::new())
+            peel_multiplet_tree(lines_hz, heights, j_tol, max_j_cap)
+                .unwrap_or_else(|| ("m".to_string(), Vec::new()))
         }
         7 => {
+            let j_sept = d.iter().sum::<f64>() / 6.0;
             if all_spacings_equal(&d)
+                && j_sept <= max_j_cap
                 && heights[3] > heights[0] * 3.0
                 && heights[3] > heights[6] * 3.0
                 && heights[2] > heights[1]
                 && heights[4] > heights[5]
             {
-                let j = d.iter().sum::<f64>() / 6.0;
-                ("sept".to_string(), vec![j])
+                ("sept".to_string(), vec![j_sept])
             } else if let Some(res) = try_second_order_binomial_lattice(lines_hz, heights, j_tol) {
+                res
+            } else if let Some(res) = peel_multiplet_tree(lines_hz, heights, j_tol, max_j_cap) {
                 res
             } else {
                 ("m".to_string(), Vec::new())
             }
         }
-        _ => try_second_order_binomial_lattice(lines_hz, heights, j_tol)
+        _ => peel_multiplet_tree(lines_hz, heights, j_tol, max_j_cap)
+            .or_else(|| try_second_order_binomial_lattice(lines_hz, heights, j_tol))
             .unwrap_or_else(|| ("m".to_string(), Vec::new())),
     }
+}
+
+/// Recursive $2^k$ multiplet-tree peel classifier for 4..=32 line first-order multiplets
+/// (`ddd`, `dddd`, `dq`, `qd`, `tt`, `ddt`, `dtd`, `tdd`, `tdt`, etc.).
+///
+/// Peels the smallest coupling constant $J_{\min}$ first using roof-cancelled centrosymmetric
+/// integer binomial weights ($\sum w_i = 2^K$), averages all $2^{k-1}$ peeled doublet intervals
+/// at every tree level for sub-0.05 Hz precision, and forward-verifies the reconstructed stick
+/// spectrum against the input lines.
+fn peel_multiplet_tree(
+    lines_hz: &[f64],
+    heights: &[f64],
+    j_tol: f64,
+    max_j_hz: f64,
+) -> Option<(String, Vec<f64>)> {
+    let m = lines_hz.len();
+    if !(2..=32).contains(&m) || heights.len() != m {
+        return None;
+    }
+    if !lines_hz.iter().all(|v| v.is_finite())
+        || !heights.iter().all(|h| h.is_finite() && *h > 0.0)
+    {
+        return None;
+    }
+    let tol = if j_tol.is_finite() && j_tol > 0.0 {
+        j_tol.max(0.15)
+    } else {
+        0.6
+    };
+
+    for w in lines_hz.windows(2) {
+        if w[0] - w[1] < 0.12 {
+            return None;
+        }
+    }
+
+    let h_first = heights[0];
+    let h_last = heights[m - 1];
+    if h_first.min(h_last) / h_first.max(h_last).max(1e-30) < 0.30 {
+        return None;
+    }
+
+    let center_hz = 0.5 * (lines_hz[0] + lines_hz[m - 1]);
+    for i in 0..m {
+        let mirror = lines_hz[m - 1 - i];
+        if ((lines_hz[i] - center_hz) + (mirror - center_hz)).abs() > 1.65 * tol {
+            return None;
+        }
+    }
+
+    let sym_h: Vec<f64> = (0..m)
+        .map(|i| 0.5 * (heights[i] + heights[m - 1 - i]))
+        .collect();
+    let u0 = sym_h[0].max(1e-30);
+    let raw_total_w = sym_h.iter().sum::<f64>() / u0;
+
+    let mut cand_ks: Vec<u32> = (1u32..=6)
+        .filter(|&k| {
+            let cap = 1usize << k;
+            let cap_f = cap as f64;
+            cap >= m && raw_total_w >= 0.52 * cap_f && raw_total_w <= 1.70 * cap_f
+        })
+        .collect();
+    cand_ks.sort_by(|&a, &b| {
+        let da = (raw_total_w - (1u32 << a) as f64).abs();
+        let db = (raw_total_w - (1u32 << b) as f64).abs();
+        da.total_cmp(&db)
+    });
+
+    for k in cand_ks {
+        let target_sum = 1u32 << k;
+        let Some(weights) = quantize_centrosymmetric_weights(&sym_h, target_sum) else {
+            continue;
+        };
+        let init_nodes: Vec<(f64, u32)> = lines_hz.iter().copied().zip(weights).collect();
+        let mut budget = 256usize;
+        let Some(mut peeled_js) = peel_tree_recursive(&init_nodes, tol, max_j_hz, &mut budget)
+        else {
+            continue;
+        };
+        if peeled_js.len() != k as usize {
+            continue;
+        }
+        peeled_js.sort_by(|a, b| b.total_cmp(a));
+        let (label, grouped_js) = group_peeled_couplings(&peeled_js, tol);
+        if label.is_empty() || label == "m" {
+            continue;
+        }
+        if verify_forward_stick_lattice(center_hz, &peeled_js, lines_hz, tol) {
+            return Some((label, grouped_js));
+        }
+    }
+    None
+}
+
+fn quantize_centrosymmetric_weights(sym_h: &[f64], target_sum: u32) -> Option<Vec<u32>> {
+    let m = sym_h.len();
+    if m < 2 || target_sum < m as u32 {
+        return None;
+    }
+    let total_h: f64 = sym_h.iter().sum();
+    let unit = (total_h / f64::from(target_sum)).max(1e-30);
+    if (sym_h[0] / unit) < 0.45 || (sym_h[0] / unit) > 1.85 {
+        return None;
+    }
+
+    let mut w = vec![1u32; m];
+    let half = m / 2;
+    for i in 1..half {
+        let est = (sym_h[i] / unit).round().clamp(1.0, f64::from(target_sum));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let wi = est as u32;
+        w[i] = wi;
+        w[m - 1 - i] = wi;
+    }
+    if m % 2 == 1 {
+        let raw_mid = (sym_h[half] / unit).clamp(2.0, f64::from(target_sum));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut even_mid = ((raw_mid * 0.5).round() as u32).max(1) * 2;
+        if even_mid >= target_sum {
+            even_mid = 2;
+        }
+        w[half] = even_mid;
+    }
+
+    for _ in 0..16 {
+        let cur: u32 = w.iter().sum();
+        if cur == target_sum {
+            break;
+        }
+        if cur < target_sum {
+            let mut best_idx = None;
+            let mut best_residual = f64::NEG_INFINITY;
+            for i in 1..=half {
+                if i == half && m.is_multiple_of(2) {
+                    continue;
+                }
+                let res = (sym_h[i] / unit) - f64::from(w[i]);
+                if res > best_residual {
+                    best_residual = res;
+                    best_idx = Some(i);
+                }
+            }
+            let Some(bi) = best_idx else { break };
+            if m % 2 == 1 && bi == half {
+                w[half] += 2;
+            } else {
+                w[bi] += 1;
+                w[m - 1 - bi] += 1;
+            }
+        } else {
+            let mut best_idx = None;
+            let mut best_residual = f64::INFINITY;
+            for i in 1..=half {
+                if i == half && m.is_multiple_of(2) {
+                    continue;
+                }
+                let min_allowed = if m % 2 == 1 && i == half { 2 } else { 1 };
+                if w[i] <= min_allowed {
+                    continue;
+                }
+                let res = (sym_h[i] / unit) - f64::from(w[i]);
+                if res < best_residual {
+                    best_residual = res;
+                    best_idx = Some(i);
+                }
+            }
+            let Some(bi) = best_idx else { break };
+            if m % 2 == 1 && bi == half {
+                w[half] -= 2;
+            } else {
+                w[bi] -= 1;
+                w[m - 1 - bi] -= 1;
+            }
+        }
+    }
+
+    if w.iter().sum::<u32>() != target_sum {
+        return None;
+    }
+
+    for i in 0..m {
+        let obs_norm = sym_h[i] / unit;
+        let wf = f64::from(w[i]);
+        if (obs_norm - wf).abs() > 0.55 + 0.28 * wf {
+            return None;
+        }
+    }
+    Some(w)
+}
+
+fn peel_tree_recursive(
+    nodes: &[(f64, u32)],
+    tol: f64,
+    max_j_hz: f64,
+    budget: &mut usize,
+) -> Option<Vec<f64>> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+
+    if nodes.len() == 1 && nodes[0].1 == 1 {
+        return Some(Vec::new());
+    }
+    let len = nodes.len();
+    if len < 2 || nodes[0].1 != 1 || nodes[len - 1].1 != 1 {
+        return None;
+    }
+
+    let j_left = nodes[0].0 - nodes[1].0;
+    let j_right = nodes[len - 2].0 - nodes[len - 1].0;
+    if (j_left - j_right).abs() > 1.45 * tol {
+        return None;
+    }
+    let j_cand = 0.5 * (j_left + j_right);
+    if !(0.20..=max_j_hz).contains(&j_cand) {
+        return None;
+    }
+
+    let mut rem: Vec<u32> = nodes.iter().map(|n| n.1).collect();
+    let mut parents: Vec<(f64, u32)> = Vec::with_capacity(len);
+    let mut j_weighted_sum = 0.0_f64;
+    let mut j_weight_total = 0u32;
+
+    match_step_pairs(
+        nodes,
+        &mut rem,
+        0,
+        j_cand,
+        tol,
+        max_j_hz,
+        &mut parents,
+        &mut j_weighted_sum,
+        &mut j_weight_total,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_step_pairs(
+    nodes: &[(f64, u32)],
+    rem: &mut [u32],
+    start_idx: usize,
+    j_cand: f64,
+    tol: f64,
+    max_j_hz: f64,
+    parents: &mut Vec<(f64, u32)>,
+    j_weighted_sum: &mut f64,
+    j_weight_total: &mut u32,
+    budget: &mut usize,
+) -> Option<Vec<f64>> {
+    let mut idx = start_idx;
+    while idx < rem.len() && rem[idx] == 0 {
+        idx += 1;
+    }
+    if idx >= rem.len() {
+        if *j_weight_total == 0 {
+            return None;
+        }
+        let j_step = *j_weighted_sum / f64::from(*j_weight_total);
+        if !(0.20..=max_j_hz).contains(&j_step) {
+            return None;
+        }
+        let merged = merge_parent_nodes(parents, 0.45 * tol);
+        let mut tail = peel_tree_recursive(&merged, tol, max_j_hz, budget)?;
+        tail.push(j_step);
+        return Some(tail);
+    }
+
+    let need = rem[idx];
+    let f_hi = nodes[idx].0;
+    let mut cands: Vec<(usize, f64)> = Vec::new();
+    for p in (idx + 1)..nodes.len() {
+        if rem[p] < need {
+            continue;
+        }
+        let diff = f_hi - nodes[p].0;
+        if diff > j_cand + 1.45 * tol {
+            break;
+        }
+        if (diff - j_cand).abs() <= 1.45 * tol {
+            cands.push((p, (diff - j_cand).abs()));
+        }
+    }
+    cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    for (p, _) in cands.into_iter().take(2) {
+        let step_j = f_hi - nodes[p].0;
+        let mid_f = 0.5 * (f_hi + nodes[p].0);
+        rem[idx] = 0;
+        rem[p] -= need;
+        parents.push((mid_f, need));
+        *j_weighted_sum += step_j * f64::from(need);
+        *j_weight_total += need;
+
+        if let Some(res) = match_step_pairs(
+            nodes,
+            rem,
+            idx + 1,
+            j_cand,
+            tol,
+            max_j_hz,
+            parents,
+            j_weighted_sum,
+            j_weight_total,
+            budget,
+        ) {
+            return Some(res);
+        }
+
+        *j_weight_total -= need;
+        *j_weighted_sum -= step_j * f64::from(need);
+        parents.pop();
+        rem[p] += need;
+        rem[idx] = need;
+    }
+    None
+}
+
+fn merge_parent_nodes(raw: &[(f64, u32)], merge_tol: f64) -> Vec<(f64, u32)> {
+    let mut sorted = raw.to_vec();
+    sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out: Vec<(f64, u32)> = Vec::with_capacity(sorted.len());
+    for (f, w) in sorted {
+        if w == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && (last.0 - f).abs() <= merge_tol
+        {
+            let tot = last.1 + w;
+            last.0 = (last.0 * f64::from(last.1) + f * f64::from(w)) / f64::from(tot);
+            last.1 = tot;
+            continue;
+        }
+        out.push((f, w));
+    }
+    out
+}
+
+fn group_peeled_couplings(sorted_desc_js: &[f64], tol: f64) -> (String, Vec<f64>) {
+    if sorted_desc_js.is_empty() {
+        return ("m".to_string(), Vec::new());
+    }
+    let mut groups: Vec<Vec<f64>> = Vec::new();
+    for &j in sorted_desc_js {
+        if let Some(last_grp) = groups.last_mut() {
+            let mean = last_grp.iter().sum::<f64>() / last_grp.len() as f64;
+            if (mean - j).abs() <= tol {
+                last_grp.push(j);
+                continue;
+            }
+        }
+        groups.push(vec![j]);
+    }
+
+    let mut label = String::new();
+    let mut out_js = Vec::with_capacity(groups.len());
+    for grp in &groups {
+        let mean_j = grp.iter().sum::<f64>() / grp.len() as f64;
+        let token = match grp.len() {
+            1 => "d",
+            2 => "t",
+            3 => "q",
+            4 => "p",
+            5 => "sext",
+            6 => "sept",
+            7 => "oct",
+            8 => "non",
+            _ => return ("m".to_string(), Vec::new()),
+        };
+        label.push_str(token);
+        out_js.push(mean_j);
+    }
+    (label, out_js)
+}
+
+fn verify_forward_stick_lattice(
+    center_hz: f64,
+    couplings_hz: &[f64],
+    observed_lines_hz: &[f64],
+    tol: f64,
+) -> bool {
+    let mut sticks: Vec<(f64, u32)> = vec![(center_hz, 1)];
+    for &j in couplings_hz {
+        let half = 0.5 * j;
+        let mut next = Vec::with_capacity(sticks.len() * 2);
+        for &(f, w) in &sticks {
+            next.push((f + half, w));
+            next.push((f - half, w));
+        }
+        sticks = merge_parent_nodes(&next, 0.30_f64.min(0.45 * tol));
+    }
+    if sticks.len() != observed_lines_hz.len() {
+        return false;
+    }
+    sticks
+        .iter()
+        .zip(observed_lines_hz)
+        .all(|((f_sim, _), &f_obs)| (*f_sim - f_obs).abs() <= 1.50 * tol)
 }
 
 /// Detect a pseudo-first-order symmetric binomial multiplet (`p` quintet or `t` triplet) when
@@ -1007,12 +1514,435 @@ fn find_cluster_bounds(
     (k_start, k_end)
 }
 
+/// Detected `13C` heteronuclear multiplet group (`-CF3` quartet, `-CF2-` triplet,
+/// `C–F`/`C–P` doublet, or `dd`) or ordinary uncoupled carbon singlet.
+#[derive(Debug, Clone)]
+struct C13ClusterSpec {
+    peak_indices: Vec<usize>,
+    is_contiguous: bool,
+    multiplicity: String,
+    j_hz: Vec<f64>,
+}
+
+/// Detect heteronuclear `19F`/`31P`-coupled `13C` multiplets (`18.0..=max_hz` Hz, default up to
+/// `320.0 Hz`) on a sorted (descending Hz) `13C` peak list without shattering `-CF3` (`q`),
+/// `-CF2-` (`t`), or `C–F`/`C–P` (`d`/`dd`) signals into fake carbon singlets, even when an
+/// unrelated carbon singlet is interleaved inside a wide `-CF3` quartet.
+fn group_c13_heteronuclear_clusters(
+    peaks: &[Peak1D],
+    cfg: &MultipletConfig,
+    phase_edited: bool,
+) -> Vec<C13ClusterSpec> {
+    let m = peaks.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    if is_explicit_c13_f_p_decoupled(cfg.nucleus.as_deref(), cfg.pulprog.as_deref()) {
+        return (0..m)
+            .map(|i| C13ClusterSpec {
+                peak_indices: vec![i],
+                is_contiguous: true,
+                multiplicity: "s".to_string(),
+                j_hz: Vec::new(),
+            })
+            .collect();
+    }
+
+    let min_j_hz = 18.0_f64;
+    let max_j_hz = if cfg.max_cluster_hz.is_finite() && cfg.max_cluster_hz > 320.0 {
+        cfg.max_cluster_hz
+    } else {
+        320.0
+    };
+    let j_tol = if cfg.j_tolerance_hz.is_finite() && cfg.j_tolerance_hz > 0.0 {
+        cfg.j_tolerance_hz.max(1.0)
+    } else {
+        1.2
+    };
+    let explicit_hetero = cfg.max_cluster_hz >= 18.0
+        || is_explicit_hetero_coupled_c13(
+            cfg.nucleus.as_deref().unwrap_or(""),
+            cfg.pulprog.as_deref().unwrap_or(""),
+        );
+
+    let same_sign = |a: usize, b: usize| -> bool {
+        !phase_edited || ((peaks[a].intensity < 0.0) == (peaks[b].intensity < 0.0))
+    };
+
+    let mut claimed = vec![false; m];
+    let mut specs: Vec<C13ClusterSpec> = Vec::new();
+
+    // 1. 4-line 1:3:3:1 quartets (-CF3, 1J_CF ~ 245-290 Hz or 2J_CF ~ 28-45 Hz).
+    loop {
+        let mut best_q: Option<([usize; 4], f64, f64)> = None;
+        for i0 in 0..m {
+            if claimed[i0] {
+                continue;
+            }
+            for i1 in (i0 + 1)..m {
+                if claimed[i1] || !same_sign(i0, i1) {
+                    continue;
+                }
+                let d01 = peaks[i0].hz_unrounded - peaks[i1].hz_unrounded;
+                if d01 < min_j_hz {
+                    continue;
+                }
+                if d01 > max_j_hz {
+                    break;
+                }
+                for i2 in (i1 + 1)..m {
+                    if claimed[i2] || !same_sign(i0, i2) {
+                        continue;
+                    }
+                    let d12 = peaks[i1].hz_unrounded - peaks[i2].hz_unrounded;
+                    if d12 > d01 + j_tol {
+                        break;
+                    }
+                    if (d12 - d01).abs() > j_tol || !(min_j_hz..=max_j_hz).contains(&d12) {
+                        continue;
+                    }
+                    for i3 in (i2 + 1)..m {
+                        if claimed[i3] || !same_sign(i0, i3) {
+                            continue;
+                        }
+                        let d23 = peaks[i2].hz_unrounded - peaks[i3].hz_unrounded;
+                        if d23 > d01 + j_tol {
+                            break;
+                        }
+                        let d_min = d01.min(d12).min(d23);
+                        let d_max = d01.max(d12).max(d23);
+                        if d_max - d_min > j_tol || !(min_j_hz..=max_j_hz).contains(&d23) {
+                            continue;
+                        }
+                        let h0 = peaks[i0].intensity.abs();
+                        let h1 = peaks[i1].intensity.abs();
+                        let h2 = peaks[i2].intensity.abs();
+                        let h3 = peaks[i3].intensity.abs();
+                        let outer = 0.5 * (h0 + h3);
+                        let inner = 0.5 * (h1 + h2);
+                        let ratio = inner / outer.max(1e-30);
+                        let inner_sym = h1.min(h2) / h1.max(h2).max(1e-30);
+                        let outer_sym = h0.min(h3) / h0.max(h3).max(1e-30);
+                        if (1.75..=4.80).contains(&ratio) && inner_sym >= 0.60 && outer_sym >= 0.45
+                        {
+                            let j_mean = (d01 + d12 + d23) / 3.0;
+                            let err = (d_max - d_min) / j_tol + ((ratio - 3.0).abs() / 3.0);
+                            if best_q.is_none_or(|(_, _, b_err)| err < b_err) {
+                                best_q = Some(([i0, i1, i2, i3], j_mean, err));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some((idxs, j_mean, _)) = best_q else {
+            break;
+        };
+        for &idx in &idxs {
+            claimed[idx] = true;
+        }
+        let is_contig = idxs[3] - idxs[0] == 3;
+        specs.push(C13ClusterSpec {
+            peak_indices: idxs.to_vec(),
+            is_contiguous: is_contig,
+            multiplicity: "q".to_string(),
+            j_hz: vec![j_mean],
+        });
+    }
+
+    // 2. 3-line 1:2:1 triplets (-CF2-, 1J_CF ~ 230-265 Hz or 2J_CF ~ 18-40 Hz;
+    //    strictly excludes 1:1:1 deuterated solvent triplets whose wing/center ratio is ~1.0).
+    loop {
+        let mut best_t: Option<([usize; 3], f64, f64)> = None;
+        for i0 in 0..m {
+            if claimed[i0] {
+                continue;
+            }
+            for i1 in (i0 + 1)..m {
+                if claimed[i1] || !same_sign(i0, i1) {
+                    continue;
+                }
+                let d01 = peaks[i0].hz_unrounded - peaks[i1].hz_unrounded;
+                if d01 < min_j_hz {
+                    continue;
+                }
+                if d01 > max_j_hz {
+                    break;
+                }
+                for i2 in (i1 + 1)..m {
+                    if claimed[i2] || !same_sign(i0, i2) {
+                        continue;
+                    }
+                    let d12 = peaks[i1].hz_unrounded - peaks[i2].hz_unrounded;
+                    if d12 > d01 + j_tol {
+                        break;
+                    }
+                    if (d01 - d12).abs() > j_tol || !(min_j_hz..=max_j_hz).contains(&d12) {
+                        continue;
+                    }
+                    let h0 = peaks[i0].intensity.abs();
+                    let h1 = peaks[i1].intensity.abs();
+                    let h2 = peaks[i2].intensity.abs();
+                    let r0 = h0 / h1.max(1e-30);
+                    let r2 = h2 / h1.max(1e-30);
+                    let wing_sym = h0.min(h2) / h0.max(h2).max(1e-30);
+                    if (0.28..=0.72).contains(&r0)
+                        && (0.28..=0.72).contains(&r2)
+                        && wing_sym >= 0.55
+                    {
+                        let j_mean = 0.5 * (d01 + d12);
+                        let err = (d01 - d12).abs() / j_tol
+                            + (0.5 * (r0 + r2) - 0.5).abs() * 2.0;
+                        if best_t.is_none_or(|(_, _, b_err)| err < b_err) {
+                            best_t = Some(([i0, i1, i2], j_mean, err));
+                        }
+                    }
+                }
+            }
+        }
+        let Some((idxs, j_mean, _)) = best_t else {
+            break;
+        };
+        for &idx in &idxs {
+            claimed[idx] = true;
+        }
+        let is_contig = idxs[2] - idxs[0] == 2;
+        specs.push(C13ClusterSpec {
+            peak_indices: idxs.to_vec(),
+            is_contiguous: is_contig,
+            multiplicity: "t".to_string(),
+            j_hz: vec![j_mean],
+        });
+    }
+
+    // 3. 4-line 1:1:1:1 `dd` and 2-line 1:1 `d` (C-F / C-P doublets in 13C{1H} or explicit mode).
+    if !phase_edited || explicit_hetero {
+        // 3a. Contiguous 4-line 1:1:1:1 `dd`
+        let mut i = 0usize;
+        while i + 3 < m {
+            if !claimed[i]
+                && !claimed[i + 1]
+                && !claimed[i + 2]
+                && !claimed[i + 3]
+                && same_sign(i, i + 1)
+                && same_sign(i, i + 2)
+                && same_sign(i, i + 3)
+            {
+                let d12 = peaks[i].hz_unrounded - peaks[i + 1].hz_unrounded;
+                let d34 = peaks[i + 2].hz_unrounded - peaks[i + 3].hz_unrounded;
+                let d13 = peaks[i].hz_unrounded - peaks[i + 2].hz_unrounded;
+                let d24 = peaks[i + 1].hz_unrounded - peaks[i + 3].hz_unrounded;
+                let hs = [
+                    peaks[i].intensity.abs(),
+                    peaks[i + 1].intensity.abs(),
+                    peaks[i + 2].intensity.abs(),
+                    peaks[i + 3].intensity.abs(),
+                ];
+                let h_min = hs.iter().copied().fold(f64::INFINITY, f64::min);
+                let h_max = hs.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
+                let mut j_big = 0.5 * (d13 + d24);
+                let mut j_small = 0.5 * (d12 + d34);
+                if j_small > j_big {
+                    std::mem::swap(&mut j_big, &mut j_small);
+                }
+                if (d12 - d34).abs() <= j_tol
+                    && (d13 - d24).abs() <= j_tol
+                    && (min_j_hz..=max_j_hz).contains(&j_small)
+                    && (min_j_hz..=max_j_hz).contains(&j_big)
+                    && (j_big - j_small) > j_tol
+                    && h_min / h_max >= 0.78
+                {
+                    for slot in &mut claimed[i..=(i + 3)] {
+                        *slot = true;
+                    }
+                    specs.push(C13ClusterSpec {
+                        peak_indices: vec![i, i + 1, i + 2, i + 3],
+                        is_contiguous: true,
+                        multiplicity: "dd".to_string(),
+                        j_hz: vec![j_big, j_small],
+                    });
+                    i += 4;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        // 3b. Symmetric 1:1 `C-F` / `C-P` doublets (`18..=320 Hz`), matched greedily by best 1:1 ratio.
+        let min_doublet_sym = if explicit_hetero { 0.65 } else { 0.82 };
+        let mut doublet_cands: Vec<(usize, usize, f64, f64)> = Vec::new();
+        for a in 0..(m.saturating_sub(1)) {
+            if claimed[a] {
+                continue;
+            }
+            // Allow skipping at most 1 already-claimed or interleaved peak when explicit_hetero,
+            // otherwise require adjacent unclaimed peaks in 13C{1H}.
+            let max_b = if explicit_hetero {
+                (a + 2).min(m - 1)
+            } else {
+                a + 1
+            };
+            for b in (a + 1)..=max_b {
+                if claimed[b] || !same_sign(a, b) {
+                    continue;
+                }
+                let d = peaks[a].hz_unrounded - peaks[b].hz_unrounded;
+                if !(min_j_hz..=max_j_hz).contains(&d) {
+                    continue;
+                }
+                let ha = peaks[a].intensity.abs();
+                let hb = peaks[b].intensity.abs();
+                let sym = ha.min(hb) / ha.max(hb).max(1e-30);
+                if sym >= min_doublet_sym {
+                    doublet_cands.push((a, b, d, sym));
+                }
+            }
+        }
+        doublet_cands.sort_by(|x, y| y.3.total_cmp(&x.3).then_with(|| x.2.total_cmp(&y.2)));
+        for (a, b, d, _) in doublet_cands {
+            if claimed[a] || claimed[b] {
+                continue;
+            }
+            claimed[a] = true;
+            claimed[b] = true;
+            specs.push(C13ClusterSpec {
+                peak_indices: vec![a, b],
+                is_contiguous: b - a == 1,
+                multiplicity: "d".to_string(),
+                j_hz: vec![d],
+            });
+        }
+    }
+
+    // 4. Remaining unclaimed 13C singlets.
+    for (idx, &is_claimed) in claimed.iter().enumerate() {
+        if !is_claimed {
+            let mult = if phase_edited && peaks[idx].intensity < 0.0 {
+                "CH2 (inv)".to_string()
+            } else {
+                "s".to_string()
+            };
+            specs.push(C13ClusterSpec {
+                peak_indices: vec![idx],
+                is_contiguous: true,
+                multiplicity: mult,
+                j_hz: Vec::new(),
+            });
+        }
+    }
+
+    // Sort descending by multiplet center frequency so M1, M2, ... follow high->low ppm order.
+    specs.sort_by(|a, b| {
+        let ca = 0.5
+            * (peaks[a.peak_indices[0]].hz_unrounded
+                + peaks[*a.peak_indices.last().unwrap()].hz_unrounded);
+        let cb = 0.5
+            * (peaks[b.peak_indices[0]].hz_unrounded
+                + peaks[*b.peak_indices.last().unwrap()].hz_unrounded);
+        cb.total_cmp(&ca)
+    });
+    specs
+}
+
+/// Adaptive `1H` `2J_HF` (`~40–62 Hz`) isomorphic sub-multiplet merger.
+///
+/// Merges two adjacent `1H` sub-clusters separated by `40.0..=62.0 Hz` with matching internal
+/// splittings and `1:1` symmetric amplitude (`-CH2F` / `-CHF-`), or three isomorphic sub-clusters
+/// with equal `40.0..=62.0 Hz` spacings and `1:2:1` amplitude (`-CHF2`), even when default
+/// `max_cluster_hz = 18.5` was used. Returns `(merged_clusters, was_hf_merged)`.
+fn merge_adaptive_1h_hf_clusters(
+    clusters: Vec<Vec<Peak1D>>,
+    j_tol: f64,
+    phase_edited: bool,
+) -> (Vec<Vec<Peak1D>>, Vec<bool>) {
+    let tol = if j_tol.is_finite() && j_tol > 0.0 {
+        j_tol.max(0.4)
+    } else {
+        0.6
+    };
+    let center_of = |c: &[Peak1D]| -> f64 {
+        0.5 * (c.first().map_or(0.0, |p| p.hz_unrounded)
+            + c.last().map_or(0.0, |p| p.hz_unrounded))
+    };
+    let amp_of = |c: &[Peak1D]| -> f64 { c.iter().map(|p| p.intensity.abs()).sum() };
+    let isomorphic = |a: &[Peak1D], b: &[Peak1D]| -> bool {
+        if a.len() != b.len() || a.is_empty() {
+            return false;
+        }
+        if phase_edited && ((a[0].intensity < 0.0) != (b[0].intensity < 0.0)) {
+            return false;
+        }
+        a.windows(2)
+            .zip(b.windows(2))
+            .all(|(wa, wb)| ((wa[0].hz_unrounded - wa[1].hz_unrounded) - (wb[0].hz_unrounded - wb[1].hz_unrounded)).abs() <= 1.5 * tol)
+    };
+
+    let mut out: Vec<Vec<Peak1D>> = Vec::with_capacity(clusters.len());
+    let mut flags: Vec<bool> = Vec::with_capacity(clusters.len());
+    let mut i = 0usize;
+    while i < clusters.len() {
+        // 1. Check 3-way 1:2:1 `-CHF2` (`2J_HF` ~ 40..62 Hz)
+        if i + 2 < clusters.len()
+            && isomorphic(&clusters[i], &clusters[i + 1])
+            && isomorphic(&clusters[i + 1], &clusters[i + 2])
+        {
+            let d1 = center_of(&clusters[i]) - center_of(&clusters[i + 1]);
+            let d2 = center_of(&clusters[i + 1]) - center_of(&clusters[i + 2]);
+            let a0 = amp_of(&clusters[i]);
+            let a1 = amp_of(&clusters[i + 1]).max(1e-30);
+            let a2 = amp_of(&clusters[i + 2]);
+            if (40.0..=62.0).contains(&d1)
+                && (40.0..=62.0).contains(&d2)
+                && (d1 - d2).abs() <= 1.5 * tol
+                && (0.28..=0.75).contains(&(a0 / a1))
+                && (0.28..=0.75).contains(&(a2 / a1))
+            {
+                let mut merged = clusters[i].clone();
+                merged.extend_from_slice(&clusters[i + 1]);
+                merged.extend_from_slice(&clusters[i + 2]);
+                merged.sort_by(|x, y| y.hz_unrounded.total_cmp(&x.hz_unrounded));
+                out.push(merged);
+                flags.push(true);
+                i += 3;
+                continue;
+            }
+        }
+
+        // 2. Check 2-way 1:1 `-CH2F` / `-CHF-` (`2J_HF` ~ 40..62 Hz)
+        if i + 1 < clusters.len() && isomorphic(&clusters[i], &clusters[i + 1]) {
+            let d = center_of(&clusters[i]) - center_of(&clusters[i + 1]);
+            let a0 = amp_of(&clusters[i]);
+            let a1 = amp_of(&clusters[i + 1]);
+            let min_sym = if clusters[i].len() >= 2 { 0.68 } else { 0.80 };
+            if (40.0..=62.0).contains(&d) && a0.min(a1) / a0.max(a1).max(1e-30) >= min_sym {
+                let mut merged = clusters[i].clone();
+                merged.extend_from_slice(&clusters[i + 1]);
+                merged.sort_by(|x, y| y.hz_unrounded.total_cmp(&x.hz_unrounded));
+                out.push(merged);
+                flags.push(true);
+                i += 2;
+                continue;
+            }
+        }
+
+        out.push(clusters[i].clone());
+        flags.push(false);
+        i += 1;
+    }
+    (out, flags)
+}
+
 /// Pick peaks, group them into valley-bounded multiplets, integrate each multiplet, classify
 /// first-order multiplicities and extract `J` couplings from unrounded Hz line positions.
 ///
 /// Nucleus- and pulse-program-aware:
-/// * For `13C` (`cfg.nucleus`), disables proton multiplet clustering, leaves `normalized_h = None`
-///   and `j_hz = vec![]`, and applies `13C` solvent exclusion windows.
+/// * For `13C` (`cfg.nucleus`), applies `13C` solvent exclusion windows, detects heteronuclear
+///   `19F`/`31P`-coupled `-CF3` (`q`), `-CF2-` (`t`), and `C–F`/`C–P` (`d`/`dd`) carbon multiplets
+///   (`18–320 Hz`) while keeping uncoupled close carbon singlets separated, and leaves
+///   `normalized_h = None`.
+/// * For `1H`, supports up to 32-line recursive $2^k$ multiplet trees (`ddd`, `dddd`, `dq`, `qd`,
+///   `tt`, `ddt`, `tdt`) plus adaptive `2J_HF` (`~42–58 Hz`) and configured `hetero_coupled_1h`
+///   clustering.
 /// * For phase-edited pulse programs (`DEPT`, `APT`, `JMOD` via `cfg.pulprog`), detects both
 ///   positive (`CH`/`CH3`) and negative (`CH2`) peaks, labeling inverted `13C` signals as
 ///   `"CH2 (inv)"` (and inverted `1H` signals with `" (neg)"`).
@@ -1026,6 +1956,17 @@ pub fn analyze_multiplets(
     cfg: &MultipletConfig,
 ) -> Vec<Multiplet1D> {
     let peaks = pick_peaks_1d(spec, offset_ppm, sw_hz, sf_mhz, solvent, cfg);
+    analyze_multiplets_from_peaks(spec, peaks, offset_ppm, sw_hz, sf_mhz, cfg)
+}
+
+fn analyze_multiplets_from_peaks(
+    spec: &[f64],
+    peaks: Vec<Peak1D>,
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    cfg: &MultipletConfig,
+) -> Vec<Multiplet1D> {
     if peaks.is_empty() {
         return Vec::new();
     }
@@ -1034,36 +1975,159 @@ pub fn analyze_multiplets(
     let hz_per_bin = sw_hz / n as f64;
     let sigma = stride4_mad_sigma(spec).max(0.0);
     let is_c13 = is_c13_nucleus(cfg.nucleus.as_deref());
+    let is_h1 = is_h1_or_unspecified_nucleus(cfg.nucleus.as_deref());
     let phase_edited = is_phase_edited_peak_picking(cfg.pulprog.as_deref());
-    let max_cluster_hz = if is_c13 || !cfg.max_cluster_hz.is_finite() {
+
+    if is_c13 {
+        // Precompute individual peak valley boundaries so interleaved heteronuclear quartets
+        // never overlap an interior carbon singlet's integration window.
+        let mut peak_valleys: Vec<usize> = Vec::with_capacity(peaks.len().saturating_sub(1));
+        for pair in peaks.windows(2) {
+            let a = pair[0].index;
+            let b = pair[1].index;
+            let mut best_k = a;
+            let mut best_v = f64::INFINITY;
+            for (k, &v) in spec.iter().enumerate().take(b + 1).skip(a) {
+                if !v.is_finite() {
+                    continue;
+                }
+                let metric = if phase_edited { v.abs() } else { v };
+                if metric < best_v {
+                    best_v = metric;
+                    best_k = k;
+                }
+            }
+            peak_valleys.push(best_k);
+        }
+
+        let c13_specs = group_c13_heteronuclear_clusters(&peaks, cfg, phase_edited);
+        let mut out: Vec<Multiplet1D> = Vec::with_capacity(c13_specs.len());
+        for spec_grp in c13_specs {
+            let first_pi = spec_grp.peak_indices[0];
+            let last_pi = *spec_grp.peak_indices.last().unwrap();
+            let cluster: Vec<Peak1D> = spec_grp
+                .peak_indices
+                .iter()
+                .map(|&pi| peaks[pi].clone())
+                .collect();
+            let lines_hz: Vec<f64> = cluster.iter().map(|p| p.hz_unrounded).collect();
+
+            let (k_start, k_end, ppm_high, ppm_low, raw_area) = if spec_grp.is_contiguous {
+                let hard_left = if first_pi == 0 {
+                    0
+                } else {
+                    peak_valleys[first_pi - 1]
+                };
+                let hard_right = if last_pi + 1 >= peaks.len() {
+                    n - 1
+                } else {
+                    peak_valleys[last_pi]
+                };
+                let (ks, ke) = find_cluster_bounds(
+                    spec,
+                    &cluster,
+                    hard_left,
+                    hard_right,
+                    hz_per_bin,
+                    sigma,
+                );
+                let reg = integrate_region(spec, offset_ppm, sw_hz, sf_mhz, ks, ke, true);
+                (reg.k_start, reg.k_end, reg.ppm_high, reg.ppm_low, reg.raw_area)
+            } else {
+                let mut area_sum = 0.0_f64;
+                let mut ks_min = usize::MAX;
+                let mut ke_max = 0usize;
+                let mut hi_ppm = f64::NEG_INFINITY;
+                let mut lo_ppm = f64::INFINITY;
+                for &pi in &spec_grp.peak_indices {
+                    let hl = if pi == 0 { 0 } else { peak_valleys[pi - 1] };
+                    let hr = if pi + 1 >= peaks.len() {
+                        n - 1
+                    } else {
+                        peak_valleys[pi]
+                    };
+                    let single = std::slice::from_ref(&peaks[pi]);
+                    let (ks, ke) = find_cluster_bounds(spec, single, hl, hr, hz_per_bin, sigma);
+                    let reg = integrate_region(spec, offset_ppm, sw_hz, sf_mhz, ks, ke, true);
+                    ks_min = ks_min.min(reg.k_start);
+                    ke_max = ke_max.max(reg.k_end);
+                    hi_ppm = hi_ppm.max(reg.ppm_high);
+                    lo_ppm = lo_ppm.min(reg.ppm_low);
+                    area_sum += reg.raw_area;
+                }
+                (ks_min, ke_max, hi_ppm, lo_ppm, area_sum)
+            };
+
+            let ppm_center = if cluster.len() == 1 {
+                cluster[0].ppm
+            } else {
+                0.5 * (lines_hz[0] + lines_hz[lines_hz.len() - 1]) / sf_mhz
+            };
+            if !ppm_center.is_finite() {
+                continue;
+            }
+            let is_inverted = cluster.first().is_some_and(|p| p.intensity < 0.0);
+            let multiplicity = if phase_edited
+                && is_inverted
+                && spec_grp.multiplicity != "CH2 (inv)"
+            {
+                format!("{} (inv)", spec_grp.multiplicity)
+            } else {
+                spec_grp.multiplicity
+            };
+
+            out.push(Multiplet1D {
+                id: format!("M{}", out.len() + 1),
+                k_start,
+                k_end,
+                ppm_center,
+                ppm_high,
+                ppm_low,
+                raw_area,
+                normalized_h: None,
+                lines_hz,
+                multiplicity,
+                j_hz: spec_grp.j_hz,
+            });
+        }
+        return out;
+    }
+
+    let max_cluster_hz = if !cfg.max_cluster_hz.is_finite() {
         0.0
     } else {
         cfg.max_cluster_hz.max(0.0)
     };
 
-    // Group adjacent peaks within `max_cluster_hz` (disabled for 13C so adjacent resonances
-    // are never merged into bogus doublets, and never merging opposite-polarity peaks).
-    let mut clusters: Vec<Vec<Peak1D>> = Vec::new();
+    let mut raw_clusters: Vec<Vec<Peak1D>> = Vec::new();
     if max_cluster_hz <= 0.0 {
         for pk in peaks {
-            clusters.push(vec![pk]);
+            raw_clusters.push(vec![pk]);
         }
     } else {
         let mut current: Vec<Peak1D> = vec![peaks[0].clone()];
         for pk in peaks.into_iter().skip(1) {
-            let (prev_hz, prev_neg) = current
-                .last()
-                .map_or((pk.hz_unrounded, pk.intensity < 0.0), |p| (p.hz_unrounded, p.intensity < 0.0));
+            let (prev_hz, prev_neg) = current.last().map_or(
+                (pk.hz_unrounded, pk.intensity < 0.0),
+                |p| (p.hz_unrounded, p.intensity < 0.0),
+            );
             let same_polarity = !phase_edited || (prev_neg == (pk.intensity < 0.0));
             if same_polarity && (prev_hz - pk.hz_unrounded).abs() <= max_cluster_hz {
                 current.push(pk);
             } else {
-                clusters.push(current);
+                raw_clusters.push(current);
                 current = vec![pk];
             }
         }
-        clusters.push(current);
+        raw_clusters.push(current);
     }
+
+    let (clusters, hf_merged_flags) = if is_h1 && max_cluster_hz > 0.0 {
+        merge_adaptive_1h_hf_clusters(raw_clusters, cfg.j_tolerance_hz, phase_edited)
+    } else {
+        let len = raw_clusters.len();
+        (raw_clusters, vec![false; len])
+    };
 
     // Precompute hard valley indices separating adjacent clusters.
     let mut valleys: Vec<usize> = Vec::with_capacity(clusters.len().saturating_sub(1));
@@ -1096,27 +2160,28 @@ pub fn analyze_multiplets(
         let lines_hz: Vec<f64> = cluster.iter().map(|p| p.hz_unrounded).collect();
         let is_inverted = cluster.first().is_some_and(|p| p.intensity < 0.0);
 
-        let (multiplicity, j_hz) = if is_c13 {
-            let mult = if phase_edited && is_inverted {
-                "CH2 (inv)".to_string()
+        let max_allowed_j = if is_h1 {
+            if hf_merged_flags[ci] {
+                max_cluster_hz.max(62.0)
+            } else if max_cluster_hz >= 38.0 {
+                max_cluster_hz
             } else {
-                "s".to_string()
-            };
-            (mult, Vec::new())
-        } else {
-            let heights: Vec<f64> = cluster.iter().map(|p| p.intensity.abs()).collect();
-            let (mut mult, js) = classify_multiplet(&lines_hz, &heights, cfg.j_tolerance_hz);
-            if phase_edited && is_inverted {
-                mult = format!("{mult} (neg)");
+                18.5
             }
-            (mult, js)
+        } else {
+            max_cluster_hz.max(18.5)
         };
+
+        let heights: Vec<f64> = cluster.iter().map(|p| p.intensity.abs()).collect();
+        let (mut multiplicity, j_hz) =
+            classify_multiplet_with_max_j(&lines_hz, &heights, cfg.j_tolerance_hz, max_allowed_j);
+        if phase_edited && is_inverted {
+            multiplicity = format!("{multiplicity} (neg)");
+        }
 
         // Center ppm: midpoint of outer lines for symmetric first-order patterns (exact to
         // sub-bin precision); intensity-weighted centroid for complex `m`.
-        let ppm_center = if is_c13 && !cluster.is_empty() {
-            cluster[0].ppm
-        } else if multiplicity != "m" && !lines_hz.is_empty() {
+        let ppm_center = if multiplicity != "m" && !lines_hz.is_empty() {
             0.5 * (lines_hz[0] + lines_hz[lines_hz.len() - 1]) / sf_mhz
         } else {
             let w_sum: f64 = cluster.iter().map(|p| p.intensity.abs()).sum();
@@ -1146,8 +2211,7 @@ pub fn analyze_multiplets(
         });
     }
 
-    if !is_c13
-        && let Some(total_h) = cfg.expected_total_h
+    if let Some(total_h) = cfg.expected_total_h
         && total_h.is_finite()
         && total_h > 0.0
     {
@@ -1170,6 +2234,351 @@ pub fn analyze_multiplets(
     }
 
     out
+}
+
+/// Line-shape deconvolution-coupled 1D multiplet extractor wiring
+/// [`crate::deconv::deconvolve_region`] into [`analyze_multiplets`].
+///
+/// Fits analytical pseudo-Voigt/Lorentzian line-shape components across active overlapping regions
+/// so a residual solvent or trace-impurity singlet sitting inside an analyte multiplet window
+/// (whether inside `impurity_windows` / solvent exclusion windows or detected blind via
+/// centrosymmetric multiplet-tree restoration) is cleanly subtracted before peak picking,
+/// integration, and recursive $2^k$ multiplet-tree classification.
+#[must_use]
+pub fn extract_multiplets_with_gsd(
+    spec: &[f64],
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    solvent: &str,
+    cfg: &MultipletConfig,
+    impurity_windows: &[(f64, f64)],
+) -> Vec<Multiplet1D> {
+    let n = spec.len();
+    let sw_ppm = sw_hz / sf_mhz;
+    if n < 8
+        || !offset_ppm.is_finite()
+        || !(sw_hz.is_finite() && sw_hz > 0.0)
+        || !(sf_mhz.is_finite() && sf_mhz > 0.0)
+        || !(sw_ppm.is_finite() && sw_ppm > 0.0)
+    {
+        return Vec::new();
+    }
+
+    let ppm_per_bin = sw_ppm / n as f64;
+    let ppm_axis: Vec<f64> = (0..n).map(|k| offset_ppm - k as f64 * ppm_per_bin).collect();
+
+    let mut target_windows: Vec<(f64, f64)> = impurity_windows
+        .iter()
+        .copied()
+        .filter(|(a, b)| a.is_finite() && b.is_finite())
+        .map(|(a, b)| (a.min(b), a.max(b)))
+        .collect();
+    if cfg.exclude_solvent_and_ref {
+        for (lo, hi) in solvent_exclusion_windows_for_nucleus(solvent, cfg.nucleus.as_deref()) {
+            target_windows.push((lo.min(hi), lo.max(hi)));
+        }
+    }
+
+    let min_snr = if cfg.snr_threshold.is_finite() {
+        cfg.snr_threshold.clamp(3.0, 6.0)
+    } else {
+        5.0
+    };
+    let pad_ppm = (20.0 / sf_mhz).clamp(0.015, 0.25);
+    let active_regions = detect_active_signal_regions(&ppm_axis, spec, min_snr, pad_ppm);
+    if active_regions.is_empty() {
+        return analyze_multiplets(spec, offset_ppm, sw_hz, sf_mhz, solvent, cfg);
+    }
+
+    let is_c13 = is_c13_nucleus(cfg.nucleus.as_deref());
+    let is_h1 = is_h1_or_unspecified_nucleus(cfg.nucleus.as_deref());
+    let max_j_for_tree = if is_c13 {
+        320.0
+    } else if is_h1 {
+        if cfg.max_cluster_hz >= 38.0 {
+            cfg.max_cluster_hz
+        } else {
+            18.5
+        }
+    } else {
+        cfg.max_cluster_hz.max(18.5)
+    };
+
+    let deconv_cfg = DeconvConfig {
+        model: LineShapeModel::PseudoVoigt,
+        max_peaks: MAX_DECONV_PEAKS,
+        min_snr,
+        max_iterations: 80,
+        sfo1_mhz: sf_mhz,
+    };
+
+    let mut to_subtract: Vec<DeconvPeak> = Vec::new();
+    let mut gsd_rescued_regions: Vec<(f64, f64, Vec<DeconvPeak>)> = Vec::new();
+
+    for &(reg_lo, reg_hi) in &active_regions {
+        let touches_target = target_windows
+            .iter()
+            .any(|&(w_lo, w_hi)| reg_hi >= w_lo && reg_lo <= w_hi);
+        let deconv = deconvolve_region(&ppm_axis, spec, (reg_lo, reg_hi), &deconv_cfg);
+        let comps = &deconv.components;
+        if comps.is_empty() {
+            continue;
+        }
+
+        if comps.len() == 1 {
+            if touches_target && is_in_windows(comps[0].center_ppm, &target_windows) {
+                to_subtract.push(comps[0]);
+            }
+            continue;
+        }
+
+        let lines_all: Vec<f64> = comps.iter().map(|c| c.center_ppm * sf_mhz).collect();
+        let amps_all: Vec<f64> = comps.iter().map(|c| c.amplitude).collect();
+        let (all_mult, _) =
+            classify_multiplet_with_max_j(&lines_all, &amps_all, cfg.j_tolerance_hz, max_j_for_tree);
+
+        // If all components already form a clean multiplet and don't touch any exclusion window,
+        // leave the multiplet intact!
+        let all_in_target = !comps.is_empty()
+            && comps
+                .iter()
+                .all(|c| is_in_windows(c.center_ppm, &target_windows));
+        if all_mult != "m" && !touches_target {
+            continue;
+        }
+        // Pure uncorrupted solvent multiplet (e.g. CDCl3 13C 1:1:1 triplet or DMSO-d5 1:2:3:2:1
+        // quintet) sitting wholly inside a solvent exclusion window.
+        if all_in_target && all_mult != "m" {
+            to_subtract.extend_from_slice(comps);
+            continue;
+        }
+
+        // Try removing a single contaminant singlet component `drop_idx` (prioritizing components
+        // inside `target_windows`, or blind outlier components when `all_mult == "m"`) BEFORE
+        // bulk window subtraction so an analyte multiplet straddling a wide solvent window
+        // (such as 7.21..7.31 ppm in CDCl3) has only the intrusive CHCl3 singlet subtracted!
+        if comps.len() >= 3 && (touches_target || all_mult == "m") {
+            let mut candidate_drops: Vec<(usize, f64)> = Vec::new();
+            let center_est = 0.5 * (lines_all[0] + lines_all[lines_all.len() - 1]);
+            let median_fwhm = {
+                let mut ws: Vec<f64> = comps.iter().map(|c| c.fwhm_hz).collect();
+                ws.sort_by(|a, b| a.total_cmp(b));
+                ws[ws.len() / 2].max(1e-6)
+            };
+
+            for (idx, c) in comps.iter().enumerate() {
+                let in_win = is_in_windows(c.center_ppm, &target_windows);
+                let f_hz = c.center_ppm * sf_mhz;
+                let has_mirror = lines_all.iter().enumerate().any(|(j, &fj)| {
+                    j != idx && ((f_hz - center_est) + (fj - center_est)).abs() <= 1.5 * cfg.j_tolerance_hz.max(0.5)
+                });
+                let width_ratio = (c.fwhm_hz / median_fwhm).max(median_fwhm / c.fwhm_hz.max(1e-6));
+                if in_win || !has_mirror || width_ratio >= 1.25 || c.amplitude >= 1.35 * amps_all[0].min(*amps_all.last().unwrap()) {
+                    let priority = (if in_win { 100.0 } else { 0.0 })
+                        + (if !has_mirror { 10.0 } else { 0.0 })
+                        + c.amplitude / amps_all[0].max(1e-30);
+                    candidate_drops.push((idx, priority));
+                }
+            }
+            candidate_drops.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let mut rescued_single = false;
+            for (drop_idx, _) in candidate_drops {
+                let retained: Vec<DeconvPeak> = comps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &c)| (i != drop_idx).then_some(c))
+                    .collect();
+                let rem_lines: Vec<f64> = retained.iter().map(|c| c.center_ppm * sf_mhz).collect();
+                let rem_amps: Vec<f64> = retained.iter().map(|c| c.amplitude).collect();
+                let (rem_mult, _) = classify_multiplet_with_max_j(
+                    &rem_lines,
+                    &rem_amps,
+                    cfg.j_tolerance_hz,
+                    max_j_for_tree,
+                );
+                if rem_mult != "m" {
+                    to_subtract.push(comps[drop_idx]);
+                    gsd_rescued_regions.push((reg_lo, reg_hi, retained));
+                    rescued_single = true;
+                    break;
+                }
+            }
+            if rescued_single {
+                continue;
+            }
+        }
+
+        // Otherwise, subtract any components that explicitly fall inside `target_windows`.
+        if touches_target {
+            let mut retained = Vec::new();
+            for &c in comps {
+                if is_in_windows(c.center_ppm, &target_windows) {
+                    to_subtract.push(c);
+                } else {
+                    retained.push(c);
+                }
+            }
+            if !retained.is_empty() {
+                gsd_rescued_regions.push((reg_lo, reg_hi, retained));
+            }
+        }
+    }
+
+    if to_subtract.is_empty() {
+        return analyze_multiplets(spec, offset_ppm, sw_hz, sf_mhz, solvent, cfg);
+    }
+
+    let cleaned_spec = subtract_deconv_components(&ppm_axis, spec, &to_subtract);
+
+    // Pick peaks on `cleaned_spec` WITHOUT dropping peaks in regions already cleaned by deconvolution
+    // (so an analyte multiplet line sitting at 7.26 ppm in CDCl3 is preserved after CHCl3 subtraction!),
+    // while still excluding un-rescued solvent/reference peaks elsewhere in the spectrum.
+    let mut gsd_pick_cfg = cfg.clone();
+    gsd_pick_cfg.exclude_solvent_and_ref = false;
+    let raw_cleaned_peaks = pick_peaks_1d(
+        &cleaned_spec,
+        offset_ppm,
+        sw_hz,
+        sf_mhz,
+        solvent,
+        &gsd_pick_cfg,
+    );
+
+    let sigma = stride4_mad_sigma(&cleaned_spec).max(1e-30);
+    let in_rescued = |ppm: f64| -> bool {
+        gsd_rescued_regions
+            .iter()
+            .any(|&(lo, hi, _)| ppm >= lo && ppm <= hi)
+    };
+
+    let mut final_peaks: Vec<Peak1D> = raw_cleaned_peaks
+        .into_iter()
+        .filter(|p| {
+            if in_rescued(p.ppm) {
+                true
+            } else {
+                !is_in_windows(p.ppm, &target_windows)
+            }
+        })
+        .collect();
+
+    // For any deconvolution-rescued region where overlapping Lorentzian shoulders merged two analyte lines
+    // on `cleaned_spec`, substitute the sub-bin deconvolved component centers & amplitudes directly.
+    for (lo, hi, retained) in &gsd_rescued_regions {
+        let picked_in_reg = final_peaks
+            .iter()
+            .filter(|p| p.ppm >= *lo && p.ppm <= *hi)
+            .count();
+        if picked_in_reg != retained.len() {
+            final_peaks.retain(|p| !(p.ppm >= *lo && p.ppm <= *hi));
+            for c in retained {
+                let idx = ppm_to_clamped_bin(c.center_ppm, offset_ppm, sw_ppm, n);
+                let snr = (c.amplitude.abs() / sigma).min(MAX_FINITE_SNR);
+                final_peaks.push(Peak1D {
+                    index: idx,
+                    ppm: c.center_ppm,
+                    hz_unrounded: c.center_ppm * sf_mhz,
+                    intensity: c.amplitude,
+                    snr,
+                });
+            }
+        }
+    }
+    final_peaks.sort_by(|a, b| b.hz_unrounded.total_cmp(&a.hz_unrounded));
+
+    analyze_multiplets_from_peaks(&cleaned_spec, final_peaks, offset_ppm, sw_hz, sf_mhz, cfg)
+}
+
+/// Resolution-aware reciprocal scalar-coupling closure audit (`|J_A - J_B| <= max(0.3, 1.5 * digital_res_hz)`).
+///
+/// Verifies whether two coupled spin partners report mutually consistent scalar coupling constants
+/// within the spectrometer digital resolution (`sw_hz / n_points`). Rejects non-finite, zero, or
+/// negative couplings and negative digital resolutions.
+#[must_use]
+pub fn check_reciprocal_j_closure(j_a_hz: f64, j_b_hz: f64, digital_res_hz: f64) -> bool {
+    if !j_a_hz.is_finite()
+        || !j_b_hz.is_finite()
+        || !digital_res_hz.is_finite()
+        || j_a_hz <= 0.0
+        || j_b_hz <= 0.0
+        || digital_res_hz < 0.0
+    {
+        return false;
+    }
+    let tol_hz = 0.3_f64.max(1.5 * digital_res_hz);
+    (j_a_hz - j_b_hz).abs() <= tol_hz
+}
+
+/// Solvent/reference-masked spectral cosine similarity in `[-1.0, 1.0]`.
+///
+/// Excludes any bin whose chemical shift in `ppm_grid` lies inside `exclusion_windows`
+/// (e.g. residual `CHCl3`, `H2O`, `DMSO-d5`, or `TMS`/`DSS`) so anti-duplication audits never
+/// false-alarm on two distinct dilute spectra dominated by the same residual solvent peak.
+/// Scale-normalized prior to accumulation so extreme finite amplitudes never overflow `f64`.
+#[must_use]
+pub fn spectral_cosine_masked(
+    spec_a: &[f64],
+    spec_b: &[f64],
+    ppm_grid: &[f64],
+    exclusion_windows: &[(f64, f64)],
+) -> f64 {
+    let n = spec_a.len().min(spec_b.len()).min(ppm_grid.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let norm_windows: Vec<(f64, f64)> = exclusion_windows
+        .iter()
+        .copied()
+        .filter(|(a, b)| a.is_finite() && b.is_finite())
+        .map(|(a, b)| (a.min(b), a.max(b)))
+        .collect();
+
+    let mut max_a = 0.0_f64;
+    let mut max_b = 0.0_f64;
+    for i in 0..n {
+        let ppm = ppm_grid[i];
+        let a = spec_a[i];
+        let b = spec_b[i];
+        if !ppm.is_finite() || !a.is_finite() || !b.is_finite() {
+            continue;
+        }
+        if is_in_windows(ppm, &norm_windows) {
+            continue;
+        }
+        max_a = max_a.max(a.abs());
+        max_b = max_b.max(b.abs());
+    }
+    if max_a <= 0.0 || max_b <= 0.0 {
+        return 0.0;
+    }
+
+    let mut dot = 0.0_f64;
+    let mut norm_a2 = 0.0_f64;
+    let mut norm_b2 = 0.0_f64;
+    for i in 0..n {
+        let ppm = ppm_grid[i];
+        let a = spec_a[i];
+        let b = spec_b[i];
+        if !ppm.is_finite() || !a.is_finite() || !b.is_finite() {
+            continue;
+        }
+        if is_in_windows(ppm, &norm_windows) {
+            continue;
+        }
+        let sa = a / max_a;
+        let sb = b / max_b;
+        dot += sa * sb;
+        norm_a2 += sa * sa;
+        norm_b2 += sb * sb;
+    }
+
+    let denom = norm_a2.sqrt() * norm_b2.sqrt();
+    if !(denom.is_finite() && denom > 0.0 && dot.is_finite()) {
+        return 0.0;
+    }
+    (dot / denom).clamp(-1.0, 1.0)
 }
 
 /// Severity level for 1D NMR multiplet & integration metrology diagnostics.
@@ -1734,7 +3143,20 @@ pub fn format_experimental_1d(input: &ExperimentalFormatInput) -> String {
             .iter()
             .map(|m| {
                 if let Some(note) = format_c13_multiplicity_note(&m.multiplicity) {
-                    format!("{:.1} ({note})", m.ppm_center)
+                    let mut finite_js: Vec<f64> = m
+                        .j_hz
+                        .iter()
+                        .copied()
+                        .filter(|j| j.is_finite() && *j > 0.0)
+                        .collect();
+                    finite_js.sort_by(|a, b| b.total_cmp(a));
+                    if !finite_js.is_empty() && !note.contains("inv") {
+                        let js_str: Vec<String> =
+                            finite_js.into_iter().map(|j| format!("{j:.1}")).collect();
+                        format!("{:.1} ({note}, J = {} Hz)", m.ppm_center, js_str.join(", "))
+                    } else {
+                        format!("{:.1} ({note})", m.ppm_center)
+                    }
                 } else {
                     format!("{:.1}", m.ppm_center)
                 }

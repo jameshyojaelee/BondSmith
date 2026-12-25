@@ -7,41 +7,23 @@
 //! The host's capability must also list `"bondsmith:default"`.
 //!
 //! # Shared engine
-//! The engine modules below are the desktop app's own source files, included by path. The iOS
-//! studio and the desktop app therefore run the same CAD / NMR code, and `apps/desktop/src-tauri`
-//! needs no change. They refer to each other as `crate::backend`, `crate::draw_ops`, … so they
-//! must stay at this crate's root, and they may not start using desktop-only modules
-//! (`dialogs`, `updater`, `ai_bridge`, `linux_guard`, `macos_promotion`).
-//!
-//! `cargo fmt` follows these paths and would reformat the desktop files: run `rustfmt` on this
-//! crate's own files instead.
+//! Imports [`bondsmith_engine`] directly via Cargo dependency (zero cross-crate `#[path]`
+//! splices) so Desktop, iOS plugin, CLI, and WASM execute the exact same chemistry CAD, 1D/2D NMR,
+//! `.mzML`, audit, and export code.
 //!
 //! # What the plugin does not do
 //! It never opens a dialog, touches the OS pasteboard or spawns a process. Commands return
-//! payloads for `plugin:osi-platform|*` (share sheet, multi-UTI clipboard, handoff) instead.
+//! payloads for `plugin:osi-platform|*` (share sheet, multi-UTI clipboard including native
+//! `CDX`/`CDXML`, handoff) instead.
 
-#[path = "../../../apps/desktop/src-tauri/src/backend.rs"]
-pub mod backend;
-#[path = "../../../apps/desktop/src-tauri/src/bruker_import.rs"]
-pub mod bruker_import;
-#[path = "../../../apps/desktop/src-tauri/src/draw_ops.rs"]
-pub mod draw_ops;
-#[path = "../../../apps/desktop/src-tauri/src/examples.rs"]
-pub mod examples;
-#[path = "../../../apps/desktop/src-tauri/src/ipc_wire.rs"]
-pub mod ipc_wire;
-#[path = "../../../apps/desktop/src-tauri/src/multi_spectra_import.rs"]
-pub mod multi_spectra_import;
-#[path = "../../../apps/desktop/src-tauri/src/scheme_ops.rs"]
-pub mod scheme_ops;
-#[path = "../../../apps/desktop/src-tauri/src/scheme_templates.rs"]
-pub mod scheme_templates;
-#[path = "../../../apps/desktop/src-tauri/src/v04_dto.rs"]
-pub mod v04_dto;
+pub use bondsmith_engine::{
+    RuntimeCapabilities, backend, bruker_import, capabilities, draw_ops, examples, ipc_wire,
+    multi_spectra_import, organic_ops, payload, scheme_ops, scheme_templates, snapshots,
+    superatoms, v04_dto, v05_dto, v05_engine, v12_ops,
+};
 
 pub mod ai;
 pub mod commands;
-pub mod payload;
 pub mod state;
 pub mod v05_pure;
 
@@ -65,6 +47,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("bondsmith")
         .invoke_handler(tauri::generate_handler![
             commands::get_runtime_status,
+            commands::get_runtime_capabilities,
             commands::draw_get_scene_binary,
             commands::draw_get_scene_json,
             commands::draw_set_style,
@@ -78,7 +61,12 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::draw_refresh_properties,
             commands::draw_validate_structure,
             commands::draw_apply_lint_fix,
+            commands::draw_flip_chair,
+            commands::draw_auto_abbreviate,
+            commands::draw_diff_reaction_step,
             commands::scheme_align,
+            commands::scheme_group,
+            commands::scheme_ungroup,
             commands::scheme_copy_selection,
             commands::scheme_insert_template,
             commands::scheme_list_templates,
@@ -95,6 +83,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::study_open_path,
             commands::study_export_bytes,
             commands::study_open_lab_example,
+            commands::study_run_pre_submission_audit,
+            commands::study_renumber_compounds_atomic,
+            commands::study_set_characterization,
             commands::compound_new,
             commands::compound_select,
             commands::compound_rename,
@@ -114,6 +105,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::spectra_calibrate_integral,
             commands::spectra_draft_experimental,
             commands::spectra_export_figure,
+            commands::spectra_set_view_state,
+            commands::nmr_exec_cli,
             commands::assign_list_links,
             commands::assign_create_link,
             commands::assign_delete_link,
@@ -121,6 +114,17 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::nmr_auto_assign,
             commands::nmr_detect_impurities,
             commands::nmr_deconvolve_region,
+            commands::nmr_load_2d_spectrum,
+            commands::nmr_process_2d_spectrum,
+            commands::nmr_render_2d_frame_nmr2,
+            commands::nmr_pick_2d_peaks,
+            commands::nmr_auto_assign_2d,
+            commands::nmr_export_2d_figure,
+            commands::nmr_compute_qnmr,
+            commands::nmr_fit_pseudo2d,
+            commands::ms_load_mzml,
+            commands::ms_extract_eic,
+            commands::ms_match_hrms_envelope,
             commands::chem_search_names,
             commands::chem_resolve_name,
             commands::chem_structure_to_name,
@@ -131,9 +135,15 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::chem_compute_stoichiometry,
             commands::chem_generate_conformer_3d,
             commands::chem_copy_format_text,
+            commands::chem_measure_3d_geometry,
+            commands::chem_check_mechanism_step,
+            commands::chem_render_tlc_svg,
             commands::chem_export_chemfig,
             commands::chem_export_nmredata,
             commands::chem_export_si_docx,
+            commands::chem_compile_si_pdf,
+            commands::chem_patch_docx_in_place,
+            commands::chem_export_overleaf_compounds_sty,
             commands::chem_build_helm_biopolymer,
             ai::ai_detect_providers,
             ai::ai_save_settings,

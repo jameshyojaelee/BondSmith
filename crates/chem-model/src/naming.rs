@@ -245,12 +245,12 @@ pub fn structure_to_name(
 // Curated index and search
 // =================================================================================================
 
-const MAX_NAME_BYTES: usize = 400;
+const MAX_NAME_BYTES: usize = 1_200;
 const MAX_SMILES_BYTES: usize = 4_000;
 const MAX_MATCH_ATOMS: usize = 200;
 /// Shortest query accepted for a prefix guess in [`resolve_name_or_cas`].
 const MIN_PREFIX_CHARS: usize = 4;
-const MAX_NAMING_ATOMS: usize = 60;
+const MAX_NAMING_ATOMS: usize = 160;
 
 struct CuratedIndex {
     by_cas: HashMap<&'static str, usize>,
@@ -4313,6 +4313,21 @@ const FIXED_RINGS: &[(&str, &str, &str)] = &[
     ("toluene", "Cc1ccccc1", "alpha 1 2 3 4 5 6"),
 ];
 
+/// Semi-systematic polycyclic ring names accepted by the parser (the generator emits systematic
+/// von Baeyer or hydrogenated fused-ring IUPAC names).
+const PARSER_RINGS: &[(&str, &str, &str)] = &[
+    ("norbornane", "C12CCC(C1)CC2", "1 2 3 4 7 5 6"),
+    (
+        "norbornene|norborn-2-ene|2-norbornene",
+        "C12C=CC(C1)CC2",
+        "1 2 3 4 7 5 6",
+    ),
+    ("decalin", "C1CCCC2CCCCC12", "1 2 3 4 4a 5 6 7 8 8a"),
+    ("hydrindane", "C1CCC2CCCCC12", "1 2 3 3a 4 5 6 7 7a"),
+    ("tropane", "CN1C2CCC1CCC2", "- 8 1 7 6 5 4 3 2"),
+    ("nortropane", "N1C2CCC1CCC2", "8|n 1 7 6 5 4 3 2"),
+];
+
 /// Irregular radical names of ring parents: `(radical, ring name)`; they need a locant.
 const RING_RADICALS: &[(&str, &str)] = &[
     ("naphthyl", "naphthalene"),
@@ -4328,6 +4343,7 @@ const RING_RADICALS: &[(&str, &str)] = &[
     ("biphenylyl", "biphenyl"),
     ("fluorenyl", "fluorene"),
     ("adamantyl", "adamantane"),
+    ("norbornyl", "norbornane"),
 ];
 
 const STEMS: &[(&str, usize)] = &[
@@ -4852,6 +4868,9 @@ fn parse_systematic(name: &str) -> Option<Mol> {
     ] {
         key = key.replace(from, to);
     }
+    if key.contains("tricyclo[") {
+        key = normalize_tricyclo_superscripts(&key);
+    }
     if !key.is_ascii() && !key.starts_with("(±)") {
         return None;
     }
@@ -4860,7 +4879,7 @@ fn parse_systematic(name: &str) -> Option<Mol> {
         return None;
     }
     let parser = NameParser {
-        budget: std::cell::Cell::new(60_000),
+        budget: std::cell::Cell::new(250_000),
         memo: std::cell::RefCell::new(HashMap::new()),
     };
     let mol = parser.name(&uninvert(&key)?)?.finish()?;
@@ -5326,7 +5345,7 @@ impl NameParser {
         want: Kind,
         found: &mut Vec<Frag>,
     ) {
-        if pos >= s.len() || groups.len() > 24 || found.len() > 12 || !self.spend(1) {
+        if pos >= s.len() || groups.len() > 36 || found.len() > 12 || !self.spend(1) {
             return;
         }
         for base in self.bases(s, pos, groups.is_empty()) {
@@ -5745,6 +5764,13 @@ impl NameParser {
                 }
             }
         }
+        for &(names, smiles, locants) in PARSER_RINGS {
+            for w in matching_stem(names, text) {
+                if let Some(frag) = Frag::new(smiles, locants) {
+                    self.suffixes(s, pos + w, &frag, lead, true, out);
+                }
+            }
+        }
         for &(radical, ring) in RING_RADICALS {
             if let [locant] = lead
                 && text.starts_with(radical)
@@ -5840,6 +5866,38 @@ impl NameParser {
                     continue;
                 }
                 if let Some(frag) = polycycle(&sizes, n, spiro) {
+                    self.unsaturation(s, after + stem.len(), frag, &hetero, lead, true, out);
+                }
+            }
+        }
+        if let Some(rest) = text.strip_prefix("tricyclo[")
+            && let Some(close) = rest.find(']')
+            && let Some((a, b, c, d, x, y)) = parse_tricyclo_spec(&rest[..close])
+        {
+            let after = pos + "tricyclo[".len() + close + 1;
+            for &(stem, n) in STEMS {
+                if !s[after..].starts_with(stem) {
+                    continue;
+                }
+                if let Some(frag) = tricycle(a, b, c, d, x, y, n) {
+                    self.unsaturation(s, after + stem.len(), frag, &hetero, lead, true, out);
+                }
+            }
+        }
+        if let Some(rest) = text.strip_prefix("dispiro[")
+            && let Some(close) = rest.find(']')
+            && let Some(sizes) = rest[..close]
+                .split('.')
+                .map(|p| p.parse::<usize>().ok())
+                .collect::<Option<Vec<usize>>>()
+            && let [a, b, c, d] = sizes[..]
+        {
+            let after = pos + "dispiro[".len() + close + 1;
+            for &(stem, n) in STEMS {
+                if !s[after..].starts_with(stem) {
+                    continue;
+                }
+                if let Some(frag) = dispiro_cycle(a, b, c, d, n) {
                     self.unsaturation(s, after + stem.len(), frag, &hetero, lead, true, out);
                 }
             }
@@ -6296,7 +6354,10 @@ fn ring_parent(name: &str) -> Option<Frag> {
     if let Some(e) = MANCUDE.iter().find(|e| named(e.0)) {
         return Frag::mancude(e.1, e.2);
     }
-    let e = FIXED_RINGS.iter().find(|e| named(e.0))?;
+    if let Some(e) = FIXED_RINGS.iter().find(|e| named(e.0)) {
+        return Frag::new(e.1, e.2);
+    }
+    let e = PARSER_RINGS.iter().find(|e| named(e.0))?;
     Frag::new(e.1, e.2)
 }
 
@@ -6340,6 +6401,143 @@ fn polycycle(sizes: &[usize], n: usize, spiro: bool) -> Option<Frag> {
             frag.mol.add_bond(n - 1, a, 1);
         }
         _ => return None,
+    }
+    Some(frag)
+}
+
+/// Normalizes Unicode superscript bridge locants inside `tricyclo[...]` to ASCII `^x,y`.
+fn normalize_tricyclo_superscripts(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_super = false;
+    for ch in input.chars() {
+        let mapped = match ch {
+            '⁰' => Some('0'),
+            '¹' => Some('1'),
+            '²' => Some('2'),
+            '³' => Some('3'),
+            '⁴' => Some('4'),
+            '⁵' => Some('5'),
+            '⁶' => Some('6'),
+            '⁷' => Some('7'),
+            '⁸' => Some('8'),
+            '⁹' => Some('9'),
+            '˒' | '‚' => Some(','),
+            _ => None,
+        };
+        if let Some(ascii) = mapped {
+            if !in_super {
+                out.push('^');
+                in_super = true;
+            }
+            out.push(ascii);
+        } else {
+            in_super = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parses `a.b.c.d^x,y`, `a.b.c.d^{x,y}`, or `a.b.c.d(x,y)` from inside `tricyclo[...]`.
+fn parse_tricyclo_spec(inner: &str) -> Option<(usize, usize, usize, usize, usize, usize)> {
+    let mut parts = inner.split('.');
+    let a: usize = parts.next()?.parse().ok()?;
+    let b: usize = parts.next()?.parse().ok()?;
+    let c: usize = parts.next()?.parse().ok()?;
+    let tail = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let d: usize = tail[..digits].parse().ok()?;
+    let rest = &tail[digits..];
+    let loc_pair = rest
+        .strip_prefix("^{")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| rest.strip_prefix('^'))
+        .or_else(|| rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')))?;
+    let (xs, ys) = loc_pair.split_once(',')?;
+    let x: usize = xs.parse().ok()?;
+    let y: usize = ys.parse().ok()?;
+    Some((a, b, c, d, x, y))
+}
+
+/// Skeleton of `tricyclo[a.b.c.d^{x,y}]` with von Baeyer numbering.
+fn tricycle(
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    x: usize,
+    y: usize,
+    n: usize,
+) -> Option<Frag> {
+    let main_n = a.checked_add(b)?.checked_add(c)?.checked_add(2)?;
+    if a < b || b < c || b < 1 || main_n.checked_add(d)? != n {
+        return None;
+    }
+    if x < 1 || y <= x || y > main_n {
+        return None;
+    }
+    let mut frag = polycycle(&[a, b, c], main_n, false)?;
+    let (u, v) = (x - 1, y - 1);
+    if d == 0 {
+        if frag.mol.bond_between(u, v).is_some() {
+            return None;
+        }
+        frag.mol.add_bond(u, v, 1);
+    } else {
+        let first = frag.mol.add_atom(Atom::new(C, 0));
+        frag.loc.push(((main_n + 1).to_string(), first));
+        frag.slots.push(first);
+        frag.mol.add_bond(u, first, 1);
+        let mut prev = first;
+        for k in 1..d {
+            let cur = frag.mol.add_atom(Atom::new(C, 0));
+            frag.loc.push(((main_n + 1 + k).to_string(), cur));
+            frag.slots.push(cur);
+            frag.mol.add_bond(prev, cur, 1);
+            prev = cur;
+        }
+        frag.mol.add_bond(prev, v, 1);
+    }
+    Some(frag)
+}
+
+/// Skeleton of `dispiro[a.b.c.d]` with IUPAC linear dispiro numbering.
+fn dispiro_cycle(a: usize, b: usize, c: usize, d: usize, n: usize) -> Option<Frag> {
+    if a < 2 || c < 2 || b + d < 2 {
+        return None;
+    }
+    if a.checked_add(b)?.checked_add(c)?.checked_add(d)?.checked_add(2)? != n {
+        return None;
+    }
+    let mut frag = Frag::chain(n);
+    let s1 = a;
+    let s2 = a + b + 1;
+    // First terminal ring: 0..=s1
+    frag.mol.add_bond(s1, 0, 1);
+    // Second terminal ring: (s2+1)..=(s2+c) attached back to s2
+    frag.mol.add_bond(s2 + c, s2, 1);
+    if d == 0 {
+        if frag.mol.bond_between(s1, s2).is_some() {
+            return None;
+        }
+        frag.mol.add_bond(s2, s1, 1);
+    } else {
+        // Re-route the chain continuation after s2+c so it starts from s2 and closes onto s1.
+        let cut = frag.mol.bond_between(s2 + c, s2 + c + 1)?;
+        frag.mol.bonds[cut] = Bond {
+            a: s2,
+            b: s2 + c + 1,
+            order: 1,
+            ez: None,
+        };
+        frag.mol.add_bond(n - 1, s1, 1);
+        frag.rebuild_adjacency();
     }
     Some(frag)
 }
@@ -7022,10 +7220,12 @@ fn enclose(text: &str) -> String {
                     }),
                     b'[' => {
                         inner.starts_with(|n: char| n.is_ascii_digit())
-                            && inner.len() <= 9
+                            && inner.len() <= 16
                             && !inner.contains("yl")
                             && inner.bytes().all(|c| {
-                                c.is_ascii_digit() || c.is_ascii_lowercase() || b",.-'".contains(&c)
+                                c.is_ascii_digit()
+                                    || c.is_ascii_lowercase()
+                                    || b",.-'^()".contains(&c)
                             })
                     }
                     _ => false,
@@ -7155,7 +7355,7 @@ fn generate_name(mol: &Mol) -> Option<String> {
         systems,
         labels,
         geometry,
-        budget: std::cell::Cell::new(20_000),
+        budget: std::cell::Cell::new(120_000),
         ring_memo: std::cell::RefCell::default(),
         prefix_memo: std::cell::RefCell::default(),
     };
@@ -7441,22 +7641,59 @@ impl Namer<'_> {
                 && self.mol.neighbors(x).any(|(_, o)| o > 1))
     }
 
-    /// All chains, optionally only those through `through`.
+    /// All chains, optionally restricted to those containing `through`.
     fn chains(&self, class: Option<Class>, through: Option<usize>) -> Vec<Vec<usize>> {
+        self.chains_in(class, through, None, false)
+    }
+
+    /// Scoped acyclic carbon chain enumeration. Restricting to the connected component of
+    /// `through` (excluding `avoid`) keeps prefix naming linear/polynomial on large (`>60`-atom)
+    /// protected intermediates.
+    fn chains_in(
+        &self,
+        class: Option<Class>,
+        through: Option<usize>,
+        avoid: Option<usize>,
+        start_at_through: bool,
+    ) -> Vec<Vec<usize>> {
         let n = self.mol.atoms.len();
         let allowed: Vec<bool> = (0..n)
-            .map(|x| self.chain_carbon(x, class) || Some(x) == through)
+            .map(|x| {
+                Some(x) != avoid
+                    && (self.chain_carbon(x, class) || Some(x) == through)
+                    && !self.in_ring[x]
+            })
             .collect();
-        let mut out = Vec::new();
-        for start in 0..n {
-            if !allowed[start] {
-                continue;
+        let starts: Vec<usize> = match through {
+            Some(t) if !allowed[t] => return Vec::new(),
+            Some(t) if start_at_through => vec![t],
+            Some(t) => {
+                // Collect only the acyclic-carbon connected component containing `t`.
+                let mut seen = vec![false; n];
+                seen[t] = true;
+                let mut comp = vec![t];
+                let mut head = 0;
+                while head < comp.len() {
+                    let x = comp[head];
+                    head += 1;
+                    for (y, _) in self.mol.neighbors(x) {
+                        if allowed[y] && !seen[y] {
+                            seen[y] = true;
+                            comp.push(y);
+                        }
+                    }
+                }
+                comp
             }
+            None => (0..n).filter(|&x| allowed[x]).collect(),
+        };
+        let mut out = Vec::new();
+        for start in starts {
             let mut stack = vec![vec![start]];
             while let Some(path) = stack.pop() {
                 let last = path[path.len() - 1];
                 for (y, _) in self.mol.neighbors(last) {
-                    if allowed[y] && !path.contains(&y) && !self.in_ring[y] {
+                    if allowed[y] && !path.contains(&y) {
                         let mut longer = path.clone();
                         longer.push(y);
                         stack.push(longer);
@@ -7465,7 +7702,7 @@ impl Namer<'_> {
                 if through.is_none_or(|t| path.contains(&t)) {
                     out.push(path);
                 }
-                if out.len() > 6_000 || out.last().is_some_and(|p| p.len() > 30) {
+                if out.len() > 20_000 || out.last().is_some_and(|p| p.len() > 30) {
                     // No numeral for the main chain: give up on the whole name.
                     self.budget.set(0);
                     return Vec::new();
@@ -7724,41 +7961,85 @@ impl Namer<'_> {
         });
     }
 
-    /// Bicyclic and spiro skeletons, with replacement prefixes for heteroatoms.
+    /// Bicyclic, tricyclic, and spiro/dispiro skeletons, with replacement prefixes for heteroatoms.
     fn von_baeyer(&self, sub: &Mol, back: &[usize], rank: &[i64], out: &mut Vec<Parent>) {
         let n = sub.atoms.len();
         let Some(&(stem, _)) = STEMS.iter().find(|s| s.1 == n) else {
             return;
         };
         // The name of a delocalized system would depend on the Kekulé structure that was drawn.
-        if sub.bonds.len() != n + 1 || sub.resonance_codes().contains(&AROM) {
+        if sub.resonance_codes().contains(&AROM) {
             return;
         }
-        let mut shapes: Vec<(String, Vec<usize>, bool)> = Vec::new();
-        for a in (1..n).rev() {
-            for b in 1..=a {
-                if a + b + 2 <= n && n - a - b - 2 <= b {
-                    let c = n - a - b - 2;
-                    shapes.push((format!("bicyclo[{a}.{b}.{c}]"), vec![a, b, c], false));
+        let mut templates_to_try: Vec<(String, Frag)> = Vec::new();
+        if sub.bonds.len() == n + 1 {
+            for a in (1..n).rev() {
+                for b in 1..=a {
+                    if a + b + 2 <= n && n - a - b - 2 <= b {
+                        let c = n - a - b - 2;
+                        if let Some(t) = polycycle(&[a, b, c], n, false) {
+                            templates_to_try.push((format!("bicyclo[{a}.{b}.{c}]"), t));
+                        }
+                    }
+                }
+                if a >= 2 && n > 2 * a && n - a > a {
+                    let b = n - a - 1;
+                    if let Some(t) = polycycle(&[a, b], n, true) {
+                        templates_to_try.push((format!("spiro[{a}.{b}]"), t));
+                    }
                 }
             }
-            if a >= 2 && n > 2 * a && n - a > a {
-                shapes.push((
-                    format!("spiro[{a}.{}]", n - a - 1),
-                    vec![a, n - a - 1],
-                    true,
-                ));
+        } else if sub.bonds.len() == n + 2 && n <= 14 {
+            // Dispiro cages (`dispiro[a.b.c.d]`) when at least two degree-4 spiro atoms exist.
+            let deg4 = (0..n).filter(|&x| sub.degree(x) == 4).count();
+            if deg4 >= 2 {
+                for a in 2..=n.saturating_sub(4) {
+                    for c in a..=n.saturating_sub(a + 2) {
+                        let rem = n.saturating_sub(a + c + 2);
+                        if rem < 2 {
+                            continue;
+                        }
+                        for b in 0..=rem {
+                            let d = rem - b;
+                            if let Some(t) = dispiro_cycle(a, b, c, d, n) {
+                                templates_to_try.push((format!("dispiro[{a}.{b}.{c}.{d}]"), t));
+                            }
+                        }
+                    }
+                }
             }
+            // Tricyclic von Baeyer cages (`tricyclo[a.b.c.d^x,y]`).
+            for a in (1..n).rev() {
+                for b in (1..=a).rev() {
+                    for c in (0..=b).rev() {
+                        let main_n = a + b + c + 2;
+                        if main_n > n {
+                            continue;
+                        }
+                        let d = n - main_n;
+                        if d > c {
+                            continue;
+                        }
+                        for x in 1..main_n {
+                            for y in (x + 1)..=main_n {
+                                if let Some(t) = tricycle(a, b, c, d, x, y, n) {
+                                    templates_to_try
+                                        .push((format!("tricyclo[{a}.{b}.{c}.{d}^{x},{y}]"), t));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            return;
+        }
+        let mut bare = sub.clone();
+        for a in &mut bare.atoms {
+            a.z = C;
         }
         let mut best: Option<Vec<Loc>> = None;
-        for (word, sizes, spiro) in shapes {
-            let Some(template) = polycycle(&sizes, n, spiro) else {
-                continue;
-            };
-            let mut bare = sub.clone();
-            for a in &mut bare.atoms {
-                a.z = C;
-            }
+        for (word, template) in templates_to_try {
             for mapping in skeleton_matches(&template.mol, &bare) {
                 let atoms: Vec<(Loc, usize)> = (0..n)
                     .map(|i| {
@@ -7865,6 +8146,10 @@ impl Namer<'_> {
             O => match rest[..] {
                 [] => Some(Prefix::simple("hydroxy")),
                 [y] if self.z(y) == C => Some(alkoxy(&self.prefix(y, x)?)),
+                [y] if self.z(y) == SI => Some(Prefix::compound(format!(
+                    "{}oxy",
+                    self.prefix(y, x)?.cited()
+                ))),
                 _ => None,
             },
             S => self.sulfur_prefix(x, &rest),
@@ -7893,7 +8178,14 @@ impl Namer<'_> {
                 Some(Prefix::simple("borono"))
             }
             SI if rest.len() == 3 => {
-                Some(Prefix::compound(format!("{}silyl", self.run(&rest, x)?)))
+                let run = self.run(&rest, x)?;
+                let name = match run.as_str() {
+                    "tert-butyl(dimethyl)" => "tert-butyldimethylsilyl".to_owned(),
+                    "tert-butyl(diphenyl)" => "tert-butyldiphenylsilyl".to_owned(),
+                    "tris(propan-2-yl)" => "triisopropylsilyl".to_owned(),
+                    _ => format!("{run}silyl"),
+                };
+                Some(Prefix::compound(name))
             }
             P if rest.len() == 2 && self.mol.degree(x) == 3 => Some(Prefix::compound(format!(
                 "{}phosphanyl",
@@ -8046,9 +8338,8 @@ impl Namer<'_> {
             }
             C => {
                 let chains: Vec<Parent> = self
-                    .chains(None, Some(x))
+                    .chains_in(None, Some(x), Some(from), true)
                     .iter()
-                    .filter(|p| p[0] == x && !p.contains(&from))
                     .filter_map(|p| self.chain_parent(p))
                     .collect();
                 let text = self.best(chains, &[], "oyl", vec![o], &[from])?;
@@ -8100,11 +8391,7 @@ impl Namer<'_> {
             }
             self.ring_parents(self.system[x]?)
         } else {
-            let chains: Vec<Vec<usize>> = self
-                .chains(None, Some(x))
-                .into_iter()
-                .filter(|p| !p.contains(&from))
-                .collect();
+            let chains: Vec<Vec<usize>> = self.chains_in(None, Some(x), Some(from), false);
             let longest = chains.iter().map(Vec::len).max()?;
             chains
                 .iter()
@@ -8532,8 +8819,18 @@ impl Namer<'_> {
                 return Some(format!("{}boronic acid", self.prefix(c, b)?.cited()));
             }
         }
-        // Carbamates, carbonates and ureas.
+        // Carbamates, carbonates and ureas (only when no senior carboxylic/ester/amide class
+        // owns the molecule).
+        let has_senior_carbonyl = !self.occurrences(Class::Ester).is_empty()
+            || !self.occurrences(Class::SulfonicEster).is_empty()
+            || !self.occurrences(Class::AcylHalide).is_empty()
+            || !self.occurrences(Class::SulfonylHalide).is_empty()
+            || !self.occurrences(Class::Amide).is_empty()
+            || !self.occurrences(Class::Sulfonamide).is_empty();
         for x in 0..self.mol.atoms.len() {
+            if has_senior_carbonyl {
+                break;
+            }
             let Some(o) = self.acyl_oxygen(x) else {
                 continue;
             };
@@ -8549,9 +8846,12 @@ impl Namer<'_> {
             };
             let ether = |y: usize| self.z(y) == O && self.mol.degree(y) == 2;
             for (n, e) in [(a, b), (b, a)] {
-                if plain_n(n) && ether(e) {
-                    let alkyl = self.prefix(*self.others(e, &[x]).first()?, e)?;
-                    let subs = self.nitrogen_run(n, x, "N")?;
+                if plain_n(n)
+                    && ether(e)
+                    && let Some(&first_r) = self.others(e, &[x]).first()
+                    && let Some(alkyl) = self.prefix(first_r, e)
+                    && let Some(subs) = self.nitrogen_run(n, x, "N")
+                {
                     return Some(format!("{} {subs}carbamate", alkyl.text));
                 }
             }

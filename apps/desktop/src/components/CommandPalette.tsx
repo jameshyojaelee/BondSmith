@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ALL_PALETTE_BINDINGS, formatChord, type KeyBinding } from "../data/keymaps";
+import type { RuntimeCapabilities } from "../ipc/client";
 
 export interface CommandPaletteProps {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly onExecute: (action: string) => void;
+  readonly capabilities?: RuntimeCapabilities;
 }
 
 const SCOPE_LABEL: Record<KeyBinding["scope"], string> = {
@@ -199,27 +201,106 @@ const V11_PALETTE_BINDINGS: readonly KeyBinding[] = [
   },
 ];
 
+const V12_PALETTE_BINDINGS: readonly KeyBinding[] = [
+  {
+    scope: "Global",
+    chord: "Shift+Mod+I",
+    action: "ui.toggle_ai",
+    description: "Toggle Opt-In AI Assistant & MCP Hub",
+    keywords: "ai assistant mcp hub opt-in byo llm drawer settings",
+  },
+  {
+    scope: "Spectra",
+    chord: ":",
+    action: "spectra.focus_cli",
+    description: "Focus Spectroscopy CLI Prompt (efp; apk; abs; sref; xfb)",
+    keywords: "spectroscopy cli command prompt efp apk abs lb sref pp int xfb chain",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "ms.load_mzml",
+    description: "Load LC-HRMS/MS .mzML Run (EIC & HRMS Match)",
+    keywords: "mzml lcms hrms eic tic bpc uv dad chiral ee numpress",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "export.reviewer2_audit",
+    description: "Reviewer #2 Pre-Submission Audit & Supporting Info",
+    keywords: "reviewer 2 audit pre-flight blockers hrms fid provenance supporting info",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "export.collaborator_bundle",
+    description: "Export Air-Gapped .nmr.html Collaborator Bundle",
+    keywords: "collaborator bundle air-gapped nmr html offline viewer cdx docx sdf",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "export.overleaf_sty",
+    description: "Export Overleaf / LaTeX compounds.sty",
+    keywords: "overleaf latex compounds sty macro synchronized numbering",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "export.patch_docx",
+    description: "Track-Changes-Safe .docx In-Place Patch",
+    keywords: "docx word track changes ooxml patch experimental",
+  },
+];
+
 const PALETTE_ITEMS: readonly KeyBinding[] = [
   ...ALL_PALETTE_BINDINGS,
   ...V04_PALETTE_BINDINGS,
   ...V05_PALETTE_BINDINGS,
   ...V11_PALETTE_BINDINGS,
+  ...V12_PALETTE_BINDINGS,
 ];
+
+function isActionSupported(action: string, caps?: RuntimeCapabilities): boolean {
+  if (!caps) return true;
+  if (action === "ui.toggle_ai" || action === "ai.rank_regioisomers_case") {
+    return caps.ai;
+  }
+  if (action === "ai.case_verification_25_gates") {
+    return caps.rdkit;
+  }
+  if (action === "spectra.open_2d" || action === "spectra.open_2d_file" || action === "spectra.auto_assign_2d") {
+    return caps.nmr2d;
+  }
+  if (action === "ms.load_mzml" || action === "ms.adductomics") {
+    return caps.mzml;
+  }
+  if (action === "spectra.batch_folder") {
+    return caps.nativeFs;
+  }
+  return true;
+}
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
   onExecute,
+  capabilities,
 }) => {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const listRef = useRef<HTMLDivElement | null>(null);
 
+  const availableItems = useMemo(
+    () => PALETTE_ITEMS.filter((b) => isActionSupported(b.action, capabilities)),
+    [capabilities],
+  );
+
   const matches = useMemo<readonly KeyBinding[]>(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return PALETTE_ITEMS.slice(0, 14);
+    if (!q) return availableItems.slice(0, 14);
     const scored: Array<{ item: KeyBinding; score: number }> = [];
-    for (const b of PALETTE_ITEMS) {
+    for (const b of availableItems) {
       const desc = b.description.toLowerCase();
       const act = b.action.toLowerCase();
       const chord = b.chord.toLowerCase();
@@ -234,7 +315,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, 14).map((s) => s.item);
-  }, [query]);
+  }, [availableItems, query]);
 
   useEffect(() => {
     setActiveIndex(0);

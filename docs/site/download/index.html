@@ -3,18 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Download BondSmith - Publication Chemical Drawing, 1D/2D NMR &amp; LC-MS Studio</title>
+    <title>Download BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information</title>
     <meta
       name="description"
-      content="Download BondSmith v1.1.0 Desktop installers for macOS (Apple Silicon &amp; Intel), Windows x64, and Linux (.deb &amp; .AppImage) or launch the Browser WASM Web App: publication CAD, 1D &amp; 2D NMR, .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, DFT-GIAO Boltzmann &amp; DP4+, LC-HRMS/MS adductomics, 25-Gate RDKit CASE, SI PDF/.docx/NMReData v2.0/chemfig exports, and 28 local MCP tools."
+      content="Download BondSmith v1.1.0 for macOS (Apple Silicon &amp; Intel), Windows x64, and Linux (.deb &amp; .AppImage) or launch the Browser WASM Web App. From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds."
     />
     <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/download/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="BondSmith" />
-    <meta property="og:title" content="Download BondSmith - Publication Chemical Drawing &amp; 1D/2D NMR Studio" />
+    <meta property="og:title" content="Download BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information" />
     <meta
       property="og:description"
-      content="Download BondSmith v1.1.0 Desktop installers for macOS, Windows x64, and Linux or launch the Browser WASM Web App: publication CAD, 1D/2D NMR, .mzML LC-MS/HRMS, DFT-GIAO Boltzmann and DP4+, LC-HRMS/MS adductomics, 25-Gate RDKit CASE, and 28 local MCP tools."
+      content="From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds. Native chemical drawing, 1D/2D NMR, and analytical verification in one offline MIT app for macOS, Windows, and Linux."
     />
     <meta property="og:url" content="https://jameshyojaelee.github.io/BondSmith/download/" />
     <meta property="og:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
@@ -25,10 +25,10 @@
       content="BondSmith showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Download BondSmith - Publication Chemical Drawing &amp; 1D/2D NMR Studio" />
+    <meta name="twitter:title" content="Download BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information" />
     <meta
       name="twitter:description"
-      content="Download BondSmith v1.1.0 Desktop installers for macOS, Windows, and Linux or launch the Browser WASM Web App: publication CAD, 1D/2D NMR, .mzML adductomics, DFT-GIAO DP4+, 25-Gate CASE, and 28 local MCP tools."
+      content="Download BondSmith v1.1.0 for macOS, Windows, and Linux or launch the Browser WASM Web App: native chemical drawing, 1D/2D NMR, .mzML LC-MS/HRMS, and Supporting Information exports."
     />
     <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="../bondsmith-icon.svg" />
@@ -676,13 +676,9 @@
           </div>
           <h1>Download BondSmith<span class="dot">.</span></h1>
           <p class="lead">
-            <strong>BondSmith v1.1.0</strong> ships the full local-first MIT desktop studio in one self-contained
-            installer: publication chemical drawing, bidirectional <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code>
-            interop, offline Name/CAS + 64 templates, stoichiometry, Med-Chem, ETKDGv3 3D conformers, 120&nbsp;fps 1D &amp;
-            2D NMR + <code>.mzML</code> LC-MS/HRMS &amp; adductomics, Voigt deconvolution, Fulmer impurities, qNMR,
-            DFT-GIAO Boltzmann/DP4+, 25-Gate RDKit CASE, TLC/HELM/mechanism tools, SI
-            PDF/<code>.docx</code>/NMReData v2.0/<code>chemfig</code> exports, and <strong>28 local
-            <code>bondsmith-mcp</code> tools</strong>, or launch the Browser WASM Web App below.
+            <strong>From raw Bruker folder and <code>.cdx</code> scheme to JACS Supporting Information in 90 seconds.</strong>
+            Native chemical drawing, 1D/2D NMR, and analytical verification in one offline app for macOS, Windows, and Linux.
+            Speaks organic hover shortcuts and TopSpin commands on day one.
           </p>
 
           <div class="os-tabs" role="tablist" aria-label="Operating system and architecture">
@@ -809,17 +805,34 @@
             </div>
             <div class="wn-card">
               <div class="wn-head">
-                <h3>28 Local MCP Tools &amp; Browser WASM App</h3>
-                <span class="wn-tag">New in v1.1</span>
+                <h3>Zero-Install Browser WASM App &amp; Open Packages</h3>
+                <span class="wn-tag">v1.1.0</span>
               </div>
               <p>
-                Bundles stdio <code>bondsmith-mcp</code> with 28 deterministic local tools (covering structure, 1D/2D NMR,
-                CASE, deconvolution, impurities, qNMR, SI, HELM, DFT-GIAO, 3D forward NMR, adductomics, and 25-Gate
-                verification) plus Live Canvas Sync and the zero-install Browser WASM Web App.
+                Launch the Rust chemical drawing and 1D NMR engine directly in the browser with zero install, or work
+                offline with atomic <code>.chem/</code> packages and portable <code>.chemz</code> archives storing
+                SHA-256 FID provenance alongside editable structures and spectra.
               </p>
             </div>
           </div>
         </section>
+
+        <details class="all-files">
+          <summary>
+            <span><strong>Developer Automation &amp; MCP Server</strong></span>
+            <span aria-hidden="true">▾</span>
+          </summary>
+          <div class="verify-block" style="margin-top: 10px;">
+            <p>
+              Every desktop installer bundles the local stdio <code>bondsmith-mcp</code> server (28 deterministic
+              chemistry, 1D/2D NMR, CASE, SI, HELM, DFT-GIAO, adductomics, and 25-gate verification tools confined to
+              <code>--workspace-root</code>) plus an optional BYO AI drawer and loopback Live Canvas Bridge:
+              <code>/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp</code> on macOS,
+              <code>%LOCALAPPDATA%\BondSmith\bondsmith-mcp.exe</code> on Windows, and
+              <code>/usr/bin/bondsmith-mcp</code> (or <code>--mcp</code> on <code>.AppImage</code>) on Linux.
+            </p>
+          </div>
+        </details>
 
         <details class="all-files">
           <summary>
@@ -919,19 +932,19 @@
           </svg>
           <span>
             <strong>100% Local-First &amp; Self-Contained:</strong> Every <code>v1.1.0</code> installer bundles
-            <code>libchem_rdkit</code> (RDKit + CoordGen + InChI), <code>bondsmith-mcp</code> (<strong>28 local MCP
-            tools</strong>), offline IUPAC + 1,087 curated compounds/CAS, 64 templates, 5 permissive <code>OFL-1.1</code>
-            font families, 5 publisher styles, and 4 CC0 Bruker 1D NMR samples. Open <code>.chem</code>,
-            <code>.chemz</code>, <code>.cdx</code>, <code>.cdxml</code>, <code>.mol</code>/<code>.sdf</code>, 1D/2D NMR,
-            and <code>.mzML</code> LC-MS/HRMS runs completely offline alongside SI PDF/<code>.docx</code>/NMReData v2.0,
-            DFT-GIAO/DP4+, adductomics, and 25-Gate CASE: your structures and spectra never leave your workstation.
+            <code>libchem_rdkit</code> (RDKit + CoordGen + InChI), offline IUPAC + 1,087 curated compounds/CAS, 64
+            templates, 5 permissive <code>OFL-1.1</code> font families, 5 publisher styles, and 4 CC0 Bruker 1D NMR
+            samples. Open <code>.chem</code>, <code>.chemz</code>, <code>.cdx</code>, <code>.cdxml</code>,
+            <code>.mol</code>/<code>.sdf</code>, 1D/2D NMR, and <code>.mzML</code> LC-MS/HRMS runs completely offline
+            alongside SI PDF/<code>.docx</code>/NMReData v2.0, DFT-GIAO/DP4+, adductomics, and 25-Gate CASE: your
+            structures and spectra never leave your workstation.
           </span>
         </div>
       </section>
     </main>
 
     <footer>
-      <span id="release-status">BondSmith v1.1.0 · 28 Local MCP Tools · MIT Open Source</span>
+      <span id="release-status">BondSmith v1.1.0 · Offline Chemistry &amp; NMR · MIT Open Source</span>
       <span>
         <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> ·
         <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest">Release Notes</a> ·
@@ -1022,7 +1035,7 @@
             },
             {
               title: 'Launch BondSmith',
-              body: 'Open from the Start Menu. BondSmith v1.1.0 bundles <code>chem_rdkit.dll</code>, 28 local MCP tools, 64 templates, 5 journal styles, and 4 sample Bruker 1D spectra.',
+              body: 'Open from the Start Menu. BondSmith v1.1.0 bundles <code>chem_rdkit.dll</code>, 64 templates, 5 journal styles, and 4 sample Bruker 1D spectra.',
             },
           ],
           cmdLabel: 'Verify SHA-256 Checksum in PowerShell (Optional)',
@@ -1330,7 +1343,7 @@
           if (json && json.tag_name) {
             releaseData = json;
             document.getElementById('release-status').textContent =
-              `BondSmith ${json.tag_name} · 28 Local MCP Tools · MIT Open Source`;
+              `BondSmith ${json.tag_name} · Offline Chemistry & NMR · MIT Open Source`;
             render();
           }
         })

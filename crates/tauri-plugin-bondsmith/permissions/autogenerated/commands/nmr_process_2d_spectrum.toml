@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-process-2d-spectrum"
+description = "Enables the nmr_process_2d_spectrum command without any pre-configured scope."
+commands.allow = ["nmr_process_2d_spectrum"]
+
+[[permission]]
+identifier = "deny-nmr-process-2d-spectrum"
+description = "Denies the nmr_process_2d_spectrum command without any pre-configured scope."
+commands.deny = ["nmr_process_2d_spectrum"]

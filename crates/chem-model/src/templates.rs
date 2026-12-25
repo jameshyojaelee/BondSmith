@@ -5,6 +5,12 @@
 
 use serde::Serialize;
 
+use crate::ids::{AtomId, BondId};
+use crate::scene::{BondOrder, BondStereo, DEFAULT_STYLE_ID, SceneAtom, SceneBond, SceneGraph};
+
+/// Standard ACS publication fixed C–C bond length in typographic points (`14.4 pt`).
+pub const ACS_TEMPLATE_BOND_LENGTH_PT: f64 = 14.4;
+
 /// A single curated instant-stamp chemical template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct ChemTemplate {
@@ -262,8 +268,105 @@ const TEMPLATES: &[ChemTemplate] = &[
         tags: &["ligand", "nhc", "carbene", "ruthenium", "palladium", "metathesis"],
     },
     // =========================================================================
-    // Bicyclics & Rings (12)
+    // Bicyclics & Rings (19)
     // =========================================================================
+    ChemTemplate {
+        id: "chair",
+        name: "Cyclohexane Chair",
+        abbrev: "Chair",
+        category: "Bicyclics & Rings",
+        smiles: "C1CCCCC1",
+        formula_hint: "C6H12",
+        tags: &["chair", "cyclohexane", "conformer", "axial", "equatorial", "ring"],
+    },
+    ChemTemplate {
+        id: "chair_flipped",
+        name: "Cyclohexane Chair (Ring-Flipped)",
+        abbrev: "Chair-Flip",
+        category: "Bicyclics & Rings",
+        smiles: "C1CCCCC1",
+        formula_hint: "C6H12",
+        tags: &[
+            "chair",
+            "chair_flipped",
+            "ring-flip",
+            "cyclohexane",
+            "conformer",
+            "ring",
+        ],
+    },
+    ChemTemplate {
+        id: "boat",
+        name: "Cyclohexane Boat",
+        abbrev: "Boat",
+        category: "Bicyclics & Rings",
+        smiles: "C1CCCCC1",
+        formula_hint: "C6H12",
+        tags: &["boat", "cyclohexane", "conformer", "flagpole", "ring"],
+    },
+    ChemTemplate {
+        id: "norbornane",
+        name: "Norbornane (3D Bridged Perspective)",
+        abbrev: "Norbornane",
+        category: "Bicyclics & Rings",
+        smiles: "C1CC2CCC1C2",
+        formula_hint: "C7H12",
+        tags: &[
+            "norbornane",
+            "bicyclic",
+            "bridged",
+            "bicyclo[2.2.1]heptane",
+            "undercut",
+        ],
+    },
+    ChemTemplate {
+        id: "bicyclo_222",
+        name: "Bicyclo[2.2.2]octane (3D Bridged Perspective)",
+        abbrev: "Bicyclo[2.2.2]",
+        category: "Bicyclics & Rings",
+        smiles: "C1CC2CCC1CC2",
+        formula_hint: "C8H14",
+        tags: &[
+            "bicyclo_222",
+            "bicyclo[2.2.2]octane",
+            "bicyclic",
+            "bridged",
+            "bioisostere",
+            "undercut",
+        ],
+    },
+    ChemTemplate {
+        id: "bicyclo_321",
+        name: "Bicyclo[3.2.1]octane (3D Bridged Perspective)",
+        abbrev: "Bicyclo[3.2.1]",
+        category: "Bicyclics & Rings",
+        smiles: "C1CC2CCCC(C1)C2",
+        formula_hint: "C8H14",
+        tags: &[
+            "bicyclo_321",
+            "bicyclo[3.2.1]octane",
+            "bicyclic",
+            "bridged",
+            "tropane-core",
+            "undercut",
+        ],
+    },
+    ChemTemplate {
+        id: "cis_decalin",
+        name: "cis-Decalin",
+        abbrev: "cis-Dec",
+        category: "Bicyclics & Rings",
+        smiles: "[H][C@@]12CCCC[C@]1([H])CCCC2",
+        formula_hint: "C10H18",
+        tags: &[
+            "cis_decalin",
+            "cis-decalin",
+            "decalin",
+            "bicyclic",
+            "fused",
+            "decahydronaphthalene",
+        ],
+    },
     ChemTemplate {
         id: "ring_adamantane",
         name: "Adamantane",
@@ -715,4 +818,257 @@ pub fn search_templates(query: &str) -> Vec<&'static ChemTemplate> {
 
     scored.sort_by_key(|&(rank, idx, _)| (rank, idx));
     scored.into_iter().map(|(_, _, t)| t).collect()
+}
+
+impl ChemTemplate {
+    /// Returns a hand-tuned ACS `14.4 pt` publication perspective [`SceneGraph`] (with proper
+    /// conformational wedges, bold front edges, and `FrontUndercut` bridged-ring crossings) when
+    /// one is defined for this template.
+    #[must_use]
+    pub fn prebuilt_scene(&self) -> Option<SceneGraph> {
+        build_template_scene(self.id)
+    }
+}
+
+/// Builds a publication-grade ACS `14.4 pt` [`SceneGraph`] for conformational and 3D bridged-ring
+/// templates (`"chair"`, `"chair_flipped"`, `"boat"`, `"norbornane"`, `"bicyclo_222"`,
+/// `"bicyclo_321"`, `"cis_decalin"`), returning `None` for SMILES-only templates.
+#[must_use]
+pub fn build_template_scene(id: &str) -> Option<SceneGraph> {
+    match id.trim() {
+        "chair" => Some(chair_scene()),
+        "chair_flipped" => Some(chair_flipped_scene()),
+        "boat" => Some(boat_scene()),
+        "norbornane" | "ring_norbornane" => Some(norbornane_scene()),
+        "bicyclo_222" | "ring_bicyclo222" => Some(bicyclo_222_scene()),
+        "bicyclo_321" => Some(bicyclo_321_scene()),
+        "cis_decalin" => Some(cis_decalin_scene()),
+        _ => None,
+    }
+}
+
+fn push_template_bond(
+    scene: &mut SceneGraph,
+    id: u64,
+    begin: u64,
+    end: u64,
+    stereo: BondStereo,
+    bold: bool,
+) {
+    let mut b = SceneBond::new(BondId(id), AtomId(begin), AtomId(end), BondOrder::Single);
+    b.stereo = stereo;
+    b.bold = bold;
+    scene.bonds.push(b);
+}
+
+/// Cyclohexane chair conformation (`C6H12`): all 6 C–C bonds are exact `14.4 pt` with strictly
+/// parallel opposite edges, front `SolidWedge` perspective tapers (`C1->C2`, `C4->C3`), and bold
+/// front bond (`C2–C3`).
+#[must_use]
+pub fn chair_scene() -> SceneGraph {
+    let mut g = SceneGraph::new(DEFAULT_STYLE_ID);
+    let coords = [
+        (1, -17.661_323_5, 5.897_896_5),
+        (2, -9.401_820_5, -5.897_896_5),
+        (3, 4.129_751_5, -0.972_806_5),
+        (4, 17.661_323_5, -5.897_896_5),
+        (5, 9.401_820_5, 5.897_896_5),
+        (6, -4.129_751_5, 0.972_806_5),
+    ];
+    for (id, x, y) in coords {
+        g.atoms.push(SceneAtom::new(AtomId(id), "C", x, y));
+    }
+    push_template_bond(&mut g, 1, 1, 2, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 2, 2, 3, BondStereo::Bold, true);
+    push_template_bond(&mut g, 3, 4, 3, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 4, 4, 5, BondStereo::None, false);
+    push_template_bond(&mut g, 5, 5, 6, BondStereo::None, false);
+    push_template_bond(&mut g, 6, 6, 1, BondStereo::None, false);
+    g
+}
+
+/// Ring-flipped cyclohexane chair conformation (`C6H12`): mirror conformational chair with all 6
+/// C–C bonds exact `14.4 pt`, strictly parallel opposite edges, and front perspective wedges.
+#[must_use]
+pub fn chair_flipped_scene() -> SceneGraph {
+    let mut g = SceneGraph::new(DEFAULT_STYLE_ID);
+    let coords = [
+        (1, -17.661_323_5, -5.897_896_5),
+        (2, -4.129_751_5, -0.972_806_5),
+        (3, 9.401_820_5, -5.897_896_5),
+        (4, 17.661_323_5, 5.897_896_5),
+        (5, 4.129_751_5, 0.972_806_5),
+        (6, -9.401_820_5, 5.897_896_5),
+    ];
+    for (id, x, y) in coords {
+        g.atoms.push(SceneAtom::new(AtomId(id), "C", x, y));
+    }
+    push_template_bond(&mut g, 1, 1, 2, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 2, 2, 3, BondStereo::Bold, true);
+    push_template_bond(&mut g, 3, 4, 3, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 4, 4, 5, BondStereo::None, false);
+    push_template_bond(&mut g, 5, 5, 6, BondStereo::None, false);
+    push_template_bond(&mut g, 6, 6, 1, BondStereo::None, false);
+    g
+}
+
+/// Cyclohexane boat conformation (`C6H12`): ACS `14.4 pt` median bond length, front `SolidWedge`
+/// prow bonds (`C1->C2`, `C4->C3`), and bold front keel (`C2–C3`).
+#[must_use]
+pub fn boat_scene() -> SceneGraph {
+    let mut g = SceneGraph::new(DEFAULT_STYLE_ID);
+    let coords = [
+        (1, -16.8, 4.933_126_1),
+        (2, -7.2, -5.8),
+        (3, 7.2, -5.8),
+        (4, 16.8, 4.933_126_1),
+        (5, 4.8, -3.026_773_6),
+        (6, -4.8, -3.026_773_6),
+    ];
+    for (id, x, y) in coords {
+        g.atoms.push(SceneAtom::new(AtomId(id), "C", x, y));
+    }
+    push_template_bond(&mut g, 1, 1, 2, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 2, 2, 3, BondStereo::Bold, true);
+    push_template_bond(&mut g, 3, 4, 3, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 4, 4, 5, BondStereo::None, false);
+    push_template_bond(&mut g, 5, 5, 6, BondStereo::None, false);
+    push_template_bond(&mut g, 6, 6, 1, BondStereo::None, false);
+    g
+}
+
+/// 3D bridged Norbornane (bicyclo[2.2.1]heptane, `C7H12`): ACS `14.4 pt` median bond length,
+/// front ethylene bridge wedges/bold (`C1->C2–C3<-C4`), and `FrontUndercut` crossing halo on
+/// front methylene bridge bond `C7–C4` over rear bond `C6–C5`.
+#[must_use]
+pub fn norbornane_scene() -> SceneGraph {
+    let mut g = SceneGraph::new(DEFAULT_STYLE_ID);
+    let coords = [
+        (1, -13.2, 0.0),
+        (2, -7.2, -13.083_045_9),
+        (3, 7.2, -13.083_045_9),
+        (4, 13.2, 0.0),
+        (5, 9.6, 5.2),
+        (6, -4.8, 5.2),
+        (7, -1.6, 8.532_291_6),
+    ];
+    for (id, x, y) in coords {
+        g.atoms.push(SceneAtom::new(AtomId(id), "C", x, y));
+    }
+    push_template_bond(&mut g, 1, 1, 2, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 2, 2, 3, BondStereo::Bold, true);
+    push_template_bond(&mut g, 3, 4, 3, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 4, 4, 5, BondStereo::None, false);
+    push_template_bond(&mut g, 5, 5, 6, BondStereo::None, false);
+    push_template_bond(&mut g, 6, 6, 1, BondStereo::None, false);
+    push_template_bond(&mut g, 7, 1, 7, BondStereo::None, false);
+    push_template_bond(&mut g, 8, 7, 4, BondStereo::FrontUndercut, false);
+    g
+}
+
+/// 3D bridged Bicyclo[2.2.2]octane (`C8H14`): ACS `14.4 pt` median bond length, front ethylene
+/// bridge wedges/bold (`C1->C2–C3<-C4`), and `FrontUndercut` crossing halo on top-front bridge
+/// bond `C8–C4` over rear bond `C6–C5`.
+#[must_use]
+pub fn bicyclo_222_scene() -> SceneGraph {
+    let mut g = SceneGraph::new(DEFAULT_STYLE_ID);
+    let coords = [
+        (1, -13.2, 0.0),
+        (2, -7.2, -13.083_045_9),
+        (3, 7.2, -13.083_045_9),
+        (4, 13.2, 0.0),
+        (5, 12.6, 4.4),
+        (6, -1.8, 4.4),
+        (7, -8.4, 13.576_450_2),
+        (8, 6.0, 13.576_450_2),
+    ];
+    for (id, x, y) in coords {
+        g.atoms.push(SceneAtom::new(AtomId(id), "C", x, y));
+    }
+    push_template_bond(&mut g, 1, 1, 2, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 2, 2, 3, BondStereo::Bold, true);
+    push_template_bond(&mut g, 3, 4, 3, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 4, 4, 5, BondStereo::None, false);
+    push_template_bond(&mut g, 5, 5, 6, BondStereo::None, false);
+    push_template_bond(&mut g, 6, 6, 1, BondStereo::None, false);
+    push_template_bond(&mut g, 7, 1, 7, BondStereo::None, false);
+    push_template_bond(&mut g, 8, 7, 8, BondStereo::None, false);
+    push_template_bond(&mut g, 9, 8, 4, BondStereo::FrontUndercut, false);
+    g
+}
+
+/// 3D bridged Bicyclo[3.2.1]octane (`C8H14`): ACS `14.4 pt` median bond length, 3-carbon front
+/// bridge (`C1->C2–C3–C4<-C5`), 2-carbon rear bridge (`C1–C7–C6–C5`), and 1-carbon top bridge
+/// (`C1–C8–C5`) with `FrontUndercut` crossing halo on `C8–C5` over `C7–C6`.
+#[must_use]
+pub fn bicyclo_321_scene() -> SceneGraph {
+    let mut g = SceneGraph::new(DEFAULT_STYLE_ID);
+    let coords = [
+        (1, -14.870_765_8, 3.398_591_2),
+        (2, -12.470_765_8, -10.8),
+        (3, 0.0, -18.0),
+        (4, 12.470_765_8, -10.8),
+        (5, 14.870_765_8, 3.398_591_2),
+        (6, 11.2, 7.6),
+        (7, -3.2, 7.6),
+        (8, -2.4, 10.598_591_2),
+    ];
+    for (id, x, y) in coords {
+        g.atoms.push(SceneAtom::new(AtomId(id), "C", x, y));
+    }
+    push_template_bond(&mut g, 1, 1, 2, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 2, 2, 3, BondStereo::Bold, true);
+    push_template_bond(&mut g, 3, 3, 4, BondStereo::Bold, true);
+    push_template_bond(&mut g, 4, 5, 4, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 5, 5, 6, BondStereo::None, false);
+    push_template_bond(&mut g, 6, 6, 7, BondStereo::None, false);
+    push_template_bond(&mut g, 7, 7, 1, BondStereo::None, false);
+    push_template_bond(&mut g, 8, 1, 8, BondStereo::None, false);
+    push_template_bond(&mut g, 9, 8, 5, BondStereo::FrontUndercut, false);
+    g
+}
+
+/// *cis*-Decalin (`C10H18`): fused bicyclic decahydronaphthalene with all 13 bonds at exact ACS
+/// `14.4 pt` and syn/cis `SolidWedge` explicit bridgehead hydrogens at `C5` and `C10`.
+#[must_use]
+pub fn cis_decalin_scene() -> SceneGraph {
+    let mut g = SceneGraph::new(DEFAULT_STYLE_ID);
+    let dx = 12.470_765_814_495_916; // 14.4 * cos(30°)
+    let carbons = [
+        (1, -dx, 14.4),
+        (2, -2.0 * dx, 7.2),
+        (3, -2.0 * dx, -7.2),
+        (4, -dx, -14.4),
+        (5, 0.0, -7.2),
+        (6, dx, -14.4),
+        (7, 2.0 * dx, -7.2),
+        (8, 2.0 * dx, 7.2),
+        (9, dx, 14.4),
+        (10, 0.0, 7.2),
+    ];
+    for (id, x, y) in carbons {
+        g.atoms.push(SceneAtom::new(AtomId(id), "C", x, y));
+    }
+    g.atoms.push(SceneAtom::new(AtomId(11), "H", 0.0, 21.6));
+    g.atoms.push(SceneAtom::new(AtomId(12), "H", 0.0, -21.6));
+
+    let ring_edges = [
+        (1, 1, 2),
+        (2, 2, 3),
+        (3, 3, 4),
+        (4, 4, 5),
+        (5, 5, 10),
+        (6, 10, 1),
+        (7, 5, 6),
+        (8, 6, 7),
+        (9, 7, 8),
+        (10, 8, 9),
+        (11, 9, 10),
+    ];
+    for (bid, a, b) in ring_edges {
+        push_template_bond(&mut g, bid, a, b, BondStereo::None, false);
+    }
+    push_template_bond(&mut g, 12, 10, 11, BondStereo::SolidWedge, false);
+    push_template_bond(&mut g, 13, 5, 12, BondStereo::SolidWedge, false);
+    g
 }

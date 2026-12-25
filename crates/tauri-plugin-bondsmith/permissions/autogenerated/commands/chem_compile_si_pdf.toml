@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-compile-si-pdf"
+description = "Enables the chem_compile_si_pdf command without any pre-configured scope."
+commands.allow = ["chem_compile_si_pdf"]
+
+[[permission]]
+identifier = "deny-chem-compile-si-pdf"
+description = "Denies the chem_compile_si_pdf command without any pre-configured scope."
+commands.deny = ["chem_compile_si_pdf"]

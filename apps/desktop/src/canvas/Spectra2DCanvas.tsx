@@ -194,7 +194,16 @@ export interface Projection1DTrack {
   readonly ppmPoints: ArrayLike<number>;
   readonly intensities: ArrayLike<number>;
   readonly label?: string;
+  /** True when the 1D trace carries signed negative peaks (e.g. DEPT-135 CH2 inversion). */
+  readonly isSigned?: boolean;
+  /** True when docked from an external high-resolution 1D experiment (1H / 13C / DEPT). */
+  readonly isExternal?: boolean;
+  /** Optional nucleus tag (e.g. `"1H"`, `"13C"`, `"DEPT-135"`). */
+  readonly nucleus?: string;
 }
+
+/** Shared type alias for docked external high-resolution 1D traces along F2/F1 margins. */
+export type External1DTrack = Projection1DTrack;
 
 export interface Spectra2DCanvasProps {
   /** Changing this resets the view and the contour threshold. */
@@ -217,6 +226,10 @@ export interface Spectra2DCanvasProps {
   readonly f1Axis?: Spectra2DAxis;
   readonly f2Projection?: Projection1DTrack | null;
   readonly f1Projection?: Projection1DTrack | null;
+  /** Optional docked external high-res 1D trace (1H / 13C / DEPT-135) overriding the top F2 margin. */
+  readonly externalF2Track?: External1DTrack | null;
+  /** Optional docked external high-res 1D trace (1H / 13C / DEPT-135) overriding the left F1 margin. */
+  readonly externalF1Track?: External1DTrack | null;
   readonly crossPeaks?: readonly CrossPeak2DItem[];
   readonly selectedPeakId?: string | null;
   /** Peaks lit up from elsewhere, for example by hovering an atom on the structure canvas. */
@@ -526,6 +539,8 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     f1Axis,
     f2Projection,
     f1Projection,
+    externalF2Track,
+    externalF1Track,
     crossPeaks,
     selectedPeakId,
     highlightedPeakIds,
@@ -703,7 +718,10 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     // Layer 0: grid + contours + projections + axes + pins
     // -----------------------------------------------------------------------------------------
 
-    /** Strokes a 1D track, min-max decimated to one column per CSS pixel along its axis. */
+    /**
+     * Strokes a 1D margin track (internal projection or docked external high-res 1H/13C/DEPT-135),
+     * preserving signed negative excursions (e.g. DEPT-135 CH2 peaks) instead of collapsing to |v|.
+     */
     const drawTrack = (
       ctx: CanvasRenderingContext2D,
       track: Projection1DTrack | null | undefined,
@@ -711,6 +729,8 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       view: Spectra2DView,
       pal: CanvasPalette,
       ink: string,
+      colors: { readonly positive: string; readonly negative: string },
+      isExternalDocked: boolean,
     ): void => {
       const isF2 = axis === "f2";
       const n = track ? Math.min(track.ppmPoints.length, track.intensities.length) : 0;
@@ -738,19 +758,72 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       let max = 0;
       for (let i = start; i <= end; i++) {
         const v = track.intensities[i]!;
+        if (!Number.isFinite(v)) continue;
         if (v < min) min = v;
         if (v > max) max = v;
       }
       const range = max - min;
       if (!(range > 0) || !Number.isFinite(range)) return;
 
+      const isDeptLabel = Boolean(
+        track.nucleus?.toUpperCase().includes("DEPT") || track.label?.toUpperCase().includes("DEPT"),
+      );
+      const hasSignedNegative =
+        Boolean(track.isSigned || isDeptLabel) || min < -0.05 * Math.max(1e-9, max);
+
       // `along` runs down the axis in pixels, `out` runs away from the plot.
       const extent = (isF2 ? F2_TRACK_H : F1_TRACK_W) - 8;
-      const zero = 3 + (-min / range) * extent;
-      const lineTo = (along: number, v: number): void => {
-        const out = zero + (v / range) * extent;
-        if (isF2) ctx.lineTo(along, layout.f2TrackTop + F2_TRACK_H - out);
-        else ctx.lineTo(layout.f1TrackLeft + F1_TRACK_W - out, along);
+      const zero = 4 + (-min / range) * extent;
+      const zeroPx = isF2
+        ? layout.f2TrackTop + F2_TRACK_H - zero
+        : layout.f1TrackLeft + F1_TRACK_W - zero;
+
+      const traceTrackPath = (targetCtx: CanvasRenderingContext2D): void => {
+        let started = false;
+        const moveOrLine = (along: number, v: number): void => {
+          const out = zero + (v / range) * extent;
+          const px = isF2 ? along : layout.f1TrackLeft + F1_TRACK_W - out;
+          const py = isF2 ? layout.f2TrackTop + F2_TRACK_H - out : along;
+          if (!started) {
+            targetCtx.moveTo(px, py);
+            started = true;
+          } else {
+            targetCtx.lineTo(px, py);
+          }
+        };
+        targetCtx.beginPath();
+        const decimate = end - start > 2.5 * (isF2 ? layout.w : layout.h);
+        let column = NaN;
+        let colMin = 0;
+        let colMax = 0;
+        for (let i = start; i <= end; i++) {
+          const v = track.intensities[i]!;
+          const at = track.ppmPoints[i]!;
+          if (!Number.isFinite(v) || !Number.isFinite(at)) {
+            started = false;
+            continue;
+          }
+          const along = isF2 ? xOf(at, view, layout) : yOf(at, view, layout);
+          if (!decimate) {
+            moveOrLine(along, v);
+            continue;
+          }
+          const col = Math.floor(along);
+          if (col !== column) {
+            if (!Number.isNaN(column)) {
+              moveOrLine(column + 0.5, colMin);
+              moveOrLine(column + 0.5, colMax);
+            }
+            column = col;
+            colMin = v;
+            colMax = v;
+          } else if (v < colMin) colMin = v;
+          else if (v > colMax) colMax = v;
+        }
+        if (decimate && !Number.isNaN(column)) {
+          moveOrLine(column + 0.5, colMin);
+          moveOrLine(column + 0.5, colMax);
+        }
       };
 
       ctx.save();
@@ -758,51 +831,80 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       if (isF2) ctx.rect(layout.left, layout.f2TrackTop, layout.w, F2_TRACK_H);
       else ctx.rect(layout.f1TrackLeft, layout.top, F1_TRACK_W, layout.h);
       ctx.clip();
-      ctx.strokeStyle = ink;
-      ctx.lineWidth = 1;
-      ctx.lineJoin = "bevel";
-      ctx.beginPath();
-      const decimate = end - start > 2.5 * (isF2 ? layout.w : layout.h);
-      let column = NaN;
-      let colMin = 0;
-      let colMax = 0;
-      for (let i = start; i <= end; i++) {
-        const v = track.intensities[i]!;
-        const at = track.ppmPoints[i]!;
-        if (!Number.isFinite(v) || !Number.isFinite(at)) continue;
-        const along = isF2 ? xOf(at, view, layout) : yOf(at, view, layout);
-        if (!decimate) {
-          lineTo(along, v);
-          continue;
+
+      // Subtle zero-baseline guide for signed traces (e.g. DEPT-135 CH/CH3 positive vs CH2 negative)
+      if (hasSignedNegative) {
+        ctx.save();
+        ctx.strokeStyle = pal.axis;
+        ctx.globalAlpha = 0.4;
+        ctx.setLineDash([2, 3]);
+        ctx.lineWidth = 0.85;
+        ctx.beginPath();
+        if (isF2) {
+          ctx.moveTo(layout.left, zeroPx);
+          ctx.lineTo(layout.right, zeroPx);
+        } else {
+          ctx.moveTo(zeroPx, layout.top);
+          ctx.lineTo(zeroPx, layout.bottom);
         }
-        const col = Math.floor(along);
-        if (col !== column) {
-          if (!Number.isNaN(column)) {
-            lineTo(column + 0.5, colMin);
-            lineTo(column + 0.5, colMax);
-          }
-          column = col;
-          colMin = v;
-          colMax = v;
-        } else if (v < colMin) colMin = v;
-        else if (v > colMax) colMax = v;
+        ctx.stroke();
+        ctx.restore();
+
+        // Stroke positive side (above/left of zero) and negative side (below/right of zero) in distinct polarity colors
+        ctx.save();
+        ctx.beginPath();
+        if (isF2) {
+          ctx.rect(layout.left, layout.f2TrackTop, layout.w, Math.max(0, zeroPx - layout.f2TrackTop + 0.5));
+        } else {
+          ctx.rect(layout.f1TrackLeft, layout.top, Math.max(0, zeroPx - layout.f1TrackLeft + 0.5), layout.h);
+        }
+        ctx.clip();
+        ctx.strokeStyle = isExternalDocked ? colors.positive : ink;
+        ctx.lineWidth = isExternalDocked ? 1.15 : 1;
+        ctx.lineJoin = "bevel";
+        traceTrackPath(ctx);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.save();
+        ctx.beginPath();
+        if (isF2) {
+          ctx.rect(layout.left, zeroPx - 0.5, layout.w, Math.max(0, layout.f2TrackTop + F2_TRACK_H - zeroPx + 0.5));
+        } else {
+          ctx.rect(zeroPx - 0.5, layout.top, Math.max(0, layout.f1TrackLeft + F1_TRACK_W - zeroPx + 0.5), layout.h);
+        }
+        ctx.clip();
+        ctx.strokeStyle = colors.negative;
+        ctx.lineWidth = isExternalDocked ? 1.15 : 1;
+        ctx.lineJoin = "bevel";
+        traceTrackPath(ctx);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.strokeStyle = ink;
+        ctx.lineWidth = isExternalDocked ? 1.15 : 1;
+        ctx.lineJoin = "bevel";
+        traceTrackPath(ctx);
+        ctx.stroke();
       }
-      if (decimate && !Number.isNaN(column)) {
-        lineTo(column + 0.5, colMin);
-        lineTo(column + 0.5, colMax);
-      }
-      ctx.stroke();
-      if (track.label) {
-        ctx.fillStyle = pal.axisLabel;
-        ctx.font = `500 9.5px ${MONO}`;
+
+      const rawLabel = track.label ?? (isExternalDocked ? `${track.nucleus ?? (isF2 ? "1H" : "13C")} 1D` : undefined);
+      const displayLabel = rawLabel
+        ? isExternalDocked || track.isExternal
+          ? `EXT · ${rawLabel}`
+          : rawLabel
+        : undefined;
+      if (displayLabel) {
+        ctx.fillStyle = isExternalDocked || track.isExternal ? colors.positive : pal.axisLabel;
+        ctx.font = `600 9.5px ${MONO}`;
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
         if (isF2) {
-          ctx.fillText(track.label, layout.left + 4, layout.f2TrackTop + 2);
+          ctx.fillText(displayLabel, layout.left + 4, layout.f2TrackTop + 2);
         } else {
           ctx.translate(layout.f1TrackLeft + 2, layout.bottom - 4);
           ctx.rotate(-Math.PI / 2);
-          ctx.fillText(track.label, 0, 0);
+          ctx.fillText(displayLabel, 0, 0);
         }
       }
       ctx.restore();
@@ -934,8 +1036,34 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       }
       ctx.restore();
 
-      drawTrack(ctx, p.f2Projection, "f2", view, pal, ink);
-      drawTrack(ctx, p.f1Projection, "f1", view, pal, ink);
+      const hasExternalF2 = Boolean(
+        p.externalF2Track &&
+          Math.min(p.externalF2Track.ppmPoints.length, p.externalF2Track.intensities.length) >= 2,
+      );
+      const hasExternalF1 = Boolean(
+        p.externalF1Track &&
+          Math.min(p.externalF1Track.ppmPoints.length, p.externalF1Track.intensities.length) >= 2,
+      );
+      drawTrack(
+        ctx,
+        hasExternalF2 ? p.externalF2Track : p.f2Projection,
+        "f2",
+        view,
+        pal,
+        ink,
+        colors,
+        hasExternalF2,
+      );
+      drawTrack(
+        ctx,
+        hasExternalF1 ? p.externalF1Track : p.f1Projection,
+        "f1",
+        view,
+        pal,
+        ink,
+        colors,
+        hasExternalF1,
+      );
 
       ctx.strokeStyle = axisInk;
       ctx.lineWidth = 1;
@@ -1756,6 +1884,8 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     crossPeaks,
     f2Projection,
     f1Projection,
+    externalF2Track,
+    externalF1Track,
     f2Axis?.nucleus,
     f2Axis?.label,
     f2Axis?.unit,

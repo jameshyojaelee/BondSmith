@@ -22,12 +22,15 @@ use std::sync::Arc;
 use num_complex::Complex64;
 use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
+use spectra_io::bruker2d::{Bruker2D, Experiment2DType, FnMode2D};
+use spectra_io::resolve_group_delay;
 
 use crate::apodize::apply_first_point_scale;
 use crate::baseline::{BaselineMethod, subtract_baseline_in_place};
 use crate::digital_filter::apply_post_fft_group_delay_phase;
 use crate::error::NmrDspError;
 use crate::fft::fftshift;
+use crate::nus2d::{IstConfig, reconstruct_ist_s, validate_nus_schedule};
 use crate::phase::is_phase_edited_pulprog;
 
 /// Default total byte budget of the [`Pipeline2D`] result cache (`256 MiB`).
@@ -176,6 +179,132 @@ pub struct RawMatrix2D {
     pub pulprog: String,
 }
 
+impl RawMatrix2D {
+    /// Build a [`RawMatrix2D`] and matching acquisition-seeded [`DspRecipe2D`] from a parsed
+    /// [`Bruker2D`] folder containing raw `ser` data (preserving `FnTYPE`, `nuslist`, `IN0`, and
+    /// half-dwell initial `t1(0)` delay metadata).
+    ///
+    /// # Errors
+    /// Returns [`NmrDspError::EmptyInput`] when `exp.ser` is absent.
+    pub fn from_bruker2d(exp: &Bruker2D) -> Result<(Self, DspRecipe2D), NmrDspError> {
+        let ser = exp
+            .ser
+            .as_ref()
+            .ok_or(NmrDspError::EmptyInput { what: "Bruker 2D ser" })?;
+        let scale = exp.ser_scale();
+        let data = if (scale - 1.0).abs() > 1e-12 {
+            ser.data.iter().map(|z| *z * scale).collect()
+        } else {
+            ser.data.clone()
+        };
+        let quad_f1 = match exp.fn_mode {
+            FnMode2D::TPPI => QuadMode2D::Tppi,
+            FnMode2D::States => QuadMode2D::States,
+            FnMode2D::StatesTppi => QuadMode2D::StatesTppi,
+            FnMode2D::EchoAntiecho => QuadMode2D::EchoAntiecho,
+            FnMode2D::QF | FnMode2D::QSEQ | FnMode2D::Undefined => QuadMode2D::MagnitudeQF,
+        };
+        let pulprog = if exp.acqus.pulprog.is_empty() {
+            exp.acqu2s.pulprog.clone()
+        } else {
+            exp.acqus.pulprog.clone()
+        };
+        let raw = Self {
+            rows: ser.rows_f1,
+            cols: ser.cols_f2,
+            data,
+            quad_f1,
+            f2: AxisParams2D::new(exp.acqus.sw_hz, exp.acqus.bf1, exp.acqus.o1p),
+            f1: AxisParams2D::new(
+                exp.acqu2s.sw_hz,
+                exp.acqu2s.bf1,
+                exp.acqu2s.carrier_ppm(),
+            ),
+            pulprog,
+        };
+
+        let (grpdly, _) = resolve_group_delay(&exp.acqus);
+        let magnitude_mode = quad_f1 == QuadMode2D::MagnitudeQF
+            || (matches!(
+                exp.experiment_type,
+                Experiment2DType::COSY | Experiment2DType::HMBC
+            ) && exp.procs.is_none());
+        let (f2_ph0_deg, f2_ph1_deg) = match exp.procs.as_ref() {
+            Some(p) => (p.phc0, p.phc1),
+            None if grpdly > 0.0 => (-180.0 * grpdly, 0.0),
+            None => (0.0, 0.0),
+        };
+        let (f1_ph0_deg, f1_ph1_deg, f1_phase_explicit) = match exp.proc2s.as_ref() {
+            Some(p) => (p.phc0, p.phc1, true),
+            None => (0.0, 0.0, false),
+        };
+        let td_inc = exp.acqu2s.td / quad_f1.rows_per_increment();
+        let nus_f1_full_points = if exp.is_nus()
+            && (MIN_POINTS..=MAX_F1_POINTS).contains(&td_inc)
+            && td_inc.is_power_of_two()
+            && exp
+                .nus_schedule
+                .as_ref()
+                .is_none_or(|s| td_inc >= s.len() && s.last().is_none_or(|&m| m < td_inc))
+        {
+            Some(td_inc)
+        } else {
+            None
+        };
+
+        let fcor_f1 = exp
+            .proc2s
+            .as_ref()
+            .map_or(default_fcor_f1(), |p| p.fcor.clamp(0.0, 2.0));
+
+        let recipe = DspRecipe2D {
+            f2_ph0_deg,
+            f2_ph1_deg,
+            f1_ph0_deg,
+            f1_ph1_deg,
+            magnitude_mode,
+            group_delay_f2: grpdly,
+            fcor_f1,
+            fn_type: exp.fn_type,
+            nus_schedule: exp.nus_schedule.clone(),
+            nus_f1_full_points,
+            in0_s: exp.in0_s,
+            initial_delay_half_dwell: exp.initial_delay_half_dwell,
+            f1_phase_explicit,
+            ..DspRecipe2D::default()
+        };
+        Ok((raw, recipe))
+    }
+}
+
+/// Derive default indirect-dimension (`F1`) zero- and first-order phase `(ph0_deg, ph1_deg)`
+/// from the initial `t1` dwell increment `in0_s`, `F1` spectral width `sw1_hz`, and half-dwell
+/// initial `t1(0)` delay flag `initial_delay_half_dwell`.
+///
+/// Half-dwell initial `t1(0) = 0.5 / SW1` acquisitions require `(-90.0, 180.0)` degrees
+/// (Marion & Bax 1989), whereas zero-delay initial `t1(0)` acquisitions return `(0.0, 0.0)`.
+#[must_use]
+pub fn derive_default_f1_phase(
+    in0_s: Option<f64>,
+    sw1_hz: f64,
+    initial_delay_half_dwell: bool,
+) -> (f64, f64) {
+    if !(sw1_hz.is_finite() && sw1_hz > 0.0) || !initial_delay_half_dwell {
+        return (0.0, 0.0);
+    }
+    if let Some(in0) = in0_s {
+        if !(in0.is_finite() && in0 > 0.0) {
+            return (0.0, 0.0);
+        }
+        // Single-delay pulse sequences use IN0 = 1 / SW1; split-delay sequences use IN0 = 0.5 / SW1.
+        let ratio = in0 * sw1_hz;
+        if !(0.20..=1.50).contains(&ratio) {
+            return (0.0, 0.0);
+        }
+    }
+    (-90.0, 180.0)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Recipe
 // ---------------------------------------------------------------------------------------------
@@ -249,6 +378,14 @@ fn default_fcor_f1() -> f64 {
     0.5
 }
 
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+fn is_default_ist_config(cfg: &IstConfig) -> bool {
+    *cfg == IstConfig::default()
+}
+
 /// Deterministic, non-destructive 2D processing recipe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DspRecipe2D {
@@ -299,6 +436,32 @@ pub struct DspRecipe2D {
     /// ridge from one-sided Fourier discretization, `1.0` disables scaling).
     #[serde(default = "default_fcor_f1")]
     pub fcor_f1: f64,
+    /// Optional Bruker `FnTYPE` acquisition mode (`2` = Non-Uniform Sampling). When `Some(2)`,
+    /// [`Pipeline2D::process`] refuses to run a uniform FFT and requires a valid `nus_schedule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_type: Option<i32>,
+    /// Optional 0-indexed `t1` Non-Uniform Sampling schedule (`nuslist`). When present, full `F1`
+    /// time-domain columns are reconstructed via `IST-S` before `F1` apodization and FFT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nus_schedule: Option<Vec<usize>>,
+    /// Optional full power-of-two `F1` complex `t1` grid length for `IST-S` reconstruction
+    /// (derived automatically from `nus_schedule` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nus_f1_full_points: Option<usize>,
+    /// Optional initial `t1` dwell increment `IN[0]` in seconds (used with
+    /// `initial_delay_half_dwell` by [`derive_default_f1_phase`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in0_s: Option<f64>,
+    /// `true` when initial `t1(0)` delay corresponds to half-dwell evolution (`(-90°, +180°)`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub initial_delay_half_dwell: bool,
+    /// When `true`, `f1_ph0_deg == 0.0 && f1_ph1_deg == 0.0` is treated as an explicit `(0°, 0°)`
+    /// override rather than auto-deriving from `in0_s` / `initial_delay_half_dwell`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub f1_phase_explicit: bool,
+    /// `IST-S` compressed sensing hyperparameters used when `nus_schedule` is active.
+    #[serde(default, skip_serializing_if = "is_default_ist_config")]
+    pub ist_config: IstConfig,
 }
 
 impl Default for DspRecipe2D {
@@ -323,6 +486,13 @@ impl Default for DspRecipe2D {
             baseline_f1: false,
             group_delay_f2: 0.0,
             fcor_f1: default_fcor_f1(),
+            fn_type: None,
+            nus_schedule: None,
+            nus_f1_full_points: None,
+            in0_s: None,
+            initial_delay_half_dwell: false,
+            f1_phase_explicit: false,
+            ist_config: IstConfig::default(),
         }
     }
 }
@@ -348,6 +518,23 @@ impl DspRecipe2D {
                 format!("must be finite and in 0.0..=2.0 (got {})", self.fcor_f1),
             ));
         }
+        if let Some(in0) = self.in0_s
+            && !(in0.is_finite() && in0 >= 0.0)
+        {
+            return Err(invalid(
+                "in0_s",
+                format!("must be finite and >= 0.0 (got {in0})"),
+            ));
+        }
+        if let Some(ft) = self.fn_type
+            && ft < 0
+        {
+            return Err(invalid(
+                "fn_type",
+                format!("must be non-negative (got {ft})"),
+            ));
+        }
+        self.ist_config.validate()?;
         Ok(())
     }
 }
@@ -385,6 +572,9 @@ pub struct Processed2D {
     /// BLAKE3 digest of the raw data, axes, quadrature mode, pulse program **and** recipe, so it
     /// identifies this spectrum rather than the recipe alone. Also the cache key.
     pub recipe_hash: [u8; 32],
+    /// Diagnostic warnings flagging cross-peaks within 3% of the F1 sweep boundaries or
+    /// opposite-phase folding anomalies on narrow-`SW` non-edited HSQC/HMBC spectra.
+    pub f1_folding_warnings: Vec<String>,
 }
 
 impl Processed2D {
@@ -398,7 +588,12 @@ impl Processed2D {
             + self.f1_sky_proj.len()
             + self.f2_sum_proj.len()
             + self.f1_sum_proj.len();
-        values * std::mem::size_of::<f64>() + std::mem::size_of::<Self>()
+        let warning_bytes: usize = self
+            .f1_folding_warnings
+            .iter()
+            .map(|s| s.len() + std::mem::size_of::<String>())
+            .sum();
+        values * std::mem::size_of::<f64>() + warning_bytes + std::mem::size_of::<Self>()
     }
 }
 
@@ -525,6 +720,46 @@ impl Pipeline2D {
         Ok(spectrum)
     }
 
+    /// Process a parsed [`Bruker2D`] folder from its raw `ser` matrix, automatically propagating
+    /// `FnTYPE` / `nuslist` (`IST-S` NUS reconstruction) and `IN0` half-dwell F1 phase defaults.
+    ///
+    /// When `recipe_override` is `Some(r)`, user processing settings are combined with the
+    /// experiment's NUS / `IN0` metadata whenever those fields were left unset on `r`.
+    ///
+    /// # Errors
+    /// Returns [`NmrDspError`] if `ser` is missing, `FnTYPE = 2` lacks a valid `nuslist`, or
+    /// 2D DSP validation/reconstruction fails.
+    pub fn process_bruker2d(
+        &mut self,
+        exp: &Bruker2D,
+        recipe_override: Option<&DspRecipe2D>,
+    ) -> Result<Arc<Processed2D>, NmrDspError> {
+        let (raw, auto_recipe) = RawMatrix2D::from_bruker2d(exp)?;
+        let effective = match recipe_override {
+            None => auto_recipe,
+            Some(user) => {
+                let mut merged = user.clone();
+                if merged.fn_type.is_none() {
+                    merged.fn_type = auto_recipe.fn_type;
+                }
+                if merged.nus_schedule.is_none() {
+                    merged.nus_schedule = auto_recipe.nus_schedule;
+                }
+                if merged.nus_f1_full_points.is_none() {
+                    merged.nus_f1_full_points = auto_recipe.nus_f1_full_points;
+                }
+                if merged.in0_s.is_none() {
+                    merged.in0_s = auto_recipe.in0_s;
+                }
+                if !merged.initial_delay_half_dwell {
+                    merged.initial_delay_half_dwell = auto_recipe.initial_delay_half_dwell;
+                }
+                merged
+            }
+        };
+        self.process(&raw, &effective)
+    }
+
     fn evict_to(&mut self, budget: usize) {
         while self.cached_bytes > budget {
             let Some(oldest) = self
@@ -574,12 +809,20 @@ struct Plan2D {
     fft_f1: usize,
     /// Complex points used from each FID.
     used_cols: usize,
-    /// Measured `t1` points used.
+    /// Acquired `t1` increments transformed along F2.
     increments: usize,
+    /// Full reconstructed `t1` grid length when `IST-S` NUS reconstruction is active.
+    nus_full_f1: Option<usize>,
+    /// Dense `t1` time-domain points entering F1 LP, apodization, and FFT.
+    f1_time_points: usize,
     /// Linearly predicted `t1` points appended.
     predicted: usize,
     /// `t1` spacing in seconds.
     dwell_f1: f64,
+    /// Effective F1 zero-order phase in degrees (after [`derive_default_f1_phase`] fallback).
+    eff_f1_ph0_deg: f64,
+    /// Effective F1 first-order phase in degrees (after [`derive_default_f1_phase`] fallback).
+    eff_f1_ph1_deg: f64,
     /// Whether the output is `hypot(re, im)`.
     magnitude: bool,
 }
@@ -620,6 +863,14 @@ impl Plan2D {
             ));
         }
 
+        // Strict zero-uniform-FFT enforcement for Non-Uniform Sampling (FnTYPE = 2 / nuslist).
+        if recipe.fn_type == Some(2) && recipe.nus_schedule.is_none() {
+            return Err(invalid(
+                "nus_schedule",
+                "FnTYPE = 2 (Non-Uniform Sampling) requires a valid nuslist schedule; refusing uniform FFT over sparse packed t1 rows".to_owned(),
+            ));
+        }
+
         let cols_f2 = pow2_size(
             recipe.f2_zf_size.unwrap_or(raw.cols.saturating_mul(2)),
             MAX_F2_POINTS,
@@ -636,21 +887,95 @@ impl Plan2D {
             Some(size) => pow2_size(size, MAX_F1_POINTS) * oversample,
             None => MAX_F1_POINTS * oversample,
         };
-        let increments = acquired.min(max_fft);
-        let predicted = if increments < MIN_BURG_POINTS {
+
+        let (increments, nus_full_f1, f1_time_points) = if let Some(ref sched) = recipe.nus_schedule
+        {
+            if raw.quad_f1 == QuadMode2D::Tppi {
+                return Err(invalid(
+                    "quad_f1",
+                    "NUS IST-S reconstruction requires complex/quadrature F1 data (States, States-TPPI, Echo-Antiecho, or QF)".to_owned(),
+                ));
+            }
+            if sched.is_empty() {
+                return Err(invalid(
+                    "nus_schedule",
+                    "NUS schedule is empty; refusing uniform FFT over sparse t1 rows".to_owned(),
+                ));
+            }
+            let n_f1_full = match recipe.nus_f1_full_points {
+                Some(n) => {
+                    if !(MIN_POINTS..=MAX_F1_POINTS).contains(&n) || !n.is_power_of_two() {
+                        return Err(invalid(
+                            "nus_f1_full_points",
+                            format!(
+                                "must be a power of two in {MIN_POINTS}..={MAX_F1_POINTS} (got {n})"
+                            ),
+                        ));
+                    }
+                    n
+                }
+                None => {
+                    let max_idx = sched.iter().copied().max().unwrap_or(0);
+                    let needed = max_idx
+                        .saturating_add(1)
+                        .max(sched.len())
+                        .max(MIN_POINTS);
+                    if needed > MAX_F1_POINTS {
+                        return Err(invalid(
+                            "nus_schedule",
+                            format!(
+                                "t1 index {max_idx} exceeds MAX_F1_POINTS ({MAX_F1_POINTS})"
+                            ),
+                        ));
+                    }
+                    needed.next_power_of_two()
+                }
+            };
+            validate_nus_schedule(sched, n_f1_full)?;
+            if acquired != sched.len() {
+                return Err(invalid(
+                    "nus_schedule",
+                    format!(
+                        "nuslist specifies {} t1 increments, but raw matrix holds {acquired} increments ({} rows for {:?})",
+                        sched.len(),
+                        raw.rows,
+                        raw.quad_f1
+                    ),
+                ));
+            }
+            (acquired, Some(n_f1_full), n_f1_full.min(max_fft))
+        } else {
+            let inc = acquired.min(max_fft);
+            (inc, None, inc)
+        };
+
+        let predicted = if f1_time_points < MIN_BURG_POINTS {
             0
         } else {
             recipe
                 .f1_linear_prediction_points
-                .min(increments)
-                .min(max_fft - increments)
+                .min(f1_time_points)
+                .min(max_fft - f1_time_points)
         };
         let rows_f1 = match recipe.f1_zf_size {
             Some(size) => pow2_size(size, MAX_F1_POINTS),
             None => pow2_size(
-                2 * (increments + predicted).div_ceil(oversample),
+                2 * (f1_time_points + predicted).div_ceil(oversample),
                 MAX_F1_POINTS,
             ),
+        };
+
+        let (eff_f1_ph0_deg, eff_f1_ph1_deg) = if !recipe.f1_phase_explicit
+            && recipe.f1_ph0_deg == 0.0
+            && recipe.f1_ph1_deg == 0.0
+        {
+            derive_default_f1_phase(
+                recipe.in0_s,
+                raw.f1.sw_hz,
+                recipe.initial_delay_half_dwell,
+            )
+        } else {
+            (recipe.f1_ph0_deg, recipe.f1_ph1_deg)
         };
 
         Ok(Self {
@@ -659,8 +984,12 @@ impl Plan2D {
             fft_f1: rows_f1 * oversample,
             used_cols: raw.cols.min(cols_f2),
             increments,
+            nus_full_f1,
+            f1_time_points,
             predicted,
             dwell_f1: 1.0 / (raw.f1.sw_hz * oversample as f64),
+            eff_f1_ph0_deg,
+            eff_f1_ph1_deg,
             magnitude: recipe.magnitude_mode || raw.quad_f1 == QuadMode2D::MagnitudeQF,
         })
     }
@@ -758,6 +1087,13 @@ fn content_key(raw: &RawMatrix2D, recipe: &DspRecipe2D) -> Result<[u8; 32], NmrD
         baseline_f1,
         group_delay_f2,
         fcor_f1,
+        fn_type,
+        nus_schedule,
+        nus_f1_full_points,
+        in0_s,
+        initial_delay_half_dwell,
+        f1_phase_explicit,
+        ist_config,
     } = recipe;
     for apod in [f2_apod, f1_apod] {
         let (tag, v) = match *apod {
@@ -769,7 +1105,7 @@ fn content_key(raw: &RawMatrix2D, recipe: &DspRecipe2D) -> Result<[u8; 32], NmrD
         h.update(&[tag]);
         h.update(&canonical_f64(v).to_le_bytes());
     }
-    for size in [f2_zf_size, f1_zf_size] {
+    for size in [f2_zf_size, f1_zf_size, nus_f1_full_points] {
         h.update(&[u8::from(size.is_some())]);
         h.update(&(size.unwrap_or(0) as u64).to_le_bytes());
     }
@@ -793,9 +1129,38 @@ fn content_key(raw: &RawMatrix2D, recipe: &DspRecipe2D) -> Result<[u8; 32], NmrD
             symmetrize_homonuclear,
             baseline_f2,
             baseline_f1,
+            initial_delay_half_dwell,
+            f1_phase_explicit,
         ]
         .map(|flag| u8::from(*flag)),
     );
+    h.update(&[u8::from(fn_type.is_some())]);
+    h.update(&fn_type.unwrap_or(0).to_le_bytes());
+    match nus_schedule {
+        None => {
+            h.update(&[0u8]);
+        }
+        Some(sched) => {
+            h.update(&[1u8]);
+            h.update(&(sched.len() as u64).to_le_bytes());
+            for &idx in sched {
+                h.update(&(idx as u64).to_le_bytes());
+            }
+        }
+    }
+    h.update(&[u8::from(in0_s.is_some())]);
+    h.update(&canonical_f64(in0_s.unwrap_or(0.0)).to_le_bytes());
+    let IstConfig {
+        max_iterations,
+        alpha_start,
+        alpha_end,
+        convergence_tol,
+        bregman_step,
+    } = ist_config;
+    h.update(&(*max_iterations as u64).to_le_bytes());
+    for v in [alpha_start, alpha_end, convergence_tol, bregman_step] {
+        h.update(&canonical_f64(*v).to_le_bytes());
+    }
     Ok(*h.finalize().as_bytes())
 }
 
@@ -820,13 +1185,32 @@ fn run(
         planner.plan_fft_inverse(cols)
     };
     let interferogram = transform_f2(raw, recipe, plan, fft_f2);
+    let (dense_interferogram, f1_col_stride) = if let Some(n_f1_full) = plan.nus_full_f1 {
+        let sched = recipe.nus_schedule.as_deref().ok_or_else(|| {
+            invalid(
+                "nus_schedule",
+                "missing NUS schedule during F1 reconstruction".to_owned(),
+            )
+        })?;
+        let reconstructed = reconstruct_ist_s(
+            &interferogram,
+            plan.cols_f2,
+            sched,
+            n_f1_full,
+            &recipe.ist_config,
+        )?;
+        (reconstructed, n_f1_full)
+    } else {
+        (interferogram, plan.increments)
+    };
     let mut columns = transform_f1(
-        &interferogram,
+        &dense_interferogram,
+        f1_col_stride,
         recipe,
         plan,
         planner.plan_fft_inverse(plan.fft_f1),
     );
-    drop(interferogram);
+    drop(dense_interferogram);
     let mut real = transpose(&columns, cols, rows);
 
     if recipe.baseline_f2 {
@@ -845,7 +1229,7 @@ fn run(
         }
     }
     if recipe.baseline_f1 || recipe.t1_noise_subtract {
-        let sampled = plan.increments + plan.predicted;
+        let sampled = plan.f1_time_points + plan.predicted;
         let method = baseline_method(rows, plan.fft_f1 as f64 / sampled as f64, plan.magnitude);
         let guard = (2 * plan.fft_f1 / sampled).clamp(1, (rows / 8).max(1));
         par_items(
@@ -894,19 +1278,36 @@ fn run(
         });
     }
 
+    let noise_sigma = background_sigma(&real);
+    let f2_ppm_axis = raw.f2.ppm_axis(cols);
+    let f1_ppm_axis = raw.f1.ppm_axis(rows);
+    let is_phase_edited = !plan.magnitude && is_phase_edited_pulprog(&raw.pulprog);
+    let f1_folding_warnings = detect_f1_folding_warnings(
+        &real,
+        rows,
+        cols,
+        &f2_ppm_axis,
+        &f1_ppm_axis,
+        raw,
+        noise_sigma,
+        plan.magnitude,
+        is_phase_edited,
+    );
+
     Ok(Processed2D {
         rows_f1: rows,
         cols_f2: cols,
-        noise_sigma: background_sigma(&real),
+        noise_sigma,
         real,
-        f2_ppm_axis: raw.f2.ppm_axis(cols),
-        f1_ppm_axis: raw.f1.ppm_axis(rows),
+        f2_ppm_axis,
+        f1_ppm_axis,
         f2_sky_proj,
         f1_sky_proj,
         f2_sum_proj,
         f1_sum_proj,
-        is_phase_edited: !plan.magnitude && is_phase_edited_pulprog(&raw.pulprog),
+        is_phase_edited,
         recipe_hash: key,
+        f1_folding_warnings,
     })
 }
 
@@ -1026,19 +1427,20 @@ fn transform_f2(
 /// the real spectrum column-major (`cols_f2` runs of `rows_f1`).
 fn transform_f1(
     interferogram: &[Complex64],
+    col_stride: usize,
     recipe: &DspRecipe2D,
     plan: &Plan2D,
     fft: Arc<dyn Fft<f64>>,
 ) -> Vec<f64> {
     let rows = plan.rows_f1;
-    let measured = plan.increments;
+    let measured = plan.f1_time_points;
     let window = recipe
         .f1_apod
         .weights(measured + plan.predicted, plan.dwell_f1);
     let phase = phase_factors(
         rows,
-        recipe.f1_ph0_deg,
-        recipe.f1_ph1_deg,
+        plan.eff_f1_ph0_deg,
+        plan.eff_f1_ph1_deg,
         recipe.f1_pivot_frac,
     );
 
@@ -1057,7 +1459,7 @@ fn transform_f1(
         buffers,
         |(buf, scratch, burg), c, column| {
             buf.fill(ZERO);
-            buf[..measured].copy_from_slice(&interferogram[c * measured..][..measured]);
+            buf[..measured].copy_from_slice(&interferogram[c * col_stride..][..measured]);
             burg.extend(&mut buf[..measured + plan.predicted], measured);
             for (z, w) in buf.iter_mut().zip(&window) {
                 *z *= w;
@@ -1292,6 +1694,168 @@ fn symmetrize(real: &mut [f64], rows: usize, cols: usize, f1: &AxisParams2D, f2:
             }
         },
     );
+}
+
+/// Detect F1 aliasing / folding hazards on a processed 2D spectrum:
+/// 1. Cross-peaks whose F1 apex lies within `3%` of either F1 sweep boundary.
+/// 2. Well-separated opposite-phase cross-peak anomalies on narrow-`SW` non-edited HSQC/HMBC runs.
+#[allow(clippy::too_many_arguments)]
+fn detect_f1_folding_warnings(
+    real: &[f64],
+    rows: usize,
+    cols: usize,
+    f2_ppm_axis: &[f64],
+    f1_ppm_axis: &[f64],
+    raw: &RawMatrix2D,
+    noise_sigma: f64,
+    magnitude: bool,
+    is_phase_edited: bool,
+) -> Vec<String> {
+    const EDGE_FRAC_LIMIT: f64 = 0.03;
+    const MAX_WARNINGS: usize = 16;
+
+    if rows < 4 || cols < 2 || real.len() != rows * cols {
+        return Vec::new();
+    }
+
+    let mut global_max_abs = 0.0_f64;
+    let mut pos_max = 0.0_f64;
+    let mut neg_abs_max = 0.0_f64;
+    for &v in real {
+        let a = v.abs();
+        if a > global_max_abs {
+            global_max_abs = a;
+        }
+        if v > pos_max {
+            pos_max = v;
+        } else if -v > neg_abs_max {
+            neg_abs_max = -v;
+        }
+    }
+    if !(global_max_abs.is_finite() && global_max_abs > 0.0) {
+        return Vec::new();
+    }
+
+    let sigma = if noise_sigma.is_finite() && noise_sigma > 0.0 {
+        noise_sigma
+    } else {
+        0.0
+    };
+    let peak_thresh = (8.0 * sigma).max(0.15 * global_max_abs);
+    if global_max_abs < peak_thresh {
+        return Vec::new();
+    }
+
+    // Collect 2D 3x3 local extrema of |intensity| above peak_thresh.
+    let mut extrema: Vec<(usize, usize, f64)> = Vec::new();
+    for r in 0..rows {
+        let r_lo = r.saturating_sub(1);
+        let r_hi = (r + 1).min(rows - 1);
+        for c in 0..cols {
+            let v = real[r * cols + c];
+            let a = v.abs();
+            if a < peak_thresh {
+                continue;
+            }
+            let c_lo = c.saturating_sub(1);
+            let c_hi = (c + 1).min(cols - 1);
+            let mut is_local_max = true;
+            'nbr: for nr in r_lo..=r_hi {
+                for nc in c_lo..=c_hi {
+                    if nr == r && nc == c {
+                        continue;
+                    }
+                    let na = real[nr * cols + nc].abs();
+                    // Strict tie-break towards lower (nr, nc) so flat plateaus emit once.
+                    if na > a || (na == a && (nr, nc) < (r, c)) {
+                        is_local_max = false;
+                        break 'nbr;
+                    }
+                }
+            }
+            if is_local_max {
+                extrema.push((r, c, v));
+            }
+        }
+    }
+    if extrema.is_empty() {
+        return Vec::new();
+    }
+
+    extrema.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
+
+    let mut warnings = Vec::new();
+    let denom = (rows - 1) as f64;
+    for &(r, c, _) in &extrema {
+        if warnings.len() >= MAX_WARNINGS {
+            break;
+        }
+        let dist_top = r as f64 / denom;
+        let dist_bot = (rows - 1 - r) as f64 / denom;
+        let edge_frac = dist_top.min(dist_bot);
+        if edge_frac <= EDGE_FRAC_LIMIT {
+            let side = if dist_top <= dist_bot {
+                "high-ppm"
+            } else {
+                "low-ppm"
+            };
+            warnings.push(format!(
+                "F1 edge folding warning: cross-peak at (F2 = {:.2} ppm, F1 = {:.2} ppm) lies within {:.1}% of the {side} F1 sweep boundary",
+                f2_ppm_axis[c],
+                f1_ppm_axis[r],
+                edge_frac * 100.0
+            ));
+        }
+    }
+
+    // Opposite-phase cross-peak anomaly check on narrow-SW non-edited HSQC / HMBC spectra.
+    if !magnitude && !is_phase_edited && warnings.len() < MAX_WARNINGS {
+        let pulprog_lc = raw.pulprog.to_ascii_lowercase();
+        let is_hsqc_hmbc_name = ["hsqc", "hmqc", "hmbc", "cigar"]
+            .iter()
+            .any(|pat| pulprog_lc.contains(pat));
+        let sf_ratio = raw.f1.sf_mhz / raw.f2.sf_mhz;
+        let is_heteronuclear = (sf_ratio - 1.0).abs() > 0.05;
+        let sw1_ppm = raw.f1.sw_ppm();
+        // 15N/1H sf_ratio ~ 0.101 (full SW ~ 30-40 ppm); 13C/1H sf_ratio ~ 0.251 (full SW ~ 160-220 ppm).
+        let is_narrow_sw = if sf_ratio < 0.15 {
+            sw1_ppm < 26.0
+        } else {
+            sw1_ppm < 125.0
+        };
+        if (is_hsqc_hmbc_name || is_heteronuclear) && is_narrow_sw {
+            let dominant_positive = pos_max >= neg_abs_max;
+            let dominant_amp = if dominant_positive {
+                pos_max
+            } else {
+                neg_abs_max
+            };
+            let min_anomaly_amp = peak_thresh.max(0.20 * dominant_amp);
+            for &(r, c, v) in &extrema {
+                if warnings.len() >= MAX_WARNINGS {
+                    break;
+                }
+                let is_opposite = if dominant_positive { v < 0.0 } else { v > 0.0 };
+                if !is_opposite || v.abs() < min_anomaly_amp {
+                    continue;
+                }
+                // Ignore dispersive phase-twist sidelobes immediately adjacent to a stronger dominant peak.
+                let near_stronger_dominant = extrema.iter().any(|&(dr, dc, dv)| {
+                    let dom_sign = if dominant_positive { dv > 0.0 } else { dv < 0.0 };
+                    dom_sign && dv.abs() > v.abs() && dr.abs_diff(r) <= 4 && dc.abs_diff(c) <= 4
+                });
+                if !near_stronger_dominant {
+                    warnings.push(format!(
+                        "F1 folding opposite-phase warning: inverted cross-peak at (F2 = {:.2} ppm, F1 = {:.2} ppm) on narrow F1 sweep width ({sw1_ppm:.1} ppm) indicates possible F1 folding",
+                        f2_ppm_axis[c],
+                        f1_ppm_axis[r]
+                    ));
+                }
+            }
+        }
+    }
+
+    warnings
 }
 
 /// Robust standard deviation of the matrix from the median absolute deviation of an evenly

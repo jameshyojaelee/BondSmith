@@ -1,0 +1,1025 @@
+{
+  "suite": "BOATS-100",
+  "full_name": "BondSmith Open Analytical Torture Suite",
+  "version": "1.2.0",
+  "build_profile": "release",
+  "total_cases": 100,
+  "passed_cases": 100,
+  "failed_cases": 0,
+  "pass_rate_pct": 100.0,
+  "total_elapsed_ms": 1076.587,
+  "categories": [
+    {
+      "category_id": 1,
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "crates": "`nmr-dsp`, `spectra-io`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 22.028,
+      "total_ms": 92.652,
+      "key_metrics": "B001: r=0.99171, polarity=10/10; B002: r=0.99696; B003: r=0.99273, max_f1_drift=0.600 ppm"
+    },
+    {
+      "category_id": 2,
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "crates": "`nmr-dsp`, `spectra-io`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 22.455,
+      "total_ms": 66.314,
+      "key_metrics": "B011: |dPH0|=0.137 deg, vinyl_ratio=0.822, mask_ok=true; B012: |dPH0|=0.048 deg, vinyl_ratio=0.850, mask_ok=true; B013: dmso_masks=0, d2o_masks=1, HOD(298K)=4.768, HOD(310K)=4.639"
+    },
+    {
+      "category_id": 3,
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "crates": "`nmr-dsp`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 23.36,
+      "total_ms": 34.772,
+      "key_metrics": "B021: |dnu|=0.00000 Hz, |dJ|=0.00000 Hz, fit=0.34 ms; B022: |dnu|=0.00000 Hz, |dJ|=0.00000 Hz, fit=1.51 ms; B023: lines=28, |dnu|=0.00000 Hz, |dJ/K|=0.00000 Hz, fit=2.32 ms"
+    },
+    {
+      "category_id": 4,
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "crates": "`nmr-dsp`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 1.72,
+      "total_ms": 5.368,
+      "key_metrics": "B031: max_|dNOE|=0.009%, |dr|=0.0012 A; B032: partners=2, irr_err=0.0000 ppm; B033: exch=2, OH=91.6%, NH=83.7%, HOD_grow=4.07"
+    },
+    {
+      "category_id": 5,
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "crates": "`chem-render`, `nmr-dsp`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 3.546,
+      "total_ms": 4.931,
+      "key_metrics": "B041: submittable=false, blockers=1, dup_sha256=true; B042: masked_cos=1.000000, dup_blocked=true; B043: masked_cos=0.0956, blockers=0"
+    },
+    {
+      "category_id": 6,
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "crates": "`spectra-io`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 13.016,
+      "total_ms": 15.495,
+      "key_metrics": "B051: wire_exact=true, max_err=0.0002 ppm; B052: pic_exact=true, slof_max_rel=1.07e-4; B053: max_ppm=0.0002, min_cos=1.000000"
+    },
+    {
+      "category_id": 7,
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "crates": "`chem-model`, `chem-layout`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 3.315,
+      "total_ms": 5.266,
+      "key_metrics": "B061: stereo_atoms=4, cdx_exact=true, cdxml_exact=true; B062: markush_atoms=7, haptic_atoms=6, dative_0x1000=true; B063: steps=1, links_ok=true, ext_arrows=true, brackets=2"
+    },
+    {
+      "category_id": 8,
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "crates": "`chem-render`, `chem-layout`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 45.312,
+      "total_ms": 51.888,
+      "key_metrics": "B071: atoms=9, bonds=9 (dbl=3, trp=1), L=14.40 pt, 0.05 ms; B072: atoms=9, bonds=9, glyph_flag=true, 0.11 ms; B073: superatoms=3/3, 0.02 ms"
+    },
+    {
+      "category_id": 9,
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "crates": "`chem-layout`, `chem-model`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 371.151,
+      "total_ms": 625.627,
+      "key_metrics": "B081: arrow1=140.8 pt, clearance=58.90 pt, overlaps=0, pin=true; B082: 5->6->4 pins_ok=true, overlaps=0, arrows5=9; B083: cols=(4,2,2), overlaps=0, min_clear=3.50 pt"
+    },
+    {
+      "category_id": 10,
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "crates": "`bondsmith-cli`, `chem-model`, `chem-render`",
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "worst_case_ms": 27.364,
+      "total_ms": 77.673,
+      "key_metrics": "B091: entries=500, binary_opened=0, skipped=0; B092: max_query=0.030 ms (nb=3, 31P=50, HSQC=50, HMBC=50); B093: formula_hits=41, sub_hits=41, max_query=0.037 ms"
+    }
+  ],
+  "cases": [
+    {
+      "id": "B001",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "25% NUS Edited-HSQC (States-TPPI, 256x128)",
+      "metric": "r=0.99171, polarity=10/10",
+      "threshold": "Pearson r >= 0.98, 10/10 polarities preserved",
+      "passed": true,
+      "elapsed_ms": 22.028
+    },
+    {
+      "id": "B002",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "35% NUS Edited-HSQC (Echo-Antiecho, 256x128)",
+      "metric": "r=0.99696",
+      "threshold": "Pearson r >= 0.98",
+      "passed": true,
+      "elapsed_ms": 16.391
+    },
+    {
+      "id": "B003",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "50% NUS HSQC (States, 256x128)",
+      "metric": "r=0.99273, max_f1_drift=0.600 ppm",
+      "threshold": "Pearson r >= 0.99, <=1 bin drift",
+      "passed": true,
+      "elapsed_ms": 18.838
+    },
+    {
+      "id": "B004",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "30% NUS HMBC (MagnitudeQF, 256x128)",
+      "metric": "r=0.98494",
+      "threshold": "Pearson r >= 0.98",
+      "passed": true,
+      "elapsed_ms": 17.753
+    },
+    {
+      "id": "B005",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "40% NUS Homonuclear COSY (MagnitudeQF, 128x128)",
+      "metric": "r=0.99043",
+      "threshold": "Pearson r >= 0.98",
+      "passed": true,
+      "elapsed_ms": 7.511
+    },
+    {
+      "id": "B006",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "FnTYPE=2 Missing nuslist Uniform-FFT Block",
+      "metric": "blocked=2/2, cached=0",
+      "threshold": "0 uniform-FFT aliasings, 2/2 rejected",
+      "passed": true,
+      "elapsed_ms": 0.355
+    },
+    {
+      "id": "B007",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "Corrupt NUS Schedule Rejection Matrix",
+      "metric": "rejected=8/8",
+      "threshold": "8/8 malformed schedules rejected",
+      "passed": true,
+      "elapsed_ms": 0.006
+    },
+    {
+      "id": "B008",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "IN0 Half-Dwell F1 Phase Derivation",
+      "metric": "exact=9/9",
+      "threshold": "9/9 exact phase pairs (-90,+180) vs (0,0)",
+      "passed": true,
+      "elapsed_ms": 0.0
+    },
+    {
+      "id": "B009",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "End-to-End IN0 Half-Dwell F1 Auto-Phasing",
+      "metric": "r_unphased=0.2724 -> r_auto=0.99394",
+      "threshold": "r_auto > 0.99 (from r_unphased < 0.35)",
+      "passed": true,
+      "elapsed_ms": 5.65
+    },
+    {
+      "id": "B010",
+      "category": "Cat 1: NUS 2D IST-S & IN0 F1 Phase",
+      "name": "F1-Edge 3% Folding & Narrow-SW Opposite-Phase Guard",
+      "metric": "edge_hi=true, edge_lo=true, narrow_opp=true, edited_false=0",
+      "threshold": "2 edge + 1 narrow-SW warnings, 0 false edited warnings",
+      "passed": true,
+      "elapsed_ms": 4.12
+    },
+    {
+      "id": "B011",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "Wet DMSO-d6 (O1P=3.33 ppm) zgpr Presat Auto-Phase",
+      "metric": "|dPH0|=0.137 deg, vinyl_ratio=0.822, mask_ok=true",
+      "threshold": "|dPH0| <= 3.0 deg, vinylic 4.80 ppm unmasked",
+      "passed": true,
+      "elapsed_ms": 14.201
+    },
+    {
+      "id": "B012",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "Wet CD3CN (O1P=2.13 ppm) zgpr Presat Auto-Phase",
+      "metric": "|dPH0|=0.048 deg, vinyl_ratio=0.850, mask_ok=true",
+      "threshold": "|dPH0| <= 3.0 deg, vinylic 4.80 ppm unmasked",
+      "passed": true,
+      "elapsed_ms": 14.687
+    },
+    {
+      "id": "B013",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "D2O HOD Fallback Mask & DMSO-d6 Non-Fallback Guard",
+      "metric": "dmso_masks=0, d2o_masks=1, HOD(298K)=4.768, HOD(310K)=4.639",
+      "threshold": "D2O=1 mask, DMSO=0 masks, HOD(310K) < HOD(298K)",
+      "passed": true,
+      "elapsed_ms": 0.002
+    },
+    {
+      "id": "B014",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "Multi-Frequency FQ1LIST Dual-WET Masking & Auto-Phase",
+      "metric": "bands=2, mid_unmasked=true, |dPH0|=0.031 deg",
+      "threshold": "2 disjoint WET bands, |dPH0| <= 3.0 deg, 3.40 ppm unmasked",
+      "passed": true,
+      "elapsed_ms": 11.683
+    },
+    {
+      "id": "B015",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "Time-Domain Solvent Notch (Gaussian & MovingAverage)",
+      "metric": "min_cut=99.74%, max_analyte_err=0.192%",
+      "threshold": ">98% dual-WET cut, <1% analyte drift vs ground truth",
+      "passed": true,
+      "elapsed_ms": 22.455
+    },
+    {
+      "id": "B016",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "11B LPbr Borosilicate Background Stripping",
+      "metric": "hump_cut=96.25%, non_quant=false, replaced_pts=22",
+      "threshold": ">92% glass hump cut at -10 ppm, quantitative=true",
+      "passed": true,
+      "elapsed_ms": 0.472
+    },
+    {
+      "id": "B017",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "11B LPbr FWHM > 300 Hz Non-Quantitative Guard (ADV-4)",
+      "metric": "in_band_fwhm=479.6 Hz (flagged=true), far_flagged=false",
+      "threshold": "in-band 480 Hz flagged, out-of-band +82 ppm clean",
+      "passed": true,
+      "elapsed_ms": 0.563
+    },
+    {
+      "id": "B018",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "Sibling-expno IUPAC Xi Lock (19F/31P/11B/15N/13C/29Si)",
+      "metric": "locked=6/6, max_err=2.24e-11 ppm",
+      "threshold": "max |ppm_err| < 1e-9 ppm across all 6 heteronuclei",
+      "passed": true,
+      "elapsed_ms": 1.015
+    },
+    {
+      "id": "B019",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "Wide-Sweep -64..+165 ppm Hydrides & Paramagnetic FID",
+      "metric": "matched=5/5 (hydrides=2, para=2), max_err=0.0017 ppm",
+      "threshold": "5/5 unclipped peaks (2 hydrides + 2 paramagnetic), err < 0.25 ppm",
+      "passed": true,
+      "elapsed_ms": 1.228
+    },
+    {
+      "id": "B020",
+      "category": "Cat 2: Messy-Solvent O1P/FQ1LIST & Heteronuclei",
+      "name": "Heteronuclear Spec Catalog & Nucleus Normalization",
+      "metric": "catalog=7, aliases=7/7",
+      "threshold": "7/7 supported nuclei, 7/7 alias normalizations",
+      "passed": true,
+      "elapsed_ms": 0.008
+    },
+    {
+      "id": "B021",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "Strongly Coupled AB Quartet Analytical & Iterative Fit",
+      "metric": "|dnu|=0.00000 Hz, |dJ|=0.00000 Hz, fit=0.34 ms",
+      "threshold": "|dJ| <= 0.05 Hz, |dnu| <= 0.03 Hz, <16 ms release",
+      "passed": true,
+      "elapsed_ms": 0.354
+    },
+    {
+      "id": "B022",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "3-Spin ABX Second-Order Simulation & Fit",
+      "metric": "|dnu|=0.00000 Hz, |dJ|=0.00000 Hz, fit=1.51 ms",
+      "threshold": "|dJ| <= 0.05 Hz, |dnu| <= 0.03 Hz, <16 ms release",
+      "passed": true,
+      "elapsed_ms": 1.534
+    },
+    {
+      "id": "B023",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "4-Spin AA'BB' Aromatic Symmetry-Tied Fit",
+      "metric": "lines=28, |dnu|=0.00000 Hz, |dJ/K|=0.00000 Hz, fit=2.32 ms",
+      "threshold": "|dJ| <= 0.05 Hz, |dnu| <= 0.03 Hz, <16 ms release",
+      "passed": true,
+      "elapsed_ms": 2.367
+    },
+    {
+      "id": "B024",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "8-Line ddd Multiplet J-Tree & Iterative Fit",
+      "metric": "leaves=8, |dnu|=0.00000 Hz, |dJ|=0.00000 Hz, fit=1.14 ms",
+      "threshold": "8 J-tree leaves, |dJ| <= 0.05 Hz, |dnu| <= 0.03 Hz, <16 ms release",
+      "passed": true,
+      "elapsed_ms": 1.171
+    },
+    {
+      "id": "B025",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "Heteronuclear 1H-19F CF3 Composite Symmetry & Fit",
+      "metric": "|dnu|=0.00000 Hz, |dJ|=0.00000 Hz, fit=0.31 ms",
+      "threshold": "1:3:3:1 quartet, |dJ| <= 0.05 Hz, |dnu| <= 0.03 Hz, <16 ms release",
+      "passed": true,
+      "elapsed_ms": 0.322
+    },
+    {
+      "id": "B026",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": ">6-Block Interactive Fit Guard & 8-Spin Forward Sim",
+      "metric": "7blk_rejected=true, 8spin_area=8.00000",
+      "threshold": "7-block fit rejected (cap=6), 8-spin forward area=8.0",
+      "passed": true,
+      "elapsed_ms": 3.212
+    },
+    {
+      "id": "B027",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "13C{1H} -CF3 Quartet Clustering (No 4-Singlet Shatter)",
+      "metric": "groups=6, max_|dJ|=0.0457 Hz",
+      "threshold": "6 grouped multiplets, |dJ_CF/CP| <= 0.05 Hz, ACS q string",
+      "passed": true,
+      "elapsed_ms": 1.993
+    },
+    {
+      "id": "B028",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "Recursive 2^k Multiplet Peeling & Line-Shape Deconv CHCl3 Rescue",
+      "metric": "trees=7/7, gsd_ddd_rescued=true",
+      "threshold": "7/7 trees exact + GLD rescues 8-line ddd (|dJ| <= 0.05 Hz)",
+      "passed": true,
+      "elapsed_ms": 23.36
+    },
+    {
+      "id": "B029",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "Stereo-Exact (E)/(Z) Alkene Shift Separation",
+      "metric": "cinn_beta=0.520, cinn_alpha=0.430, crot_beta=0.520 ppm",
+      "threshold": "cinnamate & crotonate |d_E - d_Z| >= 0.35 ppm",
+      "passed": true,
+      "elapsed_ms": 0.106
+    },
+    {
+      "id": "B030",
+      "category": "Cat 3: Quantum Spin Hamiltonians & Multiplet Physics",
+      "name": "4-Ring Strain Shifts & Prochiral NOE / Karplus 90 deg Gate",
+      "metric": "ox_delta=+1.13 ppm, syn_margin=22.18, karplus90_contradictions=0",
+      "threshold": "oxetane +0.90 ppm vs Et2O, syn NOE #1 margin >8, Karplus 90 deg 0 contradictions",
+      "passed": true,
+      "elapsed_ms": 0.353
+    },
+    {
+      "id": "B031",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "Selective 1D NOESY % NOE & Distance Calibration",
+      "metric": "max_|dNOE|=0.009%, |dr|=0.0012 A",
+      "threshold": "3 tiers (Strong/Med/Weak) within +/-0.25%, r^-6 <0.08 A",
+      "passed": true,
+      "elapsed_ms": 0.09
+    },
+    {
+      "id": "B032",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "Selective 1D TOCSY Spin-System Isolation",
+      "metric": "partners=2, irr_err=0.0000 ppm",
+      "threshold": "2 coupled partners isolated, irradiation drift <0.005 ppm",
+      "passed": true,
+      "elapsed_ms": 0.069
+    },
+    {
+      "id": "B033",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "D2O-Shake Exchangeable OH/NH Identification",
+      "metric": "exch=2, OH=91.6%, NH=83.7%, HOD_grow=4.07",
+      "threshold": "2/2 OH/NH flagged (>80% drop), aromatic <5%, HOD grows >3.0",
+      "passed": true,
+      "elapsed_ms": 0.49
+    },
+    {
+      "id": "B034",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "75:25 Unequal-Population VT Bloch-McConnell Eyring Fit",
+      "metric": "|ddG‡|=0.0000, |ddH‡|=0.0000 kcal/mol, R^2=1.000000",
+      "threshold": "|ddG‡| <= 0.15 & |ddH‡| <= 0.15 kcal/mol, R^2 > 0.999",
+      "passed": true,
+      "elapsed_ms": 0.861
+    },
+    {
+      "id": "B035",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "VT +/-1.0 K Probe Temperature Uncertainty Propagation",
+      "metric": "sigma_dG(1K)=0.0578, sigma_dG(2K)=0.1156 kcal/mol, sigma_dS=1.18 eu",
+      "threshold": "sigma_T=1.0 K propagated to dS‡ (>0.5) & dG‡ (>0.01), monotonic at 2.0 K",
+      "passed": true,
+      "elapsed_ms": 1.72
+    },
+    {
+      "id": "B036",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "VT Single-Point Coalescence Refusal on 75:25 Populations",
+      "metric": "direct_refused=true, fit_refused=true, 50_50_ok=true",
+      "threshold": "75:25 refused (both direct & Eyring), 50:50 accepted",
+      "passed": true,
+      "elapsed_ms": 0.006
+    },
+    {
+      "id": "B037",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "VT Probe Thermometer Warning & Calibration Clearance",
+      "metric": "uncal_warn=true, cal_cleared=true",
+      "threshold": "uncalibrated cites methanol+ethylene glycol, calibrated=None",
+      "passed": true,
+      "elapsed_ms": 1.707
+    },
+    {
+      "id": "B038",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "PSYCHE Pure-Shift Stitching Collapses 4-Line dd -> 1 Singlet",
+      "metric": "conv=4->ps=1, bin_err=0.48, jump_cut=90.0%",
+      "threshold": "4 lines -> 1 singlet within <=1.5 bins, jump cut >75%",
+      "passed": true,
+      "elapsed_ms": 0.255
+    },
+    {
+      "id": "B039",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "PSYCHE Pure-Shift Two-Multiplet Resolution (dd + t -> 2 Singlets)",
+      "metric": "resolved_singlets=2",
+      "threshold": "exactly 2 singlets at true offsets (<=1.5 bin error)",
+      "passed": true,
+      "elapsed_ms": 0.156
+    },
+    {
+      "id": "B040",
+      "category": "Cat 4: Bench Dynamics & Selective 1D",
+      "name": "Bloch-McConnell Slow/Coalesced/Fast Exchange Regimes",
+      "metric": "slow=2pks, fast=1pk@1518.75 Hz (err=0.00), area_rel=0.30%",
+      "threshold": "slow=2 peaks, fast=1 peak at 1518.75 Hz, area rel_diff < 1%",
+      "passed": true,
+      "elapsed_ms": 0.014
+    },
+    {
+      "id": "B041",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "Duplicate FID SHA-256 Hard Blocker",
+      "metric": "submittable=false, blockers=1, dup_sha256=true",
+      "threshold": "DuplicateFid blocker emitted, is_submittable=false",
+      "passed": true,
+      "elapsed_ms": 0.097
+    },
+    {
+      "id": "B042",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "Repackaged Duplicate FID Solvent-Masked Cosine > 0.995",
+      "metric": "masked_cos=1.000000, dup_blocked=true",
+      "threshold": "DuplicateFid fired despite distinct SHA-256 (cos > 0.995)",
+      "passed": true,
+      "elapsed_ms": 0.57
+    },
+    {
+      "id": "B043",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "Dilute CDCl3 Negative Control (0% False Duplicate)",
+      "metric": "masked_cos=0.0956, blockers=0",
+      "threshold": "masked_cos < 0.25, 0 hard blockers",
+      "passed": true,
+      "elapsed_ms": 0.569
+    },
+    {
+      "id": "B044",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "Missing & Out-of-Spec HRMS (|dppm| > 5) Hard Blockers",
+      "metric": "missing_blocked=true, 7.5ppm_blocked=true, 1.1ppm_ok=true",
+      "threshold": "missing & 7.5 ppm blocked, 1.1 ppm passes",
+      "passed": true,
+      "elapsed_ms": 0.005
+    },
+    {
+      "id": "B045",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "Missing Mandatory 19F & 31P Heteronucleus Blockers",
+      "metric": "missing_blockers=2/2, present_submittable=true",
+      "threshold": "missing 19F & 31P blocked, present 19F/31P passes",
+      "passed": true,
+      "elapsed_ms": 0.027
+    },
+    {
+      "id": "B046",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "Stale/Broken AssignmentLink Hard Blocker",
+      "metric": "stale_link_blocked=true, submittable=false",
+      "threshold": "deleted AtomId(999) + ghost multiplet triggers blocker",
+      "passed": true,
+      "elapsed_ms": 0.051
+    },
+    {
+      "id": "B047",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "D1 + AQ < 5*T1 qNMR Saturation Audit & Ernst Equation",
+      "metric": "audit_blocked=true, ernst_err=1.11e-16, D1_28s_clean=true",
+      "threshold": "audit blocks 2.5s < 15s, Ernst 90/30 deg exact <1e-12, D1=28s clean",
+      "passed": true,
+      "elapsed_ms": 0.014
+    },
+    {
+      "id": "B048",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "Fulmer (2010) 22-Impurity x 10-Solvent Confirmation",
+      "metric": "solv=10, cmpds=22, EtOAc_conf=0.960, DMF_1of3_conf=0.150",
+      "threshold": "10 solvents, 22 compounds, EtOAc 3/3 conf >0.90, 1/3 coincidence <0.45",
+      "passed": true,
+      "elapsed_ms": 0.028
+    },
+    {
+      "id": "B049",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "Boc Rotamer Physics Advisories & Override Control",
+      "metric": "blockers=0, advisories=6/6, override=true",
+      "threshold": "0 hard blockers, 6 advisories emitted, override honored, 0 pharma jargon",
+      "passed": true,
+      "elapsed_ms": 0.024
+    },
+    {
+      "id": "B050",
+      "category": "Cat 5: Reviewer #2 Anti-PubPeer Audit & qNMR",
+      "name": "DOI-Only SI Link Enforcement (ADV-2/ADV-3 Guard)",
+      "metric": "valid=6/6, rejected=12/12",
+      "threshold": "6/6 valid DOIs accepted, 12/12 hostile/ephemeral URLs rejected",
+      "passed": true,
+      "elapsed_ms": 3.546
+    },
+    {
+      "id": "B051",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "Pure-Rust MS-Numpress Linear Wire Vector & Round-Trip",
+      "metric": "wire_exact=true, max_err=0.0002 ppm",
+      "threshold": "bit-exact wire vector, 128-pt max err < 0.5 ppm",
+      "passed": true,
+      "elapsed_ms": 0.008
+    },
+    {
+      "id": "B052",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "Pure-Rust MS-Numpress Pic & Slof Codecs",
+      "metric": "pic_exact=true, slof_max_rel=1.07e-4",
+      "threshold": "Pic bit-exact, Slof rel err < 5e-4",
+      "passed": true,
+      "elapsed_ms": 0.005
+    },
+    {
+      "id": "B053",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "End-to-End .mzML 6 MS-Numpress CV Accessions + Zlib",
+      "metric": "max_ppm=0.0002, min_cos=1.000000",
+      "threshold": "3/3 scans HRMS <1.0 ppm, cosine >0.9999, TIC decoded",
+      "passed": true,
+      "elapsed_ms": 0.118
+    },
+    {
+      "id": "B054",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "MS-Numpress Hostile Inputs & Amplification Bomb Rejection",
+      "metric": "trunc_ok=true, nan_ok=true, bomb_rejected=true, fuzz_ok=true",
+      "threshold": "truncation/overflow/bomb rejected, 200 fuzz inputs 0 panics",
+      "passed": true,
+      "elapsed_ms": 13.016
+    },
+    {
+      "id": "B055",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "LC-HRMS Brominated Isotope Envelope & EIC Matching",
+      "metric": "mono_err=0.600 ppm, cos=1.00000, eic_area_err=0.01%",
+      "threshold": "4/4 peaks matched, |dppm| <= 2.0, cosine >0.999, EIC area <1% err",
+      "passed": true,
+      "elapsed_ms": 0.198
+    },
+    {
+      "id": "B056",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "Window-Averaged MS1 HRMS & Adductome Isotope Simulation",
+      "metric": "avg_err=0.588 ppm, sim_err=0.2731 ppm",
+      "threshold": "avg HRMS <2.0 ppm, simulated C8H8BrO+ <0.5 ppm vs theory",
+      "passed": true,
+      "elapsed_ms": 0.179
+    },
+    {
+      "id": "B057",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "UV-DAD (214/254 nm) Drifting-Baseline Area-% Integration",
+      "metric": "peaks=3, 214nm=true, max_|d%_area|=0.003%",
+      "threshold": "214/254 nm resolved, 3 peaks [7.5, 88.5, 4.0%] within +/-0.25%",
+      "passed": true,
+      "elapsed_ms": 0.307
+    },
+    {
+      "id": "B058",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "ELSD Area-% Integration & Solvent-Front Windowing",
+      "metric": "elsd_peaks=2, max_|d%_area|=0.000%",
+      "threshold": "75%/25% ELSD within +/-0.20%, rt_window isolates 2/2 peaks",
+      "passed": true,
+      "elapsed_ms": 0.259
+    },
+    {
+      "id": "B059",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "2-Trace Racemate vs Enantiomer Chiral %ee/er (CSV/TSV & mzML)",
+      "metric": "csv=92.00%ee (96.0 : 4.0), mzml=92.40%ee (96.2 : 3.8), Rs=2.51",
+      "threshold": "92.0% ee (96:4 er) & 92.4% ee (96.2:3.8 er) within +/-0.25%",
+      "passed": true,
+      "elapsed_ms": 1.214
+    },
+    {
+      "id": "B060",
+      "category": "Cat 6: LC-MS, MS-Numpress & Chiral HPLC/SFC %ee",
+      "name": "Chiral Edge Cases (100% ee, Valley-Split, Skewed, Unmatched)",
+      "metric": "pure=100.0%ee, valley=60.4%ee (Rs_warn=true), unmatched_err=true",
+      "threshold": "100% ee exact, valley-split 60%+/-2% + Rs warn, unmatched Err",
+      "passed": true,
+      "elapsed_ms": 0.191
+    },
+    {
+      "id": "B061",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "ABS/OR1/AND1 Enhanced Stereo .cdx & .cdxml Round-Trip",
+      "metric": "stereo_atoms=4, cdx_exact=true, cdxml_exact=true",
+      "threshold": "0x0435/0x0436 tags present, lossless ABS/OR1/AND1 parity",
+      "passed": true,
+      "elapsed_ms": 0.26
+    },
+    {
+      "id": "B062",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "Markush & eta5-CpFe Ring-Crossing .cdx Interchange",
+      "metric": "markush_atoms=7, haptic_atoms=6, dative_0x1000=true",
+      "threshold": "dative 0x1000 + compat warnings, 0 leaked synthetic nodes",
+      "passed": true,
+      "elapsed_ms": 0.036
+    },
+    {
+      "id": "B063",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "OBJ_REACTION_STEP & Extended Arrows/Brackets .cdx Round-Trip",
+      "metric": "steps=1, links_ok=true, ext_arrows=true, brackets=2",
+      "threshold": "0x800E tag + reactant/product/agent links + 4 arrow kinds preserved",
+      "passed": true,
+      "elapsed_ms": 0.075
+    },
+    {
+      "id": "B064",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "Tag-Preserving SAR .sdf Import & Study Export",
+      "metric": "records=2, total_tags_exact=9/9",
+      "threshold": "100% retention of IC50, Batch_ID, ELN_ID, Purity, multiline notes",
+      "passed": true,
+      "elapsed_ms": 0.076
+    },
+    {
+      "id": "B065",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "Multi-Compound NMReData .sdf Export & Tamper Detection",
+      "metric": "records=3/3, prov_valid=true, tamper_caught=true",
+      "threshold": "3/3 compounds exported, provenance valid, tamper detected",
+      "passed": true,
+      "elapsed_ms": 0.148
+    },
+    {
+      "id": "B066",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "Zero-Drop emit_solid_wedge Under Crowded Bulky Labels",
+      "metric": "emitted=4/4, min_area=2.28 pt^2",
+      "threshold": "4/4 solid wedges emitted (0 dropped), tapered area > 0.5 pt^2",
+      "passed": true,
+      "elapsed_ms": 3.315
+    },
+    {
+      "id": "B067",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "7 Conformational & Bridged Templates (ACS 14.4 pt)",
+      "metric": "templates_passed=7/7",
+      "threshold": "7/7 exact formula, 14.4+/-0.01 pt, 0 dropped wedges, 0 overlaps",
+      "passed": true,
+      "elapsed_ms": 1.248
+    },
+    {
+      "id": "B068",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "Aromatic Auto-Kekulization (SEAr/SNAr) & sp2 Wedge Clearing",
+      "metric": "sear_kekulized=true, sp2_cleared_sp3_kept=true",
+      "threshold": "0 Aromatic bonds left, charge conserved, sp2 wedges cleared, sp3 kept",
+      "passed": true,
+      "elapsed_ms": 0.041
+    },
+    {
+      "id": "B069",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "StudyDAG @ref Renumbering, HRMS Guard & Provenance Chain",
+      "metric": "hrms_guard=true, atomic_swap=true, coll_rejected=true, chain_tamper=true",
+      "threshold": "forged HRMS blocked, atomic swap 4a<->4b exact, tamper caught",
+      "passed": true,
+      "elapsed_ms": 0.034
+    },
+    {
+      "id": "B070",
+      "category": "Cat 7: Lossless .cdx/.sdf & Stereo Integrity",
+      "name": "Parent+Salt 1.4 equiv TFA Stoichiometry Separation",
+      "metric": "free_MH+=102.1277, salt_MW=260.82, yield=90.00%",
+      "threshold": "free-base HRMS 102.1277 Da, salt MW 260.83 g/mol -> 90.0% yield",
+      "passed": true,
+      "elapsed_ms": 0.033
+    },
+    {
+      "id": "B071",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "Metadata-Stripped SVG Heterocycle + Nitrile Capture",
+      "metric": "atoms=9, bonds=9 (dbl=3, trp=1), L=14.40 pt, 0.05 ms",
+      "threshold": "9 atoms, 9 bonds (3 dbl, 1 trp, 2 N, 1 O), <50 ms release",
+      "passed": true,
+      "elapsed_ms": 1.115
+    },
+    {
+      "id": "B072",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "Metadata-Stripped PDF 1.4 Heterocycle & Outlined-Glyph Flag",
+      "metric": "atoms=9, bonds=9, glyph_flag=true, 0.11 ms",
+      "threshold": "9 atoms, 9 bonds, OutlinedGlyphUnresolved flag, <50 ms release",
+      "passed": true,
+      "elapsed_ms": 1.423
+    },
+    {
+      "id": "B073",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "Born-Digital /FlateDecode PDF Superatom Text Extraction",
+      "metric": "superatoms=3/3, 0.02 ms",
+      "threshold": "Boc, CO2Me, OTBS recovered from FlateDecode stream, <50 ms",
+      "passed": true,
+      "elapsed_ms": 0.039
+    },
+    {
+      "id": "B074",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "SVG & PDF Solid/Hashed Wedge Stereo Capture",
+      "metric": "modalities_ok=2/2, min_certainty=0.974",
+      "threshold": "1 solid + 1 hashed wedge, certainty >=0.90, apex at deg-3 center",
+      "passed": true,
+      "elapsed_ms": 1.041
+    },
+    {
+      "id": "B075",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "SVG & PDF Reaction Arrow & Curved Mechanism Capture",
+      "metric": "svg_straight=true, pdf_straight=true, curved_mech=true",
+      "threshold": "straight arrow+conditions (SVG/PDF) + cubic curved arrow recovered",
+      "passed": true,
+      "elapsed_ms": 1.12
+    },
+    {
+      "id": "B076",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "Degraded Wedge AmberVerifyStereo Safety Guard",
+      "metric": "solid_safe=true (cert=0.50), hash_safe=true",
+      "threshold": "0 invented stereocenters, AmberVerifyStereo emitted on solid & hash",
+      "passed": true,
+      "elapsed_ms": 0.019
+    },
+    {
+      "id": "B077",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "Dense Bond Crossing & Canvas-Clipped Label Safety Flags",
+      "metric": "DenseCrossing=true, ClippedLabel=true",
+      "threshold": "DenseCrossing + ClippedLabel amber flags emitted",
+      "passed": true,
+      "elapsed_ms": 0.006
+    },
+    {
+      "id": "B078",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "1D NMR Spectrum Digitization from SVG",
+      "metric": "rms=0.00000 ppm, max_pk_err=0.00215 ppm, allow_quant=false, 0.21 ms",
+      "threshold": "RMS <=0.01 ppm, 5/5 peaks <=0.01 ppm, allow_quant=false, <50 ms",
+      "passed": true,
+      "elapsed_ms": 0.585
+    },
+    {
+      "id": "B079",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "1D NMR Spectrum Digitization from /FlateDecode PDF",
+      "metric": "rms=0.00000 ppm, max_pk_err=0.00208 ppm, allow_quant=false, 0.39 ms",
+      "threshold": "RMS <=0.01 ppm, 5/5 peaks <=0.01 ppm, allow_quant=false, <50 ms",
+      "passed": true,
+      "elapsed_ms": 1.228
+    },
+    {
+      "id": "B080",
+      "category": "Cat 8: Pure-Rust <50 ms PDF/SVG Vector Capture",
+      "name": "PDF Zlib Decompression-Bomb Rejection",
+      "metric": "compressed=334390 B -> 33 MiB rejected=true",
+      "threshold": "33 MiB bomb rejected as CaptureError::DecompressionBomb",
+      "passed": true,
+      "elapsed_ms": 45.312
+    },
+    {
+      "id": "B081",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "ReactionRow Auto-Stretch, Hanging-Indent & Pin Preservation",
+      "metric": "arrow1=140.8 pt, clearance=58.90 pt, overlaps=0, pin=true",
+      "threshold": "arrow >80 pt, 14.4 pt invariant, 0 overlaps, pin exact",
+      "passed": true,
+      "elapsed_ms": 1.977
+    },
+    {
+      "id": "B082",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "CatalyticCycle 5->6->4 Instant Reflow & Pin Preservation",
+      "metric": "5->6->4 pins_ok=true, overlaps=0, arrows5=9",
+      "threshold": "0 overlaps, 14.4 pt invariant, clearance >=1.5 pt, 100% pin kept",
+      "passed": true,
+      "elapsed_ms": 2.124
+    },
+    {
+      "id": "B083",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "12-Substrate ScopeGrid 2-col -> 1-col -> TOC Reflow",
+      "metric": "cols=(4,2,2), overlaps=0, min_clear=3.50 pt",
+      "threshold": "0 overlaps, 14.4 pt invariant, fits width, 100% pin preserved",
+      "passed": true,
+      "elapsed_ms": 7.019
+    },
+    {
+      "id": "B084",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "Retrosynthetic Disconnection Slash & Wavy-Cut Bond",
+      "metric": "slash_segs=24, wavy_segs=21",
+      "threshold": "exact midpoint/normal, 24+21 segments & vector paths",
+      "passed": true,
+      "elapsed_ms": 0.006
+    },
+    {
+      "id": "B085",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "Newman, Haworth Pyranose & Fischer Projection Builders",
+      "metric": "projections_overlap_free=4/4",
+      "threshold": "4/4 projections valid & 0 ink overlaps in compile_scene",
+      "passed": true,
+      "elapsed_ms": 2.103
+    },
+    {
+      "id": "B086",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "66-Atom Poly-Silyl Ester (TBDPS/TBS/TIPS/Bn/PMB) Naming",
+      "metric": "atoms=67, roundtrip=true, motifs=true",
+      "threshold": ">60 heavy atoms, deterministic round-trip with all PG prefixes",
+      "passed": true,
+      "elapsed_ms": 111.366
+    },
+    {
+      "id": "B087",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "73-Atom Orthogonal Fmoc/Boc/TBDPS Intermediate Naming",
+      "metric": "atoms=74, roundtrip=true, motifs=true",
+      "threshold": ">70 heavy atoms, deterministic round-trip with Fmoc/Boc/TBDPS",
+      "passed": true,
+      "elapsed_ms": 47.517
+    },
+    {
+      "id": "B088",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "83-Atom & 95+-Atom Giant Protected Synthesis Intermediates",
+      "metric": "atoms=(83, 107), roundtrip=(true, true)",
+      "threshold": "both >80 and >=95 heavy atoms round-trip deterministically",
+      "passed": true,
+      "elapsed_ms": 371.151
+    },
+    {
+      "id": "B089",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "12 Bridged, Tricyclic, Fused & Spiro Polycycles Naming",
+      "metric": "polycycles_roundtripped=12/12",
+      "threshold": "12/12 polycyclic scaffolds round-trip deterministically",
+      "passed": true,
+      "elapsed_ms": 12.453
+    },
+    {
+      "id": "B090",
+      "category": "Cat 9: Smart Schemes & >60-Atom Polycyclic Naming",
+      "name": "66-Atom Polycyclic Protected Carbazole + Von Baeyer Equivalence",
+      "metric": "poly_atoms=67 (ok=true), von_baeyer_eq=6/6",
+      "threshold": ">60-atom polycycle round-trip + 6/6 von Baeyer equivalences",
+      "passed": true,
+      "elapsed_ms": 69.911
+    },
+    {
+      "id": "B091",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "500-Folder PhD Vault Build (0 Binary fid/ser Reads)",
+      "metric": "entries=500, binary_opened=0, skipped=0",
+      "threshold": "500 entries, 0 binary opens, 0 skipped, gzip reload exact",
+      "passed": true,
+      "elapsed_ms": 27.364
+    },
+    {
+      "id": "B092",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "500-Folder Vault Text, Nucleus+Solvent & 2D Queries",
+      "metric": "max_query=0.030 ms (nb=3, 31P=50, HSQC=50, HMBC=50)",
+      "threshold": "5/5 queries exact hits & <15 ms each",
+      "passed": true,
+      "elapsed_ms": 0.127
+    },
+    {
+      "id": "B093",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "500-Folder Vault Formula & 128-Bit SMILES Substructure Search",
+      "metric": "formula_hits=41, sub_hits=41, max_query=0.037 ms",
+      "threshold": "41/41 C6H5F & c1ccccc1F hits, <15 ms each",
+      "passed": true,
+      "elapsed_ms": 0.087
+    },
+    {
+      "id": "B094",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "Multi-Format Vault Indexing (.mol/.sdf/.cdxml/.chemz/.chem)",
+      "metric": "indexed=5/5, cf_matches=3/3",
+      "threshold": "5/5 formats indexed (0 skipped), 3/3 CF substructure matches",
+      "passed": true,
+      "elapsed_ms": 5.487
+    },
+    {
+      "id": "B095",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "Macro Recorder L2 <= 1e-12 Replay Parity & Script Emission",
+      "metric": "L2=0.00e0, blake3_match=true",
+      "threshold": "L2 <= 1e-12 vs Pipeline1D, BLAKE3 exact, bash & py3 emitted",
+      "passed": true,
+      "elapsed_ms": 13.155
+    },
+    {
+      "id": "B096",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "Headless Deterministic Batch 1D + 2D NMR Processing",
+      "metric": "1D=1, 2D=1, failed=0",
+      "threshold": "1D=1, 2D=1, failed=0, canonical JSON summary emitted",
+      "passed": true,
+      "elapsed_ms": 6.266
+    },
+    {
+      "id": "B097",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "Semantic Study & Snapshot Diff (Flipped Wedge + dph0=+12.5 deg)",
+      "metric": "flipped_wedge=true, dph0=+12.5 deg, dLB=+0.7 Hz",
+      "threshold": "flipped wedge b_3, dph0=+12.5 deg, dLB=+0.7 Hz, 4a->5a caught",
+      "passed": true,
+      "elapsed_ms": 0.035
+    },
+    {
+      "id": "B098",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "Track-Changes-Safe In-Place OOXML .docx Patching",
+      "metric": "revisions_kept=3, outcomes=4/4, xml_valid=true",
+      "threshold": "comments + 3 <w:del>/<w:ins> preserved, PI diff emitted, all XML valid",
+      "passed": true,
+      "elapsed_ms": 1.627
+    },
+    {
+      "id": "B099",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "Overleaf compounds.sty Deterministic Minimal Renumbering Diff",
+      "metric": "changed_lines=3/3, macros_ok=true",
+      "threshold": "only 3 cmpd_001 lines change on 4a->4b, 0 diff on cmpd_002",
+      "passed": true,
+      "elapsed_ms": 0.054
+    },
+    {
+      "id": "B100",
+      "category": "Cat 10: Metadata-Only PhD Vault, OOXML & Macro Parity",
+      "name": "Headless bondsmith CLI End-to-End (audit 0/2, diff, compile-si)",
+      "metric": "audit=(Some(0),Some(2)), diff_flip=true, si=(pdf:true,docx:true,sty:true)",
+      "threshold": "audit exits 0/2, diff JSON catches flip, compile-si emits PDF/DOCX/STY",
+      "passed": true,
+      "elapsed_ms": 23.471
+    }
+  ]
+}

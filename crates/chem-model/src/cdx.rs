@@ -27,20 +27,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::chem_ext::{
-    BracketKind, CoordinationBond, PolymerBracket, PolymerConnectivity, RepeatPattern,
-    ZeroOrderStyle,
+    BracketKind, CoordinationBond, EnhancedStereoGroup, EnhancedStereoKind, PolymerBracket,
+    PolymerConnectivity, RepeatPattern, ZeroOrderStyle,
 };
 use crate::export::{
     ColorTable, DEFAULT_COLOR_INDEX, ExportBond, ExportError, FACE_BOLD, FACE_FORMULA,
     FACE_ITALIC, FACE_SUBSCRIPT, FACE_SUPERSCRIPT, FONT_ID, FONT_NAME, LABEL_SIZE_PT, LabelSide,
-    NodeKind, OuterBond, PageFrame, arc_geometry, arrow_label_boxes, atomic_number, bonded_atoms,
-    bulge_from_sweep, check_exportable, chord_frame, connected_components,
-    control_from_chord_frame, describe_node, effective_scene_bonds, effective_stereo,
-    element_symbol, face_bits, internal_position, is_curved, label_anchor, outer_bonds_by_atom,
-    scene_polymer_brackets, set_scene_coordination_bonds, set_scene_polymer_brackets,
-    superatoms_by_atom, sweep_from_bulge,
+    MultiAttachmentLinker, NodeKind, OuterBond, PageFrame, arc_geometry, arrow_label_boxes,
+    atomic_number, bonded_atoms, bulge_from_sweep, check_exportable, chord_frame,
+    connected_components_with_ring_crossings, control_from_chord_frame, describe_node,
+    effective_scene_bonds, effective_stereo, element_symbol, enhanced_stereo_by_atom, face_bits,
+    internal_position, is_curved, is_haptic_ring_crossing, label_anchor, outer_bonds_by_atom,
+    ring_crossing_centroid, scene_multi_attachment_linkers, scene_polymer_brackets,
+    set_scene_coordination_bonds, set_scene_enhanced_stereo, set_scene_multi_attachment_linkers,
+    set_scene_polymer_brackets, superatoms_by_atom, sweep_from_bulge,
 };
-use crate::ids::{ArrowId, AtomId, BondId, RingFillId, SuperatomId, TextBoxId};
+use crate::ids::{ArrowId, AtomId, BondId, RingFillId, ShapeId, SuperatomId, TextBoxId};
 use crate::import::{
     DEFAULT_IMPORT_BOND_LENGTH_PT, ImportError, MAX_BRACKETS, MAX_IMPORT_ARROWS, MAX_IMPORT_ATOMS,
     MAX_IMPORT_BONDS, MAX_IMPORT_BRACKETS, MAX_IMPORT_RING_FILLS, MAX_IMPORT_TEXT_BOXES,
@@ -51,8 +53,87 @@ use crate::scene::{
     SceneGraph, SuperatomGroup, SuperatomSubgraph,
 };
 use crate::scheme::{
-    ArrowKind, RichRun, RichText, RingFill, SchemeArrow, TextAlign, TextBox, TextScript,
+    ArrowKind, ExtendedArrowKind, ExtendedSchemeShape, ExtendedShapeKind, RichRun, RichText,
+    RingCrossingBond, RingFill, SchemeArrow, SchemeShape, SchemeShapeKind, TextAlign, TextBox,
+    TextScript, scene_extended_arrow_kinds, scene_extended_shapes, set_scene_extended_arrow_kinds,
+    set_scene_extended_shapes,
 };
+
+/// Non-fatal diagnostic warning recorded during binary `.cdx` export or import.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdxCompatWarning {
+    /// Machine-readable warning category code.
+    pub code: String,
+    /// Human-readable description of the conversion or lowering applied.
+    pub message: String,
+    /// Optional scene or CDX object identifier (`"b_4"`, `"a_7"`, `"shp_1"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+}
+
+/// Structured reactant / product / agent link summary reconstructed from a CDX `OBJ_REACTION_STEP`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdxReactionStepSummary {
+    /// Scene arrow corresponding to `PROP_REACTION_STEP_ARROWS` (`0x0C04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow_id: Option<ArrowId>,
+    /// Resolved reactant atoms from `PROP_REACTION_STEP_REACTANTS` (`0x0C01`).
+    #[serde(default)]
+    pub reactant_atoms: Vec<AtomId>,
+    /// Resolved product atoms from `PROP_REACTION_STEP_PRODUCTS` (`0x0C02`).
+    #[serde(default)]
+    pub product_atoms: Vec<AtomId>,
+    /// Resolved above-arrow agent atoms from `PROP_REACTION_STEP_OBJECTS_ABOVE` (`0x0C05`).
+    #[serde(default)]
+    pub above_agent_atoms: Vec<AtomId>,
+    /// Resolved below-arrow agent atoms from `PROP_REACTION_STEP_OBJECTS_BELOW` (`0x0C06`).
+    #[serde(default)]
+    pub below_agent_atoms: Vec<AtomId>,
+}
+
+/// Fidelity and compatibility audit report produced by [`export_cdx_with_report`] and
+/// [`import_cdx_with_report`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdxCompatReport {
+    /// Structured warnings emitted when constructs are lowered gracefully (Markush / haptic
+    /// ring-crossing bonds, multi-attachment linkers, ovals, etc.).
+    #[serde(default)]
+    pub warnings: Vec<CdxCompatWarning>,
+    /// Number of atoms carrying enhanced stereochemistry (`ABS` / `OR<n>` / `AND<n>`) tags.
+    #[serde(default)]
+    pub enhanced_stereo_atoms: usize,
+    /// Number of `OBJ_REACTION_STEP` records written or read.
+    #[serde(default)]
+    pub reaction_steps: usize,
+    /// Resolved reactant / product / agent links per reaction step.
+    #[serde(default)]
+    pub reaction_step_links: Vec<CdxReactionStepSummary>,
+    /// Number of Markush / η-organometallic ring-crossing bonds lowered or restored.
+    #[serde(default)]
+    pub ring_crossing_bonds: usize,
+    /// Number of multi-attachment linkers preserved.
+    #[serde(default)]
+    pub multi_attachment_linkers: usize,
+    /// Number of graphic shapes (rectangles, ovals, brackets) written or read.
+    #[serde(default)]
+    pub graphic_shapes: usize,
+}
+
+impl CdxCompatReport {
+    /// Appends a structured compatibility warning to `self.warnings`.
+    pub fn warn(
+        &mut self,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        object_id: Option<String>,
+    ) {
+        self.warnings.push(CdxCompatWarning {
+            code: code.into(),
+            message: message.into(),
+            object_id,
+        });
+    }
+}
 
 /// Maximum input size accepted by [`import_cdx`] (`16 MiB`).
 pub const MAX_CDX_BYTES: usize = 16 * 1024 * 1024;
@@ -109,7 +190,10 @@ const PROP_CHARGE: u16 = 0x0421;
 const PROP_RADICAL: u16 = 0x0422;
 const PROP_NUM_HYDROGENS: u16 = 0x042B;
 const PROP_BOND_ORDERING: u16 = 0x0431;
+const PROP_ATOM_ATTACHMENTS: u16 = 0x0432;
 const PROP_GENERIC_NICKNAME: u16 = 0x0433;
+const PROP_ENHANCED_STEREO_TYPE: u16 = 0x0435;
+const PROP_ENHANCED_STEREO_GROUP_NUM: u16 = 0x0436;
 const PROP_ATOM_CIP: u16 = 0x0437;
 const PROP_CONNECTION_ORDER: u16 = 0x0505;
 const PROP_BOND_ORDER: u16 = 0x0600;
@@ -132,7 +216,10 @@ const PROP_HASH_SPACING: u16 = 0x0809;
 const PROP_LABEL_STYLE: u16 = 0x080A;
 const PROP_CAPTION_STYLE: u16 = 0x080B;
 const PROP_GRAPHIC_TYPE: u16 = 0x0A00;
+const PROP_LINE_TYPE: u16 = 0x0A01;
 const PROP_ARROW_TYPE: u16 = 0x0A02;
+const PROP_RECTANGLE_TYPE: u16 = 0x0A03;
+const PROP_OVAL_TYPE: u16 = 0x0A04;
 const PROP_BRACKET_TYPE: u16 = 0x0A06;
 const PROP_HEAD_SIZE: u16 = 0x0A20;
 const PROP_ANGULAR_SIZE: u16 = 0x0A21;
@@ -147,11 +234,15 @@ const PROP_BRACKET_INNER_ATOM_ID: u16 = 0x0A2D;
 const PROP_HEAD_TYPE: u16 = 0x0A2F;
 const PROP_HEAD_CENTER_SIZE: u16 = 0x0A30;
 const PROP_HEAD_WIDTH: u16 = 0x0A31;
+const PROP_ARROW_EQUILIBRIUM_RATIO: u16 = 0x0A32;
 const PROP_SHAFT_SPACING: u16 = 0x0A33;
 const PROP_HEAD_STYLE: u16 = 0x0A35;
 const PROP_TAIL_STYLE: u16 = 0x0A36;
 const PROP_FILL_TYPE: u16 = 0x0A37;
+const PROP_ARROW_NOGO: u16 = 0x0A38;
 const PROP_BASIS_OBJECTS: u16 = 0x0B82;
+const PROP_REACTION_STEP_REACTANTS: u16 = 0x0C01;
+const PROP_REACTION_STEP_PRODUCTS: u16 = 0x0C02;
 const PROP_REACTION_STEP_ARROWS: u16 = 0x0C04;
 const PROP_REACTION_STEP_OBJECTS_ABOVE: u16 = 0x0C05;
 const PROP_REACTION_STEP_OBJECTS_BELOW: u16 = 0x0C06;
@@ -164,10 +255,28 @@ const NODE_NICKNAME: i64 = 4;
 const NODE_FRAGMENT: i64 = 5;
 const NODE_GENERIC: i64 = 7;
 const NODE_EXTERNAL_POINT: i64 = 12;
+const NODE_VARIABLE_ATTACHMENT: i64 = 14;
+const NODE_MULTI_ATTACHMENT: i64 = 15;
+
+const ENHANCED_STEREO_ABSOLUTE: u8 = 2;
+const ENHANCED_STEREO_OR: u8 = 3;
+const ENHANCED_STEREO_AND: u8 = 4;
 
 const GRAPHIC_LINE: i64 = 1;
 const GRAPHIC_ARC: i64 = 2;
+const GRAPHIC_RECTANGLE: i64 = 3;
+const GRAPHIC_OVAL: i64 = 5;
 const GRAPHIC_BRACKET: i64 = 6;
+
+const LINE_TYPE_DASHED: u16 = 0x0001;
+const RECT_TYPE_PLAIN: u16 = 0x0001;
+const RECT_TYPE_ROUND_EDGE: u16 = 0x0002;
+const RECT_TYPE_FILLED: u16 = 0x0010;
+const OVAL_TYPE_FILLED: u16 = 0x0004;
+
+const ARROW_NOGO_CROSS: u8 = 1;
+const ARROW_NOGO_HASH: u8 = 2;
+const ARROW_NO_GO_LEGACY: i64 = 64;
 
 const BRACKET_TYPE_ROUND_PAIR: u16 = 0;
 const BRACKET_TYPE_SQUARE_PAIR: u16 = 1;
@@ -209,6 +318,8 @@ enum Extension {
     Arrow {
         kind: ArrowKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        ext_kind: Option<ExtendedArrowKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         control: Option<(f64, f64)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fill_hex: Option<String>,
@@ -247,6 +358,10 @@ enum Extension {
     },
     /// Translucent ring-fill highlight opacity.
     RingFill { opacity: f32 },
+    /// Exact `SchemeShapeKind` or `ExtendedShapeKind` metadata for lossless rectangle/arc/bracket round-trips.
+    Shape { shape: SchemeShapeKind },
+    /// Extended transition-state / charged bracket graphic shape.
+    ExtShape { shape: ExtendedShapeKind },
 }
 
 // =================================================================================================
@@ -427,15 +542,24 @@ impl SceneWriter {
         Ok(Some(id))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn node(
         &mut self,
         atom: &SceneAtom,
         position: Point2D,
         bonded: bool,
         superatom: Option<(&SuperatomGroup, &[OuterBond])>,
+        linker: Option<(&MultiAttachmentLinker, &[OuterBond])>,
+        enhanced_stereo: Option<EnhancedStereoKind>,
     ) -> Result<u32, ExportError> {
         let id = self.begin(OBJ_NODE);
         let mut spec = describe_node(atom, superatom.map(|(sup, _)| sup), bonded);
+        if let Some((lnk, _)) = linker {
+            spec.kind = NodeKind::Fragment;
+            spec.atomic_number = None;
+            spec.isotope = None;
+            spec.label = Some(lnk.label.clone());
+        }
         let page = self.frame.to_page(position);
         self.position(page)?;
         let node_type = match spec.kind {
@@ -482,6 +606,26 @@ impl SceneWriter {
         if let Some(code) = cip {
             self.tags.u8(PROP_ATOM_CIP, code)?;
         }
+        if let Some(est) = enhanced_stereo {
+            match est {
+                EnhancedStereoKind::Abs => {
+                    self.tags
+                        .u8(PROP_ENHANCED_STEREO_TYPE, ENHANCED_STEREO_ABSOLUTE)?;
+                }
+                EnhancedStereoKind::Or { group_id } => {
+                    self.tags
+                        .u8(PROP_ENHANCED_STEREO_TYPE, ENHANCED_STEREO_OR)?;
+                    self.tags
+                        .u16(PROP_ENHANCED_STEREO_GROUP_NUM, group_id.max(1))?;
+                }
+                EnhancedStereoKind::And { group_id } => {
+                    self.tags
+                        .u8(PROP_ENHANCED_STEREO_TYPE, ENHANCED_STEREO_AND)?;
+                    self.tags
+                        .u16(PROP_ENHANCED_STEREO_GROUP_NUM, group_id.max(1))?;
+                }
+            }
+        }
         self.color(atom.color.as_deref())?;
 
         // Label deuterium / tritium so readers show the symbol the author drew.
@@ -508,6 +652,13 @@ impl SceneWriter {
                 })?;
             }
             self.superatom_fragment(sup, position, outer)?;
+        } else if let Some((lnk, outer)) = linker {
+            let ordered_outer = order_linker_outer_bonds(lnk, outer);
+            if ordered_outer.len() > 1 {
+                self.tags
+                    .object_ids(PROP_BOND_ORDERING, ordered_outer.iter().map(|b| b.object_id))?;
+            }
+            self.multi_attachment_linker_fragment(lnk, position, &ordered_outer)?;
         }
         if let Some(label) = &spec.label {
             self.begin(OBJ_TEXT);
@@ -545,7 +696,7 @@ impl SceneWriter {
         let mut ids = BTreeMap::new();
         for atom in &sub.atoms {
             let position = internal_position(sup, anchor, atom);
-            let id = self.node(atom, position, bonded.contains(&atom.id), None)?;
+            let id = self.node(atom, position, bonded.contains(&atom.id), None, None, None)?;
             ids.insert(atom.id, id);
         }
         for bond in &sub.bonds {
@@ -563,6 +714,68 @@ impl SceneWriter {
             let link = SceneBond::new(BondId(0), AtomId(0), AtomId(0), order);
             let id = self.reserve_ids(1);
             self.bond(&link, id, attachment, point)?;
+        }
+        self.tags.end();
+        Ok(())
+    }
+
+    /// Writes a multi-attachment linker fragment (`-OCH2-`, `-CONH-`, etc.) with one external
+    /// connection point per distinct internal attachment atom.
+    fn multi_attachment_linker_fragment(
+        &mut self,
+        linker: &MultiAttachmentLinker,
+        anchor: Point2D,
+        outer: &[OuterBond],
+    ) -> Result<(), ExportError> {
+        self.begin(OBJ_FRAGMENT);
+        let points = linker.attachment_atoms.len().max(outer.len()).max(1);
+        let first_point = self.reserve_ids(points);
+        if points > 1 {
+            self.tags
+                .object_ids(PROP_CONNECTION_ORDER, (first_point..).take(points))?;
+        }
+        let mut bonded = bonded_atoms(&linker.bonds);
+        for &att in &linker.attachment_atoms {
+            bonded.insert(att);
+        }
+        let mut ids = BTreeMap::new();
+        for atom in &linker.atoms {
+            let position = Point2D::new(anchor.x + atom.position.x, anchor.y + atom.position.y);
+            let id = self.node(atom, position, bonded.contains(&atom.id), None, None, None)?;
+            ids.insert(atom.id, id);
+        }
+        for bond in &linker.bonds {
+            if let (Some(&b), Some(&e)) = (ids.get(&bond.begin), ids.get(&bond.end)) {
+                let id = self.reserve_ids(1);
+                self.bond(bond, id, b, e)?;
+            }
+        }
+        let fallback_att = linker
+            .atoms
+            .first()
+            .and_then(|a| ids.get(&a.id).copied());
+        for (i, point) in (first_point..).take(points).enumerate() {
+            self.tags.begin(OBJ_NODE, point);
+            let offset = if i % 2 == 0 {
+                -DEFAULT_IMPORT_BOND_LENGTH_PT
+            } else {
+                DEFAULT_IMPORT_BOND_LENGTH_PT
+            };
+            let outside = Point2D::new(anchor.x + offset, anchor.y);
+            self.position(self.frame.to_page(outside))?;
+            self.tags.u16(PROP_NODE_TYPE, NODE_EXTERNAL_POINT as u16)?;
+            self.tags.end();
+            let att_obj_id = linker
+                .attachment_atoms
+                .get(i)
+                .and_then(|aid| ids.get(aid).copied())
+                .or(fallback_att);
+            if let Some(att) = att_obj_id {
+                let order = outer.get(i).map_or(BondOrder::Single, |b| b.order);
+                let link = SceneBond::new(BondId(0), AtomId(0), AtomId(0), order);
+                let id = self.reserve_ids(1);
+                self.bond(&link, id, att, point)?;
+            }
         }
         self.tags.end();
         Ok(())
@@ -652,7 +865,11 @@ impl SceneWriter {
         Ok(())
     }
 
-    fn arrow(&mut self, arrow: &SchemeArrow) -> Result<Option<CdxArrowStepLink>, ExportError> {
+    fn arrow(
+        &mut self,
+        arrow: &SchemeArrow,
+        ext_kind: Option<ExtendedArrowKind>,
+    ) -> Result<CdxArrowStepLink, ExportError> {
         let (tail, head) = (self.frame.to_page(arrow.start), self.frame.to_page(arrow.end));
         let arc = is_curved(arrow.kind)
             .then(|| arc_geometry(arrow, self.frame))
@@ -697,6 +914,54 @@ impl SceneWriter {
                     self.tags.coords(tag, &point)?;
                 }
             }
+        } else if matches!(
+            ext_kind,
+            Some(
+                ExtendedArrowKind::NoReaction
+                    | ExtendedArrowKind::Dashed
+                    | ExtendedArrowKind::UnequalEquilibrium
+            )
+        ) {
+            // Emit modern `OBJ_ARROW` so native CDX `kCDXProp_Arrow_NoGo` (`0x0A38`),
+            // `kCDXProp_Line_Type` (`0x0A01`), and `kCDXProp_Arrow_EquilibriumRatio` (`0x0A32`)
+            // interoperate cleanly with external CDX/CDXML editors, RDKit, and OpenBabel.
+            id = self.begin(OBJ_ARROW);
+            self.tags.coords(
+                PROP_BOUNDING_BOX,
+                &[
+                    tail.y.min(head.y),
+                    tail.x.min(head.x),
+                    tail.y.max(head.y),
+                    tail.x.max(head.x),
+                ],
+            )?;
+            self.tags.u16(PROP_FILL_TYPE, 1)?;
+            self.tags.u16(PROP_HEAD_TYPE, 1)?;
+            self.tags.u16(PROP_HEAD_SIZE, 1000)?;
+            self.tags.u16(PROP_HEAD_CENTER_SIZE, 875)?;
+            self.tags.u16(PROP_HEAD_WIDTH, 250)?;
+            self.tags.coords(PROP_HEAD_3D, &[head.x, head.y, 0.0])?;
+            self.tags.coords(PROP_TAIL_3D, &[tail.x, tail.y, 0.0])?;
+            match ext_kind {
+                Some(ExtendedArrowKind::NoReaction) => {
+                    self.tags.u16(PROP_HEAD_STYLE, HEAD_FULL as u16)?;
+                    self.tags.u8(PROP_ARROW_NOGO, ARROW_NOGO_CROSS)?;
+                }
+                Some(ExtendedArrowKind::Dashed) => {
+                    self.tags.u16(PROP_HEAD_STYLE, HEAD_FULL as u16)?;
+                    self.tags.u16(PROP_LINE_TYPE, LINE_TYPE_DASHED)?;
+                }
+                Some(ExtendedArrowKind::UnequalEquilibrium) => {
+                    self.tags.u16(PROP_HEAD_STYLE, HEAD_HALF_LEFT as u16)?;
+                    self.tags.u16(PROP_TAIL_STYLE, HEAD_HALF_LEFT as u16)?;
+                    self.tags.u16(PROP_SHAFT_SPACING, 150)?;
+                    self.tags
+                        .prop(PROP_ARROW_EQUILIBRIUM_RATIO, &250i16.to_le_bytes())?;
+                }
+                _ => {
+                    self.tags.u16(PROP_HEAD_STYLE, HEAD_FULL as u16)?;
+                }
+            }
         } else {
             id = self.begin(OBJ_GRAPHIC);
             // Line graphics store the head point first and the tail point second.
@@ -713,6 +978,7 @@ impl SceneWriter {
         self.color(arrow.color.as_deref())?;
         self.tags.extension(&Extension::Arrow {
             kind: arrow.kind,
+            ext_kind,
             control: arrow.control.and_then(|_| chord_frame(arrow)),
             fill_hex: arrow.fill_hex.clone(),
             above_offset_pt: arrow.above_offset_pt,
@@ -730,24 +996,43 @@ impl SceneWriter {
                 }
             }
         }
-        if above_ids.is_empty() && below_ids.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(CdxArrowStepLink {
-                arrow_id: id,
-                above_ids,
-                below_ids,
-            }))
-        }
+        Ok(CdxArrowStepLink {
+            arrow_id: id,
+            reactant_ids: Vec::new(),
+            product_ids: Vec::new(),
+            above_ids,
+            below_ids,
+        })
     }
 
-    fn reaction_scheme(&mut self, links: &[CdxArrowStepLink]) -> Result<(), ExportError> {
-        if links.is_empty() {
-            return Ok(());
+    fn reaction_scheme(&mut self, links: &[CdxArrowStepLink]) -> Result<usize, ExportError> {
+        let active: Vec<&CdxArrowStepLink> = links
+            .iter()
+            .filter(|l| {
+                !l.reactant_ids.is_empty()
+                    || !l.product_ids.is_empty()
+                    || !l.above_ids.is_empty()
+                    || !l.below_ids.is_empty()
+            })
+            .collect();
+        if active.is_empty() {
+            return Ok(0);
         }
         self.begin(OBJ_REACTION_SCHEME);
-        for link in links {
+        for link in &active {
             self.begin(OBJ_REACTION_STEP);
+            if !link.reactant_ids.is_empty() {
+                self.tags.object_ids(
+                    PROP_REACTION_STEP_REACTANTS,
+                    link.reactant_ids.iter().copied(),
+                )?;
+            }
+            if !link.product_ids.is_empty() {
+                self.tags.object_ids(
+                    PROP_REACTION_STEP_PRODUCTS,
+                    link.product_ids.iter().copied(),
+                )?;
+            }
             self.tags
                 .object_ids(PROP_REACTION_STEP_ARROWS, std::iter::once(link.arrow_id))?;
             if !link.above_ids.is_empty() {
@@ -764,6 +1049,156 @@ impl SceneWriter {
             }
             self.tags.end();
         }
+        self.tags.end();
+        Ok(active.len())
+    }
+
+    fn scheme_shape(&mut self, shape: &SchemeShape) -> Result<(), ExportError> {
+        match &shape.kind {
+            SchemeShapeKind::CalloutBox {
+                min,
+                max,
+                stroke_hex,
+                fill_hex,
+                stroke_width_pt,
+                corner_radius_pt,
+                ..
+            } => {
+                let p_min = self.frame.to_page(*min);
+                let p_max = self.frame.to_page(*max);
+                self.begin(OBJ_GRAPHIC);
+                self.tags.coords(
+                    PROP_BOUNDING_BOX,
+                    &[
+                        p_min.y.min(p_max.y),
+                        p_min.x.min(p_max.x),
+                        p_min.y.max(p_max.y),
+                        p_min.x.max(p_max.x),
+                    ],
+                )?;
+                self.tags.u16(PROP_GRAPHIC_TYPE, GRAPHIC_RECTANGLE as u16)?;
+                let mut rtype = RECT_TYPE_PLAIN;
+                if *corner_radius_pt > 0.0 {
+                    rtype |= RECT_TYPE_ROUND_EDGE;
+                }
+                if fill_hex.is_some() {
+                    rtype |= RECT_TYPE_FILLED;
+                }
+                self.tags.u16(PROP_RECTANGLE_TYPE, rtype)?;
+                if *stroke_width_pt > 0.0 {
+                    self.tags.coords(PROP_LINE_WIDTH, &[*stroke_width_pt])?;
+                }
+                self.color(Some(stroke_hex.as_str()))?;
+                if let Some(bg) = fill_hex.as_deref().and_then(|h| self.colors.index_of_any(h)) {
+                    self.tags.u16(PROP_BACKGROUND_COLOR, bg)?;
+                }
+                self.tags.extension(&Extension::Shape {
+                    shape: shape.kind.clone(),
+                })?;
+                self.tags.end();
+            }
+            SchemeShapeKind::HeaderBar {
+                min,
+                max,
+                fill_hex,
+                ..
+            } => {
+                let p_min = self.frame.to_page(*min);
+                let p_max = self.frame.to_page(*max);
+                self.begin(OBJ_GRAPHIC);
+                self.tags.coords(
+                    PROP_BOUNDING_BOX,
+                    &[
+                        p_min.y.min(p_max.y),
+                        p_min.x.min(p_max.x),
+                        p_min.y.max(p_max.y),
+                        p_min.x.max(p_max.x),
+                    ],
+                )?;
+                self.tags.u16(PROP_GRAPHIC_TYPE, GRAPHIC_RECTANGLE as u16)?;
+                self.tags
+                    .u16(PROP_RECTANGLE_TYPE, RECT_TYPE_PLAIN | RECT_TYPE_FILLED)?;
+                if let Some(bg) = self.colors.index_of_any(fill_hex) {
+                    self.tags.u16(PROP_BACKGROUND_COLOR, bg)?;
+                }
+                self.tags.extension(&Extension::Shape {
+                    shape: shape.kind.clone(),
+                })?;
+                self.tags.end();
+            }
+            SchemeShapeKind::ArcBracket {
+                center,
+                radius_pt,
+                start_deg,
+                end_deg,
+                stroke_hex,
+                stroke_width_pt,
+            } => {
+                let c_page = self.frame.to_page(*center);
+                let a0 = start_deg.to_radians();
+                let start_pt = self.frame.to_page(Point2D::new(
+                    center.x + radius_pt * a0.cos(),
+                    center.y + radius_pt * a0.sin(),
+                ));
+                self.begin(OBJ_GRAPHIC);
+                self.tags.coords(
+                    PROP_BOUNDING_BOX,
+                    &[start_pt.y, start_pt.x, c_page.y, c_page.x],
+                )?;
+                self.tags.u16(PROP_GRAPHIC_TYPE, GRAPHIC_ARC as u16)?;
+                let tenths = ((end_deg - start_deg) * 10.0).round().clamp(-3600.0, 3600.0) as i16;
+                self.tags.prop(PROP_ANGULAR_SIZE, &tenths.to_le_bytes())?;
+                if *stroke_width_pt > 0.0 {
+                    self.tags.coords(PROP_LINE_WIDTH, &[*stroke_width_pt])?;
+                }
+                self.color(Some(stroke_hex.as_str()))?;
+                self.tags.extension(&Extension::Shape {
+                    shape: shape.kind.clone(),
+                })?;
+                self.tags.end();
+            }
+        }
+        Ok(())
+    }
+
+    fn extended_bracket_shape(&mut self, shape: &ExtendedSchemeShape) -> Result<(), ExportError> {
+        let (min, max, stroke_hex, stroke_width_pt) = match &shape.kind {
+            ExtendedShapeKind::TransitionStateBracket {
+                min,
+                max,
+                stroke_hex,
+                stroke_width_pt,
+                ..
+            }
+            | ExtendedShapeKind::ChargedBracket {
+                min,
+                max,
+                stroke_hex,
+                stroke_width_pt,
+                ..
+            } => (*min, *max, stroke_hex.as_str(), *stroke_width_pt),
+        };
+        let p_min = self.frame.to_page(min);
+        let p_max = self.frame.to_page(max);
+        self.begin(OBJ_GRAPHIC);
+        self.tags.coords(
+            PROP_BOUNDING_BOX,
+            &[
+                p_min.y.min(p_max.y),
+                p_min.x.min(p_max.x),
+                p_min.y.max(p_max.y),
+                p_min.x.max(p_max.x),
+            ],
+        )?;
+        self.tags.u16(PROP_GRAPHIC_TYPE, GRAPHIC_BRACKET as u16)?;
+        self.tags.u16(PROP_BRACKET_TYPE, BRACKET_TYPE_SQUARE_PAIR)?;
+        if stroke_width_pt > 0.0 {
+            self.tags.coords(PROP_LINE_WIDTH, &[stroke_width_pt])?;
+        }
+        self.color(Some(stroke_hex))?;
+        self.tags.extension(&Extension::ExtShape {
+            shape: shape.kind.clone(),
+        })?;
         self.tags.end();
         Ok(())
     }
@@ -941,8 +1376,138 @@ impl SceneWriter {
 
 struct CdxArrowStepLink {
     arrow_id: u32,
+    reactant_ids: Vec<u32>,
+    product_ids: Vec<u32>,
     above_ids: Vec<u32>,
     below_ids: Vec<u32>,
+}
+
+fn order_linker_outer_bonds(
+    linker: &MultiAttachmentLinker,
+    outer: &[OuterBond],
+) -> Vec<OuterBond> {
+    if linker.outer_bonds.len() != outer.len() || outer.len() <= 1 {
+        return outer.to_vec();
+    }
+    let mut used = vec![false; outer.len()];
+    let mut ordered = Vec::with_capacity(outer.len());
+    for &bid in &linker.outer_bonds {
+        if let Some(pos) = outer
+            .iter()
+            .enumerate()
+            .position(|(i, ob)| !used[i] && ob.bond_id == bid)
+        {
+            used[pos] = true;
+            ordered.push(outer[pos]);
+        }
+    }
+    for (i, &ob) in outer.iter().enumerate() {
+        if !used[i] {
+            ordered.push(ob);
+        }
+    }
+    ordered
+}
+
+fn assign_fragments_to_reaction_steps(
+    arrows: &[SchemeArrow],
+    fragments: &[(u32, Point2D, Vec<AtomId>)],
+    step_links: &mut [CdxArrowStepLink],
+    report: &mut CdxCompatReport,
+) {
+    let rxn_indices: Vec<usize> = arrows
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            !is_curved(a.kind)
+                && a.kind != ArrowKind::Resonance
+                && (a.end.x - a.start.x).hypot(a.end.y - a.start.y) > 1e-3
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if rxn_indices.is_empty() || fragments.is_empty() {
+        return;
+    }
+
+    let mut summaries: BTreeMap<usize, CdxReactionStepSummary> = rxn_indices
+        .iter()
+        .map(|&idx| {
+            (
+                idx,
+                CdxReactionStepSummary {
+                    arrow_id: Some(arrows[idx].id),
+                    ..CdxReactionStepSummary::default()
+                },
+            )
+        })
+        .collect();
+
+    for (frag_id, centroid, frag_atoms) in fragments {
+        // Associate each molecular fragment with its nearest reaction arrow midpoint.
+        let best_idx = *rxn_indices
+            .iter()
+            .min_by(|&&ia, &&ib| {
+                let ma = Point2D::new(
+                    0.5 * (arrows[ia].start.x + arrows[ia].end.x),
+                    0.5 * (arrows[ia].start.y + arrows[ia].end.y),
+                );
+                let mb = Point2D::new(
+                    0.5 * (arrows[ib].start.x + arrows[ib].end.x),
+                    0.5 * (arrows[ib].start.y + arrows[ib].end.y),
+                );
+                let da = (centroid.x - ma.x).hypot(centroid.y - ma.y);
+                let db = (centroid.x - mb.x).hypot(centroid.y - mb.y);
+                da.total_cmp(&db)
+            })
+            .expect("rxn_indices non-empty");
+
+        let arr = &arrows[best_idx];
+        let dx = arr.end.x - arr.start.x;
+        let dy = arr.end.y - arr.start.y;
+        let len = dx.hypot(dy);
+        let (ux, uy) = (dx / len, dy / len);
+        let (rx, ry) = (centroid.x - arr.start.x, centroid.y - arr.start.y);
+        let t = (rx * ux + ry * uy) / len;
+        // Signed left-normal offset in y-up coordinates: > 0 is above a left->right arrow.
+        let perp_signed = rx * (-uy) + ry * ux;
+
+        let link = &mut step_links[best_idx];
+        let summary = summaries.get_mut(&best_idx).expect("summary exists");
+
+        if (0.05..=0.95).contains(&t) && perp_signed.abs() > 5.0 && perp_signed.abs() <= 120.0 {
+            if perp_signed >= 0.0 {
+                link.above_ids.push(*frag_id);
+                summary.above_agent_atoms.extend(frag_atoms.iter().copied());
+            } else {
+                link.below_ids.push(*frag_id);
+                summary.below_agent_atoms.extend(frag_atoms.iter().copied());
+            }
+        } else {
+            let is_reactant = if arr.kind == ArrowKind::Retrosynthetic {
+                t >= 0.5
+            } else {
+                t < 0.5
+            };
+            if is_reactant {
+                link.reactant_ids.push(*frag_id);
+                summary.reactant_atoms.extend(frag_atoms.iter().copied());
+            } else {
+                link.product_ids.push(*frag_id);
+                summary.product_atoms.extend(frag_atoms.iter().copied());
+            }
+        }
+    }
+
+    for idx in rxn_indices {
+        if let Some(s) = summaries.remove(&idx)
+            && (!s.reactant_atoms.is_empty()
+                || !s.product_atoms.is_empty()
+                || !s.above_agent_atoms.is_empty()
+                || !s.below_agent_atoms.is_empty())
+        {
+            report.reaction_step_links.push(s);
+        }
+    }
 }
 
 const fn straight_arrow_code(kind: ArrowKind) -> i64 {
@@ -976,7 +1541,17 @@ const fn straight_arrow_code(kind: ArrowKind) -> i64 {
 /// Returns [`ExportError`] when the scene is invalid or contains chemistry the format output
 /// cannot represent.
 pub fn export_cdx(scene: &SceneGraph) -> Result<Vec<u8>, ExportError> {
+    export_cdx_with_report(scene).map(|(bytes, _)| bytes)
+}
+
+/// Exports `scene` as a binary CDX document together with a [`CdxCompatReport`] recording
+/// enhanced stereochemistry counts, `OBJ_REACTION_STEP` reactant/product/agent links, and
+/// structured warnings for Markush / η-organometallic ring-crossing bonds and multi-attachment linkers.
+pub fn export_cdx_with_report(
+    scene: &SceneGraph,
+) -> Result<(Vec<u8>, CdxCompatReport), ExportError> {
     check_exportable(scene)?;
+    let mut report = CdxCompatReport::default();
     let mut w = SceneWriter {
         tags: TagWriter::default(),
         next_id: 1,
@@ -996,18 +1571,70 @@ pub fn export_cdx(scene: &SceneGraph) -> Result<Vec<u8>, ExportError> {
     let export_bonds = effective_scene_bonds(scene);
     let plain_bonds: Vec<SceneBond> = export_bonds.iter().map(|eb| eb.bond.clone()).collect();
     let superatoms = superatoms_by_atom(scene);
+    let linkers_vec = scene_multi_attachment_linkers(scene);
+    let linkers_by_atom: BTreeMap<AtomId, &MultiAttachmentLinker> = linkers_vec
+        .iter()
+        .map(|l| (l.placeholder_atom, l))
+        .collect();
+    let enhanced_map = enhanced_stereo_by_atom(scene);
+    let ext_arrow_kinds = scene_extended_arrow_kinds(scene);
+    let ext_shapes = scene_extended_shapes(scene);
+
     let first_bond = w.reserve_ids(export_bonds.len());
     let outer = outer_bonds_by_atom(&plain_bonds, first_bond);
     let mut all_atom_obj_ids: BTreeMap<AtomId, u32> = BTreeMap::new();
     let mut all_bond_obj_ids: BTreeMap<BondId, u32> = BTreeMap::new();
-    for component in connected_components(&scene.atoms, &plain_bonds) {
-        w.begin(OBJ_FRAGMENT);
+    let mut exported_fragments: Vec<(u32, Point2D, Vec<AtomId>)> = Vec::new();
+
+    for (component, rc_indices) in connected_components_with_ring_crossings(
+        &scene.atoms,
+        &plain_bonds,
+        &scene.ring_crossing_bonds,
+    ) {
+        let frag_obj_id = w.begin(OBJ_FRAGMENT);
         let mut ids = BTreeMap::new();
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        let mut frag_atoms = Vec::with_capacity(component.atoms.len());
         for &i in &component.atoms {
             let atom = &scene.atoms[i];
+            sum_x += atom.position.x;
+            sum_y += atom.position.y;
+            frag_atoms.push(atom.id);
             let bonds = outer.get(&atom.id).map_or(&[][..], Vec::as_slice);
+            let has_rc = scene
+                .ring_crossing_bonds
+                .iter()
+                .any(|rcb| rcb.external_atom == atom.id);
             let sup = superatoms.get(&atom.id).map(|&sup| (sup, bonds));
-            let obj_id = w.node(atom, atom.position, !bonds.is_empty(), sup)?;
+            let lnk = if sup.is_none() {
+                linkers_by_atom.get(&atom.id).map(|&l| (l, bonds))
+            } else {
+                None
+            };
+            let est = enhanced_map.get(&atom.id).copied();
+            if est.is_some() {
+                report.enhanced_stereo_atoms += 1;
+            }
+            if let Some((linker_info, _)) = lnk {
+                report.multi_attachment_linkers += 1;
+                report.warn(
+                    "multi_attachment_linker",
+                    format!(
+                        "Exported multi-attachment linker `{}` on atom `{}` as nested CDX fragment with ExternalConnectionPoints",
+                        linker_info.label, atom.id
+                    ),
+                    Some(atom.id.to_string()),
+                );
+            }
+            let obj_id = w.node(
+                atom,
+                atom.position,
+                !bonds.is_empty() || has_rc,
+                sup,
+                lnk,
+                est,
+            )?;
             ids.insert(atom.id, obj_id);
             all_atom_obj_ids.insert(atom.id, obj_id);
         }
@@ -1017,14 +1644,85 @@ pub fn export_cdx(scene: &SceneGraph) -> Result<Vec<u8>, ExportError> {
             w.bond_ext(eb, bond_obj_id, ids[&eb.bond.begin], ids[&eb.bond.end])?;
             all_bond_obj_ids.insert(eb.bond.id, bond_obj_id);
         }
+        for rc_idx in rc_indices {
+            let rcb = &scene.ring_crossing_bonds[rc_idx];
+            let Some(&ext_obj_id) = ids.get(&rcb.external_atom) else {
+                continue;
+            };
+            let ring_obj_ids: Vec<u32> = rcb
+                .ring_atom_ids
+                .iter()
+                .filter_map(|aid| ids.get(aid).copied())
+                .collect();
+            if ring_obj_ids.len() < 3 {
+                continue;
+            }
+            let multi_node_id = w.begin(OBJ_NODE);
+            let centroid = ring_crossing_centroid(scene, rcb);
+            w.position(w.frame.to_page(centroid))?;
+            w.tags.u16(PROP_NODE_TYPE, NODE_MULTI_ATTACHMENT as u16)?;
+            w.tags
+                .object_ids(PROP_ATOM_ATTACHMENTS, ring_obj_ids.iter().copied())?;
+            w.tags
+                .object_ids(PROP_BASIS_OBJECTS, ring_obj_ids.into_iter())?;
+            w.tags.end();
+
+            let is_haptic = is_haptic_ring_crossing(scene, rcb);
+            let rc_bond_obj_id = w.reserve_ids(1);
+            let mut syn_bond = SceneBond::new(rcb.id, AtomId(0), AtomId(0), rcb.order);
+            syn_bond.color.clone_from(&rcb.color);
+            let eb = ExportBond {
+                bond: syn_bond,
+                dative: is_haptic,
+                zero_order: None,
+            };
+            w.bond_ext(&eb, rc_bond_obj_id, multi_node_id, ext_obj_id)?;
+            all_bond_obj_ids.insert(rcb.id, rc_bond_obj_id);
+            report.ring_crossing_bonds += 1;
+            if is_haptic {
+                report.warn(
+                    "ring_crossing_haptic_dative",
+                    format!(
+                        "Exported η-organometallic ring-crossing bond `{}` to `{}` via CDX MultiAttachment centroid + dative bond",
+                        rcb.id, rcb.external_atom
+                    ),
+                    Some(rcb.id.to_string()),
+                );
+            } else {
+                report.warn(
+                    "ring_crossing_markush_attachment",
+                    format!(
+                        "Exported Markush variable-attachment ring-crossing bond `{}` via CDX MultiAttachment node",
+                        rcb.id
+                    ),
+                    Some(rcb.id.to_string()),
+                );
+            }
+        }
         w.tags.end();
-    }
-    let mut step_links = Vec::new();
-    for arrow in &scene.arrows {
-        if let Some(link) = w.arrow(arrow)? {
-            step_links.push(link);
+
+        if !frag_atoms.is_empty() {
+            let n = frag_atoms.len() as f64;
+            exported_fragments.push((
+                frag_obj_id,
+                Point2D::new(sum_x / n, sum_y / n),
+                frag_atoms,
+            ));
         }
     }
+
+    let mut step_links = Vec::with_capacity(scene.arrows.len());
+    for arrow in &scene.arrows {
+        let ext_kind = ext_arrow_kinds.get(&arrow.id).copied();
+        step_links.push(w.arrow(arrow, ext_kind)?);
+    }
+    assign_fragments_to_reaction_steps(
+        &scene.arrows,
+        &exported_fragments,
+        &mut step_links,
+        &mut report,
+    );
+
     for tb in &scene.text_boxes {
         let ext = (tb.bg_fill_hex.is_some() || tb.padding_pt != 0.0).then(|| Extension::Text {
             bg_fill_hex: tb.bg_fill_hex.clone(),
@@ -1032,7 +1730,15 @@ pub fn export_cdx(scene: &SceneGraph) -> Result<Vec<u8>, ExportError> {
         });
         let _ = w.text_box(tb, ext.as_ref())?;
     }
-    w.reaction_scheme(&step_links)?;
+    report.reaction_steps = w.reaction_scheme(&step_links)?;
+    for shape in &scene.shapes {
+        w.scheme_shape(shape)?;
+        report.graphic_shapes += 1;
+    }
+    for ext_shape in &ext_shapes {
+        w.extended_bracket_shape(ext_shape)?;
+        report.graphic_shapes += 1;
+    }
     for bracket in &scene_polymer_brackets(scene) {
         w.polymer_bracket(scene, bracket, &all_atom_obj_ids, &all_bond_obj_ids)?;
     }
@@ -1080,7 +1786,7 @@ pub fn export_cdx(scene: &SceneGraph) -> Result<Vec<u8>, ExportError> {
     doc.end();
     // End-of-file marker following the closed document object.
     doc.end();
-    Ok(doc.out)
+    Ok((doc.out, report))
 }
 
 // =================================================================================================
@@ -1301,6 +2007,13 @@ fn parse_document(bytes: &[u8]) -> Result<Object<'_>, ImportError> {
 /// Returns [`ImportError`] for malformed, truncated, or oversized input, and for structures that
 /// fail scene validation. No input causes a panic.
 pub fn import_cdx(bytes: &[u8]) -> Result<SceneGraph, ImportError> {
+    import_cdx_with_report(bytes).map(|(scene, _)| scene)
+}
+
+/// Reads a binary CDX document into a validated [`SceneGraph`] together with a [`CdxCompatReport`]
+/// detailing enhanced stereochemistry centers, resolved `OBJ_REACTION_STEP` reactant/product/agent
+/// links, Markush / η-organometallic ring-crossing bonds, multi-attachment linkers, and graphics.
+pub fn import_cdx_with_report(bytes: &[u8]) -> Result<(SceneGraph, CdxCompatReport), ImportError> {
     if bytes.is_empty() {
         return Err(ImportError::EmptyInput);
     }
@@ -1327,6 +2040,8 @@ pub fn import_cdx(bytes: &[u8]) -> Result<SceneGraph, ImportError> {
 }
 
 struct CdxReactionStep {
+    reactant_ids: Vec<u32>,
+    product_ids: Vec<u32>,
     arrow_ids: Vec<u32>,
     above_ids: Vec<u32>,
     below_ids: Vec<u32>,
@@ -1357,8 +2072,23 @@ struct PendingRingFill {
 
 struct SceneReader {
     scene: SceneGraph,
+    report: CdxCompatReport,
     /// Node ids of each fragment, in traversal order. Ids only need to be unique per container.
     fragment_nodes: Vec<BTreeMap<u32, AtomId>>,
+    /// Maps fragment CDX object ID -> all [`AtomId`]s inside that fragment.
+    fragment_atoms_by_id: BTreeMap<u32, Vec<AtomId>>,
+    /// Maps CDX `NODE_MULTI_ATTACHMENT` / `NODE_VARIABLE_ATTACHMENT` node ID -> target ring node IDs.
+    multi_attachment_nodes: BTreeMap<u32, Vec<u32>>,
+    /// Enhanced stereochemistry (`0x0435`/`0x0436`) grouped by [`EnhancedStereoKind`].
+    enhanced_stereo: BTreeMap<EnhancedStereoKind, Vec<AtomId>>,
+    /// Multi-attachment linkers (`-OCH2-`, `-CONH-`, etc.) plus optional raw CDX `PROP_BOND_ORDERING`.
+    multi_linkers: Vec<(MultiAttachmentLinker, Vec<u32>)>,
+    /// Extended arrow styles (`NoReaction`, `Dashed`, `Convergent`, `UnequalEquilibrium`).
+    ext_arrow_kinds: BTreeMap<ArrowId, ExtendedArrowKind>,
+    /// Extended bracket shapes (`TransitionStateBracket`, `ChargedBracket`).
+    ext_shapes: Vec<ExtendedSchemeShape>,
+    /// Indices into `scene.shapes` imported from foreign CDX coordinates (requiring scale+shift).
+    foreign_shape_indices: Vec<usize>,
     /// First node carrying each id anywhere in the document.
     all_nodes: BTreeMap<u32, AtomId>,
     /// First bond carrying each id anywhere in the document.
@@ -1398,7 +2128,15 @@ impl SceneReader {
         let table = |tag| document.prop(tag).or_else(|| inner.and_then(|d| d.prop(tag)));
         Ok(Self {
             scene: SceneGraph::new(DEFAULT_STYLE_ID),
+            report: CdxCompatReport::default(),
             fragment_nodes: Vec::new(),
+            fragment_atoms_by_id: BTreeMap::new(),
+            multi_attachment_nodes: BTreeMap::new(),
+            enhanced_stereo: BTreeMap::new(),
+            multi_linkers: Vec::new(),
+            ext_arrow_kinds: BTreeMap::new(),
+            ext_shapes: Vec::new(),
+            foreign_shape_indices: Vec::new(),
             all_nodes: BTreeMap::new(),
             all_bonds: BTreeMap::new(),
             bond_pairs: BTreeSet::new(),
@@ -1457,7 +2195,7 @@ impl SceneReader {
         });
         for child in &container.children {
             if child.tag == OBJ_NODE {
-                self.import_atom(child, fragment)?;
+                self.import_atom(child, fragment, container.id)?;
             } else if is_container(child.tag) {
                 self.collect_atoms(child)?;
             }
@@ -1465,7 +2203,25 @@ impl SceneReader {
         Ok(())
     }
 
-    fn import_atom(&mut self, obj: &Object<'_>, fragment: Option<usize>) -> Result<(), ImportError> {
+    fn import_atom(
+        &mut self,
+        obj: &Object<'_>,
+        fragment: Option<usize>,
+        container_obj_id: u32,
+    ) -> Result<(), ImportError> {
+        if matches!(
+            obj.int(PROP_NODE_TYPE)?,
+            Some(NODE_MULTI_ATTACHMENT | NODE_VARIABLE_ATTACHMENT)
+        ) {
+            let targets = obj
+                .object_id_array(PROP_ATOM_ATTACHMENTS)?
+                .or(obj.object_id_array(PROP_BASIS_OBJECTS)?)
+                .unwrap_or_default();
+            if obj.id != 0 && targets.len() >= 3 {
+                self.multi_attachment_nodes.insert(obj.id, targets);
+                return Ok(());
+            }
+        }
         if self.total_atoms >= MAX_IMPORT_ATOMS || self.scene.atoms.len() >= MAX_IMPORT_ATOMS {
             return Err(limit(format!("atom count exceeds {MAX_IMPORT_ATOMS}")));
         }
@@ -1474,6 +2230,21 @@ impl SceneReader {
         let mut node = self.read_node(obj, id)?;
         if !node.has_position {
             return Err(invalid(format!("node {} has no 2D position", obj.id)));
+        }
+
+        if let Some(est_code) = obj.int(PROP_ENHANCED_STEREO_TYPE)? {
+            let raw_grp = obj.int(PROP_ENHANCED_STEREO_GROUP_NUM)?.unwrap_or(1);
+            let group_id = u16::try_from(raw_grp.clamp(1, i64::from(u16::MAX))).unwrap_or(1);
+            let est_kind = match est_code {
+                2 => Some(EnhancedStereoKind::Abs),
+                3 => Some(EnhancedStereoKind::Or { group_id }),
+                4 => Some(EnhancedStereoKind::And { group_id }),
+                _ => None,
+            };
+            if let Some(kind) = est_kind {
+                self.enhanced_stereo.entry(kind).or_default().push(id);
+                self.report.enhanced_stereo_atoms += 1;
+            }
         }
 
         // Id 0 means "unassigned": such nodes are valid but cannot be referenced.
@@ -1485,24 +2256,62 @@ impl SceneReader {
             }
             self.all_nodes.entry(obj.id).or_insert(id);
         }
+        if fragment.is_some() && container_obj_id != 0 {
+            self.fragment_atoms_by_id
+                .entry(container_obj_id)
+                .or_default()
+                .push(id);
+        }
 
-        if let (Some(frag), Some(formula)) = (obj.child(OBJ_FRAGMENT), node.label.take())
-            && let Some(internal_subgraph) = self.read_subgraph(frag, node.atom.position)?
-        {
-            node.atom.element = "*".to_owned();
-            node.atom.label_override = None;
-            let (collapsed, auto_rtl) = match obj.extension() {
-                Some(Extension::Superatom { collapsed, auto_rtl }) => (collapsed, auto_rtl),
-                _ => (true, true),
-            };
-            self.scene.superatoms.push(SuperatomGroup {
-                id: SuperatomId(self.scene.superatoms.len() as u64 + 1),
-                attachment_atom: id,
-                display_formula: formula,
-                collapsed,
-                auto_rtl,
-                internal_subgraph,
-            });
+        if let (Some(frag), Some(formula)) = (obj.child(OBJ_FRAGMENT), node.label.clone()) {
+            match self.read_subgraph_or_linker(frag, node.atom.position)? {
+                SubgraphKind::Single(internal_subgraph) => {
+                    node.label = None;
+                    node.atom.element = "*".to_owned();
+                    node.atom.label_override = None;
+                    let (collapsed, auto_rtl) = match obj.extension() {
+                        Some(Extension::Superatom {
+                            collapsed,
+                            auto_rtl,
+                        }) => (collapsed, auto_rtl),
+                        _ => (true, true),
+                    };
+                    self.scene.superatoms.push(SuperatomGroup {
+                        id: SuperatomId(self.scene.superatoms.len() as u64 + 1),
+                        attachment_atom: id,
+                        display_formula: formula,
+                        collapsed,
+                        auto_rtl,
+                        internal_subgraph,
+                    });
+                }
+                SubgraphKind::MultiLinker {
+                    atoms,
+                    bonds,
+                    attachment_atoms,
+                } => {
+                    let raw_outer = obj.object_id_array(PROP_BOND_ORDERING)?.unwrap_or_default();
+                    self.multi_linkers.push((
+                        MultiAttachmentLinker {
+                            placeholder_atom: id,
+                            label: formula.clone(),
+                            atoms,
+                            bonds,
+                            attachment_atoms,
+                            outer_bonds: Vec::new(),
+                        },
+                        raw_outer,
+                    ));
+                    self.report.multi_attachment_linkers += 1;
+                    self.report.warn(
+                        "multi_attachment_linker",
+                        format!(
+                            "Preserved multi-attachment linker `{formula}` on placeholder atom `{id}`"
+                        ),
+                        Some(id.to_string()),
+                    );
+                }
+            }
         }
         self.scene.atoms.push(node.atom);
         Ok(())
@@ -1599,23 +2408,22 @@ impl SceneReader {
         })
     }
 
-    /// Reads the structure behind a named group. Internal coordinates are stored relative to the
-    /// attachment atom, matching the superatoms created inside BondSmith.
-    ///
-    /// Returns `None` for linkers (`OCH2`, `CONH`, peptide residues) that connect to the outside
-    /// through different atoms. A [`SuperatomSubgraph`] has a single attachment, so keeping such a
-    /// structure would silently describe another molecule; the caller keeps the label instead.
-    fn read_subgraph(
+    /// Reads the structure behind a named group. Single-attachment groups become a
+    /// [`SuperatomSubgraph`]; multi-attachment linkers (`-OCH2-`, `-CONH-`, peptide residues) keep
+    /// their full internal chemical subgraph and ordered attachment points in [`SubgraphKind::MultiLinker`].
+    fn read_subgraph_or_linker(
         &mut self,
         frag: &Object<'_>,
         anchor: Point2D,
-    ) -> Result<Option<SuperatomSubgraph>, ImportError> {
+    ) -> Result<SubgraphKind, ImportError> {
         let mut atoms = Vec::new();
         let mut ids: BTreeMap<u32, AtomId> = BTreeMap::new();
         let mut external: BTreeSet<u32> = BTreeSet::new();
+        let mut external_doc_order: Vec<u32> = Vec::new();
         for child in frag.children.iter().filter(|c| c.tag == OBJ_NODE) {
             if child.int(PROP_NODE_TYPE)? == Some(NODE_EXTERNAL_POINT) {
                 external.insert(child.id);
+                external_doc_order.push(child.id);
                 continue;
             }
             if self.total_atoms >= MAX_IMPORT_ATOMS {
@@ -1647,13 +2455,24 @@ impl SceneReader {
 
         let mut bonds: Vec<SceneBond> = Vec::new();
         let mut pairs = BTreeSet::new();
-        let mut attachments = BTreeSet::new();
+        let mut distinct_attachments = BTreeSet::new();
+        let mut ext_to_internal: BTreeMap<u32, AtomId> = BTreeMap::new();
         for child in frag.children.iter().filter(|c| c.tag == OBJ_BOND) {
             let (begin, end) = bond_endpoints(child)?;
             match (external.contains(&begin), external.contains(&end)) {
                 (true, true) => continue,
-                (true, false) => attachments.extend(ids.get(&end)),
-                (false, true) => attachments.extend(ids.get(&begin)),
+                (true, false) => {
+                    if let Some(&aid) = ids.get(&end) {
+                        distinct_attachments.insert(aid);
+                        ext_to_internal.insert(begin, aid);
+                    }
+                }
+                (false, true) => {
+                    if let Some(&aid) = ids.get(&begin) {
+                        distinct_attachments.insert(aid);
+                        ext_to_internal.insert(end, aid);
+                    }
+                }
                 (false, false) => {
                     if self.total_bonds >= MAX_IMPORT_BONDS {
                         return Err(limit(format!("bond count exceeds {MAX_IMPORT_BONDS}")));
@@ -1671,11 +2490,32 @@ impl SceneReader {
                 }
             }
         }
-        if attachments.len() > 1 {
-            return Ok(None);
+        if distinct_attachments.len() > 1 {
+            let conn_order = frag
+                .object_id_array(PROP_CONNECTION_ORDER)?
+                .unwrap_or(external_doc_order);
+            let mut attachment_atoms = Vec::new();
+            for ext_id in conn_order {
+                if let Some(&aid) = ext_to_internal.get(&ext_id) {
+                    attachment_atoms.push(aid);
+                }
+            }
+            for &aid in &distinct_attachments {
+                if !attachment_atoms.contains(&aid) {
+                    attachment_atoms.push(aid);
+                }
+            }
+            return Ok(SubgraphKind::MultiLinker {
+                atoms,
+                bonds,
+                attachment_atoms,
+            });
         }
-        Ok(Some(SuperatomSubgraph {
-            internal_attachment_atom: attachments.first().copied().unwrap_or(atoms[0].id),
+        Ok(SubgraphKind::Single(SuperatomSubgraph {
+            internal_attachment_atom: distinct_attachments
+                .first()
+                .copied()
+                .unwrap_or(atoms[0].id),
             atoms,
             bonds,
         }))
@@ -1730,48 +2570,64 @@ impl SceneReader {
                 OBJ_BOND => self.import_bond(child, fragment)?,
                 OBJ_TEXT => self.import_text(child)?,
                 OBJ_ARROW | OBJ_ARROW_DOCUMENTED => {
-                    if let Some(arrow) = self.read_arrow_object(child)? {
-                        self.push_arrow(child, arrow)?;
+                    if let Some((arrow, ext_kind)) = self.read_arrow_object(child)? {
+                        self.push_arrow(child, arrow, ext_kind)?;
                     }
                 }
                 OBJ_GRAPHIC => {
-                    if child.int(PROP_GRAPHIC_TYPE)? == Some(GRAPHIC_BRACKET) {
-                        if self.bracket_graphics.len() >= MAX_BRACKETS {
-                            return Err(limit(format!(
-                                "bracket graphic count exceeds {MAX_BRACKETS}"
-                            )));
+                    let gtype = child.int(PROP_GRAPHIC_TYPE)?;
+                    if gtype == Some(GRAPHIC_BRACKET) {
+                        if let Some(Extension::ExtShape { shape }) = child.extension() {
+                            let sid = ShapeId((self.scene.shapes.len() + self.ext_shapes.len() + 1) as u64);
+                            self.ext_shapes.push(ExtendedSchemeShape {
+                                id: sid,
+                                kind: shape,
+                            });
+                            self.report.graphic_shapes += 1;
+                        } else {
+                            if self.bracket_graphics.len() >= MAX_BRACKETS {
+                                return Err(limit(format!(
+                                    "bracket graphic count exceeds {MAX_BRACKETS}"
+                                )));
+                            }
+                            let kind = match child.int(PROP_BRACKET_TYPE)? {
+                                Some(0 | 5) => BracketKind::Round,
+                                Some(2 | 4) => BracketKind::Curly,
+                                _ => BracketKind::Square,
+                            };
+                            let bbox_yup = child.coords(PROP_BOUNDING_BOX)?.map(
+                                |[top, left, bottom, right]| {
+                                    (
+                                        left.min(right),
+                                        (-top).min(-bottom),
+                                        left.max(right),
+                                        (-top).max(-bottom),
+                                    )
+                                },
+                            );
+                            self.bracket_graphics.push(CdxBracketGraphic {
+                                obj_id: child.id,
+                                kind,
+                                bbox_yup,
+                            });
                         }
-                        let kind = match child.int(PROP_BRACKET_TYPE)? {
-                            Some(0) => BracketKind::Round,
-                            Some(2) => BracketKind::Curly,
-                            _ => BracketKind::Square,
-                        };
-                        let bbox_yup = child.coords(PROP_BOUNDING_BOX)?.map(
-                            |[top, left, bottom, right]| {
-                                (
-                                    left.min(right),
-                                    (-top).min(-bottom),
-                                    left.max(right),
-                                    (-top).max(-bottom),
-                                )
-                            },
-                        );
-                        self.bracket_graphics.push(CdxBracketGraphic {
-                            obj_id: child.id,
-                            kind,
-                            bbox_yup,
-                        });
+                    } else if matches!(gtype, Some(GRAPHIC_RECTANGLE | GRAPHIC_OVAL)) {
+                        self.import_shape_graphic(child, gtype == Some(GRAPHIC_OVAL))?;
                     } else if child.prop(PROP_BASIS_OBJECTS).is_some()
                         && child.prop(PROP_ARROW_TYPE).is_none()
                         && (child.prop(PROP_BACKGROUND_COLOR).is_some()
                             || matches!(child.extension(), Some(Extension::RingFill { .. })))
                     {
                         self.import_ring_fill_object(child)?;
+                    } else if gtype == Some(GRAPHIC_ARC)
+                        && child.int(PROP_ARROW_TYPE)?.unwrap_or(0) == 0
+                    {
+                        self.import_arc_bracket_graphic(child)?;
                     } else {
                         let duplicate =
                             superseded_by(child)?.is_some_and(|id| self.arrow_objects.contains(&id));
-                        if !duplicate && let Some(arrow) = read_arrow_graphic(child)? {
-                            self.push_arrow(child, arrow)?;
+                        if !duplicate && let Some((arrow, ext_kind)) = read_arrow_graphic(child)? {
+                            self.push_arrow(child, arrow, ext_kind)?;
                         }
                     }
                 }
@@ -1795,20 +2651,143 @@ impl SceneReader {
     }
 
     fn import_reaction_step(&mut self, obj: &Object<'_>) -> Result<(), ImportError> {
-        let arrow_ids = obj.object_id_array(PROP_REACTION_STEP_ARROWS)?.unwrap_or_default();
+        let reactant_ids = obj
+            .object_id_array(PROP_REACTION_STEP_REACTANTS)?
+            .unwrap_or_default();
+        let product_ids = obj
+            .object_id_array(PROP_REACTION_STEP_PRODUCTS)?
+            .unwrap_or_default();
+        let arrow_ids = obj
+            .object_id_array(PROP_REACTION_STEP_ARROWS)?
+            .unwrap_or_default();
         let above_ids = obj
             .object_id_array(PROP_REACTION_STEP_OBJECTS_ABOVE)?
             .unwrap_or_default();
         let below_ids = obj
             .object_id_array(PROP_REACTION_STEP_OBJECTS_BELOW)?
             .unwrap_or_default();
-        if !arrow_ids.is_empty() && (!above_ids.is_empty() || !below_ids.is_empty()) {
+        if !arrow_ids.is_empty()
+            || !reactant_ids.is_empty()
+            || !product_ids.is_empty()
+        {
+            self.report.reaction_steps += 1;
             self.reaction_steps.push(CdxReactionStep {
+                reactant_ids,
+                product_ids,
                 arrow_ids,
                 above_ids,
                 below_ids,
             });
         }
+        Ok(())
+    }
+
+    fn import_shape_graphic(&mut self, obj: &Object<'_>, is_oval: bool) -> Result<(), ImportError> {
+        let id = ShapeId(self.scene.shapes.len() as u64 + 1);
+        if let Some(Extension::Shape { shape }) = obj.extension() {
+            self.scene.shapes.push(SchemeShape { id, kind: shape });
+            self.report.graphic_shapes += 1;
+            return Ok(());
+        }
+        let Some([top, left, bottom, right]) = obj.coords(PROP_BOUNDING_BOX)? else {
+            return Ok(());
+        };
+        let min = Point2D::new(left.min(right), (-top).min(-bottom));
+        let max = Point2D::new(left.max(right), (-top).max(-bottom));
+        let w = (max.x - min.x).abs();
+        let h = (max.y - min.y).abs();
+        let stroke_hex = self.color(obj)?.unwrap_or_else(|| "#000000".to_owned());
+        let stroke_width_pt = obj
+            .coords(PROP_LINE_WIDTH)?
+            .map(|[lw]| lw)
+            .filter(|lw| lw.is_finite() && *lw >= 0.0)
+            .unwrap_or(0.75);
+        let rtype = obj.int(PROP_RECTANGLE_TYPE)?.unwrap_or(0) as u16;
+        let otype = obj.int(PROP_OVAL_TYPE)?.unwrap_or(0) as u16;
+        let is_filled = if is_oval {
+            otype & OVAL_TYPE_FILLED != 0 || obj.prop(PROP_BACKGROUND_COLOR).is_some()
+        } else {
+            rtype & RECT_TYPE_FILLED != 0 || obj.prop(PROP_BACKGROUND_COLOR).is_some()
+        };
+        let fill_hex = if is_filled {
+            obj.int(PROP_BACKGROUND_COLOR)?
+                .and_then(|idx| self.color_hex_any(idx))
+        } else {
+            None
+        };
+        let corner_radius_pt = if is_oval {
+            self.report.warn(
+                "oval_graphic_imported",
+                format!(
+                    "Imported CDX Oval graphic (id {}) as capsule-rounded CalloutBox",
+                    obj.id
+                ),
+                Some(id.to_string()),
+            );
+            0.5 * w.min(h)
+        } else if rtype & RECT_TYPE_ROUND_EDGE != 0 {
+            4.0_f64.min(0.5 * w.min(h))
+        } else {
+            0.0
+        };
+        self.scene.shapes.push(SchemeShape {
+            id,
+            kind: SchemeShapeKind::CalloutBox {
+                min,
+                max,
+                stroke_hex,
+                fill_hex,
+                stroke_width_pt,
+                corner_radius_pt,
+                top_badge: None,
+            },
+        });
+        self.foreign_shape_indices.push(self.scene.shapes.len() - 1);
+        self.report.graphic_shapes += 1;
+        Ok(())
+    }
+
+    fn import_arc_bracket_graphic(&mut self, obj: &Object<'_>) -> Result<(), ImportError> {
+        let id = ShapeId(self.scene.shapes.len() as u64 + 1);
+        if let Some(Extension::Shape { shape }) = obj.extension() {
+            self.scene.shapes.push(SchemeShape { id, kind: shape });
+            self.report.graphic_shapes += 1;
+            return Ok(());
+        }
+        let Some([first_y, first_x, second_y, second_x]) = obj.coords(PROP_BOUNDING_BOX)? else {
+            return Ok(());
+        };
+        let p0 = Point2D::new(first_x, -first_y);
+        let center = Point2D::new(second_x, -second_y);
+        let radius_pt = (p0.x - center.x).hypot(p0.y - center.y);
+        if !radius_pt.is_finite() || radius_pt <= 1e-3 {
+            return Ok(());
+        }
+        let start_deg = (p0.y - center.y).atan2(p0.x - center.x).to_degrees();
+        let sweep = obj
+            .int(PROP_ANGULAR_SIZE)?
+            .map(|t| t as f64 / 10.0)
+            .filter(|s| s.is_finite() && s.abs() > 0.0 && s.abs() <= 360.0)
+            .unwrap_or(90.0);
+        let stroke_hex = self.color(obj)?.unwrap_or_else(|| "#000000".to_owned());
+        let stroke_width_pt = obj
+            .coords(PROP_LINE_WIDTH)?
+            .map(|[lw]| lw)
+            .filter(|lw| lw.is_finite() && *lw > 0.0)
+            .unwrap_or(0.75);
+        self.scene.shapes.push(SchemeShape {
+            id,
+            kind: SchemeShapeKind::ArcBracket {
+                center,
+                radius_pt,
+                start_deg,
+                end_deg: start_deg + sweep,
+                stroke_hex,
+                stroke_width_pt,
+            },
+        });
+        self.foreign_shape_indices.push(self.scene.shapes.len() - 1);
+        self.report.graphic_shapes += 1;
         Ok(())
     }
 
@@ -1907,11 +2886,51 @@ impl SceneReader {
         }
         self.total_bonds += 1;
         let (begin, end) = bond_endpoints(obj)?;
-        let resolve = |id: u32| {
+        let resolve_atom = |id: u32| {
             fragment
                 .and_then(|slot| self.fragment_nodes[slot].get(&id))
                 .or_else(|| self.all_nodes.get(&id))
                 .copied()
+        };
+        if let Some((ring_node_ids, ext_atom)) = self
+            .multi_attachment_nodes
+            .get(&begin)
+            .and_then(|r| resolve_atom(end).map(|ext| (r.clone(), ext)))
+            .or_else(|| {
+                self.multi_attachment_nodes
+                    .get(&end)
+                    .and_then(|r| resolve_atom(begin).map(|ext| (r.clone(), ext)))
+            })
+        {
+            let mut ring_atom_ids = Vec::with_capacity(ring_node_ids.len());
+            for nid in ring_node_ids {
+                if let Some(aid) = resolve_atom(nid)
+                    && !ring_atom_ids.contains(&aid)
+                {
+                    ring_atom_ids.push(aid);
+                }
+            }
+            if ring_atom_ids.len() >= 3 {
+                let (order, _) = bond_order(obj)?;
+                let rc_id = BondId(
+                    (self.scene.bonds.len() + self.scene.ring_crossing_bonds.len() + 10_001) as u64,
+                );
+                if obj.id != 0 {
+                    self.all_bonds.entry(obj.id).or_insert(rc_id);
+                }
+                self.scene.ring_crossing_bonds.push(RingCrossingBond {
+                    id: rc_id,
+                    ring_atom_ids,
+                    external_atom: ext_atom,
+                    order,
+                    color: self.color(obj)?,
+                });
+                self.report.ring_crossing_bonds += 1;
+                return Ok(());
+            }
+        }
+        let resolve = |id: u32| {
+            resolve_atom(id)
                 .ok_or_else(|| invalid(format!("bond {} references unknown node {id}", obj.id)))
         };
         let (a, b) = (resolve(begin)?, resolve(end)?);
@@ -2073,7 +3092,12 @@ impl SceneReader {
         Ok(())
     }
 
-    fn push_arrow(&mut self, obj: &Object<'_>, mut arrow: SchemeArrow) -> Result<(), ImportError> {
+    fn push_arrow(
+        &mut self,
+        obj: &Object<'_>,
+        mut arrow: SchemeArrow,
+        mut ext_kind: Option<ExtendedArrowKind>,
+    ) -> Result<(), ImportError> {
         if self.scene.arrows.len() >= MAX_IMPORT_ARROWS {
             return Err(limit(format!("arrow count exceeds {MAX_IMPORT_ARROWS}")));
         }
@@ -2084,7 +3108,10 @@ impl SceneReader {
             .map(|[w]| w)
             .filter(|&w| w > 0.0);
         if let Some(ext) = obj.extension() {
-            apply_arrow_extension(&mut arrow, ext);
+            apply_arrow_extension(&mut arrow, &mut ext_kind, ext);
+        }
+        if let Some(ek) = ext_kind {
+            self.ext_arrow_kinds.insert(arrow.id, ek);
         }
         if obj.id != 0 {
             self.arrow_index.insert(obj.id, self.scene.arrows.len());
@@ -2093,7 +3120,10 @@ impl SceneReader {
         Ok(())
     }
 
-    fn read_arrow_object(&self, obj: &Object<'_>) -> Result<Option<SchemeArrow>, ImportError> {
+    fn read_arrow_object(
+        &self,
+        obj: &Object<'_>,
+    ) -> Result<Option<(SchemeArrow, Option<ExtendedArrowKind>)>, ImportError> {
         let (Some(head), Some(tail)) = (obj.point_3d(PROP_HEAD_3D)?, obj.point_3d(PROP_TAIL_3D)?)
         else {
             return Ok(None);
@@ -2115,8 +3145,25 @@ impl SceneReader {
         if reversed {
             sweep = -sweep;
         }
+        let nogo = obj
+            .int(PROP_ARROW_NOGO)?
+            .is_some_and(|v| v == i64::from(ARROW_NOGO_CROSS) || v == i64::from(ARROW_NOGO_HASH));
+        let dashed = obj
+            .int(PROP_LINE_TYPE)?
+            .is_some_and(|v| (v as u16) & LINE_TYPE_DASHED != 0);
+        let unequal_eq = obj
+            .int(PROP_ARROW_EQUILIBRIUM_RATIO)?
+            .is_some_and(|r| r > 0 && r != 100);
+
         if sweep != 0.0 {
-            return Ok(curved_arrow(start, end, sweep, is_half(style)));
+            let ek = if nogo {
+                Some(ExtendedArrowKind::NoReaction)
+            } else if dashed {
+                Some(ExtendedArrowKind::Dashed)
+            } else {
+                None
+            };
+            return Ok(curved_arrow(start, end, sweep, is_half(style)).map(|a| (a, ek)));
         }
 
         let legacy = self.superseded_types.get(&obj.id).copied().unwrap_or(0);
@@ -2124,7 +3171,7 @@ impl SceneReader {
         let spaced = obj.int(PROP_SHAFT_SPACING)?.is_some_and(|s| s > 0);
         let kind = match (head_style, tail_style) {
             _ if legacy & ARROW_RETROSYNTHETIC != 0 => ArrowKind::Retrosynthetic,
-            _ if legacy & ARROW_EQUILIBRIUM != 0 => ArrowKind::Equilibrium,
+            _ if legacy & ARROW_EQUILIBRIUM != 0 || unequal_eq => ArrowKind::Equilibrium,
             (Some(h), Some(t)) if is_half(h) && is_half(t) => ArrowKind::Equilibrium,
             (Some(_), Some(_)) if spaced => ArrowKind::Equilibrium,
             (Some(_), Some(_)) => ArrowKind::Resonance,
@@ -2132,7 +3179,16 @@ impl SceneReader {
             _ if head_type == 2 => ArrowKind::BlockWide,
             _ => ArrowKind::Straight,
         };
-        Ok(new_arrow(kind, start, end))
+        let ext_kind = if nogo || (legacy & ARROW_NO_GO_LEGACY != 0) {
+            Some(ExtendedArrowKind::NoReaction)
+        } else if unequal_eq && kind == ArrowKind::Equilibrium {
+            Some(ExtendedArrowKind::UnequalEquilibrium)
+        } else if dashed {
+            Some(ExtendedArrowKind::Dashed)
+        } else {
+            None
+        };
+        Ok(new_arrow(kind, start, end).map(|a| (a, ext_kind)))
     }
 
     // --- Text ------------------------------------------------------------------------------------
@@ -2209,7 +3265,7 @@ impl SceneReader {
 
     // --- Finalization ----------------------------------------------------------------------------
 
-    fn finish(mut self) -> Result<SceneGraph, ImportError> {
+    fn finish(mut self) -> Result<(SceneGraph, CdxCompatReport), ImportError> {
         for (arrow_id, side, label) in std::mem::take(&mut self.pending_labels) {
             let slot = self
                 .arrow_index
@@ -2227,7 +3283,7 @@ impl SceneReader {
         }
 
         // Attach foreign `OBJ_REACTION_STEP` condition texts that were not already claimed by
-        // `Extension::ArrowLabel`.
+        // `Extension::ArrowLabel`, and resolve reactant/product/agent fragment/atom links.
         let pending_texts = std::mem::take(&mut self.pending_text_boxes);
         let mut text_by_obj_id: BTreeMap<u32, usize> = BTreeMap::new();
         for (idx, &(obj_id, _)) in pending_texts.iter().enumerate() {
@@ -2235,6 +3291,27 @@ impl SceneReader {
                 text_by_obj_id.entry(obj_id).or_insert(idx);
             }
         }
+        let resolve_step_atoms = |obj_ids: &[u32],
+                                  frag_map: &BTreeMap<u32, Vec<AtomId>>,
+                                  node_map: &BTreeMap<u32, AtomId>|
+         -> Vec<AtomId> {
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            for &oid in obj_ids {
+                if let Some(f_atoms) = frag_map.get(&oid) {
+                    for &aid in f_atoms {
+                        if seen.insert(aid) {
+                            out.push(aid);
+                        }
+                    }
+                } else if let Some(&aid) = node_map.get(&oid)
+                    && seen.insert(aid)
+                {
+                    out.push(aid);
+                }
+            }
+            out
+        };
         let mut claimed_texts: BTreeSet<usize> = BTreeSet::new();
         for step in std::mem::take(&mut self.reaction_steps) {
             let arrow_idx = step.arrow_ids.iter().find_map(|raw_id| {
@@ -2244,6 +3321,37 @@ impl SceneReader {
                         .and_then(|target| self.arrow_index.get(target).copied())
                 })
             });
+            let summary = CdxReactionStepSummary {
+                arrow_id: arrow_idx.map(|i| self.scene.arrows[i].id),
+                reactant_atoms: resolve_step_atoms(
+                    &step.reactant_ids,
+                    &self.fragment_atoms_by_id,
+                    &self.all_nodes,
+                ),
+                product_atoms: resolve_step_atoms(
+                    &step.product_ids,
+                    &self.fragment_atoms_by_id,
+                    &self.all_nodes,
+                ),
+                above_agent_atoms: resolve_step_atoms(
+                    &step.above_ids,
+                    &self.fragment_atoms_by_id,
+                    &self.all_nodes,
+                ),
+                below_agent_atoms: resolve_step_atoms(
+                    &step.below_ids,
+                    &self.fragment_atoms_by_id,
+                    &self.all_nodes,
+                ),
+            };
+            if summary.arrow_id.is_some()
+                || !summary.reactant_atoms.is_empty()
+                || !summary.product_atoms.is_empty()
+                || !summary.above_agent_atoms.is_empty()
+                || !summary.below_agent_atoms.is_empty()
+            {
+                self.report.reaction_step_links.push(summary);
+            }
             let Some(arrow_idx) = arrow_idx else {
                 continue;
             };
@@ -2279,6 +3387,16 @@ impl SceneReader {
 
         if !self.coordination_bonds.is_empty() {
             set_scene_coordination_bonds(&mut self.scene, &self.coordination_bonds);
+        }
+        if !self.enhanced_stereo.is_empty() {
+            let groups: Vec<EnhancedStereoGroup> = std::mem::take(&mut self.enhanced_stereo)
+                .into_iter()
+                .map(|(kind, atom_ids)| EnhancedStereoGroup { kind, atom_ids })
+                .collect();
+            set_scene_enhanced_stereo(&mut self.scene, &groups);
+        }
+        if !self.ext_arrow_kinds.is_empty() {
+            set_scene_extended_arrow_kinds(&mut self.scene, &self.ext_arrow_kinds);
         }
 
         // Resolve polymer / Markush brackets before scene coordinate transform.
@@ -2464,7 +3582,10 @@ impl SceneReader {
             }
         }
 
+        let mut scale_used = 1.0_f64;
+        let mut shift_used = Point2D::default();
         if let Some(origin) = self.page_origin {
+            shift_used = origin;
             transform(&mut self.scene, 1.0, origin);
         } else if let Some((min, max)) = self.scene.bounding_box() {
             let scale = median_bond_length(&self.scene).map_or(1.0, |m| {
@@ -2476,11 +3597,80 @@ impl SceneReader {
                 -0.5 * scale * (min.x + max.x),
                 -0.5 * scale * (min.y + max.y),
             );
+            scale_used = scale;
+            shift_used = center;
             transform(&mut self.scene, scale, center);
         }
+
+        if !self.multi_linkers.is_empty() {
+            let mut resolved_linkers = Vec::with_capacity(self.multi_linkers.len());
+            for (mut lnk, raw_outer) in std::mem::take(&mut self.multi_linkers) {
+                for a in &mut lnk.atoms {
+                    a.position.x *= scale_used;
+                    a.position.y *= scale_used;
+                }
+                for b_obj in raw_outer {
+                    if let Some(&bid) = self.all_bonds.get(&b_obj) {
+                        lnk.outer_bonds.push(bid);
+                    }
+                }
+                resolved_linkers.push(lnk);
+            }
+            set_scene_multi_attachment_linkers(&mut self.scene, &resolved_linkers);
+        }
+        for &idx in &self.foreign_shape_indices {
+            if let Some(shp) = self.scene.shapes.get_mut(idx) {
+                match &mut shp.kind {
+                    SchemeShapeKind::CalloutBox {
+                        min,
+                        max,
+                        stroke_width_pt,
+                        corner_radius_pt,
+                        ..
+                    } => {
+                        min.x = min.x * scale_used + shift_used.x;
+                        min.y = min.y * scale_used + shift_used.y;
+                        max.x = max.x * scale_used + shift_used.x;
+                        max.y = max.y * scale_used + shift_used.y;
+                        *stroke_width_pt *= scale_used;
+                        *corner_radius_pt *= scale_used;
+                    }
+                    SchemeShapeKind::ArcBracket {
+                        center,
+                        radius_pt,
+                        stroke_width_pt,
+                        ..
+                    } => {
+                        center.x = center.x * scale_used + shift_used.x;
+                        center.y = center.y * scale_used + shift_used.y;
+                        *radius_pt *= scale_used;
+                        *stroke_width_pt *= scale_used;
+                    }
+                    SchemeShapeKind::HeaderBar { min, max, .. } => {
+                        min.x = min.x * scale_used + shift_used.x;
+                        min.y = min.y * scale_used + shift_used.y;
+                        max.x = max.x * scale_used + shift_used.x;
+                        max.y = max.y * scale_used + shift_used.y;
+                    }
+                }
+            }
+        }
+        if !self.ext_shapes.is_empty() {
+            set_scene_extended_shapes(&mut self.scene, &self.ext_shapes);
+        }
+
         self.scene.validate()?;
-        Ok(self.scene)
+        Ok((self.scene, self.report))
     }
+}
+
+enum SubgraphKind {
+    Single(SuperatomSubgraph),
+    MultiLinker {
+        atoms: Vec<SceneAtom>,
+        bonds: Vec<SceneBond>,
+        attachment_atoms: Vec<AtomId>,
+    },
 }
 
 fn append_cdx_rich_text(slot: &mut Option<RichText>, next: RichText) {
@@ -2699,14 +3889,17 @@ fn curved_arrow(start: Point2D, end: Point2D, sweep: f64, half_head: bool) -> Op
 }
 
 /// Reads an arrow stored only as a legacy line or arc graphic.
-fn read_arrow_graphic(obj: &Object<'_>) -> Result<Option<SchemeArrow>, ImportError> {
+fn read_arrow_graphic(
+    obj: &Object<'_>,
+) -> Result<Option<(SchemeArrow, Option<ExtendedArrowKind>)>, ImportError> {
     let code = obj.int(PROP_ARROW_TYPE)?.unwrap_or(0);
     let known = ARROW_HALF_HEAD
         | ARROW_FULL_HEAD
         | ARROW_RESONANCE
         | ARROW_EQUILIBRIUM
         | ARROW_HOLLOW
-        | ARROW_RETROSYNTHETIC;
+        | ARROW_RETROSYNTHETIC
+        | ARROW_NO_GO_LEGACY;
     if code & known == 0 {
         return Ok(None);
     }
@@ -2715,6 +3908,20 @@ fn read_arrow_graphic(obj: &Object<'_>) -> Result<Option<SchemeArrow>, ImportErr
     };
     let head = Point2D::new(first_x, -first_y);
     let second = Point2D::new(second_x, -second_y);
+    let dashed = obj
+        .int(PROP_LINE_TYPE)?
+        .is_some_and(|v| (v as u16) & LINE_TYPE_DASHED != 0);
+    let nogo = (code & ARROW_NO_GO_LEGACY != 0)
+        || obj
+            .int(PROP_ARROW_NOGO)?
+            .is_some_and(|v| v == i64::from(ARROW_NOGO_CROSS) || v == i64::from(ARROW_NOGO_HASH));
+    let ext_kind = if nogo {
+        Some(ExtendedArrowKind::NoReaction)
+    } else if dashed {
+        Some(ExtendedArrowKind::Dashed)
+    } else {
+        None
+    };
     match obj.int(PROP_GRAPHIC_TYPE)? {
         Some(GRAPHIC_LINE) => {
             let kind = if code & ARROW_RETROSYNTHETIC != 0 {
@@ -2728,7 +3935,7 @@ fn read_arrow_graphic(obj: &Object<'_>) -> Result<Option<SchemeArrow>, ImportErr
             } else {
                 ArrowKind::Straight
             };
-            Ok(new_arrow(kind, second, head))
+            Ok(new_arrow(kind, second, head).map(|a| (a, ext_kind)))
         }
         Some(GRAPHIC_ARC) => {
             // Legacy arcs store head and center, with the sweep measured from head to tail.
@@ -2742,7 +3949,7 @@ fn read_arrow_graphic(obj: &Object<'_>) -> Result<Option<SchemeArrow>, ImportErr
                 second.x + rx * cos - ry * sin,
                 second.y + rx * sin + ry * cos,
             );
-            Ok(curved_arrow(tail, head, -sweep, code & ARROW_HALF_HEAD != 0))
+            Ok(curved_arrow(tail, head, -sweep, code & ARROW_HALF_HEAD != 0).map(|a| (a, ext_kind)))
         }
         _ => Ok(None),
     }
@@ -2750,9 +3957,14 @@ fn read_arrow_graphic(obj: &Object<'_>) -> Result<Option<SchemeArrow>, ImportErr
 
 /// Restores attributes the format lacks, but only while they agree with the arrow actually stored
 /// in the file, which another program may have edited since export.
-fn apply_arrow_extension(arrow: &mut SchemeArrow, ext: Extension) {
+fn apply_arrow_extension(
+    arrow: &mut SchemeArrow,
+    out_ext_kind: &mut Option<ExtendedArrowKind>,
+    ext: Extension,
+) {
     let Extension::Arrow {
         kind,
+        ext_kind,
         control,
         fill_hex,
         above_offset_pt,
@@ -2761,6 +3973,9 @@ fn apply_arrow_extension(arrow: &mut SchemeArrow, ext: Extension) {
     else {
         return;
     };
+    if ext_kind.is_some() {
+        *out_ext_kind = ext_kind;
+    }
     let stored_bulge = chord_frame(arrow)
         .filter(|_| is_curved(arrow.kind))
         .map(|(_, right)| right);

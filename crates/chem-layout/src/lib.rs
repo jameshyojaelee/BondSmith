@@ -9,6 +9,7 @@ pub mod geom;
 pub mod rdkit;
 pub mod rings;
 pub mod scheme;
+pub mod smart_scheme;
 pub mod text;
 pub mod wire;
 
@@ -31,6 +32,14 @@ pub use rdkit::{median_bond_length_pt, scene_from_molecule_2d};
 pub use rings::{RingCycle, find_small_rings};
 pub use color::{hex_or, luminance, parse_hex_rgba, with_opacity};
 pub use scheme::{arc_points, circle_points, display_dir_from_model_deg, to_display};
+pub use smart_scheme::{
+    CatalyticCycle, CycleIntermediate, DEFAULT_ACS_BOND_LENGTH_PT, FischerSubstituents,
+    JournalFrame, MIN_OPTICAL_CLEARANCE_PT, ModelRect, PlacedBox, ReactionArrowSpec, ReactionItem,
+    ReactionRow, ScopeEntry, ScopeGrid, SmartSchemeError, SmartSchemeOutput, WavyCutAttachment,
+    WavyStrokeGeometry, build_fischer_projection, build_haworth_pyranose, build_newman_projection,
+    build_retrosynthetic_disconnection_slash, build_wavy_cut_attachment_bond,
+    format_hanging_indent_conditions,
+};
 pub use text::{
     CAP_HEIGHT_EM, GlyphOutline, PathVerb, RichTextStyle, ScriptKind, ShapedLabel, ShapedRichText,
     TextShaper, TextSpan, build_atom_label_spans, font_face_to_wire_id, invert_formula_rtl,

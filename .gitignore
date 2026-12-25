@@ -37,4 +37,5 @@ Thumbs.db
 .env.local
 *.log
 apps/desktop/dist-ios/
-apps/desktop/src/wasm/
+apps/desktop/src/wasm/*
+!apps/desktop/src/wasm/nmrHtmlExporter.ts

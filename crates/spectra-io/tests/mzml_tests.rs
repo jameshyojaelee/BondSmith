@@ -8,10 +8,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use spectra_io::mzml::{
-    ChromatogramKind, ChromatogramTrace, EicTolerance, HrmsMatchReport, MAX_ARRAY_BYTES,
+    ChiralAnalysisConfig, ChiralEeResult, ChiralTrace, ChiralTraceSource, ChromatogramKind,
+    ChromatogramTrace, EicTolerance, HrmsMatchReport, MAX_ARRAY_BYTES, MAX_NUMPRESS_VALUES,
     MAX_PARAM_GROUP_BYTES, MAX_SPECTRA, MAX_TOTAL_DECODED_BYTES, MAX_TOTAL_EXPANDED_BYTES,
-    MAX_TOTAL_EXPANDED_PARAMS, MAX_XML_DEPTH, MsSpectrum, MzmlRun, Polarity,
-    SpectrumRepresentation, match_hrms_isotope_envelope,
+    MAX_TOTAL_EXPANDED_PARAMS, MAX_XML_DEPTH, MsSpectrum, MzmlRun, PeakIntegrationConfig,
+    Polarity, SpectrumRepresentation, analyze_chiral_ee, decode_numpress_linear,
+    decode_numpress_pic, decode_numpress_slof, encode_numpress_linear, encode_numpress_pic,
+    encode_numpress_slof, integrate_chromatogram_peaks, match_hrms_isotope_envelope,
+    optimal_linear_fixed_point, optimal_slof_fixed_point, usp_resolution_fwhm,
 };
 use spectra_io::{SpectraIoError, sha256_hex};
 
@@ -764,9 +768,13 @@ fn rejects_malformed_base64_corrupt_zlib_truncated_and_non_finite_binaries() {
         MzmlRun::parse_bytes(wrap("MS:1000523", "MS:1000576", &one, &inf_b64).as_bytes()).is_err()
     );
 
-    // Unsupported MS-Numpress compression must fail cleanly rather than mis-decode.
+    // Unsupported binary compression (e.g. zstd + Numpress MS:1003089) must fail cleanly.
     assert!(
-        MzmlRun::parse_bytes(wrap("MS:1000523", "MS:1002312", &one, &one).as_bytes()).is_err()
+        MzmlRun::parse_bytes(wrap("MS:1000523", "MS:1003089", &one, &one).as_bytes()).is_err()
+    );
+    // Truncated MS-Numpress linear payload (5 bytes < 8-byte fixedPoint header) fails cleanly.
+    assert!(
+        MzmlRun::parse_bytes(wrap("MS:1000523", "MS:1002312", &trunc_f32, &one).as_bytes()).is_err()
     );
 
     // Line-wrapped base64 with whitespace and empty zlib arrays remain valid.
@@ -960,19 +968,21 @@ fn enforces_max_param_group_bytes_cap() {
 }
 
 #[test]
-fn sticky_unsupported_compression_rejects_numpress_followed_by_zlib_or_missing_width() {
-    // Regression for RED-03 P1-2: MS-Numpress followed by zlib/no-compression must stay
-    // Compression::Unsupported, and unsupported compression must be reported before missing width.
+fn sticky_unsupported_compression_rejects_unsupported_or_conflicting_cv_terms() {
+    // Regression for RED-03 P1-2: unsupported compression (e.g. zstd MS:1003089) or conflicting
+    // compression CV combinations (e.g. Numpress + no-compression, or two distinct Numpress
+    // codecs) must stay sticky Compression::Unsupported and report unsupported compression
+    // before missing width.
     let data_b64 = encode_f64_zlib(&[100.0, 200.0]);
     let raw_b64 = encode_f64_raw(&[100.0, 200.0]);
 
-    let numpress_then_zlib = format!(
-        r#"<mzML><run id="np"><spectrumList count="1"><spectrum index="0" id="s0">
+    let unsupported_then_zlib = format!(
+        r#"<mzML><run id="zstd"><spectrumList count="1"><spectrum index="0" id="s0">
           <binaryDataArrayList count="2">
             <binaryDataArray>
               <cvParam accession="MS:1000514"/>
               <cvParam accession="MS:1000523"/>
-              <cvParam accession="MS:1002312"/>
+              <cvParam accession="MS:1003089"/>
               <cvParam accession="MS:1000574"/>
               <binary>{data_b64}</binary>
             </binaryDataArray>
@@ -985,8 +995,8 @@ fn sticky_unsupported_compression_rejects_numpress_followed_by_zlib_or_missing_w
           </binaryDataArrayList>
         </spectrum></spectrumList></run></mzML>"#
     );
-    let err = MzmlRun::parse_bytes(numpress_then_zlib.as_bytes())
-        .expect_err("MS-Numpress followed by zlib must fail");
+    let err = MzmlRun::parse_bytes(unsupported_then_zlib.as_bytes())
+        .expect_err("unsupported zstd-numpress followed by zlib must fail");
     assert!(
         err.to_string().contains("unsupported binaryDataArray compression"),
         "unexpected error: {err}"
@@ -1006,23 +1016,41 @@ fn sticky_unsupported_compression_rejects_numpress_followed_by_zlib_or_missing_w
         </spectrum></spectrumList></run></mzML>"#
     );
     let err2 = MzmlRun::parse_bytes(numpress_then_none.as_bytes())
-        .expect_err("MS-Numpress followed by no-compression must fail");
+        .expect_err("conflicting MS-Numpress followed by no-compression must fail");
     assert!(err2.to_string().contains("unsupported binaryDataArray compression"));
 
-    // Numpress without float precision CV must still report unsupported compression, not missing width.
-    let numpress_no_width = format!(
-        r#"<mzML><run id="np3"><spectrumList count="1"><spectrum index="0" id="s0">
+    // Two distinct Numpress codecs in the same array must fail cleanly.
+    let conflicting_numpress = format!(
+        r#"<mzML><run id="np_conflict"><spectrumList count="1"><spectrum index="0" id="s0">
           <binaryDataArrayList count="1">
             <binaryDataArray>
               <cvParam accession="MS:1000514"/>
+              <cvParam accession="MS:1002312"/>
               <cvParam accession="MS:1002314"/>
               <binary>{raw_b64}</binary>
             </binaryDataArray>
           </binaryDataArrayList>
         </spectrum></spectrumList></run></mzML>"#
     );
-    let err3 = MzmlRun::parse_bytes(numpress_no_width.as_bytes())
-        .expect_err("MS-Numpress without width must report unsupported compression");
+    let err_conflict = MzmlRun::parse_bytes(conflicting_numpress.as_bytes())
+        .expect_err("conflicting MS-Numpress codecs must fail");
+    assert!(err_conflict.to_string().contains("unsupported binaryDataArray compression"));
+
+    // Unsupported compression without float precision CV must still report unsupported compression,
+    // not missing width.
+    let unsupported_no_width = format!(
+        r#"<mzML><run id="np3"><spectrumList count="1"><spectrum index="0" id="s0">
+          <binaryDataArrayList count="1">
+            <binaryDataArray>
+              <cvParam accession="MS:1000514"/>
+              <cvParam accession="MS:1003091"/>
+              <binary>{raw_b64}</binary>
+            </binaryDataArray>
+          </binaryDataArrayList>
+        </spectrum></spectrumList></run></mzML>"#
+    );
+    let err3 = MzmlRun::parse_bytes(unsupported_no_width.as_bytes())
+        .expect_err("unsupported compression without width must report unsupported compression");
     assert!(
         err3.to_string().contains("unsupported binaryDataArray compression"),
         "unexpected error: {err3}"
@@ -1202,6 +1230,7 @@ fn mzml_p2_chromatogram_bounds_eic_tol_cumulative_cap_and_xml_hardening() {
         rt_min: vec![0.0, 1.0, 2.0, 3.0],
         intensities: vec![0.0, 100.0],
         target_mz: None,
+        wavelength_nm: None,
         apex_rt_min: None,
         apex_intensity: None,
         total_area: 0.0,
@@ -1216,6 +1245,7 @@ fn mzml_p2_chromatogram_bounds_eic_tol_cumulative_cap_and_xml_hardening() {
         rt_min: vec![0.0, 1.0, f64::INFINITY],
         intensities: vec![0.0, 100.0, 0.0],
         target_mz: None,
+        wavelength_nm: None,
         apex_rt_min: Some(1.0),
         apex_intensity: Some(100.0),
         total_area: 0.0,
@@ -1376,4 +1406,863 @@ fn vfy01_p1_1_rejects_large_digit_param_group_fanout_and_oversized_numeric_cv() 
         r#"<mzML><run id="r"><spectrumList><spectrum index="0" id="s0"><cvParam accession="MS:1000285" value="{len_129}"/></spectrum></spectrumList></run></mzML>"#
     );
     assert!(MzmlRun::parse_bytes(direct_f64.as_bytes()).is_err());
+}
+
+// ============================================================================
+// Wave 1 (W6): MS-Numpress, UV-DAD / ELSD, Peak Integration & Chiral HPLC/SFC
+// ============================================================================
+
+fn zlib_compress(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+fn encode_numpress_linear_b64(values: &[f64], zlib: bool) -> String {
+    let fp = optimal_linear_fixed_point(values);
+    let raw = encode_numpress_linear(values, fp).expect("encode_numpress_linear");
+    if zlib {
+        BASE64_STANDARD.encode(zlib_compress(&raw))
+    } else {
+        BASE64_STANDARD.encode(&raw)
+    }
+}
+
+fn encode_numpress_pic_b64(values: &[f64], zlib: bool) -> String {
+    let raw = encode_numpress_pic(values).expect("encode_numpress_pic");
+    if zlib {
+        BASE64_STANDARD.encode(zlib_compress(&raw))
+    } else {
+        BASE64_STANDARD.encode(&raw)
+    }
+}
+
+fn encode_numpress_slof_b64(values: &[f64], zlib: bool) -> String {
+    let fp = optimal_slof_fixed_point(values);
+    let raw = encode_numpress_slof(values, fp).expect("encode_numpress_slof");
+    if zlib {
+        BASE64_STANDARD.encode(zlib_compress(&raw))
+    } else {
+        BASE64_STANDARD.encode(&raw)
+    }
+}
+
+fn synth_gaussian_trace(
+    rt_start: f64,
+    rt_end: f64,
+    step: f64,
+    baseline_intercept: f64,
+    baseline_slope: f64,
+    peaks: &[(f64, f64, f64)], // (center_rt, height, sigma)
+) -> (Vec<f64>, Vec<f64>) {
+    let n = (((rt_end - rt_start) / step).round() as usize) + 1;
+    let mut rt = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = rt_start + (i as f64) * step;
+        let mut val = baseline_intercept + baseline_slope * t;
+        for &(mu, amp, sigma) in peaks {
+            let z = (t - mu) / sigma;
+            val += amp * (-0.5 * z * z).exp();
+        }
+        rt.push(t);
+        y.push(val);
+    }
+    (rt, y)
+}
+
+#[test]
+fn numpress_wire_format_bit_exact_vectors_and_roundtrips() {
+    // 1. Hand-constructed HUPO-PSI MS-Numpress Linear wire vector (Teleman et al. 2014 spec):
+    //    fixedPoint = 100.0 (big-endian f64), values = [100.0, 101.0, 102.0, 103.05, 104.09]
+    //    u0 = 10000 (0x00002710 LE), u1 = 10100 (0x00002774 LE)
+    //    diff2 = 0 -> [8]; diff3 = +5 -> [7, 5]; diff4 = -1 -> [F, F]
+    //    packed nibbles [8, 7, 5, F, F] -> [0x87, 0x5F, 0xF0]
+    let mut hand_linear = Vec::new();
+    hand_linear.extend_from_slice(&100.0_f64.to_be_bytes());
+    hand_linear.extend_from_slice(&10_000_u32.to_le_bytes());
+    hand_linear.extend_from_slice(&10_100_u32.to_le_bytes());
+    hand_linear.extend_from_slice(&[0x87, 0x5F, 0xF0]);
+
+    let linear_vals = [100.0, 101.0, 102.0, 103.05, 104.09];
+    assert_eq!(
+        encode_numpress_linear(&linear_vals, 100.0).unwrap(),
+        hand_linear
+    );
+    let dec_lin = decode_numpress_linear(&hand_linear).unwrap();
+    assert_eq!(dec_lin.len(), linear_vals.len());
+    for (got, exp) in dec_lin.iter().zip(linear_vals) {
+        assert!((got - exp).abs() < 1e-12, "linear mismatch: {got} vs {exp}");
+    }
+
+    // 2. Hand-constructed HUPO-PSI MS-Numpress Pic wire vector:
+    //    [0, 1, 42 (0x2A), 65535 (0xFFFF)] -> nibbles [8, 7, 1, 6, A, 2, 4, F, F, F, F]
+    //    -> bytes [0x87, 0x16, 0xA2, 0x4F, 0xFF, 0xF0]
+    let hand_pic = [0x87_u8, 0x16, 0xA2, 0x4F, 0xFF, 0xF0];
+    let pic_vals = [0.0, 1.0, 42.0, 65_535.0];
+    assert_eq!(encode_numpress_pic(&pic_vals).unwrap(), hand_pic);
+    assert_eq!(decode_numpress_pic(&hand_pic).unwrap(), pic_vals);
+
+    // 3. Hand-constructed HUPO-PSI MS-Numpress Slof wire vector:
+    //    fixedPoint = 1000.0 (BE f64), u16s = [0, 1000, 2000] (LE u16)
+    let mut hand_slof = Vec::new();
+    hand_slof.extend_from_slice(&1000.0_f64.to_be_bytes());
+    hand_slof.extend_from_slice(&0_u16.to_le_bytes());
+    hand_slof.extend_from_slice(&1000_u16.to_le_bytes());
+    hand_slof.extend_from_slice(&2000_u16.to_le_bytes());
+    let dec_slof = decode_numpress_slof(&hand_slof).unwrap();
+    assert_eq!(dec_slof.len(), 3);
+    assert!((dec_slof[0] - 0.0).abs() < 1e-12);
+    assert!((dec_slof[1] - 1.0_f64.exp_m1()).abs() < 1e-12);
+    assert!((dec_slof[2] - 2.0_f64.exp_m1()).abs() < 1e-12);
+
+    // 4. Lengths 0, 1, 2, 3, 4, 5, 17, 128 across all three codecs.
+    for len in [0usize, 1, 2, 3, 4, 5, 17, 128] {
+        let mz: Vec<f64> = (0..len)
+            .map(|i| 150.078_123 + (i as f64) * 1.003_355 + 0.000_04 * ((i % 7) as f64))
+            .collect();
+        let fp_lin = optimal_linear_fixed_point(&mz);
+        let enc_lin = encode_numpress_linear(&mz, fp_lin).unwrap();
+        let dec = decode_numpress_linear(&enc_lin).unwrap();
+        assert_eq!(dec.len(), len);
+        for (&orig, &got) in mz.iter().zip(&dec) {
+            let ppm = ((got - orig) / orig).abs() * 1e6;
+            assert!(ppm < 0.5, "len={len}: linear error {ppm} ppm ({orig} -> {got})");
+        }
+
+        let ints: Vec<f64> = (0..len)
+            .map(|i| match i % 5 {
+                0 => 0.0,
+                1 => 1.0,
+                2 => 42.0,
+                3 => 123_456.0,
+                _ => 1_500_000.0 + (i as f64) * 17.0,
+            })
+            .collect();
+        let enc_pic = encode_numpress_pic(&ints).unwrap();
+        let dec_p = decode_numpress_pic(&enc_pic).unwrap();
+        assert_eq!(dec_p, ints);
+
+        let fp_slof = optimal_slof_fixed_point(&ints);
+        let enc_slof = encode_numpress_slof(&ints, fp_slof).unwrap();
+        let dec_s = decode_numpress_slof(&enc_slof).unwrap();
+        assert_eq!(dec_s.len(), len);
+        for (&orig, &got) in ints.iter().zip(&dec_s) {
+            let rel = (got - orig).abs() / (orig + 1.0);
+            assert!(rel < 5e-4, "len={len}: slof rel error {rel} ({orig} -> {got})");
+        }
+    }
+
+    // Exercise negative linear residuals of varying nibble widths (including large negative jumps).
+    let non_monotone = [500.0, 505.0, 490.0, 489.5, 488.0, 400.0, 401.25, 402.50];
+    let fp = optimal_linear_fixed_point(&non_monotone);
+    let dec_nm = decode_numpress_linear(&encode_numpress_linear(&non_monotone, fp).unwrap()).unwrap();
+    for (&o, &g) in non_monotone.iter().zip(&dec_nm) {
+        assert!((o - g).abs() < 1e-4, "non-monotone mismatch {o} vs {g}");
+    }
+}
+
+#[test]
+fn mzml_decodes_all_six_ms_numpress_cv_accessions_and_legacy_combined_zlib() {
+    // End-to-end msconvert-style .mzML exercising:
+    // - MS:1002312 (linear) & MS:1002746 (zlib + linear)
+    // - MS:1002313 (pic)    & MS:1002747 (zlib + pic)
+    // - MS:1002314 (slof)   & MS:1002748 (zlib + slof)
+    // - Legacy ProteoWizard separate MS:1002312 + MS:1000574 (without float precision CV!)
+    let br_mz: Vec<f64> = BR_THEORETICAL.iter().map(|&(m, _)| m).collect();
+    let br_int: Vec<f64> = BR_THEORETICAL.iter().map(|&(_, i)| i * 1000.0).collect();
+
+    let s0_mz = encode_numpress_linear_b64(&br_mz, false); // MS:1002312
+    let s0_int = encode_numpress_pic_b64(&br_int, false); // MS:1002313
+    let s1_mz = encode_numpress_linear_b64(&br_mz, true); // MS:1002746
+    let s1_int = encode_numpress_slof_b64(&br_int, true); // MS:1002748
+    let s2_mz = encode_numpress_linear_b64(&br_mz, true); // Legacy MS:1002312 + MS:1000574
+    let s2_int = encode_numpress_slof_b64(&br_int, false); // MS:1002314
+
+    let chrom_t_sec = [60.0, 120.0, 180.0, 240.0];
+    let chrom_y = [1000.0, 50_000.0, 120_000.0, 2000.0];
+    let chrom_t_b64 = encode_numpress_linear_b64(&chrom_t_sec, true); // MS:1002746
+    let chrom_y_b64 = encode_numpress_pic_b64(&chrom_y, true); // MS:1002747
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
+  <run id="msconvert_numpress_default">
+    <spectrumList count="3">
+      <spectrum index="0" id="scan=1" defaultArrayLength="4">
+        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/>
+        <cvParam cvRef="MS" accession="MS:1000130" name="positive scan"/>
+        <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum"/>
+        <scanList count="1"><scan>
+          <cvParam cvRef="MS" accession="MS:1000016" value="1.0" unitAccession="UO:0000031"/>
+        </scan></scanList>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/>
+            <cvParam cvRef="MS" accession="MS:1002312" name="MS-Numpress linear prediction compression"/>
+            <binary>{s0_mz}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/>
+            <cvParam cvRef="MS" accession="MS:1002313" name="MS-Numpress positive integer compression"/>
+            <binary>{s0_int}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </spectrum>
+      <spectrum index="1" id="scan=2" defaultArrayLength="4">
+        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/>
+        <cvParam cvRef="MS" accession="MS:1000130" name="positive scan"/>
+        <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum"/>
+        <scanList count="1"><scan>
+          <cvParam cvRef="MS" accession="MS:1000016" value="2.0" unitAccession="UO:0000031"/>
+        </scan></scanList>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/>
+            <cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/>
+            <cvParam cvRef="MS" accession="MS:1002746" name="MS-Numpress linear prediction compression followed by zlib compression"/>
+            <binary>{s1_mz}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/>
+            <cvParam cvRef="MS" accession="MS:1002748" name="MS-Numpress short logged float compression followed by zlib compression"/>
+            <binary>{s1_int}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </spectrum>
+      <spectrum index="2" id="scan=3" defaultArrayLength="4">
+        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/>
+        <cvParam cvRef="MS" accession="MS:1000130" name="positive scan"/>
+        <scanList count="1"><scan>
+          <cvParam cvRef="MS" accession="MS:1000016" value="3.0" unitAccession="UO:0000031"/>
+        </scan></scanList>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/>
+            <cvParam cvRef="MS" accession="MS:1002312" name="MS-Numpress linear prediction compression"/>
+            <cvParam cvRef="MS" accession="MS:1000574" name="zlib compression"/>
+            <binary>{s2_mz}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/>
+            <cvParam cvRef="MS" accession="MS:1002314" name="MS-Numpress short logged float compression"/>
+            <binary>{s2_int}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </spectrum>
+    </spectrumList>
+    <chromatogramList count="1">
+      <chromatogram index="0" id="TIC" defaultArrayLength="4">
+        <cvParam cvRef="MS" accession="MS:1000235" name="total ion current chromatogram"/>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000595" name="time array" unitAccession="UO:0000010" unitName="second"/>
+            <cvParam cvRef="MS" accession="MS:1002746"/>
+            <binary>{chrom_t_b64}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/>
+            <cvParam cvRef="MS" accession="MS:1002747"/>
+            <binary>{chrom_y_b64}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </chromatogram>
+    </chromatogramList>
+  </run>
+</mzML>"#
+    );
+
+    let run = MzmlRun::parse_bytes(xml.as_bytes()).expect("msconvert MS-Numpress mzML parses");
+    assert_eq!(run.spectra.len(), 3);
+    for (idx, spec) in run.spectra.iter().enumerate() {
+        let report = match_hrms_isotope_envelope(spec, &BR_THEORETICAL, 2.0);
+        assert!(
+            report.passed,
+            "scan {idx} failed HRMS match under MS-Numpress: {}",
+            report.summary
+        );
+        assert!(report.isotope_cosine > 0.9999, "scan {idx} cosine {}", report.isotope_cosine);
+        assert!(
+            report.max_abs_error_ppm.unwrap() < 1.0,
+            "scan {idx} max ppm {:?}",
+            report.max_abs_error_ppm
+        );
+    }
+
+    assert!(!run.tic_synthesized);
+    assert_eq!(run.tic.len(), 4);
+    for (got_t, exp_t) in run.tic.rt_min.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+        assert!((got_t - exp_t).abs() < 1e-6);
+    }
+    assert_eq!(run.tic.intensities, chrom_y);
+}
+
+#[test]
+fn numpress_hostile_truncations_overflows_amplification_and_fuzz_bounds_safety() {
+    // 1. Truncated headers & malformed odd byte counts.
+    for len in 1..8 {
+        assert!(decode_numpress_linear(&vec![0x40; len]).is_err());
+        assert!(decode_numpress_slof(&vec![0x40; len]).is_err());
+    }
+    // Linear lengths 9..12 and 13..16 are truncated mid-anchor.
+    for len in [9usize, 10, 11, 13, 14, 15] {
+        let mut buf = vec![0u8; len];
+        buf[..8].copy_from_slice(&100.0_f64.to_be_bytes());
+        assert!(decode_numpress_linear(&buf).is_err(), "linear len={len} must fail");
+    }
+    // Slof odd payload bytes (9, 11, 13) must fail cleanly instead of OOB read.
+    for len in [9usize, 11, 13] {
+        let mut buf = vec![0u8; len];
+        buf[..8].copy_from_slice(&1000.0_f64.to_be_bytes());
+        let err = decode_numpress_slof(&buf).expect_err("odd slof payload must fail");
+        assert!(matches!(err, SpectraIoError::Truncated { width: 2, .. }));
+    }
+
+    // 2. Non-finite / zero / negative / tiny overflow fixedPoint headers.
+    for bad_fp in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -50.0, 1e-320] {
+        let mut lin = Vec::new();
+        lin.extend_from_slice(&bad_fp.to_be_bytes());
+        lin.extend_from_slice(&100_u32.to_le_bytes());
+        assert!(decode_numpress_linear(&lin).is_err(), "linear bad fp={bad_fp:?}");
+
+        let mut slof = Vec::new();
+        slof.extend_from_slice(&bad_fp.to_be_bytes());
+        slof.extend_from_slice(&65_535_u16.to_le_bytes());
+        assert!(decode_numpress_slof(&slof).is_err(), "slof bad fp={bad_fp:?}");
+    }
+
+    // 3. Truncated half-byte payloads in Pic & Linear.
+    assert!(decode_numpress_pic(&[0x00]).is_err()); // head=0 needs 8 nibbles, only 1 left
+    assert!(decode_numpress_pic(&[0x8F]).is_err()); // head=8 then head=15 needs 1 nibble, 0 left
+    assert!(decode_numpress_pic(&[0x12, 0x34]).is_err()); // head=1 needs 7 nibbles, only 3 left
+
+    // 4. Quadratic i64 extrapolation overflow bomb in Linear (repeated +i32::MAX residuals).
+    let mut ov_lin = Vec::new();
+    ov_lin.extend_from_slice(&1.0_f64.to_be_bytes());
+    ov_lin.extend_from_slice(&0_u32.to_le_bytes());
+    ov_lin.extend_from_slice(&u32::MAX.to_le_bytes());
+    // Encode many +0x7FFF_FFFF residuals (head=0 + 8 nibbles [F,F,F,F,F,F,F,7]).
+    // With acceleration d = 2^31 - 1, y_k ≈ 0.5 * d * k^2 exceeds i64::MAX (~9.22e18) around k ≈ 92,682.
+    let mut big_nibbles = Vec::new();
+    for _ in 0..100_000 {
+        big_nibbles.push(0x0u8);
+        big_nibbles.extend_from_slice(&[0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0x7]);
+    }
+    for &[hi, lo] in big_nibbles.as_chunks::<2>().0 {
+        ov_lin.push((hi << 4) | lo);
+    }
+    assert!(
+        decode_numpress_linear(&ov_lin).is_err(),
+        "quadratic i64 extrapolation overflow must return Err cleanly"
+    );
+
+    // 5. MS-Numpress amplification bomb via zlib + pic (MS:1002747):
+    //    2 MiB of 0x88 compresses to ~2 KiB in zlib, but decodes to 4,194,304 values
+    //    (> MAX_NUMPRESS_VALUES = 2,097,152 = 16 MiB as Vec<f64>) -> must trip TooLarge fast!
+    let bomb_bytes = vec![0x88_u8; (MAX_NUMPRESS_VALUES / 2) + 1024];
+    let bomb_b64 = BASE64_STANDARD.encode(zlib_compress(&bomb_bytes));
+    let bomb_xml = format!(
+        r#"<mzML><run id="np_bomb"><spectrumList count="1"><spectrum index="0" id="s0">
+          <binaryDataArrayList count="1"><binaryDataArray>
+            <cvParam accession="MS:1000515"/>
+            <cvParam accession="MS:1002747"/>
+            <binary>{bomb_b64}</binary>
+          </binaryDataArray></binaryDataArrayList>
+        </spectrum></spectrumList></run></mzML>"#
+    );
+    let err = MzmlRun::parse_bytes(bomb_xml.as_bytes())
+        .expect_err("MS-Numpress amplification bomb must be rejected");
+    assert!(
+        matches!(err, SpectraIoError::TooLarge { max_bytes, .. } if max_bytes == MAX_ARRAY_BYTES),
+        "expected TooLarge(MAX_ARRAY_BYTES), got {err:?}"
+    );
+
+    // 6. Deterministic xorshift64 fuzzing across 500 arbitrary byte slices: zero panics,
+    //    and any Ok output contains strictly finite f64 values.
+    let mut state: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    let mut next_u8 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state & 0xff) as u8
+    };
+    for case in 0..500usize {
+        let len = case % 65;
+        let buf: Vec<u8> = (0..len).map(|_| next_u8()).collect();
+        if let Ok(v) = decode_numpress_linear(&buf) {
+            assert!(v.iter().all(|x| x.is_finite()));
+        }
+        if let Ok(v) = decode_numpress_pic(&buf) {
+            assert!(v.iter().all(|x| x.is_finite()));
+        }
+        if let Ok(v) = decode_numpress_slof(&buf) {
+            assert!(v.iter().all(|x| x.is_finite()));
+        }
+    }
+}
+
+#[test]
+fn uv_dad_254nm_and_elsd_chromatogram_extraction_with_baseline_subtracted_area_pct_purity() {
+    // UV-DAD 254 nm chromatogram on a linearly drifting gradient baseline b(t) = 12.0 + 1.5*t
+    // with 3 Gaussian peaks:
+    //   Peak 1 (impurity A): rt = 3.20, area_weight = 7.5%  (sigma = 0.12)
+    //   Peak 2 (product):    rt = 5.50, area_weight = 88.5% (sigma = 0.15)
+    //   Peak 3 (impurity B): rt = 7.80, area_weight = 4.0%  (sigma = 0.10)
+    // Gaussian area = amp * sigma * sqrt(2*pi) -> choose amp = target_area / (sigma * sqrt(2*pi)).
+    let sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt();
+    let uv254_peaks = [
+        (3.20, 75.0 / (0.12 * sqrt_2pi), 0.12),   // area = 75.0  (7.5%)
+        (5.50, 885.0 / (0.15 * sqrt_2pi), 0.15),  // area = 885.0 (88.5%)
+        (7.80, 40.0 / (0.10 * sqrt_2pi), 0.10),   // area = 40.0  (4.0%)
+    ];
+    let (uv_t, uv_y) = synth_gaussian_trace(0.0, 10.0, 0.01, 12.0, 1.5, &uv254_peaks);
+
+    // ELSD chromatogram on constant 25.0 mV baseline with 2 non-UV-active peaks (75% / 25% purity).
+    let elsd_peaks = [
+        (4.10, 750.0 / (0.14 * sqrt_2pi), 0.14), // 75.0%
+        (6.90, 250.0 / (0.14 * sqrt_2pi), 0.14), // 25.0%
+    ];
+    let (elsd_t, elsd_y) = synth_gaussian_trace(0.0, 10.0, 0.01, 25.0, 0.0, &elsd_peaks);
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
+  <run id="lc_uv_elsd_purity">
+    <spectrumList count="0"/>
+    <chromatogramList count="4">
+      <chromatogram index="0" id="DAD_ChA" defaultArrayLength="{n_uv}">
+        <cvParam cvRef="MS" accession="MS:1000804" name="electromagnetic radiation chromatogram"/>
+        <cvParam cvRef="MS" accession="MS:1000618" name="highest observed wavelength" value="256.0" unitAccession="UO:0000018" unitName="nanometer"/>
+        <cvParam cvRef="MS" accession="MS:1000619" name="lowest observed wavelength" value="252.0" unitAccession="UO:0000018" unitName="nanometer"/>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000595" unitAccession="UO:0000031"/>
+            <cvParam cvRef="MS" accession="MS:1000523"/>
+            <cvParam cvRef="MS" accession="MS:1000574"/>
+            <binary>{uv_t_b64}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515"/>
+            <cvParam cvRef="MS" accession="MS:1000523"/>
+            <cvParam cvRef="MS" accession="MS:1000574"/>
+            <binary>{uv_y_b64}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </chromatogram>
+      <chromatogram index="1" id="UV 280 nm" defaultArrayLength="{n_uv}">
+        <cvParam cvRef="MS" accession="MS:1000811" name="electromagnetic radiation chromatogram"/>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000595" unitAccession="UO:0000031"/>
+            <cvParam cvRef="MS" accession="MS:1000523"/>
+            <cvParam cvRef="MS" accession="MS:1000574"/>
+            <binary>{uv_t_b64}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515"/>
+            <cvParam cvRef="MS" accession="MS:1000523"/>
+            <cvParam cvRef="MS" accession="MS:1000574"/>
+            <binary>{uv_y_b64}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </chromatogram>
+      <chromatogram index="2" id="DAD1 A, Sig=214,4 Ref=360,100" defaultArrayLength="3">
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000595" unitAccession="UO:0000031"/>
+            <cvParam cvRef="MS" accession="MS:1000523"/>
+            <cvParam cvRef="MS" accession="MS:1000576"/>
+            <binary>{short_t}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515"/>
+            <cvParam cvRef="MS" accession="MS:1000523"/>
+            <cvParam cvRef="MS" accession="MS:1000576"/>
+            <binary>{short_y}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </chromatogram>
+      <chromatogram index="3" id="ELSD 1" defaultArrayLength="{n_elsd}">
+        <cvParam cvRef="MS" accession="MS:1000813" name="evaporative light scattering chromatogram"/>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000595" unitAccession="UO:0000031"/>
+            <cvParam cvRef="MS" accession="MS:1000523"/>
+            <cvParam cvRef="MS" accession="MS:1000574"/>
+            <binary>{elsd_t_b64}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515"/>
+            <cvParam cvRef="MS" accession="MS:1000523"/>
+            <cvParam cvRef="MS" accession="MS:1000574"/>
+            <binary>{elsd_y_b64}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </chromatogram>
+    </chromatogramList>
+  </run>
+</mzML>"#,
+        n_uv = uv_t.len(),
+        n_elsd = elsd_t.len(),
+        uv_t_b64 = encode_f64_zlib(&uv_t),
+        uv_y_b64 = encode_f64_zlib(&uv_y),
+        elsd_t_b64 = encode_f64_zlib(&elsd_t),
+        elsd_y_b64 = encode_f64_zlib(&elsd_y),
+        short_t = encode_f64_raw(&[1.0, 2.0, 3.0]),
+        short_y = encode_f64_raw(&[0.0, 50.0, 0.0]),
+    );
+
+    let run = MzmlRun::parse_bytes(xml.as_bytes()).expect("UV-DAD + ELSD mzML parses");
+    assert_eq!(run.uv_chromatograms().len(), 3);
+    assert_eq!(run.elsd_chromatograms().len(), 1);
+
+    // Wavelength resolution from MS:1000618/619 midpoint (252..256 -> 254.0 nm),
+    // "UV 280 nm" id string, and Agilent "DAD1 A, Sig=214,4" id string.
+    let uv254 = run
+        .uv_chromatogram_at(254.0, 1.0)
+        .expect("254 nm UV chromatogram found");
+    assert_eq!(uv254.kind, ChromatogramKind::UvAbsorbance);
+    assert_eq!(uv254.wavelength_nm, Some(254.0));
+    assert_eq!(
+        run.uv_chromatogram_at(280.0, 1.0).and_then(|c| c.wavelength_nm),
+        Some(280.0)
+    );
+    assert_eq!(
+        run.uv_chromatogram_at(214.0, 1.0).and_then(|c| c.wavelength_nm),
+        Some(214.0)
+    );
+
+    // Integrate UV 254 nm peaks with drifting linear baseline subtraction.
+    let cfg = PeakIntegrationConfig::default();
+    let peaks = integrate_chromatogram_peaks(uv254, &cfg);
+    assert_eq!(peaks.len(), 3, "expected 3 integrated UV peaks: {peaks:?}");
+    let area_pct_sum: f64 = peaks.iter().map(|p| p.area_pct).sum();
+    assert!((area_pct_sum - 100.0).abs() < 1e-9);
+
+    let expected_rts = [3.20, 5.50, 7.80];
+    let expected_pcts = [7.5, 88.5, 4.0];
+    let expected_sigmas = [0.12, 0.15, 0.10];
+    let fwhm_factor = 2.0 * (2.0_f64.ln() * 2.0).sqrt();
+    for (i, peak) in peaks.iter().enumerate() {
+        assert_eq!(peak.peak_index, i + 1);
+        assert!(
+            (peak.apex_rt_min - expected_rts[i]).abs() < 0.015,
+            "peak {} apex RT {} vs {}",
+            i + 1,
+            peak.apex_rt_min,
+            expected_rts[i]
+        );
+        assert!(
+            (peak.area_pct - expected_pcts[i]).abs() < 0.25,
+            "peak {} area_pct {:.3}% vs {:.1}%",
+            i + 1,
+            peak.area_pct,
+            expected_pcts[i]
+        );
+        let exp_fwhm = fwhm_factor * expected_sigmas[i];
+        let got_fwhm = peak.fwhm_min.expect("FWHM computed");
+        assert!(
+            (got_fwhm - exp_fwhm).abs() < 0.01,
+            "peak {} FWHM {got_fwhm:.4} vs {exp_fwhm:.4}",
+            i + 1
+        );
+    }
+
+    // Integration with rt_window_min excludes Peak 1 (e.g. solvent front cutoff at 4.0 min).
+    let win_cfg = PeakIntegrationConfig {
+        rt_window_min: Some((4.0, 9.0)),
+        ..PeakIntegrationConfig::default()
+    };
+    let win_peaks = uv254.integrate_peaks(&win_cfg);
+    assert_eq!(win_peaks.len(), 2);
+    assert!((win_peaks[0].apex_rt_min - 5.50).abs() < 0.015);
+    assert!((win_peaks[1].apex_rt_min - 7.80).abs() < 0.015);
+
+    // ELSD chromatogram extraction and area-% purity (75% / 25% on constant 25 mV baseline).
+    let elsd = run.elsd_chromatograms()[0];
+    assert_eq!(elsd.kind, ChromatogramKind::Elsd);
+    assert_eq!(elsd.wavelength_nm, None);
+    let elsd_int = elsd.integrate_peaks(&cfg);
+    assert_eq!(elsd_int.len(), 2);
+    assert!((elsd_int[0].area_pct - 75.0).abs() < 0.2);
+    assert!((elsd_int[1].area_pct - 25.0).abs() < 0.2);
+
+    // Flat / linear-ramp traces return 0 peaks deterministically.
+    let ramp = ChromatogramTrace::from_points(
+        "ramp",
+        ChromatogramKind::UvAbsorbance,
+        vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        vec![10.0, 12.0, 14.0, 16.0, 18.0, 20.0],
+        None,
+    );
+    assert!(integrate_chromatogram_peaks(&ramp, &cfg).is_empty());
+}
+
+#[test]
+fn chiral_hplc_sfc_96_4_er_92_ee_from_csv_tsv_and_mzml_numpress_uv() {
+    let sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt();
+    let sigma = 0.14_f64;
+    let fwhm_exact = 2.0 * (2.0_f64.ln() * 2.0).sqrt() * sigma;
+    // Racemate: 50:50 peaks at 6.40 and 7.80 min -> exact USP Rs = 1.18 * 1.40 / (2 * fwhm_exact) ≈ 2.505
+    let expected_rs = 1.18 * (7.80 - 6.40) / (2.0 * fwhm_exact);
+
+    let (rac_t, rac_y) = synth_gaussian_trace(
+        0.0,
+        12.0,
+        0.01,
+        5.0,
+        0.4,
+        &[
+            (6.40, 500.0 / (sigma * sqrt_2pi), sigma),
+            (7.80, 500.0 / (sigma * sqrt_2pi), sigma),
+        ],
+    );
+    // Enantioenriched 96:4 er (92.0% ee) with realistic +0.03 min RT drift + unrelated achiral
+    // impurity at 2.40 min (outside RT matching tolerance, must NOT distort %ee!).
+    let (samp_t, samp_y) = synth_gaussian_trace(
+        0.0,
+        12.0,
+        0.01,
+        4.0,
+        0.35,
+        &[
+            (2.40, 150.0 / (0.10 * sqrt_2pi), 0.10),   // achiral byproduct
+            (6.43, 960.0 / (sigma * sqrt_2pi), sigma), // E1 major (96.0%)
+            (7.83, 40.0 / (sigma * sqrt_2pi), sigma),  // E2 minor (4.0%)
+        ],
+    );
+
+    // 1. Agilent-style CSV racemate + Shimadzu-style TSV (with metadata header, seconds axis,
+    //    and trailing [Peak Table] section) sample!
+    let mut rac_csv = String::from("# Agilent 1260 Infinity Chiralcel OD-H, UV 254 nm\r\n");
+    rac_csv.push_str("rt_min,intensity\r\n");
+    for (&t, &y) in rac_t.iter().zip(&rac_y) {
+        rac_csv.push_str(&format!("{t:.4},{y:.6}\r\n"));
+    }
+
+    let mut samp_tsv = String::from("\u{FEFF}[Header]\nDetector\tPDA Ch1 254nm\n");
+    samp_tsv.push_str("[LC Chromatogram(Detector A-Ch1)]\n");
+    samp_tsv.push_str("R.Time (sec)\tIntensity (mAU)\n");
+    for (&t, &y) in samp_t.iter().zip(&samp_y) {
+        samp_tsv.push_str(&format!("\"{:.4}\"\t\"{:.6}\"\n", t * 60.0, y));
+    }
+    samp_tsv.push_str("[Peak Table]\n1\t6.43\t96.0\n");
+
+    let rac_trace = ChiralTrace::parse_csv_str("racemate_od_h", &rac_csv).expect("rac CSV parses");
+    let samp_trace =
+        ChiralTrace::parse_csv_str("sample_enantioenriched", &samp_tsv).expect("sample TSV parses");
+    assert_eq!(rac_trace.source, ChiralTraceSource::DelimitedText);
+    assert_eq!(rac_trace.chromatogram.wavelength_nm, Some(254.0));
+    assert_eq!(samp_trace.chromatogram.wavelength_nm, Some(254.0));
+
+    let cfg = ChiralAnalysisConfig::default();
+    let res = analyze_chiral_ee(&rac_trace, &samp_trace, &cfg).expect("chiral %ee analysis succeeds");
+    assert_eq!(res.major_enantiomer, 1);
+    assert!(
+        (res.ee_pct - 92.0).abs() < 0.25,
+        "expected 92.0% ee, got {:.3}% ({})",
+        res.ee_pct,
+        res.summary
+    );
+    assert!((res.er_major_pct - 96.0).abs() < 0.15);
+    assert!((res.er_minor_pct - 4.0).abs() < 0.15);
+    assert_eq!(res.er_formatted, "96.0 : 4.0");
+    assert!(res.racemate_ee_pct < 0.5);
+    assert!((res.enantiomer_1.rt_delta_min.unwrap() - 0.03).abs() < 0.015);
+    assert!((res.enantiomer_2.rt_delta_min.unwrap() - 0.03).abs() < 0.015);
+    let rs = res.usp_resolution.expect("USP Rs computed");
+    assert!(
+        (rs - expected_rs).abs() < 0.05,
+        "USP Rs {rs:.3} vs analytical {expected_rs:.3}"
+    );
+    assert!(res.baseline_resolved);
+    assert!(res.sample_enantiomer_purity_pct < 90.0 && res.sample_enantiomer_purity_pct > 80.0);
+    assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+
+    // 2. Disk round-trip via ChiralTrace::read_csv + serde_json round-trip of ChiralEeResult.
+    let tmp_csv = std::env::temp_dir().join(format!("bondsmith-chiral-rac-{}.csv", std::process::id()));
+    std::fs::write(&tmp_csv, rac_csv.as_bytes()).unwrap();
+    let disk_rac = ChiralTrace::read_csv(&tmp_csv).expect("read_csv succeeds");
+    let _ = std::fs::remove_file(&tmp_csv);
+    assert_eq!(disk_rac.chromatogram.len(), rac_t.len());
+
+    let res_json = serde_json::to_string(&res).expect("ChiralEeResult serializes");
+    let res_dec: ChiralEeResult = serde_json::from_str(&res_json).expect("ChiralEeResult deserializes");
+    assert_eq!(res, res_dec);
+
+    // 3. Full .mzML UV-DAD 254 nm chiral analysis with MS-Numpress linear + zlib (MS:1002746)
+    //    testing 96.2 : 3.8 er (92.4% ee) where E2 (later-eluting) is the major enantiomer!
+    let (s962_t, s962_y) = synth_gaussian_trace(
+        0.0,
+        12.0,
+        0.01,
+        8.0,
+        0.2,
+        &[
+            (6.39, 38.0 / (sigma * sqrt_2pi), sigma),  // E1 minor (3.8%)
+            (7.79, 962.0 / (sigma * sqrt_2pi), sigma), // E2 major (96.2%)
+        ],
+    );
+    let build_uv_mzml = |run_id: &str, t: &[f64], y: &[f64]| -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
+  <run id="{run_id}">
+    <spectrumList count="0"/>
+    <chromatogramList count="1">
+      <chromatogram index="0" id="UV 254 nm" defaultArrayLength="{n}">
+        <cvParam cvRef="MS" accession="MS:1000811"/>
+        <cvParam cvRef="MS" accession="MS:1000618" value="254.0" unitAccession="UO:0000018"/>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000595" unitAccession="UO:0000031"/>
+            <cvParam cvRef="MS" accession="MS:1002746"/>
+            <binary>{t_b64}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515"/>
+            <cvParam cvRef="MS" accession="MS:1002746"/>
+            <binary>{y_b64}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </chromatogram>
+    </chromatogramList>
+  </run>
+</mzML>"#,
+            n = t.len(),
+            t_b64 = encode_numpress_linear_b64(t, true),
+            y_b64 = encode_numpress_linear_b64(y, true),
+        )
+    };
+
+    let rac_mzml = MzmlRun::parse_bytes(build_uv_mzml("chiral_rac", &rac_t, &rac_y).as_bytes())
+        .expect("racemate UV mzML parses");
+    let samp_mzml =
+        MzmlRun::parse_bytes(build_uv_mzml("chiral_sample_96_2", &s962_t, &s962_y).as_bytes())
+            .expect("sample UV mzML parses");
+
+    let rac_from_mzml = ChiralTrace::from_mzml_uv(&rac_mzml, Some(254.0), 2.0).unwrap();
+    let samp_from_mzml = ChiralTrace::from_mzml_uv(&samp_mzml, Some(254.0), 2.0).unwrap();
+    assert_eq!(rac_from_mzml.source, ChiralTraceSource::MzmlChromatogram);
+
+    let mzml_res = analyze_chiral_ee(&rac_from_mzml, &samp_from_mzml, &cfg)
+        .expect("mzML chiral ee analysis succeeds");
+    assert_eq!(mzml_res.major_enantiomer, 2);
+    assert_eq!(mzml_res.wavelength_nm, Some(254.0));
+    assert!((mzml_res.ee_pct - 92.4).abs() < 0.25, "got {:.3}%", mzml_res.ee_pct);
+    assert_eq!(mzml_res.er_formatted, "96.2 : 3.8");
+    assert!(mzml_res.baseline_resolved);
+    assert!((mzml_res.sample_enantiomer_purity_pct - 100.0).abs() < 1e-6);
+}
+
+#[test]
+fn chiral_edge_cases_optically_pure_partial_resolution_warnings_and_error_handling() {
+    let sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt();
+    let sigma = 0.14_f64;
+
+    // 1. Optically pure (100:0 er, 100.0% ee) sample with ONLY E1 present.
+    let (rac_t, rac_y) = synth_gaussian_trace(
+        0.0,
+        12.0,
+        0.01,
+        2.0,
+        0.0,
+        &[
+            (6.00, 500.0 / (sigma * sqrt_2pi), sigma),
+            (7.50, 500.0 / (sigma * sqrt_2pi), sigma),
+        ],
+    );
+    let (pure_t, pure_y) = synth_gaussian_trace(
+        0.0,
+        12.0,
+        0.01,
+        2.0,
+        0.0,
+        &[(6.01, 1000.0 / (sigma * sqrt_2pi), sigma)],
+    );
+    let rac = ChiralTrace::from_points("rac", rac_t, rac_y, Some(254.0));
+    let pure = ChiralTrace::from_points("pure_e1", pure_t, pure_y, Some(254.0));
+    let pure_res = analyze_chiral_ee(&rac, &pure, &ChiralAnalysisConfig::default())
+        .expect("optically pure single-enantiomer sample succeeds");
+    assert!((pure_res.ee_pct - 100.0).abs() < 1e-9);
+    assert_eq!(pure_res.er_formatted, "100.0 : 0.0");
+    assert_eq!(pure_res.enantiomer_2.sample_rt_min, None);
+    assert_eq!(pure_res.enantiomer_2.sample_area, 0.0);
+    assert!(pure_res.usp_resolution_sample.is_none());
+    assert!(pure_res.usp_resolution.is_some()); // falls back to validated racemate Rs
+    assert!(pure_res.baseline_resolved);
+
+    // 2. Partially resolved doublet (valley-split, USP Rs ≈ 1.15 < 1.5) triggers resolution warning
+    //    while still accurately integrating vertical-drop peak areas!
+    let (close_t, close_y) = synth_gaussian_trace(
+        0.0,
+        10.0,
+        0.01,
+        3.0,
+        0.2,
+        &[
+            (5.00, 500.0 / (0.16 * sqrt_2pi), 0.16),
+            (5.75, 500.0 / (0.16 * sqrt_2pi), 0.16), // dt = 0.75, 2*fwhm = 0.754 -> Rs ≈ 1.17
+        ],
+    );
+    let (close_s_t, close_s_y) = synth_gaussian_trace(
+        0.0,
+        10.0,
+        0.01,
+        3.0,
+        0.2,
+        &[
+            (5.00, 800.0 / (0.16 * sqrt_2pi), 0.16),
+            (5.75, 200.0 / (0.16 * sqrt_2pi), 0.16), // 80:20 er = 60% ee
+        ],
+    );
+    let close_rac = ChiralTrace::from_points("close_rac", close_t, close_y, Some(220.0));
+    let close_samp = ChiralTrace::from_points("close_80_20", close_s_t, close_s_y, Some(220.0));
+    let close_peaks = close_rac.chromatogram.integrate_peaks(&PeakIntegrationConfig::default());
+    assert_eq!(close_peaks.len(), 2);
+    assert!(close_peaks[0].is_valley_split && close_peaks[1].is_valley_split);
+
+    let close_res = analyze_chiral_ee(&close_rac, &close_samp, &ChiralAnalysisConfig::default())
+        .expect("partially resolved doublet analyzes");
+    assert!((close_res.ee_pct - 60.0).abs() < 2.0, "got {:.2}%", close_res.ee_pct);
+    assert!(!close_res.baseline_resolved);
+    assert!(close_res.warnings.iter().any(|w| w.contains("USP chromatographic resolution")));
+
+    // 3. Skewed racemate (65:35) triggers racemate QC warning.
+    let (skew_t, skew_y) = synth_gaussian_trace(
+        0.0,
+        12.0,
+        0.01,
+        0.0,
+        0.0,
+        &[
+            (6.00, 650.0 / (sigma * sqrt_2pi), sigma),
+            (7.50, 350.0 / (sigma * sqrt_2pi), sigma),
+        ],
+    );
+    let skew_rac = ChiralTrace::from_points("skewed_rac", skew_t, skew_y, None);
+    let skew_res = analyze_chiral_ee(&skew_rac, &pure, &ChiralAnalysisConfig::default()).unwrap();
+    assert!(skew_res.warnings.iter().any(|w| w.contains("deviates from 50:50")));
+
+    // 4. Unmatched RT shift (sample peak at 10.5 min vs racemate 6.0/7.5) returns Err.
+    let (far_t, far_y) = synth_gaussian_trace(
+        0.0,
+        12.0,
+        0.01,
+        0.0,
+        0.0,
+        &[(10.50, 500.0 / (sigma * sqrt_2pi), sigma)],
+    );
+    let far = ChiralTrace::from_points("wrong_compound", far_t, far_y, None);
+    assert!(analyze_chiral_ee(&rac, &far, &ChiralAnalysisConfig::default()).is_err());
+
+    // 5. USP resolution helper & malformed CSV error handling.
+    assert!((usp_resolution_fwhm(6.0, 0.3, 7.5, 0.3).unwrap() - 2.95).abs() < 1e-12);
+    assert!(usp_resolution_fwhm(7.5, 0.3, 6.0, 0.3).is_none());
+    assert!(usp_resolution_fwhm(6.0, 0.0, 7.5, 0.3).is_none());
+    assert!(usp_resolution_fwhm(f64::NAN, 0.3, 7.5, 0.3).is_none());
+
+    assert!(ChiralTrace::parse_csv_str("empty", "rt_min,intensity\n\n").is_err());
+    assert!(ChiralTrace::parse_csv_str("nan", "rt_min,intensity\n1.0,NaN\n").is_err());
+    assert!(ChiralTrace::parse_csv_str("bad_row", "1.0,10.0\n2.0,not_a_num\n").is_err());
 }

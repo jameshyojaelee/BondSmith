@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { RuntimeCapabilities } from "../ipc/client";
 import { formatChemTypography } from "./MarkdownChem";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
@@ -82,6 +83,7 @@ export interface BatchNmrModalProps {
   readonly studyCompounds?: readonly BatchStudyCompoundOption[];
   readonly initialRootFolder?: string;
   readonly initialSamples?: readonly BatchNmrSampleGroup[];
+  readonly capabilities?: RuntimeCapabilities;
   readonly onPickFolder?: () => Promise<string | null>;
   readonly onScanFolder?: (folderPath: string) => Promise<readonly BatchNmrSampleGroup[]>;
   readonly onImportBatch?: (
@@ -782,10 +784,12 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
   studyCompounds = [],
   initialRootFolder = "",
   initialSamples,
+  capabilities,
   onPickFolder,
   onScanFolder,
   onImportBatch,
 }) => {
+  const nativeFsAvailable = capabilities ? capabilities.nativeFs : true;
   const titleId = useId();
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -895,7 +899,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
 
   const handleChooseFolder = useCallback(async () => {
     if (picking || scanning || processing) return;
-    if (onPickFolder) {
+    if (onPickFolder && nativeFsAvailable) {
       setPicking(true);
       try {
         const picked = await onPickFolder();
@@ -920,7 +924,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
       return;
     }
     folderInputRef.current?.click();
-  }, [picking, scanning, processing, onPickFolder, loadFolderPath]);
+  }, [picking, scanning, processing, onPickFolder, nativeFsAvailable, loadFolderPath]);
 
   const handleFileInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1041,7 +1045,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
     };
 
     try {
-      if (onImportBatch) {
+      if (onImportBatch && nativeFsAvailable) {
         const res = await onImportBatch(req, (pct, stage, sampleId) => {
           if (!mountedRef.current) return;
           setProgressPct(Math.max(0, Math.min(100, Math.round(pct))));
@@ -1223,8 +1227,19 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
                 className="secondary-btn"
                 disabled={isBusy}
                 onClick={() => void handleChooseFolder()}
+                title={
+                  nativeFsAvailable
+                    ? "Select a local NMR acquisition root directory"
+                    : "Upload an acquisition folder from your browser (pure-Rust WASM batch grouping)"
+                }
               >
-                {rootFolder ? "Change Folder..." : "Choose Folder..."}
+                {rootFolder
+                  ? nativeFsAvailable
+                    ? "Change Folder..."
+                    : "Change Upload..."
+                  : nativeFsAvailable
+                    ? "Choose Folder..."
+                    : "Upload Folder..."}
               </button>
             </div>
           </div>

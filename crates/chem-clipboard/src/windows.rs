@@ -1,6 +1,10 @@
 //! Windows native Win32 clipboard engine with delayed rendering (`WM_RENDERFORMAT` /
-//! `WM_RENDERALLFORMATS` on a hidden `HWND_MESSAGE` owner window): native scene JSON,
+//! `WM_RENDERALLFORMATS` on a hidden `HWND_MESSAGE` owner window): native scene JSON, passive
+//! binary `CDX` (`WIN_FORMAT_CDX`), passive `CDXML` (`WIN_FORMAT_CDXML`, `WIN_FORMAT_CDXML_ALT`),
 //! `CF_ENHMETAFILE`, SVG, PNG, and `CF_DIB`, offered in [`CopyProfile`] order.
+//!
+//! Strictly uses passive Win32 clipboard formats via `RegisterClipboardFormatW`; never creates or
+//! registers Windows COM/OLE2 `IOleObject` formats.
 
 #![allow(unsafe_code)]
 
@@ -30,21 +34,28 @@ use crate::emf::{
     WindowsVectorFormat, encode_dib_from_png, ensure_scene_comment, png_supports_dib,
     windows_vector_format_order,
 };
-use crate::emf_comment::extract_scene_from_emf_bytes;
 use crate::types::{
-    ClipboardError, ClipboardPayload, ClipboardReadResult, CopyProfile, WIN_FORMAT_PNG,
+    ClipboardError, ClipboardPlatform, ClipboardReadResult, ClipboardWritePayload, CopyProfile,
+    MIME_MOL, MIME_SDF, SmartPasteContent, WIN_FORMAT_CDX, WIN_FORMAT_CDXML,
+    WIN_FORMAT_CDXML_ALT, WIN_FORMAT_EMF_LABEL, WIN_FORMAT_MOL, WIN_FORMAT_PNG,
     WIN_FORMAT_SCENE, WIN_FORMAT_SVG, clear_win32_delayed_state_if_stale,
-    png_has_bondsmith_metadata, svg_has_bondsmith_metadata,
+    legacy_read_result_with_cdx_fallback, resolve_smart_paste_with,
 };
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_ENHMETAFILE: u32 = 14;
 
-/// Session-wide identifiers of the registered (non-predefined) formats.
+/// Session-wide identifiers of the registered (non-predefined) passive clipboard formats.
 #[derive(Clone, Copy, Debug)]
 struct RegisteredFormats {
     scene: u32,
+    cdx: u32,
+    cdxml: u32,
+    cdxml_alt: u32,
+    mol: u32,
+    mol_mime: u32,
+    sdf_mime: u32,
     svg: u32,
     png: u32,
 }
@@ -53,6 +64,12 @@ impl RegisteredFormats {
     fn register() -> Result<Self, ClipboardError> {
         Ok(Self {
             scene: register_format(WIN_FORMAT_SCENE)?,
+            cdx: register_format(WIN_FORMAT_CDX)?,
+            cdxml: register_format(WIN_FORMAT_CDXML)?,
+            cdxml_alt: register_format(WIN_FORMAT_CDXML_ALT)?,
+            mol: register_format(WIN_FORMAT_MOL)?,
+            mol_mime: register_format(MIME_MOL)?,
+            sdf_mime: register_format(MIME_SDF)?,
             svg: register_format(WIN_FORMAT_SVG)?,
             png: register_format(WIN_FORMAT_PNG)?,
         })
@@ -61,6 +78,9 @@ impl RegisteredFormats {
     fn id(self, format: WindowsVectorFormat) -> u32 {
         match format {
             WindowsVectorFormat::Scene => self.scene,
+            WindowsVectorFormat::Cdx => self.cdx,
+            WindowsVectorFormat::Cdxml => self.cdxml,
+            WindowsVectorFormat::CdxmlAlt => self.cdxml_alt,
             WindowsVectorFormat::EnhMetafile => CF_ENHMETAFILE,
             WindowsVectorFormat::Svg => self.svg,
             WindowsVectorFormat::Png => self.png,
@@ -71,7 +91,7 @@ impl RegisteredFormats {
 
 /// The vector copy currently promised to the clipboard.
 struct DelayedState {
-    payload: Arc<ClipboardPayload>,
+    payload: Arc<ClipboardWritePayload>,
     formats: RegisteredFormats,
     offered: Vec<WindowsVectorFormat>,
     /// Snapshot of `GetClipboardSequenceNumber()` captured right after `SetClipboardData` so
@@ -109,10 +129,12 @@ fn set_delayed_state(state: Option<DelayedState>) -> Result<(), ClipboardError> 
 }
 
 /// Formats this payload can actually deliver, in profile order.
-fn offered_formats(payload: &ClipboardPayload, profile: CopyProfile) -> Vec<WindowsVectorFormat> {
+fn offered_formats(payload: &ClipboardWritePayload, profile: CopyProfile) -> Vec<WindowsVectorFormat> {
     windows_vector_format_order(profile)
         .into_iter()
         .filter(|format| match format {
+            WindowsVectorFormat::Cdx => payload.cdx_bytes.is_some(),
+            WindowsVectorFormat::Cdxml | WindowsVectorFormat::CdxmlAlt => payload.cdxml.is_some(),
             WindowsVectorFormat::EnhMetafile => payload.emf_plus_dual.is_some(),
             WindowsVectorFormat::Dib => png_supports_dib(&payload.png_600dpi),
             WindowsVectorFormat::Scene | WindowsVectorFormat::Svg | WindowsVectorFormat::Png => {
@@ -225,6 +247,14 @@ fn render_format(state: &DelayedState, format: WindowsVectorFormat) -> Result<()
     let payload = &state.payload;
     match format {
         WindowsVectorFormat::Scene => set_global_data(id, &payload.scene_json),
+        WindowsVectorFormat::Cdx => match &payload.cdx_bytes {
+            Some(cdx) => set_global_data(id, cdx),
+            None => Ok(()),
+        },
+        WindowsVectorFormat::Cdxml | WindowsVectorFormat::CdxmlAlt => match &payload.cdxml {
+            Some(xml) => set_global_data(id, xml.as_bytes()),
+            None => Ok(()),
+        },
         WindowsVectorFormat::Svg => set_global_data(id, &payload.svg),
         WindowsVectorFormat::Png => set_global_data(id, &payload.png_600dpi),
         WindowsVectorFormat::Dib => set_global_data(id, &encode_dib_from_png(&payload.png_600dpi)?),
@@ -386,11 +416,16 @@ pub fn flush_delayed_formats() {
 }
 
 /// Copies a multi-representation vector payload using Win32 delayed rendering (`WM_RENDERFORMAT`),
-/// offering formats in `profile` order. Strictly omits `CF_UNICODETEXT` on vector copy.
+/// offering passive formats in `profile` order. Strictly omits `CF_UNICODETEXT` and Windows
+/// COM/OLE2 `IOleObject` formats on vector copy.
 ///
-/// `CF_ENHMETAFILE` is offered only when the payload carries EMF bytes, and `CF_DIB` only when its
-/// PNG is one [`encode_dib_from_png`] can convert.
-pub fn copy_vector(payload: ClipboardPayload, profile: CopyProfile) -> Result<(), ClipboardError> {
+/// Binary `CDX` (`WIN_FORMAT_CDX`), `CDXML` (`WIN_FORMAT_CDXML` / `WIN_FORMAT_CDXML_ALT`),
+/// `CF_ENHMETAFILE`, and `CF_DIB` are offered when the corresponding bytes are present/convertible.
+pub fn copy_vector(
+    payload: impl Into<ClipboardWritePayload>,
+    profile: CopyProfile,
+) -> Result<(), ClipboardError> {
+    let payload = payload.into();
     payload.validate()?;
 
     let _op_guard = clipboard_op_lock();
@@ -502,61 +537,63 @@ fn trim_trailing_nuls(mut text: Vec<u8>) -> Vec<u8> {
     text
 }
 
+fn decode_utf16le_to_utf8_bytes(raw_utf16: Vec<u8>) -> Vec<u8> {
+    let units: Vec<u16> = raw_utf16
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units).into_bytes()
+}
+
+fn fetch_windows_format(
+    open: &OpenedClipboard,
+    formats: RegisteredFormats,
+    format_name: &str,
+) -> Option<Vec<u8>> {
+    match format_name {
+        WIN_FORMAT_SCENE => read_global_format(open, formats.scene).map(trim_trailing_nuls),
+        WIN_FORMAT_CDX => read_global_format(open, formats.cdx),
+        WIN_FORMAT_CDXML => read_global_format(open, formats.cdxml).map(trim_trailing_nuls),
+        WIN_FORMAT_CDXML_ALT => read_global_format(open, formats.cdxml_alt).map(trim_trailing_nuls),
+        WIN_FORMAT_MOL => read_global_format(open, formats.mol),
+        MIME_MOL => read_global_format(open, formats.mol_mime).map(trim_trailing_nuls),
+        MIME_SDF => read_global_format(open, formats.sdf_mime).map(trim_trailing_nuls),
+        WIN_FORMAT_EMF_LABEL => read_metafile_format(open),
+        WIN_FORMAT_SVG => read_global_format(open, formats.svg).map(trim_trailing_nuls),
+        WIN_FORMAT_PNG => read_global_format(open, formats.png),
+        "CF_UNICODETEXT" => read_global_format(open, CF_UNICODETEXT).map(decode_utf16le_to_utf8_bytes),
+        _ => None,
+    }
+}
+
+/// Reads the highest-fidelity chemical or graphic representation from the Windows clipboard
+/// (`Ctrl+V`), including passive binary `CDX`, `CDXML`, `MOL/SDF`, and EMF `BFHS` `SceneIR` with
+/// exact physical bounding-box dimensions.
+pub fn read_smart_paste_content() -> Result<SmartPasteContent, ClipboardError> {
+    let _op_guard = clipboard_op_lock();
+    let formats = RegisteredFormats::register()?;
+    let open = OpenedClipboard::open(ptr::null_mut())?;
+    Ok(resolve_smart_paste_with(ClipboardPlatform::Windows, |name| {
+        fetch_windows_format(&open, formats, name)
+    }))
+}
+
 /// Reads the highest-fidelity representation available on the Windows clipboard (`Ctrl+V`).
 pub fn read_smart_paste() -> Result<ClipboardReadResult, ClipboardError> {
     let _op_guard = clipboard_op_lock();
     let formats = RegisteredFormats::register()?;
     let open = OpenedClipboard::open(ptr::null_mut())?;
-
-    if let Some(bytes) = read_global_format(&open, formats.scene) {
-        let trimmed = trim_trailing_nuls(bytes);
-        if !trimmed.is_empty() {
-            return Ok(ClipboardReadResult::SceneJson(trimmed));
-        }
-    }
-    if let Some(emf_bytes) = read_metafile_format(&open)
-        && let Some(scene) = extract_scene_from_emf_bytes(&emf_bytes)
-        && !scene.is_empty()
-    {
-        return Ok(ClipboardReadResult::SceneJson(scene));
-    }
-
-    // Track the highest-priority unannotated graphic only as a fallback when no BondSmith
-    // metadata and no usable plain text (SMILES / MOL / CDXML) exist on the clipboard.
-    let mut fallback_graphic: Option<ClipboardReadResult> = None;
-
-    if let Some(bytes) = read_global_format(&open, formats.svg) {
-        let trimmed = trim_trailing_nuls(bytes);
-        if svg_has_bondsmith_metadata(&trimmed) {
-            return Ok(ClipboardReadResult::Svg(trimmed));
-        }
-        if !trimmed.is_empty() {
-            fallback_graphic.get_or_insert(ClipboardReadResult::Svg(trimmed));
-        }
-    }
-    if let Some(bytes) = read_global_format(&open, formats.png) {
-        if png_has_bondsmith_metadata(&bytes) {
-            return Ok(ClipboardReadResult::Png(bytes));
-        }
-        if !bytes.is_empty() {
-            fallback_graphic.get_or_insert(ClipboardReadResult::Png(bytes));
-        }
-    }
-    if let Some(raw_utf16) = read_global_format(&open, CF_UNICODETEXT) {
-        let units: Vec<u16> = raw_utf16
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .take_while(|&u| u != 0)
-            .collect();
-        let text = String::from_utf16_lossy(&units);
-        if !text.trim().is_empty() {
-            return Ok(ClipboardReadResult::PlainText(text));
-        }
-    }
-
-    Ok(fallback_graphic.unwrap_or(ClipboardReadResult::Empty))
+    let content = resolve_smart_paste_with(ClipboardPlatform::Windows, |name| {
+        fetch_windows_format(&open, formats, name)
+    });
+    Ok(legacy_read_result_with_cdx_fallback(
+        ClipboardPlatform::Windows,
+        content,
+        |name| fetch_windows_format(&open, formats, name),
+    ))
 }
 
 #[cfg(test)]
@@ -567,19 +604,21 @@ mod tests {
     use super::*;
     use crate::emf::{EmfFill, EmfStroke, EmfVectorDoc, encode_emf_vector_document};
 
-    fn payload(png: &[u8], emf_plus_dual: Option<Vec<u8>>) -> ClipboardPayload {
-        ClipboardPayload {
+    fn payload(png: &[u8], emf_plus_dual: Option<Vec<u8>>) -> ClipboardWritePayload {
+        ClipboardWritePayload {
             scene_json: br#"{"schema_version":1}"#.to_vec(),
             pdf_1_4: b"%PDF-1.4\n%%EOF\n".to_vec(),
             svg: b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec(),
             png_600dpi: png.to_vec(),
             emf_plus_dual,
+            cdx_bytes: None,
+            cdxml: None,
         }
     }
 
     #[test]
     fn only_deliverable_formats_are_offered_in_profile_order() {
-        use WindowsVectorFormat::{Dib, EnhMetafile, Png, Scene, Svg};
+        use WindowsVectorFormat::{Cdx, Cdxml, CdxmlAlt, Dib, EnhMetafile, Png, Scene, Svg};
         let rgba_1x1 =
             b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
         let full = payload(rgba_1x1, Some(vec![0]));
@@ -590,6 +629,17 @@ mod tests {
         assert_eq!(
             offered_formats(&full, CopyProfile::MsOfficeSvgFirst),
             [Scene, Svg, EnhMetafile, Png, Dib]
+        );
+        let with_chem = full
+            .with_cdx(vec![0])
+            .with_cdxml("<CDXML><page/></CDXML>".to_owned());
+        assert_eq!(
+            offered_formats(&with_chem, CopyProfile::UniversalMac),
+            [Scene, Cdx, Cdxml, CdxmlAlt, EnhMetafile, Svg, Png, Dib]
+        );
+        assert_eq!(
+            offered_formats(&with_chem, CopyProfile::MsOfficeSvgFirst),
+            [Scene, Cdx, Cdxml, CdxmlAlt, Svg, EnhMetafile, Png, Dib]
         );
         let bare = payload(b"\x89PNG\r\n\x1a\n", None);
         assert_eq!(
@@ -608,13 +658,20 @@ mod tests {
     fn destroy_clipboard_owner_sequence_guard_preserves_current_delayed_state() {
         let owner: isize = 0x1001;
         let foreign: isize = 0x2002;
+        let test_formats = RegisteredFormats {
+            scene: 50001,
+            cdx: 50002,
+            cdxml: 50003,
+            cdxml_alt: 50004,
+            mol: 50005,
+            mol_mime: 50006,
+            sdf_mime: 50007,
+            svg: 50008,
+            png: 50009,
+        };
         let slot = Mutex::new(Some(DelayedState {
             payload: Arc::new(payload(b"\x89PNG\r\n\x1a\n", None)),
-            formats: RegisteredFormats {
-                scene: 50001,
-                svg: 50002,
-                png: 50003,
-            },
+            formats: test_formats,
             offered: vec![WindowsVectorFormat::Scene],
             sequence_number: 77,
         }));
@@ -640,11 +697,7 @@ mod tests {
         // Foreign clipboard owner clears state even if sequence matches.
         *slot.lock().unwrap() = Some(DelayedState {
             payload: Arc::new(payload(b"\x89PNG\r\n\x1a\n", None)),
-            formats: RegisteredFormats {
-                scene: 50001,
-                svg: 50002,
-                png: 50003,
-            },
+            formats: test_formats,
             offered: vec![WindowsVectorFormat::Scene],
             sequence_number: 79,
         });

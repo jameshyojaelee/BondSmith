@@ -23,7 +23,7 @@ use crate::bruker::{
     find_dir_case_insensitive, find_file_case_insensitive, path_is_dir, read_file_bounded,
 };
 use crate::error::SpectraIoError;
-use crate::jcamp::ParamSet;
+use crate::jcamp::{ParamSet, ParamValue};
 
 /// Maximum Bruker 2D binary file size (`ser`, `2rr`, `2ri`, `2ir`, `2ii`) accepted (`256 MiB`).
 pub const MAX_BRUKER_2D_BYTES: usize = 256 * 1024 * 1024;
@@ -243,6 +243,21 @@ pub struct IndirectAcquisitionParams {
     pub dtypa: Option<SampleType>,
     /// `PULPROG`.
     pub pulprog: String,
+    /// `FnTYPE` indirect sampling mode (`0` = traditional uniform, `2` = Non-Uniform Sampling).
+    #[serde(default)]
+    pub fn_type: Option<i32>,
+    /// Validated 0-indexed `t1` sampling schedule from `nuslist`, when present.
+    #[serde(default)]
+    pub nus_schedule: Option<Vec<usize>>,
+    /// `NusAMOUNT` sampling density in percent `(0.0, 100.0]`, when declared.
+    #[serde(default)]
+    pub nus_amount_pct: Option<f64>,
+    /// Initial `t1` dwell increment `IN[0]` in seconds, when declared.
+    #[serde(default)]
+    pub in0_s: Option<f64>,
+    /// `true` when initial `t1(0)` delay `D[0]` corresponds to half-dwell sampling (`(-90°, +180°)` F1 phase).
+    #[serde(default)]
+    pub initial_delay_half_dwell: bool,
 }
 
 impl IndirectAcquisitionParams {
@@ -303,6 +318,13 @@ impl IndirectAcquisitionParams {
         {
             return Err(SpectraIoError::missing(FILE, "BF1"));
         }
+        let fn_type = parse_fn_type(p, FILE)?;
+        let is_nus_fn = fn_type == Some(2);
+        let nus_amount_pct = parse_nus_amount(p, FILE, is_nus_fn)?;
+        let in0_s = parse_first_nonneg_seconds(p, FILE, "IN", "IN0")?;
+        let d0_s = parse_first_nonneg_seconds(p, FILE, "D", "D0")?;
+        let initial_delay_half_dwell = detect_half_dwell_initial_delay(in0_s, d0_s, sw_hz);
+
         Ok(Self {
             td,
             sw_ppm,
@@ -317,6 +339,11 @@ impl IndirectAcquisitionParams {
                 .get_i64("DTYPA")
                 .and_then(|c| SampleType::from_code(c).ok()),
             pulprog: p.get_str("PULPROG").unwrap_or("").to_string(),
+            fn_type,
+            nus_schedule: None,
+            nus_amount_pct,
+            in0_s,
+            initial_delay_half_dwell,
         })
     }
 
@@ -325,6 +352,12 @@ impl IndirectAcquisitionParams {
     #[must_use]
     pub fn carrier_ppm(&self) -> f64 {
         ((self.sfo1 - self.bf1) * 1e6) / self.bf1
+    }
+
+    /// `true` when Non-Uniform Sampling is active (`FnTYPE == 2` or a `nuslist` schedule is loaded).
+    #[must_use]
+    pub fn is_nus(&self) -> bool {
+        self.fn_type == Some(2) || self.nus_schedule.is_some()
     }
 }
 
@@ -436,6 +469,21 @@ pub struct Bruker2D {
     pub procno: Option<u32>,
     /// Non-fatal problems worth showing to the user (partial acquisition, unreadable `pdata`).
     pub warnings: Vec<String>,
+    /// Resolved `FnTYPE` sampling mode (`2` = Non-Uniform Sampling).
+    #[serde(default)]
+    pub fn_type: Option<i32>,
+    /// Validated 0-indexed `t1` sampling schedule from `nuslist`, when present.
+    #[serde(default)]
+    pub nus_schedule: Option<Vec<usize>>,
+    /// `NusAMOUNT` sampling density in percent `(0.0, 100.0]`, when declared.
+    #[serde(default)]
+    pub nus_amount_pct: Option<f64>,
+    /// Initial `t1` dwell increment `IN[0]` in seconds, when declared.
+    #[serde(default)]
+    pub in0_s: Option<f64>,
+    /// `true` when initial `t1(0)` delay `D[0]` corresponds to half-dwell sampling (`(-90°, +180°)` F1 phase).
+    #[serde(default)]
+    pub initial_delay_half_dwell: bool,
 }
 
 impl Bruker2D {
@@ -469,7 +517,37 @@ impl Bruker2D {
             return Err(SpectraIoError::missing("acqus", "BF1"));
         }
         let acqu2s_raw = read_params(&dir, "acqu2s")?;
-        let acqu2s = IndirectAcquisitionParams::from_params(&acqu2s_raw)?;
+        let mut acqu2s = IndirectAcquisitionParams::from_params(&acqu2s_raw)?;
+
+        // Merge `$FnTYPE`, `$NusAMOUNT`, `$IN[0]`, and `$D[0]` across `acqu2s` and `acqus`
+        // (TopSpin frequently stores `FnTYPE`, `IN`, and `D` in `acqus`).
+        let acqus_fn_type = parse_fn_type(&acqus_raw, "acqus")?;
+        let merged_fn_type = if acqu2s.fn_type == Some(2) || acqus_fn_type == Some(2) {
+            Some(2)
+        } else {
+            acqu2s
+                .fn_type
+                .filter(|&v| v != 0)
+                .or(acqus_fn_type)
+                .or(acqu2s.fn_type)
+        };
+        let is_nus_fn = merged_fn_type == Some(2);
+        let acqu2s_nus_amt = parse_nus_amount(&acqu2s_raw, "acqu2s", is_nus_fn)?;
+        let acqus_nus_amt = parse_nus_amount(&acqus_raw, "acqus", is_nus_fn)?;
+        let merged_nus_amount_pct = acqu2s_nus_amt.or(acqus_nus_amt);
+
+        let acqus_in0 = parse_first_nonneg_seconds(&acqus_raw, "acqus", "IN", "IN0")?;
+        let merged_in0_s = acqu2s.in0_s.or(acqus_in0);
+        let acqu2s_d0 = parse_first_nonneg_seconds(&acqu2s_raw, "acqu2s", "D", "D0")?;
+        let acqus_d0 = parse_first_nonneg_seconds(&acqus_raw, "acqus", "D", "D0")?;
+        let merged_d0_s = acqu2s_d0.or(acqus_d0);
+        let merged_half_dwell =
+            detect_half_dwell_initial_delay(merged_in0_s, merged_d0_s, acqu2s.sw_hz);
+
+        acqu2s.fn_type = merged_fn_type;
+        acqu2s.nus_amount_pct = merged_nus_amount_pct;
+        acqu2s.in0_s = merged_in0_s;
+        acqu2s.initial_delay_half_dwell = merged_half_dwell;
 
         let mut warnings = Vec::new();
         let (pdata, pdata_error) = match Pdata2D::load(&dir, procno, &mut warnings) {
@@ -488,8 +566,66 @@ impl Bruker2D {
             (stored, _) => stored,
         };
 
+        let nuslist_path = find_file_case_insensitive(&dir, "nuslist");
+        let nus_schedule = if is_nus_fn || nuslist_path.is_some() {
+            if let Some(ref path) = nuslist_path {
+                let bytes = read_file_bounded(path, MAX_BRUKER_PARAM_BYTES)?;
+                let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+                let rows_per_inc = if fn_mode.uses_row_pairs() { 2 } else { 1 };
+                let td_increments = acqu2s.td / rows_per_inc;
+                if td_increments == 0 {
+                    return Err(SpectraIoError::missing(
+                        "acqu2s",
+                        "TD (insufficient rows for quadrature pair)",
+                    ));
+                }
+                let sched = parse_nuslist(&text, None)?;
+                if sched.len() > td_increments {
+                    return Err(SpectraIoError::missing(
+                        "nuslist",
+                        &format!(
+                            "schedule length ({}) exceeds acqu2s TD increments ({td_increments})",
+                            sched.len()
+                        ),
+                    ));
+                }
+                if sched.len() < td_increments
+                    && sched.last().copied().unwrap_or(0) >= td_increments
+                {
+                    return Err(SpectraIoError::missing(
+                        "nuslist",
+                        &format!(
+                            "t1 index ({}) exceeds acqu2s TD grid ({td_increments})",
+                            sched.last().copied().unwrap_or(0)
+                        ),
+                    ));
+                }
+                Some(sched)
+            } else {
+                warnings.push(
+                    "NUS acquisition (FnTYPE = 2) has no nuslist file; raw ser cannot be reconstructed without the sampling schedule"
+                        .to_string(),
+                );
+                None
+            }
+        } else {
+            None
+        };
+        acqu2s.nus_schedule.clone_from(&nus_schedule);
+
+        let expected_ser_rows = match nus_schedule.as_ref() {
+            Some(sched) => {
+                let rows_per_inc = if fn_mode.uses_row_pairs() { 2 } else { 1 };
+                sched
+                    .len()
+                    .saturating_mul(rows_per_inc)
+                    .min(acqu2s.td)
+            }
+            None => acqu2s.td,
+        };
+
         let ser = match find_file_case_insensitive(&dir, "ser") {
-            Some(path) => read_ser(&path, &acqus, acqu2s.td, fn_mode, &mut warnings)?,
+            Some(path) => read_ser(&path, &acqus, expected_ser_rows, fn_mode, &mut warnings)?,
             None => None,
         };
 
@@ -563,7 +699,18 @@ impl Bruker2D {
             proc2s,
             procno,
             warnings,
+            fn_type: merged_fn_type,
+            nus_schedule,
+            nus_amount_pct: merged_nus_amount_pct,
+            in0_s: merged_in0_s,
+            initial_delay_half_dwell: merged_half_dwell,
         })
+    }
+
+    /// `true` when Non-Uniform Sampling is active (`FnTYPE == 2` or a `nuslist` schedule is loaded).
+    #[must_use]
+    pub fn is_nus(&self) -> bool {
+        self.fn_type == Some(2) || self.nus_schedule.is_some()
     }
 
     /// Multiplier that puts `ser` samples on an absolute scale: `2^NC` for integer data
@@ -746,6 +893,192 @@ fn validate_optional_finite(
         return Err(SpectraIoError::missing(file, key));
     }
     Ok(())
+}
+
+/// Parse `nuslist` text containing whitespace/newline-separated 0-indexed integer `t1` increments.
+///
+/// Validates that the schedule is non-empty, contains only valid non-negative integers within
+/// `[0, MAX_DIM_POINTS)` (and `< max_increment_exclusive` when specified), and is strictly
+/// monotonically increasing (unique, sorted indices).
+///
+/// # Errors
+/// Returns [`SpectraIoError::MissingParameter`] (`file = "nuslist"`) on empty, non-integer,
+/// out-of-range, non-monotonic, or duplicate indices.
+pub fn parse_nuslist(
+    text: &str,
+    max_increment_exclusive: Option<usize>,
+) -> Result<Vec<usize>, SpectraIoError> {
+    let cap = max_increment_exclusive
+        .map_or(MAX_DIM_POINTS, |m| m.min(MAX_DIM_POINTS));
+    let mut schedule = Vec::new();
+    for raw_line in text.lines() {
+        let line = match raw_line.find('#') {
+            Some(idx) => &raw_line[..idx],
+            None => raw_line,
+        };
+        let line = match line.find("$$") {
+            Some(idx) => &line[..idx],
+            None => line,
+        };
+        for tok in line.split_whitespace() {
+            if !tok.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(SpectraIoError::missing(
+                    "nuslist",
+                    &format!("invalid t1 index {tok:?}"),
+                ));
+            }
+            let idx = tok.parse::<usize>().map_err(|_| {
+                SpectraIoError::missing("nuslist", &format!("t1 index overflow {tok:?}"))
+            })?;
+            if idx >= cap {
+                return Err(SpectraIoError::missing(
+                    "nuslist",
+                    &format!("t1 index {idx} out of bounds (max {cap})"),
+                ));
+            }
+            if let Some(&prev) = schedule.last()
+                && idx <= prev
+            {
+                return Err(SpectraIoError::missing(
+                    "nuslist",
+                    &format!(
+                        "non-monotonic or duplicate t1 index {idx} after {prev}"
+                    ),
+                ));
+            }
+            if schedule.len() >= MAX_DIM_POINTS {
+                return Err(SpectraIoError::missing(
+                    "nuslist",
+                    "schedule exceeds MAX_DIM_POINTS",
+                ));
+            }
+            schedule.push(idx);
+        }
+    }
+    if schedule.is_empty() {
+        return Err(SpectraIoError::missing("nuslist", "empty schedule"));
+    }
+    Ok(schedule)
+}
+
+fn parse_fn_type(p: &ParamSet, file: &'static str) -> Result<Option<i32>, SpectraIoError> {
+    if p.get("FnTYPE").is_none() {
+        return Ok(None);
+    }
+    let code = p
+        .get_i64("FnTYPE")
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|&v| v >= 0)
+        .ok_or_else(|| SpectraIoError::missing(file, "FnTYPE"))?;
+    Ok(Some(code))
+}
+
+fn parse_nus_amount(
+    p: &ParamSet,
+    file: &'static str,
+    require_positive_if_set: bool,
+) -> Result<Option<f64>, SpectraIoError> {
+    let key = if p.get("NusAMOUNT").is_some() {
+        "NusAMOUNT"
+    } else if p.get("NUSAMOUNT").is_some() {
+        "NUSAMOUNT"
+    } else {
+        return Ok(None);
+    };
+    let val = p
+        .get_f64(key)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| SpectraIoError::missing(file, key))?;
+    if val > 100.0 {
+        return Err(SpectraIoError::missing(file, key));
+    }
+    if val <= 0.0 {
+        if require_positive_if_set {
+            return Err(SpectraIoError::missing(file, key));
+        }
+        return Ok(None);
+    }
+    Ok(Some(val))
+}
+
+fn parse_first_nonneg_seconds(
+    p: &ParamSet,
+    file: &'static str,
+    array_key: &str,
+    scalar_fallback_key: &str,
+) -> Result<Option<f64>, SpectraIoError> {
+    if let Some(val) = p.get(array_key) {
+        return match val {
+            ParamValue::Array(items) => {
+                if items.is_empty() {
+                    return Err(SpectraIoError::missing(file, array_key));
+                }
+                let mut first = None;
+                for (i, item) in items.iter().enumerate() {
+                    let parsed = item
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| SpectraIoError::missing(file, array_key))?;
+                    if i == 0 {
+                        if parsed < 0.0 {
+                            return Err(SpectraIoError::missing(file, array_key));
+                        }
+                        first = Some(parsed);
+                    }
+                }
+                Ok(first)
+            }
+            ParamValue::Scalar(s) => {
+                let parsed = s
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|&v| v.is_finite() && v >= 0.0)
+                    .ok_or_else(|| SpectraIoError::missing(file, array_key))?;
+                Ok(Some(parsed))
+            }
+        };
+    }
+    if p.get(scalar_fallback_key).is_some() {
+        let parsed = p
+            .get_f64(scalar_fallback_key)
+            .filter(|&v| v.is_finite() && v >= 0.0)
+            .ok_or_else(|| SpectraIoError::missing(file, scalar_fallback_key))?;
+        return Ok(Some(parsed));
+    }
+    Ok(None)
+}
+
+/// Detect whether the initial indirect evolution delay `D[0]` corresponds to half-dwell
+/// `t1(0) = 0.5 / SW1` sampling (`PHC0 = -90°, PHC1 = +180°`).
+///
+/// Handles both single-delay (`IN[0] ≈ 1 / SW1`, `D[0] ≈ 0.5 * IN[0]`) and split-delay
+/// (`IN[0] ≈ 0.5 / SW1`, `D[0] ≈ 0.5 * IN[0]`) Bruker pulse sequences while rejecting
+/// standard hardware switching delays (`D[0] = 3 µs`) and full-dwell delays (`D[0] = 1 / SW1`).
+fn detect_half_dwell_initial_delay(
+    in0_s: Option<f64>,
+    d0_s: Option<f64>,
+    sw1_hz: f64,
+) -> bool {
+    if !(sw1_hz.is_finite() && sw1_hz > 0.0) {
+        return false;
+    }
+    let Some(d0) = d0_s else {
+        return false;
+    };
+    if !(d0.is_finite() && d0 > 0.0) {
+        return false;
+    }
+    let half_of_dw = (d0 * sw1_hz - 0.5).abs() <= 0.18;
+    let half_of_in0 = in0_s.is_some_and(|in0| {
+        in0.is_finite() && in0 > 0.0 && {
+            let ratio_to_dw = in0 * sw1_hz;
+            (0.35..=1.25).contains(&ratio_to_dw) && (d0 / in0 - 0.5).abs() <= 0.18
+        }
+    });
+    half_of_dw || half_of_in0
 }
 
 /// Absent or `0` is `None` (legacy files write `0` for "not set"); negative, non-finite or

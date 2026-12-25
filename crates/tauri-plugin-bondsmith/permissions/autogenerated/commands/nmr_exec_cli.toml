@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-exec-cli"
+description = "Enables the nmr_exec_cli command without any pre-configured scope."
+commands.allow = ["nmr_exec_cli"]
+
+[[permission]]
+identifier = "deny-nmr-exec-cli"
+description = "Denies the nmr_exec_cli command without any pre-configured scope."
+commands.deny = ["nmr_exec_cli"]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-ms-extract-eic"
+description = "Enables the ms_extract_eic command without any pre-configured scope."
+commands.allow = ["ms_extract_eic"]
+
+[[permission]]
+identifier = "deny-ms-extract-eic"
+description = "Denies the ms_extract_eic command without any pre-configured scope."
+commands.deny = ["ms_extract_eic"]

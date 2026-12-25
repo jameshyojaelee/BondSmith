@@ -3,8 +3,13 @@
 //! hostile buffers must be rejected (`Err` / `None`), never panic.
 
 use chem_clipboard::{
-    ClipboardPayload, decode_gdicomment_payload, encode_emr_comment_record,
-    encode_gdicomment_payload, extract_scene_from_emf_bytes, inject_scene_comment_into_emf,
+    CDX_MAGIC, ClipboardPayload, ClipboardPlatform, EmfPhysicalBounds, decode_gdicomment_payload,
+    decode_gdicomment_payload_with_bounds, encode_emr_comment_record,
+    encode_emr_comment_record_with_bounds, encode_gdicomment_payload,
+    encode_gdicomment_payload_with_bounds, extract_emf_scene_with_bounds,
+    extract_scene_from_emf_bytes, inject_scene_comment_into_emf,
+    inject_scene_comment_with_bounds_into_emf, resolve_smart_paste_offers, validate_cdx_bytes,
+    validate_cdxml_str,
 };
 
 const PNG_SIG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -144,4 +149,123 @@ fn emf_walk_and_inject_never_panic_on_malformed_streams() {
     let mut wrap_data = encode_emr_comment_record(scene);
     wrap_data[8..12].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
     assert!(extract_scene_from_emf_bytes(&wrap_data).is_none());
+}
+
+#[test]
+fn v2_bfhs_bounds_codec_rejects_malformed_truncated_and_non_finite_bounds() {
+    let scene = br#"{"schema_version":1,"atoms":[{"id":"a_1","element":"C"}]}"#;
+    let bounds = EmfPhysicalBounds::new(144.25, 72.5, -8.75, 3.125);
+
+    let enc = encode_gdicomment_payload_with_bounds(scene, bounds).expect("encode v2");
+    let dec = decode_gdicomment_payload_with_bounds(&enc).expect("decode v2");
+    assert_eq!(dec.scene_json, scene);
+    assert_eq!(dec.bounds, Some(bounds));
+
+    for cut in 0..enc.len() {
+        assert!(
+            decode_gdicomment_payload_with_bounds(&enc[..cut]).is_none(),
+            "v2 cut {cut}"
+        );
+    }
+
+    // Hostile length at offset 40..44.
+    let mut lie = enc.clone();
+    lie[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_gdicomment_payload_with_bounds(&lie).is_none());
+
+    // Non-finite or non-positive physical bounds must be rejected on both encode and decode.
+    for bad in [
+        EmfPhysicalBounds::new(0.0, 10.0, 0.0, 0.0),
+        EmfPhysicalBounds::new(-1.0, 10.0, 0.0, 0.0),
+        EmfPhysicalBounds::new(10.0, 0.0, 0.0, 0.0),
+        EmfPhysicalBounds::new(f64::NAN, 10.0, 0.0, 0.0),
+        EmfPhysicalBounds::new(f64::INFINITY, 10.0, 0.0, 0.0),
+        EmfPhysicalBounds::new(10.0, 10.0, f64::NEG_INFINITY, 0.0),
+        EmfPhysicalBounds::new(10.0, 10.0, 0.0, f64::NAN),
+    ] {
+        assert!(encode_gdicomment_payload_with_bounds(scene, bad).is_none());
+        assert!(encode_emr_comment_record_with_bounds(scene, bad).is_none());
+    }
+
+    // Corrupt width_pt in an already-encoded v2 payload to NaN and -1.0 -> rejected on decode.
+    for bad_w in [f64::NAN, f64::INFINITY, -5.0, 0.0] {
+        let mut corrupt = enc.clone();
+        corrupt[8..16].copy_from_slice(&bad_w.to_le_bytes());
+        assert!(decode_gdicomment_payload_with_bounds(&corrupt).is_none());
+    }
+
+    let emf = minimal_emf();
+    let with_v2 =
+        inject_scene_comment_with_bounds_into_emf(&emf, scene, bounds).expect("inject v2");
+    let extracted = extract_emf_scene_with_bounds(&with_v2).expect("extract v2");
+    assert_eq!(extracted.scene_json, scene);
+    assert_eq!(extracted.bounds, Some(bounds));
+
+    for cut in 0..with_v2.len() {
+        let _ = extract_emf_scene_with_bounds(&with_v2[..cut]);
+    }
+}
+
+#[test]
+fn cdx_and_cdxml_validators_reject_hostile_inputs_without_panicking() {
+    // Valid minimal CDX (28-byte preamble + 0x0000 terminator).
+    let mut valid_cdx = Vec::new();
+    valid_cdx.extend_from_slice(CDX_MAGIC);
+    valid_cdx.extend_from_slice(&[4, 3, 2, 1]);
+    valid_cdx.extend_from_slice(&[0; 10]);
+    valid_cdx.extend_from_slice(&[0x00, 0x80, 0, 0, 0, 0]);
+    valid_cdx.extend_from_slice(&[0x00, 0x00]);
+    assert!(validate_cdx_bytes(&valid_cdx).is_ok());
+
+    for cut in 0..valid_cdx.len() {
+        assert!(
+            validate_cdx_bytes(&valid_cdx[..cut]).is_err(),
+            "truncated CDX ({cut} bytes) must be rejected"
+        );
+    }
+
+    // Hostile extended property length (`0xFFFF` + `u32::MAX`) must not wrap or panic.
+    let mut ext_overflow = valid_cdx[..28].to_vec();
+    ext_overflow.extend_from_slice(&0x0700u16.to_le_bytes()); // PROP_TEXT
+    ext_overflow.extend_from_slice(&0xFFFFu16.to_le_bytes()); // extended length marker
+    ext_overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert!(validate_cdx_bytes(&ext_overflow).is_err());
+
+    // Deep nesting bomb (> 64 open objects).
+    let mut deep = valid_cdx[..28].to_vec();
+    for i in 0u32..70 {
+        deep.extend_from_slice(&0x8001u16.to_le_bytes());
+        deep.extend_from_slice(&i.to_le_bytes());
+    }
+    assert!(validate_cdx_bytes(&deep).is_err());
+
+    // Malformed CDXML inputs.
+    for bad_xml in [
+        "",
+        "   ",
+        "<svg/>",
+        "<CDXML",
+        "<CDXML><page/>",
+        "<CDXML_FAKE></CDXML_FAKE>",
+    ] {
+        assert!(validate_cdxml_str(bad_xml).is_err(), "{bad_xml:?}");
+    }
+
+    // ClipboardWritePayload validation propagates CDX/CDXML errors cleanly.
+    assert!(good().with_cdx(ext_overflow.clone()).validate().is_err());
+    assert!(good().with_cdxml("<CDXML".to_owned()).validate().is_err());
+    assert!(
+        good()
+            .with_cdx(valid_cdx)
+            .with_cdxml("<CDXML><page/></CDXML>".to_owned())
+            .validate()
+            .is_ok()
+    );
+
+    // Smart Paste rejects hostile CDX without panicking.
+    let res = resolve_smart_paste_offers(
+        ClipboardPlatform::Windows,
+        &[(chem_clipboard::WIN_FORMAT_CDX, &ext_overflow)],
+    );
+    assert!(res.is_empty());
 }

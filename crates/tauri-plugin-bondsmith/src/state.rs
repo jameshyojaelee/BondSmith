@@ -11,6 +11,7 @@ use nmr_dsp::Pipeline1D;
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::backend::EngineCore;
+use crate::snapshots::ViewportSnapshots;
 
 /// Per-request cancellation flags of in-flight `ai_chat_stream` calls.
 pub type CancelTokens = Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>;
@@ -394,6 +395,8 @@ fn validate_and_canonicalize_grant_path(path: &Path, label: &str) -> Result<Path
 #[derive(Debug)]
 pub struct BondSmithState {
     pub engine: Mutex<EngineCore>,
+    /// Lock-free read-only viewport snapshot slots (`BSDS`, `NMR1`, `NMR2`) for 120 Hz frames.
+    pub snapshots: Arc<ViewportSnapshots>,
     /// Object ids selected on the Draw canvas, used to ground AI chats.
     pub live_selection_ids: Mutex<Vec<String>>,
     pub ai_cancel_tokens: CancelTokens,
@@ -410,8 +413,11 @@ pub struct BondSmithState {
 impl BondSmithState {
     #[must_use]
     pub fn new(paths: StudioPaths) -> Self {
+        let engine = EngineCore::new();
+        let snapshots = engine.viewport_snapshots();
         Self {
-            engine: Mutex::new(EngineCore::new()),
+            engine: Mutex::new(engine),
+            snapshots,
             live_selection_ids: Mutex::new(Vec::new()),
             ai_cancel_tokens: CancelTokens::default(),
             paths,

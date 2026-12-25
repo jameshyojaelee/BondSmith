@@ -1222,7 +1222,7 @@ while [ "$#" -gt 0 ]; do
 done
 if [ -n "$MCP_CFG" ]; then
   printf '%s' "$MCP_CFG" > "{}"
-  MODE=$(stat -f '%Lp' "$MCP_CFG" 2>/dev/null || stat -c '%a' "$MCP_CFG" 2>/dev/null)
+  MODE=$(stat -c '%a' "$MCP_CFG" 2>/dev/null || stat -f '%Lp' "$MCP_CFG" 2>/dev/null)
   printf '%s' "$MODE" > "{}"
 fi
 if [ ! -f "{}" ]; then
@@ -2613,10 +2613,9 @@ fn cli_providers_restrict_claude_tools_and_gemini_approval_mode() {
     fs::write(
         &mock_claude_no_mcp,
         format!(
-            "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > \"{}\"\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--mcp-config\" ]; then\n    cp \"$a\" \"{}\"\n    stat -f '%Lp' \"$a\" 2>/dev/null || stat -c '%a' \"$a\" > \"{}\"\n  fi\n  prev=\"$a\"\ndone > \"{}\"\nprintf '%s\\n' '{{\"result\":\"ok2\"}}'\n",
+            "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > \"{}\"\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--mcp-config\" ]; then\n    cp \"$a\" \"{}\"\n    (stat -c '%a' \"$a\" 2>/dev/null || stat -f '%Lp' \"$a\" 2>/dev/null) > \"{}\"\n  fi\n  prev=\"$a\"\ndone\nprintf '%s\\n' '{{\"result\":\"ok2\"}}'\n",
             claude_args_no_mcp.display(),
             claude_cfg_snapshot.display(),
-            claude_cfg_mode.display(),
             claude_cfg_mode.display(),
         ),
     )

@@ -254,6 +254,86 @@ pub fn subtract_components_in_windows(
     }
 }
 
+/// Detect contiguous active chemical-shift regions `(low_ppm, high_ppm)` above `min_snr` times
+/// the robust spectrum noise estimate, padded by `pad_ppm` and merged when overlapping.
+///
+/// Useful for scoping bounded line-shape deconvolution to signal-bearing windows without
+/// fitting empty baseline. Never panics and ignores non-finite samples.
+#[must_use]
+pub fn detect_active_signal_regions(
+    ppm_axis: &[f64],
+    spectrum: &[f64],
+    min_snr: f64,
+    pad_ppm: f64,
+) -> Vec<(f64, f64)> {
+    let n = ppm_axis.len().min(spectrum.len());
+    if n < 4 {
+        return Vec::new();
+    }
+    let scale = max_abs(&spectrum[..n]);
+    if !(scale.is_normal() && scale > 0.0) {
+        return Vec::new();
+    }
+    let norm_trace: Vec<f64> = spectrum[..n]
+        .iter()
+        .filter(|y| y.is_finite())
+        .map(|y| y / scale)
+        .collect();
+    let sigma_norm = robust_noise(&norm_trace)
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(REL_NOISE_FLOOR)
+        .max(REL_NOISE_FLOOR);
+    let snr_mult = if min_snr.is_finite() { min_snr.max(1.0) } else { 5.0 };
+    let thresh = (snr_mult * sigma_norm * scale).max(scale * 1e-4);
+    let pad = if pad_ppm.is_finite() && pad_ppm >= 0.0 {
+        pad_ppm
+    } else {
+        0.0
+    };
+
+    let mut raw_windows: Vec<(f64, f64)> = Vec::new();
+    let mut cur_lo = f64::INFINITY;
+    let mut cur_hi = f64::NEG_INFINITY;
+    let mut in_run = false;
+
+    for i in 0..n {
+        let x = ppm_axis[i];
+        let y = spectrum[i];
+        if x.is_finite() && y.is_finite() && y >= thresh {
+            cur_lo = cur_lo.min(x);
+            cur_hi = cur_hi.max(x);
+            in_run = true;
+        } else if in_run {
+            raw_windows.push((cur_lo - pad, cur_hi + pad));
+            cur_lo = f64::INFINITY;
+            cur_hi = f64::NEG_INFINITY;
+            in_run = false;
+        }
+    }
+    if in_run {
+        raw_windows.push((cur_lo - pad, cur_hi + pad));
+    }
+    if raw_windows.is_empty() {
+        return Vec::new();
+    }
+
+    raw_windows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(raw_windows.len());
+    for (lo, hi) in raw_windows {
+        if !lo.is_finite() || !hi.is_finite() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+            continue;
+        }
+        merged.push((lo, hi));
+    }
+    merged
+}
+
 fn in_any_window(ppm: f64, windows: &[(f64, f64)]) -> bool {
     if !ppm.is_finite() {
         return false;

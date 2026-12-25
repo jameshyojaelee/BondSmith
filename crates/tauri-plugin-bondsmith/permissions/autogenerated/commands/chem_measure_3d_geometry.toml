@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-measure-3d-geometry"
+description = "Enables the chem_measure_3d_geometry command without any pre-configured scope."
+commands.allow = ["chem_measure_3d_geometry"]
+
+[[permission]]
+identifier = "deny-chem-measure-3d-geometry"
+description = "Denies the chem_measure_3d_geometry command without any pre-configured scope."
+commands.deny = ["chem_measure_3d_geometry"]

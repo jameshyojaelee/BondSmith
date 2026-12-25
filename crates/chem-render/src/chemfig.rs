@@ -2599,3 +2599,428 @@ impl TikzWriter<'_> {
         ))
     }
 }
+
+// =================================================================================================
+// Overleaf / LaTeX `compounds.sty` Atomic Macro Generator
+// =================================================================================================
+
+/// Specification for one compound's symbolic LaTeX macros in Overleaf `compounds.sty`.
+///
+/// Manuscripts reference immutable symbolic keys (`\cmpd{cmpd_001}`, `\yield{cmpd_001}`,
+/// `\hrms{cmpd_001}`, `\expblock{cmpd_001}`) so atomic compound renumbering updates a single
+/// deterministic `.sty` file with minimal line-by-line diffs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LatexCompoundMacro {
+    /// Immutable symbolic identifier (e.g., `"cmpd_001"`).
+    pub compound_id: String,
+    /// Manuscript display number rendered in bold by `\cmpd{<id>}` (e.g., `"4b"`).
+    pub display_label: String,
+    /// Optional compound name rendered in the header of `\expblock{<id>}`.
+    pub name: Option<String>,
+    /// Optional isolated yield rendered by `\yield{<id>}` (e.g., `"90%"` or `"165 mg, 90%"`).
+    pub yield_text: Option<String>,
+    /// Optional experimental HRMS clause rendered by `\hrms{<id>}`.
+    pub hrms_text: Option<String>,
+    /// Optional full experimental / characterization text rendered by `\expblock{<id>}`.
+    pub experimental_block: Option<String>,
+}
+
+impl LatexCompoundMacro {
+    /// Creates a minimal macro entry mapping `compound_id` to bold `display_label`.
+    #[must_use]
+    pub fn new(compound_id: impl Into<String>, display_label: impl Into<String>) -> Self {
+        Self {
+            compound_id: compound_id.into(),
+            display_label: display_label.into(),
+            name: None,
+            yield_text: None,
+            hrms_text: None,
+            experimental_block: None,
+        }
+    }
+
+    /// Builds a complete Overleaf macro entry from a [`chem_model::si_docx::CompoundExperimentalEntry`].
+    #[must_use]
+    pub fn from_experimental_entry(
+        compound_id: impl Into<String>,
+        entry: &chem_model::si_docx::CompoundExperimentalEntry,
+    ) -> Self {
+        let name = (!entry.name.trim().is_empty()).then(|| entry.name.trim().to_owned());
+        let yield_text = entry
+            .appearance_and_yield
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let hrms_text = entry.hrms.as_ref().map(|h| {
+            let method = h.method.trim();
+            let method_part = if method.is_empty() {
+                String::new()
+            } else {
+                format!(" ({method})")
+            };
+            format!(
+                "HRMS{method_part} m/z: {} calcd for {} {:.4}; found {:.4}.",
+                h.adduct.trim(),
+                h.formula.trim(),
+                h.calculated_mz,
+                h.found_mz
+            )
+        });
+
+        let mut parts = Vec::new();
+        if let Some(proc_text) = entry.procedure.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            parts.push(ensure_sentence_period(proc_text));
+        }
+        if let Some(ref y) = yield_text {
+            parts.push(ensure_sentence_period(y));
+        }
+        if let Some(mp) = entry
+            .melting_point
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("mp {}.", mp.trim_end_matches('.')));
+        }
+        if let Some(ref rf) = entry.rf {
+            match rf.eluent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(el) => parts.push(format!("Rf = {:.2} ({el}).", rf.value)),
+                None => parts.push(format!("Rf = {:.2}.", rf.value)),
+            }
+        }
+        if let Some(ref nmr) = entry.nmr_1h {
+            parts.push(format_nmr_1d_plain("1H", false, nmr, 2));
+        }
+        if let Some(ref nmr) = entry.nmr_13c {
+            parts.push(format_nmr_1d_plain("13C", nmr.proton_decoupled, nmr, 1));
+        }
+        if let Some(ref nmr) = entry.nmr_19f {
+            parts.push(format_nmr_1d_plain("19F", nmr.proton_decoupled, nmr, 1));
+        }
+        if let Some(ref nmr) = entry.nmr_31p {
+            parts.push(format_nmr_1d_plain("31P", nmr.proton_decoupled, nmr, 1));
+        }
+        if let Some(ref h) = hrms_text {
+            parts.push(h.clone());
+        }
+
+        Self {
+            compound_id: compound_id.into(),
+            display_label: entry.label.trim().to_owned(),
+            name,
+            yield_text,
+            hrms_text,
+            experimental_block: (!parts.is_empty()).then(|| parts.join(" ")),
+        }
+    }
+}
+
+fn ensure_sentence_period(s: &str) -> String {
+    let t = s.trim();
+    if t.ends_with('.') {
+        t.to_owned()
+    } else {
+        format!("{t}.")
+    }
+}
+
+fn format_nmr_1d_plain(
+    nucleus: &str,
+    decoupled: bool,
+    spec: &chem_model::si_docx::Nmr1DSpec,
+    decimals: usize,
+) -> String {
+    let nuc_hdr = if decoupled && nucleus != "1H" {
+        format!("{nucleus}{{1H}}")
+    } else {
+        nucleus.to_owned()
+    };
+    let elem = nucleus.trim_start_matches(|c: char| c.is_ascii_digit());
+    let body = if spec.peaks.is_empty() {
+        spec.raw_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("no signals reported")
+            .to_owned()
+    } else {
+        spec.peaks
+            .iter()
+            .map(|pk| {
+                let shift = if let Some((hi, lo)) = pk.shift_range_ppm {
+                    let (h, l) = if hi >= lo { (hi, lo) } else { (lo, hi) };
+                    format!("{h:.decimals$}--{l:.decimals$}")
+                } else {
+                    format!("{:.decimals$}", pk.shift_ppm)
+                };
+                let mut details = Vec::new();
+                if let Some(m) = pk.multiplicity.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && !(elem == "C" && m.eq_ignore_ascii_case("s") && pk.j_hz.is_empty())
+                {
+                    details.push(m.to_owned());
+                }
+                let mut js: Vec<f64> = pk.j_hz.iter().copied().filter(|v| *v > 0.0).collect();
+                js.sort_by(|a, b| b.total_cmp(a));
+                if !js.is_empty() {
+                    let j_str = js
+                        .iter()
+                        .map(|j| format!("{j:.1}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    details.push(format!("J = {j_str} Hz"));
+                }
+                if let Some(n) = pk.integral {
+                    if (n - n.round()).abs() < 0.05 {
+                        details.push(format!("{:.0}{elem}", n.round()));
+                    } else {
+                        details.push(format!("{n:.1}{elem}"));
+                    }
+                }
+                if let Some(a) = pk.assignment.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    details.push(a.to_owned());
+                }
+                if details.is_empty() {
+                    shift
+                } else {
+                    format!("{shift} ({})", details.join(", "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "{nuc_hdr} NMR ({:.0} MHz, {}): δ {}.",
+        spec.frequency_mhz.round(),
+        spec.solvent.trim(),
+        body.trim_end_matches('.')
+    )
+}
+
+/// Sanitizes a symbolic macro key (`cmpd_001`) so it contains only TeX-safe `\detokenize` identifier
+/// characters (`A-Za-z0-9_:-.`), stripping braces, backslashes, comments, and control codes.
+fn sanitize_macro_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.') {
+            out.push(ch);
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let clean = out.trim_matches('_');
+    if clean.is_empty() {
+        "cmpd_unnamed".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+/// Formats chemistry prose into publication LaTeX (italic *J* and *m*/*z*, superscript nuclei
+/// `1H`/`13C`/`19F`/`31P` and ion charges, subscript solvent/formula stoichiometry) while
+/// strictly escaping all special TeX characters (`%`, `&`, `$`, `_`, `#`, `{`, `}`, `\`).
+fn format_chemistry_latex(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut plain = String::new();
+    let flush = |out: &mut String, buf: &mut String| {
+        if !buf.is_empty() {
+            out.push_str(&escape_latex(buf));
+            buf.clear();
+        }
+    };
+
+    let mut i = 0usize;
+    while i < input.len() {
+        let rest = &input[i..];
+        let prev_boundary = input[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+
+        if prev_boundary {
+            // Decoupled & plain NMR nuclei.
+            let mut matched_nuc = false;
+            for (pat, tex) in [
+                ("13C{1H}", "\\textsuperscript{13}C\\{\\textsuperscript{1}H\\}"),
+                ("19F{1H}", "\\textsuperscript{19}F\\{\\textsuperscript{1}H\\}"),
+                ("31P{1H}", "\\textsuperscript{31}P\\{\\textsuperscript{1}H\\}"),
+                ("1H NMR", "\\textsuperscript{1}H NMR"),
+                ("13C NMR", "\\textsuperscript{13}C NMR"),
+                ("19F NMR", "\\textsuperscript{19}F NMR"),
+                ("31P NMR", "\\textsuperscript{31}P NMR"),
+            ] {
+                if rest.starts_with(pat)
+                    && rest[pat.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())
+                {
+                    flush(&mut out, &mut plain);
+                    out.push_str(tex);
+                    i += pat.len();
+                    matched_nuc = true;
+                    break;
+                }
+            }
+            if matched_nuc {
+                continue;
+            }
+
+            if rest.starts_with("m/z")
+                && rest[3..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric())
+            {
+                flush(&mut out, &mut plain);
+                out.push_str("\\textit{m}/\\textit{z}");
+                i += 3;
+                continue;
+            }
+
+            if rest.starts_with("J =") || rest.starts_with("J=") {
+                flush(&mut out, &mut plain);
+                out.push_str("\\textit{J}");
+                i += 1;
+                continue;
+            }
+
+            for (solv, tex) in [
+                ("DMSO-d6", "DMSO-\\textit{d}\\textsubscript{6}"),
+                ("acetone-d6", "acetone-\\textit{d}\\textsubscript{6}"),
+                ("THF-d8", "THF-\\textit{d}\\textsubscript{8}"),
+                ("CDCl3", "CDCl\\textsubscript{3}"),
+                ("CD3OD", "CD\\textsubscript{3}OD"),
+                ("CD2Cl2", "CD\\textsubscript{2}Cl\\textsubscript{2}"),
+                ("CD3CN", "CD\\textsubscript{3}CN"),
+                ("D2O", "D\\textsubscript{2}O"),
+                ("C6D6", "C\\textsubscript{6}D\\textsubscript{6}"),
+            ] {
+                if rest.starts_with(solv)
+                    && rest[solv.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())
+                {
+                    flush(&mut out, &mut plain);
+                    out.push_str(tex);
+                    i += solv.len();
+                    matched_nuc = true;
+                    break;
+                }
+            }
+            if matched_nuc {
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap_or(' ');
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut out, &mut plain);
+    out
+}
+
+/// Generates a clean, deterministic Overleaf `compounds.sty` LaTeX2e package defining:
+/// - `\cmpd{cmpd_001}` → `\textbf{4b}`
+/// - `\yield{cmpd_001}` → formatted isolated yield
+/// - `\hrms{cmpd_001}` → formatted experimental HRMS clause
+/// - `\expblock{cmpd_001}` → formatted bold header + full characterization paragraph
+///
+/// Entries are emitted in canonical `compound_id` order so atomic compound renumbering produces a
+/// minimal, conflict-free `.sty` diff in Git and Overleaf.
+#[must_use]
+pub fn generate_overleaf_compounds_sty(entries: &[LatexCompoundMacro]) -> String {
+    let mut ordered: BTreeMap<String, &LatexCompoundMacro> = BTreeMap::new();
+    for entry in entries {
+        let key = sanitize_macro_key(&entry.compound_id);
+        ordered.insert(key, entry);
+    }
+
+    let mut out = String::with_capacity(1024 + ordered.len() * 320);
+    out.push_str(concat!(
+        "% Generated deterministically by BondSmith — Overleaf atomic compound macros.\n",
+        "\\NeedsTeXFormat{LaTeX2e}\n",
+        "\\ProvidesPackage{compounds}[2026/01/01 BondSmith Atomic Compound Macros]\n\n",
+        "\\makeatletter\n",
+        "\\newcommand{\\bs@define}[3]{%\n",
+        "  \\expandafter\\def\\csname bs@#1@\\detokenize{#2}\\endcsname{#3}%\n",
+        "}\n",
+        "\\newcommand{\\bs@lookup}[2]{%\n",
+        "  \\@ifundefined{bs@#1@\\detokenize{#2}}{%\n",
+        "    \\PackageWarning{compounds}{Unknown BondSmith #1 key `\\detokenize{#2}'}%\n",
+        "    \\textbf{??}%\n",
+        "  }{%\n",
+        "    \\csname bs@#1@\\detokenize{#2}\\endcsname%\n",
+        "  }%\n",
+        "}\n",
+        "\\DeclareRobustCommand{\\cmpd}[1]{\\bs@lookup{cmpd}{#1}}\n",
+        "\\DeclareRobustCommand{\\yield}[1]{\\bs@lookup{yield}{#1}}\n",
+        "\\DeclareRobustCommand{\\hrms}[1]{\\bs@lookup{hrms}{#1}}\n",
+        "\\DeclareRobustCommand{\\expblock}[1]{\\bs@lookup{expblock}{#1}}\n\n",
+    ));
+
+    for (key, entry) in ordered {
+        let label_raw = entry.display_label.trim();
+        let label_tex = escape_latex(if label_raw.is_empty() {
+            key.as_str()
+        } else {
+            label_raw
+        });
+        let cmpd_expansion = format!("\\textbf{{{label_tex}}}");
+
+        let yield_expansion = entry
+            .yield_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, escape_latex);
+
+        let hrms_expansion = entry
+            .hrms_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, format_chemistry_latex);
+
+        let header_tex = match entry.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => format!("\\textbf{{{} ({label_tex}).}}", escape_latex(name)),
+            None => format!("\\textbf{{{label_tex}.}}"),
+        };
+
+        let body_tex = match entry
+            .experimental_block
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(exp) => format!(" {}", format_chemistry_latex(exp)),
+            None => {
+                let mut auto_parts = Vec::new();
+                if !yield_expansion.is_empty() {
+                    auto_parts.push(ensure_sentence_period(&yield_expansion));
+                }
+                if !hrms_expansion.is_empty() {
+                    auto_parts.push(ensure_sentence_period(&hrms_expansion));
+                }
+                if auto_parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", auto_parts.join(" "))
+                }
+            }
+        };
+        let expblock_expansion = format!("{header_tex}{body_tex}");
+
+        let _ = writeln!(out, "% --- {key} ({label_tex}) ---");
+        let _ = writeln!(out, "\\bs@define{{cmpd}}{{{key}}}{{{cmpd_expansion}}}");
+        let _ = writeln!(out, "\\bs@define{{yield}}{{{key}}}{{{yield_expansion}}}");
+        let _ = writeln!(out, "\\bs@define{{hrms}}{{{key}}}{{{hrms_expansion}}}");
+        let _ = writeln!(out, "\\bs@define{{expblock}}{{{key}}}{{{expblock_expansion}}}");
+    }
+
+    out.push_str("\\makeatother\n\\endinput\n");
+    out
+}

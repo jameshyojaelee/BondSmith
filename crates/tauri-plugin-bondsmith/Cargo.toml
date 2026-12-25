@@ -13,7 +13,7 @@ rust-version = "1.96"
 license = "MIT"
 publish = false
 repository = "https://github.com/jameshyojaelee/BondSmith"
-description = "BondSmith studio plugin (chemical CAD, 1D NMR, BYO AI) for the OpenScienceInfra iOS/iPadOS host"
+description = "BondSmith studio plugin (chemical CAD, 1D/2D NMR, .mzML, Audit, BYO AI) for the OpenScienceInfra iOS/iPadOS host"
 authors = ["Bio for Humanity / BondSmith Contributors"]
 # Required by tauri-plugin's build script to hand the ACL permissions to the host.
 links = "tauri-plugin-bondsmith"
@@ -29,6 +29,7 @@ tauri-plugin = { version = "2", features = ["build"] }
 base64 = "0.22"
 # Owns the only reqwest dependency: rustls on iOS, never native-tls there.
 bondsmith-ai = { path = "../bondsmith-ai" }
+bondsmith-engine = { path = "../bondsmith-engine", features = ["ai"] }
 chem-clipboard = { path = "../chem-clipboard" }
 chem-layout = { path = "../chem-layout" }
 chem-model = { path = "../chem-model" }

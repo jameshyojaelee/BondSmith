@@ -1,7 +1,33 @@
 /**
- * Clean-room collision-free shortcut dispatcher mirroring `keymaps/organic_hover.toml`
- * and `keymaps/spectroscopy.toml`.
+ * Clean-room collision-free shortcut dispatcher mirroring `keymaps/organic_hover.toml`,
+ * the `classic_organic` preset, and `keymaps/spectroscopy.toml`.
  */
+
+export type KeymapProfileId = "organic_hover" | "classic_organic" | "spectroscopy";
+
+export interface KeymapProfileMeta {
+  readonly id: KeymapProfileId;
+  readonly label: string;
+  readonly description: string;
+}
+
+export const KEYMAP_PROFILES: readonly KeymapProfileMeta[] = [
+  {
+    id: "organic_hover",
+    label: "Organic Hover (Default)",
+    description: "Collision-free single-key hover drawing with TMS on t and full ring/stereo shortcuts.",
+  },
+  {
+    id: "classic_organic",
+    label: "Classic Organic",
+    description: "Familiar organic synthesis bindings: t → t-Bu, 0 → Chair, ⇧F → Chair Flip, ⌘E → Expand/Contract, ' → Atom #, / → Properties.",
+  },
+  {
+    id: "spectroscopy",
+    label: "Spectroscopy Focus",
+    description: "Prioritizes 1D/2D NMR phase, baseline, integration, peak picking, and Alt+drag zoom insets.",
+  },
+];
 
 export type KeymapScope =
   | "Global"
@@ -22,9 +48,33 @@ export interface KeyDispatchContext {
   readonly mode: "draw" | "spectra" | "assign";
   readonly hoveredKind: "atom" | "bond" | "superatom" | "none";
   readonly hoverKeysEnabled?: boolean;
+  readonly profile?: KeymapProfileId;
 }
 
 const HOVER_KEYS_STORAGE_KEY = "bondsmith.hoverKeysInDrawTools";
+const KEYMAP_PROFILE_STORAGE_KEY = "bondsmith.keymapProfile";
+
+function isKeymapProfileId(value: string | null): value is KeymapProfileId {
+  return value === "organic_hover" || value === "classic_organic" || value === "spectroscopy";
+}
+
+export function readKeymapProfile(): KeymapProfileId {
+  try {
+    const raw = window.localStorage.getItem(KEYMAP_PROFILE_STORAGE_KEY);
+    if (isKeymapProfileId(raw)) return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return "organic_hover";
+}
+
+export function saveKeymapProfile(profile: KeymapProfileId): void {
+  try {
+    window.localStorage.setItem(KEYMAP_PROFILE_STORAGE_KEY, profile);
+  } catch {
+    // Non-fatal
+  }
+}
 
 export function readHoverKeysPreference(): boolean {
   try {
@@ -123,14 +173,23 @@ const DRAW_HOVER_ATOM_BINDINGS: Record<string, KeyBinding> = {
   "4": { scope: "DrawHoverAtom", chord: "4", action: "atom.sprout_ring.4", description: "Sprout 4-ring (cyclobutane)", keywords: "cyclobutane ring" },
   "5": { scope: "DrawHoverAtom", chord: "5", action: "atom.sprout_ring.5", description: "Sprout 5-ring (cyclopentane)", keywords: "cyclopentane ring" },
   "6": { scope: "DrawHoverAtom", chord: "6", action: "atom.sprout_ring.6", description: "Sprout 6-ring (cyclohexane)", keywords: "cyclohexane ring" },
+  "0": { scope: "DrawHoverAtom", chord: "0", action: "atom.sprout_chair", description: "Sprout Cyclohexane Chair", keywords: "chair cyclohexane conformer ring" },
   r: { scope: "DrawHoverAtom", chord: "r", action: "atom.set_generic.R", description: "Set generic substituent R", keywords: "markush generic" },
   x: { scope: "DrawHoverAtom", chord: "x", action: "atom.set_generic.X", description: "Set generic halide X", keywords: "markush generic" },
   q: { scope: "DrawHoverAtom", chord: "q", action: "atom.set_generic.Q", description: "Set generic heteroatom Q", keywords: "markush generic" },
   "+": { scope: "DrawHoverAtom", chord: "+", action: "atom.charge_increment", description: "Formal charge +1", keywords: "cation positive" },
   "-": { scope: "DrawHoverAtom", chord: "-", action: "atom.charge_decrement", description: "Formal charge −1", keywords: "anion negative" },
+  "'": { scope: "DrawHoverAtom", chord: "'", action: "view.toggle_atom_numbers", description: "Toggle Atom Numbers (#)", keywords: "atom number index" },
+  "/": { scope: "DrawHoverAtom", chord: "/", action: "atom.properties_popover", description: "Atom Properties Popover", keywords: "charge isotope radical properties" },
   Enter: { scope: "DrawHoverAtom", chord: "Enter", action: "atom.inline_label_edit", description: "Inline label editor", keywords: "rename custom label" },
   Backspace: { scope: "DrawHoverAtom", chord: "Backspace", action: "atom.delete", description: "Delete hovered atom" },
   Delete: { scope: "DrawHoverAtom", chord: "Delete", action: "atom.delete", description: "Delete hovered atom" },
+};
+
+const CLASSIC_ORGANIC_HOVER_ATOM_BINDINGS: Record<string, KeyBinding> = {
+  ...DRAW_HOVER_ATOM_BINDINGS,
+  t: { scope: "DrawHoverAtom", chord: "t", action: "atom.set_superatom.t-Bu", description: "Apply superatom t-Bu (tert-butyl)", keywords: "tert-butyl tbu group classic organic" },
+  "Shift+T": { scope: "DrawHoverAtom", chord: "Shift+T", action: "atom.set_superatom.TMS", description: "Apply superatom TMS", keywords: "trimethylsilyl protecting group" },
 };
 
 const DRAW_HOVER_BOND_BINDINGS: Record<string, KeyBinding> = {
@@ -181,6 +240,12 @@ const DRAW_OPEN_SPACE_BINDINGS: Record<string, KeyBinding> = {
   "Alt+Mod+Backspace": { scope: "DrawOpenSpace", chord: "Alt+Mod+Backspace", action: "structure.clear", description: "New Blank Canvas" },
   "Shift+Mod+H": { scope: "DrawOpenSpace", chord: "Shift+Mod+H", action: "structure.flip_horizontal", description: "Flip Horizontal" },
   "Shift+Mod+V": { scope: "DrawOpenSpace", chord: "Shift+Mod+V", action: "structure.flip_vertical", description: "Flip Vertical" },
+  "0": { scope: "DrawOpenSpace", chord: "0", action: "structure.insert_chair", description: "Insert Cyclohexane Chair", keywords: "chair cyclohexane conformer" },
+  "Shift+F": { scope: "DrawOpenSpace", chord: "Shift+F", action: "structure.flip_chair_2d", description: "2D Cyclohexane Chair Flip", keywords: "chair flip ring invert conformer" },
+  "Mod+E": { scope: "DrawOpenSpace", chord: "Mod+E", action: "superatom.toggle_expand", description: "Expand / Contract Superatom", keywords: "expand contract abbreviation sgroup" },
+  "Shift+Mod+A": { scope: "DrawOpenSpace", chord: "Shift+Mod+A", action: "superatom.auto_abbreviate", description: "SMARTS Auto-Abbreviate Groups", keywords: "abbreviate smarts protecting group superatom" },
+  "'": { scope: "DrawOpenSpace", chord: "'", action: "view.toggle_atom_numbers", description: "Toggle Atom Numbers (#)", keywords: "atom numbering index" },
+  "/": { scope: "DrawOpenSpace", chord: "/", action: "atom.properties_popover", description: "Atom Properties Popover", keywords: "charge isotope radical properties" },
 };
 
 const SPECTRA_BINDINGS: Record<string, KeyBinding> = {
@@ -215,7 +280,8 @@ export function isEditableElement(target: EventTarget | null): boolean {
 
 /** Normalizes a DOM KeyboardEvent to canonical chord notation matching `keymaps/*.toml`. */
 export function normalizeChord(e: KeyboardEvent): string {
-  const isMac = navigator.platform.toUpperCase().includes("MAC");
+  const isMac =
+    typeof navigator !== "undefined" && navigator.platform.toUpperCase().includes("MAC");
   const mod = isMac ? e.metaKey : e.ctrlKey;
 
   let key = e.key;
@@ -234,8 +300,12 @@ export function normalizeChord(e: KeyboardEvent): string {
     key = mod || e.altKey || e.shiftKey ? key.toUpperCase() : key.toLowerCase();
   }
 
-  // Handle '?', '+', '=', '-' directly without prefixing Shift on unmodded keys
-  if (!mod && !e.altKey && (key === "+" || key === "-" || key === "=" || key === "?")) {
+  // Handle '?', '+', '=', '-', '\'', '/' directly without prefixing Shift on unmodded keys
+  if (
+    !mod &&
+    !e.altKey &&
+    (key === "+" || key === "-" || key === "=" || key === "?" || key === "'" || key === "/")
+  ) {
     return key;
   }
 
@@ -247,12 +317,54 @@ export function normalizeChord(e: KeyboardEvent): string {
   return parts.join("+");
 }
 
+function hoverAtomTableFor(profile: KeymapProfileId): Record<string, KeyBinding> {
+  return profile === "classic_organic"
+    ? CLASSIC_ORGANIC_HOVER_ATOM_BINDINGS
+    : DRAW_HOVER_ATOM_BINDINGS;
+}
+
+/** Returns the full ordered list of bindings active for the selected keymap profile. */
+export function getKeymapBindings(profile: KeymapProfileId = readKeymapProfile()): readonly KeyBinding[] {
+  const hoverAtoms = hoverAtomTableFor(profile);
+  const spectraExtra: KeyBinding[] =
+    profile === "spectroscopy"
+      ? [
+          {
+            scope: "Spectra",
+            chord: "Alt+Drag",
+            action: "spectra.add_zoom_inset",
+            description: "Create WYSIWYG Zoom Inset Box",
+            keywords: "inset zoom callout expansion",
+          },
+        ]
+      : [];
+  const ordered =
+    profile === "spectroscopy"
+      ? [
+          ...Object.values(GLOBAL_BINDINGS),
+          ...Object.values(SPECTRA_BINDINGS),
+          ...spectraExtra,
+          ...Object.values(DRAW_OPEN_SPACE_BINDINGS),
+          ...Object.values(hoverAtoms),
+          ...Object.values(DRAW_HOVER_BOND_BINDINGS),
+        ]
+      : [
+          ...Object.values(GLOBAL_BINDINGS),
+          ...Object.values(DRAW_OPEN_SPACE_BINDINGS),
+          ...Object.values(hoverAtoms),
+          ...Object.values(DRAW_HOVER_BOND_BINDINGS),
+          ...Object.values(SPECTRA_BINDINGS),
+        ];
+  return dedupedBindings(ordered);
+}
+
 export function dispatchKeyEvent(
   e: KeyboardEvent,
   ctx: KeyDispatchContext,
 ): KeyBinding | null {
   const chord = normalizeChord(e);
   const inInput = isEditableElement(e.target);
+  const profile = ctx.profile ?? readKeymapProfile();
 
   // Global chords with Mod always work except native text editing copy/paste/undo inside inputs
   const globalMatch = GLOBAL_BINDINGS[chord];
@@ -280,8 +392,9 @@ export function dispatchKeyEvent(
 
   if (ctx.mode === "draw") {
     const allowHover = ctx.hoverKeysEnabled !== false;
+    const hoverAtomTable = hoverAtomTableFor(profile);
     if (allowHover && (ctx.hoveredKind === "atom" || ctx.hoveredKind === "superatom")) {
-      const atomHit = DRAW_HOVER_ATOM_BINDINGS[chord];
+      const atomHit = hoverAtomTable[chord];
       if (atomHit) return atomHit;
     } else if (allowHover && ctx.hoveredKind === "bond") {
       const bondHit = DRAW_HOVER_BOND_BINDINGS[chord];

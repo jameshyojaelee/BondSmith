@@ -497,15 +497,18 @@ pub fn compile_scene_with_options(
         let left_n = u.left_normal();
 
         // Trim main axis against incident begin/end label margin boxes.
+        // Never drop `SolidWedge` stereobonds before `emit_solid_wedge`, which clamps dense/bulky
+        // endpoint trims to a clean minimum visible tapered wedge length.
         let (a_trim, b_trim) = trim_segment_for_endpoints(
             p0,
             p1,
             label_boxes_map.get(&bond.begin).map(|(_, m)| *m),
             label_boxes_map.get(&bond.end).map(|(_, m)| *m),
         );
-        let Some((s0, s1)) = (a_trim.sub(b_trim).length() > 1e-3).then_some((a_trim, b_trim)) else {
+        if bond.stereo != BondStereo::SolidWedge && a_trim.sub(b_trim).length() <= 1e-3 {
             continue;
-        };
+        }
+        let (s0, s1) = (a_trim, b_trim);
 
         let blockers = crossing_blockers
             .get(&bond.id)
@@ -2904,11 +2907,19 @@ fn emit_solid_wedge(
         return;
     }
     let u = axis.scale(1.0 / len);
+    let n = u.left_normal();
+
+    // Minimum visible tapered wedge span so dense/bulky labels can never silently omit a stereobond.
+    let min_wedge_len = 2.4_f64.min(len * 0.35).max(0.8_f64.min(len * 0.75));
+    let min_dt = (min_wedge_len / len).clamp(0.05, 0.90);
+
+    let badge_t0 = begin_badge_r.map_or(0.0, |r| ((r + half_w0) / len).clamp(0.0, 0.95));
+    let badge_t1 = end_badge_r.map_or(1.0, |r| (1.0 - (r + half_wb) / len).clamp(0.05, 1.0));
 
     // Track parametric trim along p0 -> p1 so both label clearance and incident AtomBadge
     // circle clearance are honored monotonically.
-    let mut t0 = s0.sub(p0).dot(u) / len;
-    let mut t1 = s1.sub(p0).dot(u) / len;
+    let mut t0 = (s0.sub(p0).dot(u) / len).clamp(0.0, 1.0).max(badge_t0);
+    let mut t1 = (s1.sub(p0).dot(u) / len).clamp(0.0, 1.0).min(badge_t1);
     if let Some(b_ink) = begin_ink
         && let Some((_, exit_t)) = b_ink.inflate(margin + half_w0).segment_overlap(p0, p1)
     {
@@ -2919,28 +2930,48 @@ fn emit_solid_wedge(
     {
         t1 = t1.min(enter_t);
     }
-    if let Some(r) = begin_badge_r {
-        t0 = t0.max((r + half_w0) / len);
+    t0 = t0.max(badge_t0);
+    t1 = t1.min(badge_t1);
+
+    // If bulky endpoint margin boxes left less than `min_wedge_len`, tighten endpoint clearance
+    // down toward tight glyph ink boxes first, then clamp around the midpoint so `t1 - t0 >= min_dt`.
+    if t1 - t0 < min_dt {
+        let mut tight_t0 = badge_t0;
+        let mut tight_t1 = badge_t1;
+        if let Some(b_ink) = begin_ink
+            && let Some((_, exit_t)) = b_ink.inflate(0.15).segment_overlap(p0, p1)
+        {
+            tight_t0 = tight_t0.max(exit_t);
+        }
+        if let Some(e_ink) = end_ink
+            && let Some((enter_t, _)) = e_ink.inflate(0.15).segment_overlap(p0, p1)
+        {
+            tight_t1 = tight_t1.min(enter_t);
+        }
+        if tight_t1 - tight_t0 >= min_dt {
+            t0 = tight_t0;
+            t1 = tight_t1;
+        } else {
+            let lo = badge_t0.min(0.45);
+            let hi = badge_t1.max(lo + 0.10).min(1.0);
+            let span = min_dt.min(hi - lo);
+            let mid = (0.5 * (tight_t0 + tight_t1)).clamp(lo + 0.5 * span, hi - 0.5 * span);
+            t0 = mid - 0.5 * span;
+            t1 = mid + 0.5 * span;
+        }
     }
-    if let Some(r) = end_badge_r {
-        t1 = t1.min(1.0 - (r + half_wb) / len);
-    }
-    if t1 <= t0 {
-        return;
-    }
+
     let w0 = p0.lerp(p1, t0);
     let w1 = p0.lerp(p1, t1);
+    let avail_len = w1.sub(w0).length().max(1e-6);
+    let min_scale = (min_wedge_len / avail_len).clamp(0.22, 1.0);
 
-    let dir = w1.sub(w0);
-    if dir.dot(axis) <= 0.25 {
-        return;
-    }
-    let n = dir.normalized().left_normal();
-
-    // Iteratively back off wide end slightly if any non-incident dense label box touches the polygon.
+    // Iteratively back off wide end slightly if any non-incident dense label box touches the polygon,
+    // clamping to `min_scale` so `0` stereowedges are ever dropped silently.
     let mut end_scale = 1.0_f64;
-    for _ in 0..8 {
-        let cur_w1 = w0.lerp(w1, end_scale);
+    for _ in 0..10 {
+        let cur_scale = end_scale.max(min_scale);
+        let cur_w1 = w0.lerp(w1, cur_scale);
         let pts = [
             w0.add(n.scale(half_w0)),
             cur_w1.add(n.scale(half_wb)),
@@ -2957,11 +2988,49 @@ fn emit_solid_wedge(
             });
             return;
         }
-        end_scale *= 0.85;
-        if end_scale < 0.2 {
+        if cur_scale <= min_scale + 1e-6 {
+            break;
+        }
+        end_scale = (end_scale * 0.85).max(min_scale);
+    }
+
+    // Fallback under extreme dense bulky labels: try sliding a minimum-length tapered wedge window
+    // with a slightly slimmer (yet unmistakably tapered) wide end before emitting unconditionally.
+    let slim_half_wb = (half_w0 * 1.85).max(half_wb * 0.65).min(half_wb);
+    for anchor_frac in [0.0_f64, 0.5, 1.0] {
+        let start_frac = anchor_frac * (1.0 - min_scale);
+        let end_frac = start_frac + min_scale;
+        let cand_w0 = w0.lerp(w1, start_frac);
+        let cand_w1 = w0.lerp(w1, end_frac);
+        let pts = [
+            cand_w0.add(n.scale(half_w0)),
+            cand_w1.add(n.scale(slim_half_wb)),
+            cand_w1.sub(n.scale(slim_half_wb)),
+            cand_w0.sub(n.scale(half_w0)),
+        ];
+        let hits_any = all_labels
+            .iter()
+            .any(|&(_, tight, _)| polygon_intersects_rect(&pts, &tight.inflate(0.05)));
+        if !hits_any {
+            out.push(DisplayPolygon {
+                color_rgba: COLOR_INK_BLACK,
+                points: pts.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
+            });
             return;
         }
     }
+
+    let clamped_w1 = w0.lerp(w1, min_scale);
+    let clamped_pts = [
+        w0.add(n.scale(half_w0)),
+        clamped_w1.add(n.scale(slim_half_wb)),
+        clamped_w1.sub(n.scale(slim_half_wb)),
+        w0.sub(n.scale(half_w0)),
+    ];
+    out.push(DisplayPolygon {
+        color_rgba: COLOR_INK_BLACK,
+        points: clamped_pts.iter().map(|p| [p.x as f32, p.y as f32]).collect(),
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

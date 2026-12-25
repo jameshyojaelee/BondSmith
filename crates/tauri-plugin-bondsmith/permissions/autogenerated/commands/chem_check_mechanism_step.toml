@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-check-mechanism-step"
+description = "Enables the chem_check_mechanism_step command without any pre-configured scope."
+commands.allow = ["chem_check_mechanism_step"]
+
+[[permission]]
+identifier = "deny-chem-check-mechanism-step"
+description = "Denies the chem_check_mechanism_step command without any pre-configured scope."
+commands.deny = ["chem_check_mechanism_step"]

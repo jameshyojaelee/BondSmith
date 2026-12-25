@@ -14,8 +14,13 @@
 use std::borrow::Cow;
 
 use crate::emf_comment::{
-    EMR_EOF_RECORD_TYPE, EMR_HEADER_RECORD_TYPE, MAX_EMR_COMMENT_SCENE_BYTES,
-    encode_emr_comment_record, extract_scene_from_emf_bytes, inject_scene_comment_into_emf,
+    EMR_EOF_RECORD_TYPE, EMR_HEADER_RECORD_TYPE, MAX_EMR_COMMENT_V2_SCENE_BYTES,
+    encode_emr_comment_record_with_bounds, extract_emf_header_bounds_pt,
+    extract_scene_from_emf_bytes, inject_scene_comment_into_emf,
+    inject_scene_comment_with_bounds_into_emf,
+};
+pub use crate::emf_comment::{
+    EmfPhysicalBounds, EmfSceneWithBounds, extract_emf_scene_with_bounds,
 };
 use crate::types::{ClipboardError, CopyProfile};
 
@@ -138,9 +143,23 @@ pub struct EmfVectorDoc {
     pub polygons: Vec<EmfFill>,
 }
 
-/// Encodes `doc` as an EMF, embedding `scene_json` losslessly when given.
+/// Encodes `doc` as an EMF, embedding `scene_json` and exact physical bounding-box dimensions
+/// (`width_pt`, `height_pt`, origin `(0.0, 0.0)`) losslessly in a v2 `BFHS` `EMR_COMMENT` when
+/// `scene_json` is given.
 pub fn encode_emf_vector_document(
     doc: &EmfVectorDoc,
+    scene_json: Option<&[u8]>,
+) -> Result<Vec<u8>, ClipboardError> {
+    encode_emf_vector_document_with_origin(doc, 0.0, 0.0, scene_json)
+}
+
+/// Encodes `doc` as an EMF, embedding `scene_json` and exact physical bounding-box dimensions
+/// (`width_pt`, `height_pt`, `origin_x_pt`, `origin_y_pt`) losslessly in a v2 `BFHS`
+/// `EMR_COMMENT` when `scene_json` is given.
+pub fn encode_emf_vector_document_with_origin(
+    doc: &EmfVectorDoc,
+    origin_x_pt: f64,
+    origin_y_pt: f64,
     scene_json: Option<&[u8]>,
 ) -> Result<Vec<u8>, ClipboardError> {
     let ops: Vec<PaintOp<'_>> = doc
@@ -150,7 +169,7 @@ pub fn encode_emf_vector_document(
         .chain(doc.polygons.iter().map(PaintOp::Fill))
         .collect();
     encode_page(
-        [doc.width_pt, doc.height_pt],
+        EmfPhysicalBounds::new(doc.width_pt, doc.height_pt, origin_x_pt, origin_y_pt),
         doc.background_rgba,
         &ops,
         scene_json,
@@ -158,13 +177,31 @@ pub fn encode_emf_vector_document(
 }
 
 /// Encodes `primitives` in exactly the order given (first = bottom-most), embedding `scene_json`
-/// losslessly when given.
+/// and exact physical bounding-box dimensions (`width_pt`, `height_pt`, origin `(0.0, 0.0)`)
+/// losslessly in a v2 `BFHS` `EMR_COMMENT` when `scene_json` is given.
 ///
 /// Strokes with fewer than two points, contours with fewer than three, and fully transparent
 /// primitives paint nothing and are skipped.
 pub fn encode_emf_from_primitives(
     width_pt: f64,
     height_pt: f64,
+    background_rgba: Option<[u8; 4]>,
+    primitives: &[EmfPrimitive],
+    scene_json: Option<&[u8]>,
+) -> Result<Vec<u8>, ClipboardError> {
+    encode_emf_from_primitives_with_bounds(
+        EmfPhysicalBounds::from_size(width_pt, height_pt),
+        background_rgba,
+        primitives,
+        scene_json,
+    )
+}
+
+/// Encodes `primitives` in paint order, embedding `scene_json` alongside exact physical
+/// bounding-box dimensions (`width_pt`, `height_pt`, `origin_x_pt`, `origin_y_pt`) in a v2 `BFHS`
+/// `EMR_COMMENT` record for exact-scale PowerPoint / Word round-tripping.
+pub fn encode_emf_from_primitives_with_bounds(
+    bounds: EmfPhysicalBounds,
     background_rgba: Option<[u8; 4]>,
     primitives: &[EmfPrimitive],
     scene_json: Option<&[u8]>,
@@ -176,15 +213,21 @@ pub fn encode_emf_from_primitives(
             EmfPrimitive::Fill(f) => PaintOp::Fill(f),
         })
         .collect();
-    encode_page([width_pt, height_pt], background_rgba, &ops, scene_json)
+    encode_page(bounds, background_rgba, &ops, scene_json)
 }
 
-/// Returns `emf` with `scene_json` embedded, leaving an EMF that already carries a scene untouched.
+/// Returns `emf` with `scene_json` embedded (carrying physical bounds from `EMR_HEADER.rclFrame`
+/// when available), leaving an EMF that already carries a scene untouched.
 /// A stream too malformed to annotate is also returned unchanged.
 #[must_use]
 pub fn ensure_scene_comment<'a>(emf: &'a [u8], scene_json: &[u8]) -> Cow<'a, [u8]> {
     if extract_scene_from_emf_bytes(emf).is_some() {
         return Cow::Borrowed(emf);
+    }
+    if let Some(bounds) = extract_emf_header_bounds_pt(emf)
+        && let Some(annotated) = inject_scene_comment_with_bounds_into_emf(emf, scene_json, bounds)
+    {
+        return Cow::Owned(annotated);
     }
     inject_scene_comment_into_emf(emf, scene_json).map_or(Cow::Borrowed(emf), Cow::Owned)
 }
@@ -199,11 +242,18 @@ fn invalid(message: impl Into<String>) -> ClipboardError {
 }
 
 fn encode_page(
-    size_pt: [f64; 2],
+    bounds: EmfPhysicalBounds,
     background_rgba: Option<[u8; 4]>,
     ops: &[PaintOp<'_>],
     scene_json: Option<&[u8]>,
 ) -> Result<Vec<u8>, ClipboardError> {
+    if !bounds.origin_x_pt.is_finite() || !bounds.origin_y_pt.is_finite() {
+        return Err(invalid(format!(
+            "EMF origin must be finite, got ({}, {}) pt",
+            bounds.origin_x_pt, bounds.origin_y_pt
+        )));
+    }
+    let size_pt = [bounds.width_pt, bounds.height_pt];
     let page = PageMap::new(size_pt, ops)?;
     let backdrop = background_rgba.map_or(WHITE, |c| blend_over(c, WHITE));
 
@@ -232,7 +282,7 @@ fn encode_page(
             PaintOp::Stroke(_) | PaintOp::Fill(_) => {}
         }
     }
-    w.finish(scene_json)
+    w.finish(scene_json, bounds)
 }
 
 /// Source-over compositing of a straight-alpha color onto an opaque backdrop.
@@ -533,7 +583,11 @@ impl EmfWriter {
         [left, top, right, bottom]
     }
 
-    fn finish(mut self, scene_json: Option<&[u8]>) -> Result<Vec<u8>, ClipboardError> {
+    fn finish(
+        mut self,
+        scene_json: Option<&[u8]>,
+        bounds: EmfPhysicalBounds,
+    ) -> Result<Vec<u8>, ClipboardError> {
         if let Some((_, handle)) = self.pen {
             self.select_pen(STOCK_NULL_PEN);
             self.record(EMR_DELETEOBJECT, &[handle]);
@@ -543,11 +597,12 @@ impl EmfWriter {
             self.record(EMR_DELETEOBJECT, &[handle]);
         }
         if let Some(scene) = scene_json {
-            if scene.is_empty() || scene.len() > MAX_EMR_COMMENT_SCENE_BYTES {
+            if scene.is_empty() || scene.len() > MAX_EMR_COMMENT_V2_SCENE_BYTES {
                 return Err(invalid("embedded scene JSON is empty or exceeds 4 GiB"));
             }
-            self.out
-                .extend_from_slice(&encode_emr_comment_record(scene));
+            let comment = encode_emr_comment_record_with_bounds(scene, bounds)
+                .ok_or_else(|| invalid("invalid EMF physical bounds or oversized scene JSON"))?;
+            self.out.extend_from_slice(&comment);
             self.records += 1;
         }
         // No palette: entry count, offset to the (empty) entries, and the trailing record size.
@@ -582,10 +637,19 @@ impl EmfWriter {
 }
 
 /// Clipboard representations offered on Windows for a vector copy.
+///
+/// Strictly passive formats (native scene, binary CDX, CDXML, `CF_ENHMETAFILE`, SVG, PNG,
+/// `CF_DIB`); never registers Windows COM/OLE2 `IOleObject` formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WindowsVectorFormat {
-    /// Native editable scene JSON.
+    /// Native editable scene JSON (`org.bioforhumanity.bondsmith.scene`).
     Scene,
+    /// Passive binary CDX interchange format (`WIN_FORMAT_CDX`, `VjCD0100`).
+    Cdx,
+    /// Passive CDXML format (`WIN_FORMAT_CDXML`).
+    Cdxml,
+    /// Passive alternate CDXML format (`CDXML`).
+    CdxmlAlt,
     /// `CF_ENHMETAFILE`.
     EnhMetafile,
     Svg,
@@ -596,11 +660,11 @@ pub enum WindowsVectorFormat {
 
 /// Offer order on the Windows clipboard; consumers usually take the first format they understand.
 #[must_use]
-pub const fn windows_vector_format_order(profile: CopyProfile) -> [WindowsVectorFormat; 5] {
-    use WindowsVectorFormat::{Dib, EnhMetafile, Png, Scene, Svg};
+pub const fn windows_vector_format_order(profile: CopyProfile) -> [WindowsVectorFormat; 8] {
+    use WindowsVectorFormat::{Cdx, Cdxml, CdxmlAlt, Dib, EnhMetafile, Png, Scene, Svg};
     match profile {
-        CopyProfile::UniversalMac => [Scene, EnhMetafile, Svg, Png, Dib],
-        CopyProfile::MsOfficeSvgFirst => [Scene, Svg, EnhMetafile, Png, Dib],
+        CopyProfile::UniversalMac => [Scene, Cdx, Cdxml, CdxmlAlt, EnhMetafile, Svg, Png, Dib],
+        CopyProfile::MsOfficeSvgFirst => [Scene, Cdx, Cdxml, CdxmlAlt, Svg, EnhMetafile, Png, Dib],
     }
 }
 
@@ -1490,14 +1554,14 @@ mod tests {
 
     #[test]
     fn windows_offer_order_follows_the_copy_profile() {
-        use WindowsVectorFormat::{Dib, EnhMetafile, Png, Scene, Svg};
+        use WindowsVectorFormat::{Cdx, Cdxml, CdxmlAlt, Dib, EnhMetafile, Png, Scene, Svg};
         assert_eq!(
             windows_vector_format_order(CopyProfile::UniversalMac),
-            [Scene, EnhMetafile, Svg, Png, Dib]
+            [Scene, Cdx, Cdxml, CdxmlAlt, EnhMetafile, Svg, Png, Dib]
         );
         assert_eq!(
             windows_vector_format_order(CopyProfile::MsOfficeSvgFirst),
-            [Scene, Svg, EnhMetafile, Png, Dib]
+            [Scene, Cdx, Cdxml, CdxmlAlt, Svg, EnhMetafile, Png, Dib]
         );
     }
 
