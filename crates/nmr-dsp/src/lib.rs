@@ -19,6 +19,7 @@ pub mod forward_nmr_3d;
 pub mod heteronuclei;
 pub mod impurities;
 pub mod multiplet;
+pub mod nus2d;
 pub mod phase;
 pub mod pipeline;
 pub mod pipeline2d;
@@ -46,6 +47,11 @@ pub use multiplet::{
     calibrate_integrals, format_experimental_1d, integrate_region, pick_peaks_1d,
     solvent_exclusion_windows, solvent_exclusion_windows_for_nucleus,
 };
+pub use nus2d::{
+    DEFAULT_IST_ALPHA_END, DEFAULT_IST_ALPHA_START, DEFAULT_IST_BREGMAN_STEP,
+    DEFAULT_IST_CONVERGENCE_TOL, DEFAULT_IST_ITERATIONS, IstColumnResult, IstConfig, IstWorkspace,
+    MAX_NUS_F1_POINTS, reconstruct_ist_s, reconstruct_ist_s_column, validate_nus_schedule,
+};
 pub use phase::{
     AutoPhaseConfig, AutoPhaseMethod, AutoPhaseResult, NMR1_FLAG_AUTO_PHASED,
     NMR1_FLAG_BASELINE_APPLIED, NMR1_FLAG_SOLVENT_REFERENCED, NMR1_HEADER_BYTES, NMR1_MAGIC,
@@ -58,6 +64,7 @@ pub use pipeline::{
     DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_ENTRIES, DspRecipe1D, MinMaxPyramid, Pipeline1D,
     Processed1D,
 };
+pub use pipeline2d::derive_default_f1_phase;
 pub use reference::{
     FULMER_SOLVENT_TABLE, IUPAC_XI_1H, IUPAC_XI_13C, IUPAC_XI_15N, IUPAC_XI_19F, IUPAC_XI_31P,
     Solvent, SolventMultiplet, SolventReferenceEntry, SolventReferenceResult,

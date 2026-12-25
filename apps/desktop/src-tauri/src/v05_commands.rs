@@ -1053,6 +1053,7 @@ fn processed_2d_from_matrix(matrix: Processed2DMatrix) -> Result<Processed2D, St
         noise_sigma,
         is_phase_edited: matrix.is_phase_edited,
         recipe_hash,
+        f1_folding_warnings: Vec::new(),
     })
 }
 
@@ -4217,7 +4218,9 @@ fn bond_orders_compatible(conf_order: u8, scene_order: PredictBondOrder, scene_b
         PredictBondOrder::Triple => conf_order == 3,
         PredictBondOrder::Aromatic => matches!(conf_order, 1 | 2 | 4),
         PredictBondOrder::Single => conf_order == 1 || (conf_order == 4 && scene_both_arom),
-        PredictBondOrder::Double => conf_order == 2 || (conf_order == 4 && scene_both_arom),
+        PredictBondOrder::Double | PredictBondOrder::DoubleStereo(_) => {
+            conf_order == 2 || (conf_order == 4 && scene_both_arom)
+        }
     }
 }
 

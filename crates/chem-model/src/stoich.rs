@@ -20,6 +20,12 @@ use serde::{Deserialize, Serialize};
 use crate::ids::AtomId;
 use crate::scene::{BondOrder, Point2D, SceneAtom, SceneBond, SceneGraph, SuperatomGroup};
 use crate::scheme::{ArrowKind, SchemeArrow};
+use crate::study::{Compound, SaltForm};
+
+/// CODATA 2022 proton mass (`m(1H) - m(e-)`) in unified atomic mass units (Da) for `[M + H]+` HRMS.
+pub const PROTON_EXACT_MASS_DA: f64 = 1.007_276_466_621;
+/// CODATA 2022 sodium cation mass (`m(23Na) - m(e-)`) in unified atomic mass units (Da) for `[M + Na]+` HRMS.
+pub const SODIUM_ION_EXACT_MASS_DA: f64 = 22.989_220_702_09;
 
 /// Maximum recursion depth when expanding condensed superatom formulas.
 const MAX_FORMULA_PARSE_DEPTH: usize = 8;
@@ -698,6 +704,130 @@ pub fn parse_salt_formula(input: &str) -> Result<SaltFormula, SaltFormulaError> 
         exact_mass,
         element_counts,
         fragments,
+    })
+}
+
+/// Split mass summary separating the **dissociated parent free-base exact mass** (for HRMS
+/// `[M + H]+` / `[M + Na]+` / `[M - H]-` verification) from the **full salt + solvate average MW**
+/// (for bench weighing, molar equivalents, and isolated % yield calculations).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParentSaltMassSummary {
+    /// Hill-system formula of the parent free-base structure alone (e.g., `"C12H18N2O"`).
+    pub parent_formula: String,
+    /// Human-readable dotted salt notation (e.g., `"C12H18N2O·1.4TFA"`).
+    pub salt_display_formula: String,
+    /// Combined fractional Hill-system formula across parent + all counterions/solvates.
+    pub combined_hill_formula: String,
+    /// Monoisotopic exact mass (Da) of the parent free base ONLY (used for HRMS!).
+    pub free_base_exact_mass: f64,
+    /// Theoretical HRMS `[M + H]+` exact *m*/*z* of the parent free base.
+    pub free_base_m_plus_h_mz: f64,
+    /// Theoretical HRMS `[M + Na]+` exact *m*/*z* of the parent free base.
+    pub free_base_m_plus_na_mz: f64,
+    /// Theoretical HRMS `[M - H]-` exact *m*/*z* of the parent free base.
+    pub free_base_m_minus_h_mz: f64,
+    /// IUPAC average molecular weight (g·mol⁻¹) of the parent free base alone.
+    pub free_base_average_mw: f64,
+    /// Effective bench molecular weight (g·mol⁻¹) including all counterions and solvates
+    /// (`parent_mw + sum(equiv_i * counterion_mw_i)`), used for weighing and % yield.
+    pub bench_salt_mw: f64,
+}
+
+/// Computes parent free-base HRMS exact masses alongside full salt+solvate bench molecular weight
+/// from a parent [`SceneGraph`] and its attached [`SaltForm`] records (e.g. `1.4 equiv TFA` from
+/// `19F qNMR`).
+///
+/// # Errors
+/// Returns [`SaltFormulaError`] if any `SaltForm` has a non-finite or non-positive `equivalents`
+/// or an unrecognized counterion/solvate formula.
+pub fn compute_parent_salt_masses(
+    parent_scene: &SceneGraph,
+    salt_forms: &[SaltForm],
+) -> Result<ParentSaltMassSummary, SaltFormulaError> {
+    let parent = calculate_scene_formula(parent_scene);
+    let mut element_counts: BTreeMap<String, f64> = parent
+        .element_counts
+        .iter()
+        .map(|(k, &v)| (k.clone(), f64::from(v)))
+        .collect();
+    let mut bench_salt_mw = parent.average_mw;
+    let mut salt_display_formula = parent.formula.clone();
+
+    for sf in salt_forms {
+        let eq = sf.equivalents;
+        if !eq.is_finite() || eq < 1e-4 || eq > f64::from(MAX_FORMULA_MULTIPLIER) {
+            return Err(SaltFormulaError::InvalidCoefficient(format!(
+                "{} {}",
+                eq, sf.counterion_formula
+            )));
+        }
+        let parsed = parse_salt_formula(sf.counterion_formula.trim())?;
+        bench_salt_mw += eq * parsed.average_mw;
+        for (sym, &cnt) in &parsed.element_counts {
+            *element_counts.entry(sym.clone()).or_insert(0.0) += eq * cnt;
+        }
+        if !salt_display_formula.is_empty() {
+            salt_display_formula.push('·');
+        }
+        push_fractional_count(&mut salt_display_formula, eq);
+        salt_display_formula.push_str(&parsed.formula);
+    }
+
+    let free_base_exact = parent.exact_mass;
+    Ok(ParentSaltMassSummary {
+        parent_formula: parent.formula,
+        salt_display_formula,
+        combined_hill_formula: format_fractional_hill(&element_counts),
+        free_base_exact_mass: free_base_exact,
+        free_base_m_plus_h_mz: sanitize_non_negative(free_base_exact + PROTON_EXACT_MASS_DA),
+        free_base_m_plus_na_mz: sanitize_non_negative(free_base_exact + SODIUM_ION_EXACT_MASS_DA),
+        free_base_m_minus_h_mz: sanitize_non_negative(free_base_exact - PROTON_EXACT_MASS_DA),
+        free_base_average_mw: parent.average_mw,
+        bench_salt_mw: sanitize_non_negative(bench_salt_mw),
+    })
+}
+
+/// Convenience wrapper computing [`ParentSaltMassSummary`] directly for a [`Compound`].
+pub fn compute_compound_masses(
+    compound: &Compound,
+) -> Result<ParentSaltMassSummary, SaltFormulaError> {
+    compute_parent_salt_masses(&compound.structure, &compound.meta.salt_forms)
+}
+
+/// Builds a [`StoichRowInput`] for `compound` using its **salt + solvate bench MW**
+/// (`ParentSaltMassSummary::bench_salt_mw`) and optional `qnmr_purity_pct` from
+/// `compound.meta.characterization`, so reaction weighing and isolated % yield properly account
+/// for fractional salts (e.g., `1.4 equiv TFA`) while `compound` retains its free-base HRMS mass.
+pub fn stoich_row_from_compound(
+    compound: &Compound,
+    role: StoichRole,
+    equivalents: f64,
+    is_limiting: bool,
+) -> Result<StoichRowInput, SaltFormulaError> {
+    let masses = compute_compound_masses(compound)?;
+    let purity_pct = compound
+        .meta
+        .characterization
+        .as_ref()
+        .and_then(|c| c.qnmr_purity_pct)
+        .filter(|p| p.is_finite() && *p > 0.0 && *p <= 100.0)
+        .unwrap_or(100.0);
+    let name = compound
+        .meta
+        .name
+        .clone()
+        .unwrap_or_else(|| compound.meta.display_label.clone());
+    Ok(StoichRowInput {
+        component_id: compound.meta.id.clone(),
+        name,
+        role,
+        formula: masses.salt_display_formula,
+        mw: round4(masses.bench_salt_mw),
+        equivalents,
+        density_g_ml: None,
+        molarity_m: None,
+        purity_pct,
+        is_limiting,
     })
 }
 

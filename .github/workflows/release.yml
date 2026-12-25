@@ -134,7 +134,7 @@ jobs:
             bridge_target: darwin-x64
             arch: x64
             artifact_name: bondsmith-macos-x64
-          - label: Windows x64 (NSIS)
+          - label: Windows x64 (NSIS & MSI)
             os: windows-2022
             bridge_target: windows-x64
             arch: x64
@@ -146,6 +146,9 @@ jobs:
             artifact_name: bondsmith-linux-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      HAS_WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
+      HAS_AZURE_TRUSTED_SIGNING: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' && secrets.AZURE_TRUSTED_SIGNING_ACCOUNT != '' && secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -244,13 +247,30 @@ jobs:
           pnpm install --no-frozen-lockfile
           pnpm --filter @bondsmith/desktop build
 
-      - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp wrapper & deterministic DMG
+      - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp wrapper, signing & deterministic DMG
         if: runner.os == 'macOS'
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
+          STAGE_DIR=""
+          SIGNING_TMP=""
+          KEYCHAIN_PATH=""
+          cleanup_macos_build() {
+            rm -rf "${STAGE_DIR:-}" "${SIGNING_TMP:-}" /tmp/bondsmith-mcp-symlink
+            if [ -n "${KEYCHAIN_PATH:-}" ]; then
+              security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_macos_build EXIT
+
           (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles app)
           APP_PATH="apps/desktop/src-tauri/target/release/bundle/macos/BondSmith.app"
           test -d "$APP_PATH"
@@ -271,15 +291,54 @@ jobs:
           cp -R apps/desktop/src-tauri/release-res/styles "$APP_PATH/Contents/Resources/"
           cp -R apps/desktop/src-tauri/release-res/assets "$APP_PATH/Contents/Resources/"
           cp -R apps/desktop/src-tauri/release-res/samples "$APP_PATH/Contents/Resources/"
-          codesign --force --deep --sign - "$APP_PATH"
-          codesign --verify --deep --strict "$APP_PATH"
+
+          SIGN_IDENTITY=""
+          if [ -n "${APPLE_CERTIFICATE:-}" ]; then
+            SIGNING_TMP="$(mktemp -d)"
+            P12_PATH="$SIGNING_TMP/developer-id.p12"
+            KEYCHAIN_PATH="$SIGNING_TMP/bondsmith-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -base64 24)"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$P12_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            EXISTING_KEYCHAINS=()
+            while IFS= read -r kc; do
+              kc="${kc#\"}"
+              kc="${kc%\"}"
+              [ -n "$kc" ] && EXISTING_KEYCHAINS+=("$kc")
+            done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+            security import "$P12_PATH" \
+              -P "${APPLE_CERTIFICATE_PASSWORD:-}" \
+              -A -t cert -f pkcs12 \
+              -k "$KEYCHAIN_PATH" \
+              -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+              SIGN_IDENTITY="$APPLE_SIGNING_IDENTITY"
+            else
+              SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+            fi
+            if [ -z "$SIGN_IDENTITY" ]; then
+              echo "::error::APPLE_CERTIFICATE was provided, but no Developer ID Application signing identity was found."
+              exit 1
+            fi
+            echo "Signing BondSmith.app with Developer ID identity: ${SIGN_IDENTITY}"
+            codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
+            codesign --force --deep --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$APP_PATH"
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          else
+            echo "APPLE_CERTIFICATE secret not set; falling back to ad-hoc codesigning."
+            codesign --force --deep --sign - "$APP_PATH"
+            codesign --verify --deep --strict "$APP_PATH"
+          fi
+
           # Verify standalone launch from /tmp with BONDSMITH_RDKIT_LIB unset
           ABS_BIN="$(cd "$APP_PATH/Contents/MacOS" && pwd)/$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f ! -name 'bondsmith-mcp' | head -n 1)")"
           (cd /tmp && env -u BONDSMITH_RDKIT_LIB "$ABS_BIN" --benchmark-startup)
           # Verify bundled libchem_rdkit.dylib loads via bondsmith-mcp (direct + symlink) from /tmp with empty env
           ABS_MCP="$(cd "$APP_PATH/Contents/MacOS" && pwd)/bondsmith-mcp"
-          STAGE_DIR=""
-          trap 'rm -rf "${STAGE_DIR:-}" /tmp/bondsmith-mcp-symlink' EXIT
           MCP_PAYLOAD="$(printf '%s\n%s\n%s\n%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
@@ -328,19 +387,43 @@ jobs:
           cp -R "$APP_PATH" "$STAGE_DIR/"
           ln -s /Applications "$STAGE_DIR/Applications"
           mkdir -p release-artifacts
+          DMG_PATH="release-artifacts/BondSmith-macOS-${ARCH}.dmg"
           hdiutil create \
             -volname "BondSmith" \
             -srcfolder "$STAGE_DIR" \
             -ov \
             -format UDZO \
-            "release-artifacts/BondSmith-macOS-${ARCH}.dmg"
+            "$DMG_PATH"
+          if [ -n "$SIGN_IDENTITY" ]; then
+            codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$DMG_PATH"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+              echo "Submitting ${DMG_PATH} for Apple notarization..."
+              xcrun notarytool submit "$DMG_PATH" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_PASSWORD" \
+                --wait
+              xcrun stapler staple "$DMG_PATH"
+              xcrun stapler validate "$DMG_PATH"
+            else
+              echo "APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not all set; skipping notarization & stapling."
+            fi
+          fi
           ls -lh release-artifacts/
 
-      - name: Build Windows x64 NSIS installer with bundled chem_rdkit.dll & bondsmith-mcp.exe
+      - name: Build Windows x64 NSIS & MSI installers with bundled chem_rdkit.dll, bondsmith-mcp.exe & optional signtool signing
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
           set -euo pipefail
+          MCP_SMOKE_DIR=""
+          SIGN_TMP=""
+          trap 'rm -rf "${MCP_SMOKE_DIR:-}" "${SIGN_TMP:-}"' EXIT
+
           cargo build --release --locked -p bondsmith-ai --bin bondsmith-mcp
           cp target/release/bondsmith-mcp.exe apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp.exe
           node - <<'NODE'
@@ -363,10 +446,9 @@ jobs:
             JSON.stringify({ bundle: { resources } }, null, 2)
           );
           NODE
-          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles nsis --config src-tauri/tauri.release.win.json)
+          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles nsis,msi --config src-tauri/tauri.release.win.json)
           # Verify bundled chem_rdkit.dll actually loads via bondsmith-mcp.exe from an isolated /tmp directory
           MCP_SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$MCP_SMOKE_DIR"' EXIT
           cp apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp.exe "$MCP_SMOKE_DIR/"
           cp apps/desktop/src-tauri/libchem_rdkit/chem_rdkit.dll "$MCP_SMOKE_DIR/"
           MCP_PAYLOAD="$(printf '%s\n%s\n%s\n%s\n%s\n' \
@@ -410,7 +492,50 @@ jobs:
           EXE=$(find apps/desktop/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*.exe' | head -n 1)
           test -f "$EXE"
           cp "$EXE" release-artifacts/BondSmith-Windows-x64-Setup.exe
+          MSI=$(find apps/desktop/src-tauri/target/release/bundle/msi -maxdepth 1 -type f -name '*.msi' 2>/dev/null | head -n 1 || true)
+          if [ -n "$MSI" ] && [ -f "$MSI" ]; then
+            cp "$MSI" release-artifacts/BondSmith-Windows-x64.msi
+          fi
+
+          if [ -n "${WINDOWS_CERTIFICATE:-}" ]; then
+            SIGNTOOL="$(find "/c/Program Files (x86)/Windows Kits/10/bin" -type f -path '*/x64/signtool.exe' 2>/dev/null | sort -V | tail -n 1 || command -v signtool.exe || true)"
+            if [ -z "$SIGNTOOL" ]; then
+              echo "::error::WINDOWS_CERTIFICATE was provided, but signtool.exe was not found on runner."
+              exit 1
+            fi
+            SIGN_TMP="$(mktemp -d)"
+            PFX_PATH="$SIGN_TMP/bondsmith-win.pfx"
+            printf '%s' "$WINDOWS_CERTIFICATE" | base64 --decode > "$PFX_PATH"
+            PFX_WIN="$(cygpath -w "$PFX_PATH")"
+            TS_URL="${WINDOWS_TIMESTAMP_URL:-http://timestamp.digicert.com}"
+            for artifact in release-artifacts/*.exe release-artifacts/*.msi; do
+              [ -f "$artifact" ] || continue
+              TARGET_WIN="$(cygpath -w "$artifact")"
+              echo "Signing ${artifact} with signtool.exe..."
+              MSYS_NO_PATHCONV=1 "$SIGNTOOL" sign /fd SHA256 /tr "$TS_URL" /td SHA256 /f "$PFX_WIN" /p "${WINDOWS_CERTIFICATE_PASSWORD:-}" "$TARGET_WIN"
+              MSYS_NO_PATHCONV=1 "$SIGNTOOL" verify /pa "$TARGET_WIN"
+            done
+          else
+            echo "WINDOWS_CERTIFICATE secret not set; skipping signtool signing (Azure Trusted Signing runs next if configured)."
+          fi
           ls -lh release-artifacts/
+
+      - name: Sign Windows installers with Azure Trusted Signing (when configured)
+        if: runner.os == 'Windows' && env.HAS_WINDOWS_CERTIFICATE != 'true' && env.HAS_AZURE_TRUSTED_SIGNING == 'true'
+        uses: azure/trusted-signing-action@v0.5.7
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        with:
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+          files-folder: release-artifacts
+          files-folder-filter: exe,msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Build Linux x64 .deb & .AppImage with bundled libchem_rdkit.so & bondsmith-mcp wrapper
         if: runner.os == 'Linux'
@@ -533,12 +658,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all installer artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
 
-      - name: Verify all 5 installers, generate SHA256SUMS.txt & publish
+      - name: Verify installers, generate SPDX/CycloneDX SBOM & SHA256SUMS.txt & publish
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -554,6 +682,7 @@ jobs:
             "BondSmith-Linux-x64.deb"
             "BondSmith-Linux-x64.AppImage"
           )
+          CHECKSUM_FILES=()
           for name in "${EXPECTED[@]}"; do
             MATCH=$(find dist-artifacts -type f -name "$name" | head -n 1)
             if [ -z "$MATCH" ] || [ ! -f "$MATCH" ]; then
@@ -561,23 +690,309 @@ jobs:
               exit 1
             fi
             cp "$MATCH" "final-release/${name}"
+            CHECKSUM_FILES+=("${name}")
           done
+          MSI_MATCH=$(find dist-artifacts -type f -name "BondSmith-Windows-x64.msi" | head -n 1 || true)
+          if [ -n "$MSI_MATCH" ] && [ -f "$MSI_MATCH" ]; then
+            cp "$MSI_MATCH" "final-release/BondSmith-Windows-x64.msi"
+            CHECKSUM_FILES+=("BondSmith-Windows-x64.msi")
+          fi
+
+          python3 - "$TAG" "$GH_REPO" <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import pathlib
+          import re
+          import sys
+          import uuid
+
+          tag = sys.argv[1]
+          repo = sys.argv[2]
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          out_dir = pathlib.Path("final-release")
+
+          def sha256_file(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          # 1. Collect Cargo packages from workspace Cargo.lock files (Python 3.10 stdlib compatible)
+          cargo_pkgs = {}
+          for lock_rel in (
+              "Cargo.lock",
+              "apps/desktop/src-tauri/Cargo.lock",
+              "crates/bondsmith-wasm/Cargo.lock",
+              "crates/tauri-plugin-bondsmith/Cargo.lock",
+          ):
+              lock_path = pathlib.Path(lock_rel)
+              if not lock_path.is_file():
+                  continue
+              cur = {}
+              for raw_line in lock_path.read_text(encoding="utf-8").splitlines():
+                  line = raw_line.strip()
+                  if line == "[[package]]":
+                      if "name" in cur and "version" in cur:
+                          cargo_pkgs[(cur["name"], cur["version"])] = cur
+                      cur = {}
+                  elif line.startswith("name = "):
+                      cur["name"] = line.split("=", 1)[1].strip().strip('"')
+                  elif line.startswith("version = "):
+                      cur["version"] = line.split("=", 1)[1].strip().strip('"')
+                  elif line.startswith("checksum = "):
+                      cur["checksum"] = line.split("=", 1)[1].strip().strip('"')
+              if "name" in cur and "version" in cur:
+                  cargo_pkgs[(cur["name"], cur["version"])] = cur
+
+          # 2. Collect npm dependencies from package.json manifests
+          npm_pkgs = {}
+          for pkg_rel in ("package.json", "apps/desktop/package.json"):
+              pkg_path = pathlib.Path(pkg_rel)
+              if not pkg_path.is_file():
+                  continue
+              data = json.loads(pkg_path.read_text(encoding="utf-8"))
+              for section in ("dependencies", "devDependencies"):
+                  for name, ver in (data.get(section) or {}).items():
+                      npm_pkgs[(name, str(ver))] = {"name": name, "version": str(ver)}
+
+          # 3. Collect pinned native RDKit bridge dependencies from versions.cmake
+          native_pkgs = []
+          cmake_path = pathlib.Path("native/rdkit-bridge/cmake/versions.cmake")
+          if cmake_path.is_file():
+              cmake_text = cmake_path.read_text(encoding="utf-8")
+              def cmake_var(var_name: str) -> str:
+                  m = re.search(rf'set\({re.escape(var_name)}\s+"([^"]+)"\)', cmake_text)
+                  return m.group(1) if m else ""
+              native_specs = [
+                  ("rdkit", "BONDSMITH_RDKIT_VERSION", "BONDSMITH_RDKIT_SHA256", "BSD-3-Clause"),
+                  ("coordgenlibs", "BONDSMITH_COORDGEN_VERSION", "BONDSMITH_COORDGEN_SHA256", "BSD-3-Clause"),
+                  ("maeparser", "BONDSMITH_MAEPARSER_VERSION", "BONDSMITH_MAEPARSER_SHA256", "BSD-3-Clause"),
+                  ("inchi", "BONDSMITH_INCHI_VERSION", "BONDSMITH_INCHI_SHA256", "MIT"),
+                  ("boost-headers", "BONDSMITH_BOOST_VERSION", "BONDSMITH_BOOST_SHA256", "BSL-1.0"),
+              ]
+              for name, ver_var, sha_var, lic in native_specs:
+                  ver = cmake_var(ver_var)
+                  if ver:
+                      native_pkgs.append({
+                          "name": name,
+                          "version": ver,
+                          "sha256": cmake_var(sha_var),
+                          "license": lic,
+                      })
+
+          # 4. Collect staged installer artifacts and their SHA-256 digests
+          artifact_entries = []
+          for p in sorted(out_dir.iterdir()):
+              if p.is_file() and p.name not in ("SHA256SUMS.txt", "sbom.spdx.json", "sbom.cdx.json"):
+                  artifact_entries.append({
+                      "name": p.name,
+                      "sha256": sha256_file(p),
+                      "size": p.stat().st_size,
+                  })
+
+          def spdx_id(prefix: str, text: str) -> str:
+              return f"SPDXRef-{prefix}-" + re.sub(r"[^A-Za-z0-9.-]", "-", text)
+
+          # Build SPDX 2.3 JSON
+          spdx_packages = [
+              {
+                  "name": "BondSmith",
+                  "SPDXID": "SPDXRef-Package-BondSmith",
+                  "versionInfo": tag.lstrip("v"),
+                  "downloadLocation": f"https://github.com/{repo}/releases/tag/{tag}",
+                  "filesAnalyzed": False,
+                  "licenseConcluded": "MIT",
+                  "licenseDeclared": "MIT",
+                  "copyrightText": "NOASSERTION",
+              }
+          ]
+          spdx_rels = [
+              {
+                  "spdxElementId": "SPDXRef-DOCUMENT",
+                  "relationshipType": "DESCRIBES",
+                  "relatedSpdxElement": "SPDXRef-Package-BondSmith",
+              }
+          ]
+          for idx, art in enumerate(artifact_entries):
+              sid = spdx_id("Artifact", f"{idx}-{art['name']}")
+              spdx_packages.append({
+                  "name": art["name"],
+                  "SPDXID": sid,
+                  "versionInfo": tag.lstrip("v"),
+                  "downloadLocation": f"https://github.com/{repo}/releases/download/{tag}/{art['name']}",
+                  "filesAnalyzed": False,
+                  "checksums": [{"algorithm": "SHA256", "checksumValue": art["sha256"]}],
+                  "licenseConcluded": "MIT",
+                  "licenseDeclared": "MIT",
+                  "copyrightText": "NOASSERTION",
+              })
+              spdx_rels.append({
+                  "spdxElementId": "SPDXRef-Package-BondSmith",
+                  "relationshipType": "CONTAINS",
+                  "relatedSpdxElement": sid,
+              })
+          for (name, ver), info in sorted(cargo_pkgs.items()):
+              sid = spdx_id("Cargo", f"{name}-{ver}")
+              pkg = {
+                  "name": name,
+                  "SPDXID": sid,
+                  "versionInfo": ver,
+                  "downloadLocation": "NOASSERTION",
+                  "filesAnalyzed": False,
+                  "externalRefs": [{
+                      "referenceCategory": "PACKAGE-MANAGER",
+                      "referenceType": "purl",
+                      "referenceLocator": f"pkg:cargo/{name}@{ver}",
+                  }],
+                  "copyrightText": "NOASSERTION",
+              }
+              if info.get("checksum"):
+                  pkg["checksums"] = [{"algorithm": "SHA256", "checksumValue": info["checksum"]}]
+              spdx_packages.append(pkg)
+              spdx_rels.append({
+                  "spdxElementId": "SPDXRef-Package-BondSmith",
+                  "relationshipType": "DEPENDS_ON",
+                  "relatedSpdxElement": sid,
+              })
+          for (name, ver) in sorted(npm_pkgs):
+              sid = spdx_id("Npm", f"{name}-{ver}")
+              spdx_packages.append({
+                  "name": name,
+                  "SPDXID": sid,
+                  "versionInfo": ver,
+                  "downloadLocation": "NOASSERTION",
+                  "filesAnalyzed": False,
+                  "externalRefs": [{
+                      "referenceCategory": "PACKAGE-MANAGER",
+                      "referenceType": "purl",
+                      "referenceLocator": f"pkg:npm/{name.replace('@', '%40')}@{ver}",
+                  }],
+                  "copyrightText": "NOASSERTION",
+              })
+              spdx_rels.append({
+                  "spdxElementId": "SPDXRef-Package-BondSmith",
+                  "relationshipType": "DEPENDS_ON",
+                  "relatedSpdxElement": sid,
+              })
+          for npkg in native_pkgs:
+              sid = spdx_id("Native", f"{npkg['name']}-{npkg['version']}")
+              pkg = {
+                  "name": npkg["name"],
+                  "SPDXID": sid,
+                  "versionInfo": npkg["version"],
+                  "downloadLocation": "NOASSERTION",
+                  "filesAnalyzed": False,
+                  "licenseConcluded": npkg["license"],
+                  "licenseDeclared": npkg["license"],
+                  "copyrightText": "NOASSERTION",
+              }
+              if npkg["sha256"]:
+                  pkg["checksums"] = [{"algorithm": "SHA256", "checksumValue": npkg["sha256"]}]
+              spdx_packages.append(pkg)
+              spdx_rels.append({
+                  "spdxElementId": "SPDXRef-Package-BondSmith",
+                  "relationshipType": "DEPENDS_ON",
+                  "relatedSpdxElement": sid,
+              })
+
+          spdx_doc = {
+              "spdxVersion": "SPDX-2.3",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": f"BondSmith-{tag}",
+              "documentNamespace": f"https://github.com/{repo}/releases/tag/{tag}/sbom.spdx.json",
+              "creationInfo": {
+                  "created": now,
+                  "creators": ["Tool: BondSmith-Release-Workflow"],
+              },
+              "packages": spdx_packages,
+              "relationships": spdx_rels,
+          }
+          (out_dir / "sbom.spdx.json").write_text(json.dumps(spdx_doc, indent=2) + "\n", encoding="utf-8")
+
+          # Build CycloneDX 1.5 JSON
+          cdx_components = []
+          for art in artifact_entries:
+              cdx_components.append({
+                  "type": "file",
+                  "name": art["name"],
+                  "version": tag.lstrip("v"),
+                  "hashes": [{"alg": "SHA-256", "content": art["sha256"]}],
+              })
+          for (name, ver), info in sorted(cargo_pkgs.items()):
+              comp = {
+                  "type": "library",
+                  "name": name,
+                  "version": ver,
+                  "purl": f"pkg:cargo/{name}@{ver}",
+              }
+              if info.get("checksum"):
+                  comp["hashes"] = [{"alg": "SHA-256", "content": info["checksum"]}]
+              cdx_components.append(comp)
+          for (name, ver) in sorted(npm_pkgs):
+              cdx_components.append({
+                  "type": "library",
+                  "name": name,
+                  "version": ver,
+                  "purl": f"pkg:npm/{name.replace('@', '%40')}@{ver}",
+              })
+          for npkg in native_pkgs:
+              comp = {
+                  "type": "library",
+                  "name": npkg["name"],
+                  "version": npkg["version"],
+                  "licenses": [{"license": {"id": npkg["license"]}}],
+              }
+              if npkg["sha256"]:
+                  comp["hashes"] = [{"alg": "SHA-256", "content": npkg["sha256"]}]
+              cdx_components.append(comp)
+
+          cdx_doc = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'https://github.com/{repo}/releases/tag/{tag}')}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": now,
+                  "component": {
+                      "type": "application",
+                      "name": "BondSmith",
+                      "version": tag.lstrip("v"),
+                      "licenses": [{"license": {"id": "MIT"}}],
+                  },
+              },
+              "components": cdx_components,
+          }
+          (out_dir / "sbom.cdx.json").write_text(json.dumps(cdx_doc, indent=2) + "\n", encoding="utf-8")
+          print(f"Generated sbom.spdx.json ({len(spdx_packages)} packages) and sbom.cdx.json ({len(cdx_components)} components).")
+          PY
+
+          CHECKSUM_FILES+=("sbom.spdx.json" "sbom.cdx.json")
           (
             cd final-release
-            sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+            sha256sum "${CHECKSUM_FILES[@]}" > SHA256SUMS.txt
           )
           cat final-release/SHA256SUMS.txt
+
+          MSI_ROW=""
+          if [ -f "final-release/BondSmith-Windows-x64.msi" ]; then
+            MSI_ROW="| **Windows Enterprise MSI (x64)** | [BondSmith-Windows-x64.msi](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/BondSmith-Windows-x64.msi) | MSI installer for managed Windows deployments (\`msiexec /i BondSmith-Windows-x64.msi\`) |"
+          fi
 
           cat <<'EOF' | sed -e "s|__TAG__|${TAG}|g" -e "s|__REPO__|${GITHUB_REPOSITORY}|g" > /tmp/release-notes.md
           ### Which installer should I download?
 
           | Platform | Download | First-Launch Notes |
           | :--- | :--- | :--- |
-          | **macOS (Apple Silicon M1–M4)** | [BondSmith-macOS-arm64.dmg](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-macOS-arm64.dmg) | Drag `BondSmith.app` to Applications. Ad-hoc signed build: on first launch allow once in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/BondSmith.app` |
-          | **macOS (Intel x64)** | [BondSmith-macOS-x64.dmg](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-macOS-x64.dmg) | Drag `BondSmith.app` to Applications (`xattr -cr /Applications/BondSmith.app` if Gatekeeper prompts) |
-          | **Windows (10 / 11 64-bit)** | [BondSmith-Windows-x64-Setup.exe](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Windows-x64-Setup.exe) | Run installer (click **More info → Run anyway** if SmartScreen prompts) |
+          | **macOS (Apple Silicon M1–M4)** | [BondSmith-macOS-arm64.dmg](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-macOS-arm64.dmg) | Drag `BondSmith.app` to Applications. On ad-hoc signed builds, allow once in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/BondSmith.app` |
+          | **macOS (Intel x64)** | [BondSmith-macOS-x64.dmg](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-macOS-x64.dmg) | Drag `BondSmith.app` to Applications (`xattr -cr /Applications/BondSmith.app` if Gatekeeper prompts on ad-hoc builds) |
+          | **Windows (10 / 11 64-bit NSIS)** | [BondSmith-Windows-x64-Setup.exe](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Windows-x64-Setup.exe) | Run installer (click **More info → Run anyway** if SmartScreen prompts on unsigned builds) |
+          __MSI_ROW__
           | **Ubuntu / Debian (x64)** | [BondSmith-Linux-x64.deb](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Linux-x64.deb) | `sudo apt install ./BondSmith-Linux-x64.deb` (glibc 2.35+ / Ubuntu 22.04+) |
           | **Linux Portable (x64)** | [BondSmith-Linux-x64.AppImage](https://github.com/__REPO__/releases/download/__TAG__/BondSmith-Linux-x64.AppImage) | `chmod +x BondSmith-Linux-x64.AppImage && ./BondSmith-Linux-x64.AppImage` (pass `--appimage-extract-and-run` if FUSE is unavailable) |
+          | **Verification &amp; SBOM** | [SHA256SUMS.txt](https://github.com/__REPO__/releases/download/__TAG__/SHA256SUMS.txt) · [sbom.spdx.json](https://github.com/__REPO__/releases/download/__TAG__/sbom.spdx.json) · [sbom.cdx.json](https://github.com/__REPO__/releases/download/__TAG__/sbom.cdx.json) | Verify downloads against `SHA256SUMS.txt` and inspect full SPDX 2.3 / CycloneDX 1.5 dependency inventories |
 
           ### Highlights in `__TAG__`
           - **Bidirectional Interop, Extended Chemistry & Manuscript Exports:** Native read & write for binary `.cdx`, `.cdxml`, CTfile `.mol` (V2000/V3000), and multi-record `.sdf`, plus ETKDGv3/MMFF94s 3D conformer ensembles & Boltzmann `r^-6` NOE `.xyz` export, lossless embedded `SceneIR` round-trip in SVG/PDF/PNG, offline Name/CAS + systematic IUPAC parser & 64 templates (`⇧⌘N`), organometallics & polymers/S-groups/Markush, TLC plate builder, HELM 1.0 peptide/oligonucleotide builder, deterministic curved-arrow mechanism checker, LaTeX `chemfig`/TikZ, FAIR NMReData v2.0 `.sdf`, and one-click multi-page Supporting Information PDF 1.4 & OOXML Experimental `.docx` compilers.
@@ -586,8 +1001,23 @@ jobs:
           - **Med-Chem Scorecard, Isotope Simulator, Live Stoichiometry & 5 Publisher Styles:** Real-time Lipinski/Veber/QED/TPSA/LogP/pKₐ scorecard, high-res ESI adduct isotope pattern simulator, live reaction stoichiometry table (Markdown/CSV/TSV copy), event-driven 3D conformer ensemble viewer (Ball-and-Stick / Stick / Space-Fill + geometry measurement + `.xyz` export), unsaved-changes close protection, and 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
           - **DFT-GIAO Boltzmann NMR & DP4+, 3D Forward NMR, LC-HRMS/MS Adductomics & 25-Gate RDKit CASE:** Export ORCA 6 / Gaussian 16 GIAO NMR decks and xTB/CREST conformer inputs, parse outputs into Boltzmann-averaged CHESHIRE-scaled shifts and Grimblat/Sarotti DP4+ stereochemical probabilities; predict conformer-averaged 3D shifts and Haasnoot-Altona Karplus `³J` couplings; build covalent DNA/RNA/protein/GSH adduct panels and screen `.mzML` MS1/MS2 runs with tiered confidence; and audit up to 64 CASE candidates across 25 deterministic RDKit structure/spectral gates (`G01`–`G25`) with closed-loop repair directives.
           - **Standalone Browser WASM Web App (`/BondSmith/app/`):** Run the core Rust chemical drawing, template/HELM/Name-to-Structure, and 1D NMR engine directly in the browser with zero install alongside the native desktop installers.
-          - **Streaming Multimodal BYO AI + 28 Local `bondsmith-mcp` Tools:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 28 deterministic local chemistry, 1D/2D NMR, deconvolution, impurity, qNMR, CASE, SI, HELM, DFT-GIAO, 3D forward NMR, adductomics, and 25-gate verification tools, a hardened Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), and SHA-256 verified installers & updates.
+          - **Developer Automation & Provenance:** Bundles stdio `bondsmith-mcp` (28 local deterministic tools confined to `--workspace-root`), optional BYO AI drawer with Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), SPDX 2.3 & CycloneDX 1.5 SBOMs, and SHA-256 verified installers & updates.
           EOF
+
+          python3 - "$MSI_ROW" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path("/tmp/release-notes.md")
+          row = sys.argv[1]
+          lines = p.read_text(encoding="utf-8").splitlines()
+          out = []
+          for line in lines:
+              if line.strip() == "__MSI_ROW__":
+                  if row:
+                      out.append(row)
+              else:
+                  out.append(line)
+          p.write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
 
           IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"
           if [ "$IS_DRAFT" != "true" ]; then

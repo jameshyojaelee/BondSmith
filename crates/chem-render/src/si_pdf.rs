@@ -12,10 +12,12 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use chem_layout::{
-    DisplayLine, DisplayPolygon, DisplayScene, FontRegistry, LayoutOptions, LineCap, RichTextStyle,
-    compile_scene, shape_rich_text_with_options,
+    DisplayLine, DisplayPolygon, DisplayScene, DisplayVectorPath, FontRegistry, GlyphOutline,
+    LayoutOptions, LineCap, PathVerb, RichTextStyle, VectorPathLayer, compile_scene,
+    shape_rich_text_with_options,
 };
 use chem_model::{JournalStyle, RichRun, RichText, SceneGraph, TextAlign, TextScript};
+use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::destination::XyzDestination;
 use krilla::geom::{PathBuilder, Point, Rect, Size, Transform};
@@ -87,6 +89,170 @@ pub struct SupportingInfoDocument {
     pub include_toc: bool,
     pub include_hrms_summary_table: bool,
     pub compounds: Vec<SiCompoundEntry>,
+}
+
+/// Optional settings for [`compile_supporting_info_pdf_with_options`], including strict DOI-only
+/// archival footer links (`ADV-2`/`ADV-3` link-rot & DLP guardrail), stamped assigned plate
+/// structures, and automatic external 1D-on-2D margin docking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiPdfOptions {
+    /// Optional persistent archival DOI URL printed and linked in the SI footer.
+    ///
+    /// Strictly validated by [`validate_si_doi_url`]: only canonical `https://doi.org/10....`
+    /// (including Zenodo `10.5281/zenodo...` and OSF `10.17605/OSF.IO/...`),
+    /// `https://dx.doi.org/10....`, `https://zenodo.org/doi/10.5281/zenodo.<id>`, or
+    /// `https://osf.io/doi/10.17605/OSF.IO/<id>` URLs without query strings, fragments, userinfo,
+    /// or private/arbitrary hosts are accepted.
+    pub doi_url: Option<String>,
+    /// Render assigned atom numbers (`SceneAtom::atom_number`), CIP descriptors, and assignment
+    /// badges on the stamped chemical structure of every 1D and 2D spectrum plate (default `true`).
+    pub stamp_assigned_structures: bool,
+    /// Automatically dock matching compound high-res 1D spectra onto 2D F2/F1 projection margins
+    /// whenever a [`Spectrum2DExportSpec`] leaves `f2_projection` or `f1_projection` unset
+    /// (default `true`).
+    pub auto_dock_external_1d_projections: bool,
+}
+
+impl Default for SiPdfOptions {
+    fn default() -> Self {
+        Self {
+            doi_url: None,
+            stamp_assigned_structures: true,
+            auto_dock_external_1d_projections: true,
+        }
+    }
+}
+
+/// Strictly validates an opt-in Supporting Information repository link against `ADV-2` (link-rot)
+/// and `ADV-3` (DLP exfiltration via query/fragment/private/arbitrary hosts).
+///
+/// Permits ONLY HTTPS persistent DOI URIs:
+/// - `https://doi.org/10.<4..=9 digits>/<suffix>` (covers Crossref, DataCite, Zenodo, and OSF DOIs)
+/// - `https://dx.doi.org/10.<4..=9 digits>/<suffix>`
+/// - `https://zenodo.org/doi/10.5281/zenodo.<digits>`
+/// - `https://osf.io/doi/10.17605/OSF.IO/<alnum>`
+pub fn validate_si_doi_url(raw_url: &str) -> Result<String, RenderError> {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return Err(RenderError::Pdf("SI DOI URL must not be empty".to_owned()));
+    }
+    if url.len() > 160 {
+        return Err(RenderError::Pdf(
+            "SI DOI URL exceeds 160-character DLP safety bound".to_owned(),
+        ));
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(RenderError::Pdf(
+            "SI DOI URL must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    for forbidden in ['?', '#', '@', '\\'] {
+        if url.contains(forbidden) {
+            return Err(RenderError::Pdf(format!(
+                "SI DOI URL rejected (`{forbidden}` forbidden by ADV-3 DLP guardrail)"
+            )));
+        }
+    }
+    if url.contains("..") {
+        return Err(RenderError::Pdf(
+            "SI DOI URL must not contain `..` path traversal segments".to_owned(),
+        ));
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(RenderError::Pdf(
+            "SI DOI URL must use `https://` (non-HTTPS or non-DOI scheme rejected)".to_owned(),
+        ));
+    };
+    let Some((host, path)) = rest.split_once('/') else {
+        return Err(RenderError::Pdf(
+            "SI DOI URL is missing a DOI path".to_owned(),
+        ));
+    };
+    if host.contains(':') {
+        return Err(RenderError::Pdf(
+            "SI DOI URL must not specify a custom port".to_owned(),
+        ));
+    }
+
+    let validate_standard_doi = |doi: &str| -> Result<(), RenderError> {
+        let Some(after_10) = doi.strip_prefix("10.") else {
+            return Err(RenderError::Pdf(
+                "DOI path must begin with `10.<registrant>/`".to_owned(),
+            ));
+        };
+        let Some((registrant, suffix)) = after_10.split_once('/') else {
+            return Err(RenderError::Pdf(
+                "DOI path is missing `/` after registrant prefix".to_owned(),
+            ));
+        };
+        if !(4..=9).contains(&registrant.len())
+            || !registrant.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(RenderError::Pdf(format!(
+                "invalid DOI registrant code `10.{registrant}` (expected 4-9 digits)"
+            )));
+        }
+        if suffix.is_empty()
+            || suffix.len() > 96
+            || suffix.starts_with('/')
+            || suffix.ends_with('/')
+            || suffix.contains("//")
+            || !suffix.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'.' | b'_' | b'-' | b';' | b'(' | b')' | b'/')
+            })
+        {
+            return Err(RenderError::Pdf(format!(
+                "invalid or unsafe DOI suffix `{suffix}`"
+            )));
+        }
+        Ok(())
+    };
+
+    match host.to_ascii_lowercase().as_str() {
+        "doi.org" | "dx.doi.org" => {
+            validate_standard_doi(path)?;
+        }
+        "zenodo.org" => {
+            let Some(rec_id) = path.strip_prefix("doi/10.5281/zenodo.") else {
+                return Err(RenderError::Pdf(
+                    "zenodo.org URL must use canonical DOI path `https://zenodo.org/doi/10.5281/zenodo.<id>`"
+                        .to_owned(),
+                ));
+            };
+            if rec_id.is_empty()
+                || rec_id.len() > 24
+                || !rec_id.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(RenderError::Pdf(
+                    "invalid Zenodo DOI record identifier".to_owned(),
+                ));
+            }
+        }
+        "osf.io" => {
+            let lower_path = path.to_ascii_lowercase();
+            let Some(osf_id) = lower_path.strip_prefix("doi/10.17605/osf.io/") else {
+                return Err(RenderError::Pdf(
+                    "osf.io URL must use canonical DOI path `https://osf.io/doi/10.17605/OSF.IO/<id>` (or `https://doi.org/10.17605/OSF.IO/<id>`)"
+                        .to_owned(),
+                ));
+            };
+            if !(4..=24).contains(&osf_id.len())
+                || !osf_id.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return Err(RenderError::Pdf(
+                    "invalid OSF DOI identifier".to_owned(),
+                ));
+            }
+        }
+        other => {
+            return Err(RenderError::Pdf(format!(
+                "arbitrary or private host `{other}` rejected by ADV-2/ADV-3 DOI-only policy"
+            )));
+        }
+    }
+
+    Ok(url.to_owned())
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -215,6 +381,7 @@ enum PageOp {
         x: f64,
         y: f64,
         scale: f64,
+        plate_assigned: bool,
     },
 }
 
@@ -911,8 +1078,10 @@ fn plot_ops_2d(spec: &Spectrum2DExportSpec, w: f64, h: f64) -> Result<Vec<DrawOp
 
 struct Planner<'a, 's, 'f> {
     doc: &'a SupportingInfoDocument,
+    options: &'a SiPdfOptions,
     style: PageStyle,
     structures: &'a [Option<DisplayScene>],
+    plate_structures: &'a [Option<DisplayScene>],
     ts: Typesetter<'s, 'f>,
 }
 
@@ -1294,6 +1463,7 @@ impl Planner<'_, '_, '_> {
                     x: area.left,
                     y: top,
                     scale,
+                    plate_assigned: false,
                 });
                 if !code.is_empty() {
                     let (center, y) = (area.left + 0.5 * w, top + h + 3.0);
@@ -1354,18 +1524,25 @@ impl Planner<'_, '_, '_> {
             plates.push(plate);
         }
         for spec in &entry.spectra_2d {
-            let what = describe_spectrum_2d(spec);
-            let landscape = is_landscape(spec.width_pt, spec.height_pt, false);
+            let docked = if self.options.auto_dock_external_1d_projections
+                && (spec.f2_projection.is_none() || spec.f1_projection.is_none())
+            {
+                auto_dock_compound_1d_onto_2d(spec, &entry.spectra_1d)
+            } else {
+                spec.clone()
+            };
+            let what = describe_spectrum_2d(&docked);
+            let landscape = is_landscape(docked.width_pt, docked.height_pt, false);
             let plate = self
-                .plan_plate(index, &what, landscape, |w, h| plot_ops_2d(spec, w, h))
+                .plan_plate(index, &what, landscape, |w, h| plot_ops_2d(&docked, w, h))
                 .map_err(|e| context(&what, e))?;
             plates.push(plate);
         }
         Ok(())
     }
 
-    /// One full-page plate: compound heading left, numbered structure in the right corner, and
-    /// the plot filling the rest of the page (never overlapping the structure).
+    /// One full-page plate: compound heading left, numbered/assigned structure in the right corner,
+    /// and the plot filling the rest of the page (never overlapping the structure).
     fn plan_plate(
         &mut self,
         index: usize,
@@ -1380,7 +1557,10 @@ impl Planner<'_, '_, '_> {
         let code_style = LineStyle::bold(self.style.body_pt).centered();
         let mut band_h = 0.0_f64;
         let mut text_w = area.width();
-        if let Some(scene) = &self.structures[index] {
+        let plate_scene = self.plate_structures[index]
+            .as_ref()
+            .or(self.structures[index].as_ref());
+        if let Some(scene) = plate_scene {
             let max_h = if landscape { 84.0 } else { 104.0 };
             let (scale, w, h) = fit_structure(scene, 0.36 * area.width(), max_h);
             let x = area.right - w;
@@ -1389,6 +1569,7 @@ impl Planner<'_, '_, '_> {
                 x,
                 y: area.top,
                 scale,
+                plate_assigned: self.plate_structures[index].is_some(),
             });
             band_h = h;
             let code = entry.code.trim();
@@ -1441,6 +1622,61 @@ impl Planner<'_, '_, '_> {
 // Drawing.
 // -------------------------------------------------------------------------------------------------
 
+fn canonical_1d_nucleus(nuc: &str) -> &'static str {
+    let up = nuc.trim().to_ascii_uppercase();
+    if up.contains("13C") || up == "C13" || up.contains("¹³C") {
+        "13C"
+    } else if up.contains("19F") || up == "F19" || up.contains("¹⁹F") {
+        "19F"
+    } else if up.contains("31P") || up == "P31" || up.contains("³¹P") {
+        "31P"
+    } else if up.contains("15N") || up == "N15" {
+        "15N"
+    } else if up.contains("1H") || up == "H1" || up.contains("¹H") || up == "H" {
+        "1H"
+    } else {
+        ""
+    }
+}
+
+fn find_matching_external_1d<'a>(
+    nucleus: &str,
+    spectra_1d: &'a [SpectrumExportSpec],
+) -> Option<&'a SpectrumExportSpec> {
+    let target = canonical_1d_nucleus(nucleus);
+    if target.is_empty() {
+        return None;
+    }
+    // Prefer standard broad-band 1D spectrum over DEPT-edited subspectra when docking on F1/F2.
+    spectra_1d
+        .iter()
+        .find(|s| canonical_1d_nucleus(&s.nucleus) == target && dept_tag(&s.title).is_none())
+        .or_else(|| {
+            spectra_1d
+                .iter()
+                .find(|s| canonical_1d_nucleus(&s.nucleus) == target)
+        })
+}
+
+fn auto_dock_compound_1d_onto_2d(
+    spec_2d: &Spectrum2DExportSpec,
+    spectra_1d: &[SpectrumExportSpec],
+) -> Spectrum2DExportSpec {
+    let mut out = spec_2d.clone();
+    if out.f2_projection.is_none()
+        && let Some(s2) = find_matching_external_1d(&out.f2_nucleus, spectra_1d)
+    {
+        out.dock_external_f2_1d(s2);
+    }
+    if out.f1_projection.is_none()
+        && out.experiment_type != crate::spectrum2d::Spectrum2DExperiment::Dosy
+        && let Some(s1) = find_matching_external_1d(&out.f1_nucleus, spectra_1d)
+    {
+        out.dock_external_f1_1d(s1);
+    }
+    out
+}
+
 /// Compiles every compound scene once; compounds without any artwork yield `None`.
 fn compile_structures(
     doc: &SupportingInfoDocument,
@@ -1453,30 +1689,82 @@ fn compile_structures(
     doc.compounds
         .iter()
         .enumerate()
+        .map(|(index, entry)| compile_one_structure(entry, index, options, fonts))
+        .collect()
+}
+
+/// Compiles assigned structures (with `show_atom_numbers`, `show_cip_labels`, and assignment badge
+/// colors) for spectral plates whenever a compound carries atom numbers, CIP descriptors, or badges.
+fn compile_assigned_plate_structures(
+    doc: &SupportingInfoDocument,
+    fonts: &mut FontRegistry,
+    enabled: bool,
+) -> Result<Vec<Option<DisplayScene>>, RenderError> {
+    if !enabled {
+        return Ok(vec![None; doc.compounds.len()]);
+    }
+    doc.compounds
+        .iter()
+        .enumerate()
         .map(|(index, entry)| {
-            let fail = |why: String| {
-                RenderError::Pdf(format!("{}: {why}", compound_label(entry, index)))
-            };
-            let scene = compile_scene(&entry.scene, &entry.style, fonts, options)
-                .map_err(|e| fail(format!("structure layout failed: {e}")))?;
-            let is_blank = scene.backdrop_polygons.is_empty()
-                && scene.backdrop_lines.is_empty()
-                && scene.lines.is_empty()
-                && scene.polygons.is_empty()
-                && scene.glyph_outlines.is_empty();
-            if is_blank {
+            let has_assignment_annotations = entry.scene.atoms.iter().any(|a| {
+                a.atom_number.is_some()
+                    || a.cip.is_some()
+                    || a.badge.is_some()
+                    || a.color.is_some()
+            }) || entry
+                .scene
+                .bonds
+                .iter()
+                .any(|b| b.cip.is_some() || b.color.is_some())
+                || !entry.scene.ring_fills.is_empty();
+            if !has_assignment_annotations {
                 return Ok(None);
             }
-            let b = scene.bounds;
-            if ![b.min_x, b.min_y, b.width(), b.height()]
+            let has_colors = entry
+                .scene
+                .atoms
                 .iter()
-                .all(|v| v.is_finite())
-            {
-                return Err(fail("structure has non-finite bounds".to_owned()));
-            }
-            Ok(Some(scene))
+                .any(|a| a.badge.is_some() || a.color.is_some())
+                || entry.scene.bonds.iter().any(|b| b.color.is_some())
+                || !entry.scene.ring_fills.is_empty();
+            let options = LayoutOptions {
+                monochrome: !has_colors,
+                padding_pt: 2.0,
+                show_cip_labels: true,
+                show_atom_numbers: true,
+            };
+            compile_one_structure(entry, index, options, fonts)
         })
         .collect()
+}
+
+fn compile_one_structure(
+    entry: &SiCompoundEntry,
+    index: usize,
+    options: LayoutOptions,
+    fonts: &mut FontRegistry,
+) -> Result<Option<DisplayScene>, RenderError> {
+    let fail = |why: String| RenderError::Pdf(format!("{}: {why}", compound_label(entry, index)));
+    let scene = compile_scene(&entry.scene, &entry.style, fonts, options)
+        .map_err(|e| fail(format!("structure layout failed: {e}")))?;
+    let is_blank = scene.backdrop_polygons.is_empty()
+        && scene.backdrop_lines.is_empty()
+        && scene.lines.is_empty()
+        && scene.polygons.is_empty()
+        && scene.vector_paths.is_empty()
+        && scene.glyph_outlines.is_empty();
+    if is_blank {
+        return Ok(None);
+    }
+    let b = scene.bounds;
+    if ![b.min_x, b.min_y, b.width(), b.height()]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Err(fail("structure has non-finite bounds".to_owned()));
+    }
+    Ok(Some(scene))
 }
 
 fn draw_polygons(surface: &mut Surface<'_>, polygons: &[DisplayPolygon]) {
@@ -1513,6 +1801,57 @@ fn draw_lines(surface: &mut Surface<'_>, lines: &[DisplayLine]) {
     }
 }
 
+fn draw_vector_paths(surface: &mut Surface<'_>, paths: &[DisplayVectorPath], layer: VectorPathLayer) {
+    for vp in paths.iter().filter(|v| v.layer == layer) {
+        let build = || {
+            let mut pb = PathBuilder::new();
+            for &verb in &vp.verbs {
+                match verb {
+                    PathVerb::MoveTo(p) if p[0].is_finite() && p[1].is_finite() => {
+                        pb.move_to(p[0], p[1]);
+                    }
+                    PathVerb::LineTo(p) if p[0].is_finite() && p[1].is_finite() => {
+                        pb.line_to(p[0], p[1]);
+                    }
+                    PathVerb::QuadTo(c, p)
+                        if [c[0], c[1], p[0], p[1]].iter().all(|v| v.is_finite()) =>
+                    {
+                        pb.quad_to(c[0], c[1], p[0], p[1]);
+                    }
+                    PathVerb::CurveTo(c1, c2, p)
+                        if [c1[0], c1[1], c2[0], c2[1], p[0], p[1]]
+                            .iter()
+                            .all(|v| v.is_finite()) =>
+                    {
+                        pb.cubic_to(c1[0], c1[1], c2[0], c2[1], p[0], p[1]);
+                    }
+                    PathVerb::Close => pb.close(),
+                    _ => {}
+                }
+            }
+            pb
+        };
+        if let Some(fill) = vp.fill_rgba {
+            fill_builder(surface, build(), fill);
+        }
+        if let Some(stroke) = vp.stroke_rgba.filter(|_| vp.stroke_width_pt > 0.0) {
+            let cap = match vp.stroke_cap {
+                LineCap::Round => KrillaLineCap::Round,
+                LineCap::Butt => KrillaLineCap::Butt,
+                LineCap::Square => KrillaLineCap::Square,
+            };
+            stroke_builder(
+                surface,
+                build(),
+                stroke,
+                vp.stroke_width_pt,
+                cap,
+                vp.dashed.then_some([2.4, 1.8]),
+            );
+        }
+    }
+}
+
 /// Same paint order as the single-structure PDF exporter (`pdf.rs`).
 fn draw_structure(surface: &mut Surface<'_>, scene: &DisplayScene, x: f64, y: f64, scale: f64) {
     let s = scale as f32;
@@ -1526,20 +1865,24 @@ fn draw_structure(surface: &mut Surface<'_>, scene: &DisplayScene, x: f64, y: f6
     ));
     draw_polygons(surface, &scene.backdrop_polygons);
     draw_lines(surface, &scene.backdrop_lines);
+    draw_vector_paths(surface, &scene.vector_paths, VectorPathLayer::Backdrop);
     draw_lines(surface, &scene.lines);
+    draw_vector_paths(surface, &scene.vector_paths, VectorPathLayer::Front);
     draw_polygons(surface, &scene.polygons);
     fill_outlines(surface, &scene.glyph_outlines, |p| p);
     surface.pop();
 }
 
-/// Running header (all pages but the first) and footer with the `S`-prefixed page number.
-fn page_furniture(
+/// Running header (all pages but the first) and footer with the `S`-prefixed page number
+/// plus optional validated DOI link (`([x0, y0, x1, y1], doi_url)`).
+fn page_furniture_with_doi(
     doc: &SupportingInfoDocument,
     style: &PageStyle,
     page: &PlannedPage,
     index: usize,
+    validated_doi: Option<&str>,
     ts: &mut Typesetter<'_, '_>,
-) -> Vec<PageOp> {
+) -> (Vec<PageOp>, Option<[f64; 4]>) {
     let area = style.page_box(page.landscape);
     let small = LineStyle {
         color: COLOR_MUTED,
@@ -1585,7 +1928,93 @@ fn page_furniture(
         0.5 * area.page_w
     };
     ops.push(footer.line(x, area.page_h - 34.0, text));
-    ops
+
+    let doi_rect = validated_doi.map(|doi| {
+        let doi_style = LineStyle {
+            color: COLOR_MUTED,
+            ..LineStyle::body(SMALL_PT - 0.5)
+        };
+        let label = RichText::plain(format!("Data DOI: {doi}"));
+        let fitted = ts.fit_line(&label, doi_style, area.width());
+        let w = ts.width(&fitted, doi_style.size, false);
+        let y = area.page_h - 21.0;
+        ops.push(doi_style.line(area.left, y, fitted));
+        [area.left, y, (area.left + w).min(area.right), y + doi_style.leading()]
+    });
+
+    (ops, doi_rect)
+}
+
+#[cfg(test)]
+fn page_furniture(
+    doc: &SupportingInfoDocument,
+    style: &PageStyle,
+    page: &PlannedPage,
+    index: usize,
+    ts: &mut Typesetter<'_, '_>,
+) -> Vec<PageOp> {
+    page_furniture_with_doi(doc, style, page, index, None, ts).0
+}
+
+fn outline_cache_key(l: &LabelOp) -> String {
+    let mut key = format!(
+        "{:x}:{}:{}:{:x}:{}",
+        l.size_pt.to_bits(),
+        u8::from(l.bold),
+        match l.align {
+            TextAlign::Left => 'L',
+            TextAlign::Center => 'C',
+            TextAlign::Right => 'R',
+        },
+        l.color_rgba,
+        u8::from(l.vertical),
+    );
+    for r in &l.text.runs {
+        key.push('\u{1}');
+        key.push(if r.bold { 'B' } else { '.' });
+        key.push(if r.italic { 'I' } else { '.' });
+        key.push(match r.script {
+            TextScript::Normal => 'n',
+            TextScript::Sub => 'b',
+            TextScript::Super => 'p',
+        });
+        if let Some(ref c) = r.color {
+            key.push_str(c);
+        }
+        key.push('\u{2}');
+        key.push_str(&r.text);
+    }
+    key
+}
+
+fn draw_op_pdf_cached(
+    surface: &mut Surface<'_>,
+    shape: &mut ShapeFn<'_>,
+    cache: &mut HashMap<String, Vec<GlyphOutline>>,
+    op: &DrawOp,
+) {
+    match op {
+        DrawOp::Label(l) => {
+            if l.text.runs.iter().all(|r| r.text.trim().is_empty()) {
+                return;
+            }
+            let key = outline_cache_key(l);
+            let outlines = cache.entry(key).or_insert_with(|| {
+                let mut style = RichTextStyle::arimo(l.size_pt);
+                style.align = l.align;
+                style.force_bold = l.bold;
+                style.color_rgba = l.color_rgba;
+                shape(&l.text, &style, true).outlines
+            });
+            let (x, y) = (l.x as f32, l.y as f32);
+            if l.vertical {
+                fill_outlines(surface, outlines, |p| [x + p[1], y - p[0]]);
+            } else {
+                fill_outlines(surface, outlines, |p| [x + p[0], y + p[1]]);
+            }
+        }
+        other => draw_op_pdf(surface, shape, other),
+    }
 }
 
 /// Compiles a complete Supporting Information document into strict multi-page **PDF 1.4** bytes.
@@ -1600,7 +2029,26 @@ pub fn compile_supporting_info_pdf(
     doc: &SupportingInfoDocument,
     fonts: &mut FontRegistry,
 ) -> Result<Vec<u8>, RenderError> {
+    compile_supporting_info_pdf_with_options(doc, fonts, &SiPdfOptions::default())
+}
+
+/// Compiles a complete Supporting Information document into strict multi-page **PDF 1.4** bytes
+/// with [`SiPdfOptions`] (opt-in validated DOI-only footer links, stamped assigned plate
+/// structures, and external high-res 1D-on-2D margin projections).
+pub fn compile_supporting_info_pdf_with_options(
+    doc: &SupportingInfoDocument,
+    fonts: &mut FontRegistry,
+    options: &SiPdfOptions,
+) -> Result<Vec<u8>, RenderError> {
+    let validated_doi = options
+        .doi_url
+        .as_deref()
+        .map(validate_si_doi_url)
+        .transpose()?;
+
     let structures = compile_structures(doc, fonts)?;
+    let plate_structures =
+        compile_assigned_plate_structures(doc, fonts, options.stamp_assigned_structures)?;
     let style = doc.journal.page_style();
     let mut layout_cx = Default::default();
     let mut scale_cx = Default::default();
@@ -1609,8 +2057,10 @@ pub fn compile_supporting_info_pdf(
     };
     let plan = Planner {
         doc,
+        options,
         style,
         structures: &structures,
+        plate_structures: &plate_structures,
         ts: Typesetter {
             shape: &mut shape,
             widths: HashMap::new(),
@@ -1634,6 +2084,7 @@ pub fn compile_supporting_info_pdf(
         shape: &mut shape,
         widths: HashMap::new(),
     };
+    let mut outline_cache: HashMap<String, Vec<GlyphOutline>> = HashMap::new();
     for (index, planned) in plan.pages.iter().enumerate() {
         let area = style.page_box(planned.landscape);
         let size = Size::from_wh(area.page_w as f32, area.page_h as f32)
@@ -1643,14 +2094,17 @@ pub fn compile_supporting_info_pdf(
             PageLabel::new(Some(NumberingStyle::Arabic), Some("S".to_owned()), number),
         ));
         let mut surface = page.surface();
-        let furniture = page_furniture(doc, &style, planned, index, &mut ts);
+        let (furniture, doi_rect) =
+            page_furniture_with_doi(doc, &style, planned, index, validated_doi.as_deref(), &mut ts);
         for op in furniture.iter().chain(&planned.ops) {
             match op {
-                PageOp::Draw(op) => draw_op_pdf(&mut surface, ts.shape, op),
+                PageOp::Draw(op) => {
+                    draw_op_pdf_cached(&mut surface, ts.shape, &mut outline_cache, op);
+                }
                 PageOp::Plot { ops, x, y } => {
                     surface.push_transform(&Transform::from_translate(*x as f32, *y as f32));
                     for op in ops {
-                        draw_op_pdf(&mut surface, ts.shape, op);
+                        draw_op_pdf_cached(&mut surface, ts.shape, &mut outline_cache, op);
                     }
                     surface.pop();
                 }
@@ -1659,8 +2113,16 @@ pub fn compile_supporting_info_pdf(
                     x,
                     y,
                     scale,
+                    plate_assigned,
                 } => {
-                    if let Some(scene) = &structures[*compound] {
+                    let chosen = if *plate_assigned {
+                        plate_structures[*compound]
+                            .as_ref()
+                            .or(structures[*compound].as_ref())
+                    } else {
+                        structures[*compound].as_ref()
+                    };
+                    if let Some(scene) = chosen {
                         draw_structure(&mut surface, scene, *x, *y, *scale);
                     }
                 }
@@ -1676,6 +2138,14 @@ pub fn compile_supporting_info_pdf(
                     Some(format!("Go to page S{}", target + 1)),
                 ));
             }
+        }
+        if let (Some([x0, y0, x1, y1]), Some(doi)) = (doi_rect, validated_doi.as_deref())
+            && let Some(rect) = Rect::from_ltrb(x0 as f32, y0 as f32, x1 as f32, y1 as f32)
+        {
+            page.add_annotation(Annotation::new_link(
+                LinkAnnotation::new(rect, Target::Action(Action::Link(LinkAction::new(doi.to_owned())))),
+                Some(format!("Archival Data DOI: {doi}")),
+            ));
         }
         page.finish();
     }
@@ -1777,7 +2247,11 @@ mod tests {
         check: impl FnOnce(&PlannedDocument, &mut Typesetter<'_, '_>),
     ) {
         let mut fonts = FontRegistry::new();
+        let options = SiPdfOptions::default();
         let structures = compile_structures(doc, &mut fonts).expect("structures");
+        let plate_structures =
+            compile_assigned_plate_structures(doc, &mut fonts, options.stamp_assigned_structures)
+                .expect("plate structures");
         let mut layout_cx = Default::default();
         let mut scale_cx = Default::default();
         let mut shape = |text: &RichText, style: &RichTextStyle, outlines: bool| {
@@ -1792,8 +2266,10 @@ mod tests {
         };
         let plan = Planner {
             doc,
+            options: &options,
             style: doc.journal.page_style(),
             structures: &structures,
+            plate_structures: &plate_structures,
             ts: Typesetter {
                 shape: &mut shape,
                 widths: HashMap::new(),

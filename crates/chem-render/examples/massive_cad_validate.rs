@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use chem_clipboard::ClipboardPayload;
+#[cfg(target_os = "macos")]
 use chem_clipboard::{
-    ClipboardPayload, ClipboardReadResult, CopyProfile, UTI_PDF, UTI_PLAIN_TEXT, UTI_PNG,
-    UTI_SCENE, UTI_SVG, UTI_TIFF_FORBIDDEN,
+    ClipboardReadResult, CopyProfile, UTI_PDF, UTI_PLAIN_TEXT, UTI_PNG, UTI_SCENE, UTI_SVG,
+    UTI_TIFF_FORBIDDEN,
 };
 use chem_layout::{
     FontRegistry, LayoutOptions, compile_scene, decode_bsds_binary, encode_bsds_binary,

@@ -8,10 +8,50 @@
 //! and carbons.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Deref;
 
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
 use crate::multiplet::Multiplet1D;
+use crate::reference::{Solvent, parse_solvent};
+
+/// Geometric `(E)` / `(Z)` (or `cis` / `trans`) double-bond configuration for stereo-exact
+/// Tobey–Simon / Pascual–Meier–Simon ¹H and steric ¹³C alkene shift prediction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlkeneStereo {
+    /// IUPAC `(E)` (*entgegen*: higher-CIP groups on opposite sides of `C=C`).
+    #[serde(alias = "E")]
+    E,
+    /// IUPAC `(Z)` (*zusammen*: higher-CIP groups on the same side of `C=C`).
+    #[serde(alias = "Z")]
+    Z,
+    /// Geometric `cis` configuration across `C=C`.
+    #[serde(alias = "CIS", alias = "Cis")]
+    Cis,
+    /// Geometric `trans` configuration across `C=C`.
+    #[serde(alias = "TRANS", alias = "Trans")]
+    Trans,
+}
+
+impl AlkeneStereo {
+    /// Returns `true` when the highest-priority vicinal substituents lie *trans* (`E` / `Trans`).
+    #[must_use]
+    pub const fn is_trans_configuration(self) -> bool {
+        matches!(self, Self::E | Self::Trans)
+    }
+
+    /// Short human-readable label (`"E"` or `"Z"`).
+    #[must_use]
+    pub const fn iupac_label(self) -> &'static str {
+        match self {
+            Self::E | Self::Trans => "E",
+            Self::Z | Self::Cis => "Z",
+        }
+    }
+}
 
 /// Bond order used by the standalone NMR shift predictor graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19,8 +59,10 @@ use crate::multiplet::Multiplet1D;
 pub enum PredictBondOrder {
     /// Single covalent bond.
     Single,
-    /// Double covalent bond.
+    /// Double covalent bond (unspecified `(E)/(Z)` stereochemistry).
     Double,
+    /// Stereo-annotated `(E)/(Z)` double covalent bond.
+    DoubleStereo(AlkeneStereo),
     /// Triple covalent bond.
     Triple,
     /// Delocalized aromatic bond.
@@ -28,11 +70,28 @@ pub enum PredictBondOrder {
 }
 
 impl PredictBondOrder {
+    /// Returns `true` for [`Self::Double`] and [`Self::DoubleStereo`].
+    #[inline]
+    #[must_use]
+    pub const fn is_double(self) -> bool {
+        matches!(self, Self::Double | Self::DoubleStereo(_))
+    }
+
+    /// Extract the optional `(E)/(Z)` alkene stereochemistry annotation, if present.
+    #[inline]
+    #[must_use]
+    pub const fn alkene_stereo(self) -> Option<AlkeneStereo> {
+        match self {
+            Self::DoubleStereo(st) => Some(st),
+            Self::Single | Self::Double | Self::Triple | Self::Aromatic => None,
+        }
+    }
+
     #[inline]
     fn order_units_x2(self) -> u8 {
         match self {
             Self::Single => 2,
-            Self::Double => 4,
+            Self::Double | Self::DoubleStereo(_) => 4,
             Self::Triple => 6,
             Self::Aromatic => 3,
         }
@@ -45,6 +104,8 @@ impl PredictBondOrder {
             Self::Double => 2,
             Self::Triple => 3,
             Self::Aromatic => 4,
+            Self::DoubleStereo(AlkeneStereo::E | AlkeneStereo::Trans) => 5,
+            Self::DoubleStereo(AlkeneStereo::Z | AlkeneStereo::Cis) => 6,
         }
     }
 }
@@ -68,23 +129,249 @@ pub struct PredictAtom {
 }
 
 /// Bond edge in a standalone [`PredictMolecule`] graph.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Supports optional `"bond_stereo"` (`"e"`/`"z"`/`"cis"`/`"trans"`, `#[serde(default)]`) in JSON
+/// while preserving 3-field struct-literal construction (`PredictBond { begin, end, order }`) in Rust.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictBond {
     /// First endpoint [`PredictAtom::id`].
     pub begin: u64,
     /// Second endpoint [`PredictAtom::id`].
     pub end: u64,
-    /// Bond order.
+    /// Bond order (including optional [`PredictBondOrder::DoubleStereo`]).
     pub order: PredictBondOrder,
 }
 
+impl PredictBond {
+    /// Construct a bond without explicit alkene stereochemistry.
+    #[must_use]
+    pub const fn new(begin: u64, end: u64, order: PredictBondOrder) -> Self {
+        Self { begin, end, order }
+    }
+
+    /// Construct a stereo-annotated `(E)`/`(Z)` double bond.
+    #[must_use]
+    pub const fn double_with_stereo(begin: u64, end: u64, stereo: AlkeneStereo) -> Self {
+        Self {
+            begin,
+            end,
+            order: PredictBondOrder::DoubleStereo(stereo),
+        }
+    }
+
+    /// Attach an [`AlkeneStereo`] configuration to a double bond.
+    #[must_use]
+    pub const fn with_stereo(mut self, stereo: AlkeneStereo) -> Self {
+        if matches!(self.order, PredictBondOrder::Double | PredictBondOrder::DoubleStereo(_)) {
+            self.order = PredictBondOrder::DoubleStereo(stereo);
+        }
+        self
+    }
+
+    /// Return the optional [`AlkeneStereo`] configuration on this bond.
+    #[must_use]
+    pub const fn bond_stereo(&self) -> Option<AlkeneStereo> {
+        self.order.alkene_stereo()
+    }
+}
+
+impl Serialize for PredictBond {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let stereo = self.bond_stereo();
+        let field_count = if stereo.is_some() { 4 } else { 3 };
+        let mut st = serializer.serialize_struct("PredictBond", field_count)?;
+        st.serialize_field("begin", &self.begin)?;
+        st.serialize_field("end", &self.end)?;
+        let base_order = match self.order {
+            PredictBondOrder::DoubleStereo(_) => PredictBondOrder::Double,
+            other => other,
+        };
+        st.serialize_field("order", &base_order)?;
+        if let Some(s) = stereo {
+            st.serialize_field("bond_stereo", &s)?;
+        }
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PredictBond {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Begin,
+            End,
+            Order,
+            BondStereo,
+        }
+
+        struct BondVisitor;
+
+        impl<'de> Visitor<'de> for BondVisitor {
+            type Value = PredictBond;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("struct PredictBond")
+            }
+
+            fn visit_map<V: MapAccess<'de>>(self, mut map: V) -> Result<Self::Value, V::Error> {
+                let mut begin: Option<u64> = None;
+                let mut end: Option<u64> = None;
+                let mut order: Option<PredictBondOrder> = None;
+                let mut bond_stereo: Option<Option<AlkeneStereo>> = None;
+
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        Field::Begin => {
+                            if begin.is_some() {
+                                return Err(de::Error::duplicate_field("begin"));
+                            }
+                            begin = Some(map.next_value()?);
+                        }
+                        Field::End => {
+                            if end.is_some() {
+                                return Err(de::Error::duplicate_field("end"));
+                            }
+                            end = Some(map.next_value()?);
+                        }
+                        Field::Order => {
+                            if order.is_some() {
+                                return Err(de::Error::duplicate_field("order"));
+                            }
+                            order = Some(map.next_value()?);
+                        }
+                        Field::BondStereo => {
+                            if bond_stereo.is_some() {
+                                return Err(de::Error::duplicate_field("bond_stereo"));
+                            }
+                            bond_stereo = Some(map.next_value()?);
+                        }
+                    }
+                }
+
+                let begin = begin.ok_or_else(|| de::Error::missing_field("begin"))?;
+                let end = end.ok_or_else(|| de::Error::missing_field("end"))?;
+                let mut order = order.ok_or_else(|| de::Error::missing_field("order"))?;
+                if let Some(Some(st)) = bond_stereo
+                    && order.is_double()
+                {
+                    order = PredictBondOrder::DoubleStereo(st);
+                }
+                Ok(PredictBond { begin, end, order })
+            }
+        }
+
+        const FIELDS: &[&str] = &["begin", "end", "order", "bond_stereo"];
+        deserializer.deserialize_struct("PredictBond", FIELDS, BondVisitor)
+    }
+}
+
 /// Standalone molecular graph input for [`predict_nmr_1d`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PredictMolecule {
     /// Atoms in the molecule (heavy atoms, and optionally explicit hydrogens).
     pub atoms: Vec<PredictAtom>,
     /// Undirected covalent bonds referencing atom IDs in `atoms`.
     pub bonds: Vec<PredictBond>,
+}
+
+/// Extended molecular graph input carrying optional NMR `solvent` (`CDCl3`, `DMSO-d6`, `D2O`,
+/// `CD3OD`, etc.) for solvent-aware `OH`/`NH` H-bond and H/D-exchange prediction via
+/// [`predict_nmr_1d_stereo`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StereoPredictMolecule {
+    /// Atoms in the molecule.
+    pub atoms: Vec<PredictAtom>,
+    /// Undirected covalent bonds (with optional `bond_stereo` on double bonds).
+    pub bonds: Vec<PredictBond>,
+    /// Optional deuterated NMR solvent name (e.g. `"CDCl3"`, `"DMSO-d6"`, `"D2O"`, `"CD3OD"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solvent: Option<String>,
+}
+
+impl From<PredictMolecule> for StereoPredictMolecule {
+    fn from(m: PredictMolecule) -> Self {
+        Self {
+            atoms: m.atoms,
+            bonds: m.bonds,
+            solvent: None,
+        }
+    }
+}
+
+/// Category of deterministic NMR physics / scope advisory emitted alongside chemical-shift
+/// predictions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicsAdvisoryKind {
+    /// Achiral solution NMR cannot distinguish `(R)` vs `(S)` enantiomers.
+    EnantiomerIndistinguishability,
+    /// Relativistic spin-orbit heavy-atom-on-light-atom (`SO-HALA` / `ZORA`) error (`10–40 ppm`)
+    /// on carbons bonded to `Br`, `I`, or transition/heavy metals (`Pd`, `Pt`, `Au`, `Sn`, etc.).
+    HeavyAtomSpinOrbit,
+    /// Hindered `C(=O)–N` / carbamate (`Boc`/`Cbz`) rotation (`ΔG‡ ≈ 15–21 kcal/mol`) causing
+    /// room-temperature line broadening or slow-exchange rotamer doubling.
+    SlowExchangeRotamer,
+    /// Prototropic tautomerism (keto–enol, annular imidazole/pyrazole NH, pyridone/hydroxypyridine,
+    /// imine–enamine) causing solvent/temperature-dependent tautomeric averaging or doubling.
+    PrototropicTautomer,
+}
+
+/// Deterministic physical-chemistry advisory warning attached to an NMR shift prediction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicsAdvisory {
+    /// Structured advisory category.
+    pub kind: PhysicsAdvisoryKind,
+    /// Stable machine-readable advisory code.
+    pub code: String,
+    /// Sorted heavy-atom IDs directly involved in the physical effect.
+    pub affected_atom_ids: Vec<u64>,
+    /// Estimated unmodeled systematic shift uncertainty range `[min_ppm, max_ppm]`, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_error_ppm: Option<[f64; 2]>,
+    /// Plain-English scientific advisory message.
+    pub message: String,
+}
+
+/// Complete offline 1D ¹H and ¹³C NMR chemical shift prediction report with deterministic
+/// [`PhysicsAdvisory`] warnings and optional solvent provenance.
+///
+/// Dereferences transparently to [`NmrPredictionReport`] so it passes directly to
+/// [`auto_assign_multiplets`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StereoNmrPredictionReport {
+    /// Core 1D ¹H and ¹³C prediction report (flattened in JSON so `proton_shifts`,
+    /// `carbon_shifts`, and `grouped_proton_signals` appear at the top level).
+    #[serde(flatten)]
+    pub base: NmrPredictionReport,
+    /// Deterministic physical-chemistry advisories (`#[serde(default)]`).
+    #[serde(default)]
+    pub advisories: Vec<PhysicsAdvisory>,
+    /// Active NMR solvent used for exchangeable `OH`/`NH` shift modeling, if specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solvent: Option<String>,
+}
+
+impl Deref for StereoNmrPredictionReport {
+    type Target = NmrPredictionReport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl From<StereoNmrPredictionReport> for NmrPredictionReport {
+    fn from(r: StereoNmrPredictionReport) -> Self {
+        r.base
+    }
+}
+
+impl NmrPredictionReport {
+    /// Evaluate deterministic [`PhysicsAdvisory`] warnings for `mol`.
+    #[must_use]
+    pub fn physics_advisories(&self, mol: &PredictMolecule) -> Vec<PhysicsAdvisory> {
+        analyze_physics_advisories(mol)
+    }
 }
 
 /// Predicted ¹H or ¹³C NMR chemical shift for a single heavy atom site.
@@ -222,7 +509,7 @@ pub fn infer_implicit_h(mol: &PredictMolecule, atom_id: u64) -> u8 {
         if b.order == PredictBondOrder::Aromatic {
             aromatic_bond_count = aromatic_bond_count.saturating_add(1);
         }
-        if b.order == PredictBondOrder::Double {
+        if b.order.is_double() {
             double_bond_count = double_bond_count.saturating_add(1);
         }
         if other_elem == "H" || other_elem == "D" || other_elem == "T" {
@@ -495,6 +782,8 @@ struct MolGraph {
     adj: Vec<Vec<Edge>>,
     arom_rings_6: Vec<[usize; 6]>,
     arom_rings_5: Vec<[usize; 5]>,
+    rings_4: Vec<[usize; 4]>,
+    rings_3: Vec<[usize; 3]>,
 }
 
 impl MolGraph {
@@ -593,6 +882,8 @@ impl MolGraph {
             adj,
             arom_rings_6: Vec::new(),
             arom_rings_5: Vec::new(),
+            rings_4: Vec::new(),
+            rings_3: Vec::new(),
         };
         g.perceive_rings_and_aromaticity();
         g.perceive_hybridization();
@@ -606,7 +897,7 @@ impl MolGraph {
 
     fn has_exocyclic_double_to_hetero(&self, u: usize, ring_set: &[usize]) -> bool {
         self.adj[u].iter().any(|e| {
-            e.order == PredictBondOrder::Double
+            e.order.is_double()
                 && !ring_set.contains(&e.to)
                 && matches!(self.atoms[e.to].element.as_str(), "O" | "S" | "N")
         })
@@ -615,7 +906,7 @@ impl MolGraph {
     fn has_ring_double_or_arom(&self, u: usize, ring_set: &[usize]) -> bool {
         self.adj[u].iter().any(|e| {
             ring_set.contains(&e.to)
-                && matches!(e.order, PredictBondOrder::Double | PredictBondOrder::Aromatic)
+                && (e.order.is_double() || e.order == PredictBondOrder::Aromatic)
         })
     }
 
@@ -638,9 +929,31 @@ impl MolGraph {
             self.atoms[u].smallest_ring = best;
         }
 
-        // Enumerate all simple 6-membered and 5-membered cycles cleanly.
+        // Enumerate simple 6-, 5-, 4-, and 3-membered cycles cleanly.
         let rings_6 = self.find_simple_cycles(6);
         let rings_5 = self.find_simple_cycles(5);
+        self.rings_4 = self
+            .find_simple_cycles(4)
+            .into_iter()
+            .filter_map(|r| {
+                if r.len() == 4 {
+                    Some([r[0], r[1], r[2], r[3]])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.rings_3 = self
+            .find_simple_cycles(3)
+            .into_iter()
+            .filter_map(|r| {
+                if r.len() == 3 {
+                    Some([r[0], r[1], r[2]])
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         // Identify aromatic 6-membered rings (benzene, pyridine, pyrimidine, fused systems).
         let mut arom_6: Vec<[usize; 6]> = Vec::new();
@@ -656,14 +969,14 @@ impl MolGraph {
                     matches!(self.atoms[u].element.as_str(), "C" | "N")
                         && !self.has_exocyclic_double_to_hetero(u, ring)
                         && self.adj[u].iter().any(|e| {
-                            matches!(e.order, PredictBondOrder::Double | PredictBondOrder::Aromatic)
+                            e.order.is_double() || e.order == PredictBondOrder::Aromatic
                         })
                 })
                 && {
                     let ring_dbl_count = (0..6)
                         .filter(|&i| {
                             self.bond_order(ring[i], ring[(i + 1) % 6])
-                                == Some(PredictBondOrder::Double)
+                                .is_some_and(PredictBondOrder::is_double)
                         })
                         .count();
                     ring_dbl_count >= 2
@@ -694,7 +1007,8 @@ impl MolGraph {
             });
             let ring_dbl_count = (0..5)
                 .filter(|&i| {
-                    self.bond_order(ring[i], ring[(i + 1) % 5]) == Some(PredictBondOrder::Double)
+                    self.bond_order(ring[i], ring[(i + 1) % 5])
+                        .is_some_and(PredictBondOrder::is_double)
                 })
                 .count();
             let fused_to_arom_6 = ring.iter().filter(|u| arom_6_atoms.contains(u)).count() >= 2;
@@ -855,7 +1169,7 @@ impl MolGraph {
             let mut n_triple = 0usize;
             for &e in &self.adj[i] {
                 match e.order {
-                    PredictBondOrder::Double => n_double += 1,
+                    PredictBondOrder::Double | PredictBondOrder::DoubleStereo(_) => n_double += 1,
                     PredictBondOrder::Triple => n_triple += 1,
                     PredictBondOrder::Single | PredictBondOrder::Aromatic => {}
                 }
@@ -987,8 +1301,7 @@ impl MolGraph {
                     .iter()
                     .filter(|e| {
                         self.atoms[e.to].element == "O"
-                            && (e.order == PredictBondOrder::Double
-                                || self.atoms[e.to].formal_charge < 0)
+                            && (e.order.is_double() || self.atoms[e.to].formal_charge < 0)
                     })
                     .count();
                 if o_dbl >= 2 {
@@ -1016,7 +1329,7 @@ impl MolGraph {
                 // Check carbonyl C=O.
                 if let Some(oe) = others
                     .iter()
-                    .find(|e| e.order == PredictBondOrder::Double && self.atoms[e.to].element == "O")
+                    .find(|e| e.order.is_double() && self.atoms[e.to].element == "O")
                 {
                     let non_o: Vec<Edge> =
                         others.iter().copied().filter(|e| e.to != oe.to).collect();
@@ -1056,7 +1369,7 @@ impl MolGraph {
                 // Check alkene C=C.
                 if others
                     .iter()
-                    .any(|e| e.order == PredictBondOrder::Double && self.atoms[e.to].element == "C")
+                    .any(|e| e.order.is_double() && self.atoms[e.to].element == "C")
                 {
                     return SubstituentKind::Vinyl;
                 }
@@ -1095,7 +1408,11 @@ impl MolGraph {
         self.atoms[idx].element == "C"
             && self.adj[idx]
                 .iter()
-                .any(|e| e.order == PredictBondOrder::Double && self.atoms[e.to].element == "O")
+                .any(|e| e.order.is_double() && self.atoms[e.to].element == "O")
+    }
+
+    fn ring_4_for(&self, idx: usize) -> Option<&[usize; 4]> {
+        self.rings_4.iter().find(|r| r.contains(&idx))
     }
 
     /// If `idx` is an aromatic 6-ring atom, return the first 6-ring containing `idx` and its
@@ -1433,25 +1750,45 @@ fn c13_alkene_increments(sub: SubstituentKind) -> (f64, f64) {
 // Core ¹H and ¹³C Prediction Logic
 // ============================================================================
 
-/// Predict 1D ¹H and ¹³C NMR chemical shifts offline from a standalone [`PredictMolecule`].
+/// Predict 1D ¹H and ¹³C NMR chemical shifts offline from a standalone [`PredictMolecule`]
+/// (default aprotic `CDCl3`-like exchangeable baseline).
 #[must_use]
 pub fn predict_nmr_1d(mol: &PredictMolecule) -> NmrPredictionReport {
+    predict_nmr_1d_with_solvent(mol, None).base
+}
+
+/// Predict stereo-exact 1D ¹H and ¹³C NMR chemical shifts with solvent-aware `OH`/`NH`
+/// H-bonding / H-D exchange modeling and deterministic [`PhysicsAdvisory`] warnings.
+#[must_use]
+pub fn predict_nmr_1d_with_solvent(
+    mol: &PredictMolecule,
+    solvent: Option<&str>,
+) -> StereoNmrPredictionReport {
     let g = MolGraph::from_predict(mol);
+    let clean_solvent = solvent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     if g.atoms.is_empty() {
-        return NmrPredictionReport {
-            proton_shifts: Vec::new(),
-            carbon_shifts: Vec::new(),
-            grouped_proton_signals: Vec::new(),
+        return StereoNmrPredictionReport {
+            base: NmrPredictionReport {
+                proton_shifts: Vec::new(),
+                carbon_shifts: Vec::new(),
+                grouped_proton_signals: Vec::new(),
+            },
+            advisories: Vec::new(),
+            solvent: clean_solvent,
         };
     }
 
+    let parsed_sv = clean_solvent.as_deref().and_then(parse_solvent);
     let mut proton_shifts: Vec<PredictedShift> = Vec::new();
     let mut carbon_shifts: Vec<PredictedShift> = Vec::new();
 
     for idx in 0..g.atoms.len() {
         let a = &g.atoms[idx];
         if a.h_count > 0
-            && let Some(p) = predict_proton_site(&g, idx)
+            && let Some(p) = predict_proton_site(&g, idx, parsed_sv)
         {
             proton_shifts.push(p);
         }
@@ -1472,12 +1809,41 @@ pub fn predict_nmr_1d(mol: &PredictMolecule) -> NmrPredictionReport {
     });
 
     let grouped_proton_signals = group_proton_shifts(&proton_shifts);
+    let advisories = compute_physics_advisories_from_graph(mol, &g);
 
-    NmrPredictionReport {
-        proton_shifts,
-        carbon_shifts,
-        grouped_proton_signals,
+    StereoNmrPredictionReport {
+        base: NmrPredictionReport {
+            proton_shifts,
+            carbon_shifts,
+            grouped_proton_signals,
+        },
+        advisories,
+        solvent: clean_solvent,
     }
+}
+
+/// Predict stereo-exact 1D ¹H and ¹³C NMR chemical shifts and [`PhysicsAdvisory`] warnings
+/// from a [`StereoPredictMolecule`] carrying optional `solvent`.
+#[must_use]
+pub fn predict_nmr_1d_stereo(mol: &StereoPredictMolecule) -> StereoNmrPredictionReport {
+    let base_mol = PredictMolecule {
+        atoms: mol.atoms.clone(),
+        bonds: mol.bonds.clone(),
+    };
+    predict_nmr_1d_with_solvent(&base_mol, mol.solvent.as_deref())
+}
+
+/// Deterministically audit a [`PredictMolecule`] for fundamental NMR physics advisories:
+/// (i) enantiomer indistinguishability in achiral NMR,
+/// (ii) `C–Br`, `C–I`, and `Pd–C`/heavy-metal relativistic spin-orbit (`SO-HALA`/`ZORA`) errors (`10–40 ppm`),
+/// (iii) amide/Boc slow-exchange rotamers and prototropic tautomers.
+#[must_use]
+pub fn analyze_physics_advisories(mol: &PredictMolecule) -> Vec<PhysicsAdvisory> {
+    let g = MolGraph::from_predict(mol);
+    if g.atoms.is_empty() {
+        return Vec::new();
+    }
+    compute_physics_advisories_from_graph(mol, &g)
 }
 
 fn group_proton_shifts(proton_shifts: &[PredictedShift]) -> Vec<GroupedPredictedSignal> {
@@ -1516,13 +1882,80 @@ fn group_proton_shifts(proton_shifts: &[PredictedShift]) -> Vec<GroupedPredicted
     grouped
 }
 
-fn predict_proton_site(g: &MolGraph, idx: usize) -> Option<PredictedShift> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExchangeableSolventRegime {
+    AproticNonPolar,
+    StrongHBondAcceptor,
+    ModerateHBondAcceptor,
+    ProticD2O,
+    ProticCd3Od,
+}
+
+fn classify_exchangeable_solvent(solvent: Option<Solvent>) -> ExchangeableSolventRegime {
+    match solvent {
+        None | Some(Solvent::CdCl3 | Solvent::Cd2Cl2 | Solvent::C6D6 | Solvent::TolueneD8) => {
+            ExchangeableSolventRegime::AproticNonPolar
+        }
+        Some(Solvent::DmsoD6 | Solvent::DmfD7 | Solvent::PyridineD5) => {
+            ExchangeableSolventRegime::StrongHBondAcceptor
+        }
+        Some(Solvent::AcetoneD6 | Solvent::ThfD8 | Solvent::Cd3Cn) => {
+            ExchangeableSolventRegime::ModerateHBondAcceptor
+        }
+        Some(Solvent::D2O) => ExchangeableSolventRegime::ProticD2O,
+        Some(Solvent::Cd3Od) => ExchangeableSolventRegime::ProticCd3Od,
+    }
+}
+
+fn apply_exchangeable_solvent_model(
+    base_cdcl3_ppm: f64,
+    dmso_ppm: f64,
+    base_unc: f64,
+    base_env: &str,
+    solvent: Option<Solvent>,
+) -> (f64, f64, String, String) {
+    match classify_exchangeable_solvent(solvent) {
+        ExchangeableSolventRegime::AproticNonPolar => {
+            (base_cdcl3_ppm, base_unc, "br s".to_string(), base_env.to_string())
+        }
+        ExchangeableSolventRegime::StrongHBondAcceptor => (
+            dmso_ppm,
+            (base_unc * 0.75).max(0.60),
+            "br s".to_string(),
+            format!("{base_env} (H-bonded downfield in DMSO-d6/polar acceptor)"),
+        ),
+        ExchangeableSolventRegime::ModerateHBondAcceptor => (
+            0.40 * base_cdcl3_ppm + 0.60 * dmso_ppm,
+            base_unc,
+            "br s".to_string(),
+            format!("{base_env} (partially H-bonded)"),
+        ),
+        ExchangeableSolventRegime::ProticD2O => (
+            4.79,
+            0.35,
+            "exch".to_string(),
+            format!("{base_env} (exchangeable in D2O; H/D exchange into HDO ~4.79 ppm)"),
+        ),
+        ExchangeableSolventRegime::ProticCd3Od => (
+            4.87,
+            0.35,
+            "exch".to_string(),
+            format!("{base_env} (exchangeable in CD3OD; H/D exchange into CD3OH ~4.87 ppm)"),
+        ),
+    }
+}
+
+fn predict_proton_site(
+    g: &MolGraph,
+    idx: usize,
+    solvent: Option<Solvent>,
+) -> Option<PredictedShift> {
     let a = &g.atoms[idx];
     let (shift, unc, mult, env) = match a.element.as_str() {
         "C" => predict_ch_proton(g, idx),
-        "O" => predict_oh_proton(g, idx),
-        "N" => predict_nh_proton(g, idx),
-        "S" => predict_sh_proton(g, idx),
+        "O" => predict_oh_proton(g, idx, solvent),
+        "N" => predict_nh_proton(g, idx, solvent),
+        "S" => predict_sh_proton(g, idx, solvent),
         _ => return None,
     };
 
@@ -1538,16 +1971,32 @@ fn predict_proton_site(g: &MolGraph, idx: usize) -> Option<PredictedShift> {
     })
 }
 
-fn predict_oh_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
+fn predict_oh_proton(
+    g: &MolGraph,
+    idx: usize,
+    solvent: Option<Solvent>,
+) -> (f64, f64, String, String) {
     let a = &g.atoms[idx];
     if let Some(edge) = g.adj[idx].first() {
         let nbr = edge.to;
         let na = &g.atoms[nbr];
         if na.element == "C" && g.is_carbonyl_carbon(nbr) {
-            return (11.50, 1.20, "br s".to_string(), "Carboxylic OH".to_string());
+            return apply_exchangeable_solvent_model(
+                11.50,
+                12.40,
+                1.20,
+                "Carboxylic OH",
+                solvent,
+            );
         }
         if na.element == "B" {
-            return (6.00, 1.50, "br s".to_string(), "Boronic acid OH".to_string());
+            return apply_exchangeable_solvent_model(
+                6.00,
+                7.85,
+                1.50,
+                "Boronic acid OH",
+                solvent,
+            );
         }
         if na.is_aromatic {
             // Check for ortho-carbonyl intramolecular hydrogen bonding (salicylic acid / salicylaldehyde).
@@ -1556,44 +2005,222 @@ fn predict_oh_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
                     && g.atoms[e.to].is_aromatic
                     && g.adj[e.to].iter().any(|e2| g.is_carbonyl_carbon(e2.to))
             });
-            let shift = if ortho_carbonyl { 10.50 } else { 6.20 };
-            return (shift, 1.50, "br s".to_string(), "Phenolic OH".to_string());
+            let (cdcl3_s, dmso_s) = if ortho_carbonyl {
+                (10.50, 10.95)
+            } else {
+                (6.20, 9.35)
+            };
+            return apply_exchangeable_solvent_model(cdcl3_s, dmso_s, 1.50, "Phenolic OH", solvent);
         }
     }
     let _ = a;
-    (2.20, 1.50, "br s".to_string(), "Alcohol OH".to_string())
+    apply_exchangeable_solvent_model(2.20, 4.55, 1.50, "Alcohol OH", solvent)
 }
 
-fn predict_nh_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
+fn predict_nh_proton(
+    g: &MolGraph,
+    idx: usize,
+    solvent: Option<Solvent>,
+) -> (f64, f64, String, String) {
     let a = &g.atoms[idx];
     if a.formal_charge > 0 {
-        return (7.50, 1.20, "br s".to_string(), "Ammonium NH".to_string());
+        return apply_exchangeable_solvent_model(7.50, 8.45, 1.20, "Ammonium NH", solvent);
     }
     if a.is_aromatic {
         if let Some((ring5, _)) = g.aromatic_5_ring_for(idx) {
             let n_count = ring5.iter().filter(|&&u| g.atoms[u].element == "N").count();
             if n_count >= 2 {
-                return (11.50, 1.20, "br s".to_string(), "Imidazole NH".to_string());
+                return apply_exchangeable_solvent_model(11.50, 12.45, 1.20, "Imidazole NH", solvent);
             }
-            return (8.15, 0.80, "br s".to_string(), "Pyrrole/Indole NH".to_string());
+            return apply_exchangeable_solvent_model(
+                8.15,
+                10.90,
+                0.80,
+                "Pyrrole/Indole NH",
+                solvent,
+            );
         }
-        return (8.50, 1.00, "br s".to_string(), "Heteroaromatic NH".to_string());
+        return apply_exchangeable_solvent_model(8.50, 10.40, 1.00, "Heteroaromatic NH", solvent);
     }
     if g.adj[idx].iter().any(|e| g.is_carbonyl_carbon(e.to)) {
-        return (7.80, 0.90, "br s".to_string(), "Amide NH".to_string());
+        // When explicit CDCl3 is passed vs None, keep 7.80 for None (backwards-compatible default)
+        // and shift downfield to 8.35 in DMSO-d6 (vs 6.65 in explicit CDCl3).
+        let cdcl3_base = if solvent == Some(Solvent::CdCl3) {
+            6.65
+        } else {
+            7.80
+        };
+        return apply_exchangeable_solvent_model(cdcl3_base, 8.35, 0.90, "Amide NH", solvent);
     }
     if g.adj[idx].iter().any(|e| g.atoms[e.to].is_aromatic) {
-        return (3.80, 0.80, "br s".to_string(), "Aniline NH".to_string());
+        return apply_exchangeable_solvent_model(3.80, 5.05, 0.80, "Aniline NH", solvent);
     }
-    (1.60, 0.80, "br s".to_string(), "Amine NH".to_string())
+    apply_exchangeable_solvent_model(1.60, 2.35, 0.80, "Amine NH", solvent)
 }
 
-fn predict_sh_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
+fn predict_sh_proton(
+    g: &MolGraph,
+    idx: usize,
+    solvent: Option<Solvent>,
+) -> (f64, f64, String, String) {
     if g.adj[idx].iter().any(|e| g.atoms[e.to].is_aromatic) {
-        (3.40, 0.60, "br s".to_string(), "Thiophenol SH".to_string())
+        apply_exchangeable_solvent_model(3.40, 5.20, 0.60, "Thiophenol SH", solvent)
     } else {
-        (1.50, 0.50, "br s".to_string(), "Thiol SH".to_string())
+        apply_exchangeable_solvent_model(1.50, 2.25, 0.50, "Thiol SH", solvent)
     }
+}
+
+fn cip_atomic_number(element: &str) -> u8 {
+    match element {
+        "H" | "D" | "T" => 1,
+        "B" => 5,
+        "C" => 6,
+        "N" => 7,
+        "O" => 8,
+        "F" => 9,
+        "Si" => 14,
+        "P" => 15,
+        "S" => 16,
+        "Cl" => 17,
+        "Se" => 34,
+        "Br" => 35,
+        "Pd" => 46,
+        "Ag" => 47,
+        "Sn" => 50,
+        "Te" => 52,
+        "I" => 53,
+        "Pt" => 78,
+        "Au" => 79,
+        "Hg" => 80,
+        "Pb" => 82,
+        "Bi" => 83,
+        _ => 20,
+    }
+}
+
+/// Approximate hierarchical Cahn–Ingold–Prelog (CIP) substituent priority key for `sub` attached
+/// to `center`, accounting for atomic number and duplicate virtual atoms on multiple bonds.
+fn cip_substituent_priority_key(g: &MolGraph, center: usize, sub: usize) -> (u8, [u8; 6], [u8; 8]) {
+    let z0 = cip_atomic_number(&g.atoms[sub].element);
+    let mut shell1: Vec<u8> = Vec::with_capacity(6);
+    let mut shell2: Vec<u8> = Vec::with_capacity(8);
+
+    shell1.extend(std::iter::repeat_n(1u8, usize::from(g.atoms[sub].h_count)));
+    for &e in &g.adj[sub] {
+        let z_nbr = cip_atomic_number(&g.atoms[e.to].element);
+        let copies: usize = if e.to == center {
+            // Only duplicate phantom atoms if bond back to center were multiple (not the single attachment).
+            match e.order {
+                PredictBondOrder::Double | PredictBondOrder::DoubleStereo(_) => 1,
+                PredictBondOrder::Triple => 2,
+                PredictBondOrder::Single | PredictBondOrder::Aromatic => 0,
+            }
+        } else {
+            match e.order {
+                PredictBondOrder::Single => 1,
+                PredictBondOrder::Aromatic | PredictBondOrder::Double | PredictBondOrder::DoubleStereo(_) => 2,
+                PredictBondOrder::Triple => 3,
+            }
+        };
+        shell1.extend(std::iter::repeat_n(z_nbr, copies));
+        if e.to != center {
+            for &e2 in &g.adj[e.to] {
+                if e2.to != sub {
+                    shell2.push(cip_atomic_number(&g.atoms[e2.to].element));
+                }
+            }
+        }
+    }
+    shell1.sort_unstable_by(|a, b| b.cmp(a));
+    shell2.sort_unstable_by(|a, b| b.cmp(a));
+    let mut s1 = [0u8; 6];
+    for (dst, &src) in s1.iter_mut().zip(&shell1) {
+        *dst = src;
+    }
+    let mut s2 = [0u8; 8];
+    for (dst, &src) in s2.iter_mut().zip(&shell2) {
+        *dst = src;
+    }
+    (z0, s1, s2)
+}
+
+fn ring_4_h1_strain_ppm(g: &MolGraph, idx: usize) -> f64 {
+    let Some(ring4) = g.ring_4_for(idx) else {
+        return 0.0;
+    };
+    let has_carbonyl = ring4.iter().any(|&u| g.is_carbonyl_carbon(u));
+    if has_carbonyl {
+        return 0.45;
+    }
+    let o_nodes: Vec<usize> = ring4
+        .iter()
+        .copied()
+        .filter(|&u| g.atoms[u].element == "O")
+        .collect();
+    if !o_nodes.is_empty() {
+        let is_alpha_o = g.adj[idx].iter().any(|e| o_nodes.contains(&e.to));
+        return if is_alpha_o {
+            1.13 // Oxetane α-CH2 (~4.73 ppm experimental)
+        } else {
+            0.80 // Oxetane β-CH2 (~2.72 ppm experimental)
+        };
+    }
+    let n_nodes: Vec<usize> = ring4
+        .iter()
+        .copied()
+        .filter(|&u| g.atoms[u].element == "N")
+        .collect();
+    if !n_nodes.is_empty() {
+        let is_alpha_n = g.adj[idx].iter().any(|e| n_nodes.contains(&e.to));
+        return if is_alpha_n {
+            0.78 // Azetidine α-CH2 (~3.54 ppm experimental)
+        } else {
+            0.60 // Azetidine β-CH2 (~2.22 ppm experimental)
+        };
+    }
+    let has_s = ring4.iter().any(|&u| g.atoms[u].element == "S");
+    if has_s {
+        0.55 // Thietane
+    } else {
+        0.71 // Cyclobutane (~1.96 ppm experimental)
+    }
+}
+
+fn ring_4_c13_strain_ppm(g: &MolGraph, idx: usize) -> f64 {
+    let Some(ring4) = g.ring_4_for(idx) else {
+        return 0.0;
+    };
+    let has_carbonyl = ring4.iter().any(|&u| g.is_carbonyl_carbon(u));
+    if has_carbonyl {
+        return -2.5;
+    }
+    let o_nodes: Vec<usize> = ring4
+        .iter()
+        .copied()
+        .filter(|&u| g.atoms[u].element == "O")
+        .collect();
+    if !o_nodes.is_empty() {
+        let is_alpha_o = g.adj[idx].iter().any(|e| o_nodes.contains(&e.to));
+        return if is_alpha_o {
+            5.9 // Oxetane α-CH2 (~72.6 ppm)
+        } else {
+            -13.0 // Oxetane β-CH2 (~22.9 ppm)
+        };
+    }
+    let n_nodes: Vec<usize> = ring4
+        .iter()
+        .copied()
+        .filter(|&u| g.atoms[u].element == "N")
+        .collect();
+    if !n_nodes.is_empty() {
+        let is_alpha_n = g.adj[idx].iter().any(|e| n_nodes.contains(&e.to));
+        return if is_alpha_n {
+            0.5 // Azetidine α-CH2 (~48.2 ppm)
+        } else {
+            -17.5 // Azetidine β-CH2 (~19.4 ppm)
+        };
+    }
+    -7.3 // Cyclobutane (~22.4 ppm)
 }
 
 fn predict_ch_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
@@ -1613,7 +2240,7 @@ fn predict_ch_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
     if g.is_carbonyl_carbon(idx) {
         let non_o: Vec<usize> = g.adj[idx]
             .iter()
-            .filter(|e| !(e.order == PredictBondOrder::Double && g.atoms[e.to].element == "O"))
+            .filter(|e| !(e.order.is_double() && g.atoms[e.to].element == "O"))
             .map(|e| e.to)
             .collect();
         let (shift, env) = if let Some(&other) = non_o.first() {
@@ -1635,7 +2262,11 @@ fn predict_ch_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
 
     // 3. Alkyne ≡CH.
     if a.hybridization == Hybridization::Sp {
-        let partner = g.adj[idx].iter().find(|e| e.order == PredictBondOrder::Triple).map(|e| e.to);
+        let partner = g
+            .adj[idx]
+            .iter()
+            .find(|e| e.order == PredictBondOrder::Triple)
+            .map(|e| e.to);
         let shift = if let Some(p) = partner {
             let p_sub = g.adj[p]
                 .iter()
@@ -1659,13 +2290,14 @@ fn predict_ch_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
         return (shift, 0.25, "s".to_string(), "Terminal alkyne CH".to_string());
     }
 
-    // 4. Alkene =CH (Tobey-Simon / Pascual-Meier-Simon).
+    // 4. Alkene =CH (stereo-exact Tobey–Simon / Pascual–Meier–Simon).
     if a.hybridization == Hybridization::Sp2
         && let Some(dbl_edge) = g.adj[idx]
             .iter()
-            .find(|e| e.order == PredictBondOrder::Double && g.atoms[e.to].element == "C")
+            .find(|e| e.order.is_double() && g.atoms[e.to].element == "C")
     {
         let partner = dbl_edge.to;
+        let stereo = dbl_edge.order.alkene_stereo();
         let mut shift = 5.25;
         for &e in &g.adj[idx] {
             if e.to != partner {
@@ -1673,37 +2305,74 @@ fn predict_ch_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
                 shift += h1_alkene_increments(sub).0;
             }
         }
-        let partner_subs: Vec<SubstituentKind> = g.adj[partner]
+        let partner_subs: Vec<(usize, SubstituentKind)> = g.adj[partner]
             .iter()
             .filter(|e| e.to != idx)
-            .map(|e| g.classify_substituent(partner, e.to))
+            .map(|e| (e.to, g.classify_substituent(partner, e.to)))
             .collect();
-        match partner_subs.len() {
-            1 => {
-                let (_, z_cis, z_trans) = h1_alkene_increments(partner_subs[0]);
+
+        match (partner_subs.as_slice(), stereo, a.h_count == 1) {
+            (&[(_, sub_b)], Some(st), true) => {
+                // 1,2-disubstituted alkene `R_a - CH(idx) = CH(partner) - R_b`:
+                // R_a > H on `idx` and R_b > H on `partner`.
+                // Under (E)/Trans, R_a and R_b are trans -> R_b is cis to H(idx) -> `z_cis`.
+                // Under (Z)/Cis, R_a and R_b are cis -> R_b is trans to H(idx) -> `z_trans`.
+                let (_, z_cis, z_trans) = h1_alkene_increments(sub_b);
+                shift += if st.is_trans_configuration() {
+                    z_cis
+                } else {
+                    z_trans
+                };
+            }
+            (&[(u1, sub1), (u2, sub2)], Some(st), true) => {
+                // Trisubstituted alkene `R_a - CH(idx) = C(partner)(R_b1)(R_b2)`:
+                // Rank R_b1 vs R_b2 by CIP priority on `partner`.
+                let p1 = cip_substituent_priority_key(g, partner, u1);
+                let p2 = cip_substituent_priority_key(g, partner, u2);
+                let (sub_high, sub_low) = if p1 >= p2 {
+                    (sub1, sub2)
+                } else {
+                    (sub2, sub1)
+                };
+                let (_, cis_hi, trans_hi) = h1_alkene_increments(sub_high);
+                let (_, cis_lo, trans_lo) = h1_alkene_increments(sub_low);
+                if st.is_trans_configuration() {
+                    // (E): R_a trans to sub_high -> H(idx) is cis to sub_high and trans to sub_low.
+                    shift += cis_hi + trans_lo;
+                } else {
+                    // (Z): R_a cis to sub_high -> H(idx) is trans to sub_high and cis to sub_low.
+                    shift += trans_hi + cis_lo;
+                }
+            }
+            (&[(_, sub_b)], _, _) => {
+                let (_, z_cis, z_trans) = h1_alkene_increments(sub_b);
                 shift += 0.5 * (z_cis + z_trans);
             }
-            2 => {
-                let (_, c1, t1) = h1_alkene_increments(partner_subs[0]);
-                let (_, c2, t2) = h1_alkene_increments(partner_subs[1]);
+            (&[(_, sub1), (_, sub2)], _, _) => {
+                let (_, c1, t1) = h1_alkene_increments(sub1);
+                let (_, c2, t2) = h1_alkene_increments(sub2);
                 shift += 0.5 * (c1 + t1) + 0.5 * (c2 + t2);
             }
             _ => {}
         }
+
         let mult = estimate_alkene_multiplicity(g, idx, partner);
+        let unc = if stereo.is_some() { 0.20 } else { 0.35 };
         let env = if a.h_count >= 2 {
             "Terminal alkene =CH2".to_string()
+        } else if let Some(st) = stereo {
+            format!("Alkene =CH ({})", st.iupac_label())
         } else {
             "Alkene =CH".to_string()
         };
-        return (shift, 0.30, mult, env);
+        return (shift, unc, mult, env);
     }
 
     // 4b. Imine / oxime / hydrazone sp2 CH=N.
     if a.hybridization == Hybridization::Sp2
         && let Some(dbl_n) = g.adj[idx]
             .iter()
-            .find(|e| e.order == PredictBondOrder::Double && g.atoms[e.to].element == "N")
+            .find(|e| e.order.is_double() && g.atoms[e.to].element == "N")
     {
         let n_idx = dbl_n.to;
         let has_aryl_c = g.adj[idx]
@@ -1729,7 +2398,7 @@ fn predict_ch_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
         return (shift, 0.35, mult, env);
     }
 
-    // 5. Aliphatic C(sp3)-H (Curphy-Morrison / Shoolery).
+    // 5. Aliphatic C(sp3)-H (Curphy-Morrison / Shoolery + 3- & 4-membered ring strain).
     let o_cnt = g.adj[idx].iter().filter(|e| g.atoms[e.to].element == "O").count();
     if a.h_count == 1 && o_cnt >= 3 {
         return (5.00, 0.25, "s".to_string(), "Orthoformate HC(OR)3".to_string());
@@ -1780,7 +2449,18 @@ fn predict_ch_proton(g: &MolGraph, idx: usize) -> (f64, f64, String, String) {
         alpha_sum
     };
 
-    let ring_adj = if a.smallest_ring == Some(3) { -0.90 } else { 0.0 };
+    let ring_adj = match a.smallest_ring {
+        Some(3) => {
+            // Epoxide / aziridine 3-membered heterocycles experience smaller upfield shift (~2.6-2.9 ppm)
+            // than cyclopropane carbocycles (-0.90 ppm -> ~0.2-0.7 ppm).
+            let r3_hetero = g.rings_3.iter().any(|r| {
+                r.contains(&idx) && r.iter().any(|&u| matches!(g.atoms[u].element.as_str(), "O" | "N"))
+            });
+            if r3_hetero { -0.75 } else { -0.90 }
+        }
+        Some(4) => ring_4_h1_strain_ppm(g, idx),
+        _ => 0.0,
+    };
     let shift = base + damped_alpha + beta_sum + ring_adj;
     let mult = estimate_aliphatic_multiplicity(g, idx);
     let env = describe_aliphatic_h_env(a.h_count, &alpha_subs);
@@ -2038,7 +2718,7 @@ fn predict_c13_carbonyl(g: &MolGraph, idx: usize) -> (f64, f64, String) {
     let a = &g.atoms[idx];
     let others: Vec<usize> = g.adj[idx]
         .iter()
-        .filter(|e| !(e.order == PredictBondOrder::Double && g.atoms[e.to].element == "O"))
+        .filter(|e| !(e.order.is_double() && g.atoms[e.to].element == "O"))
         .map(|e| e.to)
         .collect();
 
@@ -2148,20 +2828,37 @@ fn predict_c13_alkene(g: &MolGraph, idx: usize) -> (f64, f64, String) {
     let mut shift = 123.3;
     if let Some(dbl) = g.adj[idx]
         .iter()
-        .find(|e| e.order == PredictBondOrder::Double && g.atoms[e.to].element == "C")
+        .find(|e| e.order.is_double() && g.atoms[e.to].element == "C")
     {
         let partner = dbl.to;
+        let stereo = dbl.order.alkene_stereo();
+        let mut here_subs = 0usize;
+        let mut there_subs = 0usize;
         for &e in &g.adj[idx] {
             if e.to != partner {
+                here_subs += 1;
                 let sub = g.classify_substituent(idx, e.to);
                 shift += c13_alkene_increments(sub).0;
             }
         }
         for &e in &g.adj[partner] {
             if e.to != idx {
+                there_subs += 1;
                 let sub = g.classify_substituent(partner, e.to);
                 shift += c13_alkene_increments(sub).1;
             }
+        }
+        if let Some(st) = stereo
+            && here_subs >= 1
+            && there_subs >= 1
+        {
+            // Pretsch (Z)-alkene cis-steric compression (~-1.2 ppm relative to (E)-alkene).
+            shift += if st.is_trans_configuration() { 0.6 } else { -0.8 };
+            return (
+                shift,
+                4.0,
+                format!("Alkene C=C ({})", st.iupac_label()),
+            );
         }
         return (shift, 4.5, "Alkene C=C".to_string());
     }
@@ -2492,10 +3189,372 @@ fn predict_c13_aliphatic(g: &MolGraph, idx: usize) -> (f64, f64, String) {
     }
     if a.smallest_ring == Some(3) {
         shift -= 18.0;
+    } else if a.smallest_ring == Some(4) {
+        shift += ring_4_c13_strain_ppm(g, idx);
     }
 
     let env = describe_aliphatic_c_env(a.h_count, &alpha_subs);
     (shift, 3.0, env)
+}
+
+// ============================================================================
+// Deterministic Physics Advisories (Enantiomers, SO-HALA/ZORA, Rotamers/Tautomers)
+// ============================================================================
+
+fn is_spin_orbit_heavy_element(element: &str) -> bool {
+    matches!(
+        element,
+        "Br" | "I"
+            | "At"
+            | "Se"
+            | "Te"
+            | "Sn"
+            | "Pb"
+            | "Bi"
+            | "Hg"
+            | "Tl"
+            | "Pd"
+            | "Pt"
+            | "Au"
+            | "Ag"
+            | "Rh"
+            | "Ir"
+            | "Ru"
+            | "Os"
+            | "Re"
+            | "W"
+            | "Mo"
+            | "Cu"
+            | "Ni"
+            | "Co"
+            | "Fe"
+    )
+}
+
+fn rooted_branch_signature(g: &MolGraph, root: usize, start: usize) -> u64 {
+    // 6-layer rooted walk hash starting at `start` while blocking immediate step back to `root`
+    // at depth 0, distinguishing asymmetric ring paths (e.g. 2-methylcyclohexanol) while keeping
+    // symmetric ring paths (e.g. 4-methylcyclohexanol, cyclohexanol) identical.
+    let n = g.atoms.len();
+    let mut atom_base: Vec<u64> = g
+        .atoms
+        .iter()
+        .map(|a| {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for &b in a.element.as_bytes() {
+                h = fnv_mix(h, u64::from(b));
+            }
+            h = fnv_mix(h, (a.formal_charge as i64 as u64).wrapping_add(16));
+            h = fnv_mix(h, u64::from(a.h_count));
+            h = fnv_mix(h, u64::from(a.is_aromatic));
+            splitmix64(h)
+        })
+        .collect();
+
+    fn rec_sig(
+        g: &MolGraph,
+        curr: usize,
+        parent: usize,
+        root: usize,
+        depth: usize,
+        base: &[u64],
+    ) -> u64 {
+        let mut h = base[curr];
+        if depth >= 6 {
+            return h;
+        }
+        let mut child_sigs: Vec<(u64, u64)> = Vec::new();
+        for &e in &g.adj[curr] {
+            if e.to == parent {
+                continue;
+            }
+            let sub_sig = if e.to == root {
+                // Returning around a ring to `root` closes the cycle at this depth.
+                0xdead_beef_cafe_0000_u64 ^ (depth as u64)
+            } else {
+                rec_sig(g, e.to, curr, root, depth + 1, base)
+            };
+            child_sigs.push((e.order.canonical_tag(), sub_sig));
+        }
+        child_sigs.sort_unstable();
+        for (tag, cs) in child_sigs {
+            h = fnv_mix(h, tag);
+            h = fnv_mix(h, cs);
+        }
+        splitmix64(h)
+    }
+
+    let _ = n;
+    atom_base[root] ^= 0x5555_aaaa_5555_aaaa;
+    rec_sig(g, start, root, root, 0, &atom_base)
+}
+
+fn compute_physics_advisories_from_graph(
+    raw_mol: &PredictMolecule,
+    g: &MolGraph,
+) -> Vec<PhysicsAdvisory> {
+    let mut advisories: Vec<PhysicsAdvisory> = Vec::new();
+
+    // Count explicit D and T isotopes attached to each heavy atom ID (for isotopic stereocenters).
+    let mut raw_elem_by_id: HashMap<u64, String> = HashMap::with_capacity(raw_mol.atoms.len());
+    for a in &raw_mol.atoms {
+        raw_elem_by_id.insert(a.id, normalize_element(&a.element));
+    }
+    let mut explicit_d_per_heavy: HashMap<u64, u8> = HashMap::new();
+    let mut explicit_t_per_heavy: HashMap<u64, u8> = HashMap::new();
+    for b in &raw_mol.bonds {
+        if b.begin == b.end {
+            continue;
+        }
+        let (Some(ea), Some(eb)) = (raw_elem_by_id.get(&b.begin), raw_elem_by_id.get(&b.end)) else {
+            continue;
+        };
+        if ea == "D" && !matches!(eb.as_str(), "H" | "D" | "T") {
+            *explicit_d_per_heavy.entry(b.end).or_insert(0) += 1;
+        } else if eb == "D" && !matches!(ea.as_str(), "H" | "D" | "T") {
+            *explicit_d_per_heavy.entry(b.begin).or_insert(0) += 1;
+        }
+        if ea == "T" && !matches!(eb.as_str(), "H" | "D" | "T") {
+            *explicit_t_per_heavy.entry(b.end).or_insert(0) += 1;
+        } else if eb == "T" && !matches!(ea.as_str(), "H" | "D" | "T") {
+            *explicit_t_per_heavy.entry(b.begin).or_insert(0) += 1;
+        }
+    }
+
+    // (i) Enantiomer indistinguishability in achiral solution NMR.
+    let mut chiral_centers: Vec<u64> = Vec::new();
+    for (u, a) in g.atoms.iter().enumerate() {
+        if a.element != "C" || a.hybridization != Hybridization::Sp3 {
+            continue;
+        }
+        let n_h = a.h_count;
+        let n_d = explicit_d_per_heavy.get(&a.id).copied().unwrap_or(0);
+        let n_t = explicit_t_per_heavy.get(&a.id).copied().unwrap_or(0);
+        let n_heavy = g.adj[u].len();
+        if n_heavy + usize::from(n_h) + usize::from(n_d) + usize::from(n_t) != 4 {
+            continue;
+        }
+        if n_h >= 2 || n_d >= 2 || n_t >= 2 {
+            continue;
+        }
+        let mut branch_sigs: Vec<u64> = Vec::with_capacity(4);
+        if n_h == 1 {
+            branch_sigs.push(0x1111_0001);
+        }
+        if n_d == 1 {
+            branch_sigs.push(0x1111_0002);
+        }
+        if n_t == 1 {
+            branch_sigs.push(0x1111_0003);
+        }
+        for &e in &g.adj[u] {
+            branch_sigs.push(rooted_branch_signature(g, u, e.to));
+        }
+        branch_sigs.sort_unstable();
+        branch_sigs.dedup();
+        if branch_sigs.len() == 4 {
+            chiral_centers.push(a.id);
+        }
+    }
+    chiral_centers.sort_unstable();
+    if !chiral_centers.is_empty() {
+        advisories.push(PhysicsAdvisory {
+            kind: PhysicsAdvisoryKind::EnantiomerIndistinguishability,
+            code: "achiral_enantiomer_indistinguishability".to_string(),
+            affected_atom_ids: chiral_centers.clone(),
+            estimated_error_ppm: None,
+            message: format!(
+                "Structure contains {} tetrahedral stereocenter(s) ({:?}): global (R)/(S) enantiomers produce identical spectra in achiral solution NMR and require a chiral solvating agent, Mosher ester, or VCD/chiral HPLC for absolute configuration.",
+                chiral_centers.len(),
+                chiral_centers
+            ),
+        });
+    }
+
+    // (ii) Heavy-atom relativistic spin-orbit (`SO-HALA` / `ZORA`) 13C errors (`C-Br`, `C-I`, `Pd-C`/heavy-metal).
+    let mut so_atoms: Vec<u64> = Vec::new();
+    let mut so_labels: Vec<String> = Vec::new();
+    for (u, a) in g.atoms.iter().enumerate() {
+        if a.element != "C" {
+            continue;
+        }
+        for &e in &g.adj[u] {
+            let nbr = &g.atoms[e.to];
+            if is_spin_orbit_heavy_element(&nbr.element) {
+                so_atoms.push(a.id);
+                so_atoms.push(nbr.id);
+                let bond_tag = format!("C–{}", nbr.element);
+                if !so_labels.contains(&bond_tag) {
+                    so_labels.push(bond_tag);
+                }
+            }
+        }
+    }
+    so_atoms.sort_unstable();
+    so_atoms.dedup();
+    if !so_atoms.is_empty() {
+        advisories.push(PhysicsAdvisory {
+            kind: PhysicsAdvisoryKind::HeavyAtomSpinOrbit,
+            code: "heavy_atom_spin_orbit_so_hala_zora".to_string(),
+            affected_atom_ids: so_atoms,
+            estimated_error_ppm: Some([10.0, 40.0]),
+            message: format!(
+                "Heavy-atom {} bond(s) detected: relativistic Spin-Orbit Heavy-Atom-on-Light-Atom (SO-HALA) shielding causes 10–40 ppm errors in non-relativistic GIAO-DFT and additive models; two-component relativistic ZORA-SO GIAO calculations are required for ipso 13C accuracy.",
+                so_labels.join("/")
+            ),
+        });
+    }
+
+    // (iii-a) Amide / carbamate (`Boc` / `Cbz`) slow-exchange C(=O)-N rotamers.
+    let mut rotamer_atoms: Vec<u64> = Vec::new();
+    let mut has_boc_or_carbamate = false;
+    for (u, a) in g.atoms.iter().enumerate() {
+        if a.element != "C" {
+            continue;
+        }
+        let has_acyl_chalcogen = g.adj[u].iter().any(|e| {
+            e.order.is_double() && matches!(g.atoms[e.to].element.as_str(), "O" | "S")
+        });
+        if !has_acyl_chalcogen {
+            continue;
+        }
+        let alkoxy_o: Vec<usize> = g.adj[u]
+            .iter()
+            .filter(|e| {
+                !e.order.is_double()
+                    && g.atoms[e.to].element == "O"
+                    && g.adj[e.to].iter().any(|oe| oe.to != u)
+            })
+            .map(|e| e.to)
+            .collect();
+
+        for &e in &g.adj[u] {
+            if e.order.is_double() || g.atoms[e.to].element != "N" {
+                continue;
+            }
+            let n_idx = e.to;
+            // N-substituted secondary or tertiary amide / carbamate (`N` bonded to >=1 non-acyl carbon/hetero).
+            let n_substituents: Vec<usize> = g.adj[n_idx]
+                .iter()
+                .filter(|ne| ne.to != u)
+                .map(|ne| ne.to)
+                .collect();
+            if !n_substituents.is_empty() && !g.atoms[n_idx].is_aromatic {
+                if !alkoxy_o.is_empty() {
+                    has_boc_or_carbamate = true;
+                }
+                rotamer_atoms.push(a.id);
+                rotamer_atoms.push(g.atoms[n_idx].id);
+            }
+        }
+    }
+    rotamer_atoms.sort_unstable();
+    rotamer_atoms.dedup();
+    if !rotamer_atoms.is_empty() {
+        let motif = if has_boc_or_carbamate {
+            "Carbamate / N-Boc / amide C(=O)–N"
+        } else {
+            "Amide C(=O)–N"
+        };
+        advisories.push(PhysicsAdvisory {
+            kind: PhysicsAdvisoryKind::SlowExchangeRotamer,
+            code: "amide_boc_slow_exchange_rotamers".to_string(),
+            affected_atom_ids: rotamer_atoms,
+            estimated_error_ppm: None,
+            message: format!(
+                "{motif} motif detected: hindered C–N rotation (ΔG‡ ≈ 15–21 kcal/mol) frequently produces room-temperature peak broadening or doubled s-cis/s-trans rotamer resonances in 1H/13C NMR (coalescence verifiable via VT-NMR at 60–100 °C in DMSO-d6)."
+            ),
+        });
+    }
+
+    // (iii-b) Prototropic tautomerism (annular azole NH, pyridone/hydroxypyridine, 1,3-dicarbonyl/enol, amidine/guanidine).
+    let mut tautomer_atoms: Vec<u64> = Vec::new();
+    // 1. 5-membered aromatic azoles containing both `NH` and unprotonated pyridine-like `N` (imidazole, pyrazole, triazole).
+    for r5 in &g.arom_rings_5 {
+        let nh_nodes: Vec<usize> = r5
+            .iter()
+            .copied()
+            .filter(|&u| g.atoms[u].element == "N" && g.atoms[u].h_count >= 1)
+            .collect();
+        let bare_n_nodes: Vec<usize> = r5
+            .iter()
+            .copied()
+            .filter(|&u| {
+                g.atoms[u].element == "N"
+                    && g.atoms[u].h_count == 0
+                    && g.atoms[u].formal_charge == 0
+                    && g.adj[u].len() == 2
+            })
+            .collect();
+        if !nh_nodes.is_empty() && !bare_n_nodes.is_empty() {
+            for u in nh_nodes.into_iter().chain(bare_n_nodes) {
+                tautomer_atoms.push(g.atoms[u].id);
+            }
+        }
+    }
+    // 2. 2-/4-Hydroxypyridine <-> pyridone (`OH` ortho or para to ring `N` in aromatic 6-ring).
+    for r6 in &g.arom_rings_6 {
+        let ring_ns: Vec<usize> = (0..6).filter(|&i| g.atoms[r6[i]].element == "N").collect();
+        if ring_ns.is_empty() {
+            continue;
+        }
+        for (pos, &u) in r6.iter().enumerate() {
+            if g.atoms[u].element != "C" {
+                continue;
+            }
+            let has_exo_oh = g.adj[u].iter().any(|e| {
+                !r6.contains(&e.to) && g.atoms[e.to].element == "O" && g.atoms[e.to].h_count >= 1
+            });
+            if has_exo_oh && ring_ns.iter().any(|&np| matches!(ring_distance_6(pos, np), 1 | 3)) {
+                tautomer_atoms.push(g.atoms[u].id);
+                for &np in &ring_ns {
+                    tautomer_atoms.push(g.atoms[r6[np]].id);
+                }
+            }
+        }
+    }
+    // 3. Enols (`C(OH)=C`) and enolizable 1,3-dicarbonyls (`C(=O)-CH_n-C(=O)` with n >= 1).
+    for (u, a) in g.atoms.iter().enumerate() {
+        if a.element != "C" {
+            continue;
+        }
+        if !a.is_aromatic
+            && a.hybridization == Hybridization::Sp2
+            && !g.is_carbonyl_carbon(u)
+            && g.adj[u].iter().any(|e| e.order.is_double() && g.atoms[e.to].element == "C")
+            && g.adj[u]
+                .iter()
+                .any(|e| !e.order.is_double() && g.atoms[e.to].element == "O" && g.atoms[e.to].h_count >= 1)
+        {
+            tautomer_atoms.push(a.id);
+        }
+        if a.hybridization == Hybridization::Sp3 && a.h_count >= 1 {
+            let carbonyl_nbrs: Vec<usize> = g.adj[u]
+                .iter()
+                .filter(|e| g.is_carbonyl_carbon(e.to))
+                .map(|e| e.to)
+                .collect();
+            if carbonyl_nbrs.len() >= 2 {
+                tautomer_atoms.push(a.id);
+                for c_idx in carbonyl_nbrs {
+                    tautomer_atoms.push(g.atoms[c_idx].id);
+                }
+            }
+        }
+    }
+    tautomer_atoms.sort_unstable();
+    tautomer_atoms.dedup();
+    if !tautomer_atoms.is_empty() {
+        advisories.push(PhysicsAdvisory {
+            kind: PhysicsAdvisoryKind::PrototropicTautomer,
+            code: "prototropic_tautomer_equilibrium".to_string(),
+            affected_atom_ids: tautomer_atoms,
+            estimated_error_ppm: None,
+            message: "Prototropic tautomeric motif (keto–enol, annular azole NH, or hydroxyheterocycle/lactam) detected: experimental spectra may display solvent-dependent tautomer mixtures or fast-exchange population-averaged chemical shifts.".to_string(),
+        });
+    }
+
+    advisories
 }
 
 // ============================================================================

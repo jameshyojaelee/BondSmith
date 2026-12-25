@@ -112,6 +112,110 @@ pub struct Spectrum2DExportSpec {
     pub cross_peaks: Vec<CrossPeakLabel>,
 }
 
+impl Spectrum2DExportSpec {
+    /// Docks an external high-resolution 1D NMR spectrum onto the direct (F2, top) margin,
+    /// preserving true multiplet splittings instead of a coarse 2D matrix `|v|` skyline projection.
+    pub fn dock_external_f2_1d(&mut self, spec_1d: &crate::spectrum::SpectrumExportSpec) {
+        let trace = extract_external_1d_trace(spec_1d);
+        if trace.len() >= 2 {
+            self.f2_projection = Some(trace);
+        }
+    }
+
+    /// Docks an external high-resolution 1D NMR spectrum onto the indirect (F1, left) margin
+    /// (e.g., 126 MHz `13C{1H}`, `19F`, `31P`, or homonuclear `1H`).
+    pub fn dock_external_f1_1d(&mut self, spec_1d: &crate::spectrum::SpectrumExportSpec) {
+        let trace = extract_external_1d_trace(spec_1d);
+        if trace.len() >= 2 {
+            self.f1_projection = Some(trace);
+        }
+    }
+
+    /// Builder returning `self` with external high-resolution 1D spectra docked on F2 and/or F1.
+    #[must_use]
+    pub fn with_external_1d_projections(
+        mut self,
+        f2_1d: Option<&crate::spectrum::SpectrumExportSpec>,
+        f1_1d: Option<&crate::spectrum::SpectrumExportSpec>,
+    ) -> Self {
+        if let Some(s2) = f2_1d {
+            self.dock_external_f2_1d(s2);
+        }
+        if let Some(s1) = f1_1d {
+            self.dock_external_f1_1d(s1);
+        }
+        self
+    }
+}
+
+/// Extracts finite `(ppm, intensity)` samples from a high-resolution 1D [`crate::spectrum::SpectrumExportSpec`]
+/// sorted descending in chemical shift for docking onto a 2D spectrum's F2 or F1 margin.
+#[must_use]
+pub fn extract_external_1d_trace(
+    spec_1d: &crate::spectrum::SpectrumExportSpec,
+) -> Vec<(f64, f64)> {
+    let mut pts: Vec<(f64, f64)> = spec_1d
+        .ppm_axis
+        .iter()
+        .zip(&spec_1d.intensity)
+        .filter_map(|(&p, &y)| (p.is_finite() && y.is_finite()).then_some((p, y)))
+        .collect();
+    pts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    pts
+}
+
+/// Paired `(f2_projection, f1_projection)` 1D margin traces as `(ppm, intensity)` vectors.
+pub type ProjectionTracePair = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+/// Computes fallback `(f2_skyline, f1_skyline)` `max(|v|)` projections from a row-major (`n_f1 * n_f2`)
+/// 2D spectral matrix when no external high-resolution 1D spectrum is available.
+pub fn skyline_projections_from_matrix(
+    f2_ppm: &[f64],
+    f1_ppm: &[f64],
+    matrix_f1_major: &[f64],
+) -> Result<ProjectionTracePair, RenderError> {
+    let n2 = f2_ppm.len();
+    let n1 = f1_ppm.len();
+    if n2 < 2 || n1 < 2 || matrix_f1_major.len() != n1.saturating_mul(n2) {
+        return Err(RenderError::Svg(format!(
+            "invalid 2D matrix shape {}x{} for {} values",
+            n1,
+            n2,
+            matrix_f1_major.len()
+        )));
+    }
+    let mut f2_sky = vec![0.0_f64; n2];
+    let mut f1_sky = vec![0.0_f64; n1];
+    for (r, &p1) in f1_ppm.iter().enumerate() {
+        if !p1.is_finite() {
+            continue;
+        }
+        let row = &matrix_f1_major[r * n2..(r + 1) * n2];
+        let mut row_max = 0.0_f64;
+        for (c, (&p2, &v)) in f2_ppm.iter().zip(row).enumerate() {
+            if p2.is_finite() && v.is_finite() {
+                let av = v.abs();
+                row_max = row_max.max(av);
+                f2_sky[c] = f2_sky[c].max(av);
+            }
+        }
+        f1_sky[r] = row_max;
+    }
+    let f2_trace: Vec<(f64, f64)> = f2_ppm
+        .iter()
+        .copied()
+        .zip(f2_sky)
+        .filter(|(p, _)| p.is_finite())
+        .collect();
+    let f1_trace: Vec<(f64, f64)> = f1_ppm
+        .iter()
+        .copied()
+        .zip(f1_sky)
+        .filter(|(p, _)| p.is_finite())
+        .collect();
+    Ok((f2_trace, f1_trace))
+}
+
 // -------------------------------------------------------------------------------------------------
 // Device-independent vector draw list shared by the SVG and PDF backends and by `si_pdf`.
 // -------------------------------------------------------------------------------------------------
@@ -538,18 +642,53 @@ fn contour_path(frame: &Frame, level: &ContourLevelPlot, stroke_rgba: u32) -> Op
     })
 }
 
-/// Windowed, min-max decimated projection as `(ppm, height)` with `height` in `[0, 1]`.
+/// Windowed, min-max decimated projection as `(ppm, height)` with `height` in `[0, 1]`,
+/// interpolating exact crop-boundary crossings when an external 1D trace extends beyond `range`.
 fn projection_profile(
     trace: &[(f64, f64)],
     range: (f64, f64),
     length_pt: f64,
 ) -> Vec<(f64, f64)> {
-    let mut pts: Vec<(f64, f64)> = trace
+    let mut all_finite: Vec<(f64, f64)> = trace
         .iter()
         .copied()
-        .filter(|&(p, y)| p.is_finite() && y.is_finite() && p >= range.0 && p <= range.1)
+        .filter(|&(p, y)| p.is_finite() && y.is_finite())
         .collect();
-    pts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    all_finite.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let interp_at = |(p0, y0): (f64, f64), (p1, y1): (f64, f64), boundary: f64| -> Option<(f64, f64)> {
+        let dp = p1 - p0;
+        if dp.abs() <= 1e-15 {
+            return None;
+        }
+        let t = ((boundary - p0) / dp).clamp(0.0, 1.0);
+        let y = (1.0 - t) * y0 + t * y1;
+        y.is_finite().then_some((boundary, y))
+    };
+
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for pair in all_finite.windows(2) {
+        if pair[0].0 > range.1 && pair[1].0 < range.1 {
+            if let Some(hi_pt) = interp_at(pair[0], pair[1], range.1) {
+                pts.push(hi_pt);
+            }
+            break;
+        }
+    }
+    pts.extend(
+        all_finite
+            .iter()
+            .copied()
+            .filter(|&(p, _)| p >= range.0 && p <= range.1),
+    );
+    for pair in all_finite.windows(2) {
+        if pair[0].0 > range.0 && pair[1].0 < range.0 {
+            if let Some(lo_pt) = interp_at(pair[0], pair[1], range.0) {
+                pts.push(lo_pt);
+            }
+            break;
+        }
+    }
 
     let buckets = (length_pt * 2.0).round().clamp(80.0, 2000.0) as usize;
     if pts.len() > buckets * 2 {
@@ -1365,6 +1504,100 @@ pub fn render_spectrum_2d_pdf(spec: &Spectrum2DExportSpec) -> Result<Vec<u8>, Re
     let mut surface = page.surface();
     for op in groups.iter().flat_map(|g| &g.ops) {
         draw_op_pdf(&mut surface, &mut shape, op);
+    }
+    surface.finish();
+    page.finish();
+    finish_pdf_1_4(document)
+}
+
+fn select_2d_stamp_rect(
+    groups: &[DrawGroup],
+    spec: &Spectrum2DExportSpec,
+    bn: Option<[f64; 4]>,
+) -> (f64, f64, f64, f64) {
+    // Locate the 2D plot border `<rect>` inside `nmr2d-axes`.
+    let plot_rect = groups
+        .iter()
+        .find(|g| g.id == "nmr2d-axes")
+        .and_then(|g| {
+            g.ops.iter().find_map(|op| match op {
+                DrawOp::Rect(r) => Some((r.x, r.y, r.w, r.h)),
+                _ => None,
+            })
+        })
+        .unwrap_or((20.0, 28.0, (spec.width_pt - 60.0).max(40.0), (spec.height_pt - 60.0).max(40.0)));
+    let (px, py, pw, ph) = plot_rect;
+    let [nx, ny, nw, nh] = bn.unwrap_or([0.03, 0.03, 0.30, 0.30]);
+    let x = px + nx.clamp(0.0, 0.78) * pw;
+    let y = py + ny.clamp(0.0, 0.78) * ph;
+    let w = (nw.clamp(0.15, 0.60) * pw).min(px + pw - x);
+    let h = (nh.clamp(0.15, 0.60) * ph).min(py + ph - y);
+    (x, y, w, h)
+}
+
+/// Renders a WYSIWYG 2D NMR contour plate SVG with docked 1D margin projections and an optional
+/// stamped assigned chemical structure (`<g id="nmr2d-structure-stamp">`).
+pub fn render_spectrum_2d_plate_svg(
+    spec: &Spectrum2DExportSpec,
+    stamp: Option<&crate::spectrum::SpectrumPlateStamp>,
+    fonts: &mut chem_layout::FontRegistry,
+) -> Result<String, RenderError> {
+    let groups = build_groups(spec)?;
+    let compiled_stamp = match stamp {
+        Some(st) => {
+            let rect = select_2d_stamp_rect(&groups, spec, st.box_norm);
+            crate::spectrum::compile_plate_stamp(st, rect, fonts)?
+        }
+        None => None,
+    };
+    let mut svg = render_spectrum_2d_svg(spec)?;
+    if let Some(ref cs) = compiled_stamp
+        && let Some(close_pos) = svg.rfind("</svg>")
+    {
+        let mut stamp_xml = String::new();
+        crate::spectrum::write_svg_plate_stamp(&mut stamp_xml, "nmr2d-structure-stamp", cs);
+        svg.insert_str(close_pos, &stamp_xml);
+    }
+    Ok(svg)
+}
+
+/// Renders a WYSIWYG 2D NMR contour plate as strict **PDF 1.4** (`%PDF-1.4`) with docked 1D margin
+/// projections and an optional stamped assigned chemical structure.
+pub fn render_spectrum_2d_plate_pdf(
+    spec: &Spectrum2DExportSpec,
+    stamp: Option<&crate::spectrum::SpectrumPlateStamp>,
+    fonts: &mut chem_layout::FontRegistry,
+) -> Result<Vec<u8>, RenderError> {
+    let groups = build_groups(spec)?;
+    let compiled_stamp = match stamp {
+        Some(st) => {
+            let rect = select_2d_stamp_rect(&groups, spec, st.box_norm);
+            crate::spectrum::compile_plate_stamp(st, rect, fonts)?
+        }
+        None => None,
+    };
+    let mut document = new_pdf_1_4(
+        Metadata::new()
+            .creator("BondSmith".to_owned())
+            .producer("BondSmith chem-render 2D NMR Plate (krilla PDF 1.4)".to_owned())
+            .title(spec.title.clone()),
+    )?;
+    let size = Size::from_wh(spec.width_pt as f32, spec.height_pt as f32).ok_or_else(|| {
+        RenderError::Pdf(format!(
+            "invalid 2D spectrum page size {}x{}",
+            spec.width_pt, spec.height_pt
+        ))
+    })?;
+    let mut shaper = TextShaper::new();
+    let mut shape =
+        |text: &RichText, style: &RichTextStyle, _outlines: bool| shaper.shape(text, style);
+    let mut page = document.start_page_with(PageSettings::new(size));
+    let mut surface = page.surface();
+    for op in groups.iter().flat_map(|g| &g.ops) {
+        draw_op_pdf(&mut surface, &mut shape, op);
+    }
+    if let Some(ref cs) = compiled_stamp {
+        crate::spectrum::draw_pdf_plate_stamp(&mut surface, cs, &mut shaper);
     }
     surface.finish();
     page.finish();

@@ -3,18 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BondSmith - Open Software for Modern Chemistry</title>
+    <title>BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information</title>
     <meta
       name="description"
-      content="BondSmith v1.1.0: local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, SI PDF/.docx/NMReData v2.0/chemfig exports, CASE referee, DFT-GIAO Boltzmann NMR &amp; DP4+, LC-HRMS/MS adductomics, 25-gate structure verification, 28 local MCP tools, and a zero-install browser WASM app."
+      content="From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds. Native chemical drawing, 1D/2D NMR, LC-MS/HRMS, and analytical verification in one offline MIT app for macOS, Windows, and Linux."
     />
     <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="BondSmith" />
-    <meta property="og:title" content="BondSmith - Open Software for Modern Chemistry" />
+    <meta property="og:title" content="BondSmith - From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds" />
     <meta
       property="og:description"
-      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, SI PDF/.docx/NMReData v2.0/chemfig exports, CASE referee, DFT-GIAO NMR and DP4+, LC-HRMS/MS adductomics, 25-gate structure verification, 28 local MCP tools, and a zero-install browser WASM app."
+      content="Native chemical drawing, 1D/2D NMR, and analytical verification in one offline app for macOS, Windows, and Linux. Speaks organic hover shortcuts and TopSpin commands on day one."
     />
     <meta property="og:url" content="https://jameshyojaelee.github.io/BondSmith/" />
     <meta property="og:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
@@ -25,10 +25,10 @@
       content="BondSmith showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="BondSmith - Open Software for Modern Chemistry" />
+    <meta name="twitter:title" content="BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information" />
     <meta
       name="twitter:description"
-      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, qNMR, ETKDGv3 3D conformers, SI PDF/.docx/NMReData v2.0/chemfig, CASE referee, DFT-GIAO/DP4+, adductomics, 28 local MCP tools, and a browser WASM app."
+      content="From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds. Native chemical drawing, 1D/2D NMR, and analytical verification in one offline MIT app."
     />
     <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="./bondsmith-icon.svg" />
@@ -118,12 +118,18 @@
         margin-bottom: 10px;
       }
       h1 {
-        font-size: clamp(28px, 4.5vw, 40px);
+        font-size: clamp(24px, 3.6vw, 34px);
         font-weight: 700;
         letter-spacing: -0.03em;
         color: var(--ink);
-        line-height: 1.1;
-        margin-bottom: 12px;
+        line-height: 1.18;
+        max-width: 720px;
+        margin: 0 auto 12px;
+      }
+      h1 code {
+        font-family: var(--font-mono);
+        font-size: 0.88em;
+        color: var(--ink);
       }
       .lead {
         font-size: 15px;
@@ -234,6 +240,37 @@
         font-size: 11.5px;
         color: var(--ink);
       }
+      .dev-details {
+        text-align: left;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 12px 15px;
+        margin-bottom: 22px;
+      }
+      .dev-details summary {
+        cursor: pointer;
+        font-size: 13px;
+        color: var(--ink);
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .dev-details summary::-webkit-details-marker {
+        display: none;
+      }
+      .dev-details p {
+        font-size: 12.5px;
+        color: var(--mute);
+        line-height: 1.5;
+        margin-top: 10px;
+      }
+      .dev-details code {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        color: var(--ink);
+      }
       .os-strip {
         display: flex;
         flex-wrap: wrap;
@@ -283,16 +320,11 @@
   <body>
     <main class="card">
       <img class="mark" src="./bondsmith-icon.svg" alt="BondSmith" />
-      <div class="eyebrow">Open Science Infra · MIT Open Source · v1.1.0</div>
-      <h1>BondSmith<span style="color: var(--accent)">.</span></h1>
+      <div class="eyebrow">BondSmith · MIT Open Source · v1.1.0</div>
+      <h1>From raw Bruker folder and <code>.cdx</code> scheme to JACS Supporting Information in 90 seconds<span style="color: var(--accent)">.</span></h1>
       <p class="lead">
-        One local-first native studio from bench to manuscript: publication chemical drawing, bidirectional
-        <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code> interop, ETKDGv3 3D conformers,
-        TLC/HELM/mechanism tools, multi-vendor 120&nbsp;fps 1D &amp; 2D NMR + <code>.mzML</code> LC-MS/HRMS, Voigt
-        deconvolution, Fulmer impurities, qNMR, heteronuclei, SI PDF/<code>.docx</code>/NMReData v2.0/<code>chemfig</code>,
-        CASE regioisomer ranking, DFT-GIAO Boltzmann NMR &amp; DP4+, <code>.mzML</code> adductomics, 25-gate structure
-        verification, and 28 local <code>bondsmith-mcp</code> tools. The Rust drawing and 1D NMR engine also runs in your
-        browser as a zero-install WebAssembly app.
+        Native chemical drawing, 1D/2D NMR, and analytical verification in one offline app for macOS, Windows, and Linux.
+        Speaks organic hover shortcuts and TopSpin commands on day one.
       </p>
       <div class="actions">
         <a class="btn-primary" href="./download/">Download BondSmith v1.1.0 →</a>
@@ -367,16 +399,30 @@
         </article>
         <article class="feature">
           <div class="feature-head">
-            <h2>ETKDGv3 3D, Med-Chem &amp; 28 Local MCP Tools</h2>
-            <span class="feature-tag">Zero Cloud Lock-In</span>
+            <h2>ETKDGv3 3D Conformers, Med-Chem &amp; Browser App</h2>
+            <span class="feature-tag">Offline · WebAssembly</span>
           </div>
           <p>
             ETKDGv3/MMFF94s 3D conformer ensembles with geometry measurement, Boltzmann <code>r⁻⁶</code> NOE distances,
-            and <code>.xyz</code> export; live Med-Chem/ESI/stoichiometry analytics; and 28 deterministic local
-            <code>bondsmith-mcp</code> tools with Live Canvas Sync.
+            and <code>.xyz</code> export; live Med-Chem/ESI/stoichiometry analytics; and a zero-install browser
+            WebAssembly app for quick drawing and 1D NMR inspection.
           </p>
         </article>
       </section>
+
+      <details class="dev-details">
+        <summary>
+          <strong>Developer Automation &amp; MCP Server</strong>
+          <span aria-hidden="true">▾</span>
+        </summary>
+        <p>
+          Every desktop build bundles the local stdio <code>bondsmith-mcp</code> server (28 deterministic chemistry,
+          1D/2D NMR, CASE, SI, HELM, DFT-GIAO, adductomics, and 25-gate verification tools confined to
+          <code>--workspace-root</code>) alongside an optional BYO AI drawer and loopback Live Canvas Bridge.
+          See the <a href="https://github.com/jameshyojaelee/BondSmith#readme" style="text-decoration: underline;">GitHub README</a>
+          for JSON configuration, CLI flags, and archive migration scripts.
+        </p>
+      </details>
 
       <nav class="os-strip" aria-label="Platform downloads and web app">
         <a href="./download/#macos">macOS (Apple Silicon &amp; Intel)</a>

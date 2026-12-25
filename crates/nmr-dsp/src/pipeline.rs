@@ -21,14 +21,52 @@ use crate::error::NmrDspError;
 use crate::fft::FftCache;
 use crate::phase::{
     AutoPhaseConfig, AutoPhaseResult, NMR1_FLAG_AUTO_PHASED, NMR1_FLAG_BASELINE_APPLIED,
-    NMR1_FLAG_SOLVENT_REFERENCED, PhaseParams, auto_phase, bin_real_viewport,
+    NMR1_FLAG_SOLVENT_REFERENCED, PhaseParams, auto_phase_with_carrier, bin_real_viewport,
     drag_phase_with_baseline_to_nmr1, encode_nmr1_envelope, is_phase_edited_pulprog,
-    is_presat_watergate_pulprog, phase_real,
+    is_presat_watergate_pulprog, phase_real, solvent_suppression_mask_ranges_raw,
 };
 use crate::reference::{
     Solvent, SolventMultiplet, SolventReferenceResult, auto_reference_solvent_with_window,
-    d2o_hod_ppm, parse_solvent, solvent_entry,
+    parse_solvent, solvent_entry,
 };
+
+/// Kernel shape for time-domain convolution solvent-suppression notch filtering
+/// (Marion, Ikura & Bax, *J. Magn. Reson.* 1989, 84, 425–430).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolventNotchKernel {
+    /// Normalized Gaussian low-pass convolution kernel.
+    #[default]
+    Gaussian,
+    /// Two-pass symmetric moving-average (triangular) low-pass convolution kernel.
+    MovingAverage,
+}
+
+/// Opt-in configuration for pure-Rust time-domain solvent-suppression convolution notch filtering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SolventNotchConfig {
+    /// Full-width at half-maximum (Hz) of the frequency-domain rejection notch (default `50.0 Hz`).
+    pub notch_fwhm_hz: f64,
+    /// Convolution kernel shape (`Gaussian` or `MovingAverage`).
+    pub kernel: SolventNotchKernel,
+    /// Whether to notch the baseband transmitter carrier (`0.0 Hz` relative to `O1`, default `true`).
+    pub include_carrier: bool,
+    /// Additional frequency offsets in Hz relative to carrier `O1` to notch
+    /// (in addition to any `$FQ1LIST` multi-frequency WET offsets parsed on the experiment).
+    pub extra_offsets_hz: Vec<f64>,
+}
+
+impl Default for SolventNotchConfig {
+    fn default() -> Self {
+        Self {
+            notch_fwhm_hz: 50.0,
+            kernel: SolventNotchKernel::Gaussian,
+            include_carrier: true,
+            extra_offsets_hz: Vec::new(),
+        }
+    }
+}
 
 /// Deterministic non-destructive 1D processing recipe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +93,10 @@ pub struct DspRecipe1D {
     pub auto_reference: bool,
     /// Optional manual chemical shift offset delta (ppm) applied after referencing.
     pub manual_shift_delta_ppm: f64,
+    /// Opt-in time-domain convolution solvent-suppression notch filter (`None` by default so
+    /// standard pipelines stay bit-exact on all BMRB / nmrglue oracle tests).
+    #[serde(default)]
+    pub solvent_notch: Option<SolventNotchConfig>,
 }
 
 impl Default for DspRecipe1D {
@@ -71,6 +113,7 @@ impl Default for DspRecipe1D {
             baseline: BaselineMethod::default(),
             auto_reference: true,
             manual_shift_delta_ppm: 0.0,
+            solvent_notch: None,
         }
     }
 }
@@ -133,6 +176,7 @@ impl DspRecipe1D {
             baseline: BaselineMethod::None,
             auto_reference: false,
             manual_shift_delta_ppm: 0.0,
+            solvent_notch: None,
         };
         (recipe, warnings)
     }
@@ -560,8 +604,36 @@ fn singlet_procs_window(has_procs: bool, nucleus: &str, solvent: &str) -> Option
     if entry.h1_mult == SolventMultiplet::Singlet { Some(0.20) } else { None }
 }
 
-/// Half-open `[lo..hi)` bin range covering the presat/WATERGATE water region (`HOD ± 0.8 ppm`)
-/// so `arPLS` zero-weights the suppressed water trench instead of dragging the baseline down.
+/// Half-open `[lo..hi)` bin exclusion ranges covering the actual transmitter carrier (`o1p ± 0.8 ppm`,
+/// falling back to `d2o_hod_ppm ± 0.8 ppm` only if `o1p` is invalid and solvent is `D2O`/`H2O+D2O`)
+/// plus any multi-frequency WET `$FQ1LIST` offsets (`o1p + offset_hz / sf_mhz ± 0.8 ppm`), so
+/// `arPLS` zero-weights suppressed solvent trenches instead of dragging the baseline down.
+#[must_use]
+pub fn presat_water_exclusion_ranges(
+    acq: &spectra_io::AcquisitionParams,
+    fq1list_hz: &[f64],
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    n: usize,
+) -> Vec<(usize, usize)> {
+    if n < 16 {
+        return Vec::new();
+    }
+    solvent_suppression_mask_ranges_raw(
+        &acq.pulprog,
+        &acq.solvent,
+        acq.te_kelvin,
+        offset_ppm,
+        sw_hz,
+        sf_mhz,
+        None,
+        Some(acq.o1p),
+        fq1list_hz,
+        n,
+    )
+}
+
 fn presat_water_exclusion_range(
     acq: &spectra_io::AcquisitionParams,
     offset_ppm: f64,
@@ -569,34 +641,190 @@ fn presat_water_exclusion_range(
     sf_mhz: f64,
     n: usize,
 ) -> Option<(usize, usize)> {
-    if !is_presat_watergate_pulprog(&acq.pulprog)
-        || n < 16
+    presat_water_exclusion_ranges(acq, &[], offset_ppm, sw_hz, sf_mhz, n)
+        .into_iter()
+        .next()
+}
+
+/// Pure-Rust time-domain solvent-suppression convolution notch filter
+/// (Marion, Ikura & Bax, *J. Magn. Reson.* 1989, 84, 425–430).
+///
+/// For each target solvent frequency `offset_hz` (in Hz relative to baseband carrier `O1`):
+/// 1. Demodulates `fid[n]` by `exp(-i * 2π * offset_hz * n / sw_hz)` so the solvent sits at DC.
+/// 2. Estimates the slowly varying DC solvent envelope via odd/linear endpoint reflection
+///    (`u[-m] = 2*u[0] - u[m]`, preserving both initial amplitude and first-order decay slope at
+///    `t = 0`) convolved with a normalized [`SolventNotchKernel::Gaussian`] or two-pass
+///    [`SolventNotchKernel::MovingAverage`] kernel calibrated to `notch_fwhm_hz`.
+/// 3. Remodulates back to `offset_hz` and subtracts the solvent component in place.
+pub fn apply_time_domain_solvent_notch(
+    fid: &mut [Complex64],
+    sw_hz: f64,
+    offsets_hz: &[f64],
+    notch_fwhm_hz: f64,
+    kernel: SolventNotchKernel,
+) {
+    let n = fid.len();
+    if n < 8
+        || offsets_hz.is_empty()
         || !(sw_hz.is_finite() && sw_hz > 0.0)
-        || !(sf_mhz.is_finite() && sf_mhz > 0.0)
-        || !offset_ppm.is_finite()
+        || !(notch_fwhm_hz.is_finite() && notch_fwhm_hz > 0.0)
     {
-        return None;
+        return;
     }
-    let center = d2o_hod_ppm(acq.te_kelvin.unwrap_or(298.15));
-    let lo_ppm = center - 0.8;
-    let hi_ppm = center + 0.8;
-    let sw_ppm = sw_hz / sf_mhz;
-    let ppm_per_bin = sw_ppm / n as f64;
-    let idx_hi_ppm = ((offset_ppm - hi_ppm) / ppm_per_bin).floor().max(0.0);
-    let idx_lo_ppm = ((offset_ppm - lo_ppm) / ppm_per_bin).ceil().min((n - 1) as f64);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let a = idx_hi_ppm as usize;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let b = (idx_lo_ppm as usize + 1).min(n);
-    if a < b { Some((a, b)) } else { None }
+
+    // Deduplicate finite offsets within 0.05 Hz so [0.0, 0.0] never double-subtracts noise.
+    let mut unique_offsets: Vec<f64> = Vec::with_capacity(offsets_hz.len());
+    for &off in offsets_hz {
+        if off.is_finite() && unique_offsets.iter().all(|&u| (u - off).abs() > 0.05) {
+            unique_offsets.push(off);
+        }
+    }
+    if unique_offsets.is_empty() {
+        return;
+    }
+
+    // Degree-2 local polynomial (Savitzky-Golay) low-pass smoother on causal [0..n):
+    // Fits `P(k) = c_0 + c_1 k + c_2 k^2` around each sample `i` over `j in [lo..=hi]` using
+    // either Gaussian weights (`SolventNotchKernel::Gaussian`, interior transfer function
+    // `G(f) = (1 + u) * exp(-u)` where `u = 0.5 * sigma_t^2 * (2*pi*f)^2`, `u = 1.67834699` at
+    // `G(FWHM / 2) = 0.5`) or uniform boxcar weights (`SolventNotchKernel::MovingAverage`).
+    // Reproducing `1, t, t^2` identically up to `i = 0` and `i = n - 1` eliminates `t = 0`
+    // exponential-decay curvature kinks while yielding an `O(f^4)` flat-bottom rejection notch
+    // (> 45 dB suppression on both absorptive and dispersive 1/f solvent wings) with zero ripple.
+    let max_half = (n / 2).saturating_sub(1).max(2);
+    let (half, base_weights): (usize, Vec<f64>) = match kernel {
+        SolventNotchKernel::Gaussian => {
+            // Solve (1 + u_half) * exp(-u_half) = 0.5 => u_half = 1.6783469900166605,
+            // sigma_pts = sqrt(2 * u_half) * sw_hz / (pi * notch_fwhm_hz).
+            const SQRT_2_U_HALF: f64 = 1.832_128_265_169_594_7;
+            let sigma_pts =
+                (SQRT_2_U_HALF * sw_hz / (std::f64::consts::PI * notch_fwhm_hz)).clamp(1.0, max_half as f64);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let h = (3.5 * sigma_pts).ceil().clamp(2.0, max_half as f64) as usize;
+            let inv_two_sig2 = 0.5 / (sigma_pts * sigma_pts);
+            let w: Vec<f64> = (-(h as isize)..=(h as isize))
+                .map(|k| (-(k as f64 * k as f64) * inv_two_sig2).exp())
+                .collect();
+            (h, w)
+        }
+        SolventNotchKernel::MovingAverage => {
+            // Two-pass moving-average (triangular Bartlett) weights `1 - |k| / (R + 1)` with
+            // degree-2 polynomial projection: eliminates rectangular `1/f` sinc sidelobes (`1/f^2`
+            // decay, < 0.1% passband ripple) while keeping `G(FWHM / 2) ≈ 0.5` at `R ≈ 0.98 * sw_hz / notch_fwhm_hz`.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let h = ((0.98 * sw_hz / notch_fwhm_hz)
+                .round()
+                .clamp(2.0, max_half as f64)) as usize;
+            let denom = (h + 1) as f64;
+            let w: Vec<f64> = (-(h as isize)..=(h as isize))
+                .map(|k| 1.0 - (k.unsigned_abs() as f64) / denom)
+                .collect();
+            (h, w)
+        }
+    };
+
+    // Solve row 0 (`[alpha_0, alpha_1, alpha_2]`) of `M^-1` for 3x3 weighted polynomial moments
+    // `[s0, s1, s2; s1, s2, s3; s2, s3, s4]` so `c_0 = sum_k w_k * (alpha_0 + alpha_1*k + alpha_2*k^2) * y[i+k]`.
+    let row0_poly2_coeffs = |k_min: isize, k_max: isize| -> (f64, f64, f64) {
+        let (mut s0, mut s1, mut s2, mut s3, mut s4) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let h_isize = half as isize;
+        for k in k_min..=k_max {
+            let wk = base_weights[(k + h_isize) as usize];
+            let kf = k as f64;
+            let k2 = kf * kf;
+            s0 += wk;
+            s1 += wk * kf;
+            s2 += wk * k2;
+            s3 += wk * k2 * kf;
+            s4 += wk * k2 * k2;
+        }
+        let c00 = s2 * s4 - s3 * s3;
+        let c01 = -(s1 * s4 - s2 * s3);
+        let c02 = s1 * s3 - s2 * s2;
+        let det = s0 * c00 + s1 * c01 + s2 * c02;
+        if det.is_finite() && det.abs() > 1e-24 {
+            (c00 / det, c01 / det, c02 / det)
+        } else if s0 > 0.0 {
+            (1.0 / s0, 0.0, 0.0)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    };
+
+    // Precompute interior symmetric kernel (`k_min = -half, k_max = +half`, where `alpha_1 == 0`).
+    let (int_a0, _, int_a2) = row0_poly2_coeffs(-(half as isize), half as isize);
+    let interior_kernel: Vec<f64> = (-(half as isize)..=(half as isize))
+        .enumerate()
+        .map(|(wi, k)| {
+            let kf = k as f64;
+            base_weights[wi] * (int_a0 + int_a2 * kf * kf)
+        })
+        .collect();
+
+    let mut demod = vec![Complex64::new(0.0, 0.0); n];
+    let mut lowpass = vec![Complex64::new(0.0, 0.0); n];
+    let ni = n as isize;
+    let hi_half = half as isize;
+
+    for off_hz in unique_offsets {
+        let dphi = -2.0 * std::f64::consts::PI * off_hz / sw_hz;
+        let is_dc = off_hz.abs() <= 1e-12;
+        if is_dc {
+            demod.copy_from_slice(fid);
+        } else {
+            for (i, &z) in fid.iter().enumerate() {
+                let (s, c) = (dphi * i as f64).sin_cos();
+                demod[i] = Complex64::new(z.re * c - z.im * s, z.re * s + z.im * c);
+            }
+        }
+
+        for (i, dst) in lowpass.iter_mut().enumerate() {
+            let ii = i as isize;
+            let k_min = (-hi_half).max(-ii);
+            let k_max = hi_half.min(ni - 1 - ii);
+            if k_min == -hi_half && k_max == hi_half {
+                let base = i - half;
+                let mut acc = Complex64::new(0.0, 0.0);
+                for (wi, &kw) in interior_kernel.iter().enumerate() {
+                    acc += demod[base + wi] * kw;
+                }
+                *dst = acc;
+            } else {
+                let (a0, a1, a2) = row0_poly2_coeffs(k_min, k_max);
+                let mut acc = Complex64::new(0.0, 0.0);
+                for k in k_min..=k_max {
+                    let wk = base_weights[(k + hi_half) as usize];
+                    let kf = k as f64;
+                    let w_eff = wk * (a0 + kf * (a1 + a2 * kf));
+                    acc += demod[(ii + k) as usize] * w_eff;
+                }
+                *dst = acc;
+            }
+        }
+
+        for (d, &lp) in demod.iter_mut().zip(&lowpass) {
+            *d -= lp;
+        }
+
+        if is_dc {
+            fid.copy_from_slice(&demod);
+        } else {
+            let up_dphi = -dphi;
+            for (i, (dst, &d)) in fid.iter_mut().zip(&demod).enumerate() {
+                let (s, c) = (up_dphi * i as f64).sin_cos();
+                *dst = Complex64::new(d.re * c - d.im * s, d.re * s + d.im * c);
+            }
+        }
+    }
 }
 
 /// Apply pipeline baseline correction, automatically using symmetric `|di|` outlier rejection
 /// for phase-edited pulse programs (`DEPT-135`, `DEPTQ`, `APT`, `CRAPT`, `PEND`) unless the
-/// caller explicitly chose `AsLs`, and zero-weighting presat/WATERGATE water trenches.
+/// caller explicitly chose `AsLs`, and zero-weighting presat/WATERGATE/WET solvent trenches.
 fn apply_pipeline_baseline(
     real: &mut [f64],
     acq: &spectra_io::AcquisitionParams,
+    fq1list_hz: &[f64],
     method: BaselineMethod,
     offset_ppm: f64,
     sw_hz: f64,
@@ -615,9 +843,9 @@ fn apply_pipeline_baseline(
     } else {
         method
     };
-    let mask = presat_water_exclusion_range(acq, offset_ppm, sw_hz, sf_mhz, real.len());
-    let exclude = mask.as_slice();
-    let res = subtract_baseline_with_mask_in_place(real, effective_method, exclude);
+    let _ = presat_water_exclusion_range;
+    let exclude = presat_water_exclusion_ranges(acq, fq1list_hz, offset_ppm, sw_hz, sf_mhz, real.len());
+    let res = subtract_baseline_with_mask_in_place(real, effective_method, &exclude);
     (res, true)
 }
 
@@ -793,20 +1021,19 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
             reason: format!("must be finite (got {})", recipe.manual_shift_delta_ppm),
         });
     }
-    if let Some(p) = recipe.manual_phase {
-        if !p.ph0_deg.is_finite()
+    if let Some(p) = recipe.manual_phase
+        && (!p.ph0_deg.is_finite()
             || !p.ph1_deg.is_finite()
             || !p.pivot_frac.is_finite()
-            || !(0.0..=1.0).contains(&p.pivot_frac)
-        {
-            return Err(NmrDspError::InvalidParameter {
-                param: "manual_phase",
-                reason: format!(
-                    "ph0_deg/ph1_deg must be finite and pivot_frac in 0.0..=1.0 (got ph0={}, ph1={}, pivot={})",
-                    p.ph0_deg, p.ph1_deg, p.pivot_frac
-                ),
-            });
-        }
+            || !(0.0..=1.0).contains(&p.pivot_frac))
+    {
+        return Err(NmrDspError::InvalidParameter {
+            param: "manual_phase",
+            reason: format!(
+                "ph0_deg/ph1_deg must be finite and pivot_frac in 0.0..=1.0 (got ph0={}, ph1={}, pivot={})",
+                p.ph0_deg, p.ph1_deg, p.pivot_frac
+            ),
+        });
     }
     match recipe.apodization {
         Apodization::None => {}
@@ -835,6 +1062,20 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
                     reason: format!("must be finite (got {ssb})"),
                 });
             }
+        }
+    }
+    if let Some(ref notch) = recipe.solvent_notch {
+        if !(notch.notch_fwhm_hz.is_finite() && notch.notch_fwhm_hz > 0.0) {
+            return Err(NmrDspError::InvalidParameter {
+                param: "solvent_notch.notch_fwhm_hz",
+                reason: format!("must be finite and > 0 (got {})", notch.notch_fwhm_hz),
+            });
+        }
+        if notch.extra_offsets_hz.iter().any(|v| !v.is_finite()) {
+            return Err(NmrDspError::InvalidParameter {
+                param: "solvent_notch.extra_offsets_hz",
+                reason: "contains non-finite frequency offset(s)".to_string(),
+            });
         }
     }
     Ok(())
@@ -961,6 +1202,7 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
             let (baseline, bl_applied) = apply_pipeline_baseline(
                 &mut real,
                 acq,
+                &exp.acq_params.fq1list_hz,
                 recipe.baseline,
                 init_offset_ppm,
                 sw_hz,
@@ -1107,6 +1349,23 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
         td_params.extend_from_slice(&acq.grpdly.unwrap_or(0.0).to_bits().to_le_bytes());
         td_params.push(u8::from(decision.baseopt_already_shifted));
         td_params.extend_from_slice(&decision.effective_grpdly.to_bits().to_le_bytes());
+        if let Some(ref notch) = recipe.solvent_notch {
+            td_params.push(1);
+            td_params.extend_from_slice(&notch.notch_fwhm_hz.to_bits().to_le_bytes());
+            td_params.push(match notch.kernel {
+                SolventNotchKernel::Gaussian => 0,
+                SolventNotchKernel::MovingAverage => 1,
+            });
+            td_params.push(u8::from(notch.include_carrier));
+            td_params.extend_from_slice(&acq.sw_hz.to_bits().to_le_bytes());
+            for &off in &exp.acq_params.fq1list_hz {
+                td_params.extend_from_slice(&off.to_bits().to_le_bytes());
+            }
+            td_params.push(0xFF);
+            for &off in &notch.extra_offsets_hz {
+                td_params.extend_from_slice(&off.to_bits().to_le_bytes());
+            }
+        }
         let td_key = hash_stage(&raw_blake3, b"td_v2", &td_params);
 
         let td_tick = self.next_tick();
@@ -1128,6 +1387,35 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
             } else {
                 None
             };
+            if let Some(ref notch) = recipe.solvent_notch {
+                let mut offsets = Vec::with_capacity(
+                    1 + exp.acq_params.fq1list_hz.len() + notch.extra_offsets_hz.len(),
+                );
+                if notch.include_carrier {
+                    offsets.push(0.0);
+                }
+                offsets.extend_from_slice(&exp.acq_params.fq1list_hz);
+                offsets.extend_from_slice(&notch.extra_offsets_hz);
+                let start_idx = if matches!(recipe.digital_filter, DigitalFilterMode::ModeBTopSpinPostFft)
+                    && decision.effective_grpdly.is_finite()
+                    && decision.effective_grpdly > 0.0
+                {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let skip = decision.effective_grpdly.round() as usize;
+                    skip.min(work.len())
+                } else {
+                    0
+                };
+                if work.len() > start_idx + 8 {
+                    apply_time_domain_solvent_notch(
+                        &mut work[start_idx..],
+                        acq.sw_hz,
+                        &offsets,
+                        notch.notch_fwhm_hz,
+                        notch.kernel,
+                    );
+                }
+            }
             if let Some(fcor) = recipe.fcor
                 && !matches!(recipe.digital_filter, DigitalFilterMode::ModeBTopSpinPostFft) {
                     apply_first_point_scale(&mut work, fcor);
@@ -1211,7 +1499,12 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
                 force_method: None,
                 water_mask_ppm: None,
             };
-            let res = auto_phase(&freq_complex, &cfg);
+            let res = auto_phase_with_carrier(
+                &freq_complex,
+                &cfg,
+                Some(acq.o1p),
+                &exp.acq_params.fq1list_hz,
+            );
             flags |= NMR1_FLAG_AUTO_PHASED;
             (res.params, Some(res))
         };
@@ -1219,10 +1512,11 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
         let mut real = phase_real(&freq_complex, phase);
 
         // Stage 4: Baseline correction (arPLS default; symmetric on phase-edited pulprogs,
-        // water-masked on presat/WATERGATE pulprogs)
+        // carrier-anchored + FQ1LIST water-masked on presat/WATERGATE/WET pulprogs)
         let (baseline, bl_applied) = apply_pipeline_baseline(
             &mut real,
             acq,
+            &exp.acq_params.fq1list_hz,
             recipe.baseline,
             init_offset_ppm,
             sw_hz,
@@ -1248,7 +1542,22 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
                 &acq.solvent,
                 acq.te_kelvin,
                 win_override,
-            );
+            )
+            .filter(|r| {
+                // On presat/WATERGATE/WET spectra (e.g. wet CD3CN with O1P = 2.13 ppm near
+                // CD2HCN 1.94 ppm), never lock onto an unverified residual suppression spike
+                // sitting right on an irradiated carrier frequency.
+                if !is_presat_watergate_pulprog(&acq.pulprog) || r.multiplet_verified {
+                    return true;
+                }
+                let near_o1p = acq.o1p.is_finite() && (r.observed_ppm - acq.o1p).abs() < 0.12;
+                let near_wet = acq.o1p.is_finite()
+                    && sf_mhz > 0.0
+                    && exp.acq_params.fq1list_hz.iter().any(|&off| {
+                        off.is_finite() && (r.observed_ppm - (acq.o1p + off / sf_mhz)).abs() < 0.12
+                    });
+                !(near_o1p || near_wet)
+            });
             if let Some(ref r) = sr {
                 offset_ppm += r.delta_ppm;
                 flags |= NMR1_FLAG_SOLVENT_REFERENCED;

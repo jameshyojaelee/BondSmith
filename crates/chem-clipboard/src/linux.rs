@@ -1,7 +1,8 @@
 //! Linux Wayland/X11 clipboard backend.
 //!
-//! A vector copy is described by a four-MIME [`LinuxClipboardManifest`] (scene JSON, SVG, PDF,
-//! PNG). The `wl-copy` / `xclip` helpers can own the selection for only one MIME type at a time,
+//! A vector copy is described by a [`LinuxClipboardManifest`] carrying BondSmith scene JSON,
+//! optional binary `CDX` (`chemical/x-cdx`) and `CDXML` (`chemical/x-cdxml`), SVG, PDF, and PNG.
+//! The `wl-copy` / `xclip` helpers can own the selection for only one MIME type at a time,
 //! and a second invocation replaces the first, so other applications are offered exactly one:
 //! `image/png` for [`CopyProfile::UniversalMac`] or `image/svg+xml` for
 //! [`CopyProfile::MsOfficeSvgFirst`]. The complete manifest stays cached in this process, and
@@ -17,24 +18,25 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::types::{
-    ClipboardError, ClipboardPayload, ClipboardReadResult, CopyProfile, MIME_PDF, MIME_PLAIN_TEXT,
-    MIME_PNG, MIME_SCENE, MIME_SVG, pdf_has_bondsmith_metadata, png_has_bondsmith_metadata,
-    svg_has_bondsmith_metadata,
+    ClipboardError, ClipboardPlatform, ClipboardReadResult, ClipboardWritePayload, CopyProfile,
+    MIME_PLAIN_TEXT, MIME_PNG, MIME_SCENE, MIME_SVG, SmartPasteContent, SmartPastePriority,
+    legacy_read_result_with_cdx_fallback, resolve_smart_paste_with,
 };
-
-/// Plain-text targets accepted when reading, in preference order.
-const PLAIN_TEXT_TARGETS: [&str; 4] = [MIME_PLAIN_TEXT, "UTF8_STRING", "text/plain", "STRING"];
 
 /// Every representation of one vector copy, in [`CopyProfile`] order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinuxClipboardManifest {
-    payload: ClipboardPayload,
+    payload: ClipboardWritePayload,
     profile: CopyProfile,
 }
 
 impl LinuxClipboardManifest {
     /// Validates `payload` and binds it to `profile`.
-    pub fn new(payload: ClipboardPayload, profile: CopyProfile) -> Result<Self, ClipboardError> {
+    pub fn new(
+        payload: impl Into<ClipboardWritePayload>,
+        profile: CopyProfile,
+    ) -> Result<Self, ClipboardError> {
+        let payload = payload.into();
         payload.validate()?;
         Ok(Self { payload, profile })
     }
@@ -42,7 +44,7 @@ impl LinuxClipboardManifest {
     /// All MIME types with their bytes, highest fidelity first.
     pub fn offers(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
         self.profile
-            .linux_mime_order()
+            .linux_mime_order_with_chem()
             .into_iter()
             .filter_map(|mime| Some((mime, self.payload.bytes_for_linux_mime(mime)?)))
     }
@@ -203,30 +205,34 @@ fn copy_text_via(
     Ok(())
 }
 
-fn read_smart_paste_via(
+fn cached_scene_content(cache: &Option<CachedCopy>) -> Option<SmartPasteContent> {
+    let copy = cache.as_ref()?;
+    Some(SmartPasteContent {
+        priority: SmartPastePriority::BondSmithScene,
+        scene_json: Some(copy.manifest.payload.scene_json.clone()),
+        source_format: Some(MIME_SCENE.to_owned()),
+        ..SmartPasteContent::default()
+    })
+}
+
+fn read_smart_paste_content_via(
     helper: Result<impl ClipboardHelper, ClipboardError>,
     cache: &mut Option<CachedCopy>,
-) -> Result<ClipboardReadResult, ClipboardError> {
-    let cached_scene = |cache: &Option<CachedCopy>| {
-        let copy = cache.as_ref()?;
-        let scene = copy.manifest.payload.scene_json.clone();
-        Some(ClipboardReadResult::SceneJson(scene))
-    };
-
+) -> Result<SmartPasteContent, ClipboardError> {
     // An unreachable or empty clipboard cannot hold anything newer than our own copy.
     let (helper, targets) = match helper.and_then(|h| h.targets().map(|t| (h, t))) {
         Ok(found) => found,
-        Err(e) => return cached_scene(cache).ok_or(e),
+        Err(e) => return cached_scene_content(cache).ok_or(e),
     };
     if targets.is_empty() {
         // Only fall back to the local cache when the copy never reached the system clipboard
         // (headless / unavailable helper). If a published copy was cleared or its replacing app
         // exited, retire the cache so stale structures cannot resurrect as phantom pastes.
         if cache.as_ref().is_some_and(|c| !c.published) {
-            return Ok(cached_scene(cache).unwrap_or(ClipboardReadResult::Empty));
+            return Ok(cached_scene_content(cache).unwrap_or_else(SmartPasteContent::empty));
         }
         *cache = None;
-        return Ok(ClipboardReadResult::Empty);
+        return Ok(SmartPasteContent::empty());
     }
 
     // Only request listed targets: `xclip` answers a request for any target with whatever bytes
@@ -241,6 +247,44 @@ fn read_smart_paste_via(
     if let Some(copy) = cache.as_ref() {
         let (mime, bytes) = copy.manifest.external_offer();
         if copy.published && read(mime).as_deref() == Some(bytes) {
+            return Ok(cached_scene_content(cache).unwrap_or_else(SmartPasteContent::empty));
+        }
+    }
+    *cache = None;
+
+    Ok(resolve_smart_paste_with(ClipboardPlatform::Linux, read))
+}
+
+fn read_smart_paste_via(
+    helper: Result<impl ClipboardHelper, ClipboardError>,
+    cache: &mut Option<CachedCopy>,
+) -> Result<ClipboardReadResult, ClipboardError> {
+    // Keep helper ownership so legacy CDX fallback can inspect companion MIME targets if needed.
+    let (helper, targets) = match helper.and_then(|h| h.targets().map(|t| (h, t))) {
+        Ok(found) => found,
+        Err(e) => {
+            return cached_scene_content(cache)
+                .map(SmartPasteContent::into_legacy_read_result)
+                .ok_or(e);
+        }
+    };
+    if targets.is_empty() {
+        if cache.as_ref().is_some_and(|c| !c.published) {
+            return Ok(cached_scene_content(cache)
+                .map_or(ClipboardReadResult::Empty, SmartPasteContent::into_legacy_read_result));
+        }
+        *cache = None;
+        return Ok(ClipboardReadResult::Empty);
+    }
+
+    let read = |mime: &str| {
+        let listed = targets.iter().any(|t| t == mime);
+        listed.then(|| helper.read(mime)).flatten()
+    };
+
+    if let Some(copy) = cache.as_ref() {
+        let (mime, bytes) = copy.manifest.external_offer();
+        if copy.published && read(mime).as_deref() == Some(bytes) {
             return Ok(ClipboardReadResult::SceneJson(
                 copy.manifest.payload.scene_json.clone(),
             ));
@@ -248,38 +292,12 @@ fn read_smart_paste_via(
     }
     *cache = None;
 
-    if let Some(bytes) = read(MIME_SCENE) {
-        return Ok(ClipboardReadResult::SceneJson(bytes));
-    }
-
-    // Prefer BondSmith-annotated graphics ahead of plain text; keep unannotated third-party
-    // graphics only as a fallback when no usable plain text (SMILES / MOL / CDXML) is offered.
-    let mut fallback_graphic: Option<ClipboardReadResult> = None;
-    if let Some(bytes) = read(MIME_SVG) {
-        if svg_has_bondsmith_metadata(&bytes) {
-            return Ok(ClipboardReadResult::Svg(bytes));
-        }
-        fallback_graphic.get_or_insert(ClipboardReadResult::Svg(bytes));
-    }
-    if let Some(bytes) = read(MIME_PDF) {
-        if pdf_has_bondsmith_metadata(&bytes) {
-            return Ok(ClipboardReadResult::Pdf(bytes));
-        }
-        fallback_graphic.get_or_insert(ClipboardReadResult::Pdf(bytes));
-    }
-    if let Some(bytes) = read(MIME_PNG) {
-        if png_has_bondsmith_metadata(&bytes) {
-            return Ok(ClipboardReadResult::Png(bytes));
-        }
-        fallback_graphic.get_or_insert(ClipboardReadResult::Png(bytes));
-    }
-    if let Some(bytes) = PLAIN_TEXT_TARGETS.into_iter().find_map(read) {
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        if !text.trim().is_empty() {
-            return Ok(ClipboardReadResult::PlainText(text));
-        }
-    }
-    Ok(fallback_graphic.unwrap_or(ClipboardReadResult::Empty))
+    let content = resolve_smart_paste_with(ClipboardPlatform::Linux, read);
+    Ok(legacy_read_result_with_cdx_fallback(
+        ClipboardPlatform::Linux,
+        content,
+        read,
+    ))
 }
 
 /// Copies a multi-representation vector payload on Linux Wayland/X11 honoring `profile`.
@@ -287,7 +305,10 @@ fn read_smart_paste_via(
 /// Other applications receive the profile's [`LinuxClipboardManifest::external_offer`]; every
 /// representation is cached for Smart Paste inside this process, even when an error is returned
 /// because the system clipboard is unreachable. See the module docs for `wl-copy` text aliases.
-pub fn copy_vector(payload: ClipboardPayload, profile: CopyProfile) -> Result<(), ClipboardError> {
+pub fn copy_vector(
+    payload: impl Into<ClipboardWritePayload>,
+    profile: CopyProfile,
+) -> Result<(), ClipboardError> {
     let manifest = LinuxClipboardManifest::new(payload, profile)?;
     copy_vector_via(DisplayServer::detect(), &mut copy_cache(), manifest)
 }
@@ -310,11 +331,20 @@ pub fn read_smart_paste() -> Result<ClipboardReadResult, ClipboardError> {
     read_smart_paste_via(DisplayServer::detect(), &mut copy_cache())
 }
 
+/// Reads the highest-fidelity chemical or graphic representation from the Linux clipboard,
+/// including `chemical/x-cdx`, `chemical/x-cdxml`, and `chemical/x-mdl-molfile`.
+pub fn read_smart_paste_content() -> Result<SmartPasteContent, ClipboardError> {
+    read_smart_paste_content_via(DisplayServer::detect(), &mut copy_cache())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::types::{CDX_MAGIC, ClipboardPayload, MIME_CDX, MIME_CDXML, MIME_MOL, MIME_PDF};
+
+    const PLAIN_TEXT_TARGETS: [&str; 4] = [MIME_PLAIN_TEXT, "UTF8_STRING", "text/plain", "STRING"];
 
     /// In-memory selection owned by a single-target helper.
     #[derive(Default)]
@@ -606,5 +636,45 @@ mod tests {
             read_smart_paste_via(Ok(&graphic_only), &mut None).unwrap(),
             ClipboardReadResult::Png(PNG.to_vec())
         );
+    }
+
+    #[test]
+    fn linux_cdx_and_cdxml_mimes_take_priority_over_graphics_and_text() {
+        let mut cdx = Vec::new();
+        cdx.extend_from_slice(CDX_MAGIC);
+        cdx.extend_from_slice(&[4, 3, 2, 1]);
+        cdx.extend_from_slice(&[0; 10]);
+        cdx.extend_from_slice(&[0x00, 0x80, 0, 0, 0, 0]);
+        cdx.extend_from_slice(&[0x00, 0x00]);
+        let cdxml = b"<CDXML><page/></CDXML>";
+        let mol = b"\n  BondSmith\n\n  1  0  0  0  0  0            999 V2000\n    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\nM  END\n";
+
+        let fake = FakeHelper::holding(&[
+            ("text/plain", b"CCO"),
+            (MIME_PNG, PNG),
+            (MIME_MOL, mol),
+            (MIME_CDXML, cdxml),
+            (MIME_CDX, &cdx),
+        ]);
+        let rich = read_smart_paste_content_via(Ok(&fake), &mut None).unwrap();
+        assert_eq!(rich.priority, SmartPastePriority::Cdx);
+        assert_eq!(rich.cdx_bytes.as_deref(), Some(cdx.as_slice()));
+        assert_eq!(rich.source_format.as_deref(), Some(MIME_CDX));
+
+        // Legacy API falls back cleanly to CDXML when CDX + CDXML coexist.
+        assert_eq!(
+            read_smart_paste_via(Ok(&fake), &mut None).unwrap(),
+            ClipboardReadResult::PlainText("<CDXML><page/></CDXML>".to_owned())
+        );
+
+        // Malformed CDX is rejected cleanly and falls through to CDXML.
+        let bad_cdx = FakeHelper::holding(&[
+            (MIME_PNG, PNG),
+            (MIME_CDXML, cdxml),
+            (MIME_CDX, b"VjCD0100_SHORT"),
+        ]);
+        let rich_fallback = read_smart_paste_content_via(Ok(&bad_cdx), &mut None).unwrap();
+        assert_eq!(rich_fallback.priority, SmartPastePriority::Cdxml);
+        assert_eq!(rich_fallback.cdxml.as_deref(), Some("<CDXML><page/></CDXML>"));
     }
 }

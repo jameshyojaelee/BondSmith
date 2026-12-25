@@ -14,9 +14,9 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardItemDataProvider
 use objc2_foundation::{NSArray, NSData, NSObject, NSObjectProtocol, NSString};
 
 use crate::types::{
-    ClipboardError, ClipboardPayload, ClipboardReadResult, CopyProfile, UTI_PDF, UTI_PLAIN_TEXT,
-    UTI_PNG, UTI_SCENE, UTI_SVG, pdf_has_bondsmith_metadata, png_has_bondsmith_metadata,
-    svg_has_bondsmith_metadata,
+    ClipboardError, ClipboardPlatform, ClipboardReadResult, ClipboardWritePayload, CopyProfile,
+    SmartPasteContent, UTI_PLAIN_TEXT, legacy_read_result_with_cdx_fallback,
+    resolve_smart_paste_with,
 };
 
 /// Tracks how many times AppKit invoked `pasteboard:item:provideDataForType:` lazily.
@@ -34,7 +34,7 @@ impl LazyProviderStats {
 }
 
 struct ProviderIvars {
-    payload: Arc<ClipboardPayload>,
+    payload: Arc<ClipboardWritePayload>,
     deliveries: Arc<AtomicUsize>,
 }
 
@@ -66,7 +66,7 @@ define_class!(
 );
 
 impl BondSmithPasteboardProvider {
-    fn new(payload: Arc<ClipboardPayload>, deliveries: Arc<AtomicUsize>) -> Retained<Self> {
+    fn new(payload: Arc<ClipboardWritePayload>, deliveries: Arc<AtomicUsize>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(ProviderIvars {
             payload,
             deliveries,
@@ -83,7 +83,7 @@ struct ProviderHold {
 }
 
 // SAFETY: `ProviderHold` only keeps the immutable Objective-C provider object alive;
-// `BondSmithPasteboardProvider` stores only `Arc<ClipboardPayload>` + `Arc<AtomicUsize>`.
+// `BondSmithPasteboardProvider` stores only `Arc<ClipboardWritePayload>` + `Arc<AtomicUsize>`.
 unsafe impl Send for ProviderHold {}
 
 fn general_provider_slot() -> &'static Mutex<Option<ProviderHold>> {
@@ -114,21 +114,20 @@ pub(crate) fn pasteboard_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn write_vector_to_pasteboard(
     pb: &NSPasteboard,
-    payload: ClipboardPayload,
+    payload: ClipboardWritePayload,
     profile: CopyProfile,
 ) -> Result<(Retained<BondSmithPasteboardProvider>, LazyProviderStats), ClipboardError> {
     payload.validate()?;
 
+    let uti_strings: Vec<Retained<NSString>> = payload
+        .macos_uti_order(profile)
+        .iter()
+        .map(|s| NSString::from_str(s))
+        .collect();
     let deliveries = Arc::new(AtomicUsize::new(0));
     let provider = BondSmithPasteboardProvider::new(Arc::new(payload), Arc::clone(&deliveries));
     let proto: &ProtocolObject<dyn NSPasteboardItemDataProvider> =
         ProtocolObject::from_ref(&*provider);
-
-    let uti_strings: Vec<Retained<NSString>> = profile
-        .macos_uti_order()
-        .iter()
-        .map(|s| NSString::from_str(s))
-        .collect();
     let uti_array = NSArray::from_retained_slice(&uti_strings);
 
     let item = NSPasteboardItem::new();
@@ -206,55 +205,39 @@ fn read_type_on(pb: &NSPasteboard, uti: &str) -> Option<Vec<u8>> {
     Some(data.to_vec())
 }
 
+fn fetch_uti_on(pb: &NSPasteboard, uti: &str) -> Option<Vec<u8>> {
+    if uti == UTI_PLAIN_TEXT {
+        let plain_uti = NSString::from_str(uti);
+        if let Some(text) = pb.stringForType(&plain_uti) {
+            return Some(text.to_string().into_bytes());
+        }
+    }
+    read_type_on(pb, uti)
+}
+
+fn read_smart_paste_content_on(pb: &NSPasteboard) -> Result<SmartPasteContent, ClipboardError> {
+    Ok(resolve_smart_paste_with(ClipboardPlatform::MacOs, |uti| {
+        fetch_uti_on(pb, uti)
+    }))
+}
+
 fn read_smart_paste_on(pb: &NSPasteboard) -> Result<ClipboardReadResult, ClipboardError> {
-    if let Some(bytes) = read_type_on(pb, UTI_SCENE)
-        && !bytes.is_empty()
-    {
-        return Ok(ClipboardReadResult::SceneJson(bytes));
-    }
-
-    // Track the highest-priority unannotated graphic only as a fallback when no BondSmith
-    // metadata and no usable plain text (SMILES / MOL / CDXML) exist on the pasteboard.
-    let mut fallback_graphic: Option<ClipboardReadResult> = None;
-
-    if let Some(bytes) = read_type_on(pb, UTI_SVG) {
-        if svg_has_bondsmith_metadata(&bytes) {
-            return Ok(ClipboardReadResult::Svg(bytes));
-        }
-        fallback_graphic.get_or_insert(ClipboardReadResult::Svg(bytes));
-    }
-    if let Some(bytes) = read_type_on(pb, UTI_PDF) {
-        if pdf_has_bondsmith_metadata(&bytes) {
-            return Ok(ClipboardReadResult::Pdf(bytes));
-        }
-        fallback_graphic.get_or_insert(ClipboardReadResult::Pdf(bytes));
-    }
-    if let Some(bytes) = read_type_on(pb, UTI_PNG) {
-        if png_has_bondsmith_metadata(&bytes) {
-            return Ok(ClipboardReadResult::Png(bytes));
-        }
-        fallback_graphic.get_or_insert(ClipboardReadResult::Png(bytes));
-    }
-
-    let plain_uti = NSString::from_str(UTI_PLAIN_TEXT);
-    if let Some(text) = pb.stringForType(&plain_uti) {
-        let s = text.to_string();
-        if !s.trim().is_empty() {
-            return Ok(ClipboardReadResult::PlainText(s));
-        }
-    }
-
-    if let Some(graphic) = fallback_graphic {
-        return Ok(graphic);
-    }
-    Ok(ClipboardReadResult::Empty)
+    let content = read_smart_paste_content_on(pb)?;
+    Ok(legacy_read_result_with_cdx_fallback(
+        ClipboardPlatform::MacOs,
+        content,
+        |uti| fetch_uti_on(pb, uti),
+    ))
 }
 
 /// Copies a multi-representation vector payload to the macOS general pasteboard (`⌘C` / `⇧⌥⌘C`).
-pub fn copy_vector(payload: ClipboardPayload, profile: CopyProfile) -> Result<(), ClipboardError> {
+pub fn copy_vector(
+    payload: impl Into<ClipboardWritePayload>,
+    profile: CopyProfile,
+) -> Result<(), ClipboardError> {
     let _op_guard = appkit_pasteboard_lock();
     let pb = NSPasteboard::generalPasteboard();
-    let (provider, _stats) = write_vector_to_pasteboard(&pb, payload, profile)?;
+    let (provider, _stats) = write_vector_to_pasteboard(&pb, payload.into(), profile)?;
     if let Ok(mut guard) = general_provider_slot().lock() {
         *guard = Some(ProviderHold {
             _provider: provider,
@@ -279,6 +262,15 @@ pub fn read_smart_paste() -> Result<ClipboardReadResult, ClipboardError> {
     let _op_guard = appkit_pasteboard_lock();
     let pb = NSPasteboard::generalPasteboard();
     read_smart_paste_on(&pb)
+}
+
+/// Reads the highest-fidelity chemical or graphic representation from the macOS general
+/// pasteboard (`⌘V`), including native binary `CDX` (`UTI_CDX`, `UTI_CDX_LEGACY`) and `CDXML`
+/// (`UTI_CDXML`, `UTI_CDXML_TEXT`).
+pub fn read_smart_paste_content() -> Result<SmartPasteContent, ClipboardError> {
+    let _op_guard = appkit_pasteboard_lock();
+    let pb = NSPasteboard::generalPasteboard();
+    read_smart_paste_content_on(&pb)
 }
 
 /// Isolated unique-name `NSPasteboard` handle for verifying real AppKit pasteboard UTI ordering,
@@ -310,11 +302,11 @@ impl MacPasteboard {
     /// Writes a multi-representation vector payload using a lazy `NSPasteboardItemDataProvider`.
     pub fn write_vector(
         &self,
-        payload: ClipboardPayload,
+        payload: impl Into<ClipboardWritePayload>,
         profile: CopyProfile,
     ) -> Result<LazyProviderStats, ClipboardError> {
         let _op_guard = appkit_pasteboard_lock();
-        let (provider, stats) = write_vector_to_pasteboard(&self.pb, payload, profile)?;
+        let (provider, stats) = write_vector_to_pasteboard(&self.pb, payload.into(), profile)?;
         *self.provider.borrow_mut() = Some(provider);
         Ok(stats)
     }
@@ -346,6 +338,13 @@ impl MacPasteboard {
         let _op_guard = appkit_pasteboard_lock();
         read_smart_paste_on(&self.pb)
     }
+
+    /// Performs rich Smart Paste priority read-back (including native binary `CDX` and `CDXML`)
+    /// on this isolated pasteboard.
+    pub fn read_smart_paste_content(&self) -> Result<SmartPasteContent, ClipboardError> {
+        let _op_guard = appkit_pasteboard_lock();
+        read_smart_paste_content_on(&self.pb)
+    }
 }
 
 impl Drop for MacPasteboard {
@@ -362,7 +361,10 @@ impl Drop for MacPasteboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{PNG_SCENE_ITXT_KEYWORD, PNG_SIGNATURE};
+    use crate::types::{
+        CDX_MAGIC, PNG_SCENE_ITXT_KEYWORD, PNG_SIGNATURE, SmartPastePriority, UTI_CDX,
+        UTI_CDX_LEGACY, UTI_CDXML, UTI_CDXML_TEXT, UTI_PDF, UTI_PNG, UTI_SVG,
+    };
 
     fn write_multi_types(pb: &MacPasteboard, entries: &[(&str, &[u8])], plain_text: Option<&str>) {
         let item = NSPasteboardItem::new();
@@ -459,8 +461,46 @@ mod tests {
         write_multi_types(&pb, &[(UTI_PNG, &plain_png)], None);
         assert_eq!(
             pb.read_smart_paste().expect("fallback png when no text"),
-            ClipboardReadResult::Png(plain_png)
+            ClipboardReadResult::Png(plain_png.clone())
         );
+
+        // 7. Binary CDX + CDXML + unannotated PNG -> SmartPasteContent picks CDX first,
+        //    while legacy read_smart_paste falls back cleanly to live CDXML ahead of raster PNG.
+        let mut cdx = Vec::new();
+        cdx.extend_from_slice(CDX_MAGIC);
+        cdx.extend_from_slice(&[4, 3, 2, 1]);
+        cdx.extend_from_slice(&[0; 10]);
+        cdx.extend_from_slice(&[0x00, 0x80, 0, 0, 0, 0]);
+        cdx.extend_from_slice(&[0x00, 0x00]);
+        write_multi_types(
+            &pb,
+            &[
+                (UTI_PNG, &plain_png),
+                (UTI_CDXML_TEXT, cdxml.as_bytes()),
+                (UTI_CDX, &cdx),
+            ],
+            None,
+        );
+        let rich = pb.read_smart_paste_content().expect("read CDX content");
+        assert_eq!(rich.priority, SmartPastePriority::Cdx);
+        assert_eq!(rich.cdx_bytes.as_deref(), Some(cdx.as_slice()));
+        assert_eq!(rich.source_format.as_deref(), Some(UTI_CDX));
+        assert_eq!(
+            pb.read_smart_paste().expect("legacy cdxml fallback"),
+            ClipboardReadResult::PlainText(cdxml.to_owned())
+        );
+
+        // 8. Legacy `UTI_CDX_LEGACY` + `UTI_CDXML` UTIs.
+        write_multi_types(
+            &pb,
+            &[(UTI_CDX_LEGACY, b"VjCD0100_BAD"), (UTI_CDXML, cdxml.as_bytes())],
+            None,
+        );
+        let rich_fallback = pb
+            .read_smart_paste_content()
+            .expect("malformed CDX falls through to CDXML");
+        assert_eq!(rich_fallback.priority, SmartPastePriority::Cdxml);
+        assert_eq!(rich_fallback.cdxml.as_deref(), Some(cdxml));
     }
 
     #[test]

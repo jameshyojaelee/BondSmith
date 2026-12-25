@@ -1,15 +1,20 @@
 //! Nucleus-aware 1D heteronuclear NMR configuration, multiplet analysis, and publication-grade
 //! experimental text formatting for `1H`, `13C`, `19F`, `31P`, `11B`, `15N`, and `29Si`.
 
+use std::path::PathBuf;
+
+use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
+use crate::fft::FftCache;
 use crate::multiplet::{
     ExperimentalFormatInput, ExperimentalStyle, Multiplet1D, MultipletConfig, Peak1D,
     analyze_multiplets, format_experimental_1d, integrate_region, pick_peaks_1d,
 };
+use crate::pipeline::{DspRecipe1D, Pipeline1D};
 use crate::reference::{
     IUPAC_XI_1H, IUPAC_XI_11B, IUPAC_XI_13C, IUPAC_XI_15N, IUPAC_XI_19F, IUPAC_XI_29SI,
-    IUPAC_XI_31P, propagate_iupac_xi_sf, stride4_mad_sigma,
+    IUPAC_XI_31P, iupac_xi_ratio, propagate_iupac_xi_sf, stride4_mad_sigma,
 };
 
 /// Characteristic scalar coupling (`J`) window for a specific spin-spin coupling pathway.
@@ -236,6 +241,917 @@ pub fn iupac_indirect_reference_sf(sf_1h_mhz: f64, target_nucleus: &str) -> Opti
     }
     let canon = normalize_nucleus(target_nucleus);
     propagate_iupac_xi_sf(sf_1h_mhz, &canon)
+}
+
+/// Result of unified IUPAC 2001/2008 `Xi`-scale indirect chemical-shift referencing
+/// propagated from a `1H` reference experiment across sibling Bruker `expno` folders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IupacXiReferenceResult {
+    /// Canonical target nucleus label (e.g. `"19F"`, `"31P"`, `"11B"`, `"15N"`, `"29Si"`, `"13C"`).
+    pub target_nucleus: String,
+    /// Exact IUPAC 2001/2008 `Xi` frequency ratio (%) relative to `1H` TMS (`100.000000`).
+    pub xi_ratio_pct: f64,
+    /// IUPAC primary reference compound for `target_nucleus` (e.g. `"CFCl3"`, `"85% H3PO4"`).
+    pub reference_compound: String,
+    /// Locked `1H` 0-ppm reference frequency `SF(1H)` (MHz).
+    pub sf_1h_mhz: f64,
+    /// Basic `1H` transmitter base frequency `BF1(1H)` (MHz), when supplied.
+    pub bf1_1h_mhz: Option<f64>,
+    /// Exact IUPAC `Xi`-locked 0-ppm reference frequency `SF(X) = SF(1H) * (Xi_X / 100)` (MHz).
+    pub sf_x_mhz: f64,
+    /// Prior uncalibrated reference frequency `SF(X)` or `BF1(X)` (MHz) of the target experiment.
+    pub previous_sf_x_mhz: f64,
+    /// Reference offset shift `SR(X) = (sf_x_mhz - previous_sf_x_mhz) * 1e6` (Hz).
+    pub sr_x_hz: f64,
+    /// Additive chemical-shift correction (ppm) to add to the target spectrum's `offset_ppm`:
+    /// `((previous_sf_x_mhz - sf_x_mhz) / sf_x_mhz) * 1e6`.
+    pub delta_ppm_correction: f64,
+}
+
+/// Propagate a calibrated `1H` 0-ppm reference frequency (`sf_1h_mhz`, plus optional `bf1_1h_mhz`)
+/// to any heteronucleus (`19F`, `31P`, `11B`, `15N`, `29Si`, `13C`, `2H`, `7Li`, `1H`), returning
+/// the exact IUPAC 2001/2008 `Xi`-locked `sf_x_mhz` and additive `delta_ppm_correction`.
+///
+/// When `current_sf_x_mhz` (the target experiment's `procs.sf` or `acqus.bf1`) is `None`, falls
+/// back to `bf1_1h_mhz * (Xi_X / 100.0)` if `bf1_1h_mhz` is `Some`, or `sf_x_mhz` (`0.0 ppm`
+/// delta) otherwise.
+#[must_use]
+pub fn propagate_iupac_xi_reference(
+    sf_1h_mhz: f64,
+    bf1_1h_mhz: Option<f64>,
+    target_nucleus: &str,
+    current_sf_x_mhz: Option<f64>,
+) -> Option<IupacXiReferenceResult> {
+    if !(sf_1h_mhz.is_finite() && sf_1h_mhz > 0.0) {
+        return None;
+    }
+    let canon = normalize_nucleus(target_nucleus);
+    let xi = iupac_xi_ratio(&canon)?;
+    let sf_x_mhz = sf_1h_mhz * (xi / 100.0);
+    if !(sf_x_mhz.is_finite() && sf_x_mhz > 0.0) {
+        return None;
+    }
+    let clean_bf1_1h = bf1_1h_mhz.filter(|&v| v.is_finite() && v > 0.0);
+    let previous_sf_x_mhz = if let Some(cur) = current_sf_x_mhz.filter(|&v| v.is_finite() && v > 0.0)
+    {
+        cur
+    } else if let Some(b1h) = clean_bf1_1h {
+        b1h * (xi / 100.0)
+    } else {
+        sf_x_mhz
+    };
+    let delta_ppm_correction = ((previous_sf_x_mhz - sf_x_mhz) / sf_x_mhz) * 1.0e6;
+    let sr_x_hz = (sf_x_mhz - previous_sf_x_mhz) * 1.0e6;
+    if !(delta_ppm_correction.is_finite() && sr_x_hz.is_finite()) {
+        return None;
+    }
+    let reference_compound = nucleus_spec(&canon)
+        .map(|s| s.default_reference_compound)
+        .unwrap_or_else(|| "TMS (Xi)".to_string());
+
+    Some(IupacXiReferenceResult {
+        target_nucleus: canon,
+        xi_ratio_pct: xi,
+        reference_compound,
+        sf_1h_mhz,
+        bf1_1h_mhz: clean_bf1_1h,
+        sf_x_mhz,
+        previous_sf_x_mhz,
+        sr_x_hz,
+        delta_ppm_correction,
+    })
+}
+
+/// Propagate IUPAC `Xi` indirect referencing from a `1H` [`spectra_io::Bruker1D`] experiment
+/// (optionally shifted by an additional Fulmer solvent residual `delta_1h_ppm`) to a sibling
+/// heteronuclear [`spectra_io::Bruker1D`] experiment (`19F`, `31P`, `11B`, `15N`, `29Si`, `13C`).
+#[must_use]
+pub fn propagate_iupac_xi_between_experiments(
+    ref_1h: &spectra_io::Bruker1D,
+    delta_1h_ppm: Option<f64>,
+    target_x: &spectra_io::Bruker1D,
+) -> Option<IupacXiReferenceResult> {
+    if normalize_nucleus(&ref_1h.acqus.nuc1) != "1H" {
+        return None;
+    }
+    let base_sf_1h = ref_1h
+        .procs()
+        .map(|p| p.sf)
+        .or(ref_1h.acq_params.sf_mhz)
+        .unwrap_or(ref_1h.acqus.bf1);
+    if !(base_sf_1h.is_finite() && base_sf_1h > 0.0) {
+        return None;
+    }
+    let sf_1h_locked = match delta_1h_ppm.filter(|d| d.is_finite()) {
+        Some(d) => {
+            let denom = 1.0 + d * 1.0e-6;
+            if denom <= 0.0 {
+                return None;
+            }
+            base_sf_1h / denom
+        }
+        None => base_sf_1h,
+    };
+    let current_sf_x = target_x
+        .procs()
+        .map(|p| p.sf)
+        .or(target_x.acq_params.sf_mhz)
+        .unwrap_or(target_x.acqus.bf1);
+    propagate_iupac_xi_reference(
+        sf_1h_locked,
+        Some(ref_1h.acqus.bf1),
+        &target_x.acqus.nuc1,
+        Some(current_sf_x),
+    )
+}
+
+/// Automatically discover a sibling `1H` Bruker `expno` folder under the same parent study
+/// directory (`<study>/<expno>`) and propagate its IUPAC 2001/2008 `Xi`-locked reference frequency
+/// and `delta_ppm_correction` to `target_exp`.
+///
+/// When the sibling `1H` experiment lacks calibrated `pdata/<n>/procs` (`SF`), runs `Pipeline1D`
+/// Fulmer solvent auto-referencing on the sibling `1H` FID first so raw acquisition folders lock
+/// accurately too.
+#[must_use]
+pub fn propagate_iupac_xi_from_sibling_expno(
+    target_exp: &spectra_io::Bruker1D,
+) -> Option<(PathBuf, IupacXiReferenceResult)> {
+    let study_dir = target_exp.dir.parent()?;
+    let entries = std::fs::read_dir(study_dir).ok()?;
+    let mut candidates: Vec<(Option<u32>, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            if p == target_exp.dir {
+                return None;
+            }
+            let sym = std::fs::symlink_metadata(&p).ok()?;
+            if sym.file_type().is_symlink() || !sym.is_dir() {
+                return None;
+            }
+            let num = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok());
+            Some((num, p))
+        })
+        .collect();
+
+    // Prefer lowest numeric expno (e.g. `1`), then deterministic lexicographic order.
+    candidates.sort_by(|(na, pa), (nb, pb)| match (na, nb) {
+        (Some(a), Some(b)) => a.cmp(b).then_with(|| pa.cmp(pb)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => pa.cmp(pb),
+    });
+
+    for (_, sib_dir) in candidates {
+        let Ok(sib_exp) = spectra_io::Bruker1D::read_fast(&sib_dir) else {
+            continue;
+        };
+        if normalize_nucleus(&sib_exp.acqus.nuc1) != "1H" {
+            continue;
+        }
+        let delta_1h_ppm = if sib_exp.procs().is_some() {
+            None
+        } else if sib_exp.has_fid() {
+            let mut pipe = Pipeline1D::new();
+            pipe.process_bruker(&sib_exp, &DspRecipe1D::default())
+                .ok()
+                .and_then(|proc_1h| proc_1h.solvent_ref.map(|r| r.delta_ppm))
+        } else {
+            None
+        };
+        if let Some(res) =
+            propagate_iupac_xi_between_experiments(&sib_exp, delta_1h_ppm, target_exp)
+        {
+            return Some((sib_dir, res));
+        }
+    }
+    None
+}
+
+// ============================================================================
+// 11B Probe/Borosilicate Glass Background Removal via Backward LP (`LPbr`)
+// ============================================================================
+
+/// Default `FWHM` threshold (Hz) inside the `-20..+20 ppm` borosilicate glass band triggering
+/// the `ADV-4` non-quantitative overlap guardrail.
+pub const DEFAULT_11B_NON_QUANT_FWHM_HZ: f64 = 300.0;
+
+/// Default borosilicate glass background chemical-shift band `(low_ppm, high_ppm)`.
+pub const DEFAULT_11B_GLASS_BAND_PPM: (f64, f64) = (-20.0, 20.0);
+
+/// Configuration for `11B` probe/borosilicate glass background removal via first-points
+/// backward Linear Prediction (`LPbr`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lpbr11BConfig {
+    /// Spectral width in Hz (`SW_h`).
+    pub sw_hz: f64,
+    /// `11B` spectrometer reference/observe frequency in MHz (`SF` or `SFO1`, e.g. `160.42`).
+    pub sf_mhz: f64,
+    /// Leftmost chemical shift (ppm) of the Bruker-ordered spectrum (`OFFSET`, highest ppm).
+    pub offset_ppm: f64,
+    /// Number of initial complex FID points corrupted by probe/borosilicate glass ringdown to
+    /// reconstruct backward (`None` = auto-compute `round(0.50 ms * sw_hz)` clamped to `4..=64`).
+    pub replace_points: Option<usize>,
+    /// Number of clean tail complex FID points immediately after `replace_points` used to fit the
+    /// AR model (`None` = `min(512, available_tail)`).
+    pub fit_points: Option<usize>,
+    /// Autoregressive model order (`None` = `12` clamped to `fit_points / 4`).
+    pub ar_order: Option<usize>,
+    /// Linewidth threshold (Hz) inside `glass_band_ppm` triggering the `ADV-4` non-quantitative
+    /// overlap guardrail (default `300.0 Hz`).
+    pub non_quant_fwhm_threshold_hz: f64,
+    /// Borosilicate glass background chemical-shift band `(low_ppm, high_ppm)` (default `(-20.0, 20.0)`).
+    pub glass_band_ppm: (f64, f64),
+}
+
+impl Default for Lpbr11BConfig {
+    fn default() -> Self {
+        Self {
+            sw_hz: 32_084.0,
+            sf_mhz: 160.419_87,
+            offset_ppm: 100.0,
+            replace_points: None,
+            fit_points: None,
+            ar_order: None,
+            non_quant_fwhm_threshold_hz: DEFAULT_11B_NON_QUANT_FWHM_HZ,
+            glass_band_ppm: DEFAULT_11B_GLASS_BAND_PPM,
+        }
+    }
+}
+
+impl Lpbr11BConfig {
+    /// Build a [`Lpbr11BConfig`] from `sw_hz`, `sf_mhz`, and transmitter `carrier_ppm` (`O1P`).
+    #[must_use]
+    pub fn from_carrier(sw_hz: f64, sf_mhz: f64, carrier_ppm: f64) -> Self {
+        let sw_ppm = if sf_mhz.is_finite() && sf_mhz > 0.0 {
+            sw_hz / sf_mhz
+        } else {
+            200.0
+        };
+        Self {
+            sw_hz,
+            sf_mhz,
+            offset_ppm: carrier_ppm + 0.5 * sw_ppm,
+            ..Self::default()
+        }
+    }
+
+    /// Build a [`Lpbr11BConfig`] directly from a [`spectra_io::Bruker1D`] experiment.
+    #[must_use]
+    pub fn for_bruker(exp: &spectra_io::Bruker1D) -> Self {
+        let (offset_ppm, sw_hz, sf_mhz) = if let Some(pr) = exp.procs() {
+            (pr.offset_ppm, pr.sw_p_hz, pr.sf)
+        } else {
+            let (left, _) = exp.acqus.raw_ppm_limits();
+            (left, exp.acqus.sw_hz, exp.acqus.bf1)
+        };
+        Self {
+            sw_hz,
+            sf_mhz,
+            offset_ppm,
+            ..Self::default()
+        }
+    }
+}
+
+/// Broad `11B` analyte peak detected overlapping the borosilicate glass background region (`ADV-4`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlassOverlapPeak11B {
+    /// Observed peak center chemical shift (ppm).
+    pub ppm: f64,
+    /// Measured Lorentzian full-width at half-maximum (Hz).
+    pub fwhm_hz: f64,
+    /// Relative magnitude height (normalized to strongest peak in reconstructed spectrum).
+    pub rel_height: f64,
+}
+
+/// Result of `11B` probe/borosilicate glass background stripping via first-points backward
+/// Linear Prediction (`LPbr`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lpbr11BResult {
+    /// Complex FID with its first `replaced_points` regenerated by `LPbr`.
+    pub cleaned_fid: Vec<Complex64>,
+    /// Number of initial complex FID points replaced (`K`).
+    pub replaced_points: usize,
+    /// Number of clean tail points used for AR fitting (`L`).
+    pub fit_points: usize,
+    /// Effective AR model order (`p`).
+    pub ar_order: usize,
+    /// Number of unstable backward AR roots reflected inside the unit circle.
+    pub reflected_roots: usize,
+    /// `true` whenever an analyte peak with `FWHM > non_quant_fwhm_threshold_hz` (`300 Hz`)
+    /// overlaps the borosilicate glass background band (`-20 to +20 ppm`, `ADV-4` guardrail).
+    pub is_non_quantitative: bool,
+    /// Broad peaks detected overlapping `glass_band_ppm` above the `FWHM` threshold.
+    pub overlapping_broad_peaks: Vec<GlassOverlapPeak11B>,
+    /// Diagnostic and `ADV-4` non-quantitative warnings.
+    pub warnings: Vec<String>,
+}
+
+/// Pure-Rust Burg + Levinson-Durbin minimum-phase AR solver on a normalized complex slice `x`.
+/// Fits `x[n] ≈ -sum_{j=0}^{order-1} coeffs[j] * x[n - 1 - j]` with guaranteed `|k_m| <= 1`.
+fn fit_burg_levinson_durbin(x: &[Complex64], order: usize) -> Vec<Complex64> {
+    if x.len() <= 2 || order == 0 {
+        return Vec::new();
+    }
+    let eff_order = order.min(x.len() - 1);
+    let mut forward = x.to_vec();
+    let mut backward = x.to_vec();
+    let power: f64 = forward.iter().map(Complex64::norm_sqr).sum();
+    if !(power.is_finite() && power > 0.0) {
+        return Vec::new();
+    }
+    let mut coeffs: Vec<Complex64> = Vec::with_capacity(eff_order);
+    let mut prev: Vec<Complex64> = Vec::with_capacity(eff_order);
+
+    for m in 1..=eff_order {
+        let f = &mut forward[m..];
+        let b = &mut backward[m - 1..x.len() - 1];
+        let mut cross = Complex64::new(0.0, 0.0);
+        let mut energy = 0.0_f64;
+        for (fi, bi) in f.iter().zip(b.iter()) {
+            cross += *fi * bi.conj();
+            energy += fi.norm_sqr() + bi.norm_sqr();
+        }
+        if !energy.is_finite() || energy <= 1e-14 * power {
+            break;
+        }
+        let mut k = (cross * -2.0) / energy;
+        if !(k.re.is_finite() && k.im.is_finite()) {
+            break;
+        }
+        let kn = k.norm();
+        if kn > 1.0 {
+            k /= kn;
+        }
+        for (fi, bi) in f.iter_mut().zip(b.iter_mut()) {
+            let (f0, b0) = (*fi, *bi);
+            *fi = f0 + k * b0;
+            *bi = b0 + k.conj() * f0;
+        }
+        backward.copy_within(m - 1..x.len() - 1, m);
+
+        prev.clear();
+        prev.extend_from_slice(&coeffs);
+        for (a, mirrored) in coeffs.iter_mut().zip(prev.iter().rev()) {
+            *a += k * mirrored.conj();
+        }
+        coeffs.push(k);
+    }
+    coeffs
+}
+
+/// Fit backward covariance normal equations `u[j] ≈ -sum_{m=1}^p b[m-1] * u[j + m]` via Hermitian
+/// Cholesky factorization (`L L^H b = -r`) with gentle Tikhonov regularization.
+fn fit_backward_covariance_cholesky(u: &[Complex64], p: usize) -> Option<Vec<Complex64>> {
+    let n = u.len();
+    if p == 0 || n <= p + 2 {
+        return None;
+    }
+    let rows = n - p;
+    let mut g = vec![Complex64::new(0.0, 0.0); p * p];
+    let mut rhs = vec![Complex64::new(0.0, 0.0); p];
+
+    for j in 0..rows {
+        let target = u[j];
+        for r in 0..p {
+            let ur_conj = u[j + 1 + r].conj();
+            rhs[r] -= ur_conj * target;
+            for c in r..p {
+                g[r * p + c] += ur_conj * u[j + 1 + c];
+            }
+        }
+    }
+    let mut trace = 0.0_f64;
+    for r in 0..p {
+        trace += g[r * p + r].re.max(0.0);
+    }
+    if !(trace.is_finite() && trace > 0.0) {
+        return None;
+    }
+    let ridge = (1.0e-8 * trace / p as f64).max(1.0e-15);
+    for r in 0..p {
+        g[r * p + r].re += ridge;
+        g[r * p + r].im = 0.0;
+        for c in 0..r {
+            g[r * p + c] = g[c * p + r].conj();
+        }
+    }
+
+    // Hermitian Cholesky G = L * L^H
+    let mut l = vec![Complex64::new(0.0, 0.0); p * p];
+    for i in 0..p {
+        for j in 0..=i {
+            let mut sum = g[i * p + j];
+            for k in 0..j {
+                sum -= l[i * p + k] * l[j * p + k].conj();
+            }
+            if i == j {
+                if !(sum.re.is_finite() && sum.re > 1e-18) {
+                    return None;
+                }
+                l[i * p + i] = Complex64::new(sum.re.sqrt(), 0.0);
+            } else {
+                l[i * p + j] = sum / l[j * p + j].re;
+            }
+        }
+    }
+
+    // Forward solve L * y = rhs
+    let mut y = vec![Complex64::new(0.0, 0.0); p];
+    for i in 0..p {
+        let mut s = rhs[i];
+        for k in 0..i {
+            s -= l[i * p + k] * y[k];
+        }
+        y[i] = s / l[i * p + i].re;
+    }
+
+    // Backward solve L^H * b = y
+    let mut b = vec![Complex64::new(0.0, 0.0); p];
+    for i in (0..p).rev() {
+        let mut s = y[i];
+        for k in (i + 1)..p {
+            s -= l[k * p + i].conj() * b[k];
+        }
+        let bi = s / l[i * p + i].re;
+        if !(bi.re.is_finite() && bi.im.is_finite()) {
+            return None;
+        }
+        b[i] = bi;
+    }
+    Some(b)
+}
+
+/// Evaluate monic complex polynomial `P(z) = z^p + c[0] z^{p-1} + ... + c[p-1]` and `P'(z)` via Horner.
+fn eval_monic_poly_and_deriv(coeffs: &[Complex64], z: Complex64) -> (Complex64, Complex64) {
+    let mut val = Complex64::new(1.0, 0.0);
+    let mut deriv = Complex64::new(0.0, 0.0);
+    for &c in coeffs {
+        deriv = deriv * z + val;
+        val = val * z + c;
+    }
+    (val, deriv)
+}
+
+/// Find all complex roots of `P(z) = z^p + c[0] z^{p-1} + ... + c[p-1]` via Aberth-Ehrlich iteration.
+fn find_monic_poly_roots_aberth(coeffs: &[Complex64]) -> Option<Vec<Complex64>> {
+    let p = coeffs.len();
+    if p == 0 {
+        return Some(Vec::new());
+    }
+    if p == 1 {
+        return Some(vec![-coeffs[0]]);
+    }
+    let max_c = coeffs.iter().map(|c| c.norm()).fold(0.0_f64, f64::max);
+    if !max_c.is_finite() {
+        return None;
+    }
+    if max_c <= 1e-30 {
+        return Some(vec![Complex64::new(0.0, 0.0); p]);
+    }
+    let radius = (1.0 + max_c).powf(1.0 / p as f64).clamp(0.25, 4.0);
+    let mut roots: Vec<Complex64> = (0..p)
+        .map(|k| {
+            let angle =
+                2.0 * std::f64::consts::PI * (k as f64) / (p as f64) + 0.137_29 * (k as f64 + 1.0);
+            let r = radius * (0.85 + 0.3 * ((k % 3) as f64) / 2.0);
+            Complex64::from_polar(r, angle)
+        })
+        .collect();
+
+    for _ in 0..64 {
+        let mut max_step = 0.0_f64;
+        for i in 0..p {
+            let zi = roots[i];
+            let (pz, dpz) = eval_monic_poly_and_deriv(coeffs, zi);
+            if pz.norm() <= 1e-14 {
+                continue;
+            }
+            if dpz.norm() <= 1e-30 {
+                continue;
+            }
+            let ratio = pz / dpz;
+            let mut sum_inv = Complex64::new(0.0, 0.0);
+            for (j, &zj) in roots.iter().enumerate() {
+                if j != i {
+                    let diff = zi - zj;
+                    if diff.norm_sqr() > 1e-30 {
+                        sum_inv += Complex64::new(1.0, 0.0) / diff;
+                    }
+                }
+            }
+            let denom = Complex64::new(1.0, 0.0) - ratio * sum_inv;
+            let step = if denom.norm_sqr() > 1e-30 {
+                ratio / denom
+            } else {
+                ratio
+            };
+            if !(step.re.is_finite() && step.im.is_finite()) {
+                return None;
+            }
+            roots[i] -= step;
+            max_step = max_step.max(step.norm());
+        }
+        if max_step <= 1e-12 {
+            break;
+        }
+    }
+
+    let tol = 1e-4 * (1.0 + max_c);
+    for &r in &roots {
+        if !(r.re.is_finite() && r.im.is_finite()) {
+            return None;
+        }
+        let (pz, _) = eval_monic_poly_and_deriv(coeffs, r);
+        if !pz.norm().is_finite() || pz.norm() > tol {
+            return None;
+        }
+    }
+    Some(roots)
+}
+
+/// Reconstruct monic polynomial coefficients `[c_1, ..., c_p]` from roots `[w_1, ..., w_p]`.
+fn poly_coeffs_from_roots(roots: &[Complex64]) -> Vec<Complex64> {
+    let p = roots.len();
+    let mut poly = vec![Complex64::new(0.0, 0.0); p + 1];
+    poly[0] = Complex64::new(1.0, 0.0);
+    for (deg, &r) in roots.iter().enumerate() {
+        for k in (1..=(deg + 1)).rev() {
+            poly[k] = poly[k] - r * poly[k - 1];
+        }
+    }
+    poly[1..].to_vec()
+}
+
+/// Audit the reconstructed `11B` spectrum for broad analyte peaks (`FWHM > threshold_hz`)
+/// overlapping `glass_band_ppm` (`-20..+20 ppm`, `ADV-4` non-quantitative guardrail).
+fn detect_11b_glass_band_broad_peaks(
+    cleaned_fid: &[Complex64],
+    cfg: &Lpbr11BConfig,
+) -> Vec<GlassOverlapPeak11B> {
+    let n_td = cleaned_fid.len();
+    if n_td < 16
+        || !(cfg.sw_hz.is_finite() && cfg.sw_hz > 0.0)
+        || !(cfg.sf_mhz.is_finite() && cfg.sf_mhz > 0.0)
+        || !cfg.offset_ppm.is_finite()
+    {
+        return Vec::new();
+    }
+    let si = (n_td.saturating_mul(2)).next_power_of_two().clamp(1024, 65_536);
+    let mut fft = FftCache::new();
+    let spec = fft.bruker_spectrum(cleaned_fid, si);
+    let sw_ppm = cfg.sw_hz / cfg.sf_mhz;
+    let ppm_per_bin = sw_ppm / si as f64;
+    let hz_per_bin = cfg.sw_hz / si as f64;
+    if !(ppm_per_bin.is_finite() && ppm_per_bin > 0.0 && hz_per_bin.is_finite() && hz_per_bin > 0.0)
+    {
+        return Vec::new();
+    }
+
+    // Complex stride-4 MAD noise estimate on real component.
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let mut diffs: Vec<f64> = (0..spec.len().saturating_sub(4))
+        .step_by(4)
+        .map(|i| ((spec[i + 4].re - spec[i].re) * inv_sqrt2).abs())
+        .filter(|v| v.is_finite())
+        .collect();
+    let sigma_re = if diffs.is_empty() {
+        0.0
+    } else {
+        let mid = diffs.len() / 2;
+        1.4826 * *diffs.select_nth_unstable_by(mid, f64::total_cmp).1
+    };
+
+    // Light complex boxcar smooth (~6 Hz half-width) suppresses white noise ripples on broad tops
+    // while keeping peak width >= 300 Hz virtually unaltered (< 0.1% broadening).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let sm_half = (6.0 / hz_per_bin).round().clamp(1.0, 32.0) as usize;
+    let mut sm_mag = vec![0.0_f64; si];
+    let mut prefix = Vec::with_capacity(si + 1);
+    prefix.push(Complex64::new(0.0, 0.0));
+    let mut acc = Complex64::new(0.0, 0.0);
+    for &z in &spec {
+        acc += z;
+        prefix.push(acc);
+    }
+    let mut max_mag = 0.0_f64;
+    for (i, dst) in sm_mag.iter_mut().enumerate() {
+        let lo = i.saturating_sub(sm_half);
+        let hi = (i + sm_half + 1).min(si);
+        let z_avg = (prefix[hi] - prefix[lo]) / (hi - lo) as f64;
+        let m = z_avg.norm();
+        *dst = m;
+        if m > max_mag {
+            max_mag = m;
+        }
+    }
+    if !(max_mag.is_finite() && max_mag > 0.0) {
+        return Vec::new();
+    }
+
+    // Power spectrum P[k] = |Z_smooth[k]|^2: for any Lorentzian A * e^{i phi} / (1 - i df/gamma),
+    // |Z(df)|^2 = |A|^2 / (1 + (df/gamma)^2) has the EXACT absorption FWHM = 2 * gamma regardless
+    // of arbitrary zero- or first-order phase!
+    let power: Vec<f64> = sm_mag.iter().map(|&m| m * m).collect();
+    let mut power_sorted: Vec<f64> = power.iter().copied().step_by(4).collect();
+    let p_floor = if power_sorted.is_empty() {
+        0.0
+    } else {
+        let idx15 = (power_sorted.len() * 15) / 100;
+        *power_sorted.select_nth_unstable_by(idx15, f64::total_cmp).1
+    };
+
+    let mag_floor = (6.0 * sigma_re).max(0.04 * max_mag);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let dom_half = (20.0 / hz_per_bin).round().clamp(3.0, 96.0) as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let prom_half = (1200.0 / hz_per_bin).round().clamp(24.0, (si / 3) as f64) as usize;
+
+    let glass_lo = cfg.glass_band_ppm.0.min(cfg.glass_band_ppm.1);
+    let glass_hi = cfg.glass_band_ppm.0.max(cfg.glass_band_ppm.1);
+    let fwhm_thresh = if cfg.non_quant_fwhm_threshold_hz.is_finite()
+        && cfg.non_quant_fwhm_threshold_hz > 0.0
+    {
+        cfg.non_quant_fwhm_threshold_hz
+    } else {
+        DEFAULT_11B_NON_QUANT_FWHM_HZ
+    };
+
+    let mut cands: Vec<usize> = Vec::new();
+    for k in 2..(si - 2) {
+        let m = sm_mag[k];
+        if m < mag_floor || m < sm_mag[k - 1] || m <= sm_mag[k + 1] {
+            continue;
+        }
+        let d_lo = k.saturating_sub(dom_half);
+        let d_hi = (k + dom_half).min(si - 1);
+        let tol_m = m * (1.0 + 1e-12);
+        if !sm_mag[d_lo..=d_hi].iter().all(|&v| v <= tol_m) {
+            continue;
+        }
+        if let Some(&prev) = cands.last()
+            && k.saturating_sub(prev) <= dom_half
+        {
+            if sm_mag[k] > sm_mag[prev] {
+                *cands.last_mut().expect("non-empty") = k;
+            }
+            continue;
+        }
+        cands.push(k);
+    }
+
+    let mut hits = Vec::new();
+    for k in cands {
+        let pk_p = power[k];
+        if pk_p <= p_floor {
+            continue;
+        }
+        // Prominence check on power spectrum so minor wing ripples never trigger false positives.
+        let mut l_min = pk_p;
+        for j in (k.saturating_sub(prom_half)..k).rev() {
+            if power[j] > pk_p * 1.05 {
+                break;
+            }
+            l_min = l_min.min(power[j]);
+        }
+        let mut r_min = pk_p;
+        for &pj in &power[(k + 1)..=(k + prom_half).min(si - 1)] {
+            if pj > pk_p * 1.05 {
+                break;
+            }
+            r_min = r_min.min(pj);
+        }
+        let prom_p = pk_p - l_min.max(r_min).max(p_floor);
+        if prom_p < 0.35 * (pk_p - p_floor) {
+            continue;
+        }
+
+        let half_p = p_floor + 0.5 * (pk_p - p_floor);
+        let mut left_cross: Option<f64> = None;
+        for j in (0..k).rev() {
+            if power[j] > pk_p * 1.10 {
+                break;
+            }
+            if power[j] <= half_p {
+                let p_hi = power[j + 1];
+                let p_lo = power[j];
+                let frac = if (p_hi - p_lo).abs() > 1e-30 {
+                    (half_p - p_lo) / (p_hi - p_lo)
+                } else {
+                    0.5
+                };
+                left_cross = Some(j as f64 + frac.clamp(0.0, 1.0));
+                break;
+            }
+        }
+        let mut right_cross: Option<f64> = None;
+        for j in (k + 1)..si {
+            if power[j] > pk_p * 1.10 {
+                break;
+            }
+            if power[j] <= half_p {
+                let p_hi = power[j - 1];
+                let p_lo = power[j];
+                let frac = if (p_hi - p_lo).abs() > 1e-30 {
+                    (p_hi - half_p) / (p_hi - p_lo)
+                } else {
+                    0.5
+                };
+                right_cross = Some((j - 1) as f64 + frac.clamp(0.0, 1.0));
+                break;
+            }
+        }
+
+        let width_bins = match (left_cross, right_cross) {
+            (Some(l), Some(r)) if r > l => r - l,
+            (Some(l), None) => 2.0 * (k as f64 - l),
+            (None, Some(r)) => 2.0 * (r - k as f64),
+            _ => continue,
+        };
+        let fwhm_hz = width_bins * hz_per_bin;
+        if !(fwhm_hz.is_finite() && fwhm_hz > fwhm_thresh) {
+            continue;
+        }
+        let ppm_center = cfg.offset_ppm - (k as f64) * ppm_per_bin;
+        let half_fwhm_ppm = 0.5 * (fwhm_hz / cfg.sf_mhz);
+        let peak_lo_ppm = ppm_center - half_fwhm_ppm;
+        let peak_hi_ppm = ppm_center + half_fwhm_ppm;
+        if peak_hi_ppm >= glass_lo && peak_lo_ppm <= glass_hi {
+            hits.push(GlassOverlapPeak11B {
+                ppm: ppm_center,
+                fwhm_hz,
+                rel_height: sm_mag[k] / max_mag,
+            });
+        }
+    }
+    hits
+}
+
+/// Strip broad borosilicate probe/glass humps from a `11B` complex FID using pure-Rust
+/// first-points backward Linear Prediction (`LPbr`, Burg/Levinson-Durbin + backward covariance
+/// with Zhu-Bax root reflection), and enforce the `ADV-4` non-quantitative guardrail whenever an
+/// analyte peak with `FWHM > 300 Hz` overlaps the `-20 to +20 ppm` glass background band.
+#[must_use]
+pub fn apply_11b_probe_background_lpbr(
+    fid: &[Complex64],
+    cfg: &Lpbr11BConfig,
+) -> Lpbr11BResult {
+    let n = fid.len();
+    if n < 24 || !fid.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        return Lpbr11BResult {
+            cleaned_fid: fid.to_vec(),
+            replaced_points: 0,
+            fit_points: 0,
+            ar_order: 0,
+            reflected_roots: 0,
+            is_non_quantitative: false,
+            overlapping_broad_peaks: Vec::new(),
+            warnings: vec![
+                "LPbr skipped: FID has fewer than 24 finite complex samples".to_string(),
+            ],
+        };
+    }
+
+    let eff_sw = if cfg.sw_hz.is_finite() && cfg.sw_hz > 0.0 {
+        cfg.sw_hz
+    } else {
+        32_084.0
+    };
+    let max_replace = (n / 6).max(2);
+    let k_replace = cfg
+        .replace_points
+        .unwrap_or_else(|| {
+            // ~0.70 ms skips > 99.97% of ~3000-5000 Hz borosilicate probe ringdown.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let auto_k = (0.0007 * eff_sw).round().clamp(4.0, 64.0) as usize;
+            auto_k
+        })
+        .clamp(1, max_replace);
+
+    let avail_tail = n.saturating_sub(k_replace);
+    let fit_len = cfg
+        .fit_points
+        .unwrap_or_else(|| avail_tail.min(256))
+        .clamp(8.min(avail_tail), avail_tail);
+    let order = cfg
+        .ar_order
+        .unwrap_or(12)
+        .clamp(1, (fit_len / 4).clamp(1, 24));
+
+    let tail = &fid[k_replace..k_replace + fit_len];
+    let scale = tail
+        .iter()
+        .fold(0.0_f64, |m, z| m.max(z.re.abs().max(z.im.abs())));
+
+    let mut cleaned_fid = fid.to_vec();
+    let mut reflected_roots = 0usize;
+
+    if !(scale.is_finite() && scale > 0.0) {
+        cleaned_fid[..k_replace].fill(Complex64::new(0.0, 0.0));
+        return Lpbr11BResult {
+            cleaned_fid,
+            replaced_points: k_replace,
+            fit_points: fit_len,
+            ar_order: 0,
+            reflected_roots: 0,
+            is_non_quantitative: false,
+            overlapping_broad_peaks: Vec::new(),
+            warnings: Vec::new(),
+        };
+    }
+
+    let u_tail: Vec<Complex64> = tail
+        .iter()
+        .map(|z| Complex64::new(z.re / scale, z.im / scale))
+        .collect();
+
+    // Always compute guaranteed-stable Burg/Levinson-Durbin coefficients on the reversed tail as
+    // our rock-solid minimum-phase baseline/fallback.
+    let u_rev: Vec<Complex64> = u_tail.iter().rev().copied().collect();
+    let burg_coeffs = fit_burg_levinson_durbin(&u_rev, order);
+
+    // Compute backward covariance coefficients + Zhu & Bax (1992) TopSpin `LPbr` root reflection:
+    // keep physical damped analyte growth roots `1 < |w| <= R_max` (`FWHM <= 900 Hz`), while
+    // reflecting unstable noise/ringdown roots `|w| > R_max` inside the unit circle (`1 / conj(w)`).
+    let max_recoverable_fwhm_hz = cfg.non_quant_fwhm_threshold_hz.max(300.0) * 3.0;
+    let r_max = ((std::f64::consts::PI * max_recoverable_fwhm_hz) / eff_sw)
+        .min(0.35)
+        .exp();
+
+    let (eff_coeffs, eff_order) = if let Some(cov_b) = fit_backward_covariance_cholesky(&u_tail, order)
+        && let Some(mut roots) = find_monic_poly_roots_aberth(&cov_b)
+    {
+        for w in &mut roots {
+            let wn = w.norm();
+            if wn > r_max && wn > 1e-12 {
+                // Zhu-Bax root reflection inside the unit circle: w -> 1 / conj(w).
+                *w = Complex64::new(1.0, 0.0) / w.conj();
+                reflected_roots += 1;
+            }
+        }
+        let stabilized = poly_coeffs_from_roots(&roots);
+        if stabilized.iter().all(|c| c.re.is_finite() && c.im.is_finite()) {
+            let len = stabilized.len();
+            (stabilized, len)
+        } else {
+            let len = burg_coeffs.len();
+            (burg_coeffs, len)
+        }
+    } else {
+        let len = burg_coeffs.len();
+        (burg_coeffs, len)
+    };
+
+    if eff_order > 0 {
+        let mut u_work = vec![Complex64::new(0.0, 0.0); k_replace + fit_len];
+        u_work[k_replace..].copy_from_slice(&u_tail);
+        for idx in (0..k_replace).rev() {
+            let mut pred = Complex64::new(0.0, 0.0);
+            for (m, &bm) in eff_coeffs.iter().enumerate() {
+                pred -= bm * u_work[idx + 1 + m];
+            }
+            if pred.re.is_finite() && pred.im.is_finite() {
+                u_work[idx] = pred;
+            }
+        }
+        for (dst, &u_val) in cleaned_fid[..k_replace].iter_mut().zip(&u_work[..k_replace]) {
+            let z = u_val * scale;
+            *dst = if z.re.is_finite() && z.im.is_finite() {
+                z
+            } else {
+                Complex64::new(0.0, 0.0)
+            };
+        }
+    }
+
+    let overlapping_broad_peaks = detect_11b_glass_band_broad_peaks(&cleaned_fid, cfg);
+    let is_non_quantitative = !overlapping_broad_peaks.is_empty();
+    let mut warnings = Vec::new();
+    let glass_lo = cfg.glass_band_ppm.0.min(cfg.glass_band_ppm.1);
+    let glass_hi = cfg.glass_band_ppm.0.max(cfg.glass_band_ppm.1);
+    for hit in &overlapping_broad_peaks {
+        warnings.push(format!(
+            "ADV-4 non-quantitative 11B warning: broad analyte peak at {:.1} ppm (FWHM = {:.1} Hz > {:.1} Hz) overlaps the {:.0} to {:+.0} ppm borosilicate glass background band; LPbr first-points backward prediction partially attenuates fast-relaxing quadrupolar integrals",
+            hit.ppm,
+            hit.fwhm_hz,
+            cfg.non_quant_fwhm_threshold_hz,
+            glass_lo,
+            glass_hi
+        ));
+    }
+
+    Lpbr11BResult {
+        cleaned_fid,
+        replaced_points: k_replace,
+        fit_points: fit_len,
+        ar_order: eff_order,
+        reflected_roots,
+        is_non_quantitative,
+        overlapping_broad_peaks,
+        warnings,
+    }
 }
 
 fn is_proton_decoupled_annotation(raw: &str) -> bool {

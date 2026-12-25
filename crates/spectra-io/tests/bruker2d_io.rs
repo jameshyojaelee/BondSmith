@@ -8,6 +8,7 @@ use spectra_io::bruker::{ByteOrder, SampleType};
 use spectra_io::bruker2d::{
     Bruker2D, Experiment2DType, FnMode2D, MAX_2D_BYTES, MAX_2D_DIM, MAX_BRUKER_2D_BYTES,
     MAX_DIM_POINTS, Processed2DMatrix, Ser2D, classify_experiment_2d, is_2d_experiment_dir,
+    parse_nuslist,
 };
 use spectra_io::nmrpipe2d::{
     MAX_2D_BYTES as PIPE_MAX_2D_BYTES, MAX_2D_DIM as PIPE_MAX_2D_DIM, MAX_NMRPIPE_BYTES,
@@ -1696,6 +1697,240 @@ fn bruker_2d_rejects_extreme_sfo1_bf1_overflow_and_preserves_mc2_on_corrupt_2rr(
             classify_experiment_2d(edited, "1H", "13C"),
             Experiment2DType::MultiplicityEditedHSQC,
             "{edited} should be multiplicity-edited"
+        );
+    }
+}
+
+// ============================================================================
+// 8. Bruker 2D Non-Uniform Sampling (`FnTYPE=2`, `nuslist`) & `IN0`/`D0` tests
+// ============================================================================
+
+#[test]
+fn bruker_2d_nus_fntype2_nuslist_and_in0_half_dwell_parsing() {
+    // Full indirect grid: 128 complex increments (acqu2s TD = 256 States-TPPI rows).
+    // 25% NUS: 32 complex increments -> 64 ser rows on disk.
+    // SW_h = 20121.6 Hz -> DW1 = 49.6978 us; split-d0 sequence IN[0] = 24.8489 us,
+    // half-dwell D[0] = 12.4244 us (= 0.5 * IN[0]).
+    let td_f2 = 16usize;
+    let td_f1_full = 256usize;
+    let cols = td_f2 / 2;
+    let schedule: Vec<usize> = (0..32).map(|k| (k * 4).min(127)).collect();
+    let nuslist_body = schedule
+        .iter()
+        .enumerate()
+        .map(|(i, idx)| {
+            if i % 5 == 4 {
+                format!("{idx}\n")
+            } else {
+                format!("{idx} ")
+            }
+        })
+        .collect::<String>();
+
+    let acquired_rows = schedule.len() * 2;
+    let rows: Vec<Vec<Complex64>> = (0..acquired_rows)
+        .map(|r| {
+            (0..cols)
+                .map(|c| Complex64::new((r * 10 + c) as f64, -((c + 1) as f64)))
+                .collect()
+        })
+        .collect();
+
+    let dir = TempDir::new("nus-fntype2-half-dwell");
+    std::fs::write(
+        dir.path().join("acqus"),
+        acqus_text(
+            td_f2,
+            0,
+            0,
+            0,
+            "hsqcedetgpsisp2.3",
+            "1H",
+            "##$FnTYPE= 2\n\
+             ##$IN= (0..3)\n\
+             0.0000248489 0.01 0.01 0.01\n\
+             ##$D= (0..3)\n\
+             0.0000124244 1.5 0.003 0.0\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("acqu2s"),
+        acqu2s_text(td_f1_full, 5, "13C", "##$NusAMOUNT= 25.0\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("nuslist"), format!("{nuslist_body}\n")).unwrap();
+    std::fs::write(
+        dir.path().join("ser"),
+        encode_ser(&rows, SampleType::I32, ByteOrder::Little, true),
+    )
+    .unwrap();
+
+    let exp = Bruker2D::read(dir.path()).expect("read Bruker 2D NUS dataset");
+    assert!(exp.is_nus());
+    assert!(exp.acqu2s.is_nus());
+    assert_eq!(exp.fn_type, Some(2));
+    assert_eq!(exp.acqu2s.fn_type, Some(2));
+    assert_eq!(exp.nus_amount_pct, Some(25.0));
+    assert_eq!(exp.acqu2s.nus_amount_pct, Some(25.0));
+    assert_eq!(exp.nus_schedule.as_deref(), Some(schedule.as_slice()));
+    assert_eq!(exp.acqu2s.nus_schedule.as_deref(), Some(schedule.as_slice()));
+    assert!((exp.in0_s.unwrap() - 2.48489e-5).abs() < 1e-11);
+    assert!(exp.initial_delay_half_dwell);
+    assert!(exp.acqu2s.initial_delay_half_dwell);
+    assert!(
+        exp.warnings.is_empty(),
+        "complete 25% NUS ser should not emit partial-acquisition warnings: {:?}",
+        exp.warnings
+    );
+    let ser = exp.ser.as_ref().expect("ser loaded");
+    assert_eq!(ser.rows_f1, acquired_rows);
+    assert!(!ser.is_partial());
+
+    // Zero-delay control (D[0] = 3 us hardware switching minimum) + traditional FnTYPE=0
+    // with template NusAMOUNT=25 must NOT trigger is_nus() or initial_delay_half_dwell!
+    let d_zero = TempDir::new("uniform-fntype0-d0-3u");
+    let uniform_rows = vec![vec![Complex64::new(1.0, -1.0); cols]; 8];
+    std::fs::write(
+        d_zero.path().join("acqus"),
+        acqus_text(
+            td_f2,
+            0,
+            0,
+            0,
+            "hsqcedetgpsisp2.3",
+            "1H",
+            "##$FnTYPE= 0\n\
+             ##$NusAMOUNT= 25\n\
+             ##$IN= (0..1)\n\
+             0.0000248489 0.01\n\
+             ##$D= (0..1)\n\
+             0.000003 1.5\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(d_zero.path().join("acqu2s"), acqu2s_text(8, 5, "13C", "")).unwrap();
+    std::fs::write(
+        d_zero.path().join("ser"),
+        encode_ser(&uniform_rows, SampleType::I32, ByteOrder::Little, true),
+    )
+    .unwrap();
+    let uniform_exp = Bruker2D::read(d_zero.path()).expect("read uniform FnTYPE=0");
+    assert!(!uniform_exp.is_nus());
+    assert!(!uniform_exp.acqu2s.is_nus());
+    assert_eq!(uniform_exp.fn_type, Some(0));
+    assert!(uniform_exp.nus_schedule.is_none());
+    assert!(!uniform_exp.initial_delay_half_dwell);
+
+    // FnTYPE=2 without nuslist records fn_type=Some(2), is_nus()==true, nus_schedule==None, and warns.
+    let d_missing_list = TempDir::new("nus-fntype2-missing-nuslist");
+    std::fs::write(
+        d_missing_list.path().join("acqus"),
+        acqus_text(td_f2, 0, 0, 0, "hsqcetgpsisp2.2", "1H", ""),
+    )
+    .unwrap();
+    std::fs::write(
+        d_missing_list.path().join("acqu2s"),
+        acqu2s_text(8, 5, "13C", "##$FnTYPE= 2\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        d_missing_list.path().join("ser"),
+        encode_ser(&uniform_rows, SampleType::I32, ByteOrder::Little, true),
+    )
+    .unwrap();
+    let missing_exp = Bruker2D::read(d_missing_list.path()).expect("read FnTYPE=2 without nuslist");
+    assert!(missing_exp.is_nus());
+    assert_eq!(missing_exp.fn_type, Some(2));
+    assert!(missing_exp.nus_schedule.is_none());
+    assert!(
+        missing_exp
+            .warnings
+            .iter()
+            .any(|w| w.contains("no nuslist")),
+        "expected missing nuslist warning, got {:?}",
+        missing_exp.warnings
+    );
+}
+
+#[test]
+fn bruker_2d_nuslist_and_in0_adversarial_validation() {
+    // Direct unit checks on parse_nuslist.
+    assert_eq!(
+        parse_nuslist("0 2\n5\t11 # comment\n$$ jcamp comment\n", Some(16)).unwrap(),
+        vec![0, 2, 5, 11]
+    );
+    for bad in [
+        "",
+        "   \n# only comment\n",
+        "0 2 2 5",
+        "0 5 3 8",
+        "-1 2 4",
+        "0 1.5 3",
+        "0 NaN 3",
+        "0 16",
+    ] {
+        assert!(
+            matches!(
+                parse_nuslist(bad, Some(16)),
+                Err(SpectraIoError::MissingParameter { file: "nuslist", .. })
+            ),
+            "expected nuslist error for {bad:?}"
+        );
+    }
+
+    // End-to-end Bruker2D::read rejection of out-of-bounds nuslist index and corrupt IN/D/NusAMOUNT.
+    let cols = 4usize;
+    let rows = vec![vec![Complex64::new(1.0, 0.0); cols]; 4];
+
+    let d_oob = TempDir::new("nus-oob-index");
+    std::fs::write(
+        d_oob.path().join("acqus"),
+        acqus_text(8, 0, 0, 0, "hsqcetgpsisp2.2", "1H", ""),
+    )
+    .unwrap();
+    // TD = 16 States-TPPI rows -> 8 full t1 increments (valid indices 0..8); index 9 is OOB!
+    std::fs::write(
+        d_oob.path().join("acqu2s"),
+        acqu2s_text(16, 5, "13C", "##$FnTYPE= 2\n"),
+    )
+    .unwrap();
+    std::fs::write(d_oob.path().join("nuslist"), "0\n9\n").unwrap();
+    std::fs::write(
+        d_oob.path().join("ser"),
+        encode_ser(&rows, SampleType::I32, ByteOrder::Little, true),
+    )
+    .unwrap();
+    assert!(matches!(
+        Bruker2D::read(d_oob.path()),
+        Err(SpectraIoError::MissingParameter { file: "nuslist", .. })
+    ));
+
+    for bad_extra in [
+        "##$FnTYPE= -1\n",
+        "##$FnTYPE= 2\n##$NusAMOUNT= 120.0\n",
+        "##$FnTYPE= 2\n##$NusAMOUNT= 0.0\n",
+        "##$IN= (0..1)\n-0.001 0.01\n",
+        "##$D= (0..1)\nNaN 1.0\n",
+    ] {
+        let d_bad = TempDir::new("nus-bad-header");
+        std::fs::write(
+            d_bad.path().join("acqus"),
+            acqus_text(8, 0, 0, 0, "hsqcetgpsisp2.2", "1H", bad_extra),
+        )
+        .unwrap();
+        std::fs::write(d_bad.path().join("acqu2s"), acqu2s_text(4, 5, "13C", "")).unwrap();
+        std::fs::write(
+            d_bad.path().join("ser"),
+            encode_ser(&rows, SampleType::I32, ByteOrder::Little, true),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                Bruker2D::read(d_bad.path()),
+                Err(SpectraIoError::MissingParameter { .. })
+            ),
+            "expected header rejection for {bad_extra:?}"
         );
     }
 }

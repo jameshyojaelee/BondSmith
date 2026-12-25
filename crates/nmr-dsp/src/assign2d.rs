@@ -193,6 +193,177 @@ pub struct NoeDistance3D {
     pub effective_dist_angstrom: f64,
 }
 
+/// Canonical prochiral / diastereotopic proton identifier combining a heavy-atom ID with an
+/// optional stereospecific proton slot (e.g. `a_4:H_ax`, `a_4:H_eq`, `a_4:H_proR`, `a_4:H_proS`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProtonSiteKey {
+    /// Heavy-atom identifier (or explicit `"H"` atom ID prior to graph resolution).
+    pub atom_id: u64,
+    /// Optional stereospecific proton slot (`"H_ax"`, `"H_eq"`, `"H_proR"`, `"H_proS"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h_slot: Option<String>,
+}
+
+impl ProtonSiteKey {
+    /// Construct a heavy-atom-only key (`h_slot = None`).
+    #[must_use]
+    pub const fn heavy(atom_id: u64) -> Self {
+        Self {
+            atom_id,
+            h_slot: None,
+        }
+    }
+
+    /// Construct an explicit prochiral proton key (`atom_id` + `h_slot`).
+    #[must_use]
+    pub fn with_slot(atom_id: u64, h_slot: impl Into<String>) -> Self {
+        let trimmed = h_slot.into().trim().to_string();
+        Self {
+            atom_id,
+            h_slot: (!trimmed.is_empty()).then_some(trimmed),
+        }
+    }
+
+    /// Parse `"a_4:H_ax"`, `"4:H_proR"`, `"a_4"`, or `"4"` into a [`ProtonSiteKey`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (atom_part, slot_part) = match s.split_once(':') {
+            Some((a, sl)) => (a.trim(), Some(sl.trim())),
+            None => (s, None),
+        };
+        let num_str = atom_part
+            .strip_prefix("a_")
+            .or_else(|| atom_part.strip_prefix("A_"))
+            .unwrap_or(atom_part);
+        let atom_id: u64 = num_str.parse().ok()?;
+        let h_slot = slot_part
+            .filter(|sl| !sl.is_empty())
+            .map(ToOwned::to_owned);
+        Some(Self { atom_id, h_slot })
+    }
+
+    /// Format as `"a_<id>:<slot>"` or `"a_<id>"`.
+    #[must_use]
+    pub fn canonical_tag(&self) -> String {
+        match &self.h_slot {
+            Some(sl) => format!("a_{}:{sl}", self.atom_id),
+            None => format!("a_{}", self.atom_id),
+        }
+    }
+}
+
+/// Explicit-proton-aware 3D NOE/ROE distance constraint preserving distinct prochiral proton
+/// keys (`H_ax` vs `H_eq`, `H_proR` vs `H_proS`) without collapsing onto a single carbon ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NoeDistanceConstraint {
+    /// First proton (or heavy-atom) site.
+    pub site_a: ProtonSiteKey,
+    /// Second proton (or heavy-atom) site.
+    pub site_b: ProtonSiteKey,
+    /// Boltzmann `r^-6`-averaged effective inter-proton distance in Ångströms.
+    pub effective_dist_angstrom: f64,
+}
+
+impl NoeDistanceConstraint {
+    /// Construct a [`NoeDistanceConstraint`] from two [`ProtonSiteKey`]s.
+    #[must_use]
+    pub const fn new(
+        site_a: ProtonSiteKey,
+        site_b: ProtonSiteKey,
+        effective_dist_angstrom: f64,
+    ) -> Self {
+        Self {
+            site_a,
+            site_b,
+            effective_dist_angstrom,
+        }
+    }
+
+    /// Parse string tags (e.g. `"a_1"`, `"a_4:H_ax"`) into a [`NoeDistanceConstraint`].
+    #[must_use]
+    pub fn from_tags(
+        tag_a: &str,
+        tag_b: &str,
+        effective_dist_angstrom: f64,
+    ) -> Option<Self> {
+        Some(Self {
+            site_a: ProtonSiteKey::parse(tag_a)?,
+            site_b: ProtonSiteKey::parse(tag_b)?,
+            effective_dist_angstrom,
+        })
+    }
+}
+
+impl From<&NoeDistance3D> for NoeDistanceConstraint {
+    fn from(d: &NoeDistance3D) -> Self {
+        Self {
+            site_a: ProtonSiteKey::heavy(d.atom_a),
+            site_b: ProtonSiteKey::heavy(d.atom_b),
+            effective_dist_angstrom: d.effective_dist_angstrom,
+        }
+    }
+}
+
+/// 3D vicinal torsion angle constraint (`H–C–C–H` for `3J` COSY or `H–C–C–C`/`H–C–X–C` for `3J` HMBC)
+/// used for Karplus $^3J(\phi)$ transfer attenuation and $\phi \approx 90^\circ$ missing-peak gating.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DihedralConstraint {
+    /// First site (`H` site for COSY or HMBC).
+    pub site_a: ProtonSiteKey,
+    /// Second site (`H` site for COSY, or `13C` heavy-atom site for HMBC).
+    pub site_b: ProtonSiteKey,
+    /// Torsion angle $\phi$ in degrees (signed or unsigned; folded to `[0°, 180°]`).
+    pub dihedral_deg: f64,
+}
+
+/// Explicitly reported missing / absent 2D `COSY` or `HMBC` correlation used to test Karplus
+/// $\phi \approx 90^\circ$ ($\pm 15^\circ$) dihedral nulls vs antiperiplanar contradictions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AbsentCorrelationObs2D {
+    /// Stable caller-assigned identifier (e.g. `"ABSENT_COSY_1_4eq"`).
+    pub id: String,
+    /// 2D experiment kind (`Experiment2DKind::Cosy` or `Experiment2DKind::Hmbc`).
+    pub kind: Experiment2DKind,
+    /// Direct-dimension (`F2`, ¹H) chemical shift in ppm.
+    pub f2_ppm: f64,
+    /// Indirect-dimension (`F1`, ¹H for COSY or ¹³C for HMBC) chemical shift in ppm.
+    pub f1_ppm: f64,
+}
+
+/// Supplementary stereochemical 3D physics constraints (explicit prochiral proton NOEs + Karplus
+/// $^3J(\phi)$ torsion angles + optional absent 2D correlations) for
+/// [`solve_joint_1d_2d_with_physics`] and [`rank_candidate_structures_with_physics`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StereoPhysics2DInput {
+    /// Explicit-proton-keyed 3D NOE/ROE distances (`a_4:H_ax` vs `a_4:H_eq`).
+    #[serde(default)]
+    pub explicit_noe_constraints: Vec<NoeDistanceConstraint>,
+    /// Vicinal 3D dihedral angles for Karplus $^3J(\phi)$ attenuation and $90^\circ$ null gating.
+    #[serde(default)]
+    pub dihedral_constraints: Vec<DihedralConstraint>,
+    /// Explicitly absent `COSY`/`HMBC` cross-peaks audited against Karplus $^3J(\phi)$.
+    #[serde(default)]
+    pub absent_correlations_2d: Vec<AbsentCorrelationObs2D>,
+}
+
+/// Stereo-physics-aware candidate molecular structure input for [`rank_candidate_structures_with_physics`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StereoCandidateStructureInput {
+    /// Stable caller-supplied candidate identifier.
+    pub id: String,
+    /// Human-readable candidate name.
+    pub name: String,
+    /// Candidate molecular graph.
+    pub molecule: PredictMolecule,
+    /// Candidate-specific explicit-proton NOEs, Karplus dihedrals, and absent-peak constraints.
+    #[serde(default)]
+    pub physics: StereoPhysics2DInput,
+}
+
 /// Combined 1D + 2D + 3D-conformer NMR experimental dataset for joint assignment and scoring.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JointNmrDataset {
@@ -435,6 +606,78 @@ pub fn boltzmann_effective_noe_distance(conformer_weights_and_dists: &[(f64, f64
     r_eff.is_finite().then(|| round3(r_eff))
 }
 
+/// Fold any finite torsion angle (degrees) onto its canonical `[0.0, 180.0]` interval.
+#[must_use]
+pub fn fold_dihedral_deg(dihedral_deg: f64) -> f64 {
+    if !dihedral_deg.is_finite() {
+        return 90.0;
+    }
+    let rem = dihedral_deg.rem_euclid(360.0);
+    if rem > 180.0 {
+        360.0 - rem
+    } else {
+        rem
+    }
+}
+
+/// Returns `true` when `dihedral_deg` lies inside the Karplus vicinal coupling null zone
+/// ($\phi \approx 90^\circ \pm 15^\circ$, i.e. $|\phi_{\text{folded}} - 90^\circ| \le 15^\circ$).
+#[must_use]
+pub fn is_karplus_null_dihedral(dihedral_deg: f64) -> bool {
+    dihedral_deg.is_finite() && (fold_dihedral_deg(dihedral_deg) - 90.0).abs() <= 15.0
+}
+
+/// Estimate homonuclear vicinal $^3J_{HH}(\phi)$ (Hz) via the Karplus equation
+/// ($8.50 \cos^2\phi - 0.80 \cos\phi + 0.28\text{ Hz}$).
+#[must_use]
+pub fn karplus_3j_hh_hz(dihedral_deg: f64) -> f64 {
+    let rad = fold_dihedral_deg(dihedral_deg).to_radians();
+    let c = rad.cos();
+    (8.50 * c * c - 0.80 * c + 0.28).max(0.0)
+}
+
+/// Estimate heteronuclear vicinal $^3J_{CH}(\phi)$ (Hz) via the Tvaroska/Aydin–Günther Karplus
+/// relation ($7.12 \cos^2\phi - 1.00 \cos\phi + 0.70\text{ Hz}$).
+#[must_use]
+pub fn karplus_3j_ch_hz(dihedral_deg: f64) -> f64 {
+    let rad = fold_dihedral_deg(dihedral_deg).to_radians();
+    let c = rad.cos();
+    (7.12 * c * c - 1.00 * c + 0.70).max(0.0)
+}
+
+/// Normalized 2D `COSY`/`HMBC` coherence-transfer attenuation factor in `[0.05, 1.0]`
+/// as a function of vicinal Karplus torsion angle $\phi$.
+#[must_use]
+pub fn karplus_transfer_attenuation(dihedral_deg: f64, is_hmbc: bool) -> f64 {
+    let j = if is_hmbc {
+        karplus_3j_ch_hz(dihedral_deg)
+    } else {
+        karplus_3j_hh_hz(dihedral_deg)
+    };
+    let j_ref = if is_hmbc { 8.0 } else { 7.5 };
+    let sin_arg = (std::f64::consts::FRAC_PI_2 * (j / j_ref)).min(std::f64::consts::FRAC_PI_2);
+    sin_arg.sin().powi(2).clamp(0.05, 1.0)
+}
+
+/// Build an undirected explicit-proton-preserving NOE distance map from [`NoeDistanceConstraint`]
+/// entries on `mol`.
+///
+/// * Preserves distinct explicit prochiral proton keys (`a_4:H_ax` vs `a_4:H_eq`, `H_proR` vs
+///   `H_proS`, or multiple explicit `"H"` atom nodes attached to the same heavy carbon) as
+///   separate `(ProtonSiteKey, ProtonSiteKey)` keys without collapsing them onto an averaged
+///   heavy-atom ID.
+/// * Backwards-compatible when only heavy-atom IDs (`h_slot: None`) are supplied.
+/// * Repeated conformer entries sharing the exact same canonical `(ProtonSiteKey, ProtonSiteKey)`
+///   key are combined via `r^-6` Boltzmann averaging.
+#[must_use]
+pub fn build_noe_distance_map(
+    mol: &PredictMolecule,
+    constraints: &[NoeDistanceConstraint],
+) -> BTreeMap<(ProtonSiteKey, ProtonSiteKey), f64> {
+    let graph = HeavyGraph::from_molecule(mol, MAX_BFS_BONDS);
+    build_explicit_noe_map_with_graph(&graph, constraints)
+}
+
 // ============================================================================
 // Internal Molecular Graph & Distance Infrastructure
 // ============================================================================
@@ -560,12 +803,30 @@ impl HeavyGraph {
         }
     }
 
-    fn resolve_heavy_id(&self, atom_id: u64) -> Option<u64> {
-        if self.id_to_idx.contains_key(&atom_id) {
-            Some(atom_id)
-        } else {
-            self.explicit_h_to_heavy.get(&atom_id).copied()
+    fn resolve_proton_site_key(&self, key: &ProtonSiteKey) -> Option<ProtonSiteKey> {
+        if self.id_to_idx.contains_key(&key.atom_id) {
+            return Some(ProtonSiteKey {
+                atom_id: key.atom_id,
+                h_slot: key
+                    .h_slot
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            });
         }
+        let &parent_heavy = self.explicit_h_to_heavy.get(&key.atom_id)?;
+        let slot = key
+            .h_slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("H{}", key.atom_id));
+        Some(ProtonSiteKey {
+            atom_id: parent_heavy,
+            h_slot: Some(slot),
+        })
     }
 
     fn bond_dist_ids(&self, a: u64, b: u64) -> Option<u8> {
@@ -575,33 +836,53 @@ impl HeavyGraph {
     }
 }
 
-/// Build an undirected heavy-atom-indexed NOE distance table from [`NoeDistance3D`] entries.
-///
-/// Multiple entries mapping to the same heavy-atom pair (whether via distinct explicit-H atom IDs
-/// or repeated heavy-atom IDs representing multi-proton / multi-conformer distances) are combined
-/// via mean `r^-6` averaging `((1/N) * sum(r_ij^-6))^(-1/6)`.
-fn build_noe_distance_map(
+fn build_explicit_noe_map_with_graph(
     graph: &HeavyGraph,
-    entries: &[NoeDistance3D],
-) -> BTreeMap<(u64, u64), f64> {
-    let mut heavy_acc: BTreeMap<(u64, u64), Vec<f64>> = BTreeMap::new();
+    entries: &[NoeDistanceConstraint],
+) -> BTreeMap<(ProtonSiteKey, ProtonSiteKey), f64> {
+    let mut acc: BTreeMap<(ProtonSiteKey, ProtonSiteKey), Vec<f64>> = BTreeMap::new();
     for e in entries {
         if !e.effective_dist_angstrom.is_finite() || e.effective_dist_angstrom <= 0.0 {
             continue;
         }
-        let (Some(ha), Some(hb)) = (
-            graph.resolve_heavy_id(e.atom_a),
-            graph.resolve_heavy_id(e.atom_b),
+        let (Some(ka), Some(kb)) = (
+            graph.resolve_proton_site_key(&e.site_a),
+            graph.resolve_proton_site_key(&e.site_b),
         ) else {
             continue;
         };
-        let key = if ha <= hb { (ha, hb) } else { (hb, ha) };
-        heavy_acc
-            .entry(key)
-            .or_default()
-            .push(e.effective_dist_angstrom);
+        let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+        acc.entry(key).or_default().push(e.effective_dist_angstrom);
     }
 
+    let mut out = BTreeMap::new();
+    for (key, dists) in acc {
+        if dists.len() == 1 {
+            out.insert(key, dists[0]);
+        } else {
+            let weights_and_dists: Vec<(f64, f64)> = dists.into_iter().map(|r| (1.0, r)).collect();
+            if let Some(r_eff) = boltzmann_effective_noe_distance(&weights_and_dists) {
+                out.insert(key, r_eff);
+            }
+        }
+    }
+    out
+}
+
+/// Collapse a heavy-atom-only projection of an explicit NOE map for legacy heavy-atom-only pairs
+/// (used ONLY when neither endpoint carries resolved prochiral proton slots).
+fn build_heavy_fallback_noe_map(
+    explicit_map: &BTreeMap<(ProtonSiteKey, ProtonSiteKey), f64>,
+) -> BTreeMap<(u64, u64), f64> {
+    let mut heavy_acc: BTreeMap<(u64, u64), Vec<f64>> = BTreeMap::new();
+    for ((ka, kb), &d) in explicit_map {
+        let key = if ka.atom_id <= kb.atom_id {
+            (ka.atom_id, kb.atom_id)
+        } else {
+            (kb.atom_id, ka.atom_id)
+        };
+        heavy_acc.entry(key).or_default().push(d);
+    }
     let mut out = BTreeMap::new();
     for (key, dists) in heavy_acc {
         if dists.len() == 1 {
@@ -1290,24 +1571,35 @@ impl AssignmentState {
 struct SolverContext<'a> {
     groups: &'a [SiteGroup],
     noe_map: &'a BTreeMap<(u64, u64), f64>,
+    explicit_noe_map: &'a BTreeMap<(ProtonSiteKey, ProtonSiteKey), f64>,
+    dihedral_map: &'a BTreeMap<(ProtonSiteKey, ProtonSiteKey), f64>,
+    absent_peaks: &'a [AbsentCorrelationObs2D],
     data: &'a JointNmrDataset,
     parsed: &'a ParsedDataset,
     /// Precomputed shortest heavy-atom bond distance between `groups[i]` and `groups[j]`.
     /// For `i == j` with multiple equivalent atoms (e.g. ortho pair `{C2, C6}`), stores the
     /// minimum inter-atom distance `u != v` inside the group; for a single-atom group stores `Some(0)`.
     group_bond_dist: Vec<Vec<Option<u8>>>,
-    /// Precomputed effective 3D NOE distance (Å) between `groups[i]` and `groups[j]`.
+    /// Precomputed effective 3D NOE distance (Å) between `groups[i]` and `groups[j]` (heavy-atom fallback).
     group_noe_dist: Vec<Vec<Option<f64>>>,
+    /// Sorted explicit prochiral proton slot names (`["H_ax", "H_eq"]`, `["H_proR", "H_proS"]`) per `SiteGroup`.
+    group_slots: Vec<Vec<String>>,
+    /// Indices of `SiteGroup`s carrying `>= 2` explicit prochiral slots (or 1 explicit slot on a `CH2` group).
+    slotted_groups: Vec<usize>,
     prot_c_indices: Vec<usize>,
     quat_c_indices: Vec<usize>,
     hetero_h_indices: Vec<usize>,
 }
 
 impl<'a> SolverContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         groups: &'a [SiteGroup],
         graph: &'a HeavyGraph,
         noe_map: &'a BTreeMap<(u64, u64), f64>,
+        explicit_noe_map: &'a BTreeMap<(ProtonSiteKey, ProtonSiteKey), f64>,
+        dihedral_map: &'a BTreeMap<(ProtonSiteKey, ProtonSiteKey), f64>,
+        absent_peaks: &'a [AbsentCorrelationObs2D],
         data: &'a JointNmrDataset,
         parsed: &'a ParsedDataset,
     ) -> Self {
@@ -1331,7 +1623,6 @@ impl<'a> SolverContext<'a> {
                         }
                         let key = if ua <= vb { (ua, vb) } else { (vb, ua) };
                         if let Some(&r) = noe_map.get(&key) {
-                            // Only allow self-atom NOE entry if explicitly provided in noe_map.
                             noe_scratch.push((1.0, r));
                         }
                     }
@@ -1342,6 +1633,36 @@ impl<'a> SolverContext<'a> {
                     1 => Some(noe_scratch[0].1),
                     _ => boltzmann_effective_noe_distance(&noe_scratch),
                 };
+            }
+        }
+
+        // Discover explicit prochiral proton slots per SiteGroup from both explicit_noe_map and dihedral_map.
+        let mut group_slots: Vec<Vec<String>> = vec![Vec::new(); ng];
+        let mut slotted_groups: Vec<usize> = Vec::new();
+        for (gi, g) in groups.iter().enumerate() {
+            let mut slots_set: BTreeSet<String> = BTreeSet::new();
+            for ((ka, kb), _) in explicit_noe_map.iter().chain(dihedral_map.iter()) {
+                if g.atom_ids.contains(&ka.atom_id)
+                    && let Some(sl) = &ka.h_slot
+                {
+                    slots_set.insert(sl.clone());
+                }
+                if g.atom_ids.contains(&kb.atom_id)
+                    && let Some(sl) = &kb.h_slot
+                {
+                    slots_set.insert(sl.clone());
+                }
+            }
+            if !slots_set.is_empty() {
+                let mut v: Vec<String> = slots_set.into_iter().collect();
+                if v.len() == 1 && g.h_count_per_atom >= 2 {
+                    // Add an implicit complementary prochiral slot so Ha and Hb cannot both claim `v[0]`.
+                    v.push(format!("__other_{}", v[0]));
+                }
+                if v.len() >= 2 {
+                    slotted_groups.push(gi);
+                }
+                group_slots[gi] = v;
             }
         }
 
@@ -1359,14 +1680,179 @@ impl<'a> SolverContext<'a> {
         Self {
             groups,
             noe_map,
+            explicit_noe_map,
+            dihedral_map,
+            absent_peaks,
             data,
             parsed,
             group_bond_dist,
             group_noe_dist,
+            group_slots,
+            slotted_groups,
             prot_c_indices,
             quat_c_indices,
             hetero_h_indices,
         }
+    }
+
+    fn slot_for_sub_proton(&self, g: usize, sub_h: u8, orient_mask: u64) -> Option<&str> {
+        let slots = &self.group_slots[g];
+        if slots.is_empty() {
+            return None;
+        }
+        if slots.len() == 1 {
+            return Some(slots[0].as_str());
+        }
+        let bit_pos = self.slotted_groups.iter().position(|&sg| sg == g);
+        let flipped = bit_pos.is_some_and(|bp| bp < 63 && ((orient_mask >> bp) & 1) == 1);
+        let idx = match (sub_h == 1, flipped) {
+            (false, false) | (true, true) => 0,
+            (true, false) | (false, true) => 1,
+        };
+        slots.get(idx).map(String::as_str)
+    }
+
+    /// Resolve effective 3D NOE distance (Å) between `(g_a, sub_a)` and `(g_b, sub_b)`
+    /// preserving explicit prochiral proton slots without collapsing distinct `H_ax` vs `H_eq`
+    /// slots onto an averaged carbon ID.
+    fn lookup_noe_distance(
+        &self,
+        g_a: usize,
+        sub_a: u8,
+        g_b: usize,
+        sub_b: u8,
+        ch2_partners: &[Option<usize>],
+        orient_mask: u64,
+    ) -> Option<f64> {
+        let slots_a = &self.group_slots[g_a];
+        let slots_b = &self.group_slots[g_b];
+        if slots_a.is_empty() && slots_b.is_empty() {
+            return self.group_noe_dist[g_a][g_b];
+        }
+
+        // Determine candidate h_slots for endpoint A and endpoint B.
+        // Whenever `slots_a.len() >= 2` (or `ch2_partners[g_a].is_some()`), bind `(g_a, sub_a)`
+        // strictly 1-to-1 to its oriented prochiral slot so two distinct protons (or two NOEs
+        // to the same resolved CH2 proton) NEVER average or cherry-pick across `H_ax` and `H_eq`!
+        let chosen_a: Option<&str> = if slots_a.len() >= 2
+            || (slots_a.len() == 1 && ch2_partners.get(g_a).copied().flatten().is_some())
+        {
+            self.slot_for_sub_proton(g_a, sub_a, orient_mask)
+        } else {
+            slots_a.first().map(String::as_str)
+        };
+
+        let chosen_b: Option<&str> = if slots_b.len() >= 2
+            || (slots_b.len() == 1 && ch2_partners.get(g_b).copied().flatten().is_some())
+        {
+            self.slot_for_sub_proton(g_b, sub_b, orient_mask)
+        } else {
+            slots_b.first().map(String::as_str)
+        };
+
+        let mut samples: Vec<(f64, f64)> = Vec::new();
+        for &ua in &self.groups[g_a].atom_ids {
+            for &vb in &self.groups[g_b].atom_ids {
+                if g_a == g_b && self.groups[g_a].atom_ids.len() > 1 && ua == vb {
+                    continue;
+                }
+                // Try exact (ua, chosen_a) <-> (vb, chosen_b) first, then fallback to heavy-only
+                // key ONLY for whichever endpoint did NOT specify prochiral slots!
+                let ka_cands: [Option<ProtonSiteKey>; 2] = match chosen_a {
+                    Some(sl) => [
+                        Some(ProtonSiteKey {
+                            atom_id: ua,
+                            h_slot: Some(sl.to_owned()),
+                        }),
+                        None,
+                    ],
+                    None => [Some(ProtonSiteKey::heavy(ua)), None],
+                };
+                let kb_cands: [Option<ProtonSiteKey>; 2] = match chosen_b {
+                    Some(sl) => [
+                        Some(ProtonSiteKey {
+                            atom_id: vb,
+                            h_slot: Some(sl.to_owned()),
+                        }),
+                        None,
+                    ],
+                    None => [Some(ProtonSiteKey::heavy(vb)), None],
+                };
+                for ka in ka_cands.iter().flatten() {
+                    for kb in kb_cands.iter().flatten() {
+                        let key = if ka <= kb {
+                            (ka.clone(), kb.clone())
+                        } else {
+                            (kb.clone(), ka.clone())
+                        };
+                        if let Some(&d) = self.explicit_noe_map.get(&key) {
+                            samples.push((1.0, d));
+                        }
+                    }
+                }
+            }
+        }
+        match samples.len() {
+            0 => {
+                // Only fall back to heavy-atom average if neither endpoint carries explicit slots!
+                if slots_a.is_empty() && slots_b.is_empty() {
+                    self.group_noe_dist[g_a][g_b]
+                } else {
+                    None
+                }
+            }
+            1 => Some(samples[0].1),
+            _ => boltzmann_effective_noe_distance(&samples),
+        }
+    }
+
+    fn lookup_dihedral_deg(
+        &self,
+        g_a: usize,
+        sub_a: u8,
+        g_b: usize,
+        sub_b: u8,
+        is_hmbc: bool,
+        orient_mask: u64,
+    ) -> Option<f64> {
+        if self.dihedral_map.is_empty() {
+            return None;
+        }
+        let slot_a = self.slot_for_sub_proton(g_a, sub_a, orient_mask);
+        let slot_b = if is_hmbc {
+            None
+        } else {
+            self.slot_for_sub_proton(g_b, sub_b, orient_mask)
+        };
+        for &ua in &self.groups[g_a].atom_ids {
+            for &vb in &self.groups[g_b].atom_ids {
+                let mut ka_opts = Vec::with_capacity(2);
+                if let Some(sa) = slot_a {
+                    ka_opts.push(ProtonSiteKey::with_slot(ua, sa));
+                }
+                ka_opts.push(ProtonSiteKey::heavy(ua));
+
+                let mut kb_opts = Vec::with_capacity(2);
+                if let Some(sb) = slot_b {
+                    kb_opts.push(ProtonSiteKey::with_slot(vb, sb));
+                }
+                kb_opts.push(ProtonSiteKey::heavy(vb));
+
+                for ka in &ka_opts {
+                    for kb in &kb_opts {
+                        let key = if ka <= kb {
+                            (ka.clone(), kb.clone())
+                        } else {
+                            (kb.clone(), ka.clone())
+                        };
+                        if let Some(&phi) = self.dihedral_map.get(&key) {
+                            return Some(phi);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn assigned_h_ppm(&self, state: &AssignmentState, g: usize) -> Option<f64> {
@@ -1386,48 +1872,56 @@ impl<'a> SolverContext<'a> {
     }
 
     /// Find all assigned proton groups matching a 2D ¹H axis coordinate within tolerance
-    /// (checking both the primary proton and any resolved diastereotopic `CH2` partner `Hb`),
-    /// writing into `out` to avoid per-peak heap allocations.
+    /// (recording `sub_h = 0` for primary `Ha` and `sub_h = 1` for diastereotopic `CH2` partner `Hb`),
+    /// writing `(group_idx, sub_h, dist_ppm)` into `out`.
     fn match_h_groups_into(
         &self,
         state: &AssignmentState,
         ch2_partners: &[Option<usize>],
         ppm: f64,
-        out: &mut Vec<(usize, f64)>,
+        out: &mut Vec<(usize, u8, f64)>,
     ) {
         out.clear();
         let mut best_d = f64::INFINITY;
         for g in 0..self.groups.len() {
-            let mut d = f64::INFINITY;
-            if let Some(obs_ppm) = self.assigned_h_ppm(state, g) {
-                d = d.min((obs_ppm - ppm).abs());
-            }
-            if let Some(partner_idx) = ch2_partners.get(g).copied().flatten() {
-                let partner_ppm = self.parsed.hsqc_pairs[partner_idx].f2_h_ppm;
-                d = d.min((partner_ppm - ppm).abs());
-            }
+            let d_primary = self
+                .assigned_h_ppm(state, g)
+                .map_or(f64::INFINITY, |obs_ppm| (obs_ppm - ppm).abs());
+            let d_partner = ch2_partners
+                .get(g)
+                .copied()
+                .flatten()
+                .map_or(f64::INFINITY, |p_idx| {
+                    (self.parsed.hsqc_pairs[p_idx].f2_h_ppm - ppm).abs()
+                });
+
+            let (d, sub_h) = if d_partner < d_primary {
+                (d_partner, 1u8)
+            } else {
+                (d_primary, 0u8)
+            };
             if d <= H_MATCH_TOL_2D_PPM {
                 if d < best_d {
                     best_d = d;
                 }
-                out.push((g, d));
+                out.push((g, sub_h, d));
             }
         }
         if out.is_empty() {
             return;
         }
         let cutoff = H_MATCH_TOL_2D_PPM.min(best_d + H_OVERLAP_BAND_PPM);
-        out.retain(|&(_, d)| d <= cutoff);
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out.retain(|&(_, _, d)| d <= cutoff);
+        out.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
     }
 
     /// Find all assigned carbon groups matching a 2D ¹³C axis coordinate within tolerance,
-    /// writing into `out` to avoid per-peak heap allocations.
+    /// writing `(group_idx, 0, dist_ppm)` into `out`.
     fn match_c_groups_into(
         &self,
         state: &AssignmentState,
         ppm: f64,
-        out: &mut Vec<(usize, f64)>,
+        out: &mut Vec<(usize, u8, f64)>,
     ) {
         out.clear();
         let mut best_d = f64::INFINITY;
@@ -1438,7 +1932,7 @@ impl<'a> SolverContext<'a> {
                     if d < best_d {
                         best_d = d;
                     }
-                    out.push((g, d));
+                    out.push((g, 0u8, d));
                 }
             }
         }
@@ -1446,8 +1940,8 @@ impl<'a> SolverContext<'a> {
             return;
         }
         let cutoff = C_MATCH_TOL_2D_PPM.min(best_d + C_OVERLAP_BAND_PPM);
-        out.retain(|&(_, d)| d <= cutoff);
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out.retain(|&(_, _, d)| d <= cutoff);
+        out.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
     }
 }
 
@@ -1517,7 +2011,15 @@ enum PeakOutcome {
     },
 }
 
-fn eval_cosy_pair(ctx: &SolverContext<'_>, g_f2: usize, g_f1: usize, peak: &CrossPeakObs2D) -> PeakOutcome {
+fn eval_cosy_pair(
+    ctx: &SolverContext<'_>,
+    g_f2: usize,
+    sub_f2: u8,
+    g_f1: usize,
+    sub_f1: u8,
+    peak: &CrossPeakObs2D,
+    orient_mask: u64,
+) -> PeakOutcome {
     // Diagonal peak check for single-atom self-match.
     if g_f2 == g_f1 && (peak.f2_ppm - peak.f1_ppm).abs() < 0.03 {
         return PeakOutcome::Neutral {
@@ -1544,14 +2046,36 @@ fn eval_cosy_pair(ctx: &SolverContext<'_>, g_f2: usize, g_f1: usize, peak: &Cros
         };
     }
     match d {
-        Some(1) => PeakOutcome::Satisfied {
-            f2_group: g_f2,
-            f1_group: g_f1,
-            bond_distance: Some(1),
-            noe_distance: None,
-            score: 1.80,
-            rationale: "Vicinal 3J(H,H) COSY (1 heavy-atom bond)".to_string(),
-        },
+        Some(1) => {
+            if let Some(phi) =
+                ctx.lookup_dihedral_deg(g_f2, sub_f2, g_f1, sub_f1, false, orient_mask)
+            {
+                let j_est = karplus_3j_hh_hz(phi);
+                let atten = karplus_transfer_attenuation(phi, false);
+                let score = 1.80 * (0.20 + 0.80 * atten);
+                PeakOutcome::Satisfied {
+                    f2_group: g_f2,
+                    f1_group: g_f1,
+                    bond_distance: Some(1),
+                    noe_distance: None,
+                    score,
+                    rationale: format!(
+                        "Vicinal 3J(H,H) COSY (1 heavy-atom bond; Karplus φ = {:.1}°, ^3J ≈ {:.2} Hz)",
+                        fold_dihedral_deg(phi),
+                        j_est
+                    ),
+                }
+            } else {
+                PeakOutcome::Satisfied {
+                    f2_group: g_f2,
+                    f1_group: g_f1,
+                    bond_distance: Some(1),
+                    noe_distance: None,
+                    score: 1.80,
+                    rationale: "Vicinal 3J(H,H) COSY (1 heavy-atom bond)".to_string(),
+                }
+            }
+        }
         Some(2) => PeakOutcome::Satisfied {
             f2_group: g_f2,
             f1_group: g_f1,
@@ -1584,17 +2108,45 @@ fn eval_cosy_pair(ctx: &SolverContext<'_>, g_f2: usize, g_f1: usize, peak: &Cros
     }
 }
 
-fn eval_hmbc_pair(ctx: &SolverContext<'_>, g_f2: usize, g_f1: usize) -> PeakOutcome {
+fn eval_hmbc_pair(
+    ctx: &SolverContext<'_>,
+    g_f2: usize,
+    sub_f2: u8,
+    g_f1: usize,
+    orient_mask: u64,
+) -> PeakOutcome {
     let d = ctx.group_bond_dist[g_f2][g_f1];
     match d {
-        Some(2) => PeakOutcome::Satisfied {
-            f2_group: g_f2,
-            f1_group: g_f1,
-            bond_distance: Some(2),
-            noe_distance: None,
-            score: 2.40,
-            rationale: "3J(C,H) HMBC correlation (2 heavy-atom bonds)".to_string(),
-        },
+        Some(2) => {
+            if let Some(phi) =
+                ctx.lookup_dihedral_deg(g_f2, sub_f2, g_f1, 0, true, orient_mask)
+            {
+                let j_est = karplus_3j_ch_hz(phi);
+                let atten = karplus_transfer_attenuation(phi, true);
+                let score = 2.40 * (0.20 + 0.80 * atten);
+                PeakOutcome::Satisfied {
+                    f2_group: g_f2,
+                    f1_group: g_f1,
+                    bond_distance: Some(2),
+                    noe_distance: None,
+                    score,
+                    rationale: format!(
+                        "3J(C,H) HMBC correlation (2 heavy-atom bonds; Karplus φ = {:.1}°, ^3J ≈ {:.2} Hz)",
+                        fold_dihedral_deg(phi),
+                        j_est
+                    ),
+                }
+            } else {
+                PeakOutcome::Satisfied {
+                    f2_group: g_f2,
+                    f1_group: g_f1,
+                    bond_distance: Some(2),
+                    noe_distance: None,
+                    score: 2.40,
+                    rationale: "3J(C,H) HMBC correlation (2 heavy-atom bonds)".to_string(),
+                }
+            }
+        }
         Some(1) => PeakOutcome::Satisfied {
             f2_group: g_f2,
             f1_group: g_f1,
@@ -1635,10 +2187,15 @@ fn eval_hmbc_pair(ctx: &SolverContext<'_>, g_f2: usize, g_f1: usize) -> PeakOutc
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_noesy_pair(
     ctx: &SolverContext<'_>,
     g_f2: usize,
+    sub_f2: u8,
     g_f1: usize,
+    sub_f1: u8,
+    ch2_partners: &[Option<usize>],
+    orient_mask: u64,
     peak: &CrossPeakObs2D,
     intensity_class: NoeIntensityClass,
 ) -> PeakOutcome {
@@ -1650,8 +2207,10 @@ fn eval_noesy_pair(
     }
     let kind_name = peak.kind.short_name();
     let bond_d = ctx.group_bond_dist[g_f2][g_f1];
-    let Some(r_eff) = ctx.group_noe_dist[g_f2][g_f1] else {
-        if ctx.noe_map.is_empty() {
+    let Some(r_eff) =
+        ctx.lookup_noe_distance(g_f2, sub_f2, g_f1, sub_f1, ch2_partners, orient_mask)
+    else {
+        if ctx.noe_map.is_empty() && ctx.explicit_noe_map.is_empty() {
             // No 3D distances supplied at all: fall back cautiously to short-range topology.
             return match bond_d {
                 Some(0..=2) => PeakOutcome::Satisfied {
@@ -1792,8 +2351,8 @@ struct ObjScratch {
     used_obs_c: Vec<bool>,
     ch2_partners: Vec<Option<usize>>,
     ch2_cands: Vec<(f64, f64, usize, usize)>,
-    f2_cands: Vec<(usize, f64)>,
-    f1_cands: Vec<(usize, f64)>,
+    f2_cands: Vec<(usize, u8, f64)>,
+    f1_cands: Vec<(usize, u8, f64)>,
 }
 
 /// Match unassigned diastereotopic `CH2` partner HSQC peaks (`Hb`) to assigned `CH2` groups,
@@ -1863,10 +2422,33 @@ fn evaluate_non_hsqc_peak(
     ctx: &SolverContext<'_>,
     state: &AssignmentState,
     ch2_partners: &[Option<usize>],
+    orient_mask: u64,
     peak: &CrossPeakObs2D,
-    f2_cands: &mut Vec<(usize, f64)>,
-    f1_cands: &mut Vec<(usize, f64)>,
+    f2_cands: &mut Vec<(usize, u8, f64)>,
+    f1_cands: &mut Vec<(usize, u8, f64)>,
 ) -> PeakOutcome {
+    // Support zero-intensity missing-correlation gates when Karplus dihedrals are supplied.
+    if peak.intensity == 0.0
+        && !ctx.dihedral_map.is_empty()
+        && matches!(peak.kind, Experiment2DKind::Cosy | Experiment2DKind::Hmbc)
+    {
+        let absent = AbsentCorrelationObs2D {
+            id: peak.id.clone(),
+            kind: peak.kind,
+            f2_ppm: peak.f2_ppm,
+            f1_ppm: peak.f1_ppm,
+        };
+        return evaluate_absent_2d_peak(
+            ctx,
+            state,
+            ch2_partners,
+            orient_mask,
+            &absent,
+            f2_cands,
+            f1_cands,
+        );
+    }
+
     ctx.match_h_groups_into(state, ch2_partners, peak.f2_ppm, f2_cands);
     match peak.kind {
         Experiment2DKind::Hmbc => ctx.match_c_groups_into(state, peak.f1_ppm, f1_cands),
@@ -1893,11 +2475,8 @@ fn evaluate_non_hsqc_peak(
     let mut best_outcome: Option<PeakOutcome> = None;
     let mut best_rank_key = f64::NEG_INFINITY;
 
-    for &(g2, df2) in f2_cands.iter() {
-        for &(g1, df1) in f1_cands.iter() {
-            // For homonuclear peaks with multiple candidate pairs, avoid trivial diagonal self-pair
-            // when a genuine inter-group pair exists in the overlap band (unless g2 is a resolved
-            // diastereotopic CH2 with two distinct protons Ha/Hb).
+    for &(g2, sub2, df2) in f2_cands.iter() {
+        for &(g1, sub1, df1) in f1_cands.iter() {
             let has_resolved_ch2_pair = ctx.groups[g2].h_count_per_atom == 2
                 && ch2_partners.get(g2).copied().flatten().is_some();
             if !matches!(peak.kind, Experiment2DKind::Hmbc)
@@ -1909,12 +2488,22 @@ fn evaluate_non_hsqc_peak(
                 continue;
             }
             let outcome = match peak.kind {
-                Experiment2DKind::Cosy => eval_cosy_pair(ctx, g2, g1, peak),
-                Experiment2DKind::Hmbc => eval_hmbc_pair(ctx, g2, g1),
-                Experiment2DKind::Noesy { intensity_class }
-                | Experiment2DKind::Roesy { intensity_class } => {
-                    eval_noesy_pair(ctx, g2, g1, peak, intensity_class)
+                Experiment2DKind::Cosy => {
+                    eval_cosy_pair(ctx, g2, sub2, g1, sub1, peak, orient_mask)
                 }
+                Experiment2DKind::Hmbc => eval_hmbc_pair(ctx, g2, sub2, g1, orient_mask),
+                Experiment2DKind::Noesy { intensity_class }
+                | Experiment2DKind::Roesy { intensity_class } => eval_noesy_pair(
+                    ctx,
+                    g2,
+                    sub2,
+                    g1,
+                    sub1,
+                    ch2_partners,
+                    orient_mask,
+                    peak,
+                    intensity_class,
+                ),
                 Experiment2DKind::Hsqc { .. } => PeakOutcome::Neutral {
                     score: 0.0,
                     note: String::new(),
@@ -1938,6 +2527,132 @@ fn evaluate_non_hsqc_peak(
         score: -1.20,
         note: "unmatched 2D cross-peak".to_string(),
     })
+}
+
+fn evaluate_absent_2d_peak(
+    ctx: &SolverContext<'_>,
+    state: &AssignmentState,
+    ch2_partners: &[Option<usize>],
+    orient_mask: u64,
+    absent: &AbsentCorrelationObs2D,
+    f2_cands: &mut Vec<(usize, u8, f64)>,
+    f1_cands: &mut Vec<(usize, u8, f64)>,
+) -> PeakOutcome {
+    let is_hmbc = matches!(absent.kind, Experiment2DKind::Hmbc);
+    if !matches!(absent.kind, Experiment2DKind::Cosy | Experiment2DKind::Hmbc) {
+        return PeakOutcome::Neutral {
+            score: 0.0,
+            note: String::new(),
+        };
+    }
+
+    ctx.match_h_groups_into(state, ch2_partners, absent.f2_ppm, f2_cands);
+    if is_hmbc {
+        ctx.match_c_groups_into(state, absent.f1_ppm, f1_cands);
+    } else {
+        ctx.match_h_groups_into(state, ch2_partners, absent.f1_ppm, f1_cands);
+    }
+
+    if f2_cands.is_empty() || f1_cands.is_empty() {
+        return PeakOutcome::Neutral {
+            score: 0.0,
+            note: "absent 2D correlation outside assigned shift window".to_string(),
+        };
+    }
+
+    let &(g2, sub2, _) = &f2_cands[0];
+    let &(g1, sub1, _) = &f1_cands[0];
+    let bond_d = ctx.group_bond_dist[g2][g1];
+    let expected_vicinal_d = if is_hmbc { 2 } else { 1 };
+    let exp_name = absent.kind.short_name();
+
+    if bond_d != Some(expected_vicinal_d) {
+        // Long-range (>3J) absence is naturally expected even without a Karplus null.
+        return PeakOutcome::Satisfied {
+            f2_group: g2,
+            f1_group: g1,
+            bond_distance: bond_d,
+            noe_distance: None,
+            score: 0.60,
+            rationale: format!("Expected absent {exp_name} beyond vicinal 3J coupling range"),
+        };
+    }
+
+    if let Some(phi) = ctx.lookup_dihedral_deg(g2, sub2, g1, sub1, is_hmbc, orient_mask) {
+        let folded = fold_dihedral_deg(phi);
+        let j_hz = if is_hmbc {
+            karplus_3j_ch_hz(folded)
+        } else {
+            karplus_3j_hh_hz(folded)
+        };
+        if is_karplus_null_dihedral(folded) {
+            return PeakOutcome::Satisfied {
+                f2_group: g2,
+                f1_group: g1,
+                bond_distance: bond_d,
+                noe_distance: None,
+                score: 1.60,
+                rationale: format!(
+                    "Missing 3J {exp_name} peak expected by Karplus dihedral attenuation (φ = {folded:.1}° within 90° ± 15° null; ^3J ≈ {j_hz:.2} Hz)"
+                ),
+            };
+        }
+        if j_hz >= 5.0 {
+            return PeakOutcome::Contradiction {
+                f2_group: Some(g2),
+                f1_group: Some(g1),
+                bond_distance: bond_d,
+                noe_distance: None,
+                penalty: 2.40,
+                reason: format!(
+                    "Missing 3J {exp_name} peak contradicts non-orthogonal dihedral φ = {folded:.1}° (Karplus ^3J ≈ {j_hz:.2} Hz expects strong transfer)"
+                ),
+            };
+        }
+    }
+
+    PeakOutcome::Neutral {
+        score: 0.0,
+        note: format!("absent 3J {exp_name} without decisive Karplus angle"),
+    }
+}
+
+/// Optimize 1-to-1 prochiral `CH2` proton slot orientations (`orient_mask`) for `(state, ch2_partners)`.
+fn resolve_best_prochiral_orientation(
+    ctx: &SolverContext<'_>,
+    state: &AssignmentState,
+    ch2_partners: &[Option<usize>],
+    f2_cands: &mut Vec<(usize, u8, f64)>,
+    f1_cands: &mut Vec<(usize, u8, f64)>,
+) -> u64 {
+    let n_slotted = ctx.slotted_groups.len();
+    if n_slotted == 0 {
+        return 0;
+    }
+    let enum_bits = n_slotted.min(6);
+    let max_mask = 1u64 << enum_bits;
+    let mut best_mask = 0u64;
+    let mut best_score = f64::NEG_INFINITY;
+
+    for mask in 0..max_mask {
+        let mut s = 0.0_f64;
+        for &peak_idx in &ctx.parsed.non_hsqc_peaks {
+            let peak = &ctx.data.cross_peaks_2d[peak_idx];
+            let out =
+                evaluate_non_hsqc_peak(ctx, state, ch2_partners, mask, peak, f2_cands, f1_cands);
+            s += outcome_net_score(&out);
+        }
+        for absent in ctx.absent_peaks {
+            let out =
+                evaluate_absent_2d_peak(ctx, state, ch2_partners, mask, absent, f2_cands, f1_cands);
+            s += outcome_net_score(&out);
+        }
+        if s > best_score {
+            best_score = s;
+            best_mask = mask;
+        }
+    }
+    best_mask
 }
 
 /// Evaluate total joint objective (higher is better) for a candidate [`AssignmentState`],
@@ -2083,14 +2798,35 @@ fn evaluate_joint_objective_with_scratch(
         }
     }
 
-    // Evaluate all COSY, HMBC, NOESY, ROESY cross-peaks with both Ha and Hb visible.
+    // Evaluate all COSY, HMBC, NOESY, ROESY cross-peaks with both Ha and Hb visible
+    // and optimal 1-to-1 prochiral proton orientation.
+    let orient_mask = resolve_best_prochiral_orientation(
+        ctx,
+        state,
+        &scratch.ch2_partners,
+        &mut scratch.f2_cands,
+        &mut scratch.f1_cands,
+    );
     for &peak_idx in &ctx.parsed.non_hsqc_peaks {
         let peak = &ctx.data.cross_peaks_2d[peak_idx];
         let outcome = evaluate_non_hsqc_peak(
             ctx,
             state,
             &scratch.ch2_partners,
+            orient_mask,
             peak,
+            &mut scratch.f2_cands,
+            &mut scratch.f1_cands,
+        );
+        total += outcome_net_score(&outcome);
+    }
+    for absent in ctx.absent_peaks {
+        let outcome = evaluate_absent_2d_peak(
+            ctx,
+            state,
+            &scratch.ch2_partners,
+            orient_mask,
+            absent,
             &mut scratch.f2_cands,
             &mut scratch.f1_cands,
         );
@@ -2547,12 +3283,20 @@ fn refine_joint_assignment(ctx: &SolverContext<'_>, state: &mut AssignmentState)
             );
             let mut cur_partners = Vec::new();
             std::mem::swap(&mut cur_partners, &mut scratch.ch2_partners);
+            let cur_orient = resolve_best_prochiral_orientation(
+                ctx,
+                state,
+                &cur_partners,
+                &mut scratch.f2_cands,
+                &mut scratch.f1_cands,
+            );
             for &peak_idx in &ctx.parsed.non_hsqc_peaks {
                 let peak = &ctx.data.cross_peaks_2d[peak_idx];
                 let outcome = evaluate_non_hsqc_peak(
                     ctx,
                     state,
                     &cur_partners,
+                    cur_orient,
                     peak,
                     &mut scratch.f2_cands,
                     &mut scratch.f1_cands,
@@ -2569,10 +3313,10 @@ fn refine_joint_assignment(ctx: &SolverContext<'_>, state: &mut AssignmentState)
                         }
                     }
                     PeakOutcome::Neutral { score, .. } if score < 0.0 => {
-                        for &(g, _) in &scratch.f2_cands {
+                        for &(g, _, _) in &scratch.f2_cands {
                             troubled[g] = true;
                         }
-                        for &(g, _) in &scratch.f1_cands {
+                        for &(g, _, _) in &scratch.f1_cands {
                             troubled[g] = true;
                         }
                     }
@@ -2800,11 +3544,18 @@ fn build_report(
         }
     }
 
-    // Record COSY, HMBC, NOESY, ROESY outcomes (with both Ha and Hb visible).
+    // Record COSY, HMBC, NOESY, ROESY outcomes (with both Ha and Hb visible + prochiral orientation).
     let mut group_support_count = vec![0usize; ctx.groups.len()];
     let mut group_contradiction_count = vec![0usize; ctx.groups.len()];
     let mut f2_cands = Vec::new();
     let mut f1_cands = Vec::new();
+    let orient_mask = resolve_best_prochiral_orientation(
+        ctx,
+        state,
+        &ch2_partners,
+        &mut f2_cands,
+        &mut f1_cands,
+    );
 
     for &peak_idx in &ctx.parsed.non_hsqc_peaks {
         let peak = &ctx.data.cross_peaks_2d[peak_idx];
@@ -2812,6 +3563,7 @@ fn build_report(
             ctx,
             state,
             &ch2_partners,
+            orient_mask,
             peak,
             &mut f2_cands,
             &mut f1_cands,
@@ -2876,6 +3628,80 @@ fn build_report(
             }
             PeakOutcome::Neutral { score, note } => {
                 peak_summaries.insert(peak.id.clone(), (peak.kind, round3(score), note));
+            }
+        }
+    }
+
+    for absent in ctx.absent_peaks {
+        match evaluate_absent_2d_peak(
+            ctx,
+            state,
+            &ch2_partners,
+            orient_mask,
+            absent,
+            &mut f2_cands,
+            &mut f1_cands,
+        ) {
+            PeakOutcome::Satisfied {
+                f2_group,
+                f1_group,
+                bond_distance,
+                noe_distance,
+                score,
+                rationale,
+            } => {
+                group_support_count[f2_group] += 1;
+                group_support_count[f1_group] += 1;
+                let s = round3(score);
+                peak_summaries.insert(absent.id.clone(), (absent.kind, s, rationale.clone()));
+                satisfied_correlations.push(CorrelationEvidence {
+                    peak_id: absent.id.clone(),
+                    kind: absent.kind,
+                    f2_ppm: absent.f2_ppm,
+                    f1_ppm: absent.f1_ppm,
+                    f2_atom_ids: ctx.groups[f2_group].atom_ids.clone(),
+                    f1_atom_ids: ctx.groups[f1_group].atom_ids.clone(),
+                    bond_distance,
+                    noe_distance_angstrom: noe_distance,
+                    score_contribution: s,
+                    rationale,
+                });
+            }
+            PeakOutcome::Contradiction {
+                f2_group,
+                f1_group,
+                bond_distance,
+                noe_distance,
+                penalty,
+                reason,
+            } => {
+                if let Some(g2) = f2_group {
+                    group_contradiction_count[g2] += 1;
+                }
+                if let Some(g1) = f1_group {
+                    group_contradiction_count[g1] += 1;
+                }
+                let p = round3(penalty);
+                peak_summaries.insert(absent.id.clone(), (absent.kind, -p, reason.clone()));
+                contradictions.push(CorrelationContradiction {
+                    peak_id: absent.id.clone(),
+                    kind: absent.kind,
+                    f2_ppm: absent.f2_ppm,
+                    f1_ppm: absent.f1_ppm,
+                    f2_atom_ids: f2_group
+                        .map(|g| ctx.groups[g].atom_ids.clone())
+                        .unwrap_or_default(),
+                    f1_atom_ids: f1_group
+                        .map(|g| ctx.groups[g].atom_ids.clone())
+                        .unwrap_or_default(),
+                    bond_distance,
+                    noe_distance_angstrom: noe_distance,
+                    penalty: p,
+                    reason,
+                });
+            }
+            PeakOutcome::Neutral { score, note } => {
+                peak_summaries.insert(absent.id.clone(), (absent.kind, round3(score), note));
             }
         }
     }
@@ -3149,6 +3975,8 @@ fn compute_calibrated_score(
         };
     }
 
+    active_max_ref += ctx.absent_peaks.len() as f64 * 1.60;
+
     let denom = active_max_ref.max(1.0);
     let fidelity_pct = 100.0 * (active_obj / denom);
     let coverage_ratio = if total_expected_sites > 0 {
@@ -3204,25 +4032,188 @@ pub fn solve_joint_1d_2d_assignment(
     mol: &PredictMolecule,
     data: &JointNmrDataset,
 ) -> JointAssignmentReport {
-    solve_joint_internal(mol, data, &data.noe_distances_3d).0
+    let empty_phys = StereoPhysics2DInput::default();
+    solve_joint_internal(mol, data, &data.noe_distances_3d, &empty_phys).0
+}
+
+/// Solve the joint 1D + 2D + 3D NMR assignment problem with explicit prochiral proton NOE keys
+/// (`a_4:H_ax` vs `a_4:H_eq`) and Karplus $^3J(\phi)$ dihedral attenuation / $90^\circ$ missing-peak gating.
+#[must_use]
+pub fn solve_joint_1d_2d_with_physics(
+    mol: &PredictMolecule,
+    data: &JointNmrDataset,
+    physics: &StereoPhysics2DInput,
+) -> JointAssignmentReport {
+    solve_joint_internal(mol, data, &data.noe_distances_3d, physics).0
+}
+
+fn build_dihedral_map_with_graph(
+    graph: &HeavyGraph,
+    dihedrals: &[DihedralConstraint],
+) -> BTreeMap<(ProtonSiteKey, ProtonSiteKey), f64> {
+    let mut out = BTreeMap::new();
+    for d in dihedrals {
+        if !d.dihedral_deg.is_finite() {
+            continue;
+        }
+        let (Some(ka), Some(kb)) = (
+            graph.resolve_proton_site_key(&d.site_a),
+            graph.resolve_proton_site_key(&d.site_b),
+        ) else {
+            continue;
+        };
+        let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+        out.insert(key, d.dihedral_deg);
+    }
+    out
 }
 
 fn solve_joint_internal(
     mol: &PredictMolecule,
     data: &JointNmrDataset,
     noe_distances: &[NoeDistance3D],
+    physics: &StereoPhysics2DInput,
 ) -> (JointAssignmentReport, f64, PeakScoreSummary) {
     let pred = predict_nmr_1d(mol);
     let graph = HeavyGraph::from_molecule(mol, MAX_BFS_BONDS);
-    let noe_map = build_noe_distance_map(&graph, noe_distances);
+
+    let mut all_noe_constraints: Vec<NoeDistanceConstraint> =
+        noe_distances.iter().map(NoeDistanceConstraint::from).collect();
+    all_noe_constraints.extend(physics.explicit_noe_constraints.iter().cloned());
+
+    let explicit_noe_map = build_explicit_noe_map_with_graph(&graph, &all_noe_constraints);
+    let noe_map = build_heavy_fallback_noe_map(&explicit_noe_map);
+    let dihedral_map = build_dihedral_map_with_graph(&graph, &physics.dihedral_constraints);
     let groups = build_site_groups(mol, &pred);
     let parsed = parse_dataset(data);
 
-    let ctx = SolverContext::new(&groups, &graph, &noe_map, data, &parsed);
+    let ctx = SolverContext::new(
+        &groups,
+        &graph,
+        &noe_map,
+        &explicit_noe_map,
+        &dihedral_map,
+        &physics.absent_correlations_2d,
+        data,
+        &parsed,
+    );
     let mut state = build_initial_hungarian_assignment(&ctx);
     refine_joint_assignment(&ctx, &mut state);
 
     build_report(&ctx, &state)
+}
+
+/// Score and rank candidate structures with explicit prochiral proton NOEs (`a_4:H_ax` vs `a_4:H_eq`)
+/// and Karplus $^3J(\phi)$ dihedral attenuation against a shared [`JointNmrDataset`].
+#[must_use]
+pub fn rank_candidate_structures_with_physics(
+    candidates: &[StereoCandidateStructureInput],
+    data: &JointNmrDataset,
+) -> Vec<CandidateScoreResult> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    struct RawStereoEval<'a> {
+        input: &'a StereoCandidateStructureInput,
+        report: JointAssignmentReport,
+        raw_obj: f64,
+        peak_scores: PeakScoreSummary,
+    }
+
+    let mut evals: Vec<RawStereoEval<'_>> = candidates
+        .iter()
+        .map(|cand| {
+            let noe_slice = if cand.physics.explicit_noe_constraints.is_empty() {
+                data.noe_distances_3d.as_slice()
+            } else {
+                &[]
+            };
+            let (report, raw_obj, peak_scores) =
+                solve_joint_internal(&cand.molecule, data, noe_slice, &cand.physics);
+            RawStereoEval {
+                input: cand,
+                report,
+                raw_obj,
+                peak_scores,
+            }
+        })
+        .collect();
+
+    evals.sort_by(|a, b| {
+        b.report
+            .overall_score
+            .total_cmp(&a.report.overall_score)
+            .then_with(|| b.raw_obj.total_cmp(&a.raw_obj))
+            .then_with(|| {
+                a.report
+                    .contradictions
+                    .len()
+                    .cmp(&b.report.contradictions.len())
+            })
+            .then_with(|| a.input.id.cmp(&b.input.id))
+    });
+
+    let top_score = evals[0].report.overall_score;
+    let second_score = evals.get(1).map_or(top_score, |e| e.report.overall_score);
+
+    let mut results = Vec::with_capacity(evals.len());
+    for (idx, ev) in evals.iter().enumerate() {
+        let score_margin = if evals.len() == 1 {
+            0.0
+        } else if idx == 0 {
+            round2(top_score - second_score)
+        } else {
+            round2(ev.report.overall_score - top_score)
+        };
+
+        let mut matched_hsqc_count = 0usize;
+        let mut matched_cosy_count = 0usize;
+        let mut matched_hmbc_count = 0usize;
+        let mut matched_noesy_count = 0usize;
+        for c in &ev.report.satisfied_correlations {
+            match c.kind {
+                Experiment2DKind::Hsqc { .. } => matched_hsqc_count += 1,
+                Experiment2DKind::Cosy => matched_cosy_count += 1,
+                Experiment2DKind::Hmbc => matched_hmbc_count += 1,
+                Experiment2DKind::Noesy { .. } | Experiment2DKind::Roesy { .. } => {
+                    matched_noesy_count += 1;
+                }
+            }
+        }
+
+        let cmp_idx = if idx == 0 { 1 } else { 0 };
+        let distinguishing_evidence = if evals.len() >= 2 {
+            extract_distinguishing_evidence_with_absent(
+                data,
+                &ev.input.physics.absent_correlations_2d,
+                &ev.input.name,
+                &ev.peak_scores,
+                &evals[cmp_idx].input.name,
+                &evals[cmp_idx].peak_scores,
+                idx == 0,
+            )
+        } else {
+            Vec::new()
+        };
+
+        results.push(CandidateScoreResult {
+            rank: idx + 1,
+            candidate_id: ev.input.id.clone(),
+            candidate_name: ev.input.name.clone(),
+            overall_score: ev.report.overall_score,
+            score_margin,
+            matched_hsqc_count,
+            matched_cosy_count,
+            matched_hmbc_count,
+            matched_noesy_count,
+            contradiction_count: ev.report.contradictions.len(),
+            distinguishing_evidence,
+            report: ev.report.clone(),
+        });
+    }
+
+    results
 }
 
 /// Score and rank candidate regioisomers, constitutional isomers, or diastereomers against
@@ -3250,6 +4241,7 @@ pub fn rank_candidate_structures(
         peak_scores: PeakScoreSummary,
     }
 
+    let empty_phys = StereoPhysics2DInput::default();
     let mut evals: Vec<RawEval<'_>> = candidates
         .iter()
         .map(|cand| {
@@ -3259,7 +4251,7 @@ pub fn rank_candidate_structures(
                 cand.noe_distances_3d.as_slice()
             };
             let (report, raw_obj, peak_scores) =
-                solve_joint_internal(&cand.molecule, data, noe_slice);
+                solve_joint_internal(&cand.molecule, data, noe_slice, &empty_phys);
             RawEval {
                 input: cand,
                 report,
@@ -3354,20 +4346,46 @@ fn extract_distinguishing_evidence(
     cmp_peaks: &BTreeMap<String, (Experiment2DKind, f64, String)>,
     prefer_positive: bool,
 ) -> Vec<DistinguishingCorrelation> {
+    extract_distinguishing_evidence_with_absent(
+        data,
+        &[],
+        cand_name,
+        cand_peaks,
+        cmp_name,
+        cmp_peaks,
+        prefer_positive,
+    )
+}
+
+fn extract_distinguishing_evidence_with_absent(
+    data: &JointNmrDataset,
+    absent_peaks: &[AbsentCorrelationObs2D],
+    cand_name: &str,
+    cand_peaks: &BTreeMap<String, (Experiment2DKind, f64, String)>,
+    cmp_name: &str,
+    cmp_peaks: &BTreeMap<String, (Experiment2DKind, f64, String)>,
+    prefer_positive: bool,
+) -> Vec<DistinguishingCorrelation> {
     let mut out = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
-    for peak in &data.cross_peaks_2d {
-        if !seen_ids.insert(peak.id.clone()) {
+    let all_items = data
+        .cross_peaks_2d
+        .iter()
+        .map(|p| (p.id.as_str(), p.kind))
+        .chain(absent_peaks.iter().map(|a| (a.id.as_str(), a.kind)));
+
+    for (peak_id, kind) in all_items {
+        if !seen_ids.insert(peak_id.to_owned()) {
             continue;
         }
         let (s_cand, desc_cand) = cand_peaks
-            .get(&peak.id)
+            .get(peak_id)
             .map_or((0.0, "unmatched/neutral".to_string()), |(_, s, d)| {
                 (*s, d.clone())
             });
         let (s_cmp, desc_cmp) = cmp_peaks
-            .get(&peak.id)
+            .get(peak_id)
             .map_or((0.0, "unmatched/neutral".to_string()), |(_, s, d)| {
                 (*s, d.clone())
             });
@@ -3375,17 +4393,16 @@ fn extract_distinguishing_evidence(
         if delta.abs() < 0.25 {
             continue;
         }
-        let kind_label = match peak.kind.noe_intensity_class() {
-            Some(cls) => format!("{} ({})", peak.kind.short_name(), cls.label()),
-            None => peak.kind.short_name().to_string(),
+        let kind_label = match kind.noe_intensity_class() {
+            Some(cls) => format!("{} ({})", kind.short_name(), cls.label()),
+            None => kind.short_name().to_string(),
         };
         let explanation = format!(
-            "{kind_label} peak {}: {cand_name} [{desc_cand}] vs {cmp_name} [{desc_cmp}] (Δscore = {delta:+.2})",
-            peak.id
+            "{kind_label} peak {peak_id}: {cand_name} [{desc_cand}] vs {cmp_name} [{desc_cmp}] (Δscore = {delta:+.2})"
         );
         out.push(DistinguishingCorrelation {
-            peak_id: peak.id.clone(),
-            kind: peak.kind,
+            peak_id: peak_id.to_owned(),
+            kind,
             score_delta: delta,
             explanation,
         });

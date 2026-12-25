@@ -477,6 +477,7 @@ impl From<&DspRecipe2DDto> for DspRecipe2D {
             baseline_f1: dto.baseline_f1,
             group_delay_f2: dto.group_delay_f2,
             fcor_f1: dto.fcor_f1.unwrap_or(0.5),
+            ..Self::default()
         }
     }
 }
@@ -551,6 +552,10 @@ impl Process2DSpectrumRequestDto {
             baseline_f1: self.baseline_f1.unwrap_or(base.baseline_f1),
             group_delay_f2: self.group_delay_f2.unwrap_or(base.group_delay_f2),
             fcor_f1: self.fcor_f1.unwrap_or(base.fcor_f1),
+            f1_phase_explicit: base.f1_phase_explicit
+                || self.f1_ph0_deg.is_some()
+                || self.f1_ph1_deg.is_some(),
+            ..base.clone()
         }
     }
 }
