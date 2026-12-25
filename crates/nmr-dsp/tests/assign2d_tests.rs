@@ -2012,9 +2012,10 @@ fn red08_extreme_finite_json_safety_3cycle_budget_and_symmetric_ch2_noe_r6() {
     let t0 = std::time::Instant::now();
     let big_rep = solve_joint_1d_2d_assignment(&big_mol, &big_data);
     assert!(big_rep.overall_score.is_finite());
+    let max_secs = if cfg!(debug_assertions) { 20.0 } else { 5.0 };
     assert!(
-        t0.elapsed().as_secs_f64() < 5.0,
-        "40-carbon assignment stalled: {:?}",
+        t0.elapsed().as_secs_f64() < max_secs,
+        "40-carbon assignment stalled: {:?} (limit {max_secs}s)",
         t0.elapsed()
     );
 
