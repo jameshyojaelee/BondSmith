@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-renumber-compounds-atomic"
+description = "Enables the study_renumber_compounds_atomic command without any pre-configured scope."
+commands.allow = ["study_renumber_compounds_atomic"]
+
+[[permission]]
+identifier = "deny-study-renumber-compounds-atomic"
+description = "Denies the study_renumber_compounds_atomic command without any pre-configured scope."
+commands.deny = ["study_renumber_compounds_atomic"]

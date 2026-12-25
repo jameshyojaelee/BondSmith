@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-export-2d-figure"
+description = "Enables the nmr_export_2d_figure command without any pre-configured scope."
+commands.allow = ["nmr_export_2d_figure"]
+
+[[permission]]
+identifier = "deny-nmr-export-2d-figure"
+description = "Denies the nmr_export_2d_figure command without any pre-configured scope."
+commands.deny = ["nmr_export_2d_figure"]

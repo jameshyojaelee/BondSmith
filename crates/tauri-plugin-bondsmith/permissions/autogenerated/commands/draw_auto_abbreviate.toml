@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-draw-auto-abbreviate"
+description = "Enables the draw_auto_abbreviate command without any pre-configured scope."
+commands.allow = ["draw_auto_abbreviate"]
+
+[[permission]]
+identifier = "deny-draw-auto-abbreviate"
+description = "Denies the draw_auto_abbreviate command without any pre-configured scope."
+commands.deny = ["draw_auto_abbreviate"]

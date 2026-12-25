@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-export-overleaf-compounds-sty"
+description = "Enables the chem_export_overleaf_compounds_sty command without any pre-configured scope."
+commands.allow = ["chem_export_overleaf_compounds_sty"]
+
+[[permission]]
+identifier = "deny-chem-export-overleaf-compounds-sty"
+description = "Denies the chem_export_overleaf_compounds_sty command without any pre-configured scope."
+commands.deny = ["chem_export_overleaf_compounds_sty"]

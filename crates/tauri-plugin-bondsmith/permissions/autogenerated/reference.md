@@ -6,6 +6,7 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 #### This default permission set includes the following:
 
 - `allow-get-runtime-status`
+- `allow-get-runtime-capabilities`
 - `allow-draw-get-scene-binary`
 - `allow-draw-get-scene-json`
 - `allow-draw-set-style`
@@ -19,7 +20,12 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-draw-refresh-properties`
 - `allow-draw-validate-structure`
 - `allow-draw-apply-lint-fix`
+- `allow-draw-flip-chair`
+- `allow-draw-auto-abbreviate`
+- `allow-draw-diff-reaction-step`
 - `allow-scheme-align`
+- `allow-scheme-group`
+- `allow-scheme-ungroup`
 - `allow-scheme-copy-selection`
 - `allow-scheme-insert-template`
 - `allow-scheme-list-templates`
@@ -36,6 +42,9 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-study-open-path`
 - `allow-study-export-bytes`
 - `allow-study-open-lab-example`
+- `allow-study-run-pre-submission-audit`
+- `allow-study-renumber-compounds-atomic`
+- `allow-study-set-characterization`
 - `allow-compound-new`
 - `allow-compound-select`
 - `allow-compound-rename`
@@ -55,6 +64,8 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-spectra-calibrate-integral`
 - `allow-spectra-draft-experimental`
 - `allow-spectra-export-figure`
+- `allow-spectra-set-view-state`
+- `allow-nmr-exec-cli`
 - `allow-assign-list-links`
 - `allow-assign-create-link`
 - `allow-assign-delete-link`
@@ -62,6 +73,17 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-nmr-auto-assign`
 - `allow-nmr-detect-impurities`
 - `allow-nmr-deconvolve-region`
+- `allow-nmr-load-2d-spectrum`
+- `allow-nmr-process-2d-spectrum`
+- `allow-nmr-render-2d-frame-nmr2`
+- `allow-nmr-pick-2d-peaks`
+- `allow-nmr-auto-assign-2d`
+- `allow-nmr-export-2d-figure`
+- `allow-nmr-compute-qnmr`
+- `allow-nmr-fit-pseudo2d`
+- `allow-ms-load-mzml`
+- `allow-ms-extract-eic`
+- `allow-ms-match-hrms-envelope`
 - `allow-chem-search-names`
 - `allow-chem-resolve-name`
 - `allow-chem-structure-to-name`
@@ -72,9 +94,15 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-chem-compute-stoichiometry`
 - `allow-chem-generate-conformer-3d`
 - `allow-chem-copy-format-text`
+- `allow-chem-measure-3d-geometry`
+- `allow-chem-check-mechanism-step`
+- `allow-chem-render-tlc-svg`
 - `allow-chem-export-chemfig`
 - `allow-chem-export-nmredata`
 - `allow-chem-export-si-docx`
+- `allow-chem-compile-si-pdf`
+- `allow-chem-patch-docx-in-place`
+- `allow-chem-export-overleaf-compounds-sty`
 - `allow-chem-build-helm-biopolymer`
 - `allow-ai-detect-providers`
 - `allow-ai-save-settings`
@@ -409,6 +437,58 @@ Denies the chem_build_helm_biopolymer command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-chem-check-mechanism-step`
+
+</td>
+<td>
+
+Enables the chem_check_mechanism_step command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-check-mechanism-step`
+
+</td>
+<td>
+
+Denies the chem_check_mechanism_step command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-chem-compile-si-pdf`
+
+</td>
+<td>
+
+Enables the chem_compile_si_pdf command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-compile-si-pdf`
+
+</td>
+<td>
+
+Denies the chem_compile_si_pdf command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-chem-compute-descriptors`
 
 </td>
@@ -539,6 +619,32 @@ Denies the chem_export_nmredata command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-chem-export-overleaf-compounds-sty`
+
+</td>
+<td>
+
+Enables the chem_export_overleaf_compounds_sty command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-export-overleaf-compounds-sty`
+
+</td>
+<td>
+
+Denies the chem_export_overleaf_compounds_sty command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-chem-export-si-docx`
 
 </td>
@@ -636,6 +742,84 @@ Enables the chem_list_templates command without any pre-configured scope.
 <td>
 
 Denies the chem_list_templates command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-chem-measure-3d-geometry`
+
+</td>
+<td>
+
+Enables the chem_measure_3d_geometry command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-measure-3d-geometry`
+
+</td>
+<td>
+
+Denies the chem_measure_3d_geometry command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-chem-patch-docx-in-place`
+
+</td>
+<td>
+
+Enables the chem_patch_docx_in_place command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-patch-docx-in-place`
+
+</td>
+<td>
+
+Denies the chem_patch_docx_in_place command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-chem-render-tlc-svg`
+
+</td>
+<td>
+
+Enables the chem_render_tlc_svg command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-chem-render-tlc-svg`
+
+</td>
+<td>
+
+Denies the chem_render_tlc_svg command without any pre-configured scope.
 
 </td>
 </tr>
@@ -1137,6 +1321,84 @@ Denies the draw_apply_lint_fix command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-draw-auto-abbreviate`
+
+</td>
+<td>
+
+Enables the draw_auto_abbreviate command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-draw-auto-abbreviate`
+
+</td>
+<td>
+
+Denies the draw_auto_abbreviate command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-draw-diff-reaction-step`
+
+</td>
+<td>
+
+Enables the draw_diff_reaction_step command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-draw-diff-reaction-step`
+
+</td>
+<td>
+
+Denies the draw_diff_reaction_step command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-draw-flip-chair`
+
+</td>
+<td>
+
+Enables the draw_flip_chair command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-draw-flip-chair`
+
+</td>
+<td>
+
+Denies the draw_flip_chair command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-draw-get-scene-binary`
 
 </td>
@@ -1475,6 +1737,32 @@ Denies the export_structure_with_options command without any pre-configured scop
 <tr>
 <td>
 
+`bondsmith:allow-get-runtime-capabilities`
+
+</td>
+<td>
+
+Enables the get_runtime_capabilities command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-get-runtime-capabilities`
+
+</td>
+<td>
+
+Denies the get_runtime_capabilities command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-get-runtime-status`
 
 </td>
@@ -1527,6 +1815,84 @@ Denies the list_dev_bmrb_fixtures command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-ms-extract-eic`
+
+</td>
+<td>
+
+Enables the ms_extract_eic command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-ms-extract-eic`
+
+</td>
+<td>
+
+Denies the ms_extract_eic command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-ms-load-mzml`
+
+</td>
+<td>
+
+Enables the ms_load_mzml command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-ms-load-mzml`
+
+</td>
+<td>
+
+Denies the ms_load_mzml command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-ms-match-hrms-envelope`
+
+</td>
+<td>
+
+Enables the ms_match_hrms_envelope command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-ms-match-hrms-envelope`
+
+</td>
+<td>
+
+Denies the ms_match_hrms_envelope command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-nmr-auto-assign`
 
 </td>
@@ -1546,6 +1912,58 @@ Enables the nmr_auto_assign command without any pre-configured scope.
 <td>
 
 Denies the nmr_auto_assign command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-auto-assign-2d`
+
+</td>
+<td>
+
+Enables the nmr_auto_assign_2d command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-auto-assign-2d`
+
+</td>
+<td>
+
+Denies the nmr_auto_assign_2d command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-compute-qnmr`
+
+</td>
+<td>
+
+Enables the nmr_compute_qnmr command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-compute-qnmr`
+
+</td>
+<td>
+
+Denies the nmr_compute_qnmr command without any pre-configured scope.
 
 </td>
 </tr>
@@ -1605,6 +2023,136 @@ Denies the nmr_detect_impurities command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-nmr-exec-cli`
+
+</td>
+<td>
+
+Enables the nmr_exec_cli command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-exec-cli`
+
+</td>
+<td>
+
+Denies the nmr_exec_cli command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-export-2d-figure`
+
+</td>
+<td>
+
+Enables the nmr_export_2d_figure command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-export-2d-figure`
+
+</td>
+<td>
+
+Denies the nmr_export_2d_figure command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-fit-pseudo2d`
+
+</td>
+<td>
+
+Enables the nmr_fit_pseudo2d command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-fit-pseudo2d`
+
+</td>
+<td>
+
+Denies the nmr_fit_pseudo2d command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-load-2d-spectrum`
+
+</td>
+<td>
+
+Enables the nmr_load_2d_spectrum command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-load-2d-spectrum`
+
+</td>
+<td>
+
+Denies the nmr_load_2d_spectrum command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-pick-2d-peaks`
+
+</td>
+<td>
+
+Enables the nmr_pick_2d_peaks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-pick-2d-peaks`
+
+</td>
+<td>
+
+Denies the nmr_pick_2d_peaks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-nmr-predict-shifts`
 
 </td>
@@ -1624,6 +2172,58 @@ Enables the nmr_predict_shifts command without any pre-configured scope.
 <td>
 
 Denies the nmr_predict_shifts command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-process-2d-spectrum`
+
+</td>
+<td>
+
+Enables the nmr_process_2d_spectrum command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-process-2d-spectrum`
+
+</td>
+<td>
+
+Denies the nmr_process_2d_spectrum command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-render-2d-frame-nmr2`
+
+</td>
+<td>
+
+Enables the nmr_render_2d_frame_nmr2 command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-render-2d-frame-nmr2`
+
+</td>
+<td>
+
+Denies the nmr_render_2d_frame_nmr2 command without any pre-configured scope.
 
 </td>
 </tr>
@@ -1709,6 +2309,32 @@ Denies the scheme_copy_selection command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-scheme-group`
+
+</td>
+<td>
+
+Enables the scheme_group command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-scheme-group`
+
+</td>
+<td>
+
+Denies the scheme_group command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-scheme-insert-template`
 
 </td>
@@ -1754,6 +2380,32 @@ Enables the scheme_list_templates command without any pre-configured scope.
 <td>
 
 Denies the scheme_list_templates command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-scheme-ungroup`
+
+</td>
+<td>
+
+Enables the scheme_ungroup command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-scheme-ungroup`
+
+</td>
+<td>
+
+Denies the scheme_ungroup command without any pre-configured scope.
 
 </td>
 </tr>
@@ -2021,6 +2673,32 @@ Denies the spectra_load_overlay_path command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-spectra-set-view-state`
+
+</td>
+<td>
+
+Enables the spectra_set_view_state command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-set-view-state`
+
+</td>
+<td>
+
+Denies the spectra_set_view_state command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-spectra-update-recipe`
 
 </td>
@@ -2118,6 +2796,84 @@ Enables the study_open_path command without any pre-configured scope.
 <td>
 
 Denies the study_open_path command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-renumber-compounds-atomic`
+
+</td>
+<td>
+
+Enables the study_renumber_compounds_atomic command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-renumber-compounds-atomic`
+
+</td>
+<td>
+
+Denies the study_renumber_compounds_atomic command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-run-pre-submission-audit`
+
+</td>
+<td>
+
+Enables the study_run_pre_submission_audit command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-run-pre-submission-audit`
+
+</td>
+<td>
+
+Denies the study_run_pre_submission_audit command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-set-characterization`
+
+</td>
+<td>
+
+Enables the study_set_characterization command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-set-characterization`
+
+</td>
+<td>
+
+Denies the study_set_characterization command without any pre-configured scope.
 
 </td>
 </tr>

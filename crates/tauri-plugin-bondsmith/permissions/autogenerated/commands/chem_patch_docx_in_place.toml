@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-chem-patch-docx-in-place"
+description = "Enables the chem_patch_docx_in_place command without any pre-configured scope."
+commands.allow = ["chem_patch_docx_in_place"]
+
+[[permission]]
+identifier = "deny-chem-patch-docx-in-place"
+description = "Denies the chem_patch_docx_in_place command without any pre-configured scope."
+commands.deny = ["chem_patch_docx_in_place"]
