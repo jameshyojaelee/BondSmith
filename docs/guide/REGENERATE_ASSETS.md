@@ -6,9 +6,9 @@ This document records the asset audit of `docs/site/guide/assets/paclitaxel-stud
 
 | Asset Path | Dimensions / Format | `OHO` Label Collision Status | Legacy Copy Status | Notes |
 |---|---|---|---|---|
-| `docs/site/guide/assets/paclitaxel-studio.png` | `1920 × 1080`, 8-bit RGB PNG | **STALE — `OHO` COLLISION PRESENT** (C1-OH rendered LTR `OH` colliding with C2-benzoate `O`) | **STALE** — rasterized `"No $5,000 annual seats. No license servers."` and `v0.4.0` footer | Static raster PNG; no `.svg`/`.json` source under `docs/`. Must stay byte-identical to `apps/desktop/public/guide/assets/paclitaxel-studio.png` per `.github/workflows/ci.yml`. |
-| `docs/site/og-card.png` | `1200 × 630`, 8-bit RGB PNG | **FIXED** (`HO` flipped RTL with clean gap) | **STALE** — rasterized `"No $5,000 annual seats. No license servers."` | Static social card referenced by `<meta property="og:image">` across `docs/site/`. |
-| `assets/bondsmith-commercial-poster.png` | `1920 × 1080`, 8-bit RGB PNG | **FIXED** (`HO` flipped RTL with clean gap) | **STALE** — rasterized `"No $5,000 annual seats. No license servers."` | Referenced by `README.md` (`prefers-reduced-motion`). |
+| `docs/site/guide/assets/paclitaxel-studio.png` | `1920 × 1080`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** — pure-Rust `chem-layout` + `chem-render` (`0` bond/label overlaps, RTL `HO` with `≥ 5.0 pt` clearance) | **UPDATED (`v1.2`)** — `"From Bruker folder to JACS SI in 90 seconds."` / `v1.2` footer | Synced byte-for-byte to `apps/desktop/public/guide/assets/paclitaxel-studio.png` via `./scripts/sync-guide.sh`. |
+| `docs/site/og-card.png` | `1200 × 630`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** (`HO` flipped RTL with clean gap) | **UPDATED (`v1.2`)** — zero price-anchoring copy | Static social card referenced by `<meta property="og:image">` across `docs/site/`. |
+| `assets/bondsmith-commercial-poster.png` | `1920 × 1080`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** (`HO` flipped RTL with clean gap) | **UPDATED (`v1.2`)** — zero price-anchoring copy | Referenced by `README.md` (`prefers-reduced-motion`). |
 
 ### Why `docs/site/guide/assets/paclitaxel-studio.png` Was Not Edited Directly in Wave 3
 1. It is a pre-rendered static raster PNG with no vector/script source under `docs/`.
