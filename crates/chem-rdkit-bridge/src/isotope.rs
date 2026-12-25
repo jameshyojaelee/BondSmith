@@ -421,7 +421,7 @@ pub fn simulate_isotope_pattern(
         }
     }
 
-    let mut mass_offset = 0.0;
+    let mass_offset = 0.0;
     match adduct {
         IsotopeAdduct::Neutral => {}
         IsotopeAdduct::MPlusH => {
@@ -440,19 +440,33 @@ pub fn simulate_isotope_pattern(
             *counts.entry((1, 0)).or_insert(0) += 2;
         }
         IsotopeAdduct::MMinusH => {
-            if let Some(h_cnt) = counts.get_mut(&(1, 0)) {
-                if *h_cnt > 0 {
-                    *h_cnt -= 1;
-                } else {
-                    mass_offset -= nuclide_mass(1, 1).unwrap_or(1.007_825_031_898);
-                }
+            if let Some(h_cnt) = counts.get_mut(&(1, 0))
+                && *h_cnt > 0
+            {
+                *h_cnt -= 1;
+            } else if let Some(h1_cnt) = counts.get_mut(&(1, 1))
+                && *h1_cnt > 0
+            {
+                *h1_cnt -= 1;
             } else {
-                mass_offset -= nuclide_mass(1, 1).unwrap_or(1.007_825_031_898);
+                // Physically impossible to deprotonate `[M-H]-` from an H-free/perdeuterated species.
+                return IsotopePattern {
+                    formula,
+                    adduct: adduct_label,
+                    charge,
+                    monoisotopic_mz: 0.0,
+                    base_peak_mz: 0.0,
+                    peaks: Vec::new(),
+                    profile_mz: Vec::new(),
+                    profile_intensity: Vec::new(),
+                };
             }
         }
     }
 
-    if counts.values().all(|&c| c == 0) {
+    const MAX_ISOTOPE_ATOM_COUNT: u32 = 20_000;
+    let total_atoms: u64 = counts.values().map(|&c| u64::from(c)).sum();
+    if counts.values().all(|&c| c == 0) || total_atoms > u64::from(MAX_ISOTOPE_ATOM_COUNT) {
         return IsotopePattern {
             formula,
             adduct: adduct_label,

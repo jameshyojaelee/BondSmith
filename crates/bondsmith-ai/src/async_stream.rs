@@ -7,13 +7,14 @@
 //! stalls indefinitely before sending response headers (TTFB stall) or stalls mid-stream.
 
 use std::future::{Future, poll_fn};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -339,10 +340,12 @@ async fn execute_cancellable_stream<F>(
 where
     F: FnMut(&str) -> Result<(), AiError>,
 {
+    let allow_loopback = is_loopback_url(&parsed_url);
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(timeout)
-        .redirect(Policy::none());
-    if is_loopback_url(&parsed_url) {
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(allow_loopback)));
+    if allow_loopback {
         client_builder = client_builder.no_proxy();
     }
     let client = client_builder
@@ -616,7 +619,7 @@ fn parse_and_validate_url(raw: &str) -> Result<reqwest::Url, AiError> {
 ///   and NAT64 IPv6 encodings).
 /// - Allows `https://` for any non-disallowed host and `http://` strictly for loopback hosts.
 /// - Never interpolates raw URLs (which may contain credentials or query secrets) into error messages.
-pub(crate) fn validate_http_endpoint_url(
+pub fn validate_http_endpoint_url(
     raw: &str,
     context_label: &str,
 ) -> Result<(reqwest::Url, bool), AiError> {
@@ -638,12 +641,12 @@ pub(crate) fn validate_http_endpoint_url(
             "{context_label} URL is missing a host"
         )));
     };
-    if is_disallowed_ssrf_ip(host) {
+    let is_loopback = is_loopback_url(&parsed);
+    if is_disallowed_ssrf_host(host, is_loopback) {
         return Err(AiError::Config(format!(
-            "refusing {context_label} URL targeting link-local or unspecified IP address"
+            "refusing {context_label} URL targeting private, link-local, metadata, or unspecified IP address"
         )));
     }
-    let is_loopback = is_loopback_url(&parsed);
     match parsed.scheme() {
         "https" => Ok((parsed, is_loopback)),
         "http" if is_loopback => Ok((parsed, true)),
@@ -662,8 +665,28 @@ fn parse_host_ip(host: &str) -> Option<IpAddr> {
     without_zone.parse::<IpAddr>().ok()
 }
 
-fn is_disallowed_ssrf_ipv4(v4: Ipv4Addr) -> bool {
-    v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+fn is_disallowed_ssrf_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
+    let o = v4.octets();
+    if v4.is_loopback() {
+        return !allow_loopback;
+    }
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64; // 100.64.0.0/10 (includes Alibaba metadata 100.100.100.200)
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19); // 198.18.0.0/15
+    let is_reserved_or_broadcast = o[0] >= 240 || v4.is_broadcast();
+    let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0; // 192.0.0.0/24
+    let is_documentation = (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113);
+    v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || o[0] == 0
+        || is_cgnat
+        || is_benchmark
+        || is_reserved_or_broadcast
+        || is_ietf_protocol
+        || is_documentation
 }
 
 fn embedded_ipv4_from_tail(segs: [u16; 8]) -> Ipv4Addr {
@@ -675,17 +698,27 @@ fn embedded_ipv4_from_tail(segs: [u16; 8]) -> Ipv4Addr {
     )
 }
 
-pub(crate) fn is_disallowed_ssrf_ip(host: &str) -> bool {
-    match parse_host_ip(host) {
-        Some(IpAddr::V4(v4)) => is_disallowed_ssrf_ipv4(v4),
-        Some(IpAddr::V6(v6)) => {
+pub(crate) fn is_disallowed_ssrf_ip_addr(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ssrf_ipv4(v4, allow_loopback),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
             let segs = v6.segments();
-            let is_unicast_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            if v6.is_unspecified() || is_unicast_link_local {
+            let is_unicast_link_local = (segs[0] & 0xffc0) == 0xfe80; // fe80::/10
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0; // fec0::/10
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00; // fc00::/7 (includes AWS IMDSv2 IPv6 fd00:ec2::254)
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unicast_link_local
+                || is_site_local
+                || is_ula
+            {
                 return true;
             }
-            if v6.to_ipv4_mapped().is_some_and(is_disallowed_ssrf_ipv4) {
-                return true;
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ssrf_ipv4(v4, allow_loopback);
             }
             // Deprecated IPv4-compatible IPv6 (`::0.0.0.0/96`), excluding loopback `::1`.
             let is_ipv4_compatible = v6 != Ipv6Addr::LOCALHOST && segs[..6] == [0, 0, 0, 0, 0, 0];
@@ -698,11 +731,102 @@ pub(crate) fn is_disallowed_ssrf_ip(host: &str) -> bool {
             // RFC 2765 IPv4-translated (`::ffff:0:0:0/96`).
             let is_ipv4_translated = segs[..6] == [0, 0, 0, 0, 0xffff, 0];
             if is_ipv4_compatible || is_nat64 || is_ipv4_translated {
-                return is_disallowed_ssrf_ipv4(embedded_ipv4_from_tail(segs));
+                return is_disallowed_ssrf_ipv4(embedded_ipv4_from_tail(segs), allow_loopback);
             }
             false
         }
+    }
+}
+
+pub(crate) fn is_disallowed_ssrf_host(host: &str, allow_loopback: bool) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower == "metadata.google.internal"
+        || lower == "metadata.goog"
+        || lower.ends_with(".metadata.google.internal")
+        || lower == "instance-data"
+    {
+        return true;
+    }
+    match parse_host_ip(host) {
+        Some(ip) => is_disallowed_ssrf_ip_addr(ip, allow_loopback),
         None => false,
+    }
+}
+
+fn is_explicit_loopback_hostname(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    match parse_host_ip(trimmed) {
+        Some(IpAddr::V4(v4)) => v4.is_loopback(),
+        Some(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
+/// DNS-pinning `reqwest::dns::Resolve` implementation that rejects DNS rebinding or
+/// hostname aliases resolving to RFC1918, CGNAT, cloud metadata (`169.254.169.254`,
+/// `fd00:ec2::254`, `100.100.100.200`), link-local, or unexpected loopback addresses.
+#[derive(Clone, Debug)]
+pub(crate) struct SsrfSafeDnsResolver {
+    allow_loopback: bool,
+}
+
+impl SsrfSafeDnsResolver {
+    pub(crate) const fn new(allow_loopback: bool) -> Self {
+        Self { allow_loopback }
+    }
+}
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let allow_loopback = self.allow_loopback && is_explicit_loopback_hostname(&host);
+        Box::pin(async move {
+            if is_disallowed_ssrf_host(&host, allow_loopback) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("SSRF guard blocked disallowed host `{host}`"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let host_for_lookup = host.clone();
+            let resolved: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
+                (host_for_lookup.as_str(), 0u16)
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect::<Vec<_>>())
+            })
+            .await
+            .map_err(|e| {
+                Box::new(std::io::Error::other(format!("DNS task join error: {e}")))
+                    as Box<dyn std::error::Error + Send + Sync>
+            })?
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+
+            let mut safe = Vec::with_capacity(resolved.len());
+            for addr in resolved {
+                if is_disallowed_ssrf_ip_addr(addr.ip(), allow_loopback) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "SSRF guard blocked resolved address {} for host `{host}`",
+                            addr.ip()
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe.push(addr);
+            }
+            if safe.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("DNS resolution returned no addresses for `{host}`"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(safe.into_iter());
+            Ok(iter)
+        })
     }
 }
 
@@ -835,12 +959,74 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn redact_secrets_in_text(text: &str, secrets: &[String]) -> String {
+pub(crate) fn redact_secrets_in_text(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_owned();
     for secret in secrets {
-        if out.contains(secret.as_str()) {
-            let masked = redact_secret(secret);
-            out = out.replace(secret.as_str(), &masked);
+        let trimmed = secret.trim();
+        if trimmed.len() < 4 {
+            continue;
+        }
+        let masked = redact_secret(trimmed);
+        if out.contains(trimmed) {
+            out = out.replace(trimmed, &masked);
+        }
+        // Also redact percent-encoded variants (e.g. `?key=sk%2D...`).
+        let pct_upper = percent_encode_secret(trimmed, true);
+        if pct_upper != trimmed && out.contains(&pct_upper) {
+            out = out.replace(&pct_upper, &masked);
+        }
+        let pct_lower = percent_encode_secret(trimmed, false);
+        if pct_lower != trimmed && pct_lower != pct_upper && out.contains(&pct_lower) {
+            out = out.replace(&pct_lower, &masked);
+        }
+    }
+    scrub_common_credential_patterns(&out)
+}
+
+fn percent_encode_secret(s: &str, uppercase: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if uppercase {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02x}");
+        }
+    }
+    out
+}
+
+/// Redacts common leaked API credential patterns (`Bearer <tok>`, `sk-...`, `AIza...`)
+/// even when the raw secret was not explicitly passed to the redactor (e.g. CLI stderr).
+pub(crate) fn scrub_common_credential_patterns(text: &str) -> String {
+    let mut out = text.to_owned();
+    for prefix in ["Bearer ", "bearer ", "sk-ant-", "sk-proj-", "sk-or-", "sk-", "AIza"] {
+        let mut cursor = 0usize;
+        while let Some(pos) = out[cursor..].find(prefix) {
+            let start = cursor + pos;
+            let tok_start = start + prefix.len();
+            let rest = &out[tok_start..];
+            let tok_len = rest
+                .bytes()
+                .take_while(|&b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                })
+                .count();
+            let min_len = if prefix.ends_with(' ') { 12 } else { 16 };
+            if tok_len >= min_len {
+                let replacement = if prefix.ends_with(' ') {
+                    format!("{prefix}<redacted>")
+                } else {
+                    "<redacted-key>".to_owned()
+                };
+                out.replace_range(start..tok_start + tok_len, &replacement);
+                cursor = start + replacement.len();
+            } else {
+                cursor = tok_start;
+            }
         }
     }
     out

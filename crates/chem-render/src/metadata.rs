@@ -16,6 +16,8 @@ pub const PNG_SCENE_ITXT_KEYWORD: &str = "BioForHumanityChemScene";
 pub const PDF_SCENE_MARKER: &str = "BioForHumanityChemScene:";
 /// Upper bound on a decompressed embedded `SceneGraph` JSON (real scenes are KB-sized).
 const MAX_SCENE_JSON_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound on an encoded Base64 payload before decoding into RAM.
+const MAX_SCENE_B64_BYTES: usize = 16 * 1024 * 1024;
 
 /// Serializes `scene` to canonical sorted JSON, compresses with Zstandard, and Base64-encodes it.
 pub fn encode_scene_zstd_b64(scene: &SceneGraph) -> Result<String, RenderError> {
@@ -24,10 +26,17 @@ pub fn encode_scene_zstd_b64(scene: &SceneGraph) -> Result<String, RenderError> 
     Ok(STANDARD.encode(compressed))
 }
 
-/// Decodes a Base64 + Zstandard `SceneGraph` payload produced by [`encode_scene_zstd_b64`].
+/// Decodes and validates a Base64 + Zstandard `SceneGraph` payload produced by
+/// [`encode_scene_zstd_b64`].
 pub fn decode_scene_zstd_b64(encoded: &str) -> Result<SceneGraph, RenderError> {
+    let trimmed = encoded.trim();
+    if trimmed.len() > MAX_SCENE_B64_BYTES {
+        return Err(RenderError::MetadataDecode(format!(
+            "embedded scene Base64 payload exceeds the {MAX_SCENE_B64_BYTES}-byte limit"
+        )));
+    }
     let compressed = STANDARD
-        .decode(encoded.trim())
+        .decode(trimmed)
         .map_err(|e| RenderError::MetadataDecode(format!("base64 decode failed: {e}")))?;
     let mut decoder = StreamingDecoder::new(compressed.as_slice())
         .map_err(|e| RenderError::MetadataDecode(format!("zstd header error: {e}")))?;
@@ -44,5 +53,8 @@ pub fn decode_scene_zstd_b64(encoded: &str) -> Result<SceneGraph, RenderError> {
         )));
     }
     let scene: SceneGraph = serde_json::from_slice(&json_bytes)?;
+    scene
+        .validate()
+        .map_err(|e| RenderError::MetadataDecode(format!("invalid embedded scene: {e}")))?;
     Ok(scene)
 }

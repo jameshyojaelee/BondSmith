@@ -872,6 +872,16 @@ fn parse_smiles_pure_rust(smiles: &str) -> Result<ParsedGraph, BridgeError> {
         return Err(BridgeError::InvalidInput("empty SMILES".into()));
     }
 
+    const MAX_PURE_RUST_SMILES_BYTES: usize = 8_192;
+    const MAX_BRANCH_DEPTH: usize = 128;
+
+    if smiles.len() > MAX_PURE_RUST_SMILES_BYTES {
+        return Err(BridgeError::InvalidInput(format!(
+            "SMILES length {} exceeds pure-Rust conformer limit {MAX_PURE_RUST_SMILES_BYTES}",
+            smiles.len()
+        )));
+    }
+
     let mut atoms: Vec<ParsedAtom> = Vec::new();
     let mut bonds: Vec<ParsedBond> = Vec::new();
     let mut smiles_slots: Vec<Vec<Option<usize>>> = Vec::new();
@@ -899,6 +909,11 @@ fn parse_smiles_pure_rust(smiles: &str) -> Result<ParsedGraph, BridgeError> {
                     return Err(BridgeError::InvalidInput(
                         "SMILES branch '(' without preceding atom".into(),
                     ));
+                }
+                if branch_stack.len() >= MAX_BRANCH_DEPTH {
+                    return Err(BridgeError::InvalidInput(format!(
+                        "SMILES branch nesting exceeds maximum depth {MAX_BRANCH_DEPTH}"
+                    )));
                 }
                 branch_stack.push(prev_atom);
                 i += 1;
@@ -970,6 +985,14 @@ fn parse_smiles_pure_rust(smiles: &str) -> Result<ParsedGraph, BridgeError> {
                     if open_atom == cur {
                         return Err(BridgeError::InvalidInput(
                             "self-loop ring closure in SMILES".into(),
+                        ));
+                    }
+                    if bonds
+                        .iter()
+                        .any(|b| (b.u == open_atom && b.v == cur) || (b.u == cur && b.v == open_atom))
+                    {
+                        return Err(BridgeError::InvalidInput(
+                            "duplicate parallel bond in SMILES ring closure".into(),
                         ));
                     }
                     let order = pending_order.or(open_order).unwrap_or_else(|| {
@@ -1475,9 +1498,19 @@ fn build_topology(graph: ParsedGraph) -> MolTopology {
                 _ => {}
             }
         }
-        hyb[i] = if n_triple > 0 || n_double >= 2 {
+        let z = graph.atoms[i].atomic_num;
+        let deg = adj[i].len();
+        // Hypervalent tetrahedral/pyramidal centers (sulfones/sulfonamides S(=O)2, sulfoxides S=O,
+        // phosphates/phosphonates P(=O), and 4-coordinate borates [B-]) adopt tetrahedral Sp3
+        // geometry rather than linear Sp or planar Sp2.
+        hyb[i] = if (z == 16 && deg >= 3)
+            || (z == 15 && deg >= 3)
+            || (z == 5 && deg >= 4)
+        {
+            Hybridization::Sp3
+        } else if n_triple > 0 || n_double >= 2 {
             Hybridization::Sp
-        } else if has_arom || n_double == 1 || graph.atoms[i].atomic_num == 5 {
+        } else if has_arom || n_double == 1 || z == 5 {
             Hybridization::Sp2
         } else {
             Hybridization::Sp3
@@ -2896,13 +2929,28 @@ pub fn generate_conformer_ensemble_pure_rust(
         if energy.is_finite() && coords.iter().all(|p| p.is_finite()) {
             if all_chirals_valid(&topo, &coords) {
                 candidates.push((energy, coords));
-            } else if c_idx == 0 {
+            } else if topo.chiral_centers.len() == 1 {
+                // Mirror-invert single-stereocenter candidate and re-minimize to recover the
+                // requested enantiomer instead of emitting the wrong stereoisomer.
+                let mut mirrored = coords.clone();
+                for p in &mut mirrored {
+                    p.2 = -p.2;
+                }
+                let mirrored_energy = minimize_geometry(&topo, &mut mirrored, 200);
+                if mirrored_energy.is_finite()
+                    && mirrored.iter().all(|p| p.is_finite())
+                    && all_chirals_valid(&topo, &mirrored)
+                {
+                    candidates.push((mirrored_energy, mirrored));
+                }
+            } else if topo.chiral_centers.is_empty() && c_idx == 0 {
                 fallback_c0 = Some((energy, coords));
             }
         }
     }
 
     if candidates.is_empty()
+        && topo.chiral_centers.is_empty()
         && let Some(c0) = fallback_c0
     {
         candidates.push(c0);
@@ -2910,8 +2958,16 @@ pub fn generate_conformer_ensemble_pure_rust(
 
     if candidates.is_empty() {
         return Err(BridgeError::Native {
-            code: StatusCode::Internal,
-            message: "pure-Rust conformer generator produced no finite conformers".into(),
+            code: if topo.chiral_centers.is_empty() {
+                StatusCode::Internal
+            } else {
+                StatusCode::Chemistry
+            },
+            message: if topo.chiral_centers.is_empty() {
+                "pure-Rust conformer generator produced no finite conformers".into()
+            } else {
+                "pure-Rust conformer generator could not satisfy requested stereochemistry".into()
+            },
         });
     }
 

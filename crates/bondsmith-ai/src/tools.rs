@@ -359,6 +359,72 @@ impl PrivacyTier {
             ))),
         }
     }
+
+    /// Returns `true` when raw host filesystem paths must be redacted in tool responses,
+    /// error diagnostics, and active-study snapshots.
+    #[must_use]
+    pub const fn redacts_paths(self) -> bool {
+        matches!(self, Self::SummaryOnly | Self::StrictOffline)
+    }
+}
+
+/// Returns `true` when strict offline mode is active via explicit [`PrivacyTier::StrictOffline`]
+/// or process environment (`OSI_PRIVACY_TIER=strict_offline` or `OSI_STRICT_OFFLINE=1|true|yes`).
+#[must_use]
+pub fn is_strict_offline(explicit: Option<PrivacyTier>) -> bool {
+    if explicit == Some(PrivacyTier::StrictOffline) {
+        return true;
+    }
+    if let Ok(tier) = std::env::var("OSI_PRIVACY_TIER")
+        && tier
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            == "strict_offline"
+    {
+        return true;
+    }
+    if let Ok(flag) = std::env::var("OSI_STRICT_OFFLINE") {
+        let lower = flag.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Refuses outbound cloud LLM API or cloud CLI execution whenever [`is_strict_offline`] is active.
+/// Permits only verified loopback Ollama (`127.0.0.1` / `::1` / `localhost`) in strict offline mode.
+pub fn enforce_privacy_egress(
+    provider: crate::config::ProviderKind,
+    endpoint_url: Option<&str>,
+    explicit_tier: Option<PrivacyTier>,
+) -> Result<(), AiError> {
+    if !is_strict_offline(explicit_tier) {
+        return Ok(());
+    }
+    match provider {
+        crate::config::ProviderKind::OllamaLocal => {
+            if let Some(url_str) = endpoint_url {
+                let parsed = reqwest::Url::parse(url_str.trim()).map_err(|_| {
+                    AiError::Config(
+                        "STRICT_OFFLINE_BLOCKED: invalid Ollama endpoint URL".to_owned(),
+                    )
+                })?;
+                if !crate::async_stream::is_loopback_url(&parsed) {
+                    return Err(AiError::Config(format!(
+                        "STRICT_OFFLINE_BLOCKED: non-loopback Ollama endpoint `{}` is blocked under PrivacyTier::StrictOffline",
+                        parsed.host_str().unwrap_or("<unknown>")
+                    )));
+                }
+            }
+            Ok(())
+        }
+        other => Err(AiError::Config(format!(
+            "STRICT_OFFLINE_BLOCKED: provider `{}` requires external network egress and is disabled under PrivacyTier::StrictOffline (use local loopback Ollama instead)",
+            other.display_name()
+        ))),
+    }
 }
 
 /// Resolves the workspace root directory with unified precedence across `bondsmith-mcp`,
@@ -500,7 +566,7 @@ fn format_path_for_traversal_error(
     raw_root: Option<&Path>,
     privacy_tier: PrivacyTier,
 ) -> String {
-    if privacy_tier != PrivacyTier::SummaryOnly {
+    if !privacy_tier.redacts_paths() {
         return path.display().to_string();
     }
     if let Some(cr) = canon_root
@@ -538,7 +604,7 @@ fn format_path_for_traversal_error(
 }
 
 fn format_workspace_root_label(root: &Path, privacy_tier: PrivacyTier) -> String {
-    if privacy_tier == PrivacyTier::SummaryOnly {
+    if privacy_tier.redacts_paths() {
         "<workspace_root>".to_owned()
     } else {
         root.display().to_string()
@@ -1042,7 +1108,7 @@ fn resolve_workspace_path(
 }
 
 pub(crate) fn redact_path_for_privacy(path: &Path, ctx: &ToolContext) -> String {
-    if ctx.privacy_tier != PrivacyTier::SummaryOnly {
+    if !ctx.privacy_tier.redacts_paths() {
         return path.display().to_string();
     }
     if let Some(ref root) = ctx.allowed_workspace_root {
@@ -1303,7 +1369,7 @@ fn sweep_absolute_local_paths(text: &str) -> String {
 /// (e.g. `SpectraIoError::Io` / `TooLarge` / `chem-io` messages), replacing workspace-rooted paths
 /// with workspace-relative paths and any other absolute paths with `<redacted>/<basename>`.
 fn redact_error_message_for_privacy(msg: &str, ctx: &ToolContext, extra_paths: &[&Path]) -> String {
-    if ctx.privacy_tier != PrivacyTier::SummaryOnly {
+    if !ctx.privacy_tier.redacts_paths() {
         return msg.to_owned();
     }
     let mut out = msg.to_owned();
@@ -1374,7 +1440,7 @@ fn redact_error_message_for_privacy(msg: &str, ctx: &ToolContext, extra_paths: &
 }
 
 fn redact_ai_error_for_privacy(err: AiError, ctx: &ToolContext, extra_paths: &[&Path]) -> AiError {
-    if ctx.privacy_tier != PrivacyTier::SummaryOnly {
+    if !ctx.privacy_tier.redacts_paths() {
         return err;
     }
     match err {
@@ -3450,17 +3516,11 @@ fn validate_closed_tool_args(
         }
     }
 
-    let payload = json!({
-        "code": "UNKNOWN_ARGUMENT",
-        "tool": tool_name,
-        "executed": false,
-        "unknown_arguments": unknown_arguments,
-        "did_you_mean": did_you_mean,
-    });
-    Err(AiError::InvalidArgs {
-        tool: tool_name.to_owned(),
-        message: payload.to_string(),
-    })
+    Err(build_unknown_argument_error(
+        tool_name,
+        unknown_arguments,
+        did_you_mean,
+    ))
 }
 
 fn build_unknown_argument_error(
@@ -3523,6 +3583,47 @@ fn collect_allowed_object_properties<'a>(
     }
 }
 
+fn json_schema_branch_matches_value_type(branch: &Value, value: &Value) -> bool {
+    let Some(br_obj) = branch.as_object() else {
+        return true;
+    };
+    let val_type = match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                "integer"
+            } else {
+                "number"
+            }
+        }
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let matches_type_name = |t: &str| t == val_type || (t == "number" && val_type == "integer");
+    match br_obj.get("type") {
+        Some(Value::String(t)) => matches_type_name(t),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .any(matches_type_name),
+        None => {
+            // Untyped branch with object/array keywords only matches the corresponding container.
+            if (br_obj.contains_key("properties") || br_obj.contains_key("additionalProperties"))
+                && !value.is_object()
+            {
+                return false;
+            }
+            if br_obj.contains_key("items") && !value.is_array() {
+                return false;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 fn validate_nested_additional_properties(
     tool_name: &str,
     path: &str,
@@ -3535,14 +3636,19 @@ fn validate_nested_additional_properties(
     match value {
         Value::Object(map) => {
             // If `anyOf` or `oneOf` has object alternatives and no top-level `properties`,
-            // accept if at least one branch validates cleanly.
+            // only consider branches whose declared JSON Schema `type` matches `Value::Object`
+            // (so `{ "type": "null" }` never short-circuits closed object validation!).
             for union_kw in ["oneOf", "anyOf"] {
                 if schema_obj.get("properties").is_none()
                     && let Some(branches) = schema_obj.get(union_kw).and_then(Value::as_array)
                     && !branches.is_empty()
                 {
+                    let matching_branches: Vec<&Value> = branches
+                        .iter()
+                        .filter(|br| json_schema_branch_matches_value_type(br, value))
+                        .collect();
                     let mut first_err: Option<AiError> = None;
-                    for br in branches {
+                    for br in matching_branches {
                         match validate_nested_additional_properties(tool_name, path, br, value) {
                             Ok(()) => return Ok(()),
                             Err(e) => {
@@ -4552,14 +4658,48 @@ fn exec_export_figure(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
                     Err(e) => return Err(AiError::Io(e)),
                 }
             }
-            let sidecar_payload = json!({
-                "schema": "osi.molecule/1",
-                "raw_sha256": raw_sha256,
-                "scene_json": scene,
-                "app_version": app_version,
-                "palette": "okabe-ito",
-            });
-            let sidecar_bytes = serde_json::to_vec_pretty(&sidecar_payload)?;
+            let mut sidecar =
+                chem_model::OsiMoleculeV1::new(raw_sha256.clone(), app_version, scene.clone());
+            let sidecar_style = args
+                .get("style_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| ctx.styles.get(s))
+                .or_else(|| ctx.styles.get(scene.style_id.as_str()));
+            if let Some(st) = sidecar_style {
+                sidecar.bond_length_pt = Some(st.geometry.fixed_bond_length_pt);
+                sidecar.style_id = Some(st.id.clone());
+            }
+            if let Some(smiles) = chem_model::naming::scene_to_smiles(&scene) {
+                sidecar.smiles = Some(smiles);
+            }
+            let comps = chem_model::stoich::extract_reaction_components(&scene);
+            if let Some(first) = comps.first() {
+                if !first.formula.is_empty() {
+                    sidecar.formula = Some(first.formula.clone());
+                }
+                if first.mw.is_finite() && first.mw > 0.0 {
+                    sidecar.molecular_weight = Some(first.mw);
+                }
+                if !first.name.is_empty() {
+                    sidecar.label = Some(first.name.clone());
+                }
+            }
+            if comps.len() >= 2 {
+                let table = chem_model::stoich::compute_stoichiometry(&comps, 1.0, None);
+                sidecar.stoichiometry_summary = Some(chem_model::OsiStoichiometrySummary {
+                    scale_mmol: table.scale_mmol,
+                    limiting_reagent: table
+                        .rows
+                        .iter()
+                        .find(|r| r.is_limiting)
+                        .map(|r| r.name.clone()),
+                    yield_pct: table.rows.iter().find_map(|r| r.yield_pct),
+                    component_count: table.rows.len(),
+                });
+            }
+            let sidecar_bytes = serde_json::to_vec_pretty(&sidecar)?;
             Some((resolved_sidecar, sidecar_display, sidecar_bytes))
         } else {
             None
@@ -12479,4 +12619,48 @@ fn exec_verify_structure_25_gates(args: Value) -> Result<ToolExecutionOutput, Ai
         mutated_scene: None,
         summary,
     })
+}
+
+
+#[cfg(test)]
+mod loop11_schema_tests {
+    use super::*;
+
+    #[test]
+    fn nullable_anyof_object_schema_rejects_unknown_keys() {
+        let schema = json!({
+            "anyOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "allowed": { "type": "string" }
+                    }
+                },
+                { "type": "null" }
+            ]
+        });
+        assert!(
+            validate_nested_additional_properties("test_tool", "$.opt", &schema, &Value::Null)
+                .is_ok()
+        );
+        assert!(
+            validate_nested_additional_properties(
+                "test_tool",
+                "$.opt",
+                &schema,
+                &json!({ "allowed": "ok" })
+            )
+            .is_ok()
+        );
+        let err = validate_nested_additional_properties(
+            "test_tool",
+            "$.opt",
+            &schema,
+            &json!({ "allowed": "ok", "sneaky": 1 }),
+        )
+        .expect_err("nullable object anyOf must NOT short-circuit on type:null");
+        assert!(err.to_string().contains("UNKNOWN_ARGUMENT"), "{err}");
+        assert!(err.to_string().contains("sneaky"), "{err}");
+    }
 }

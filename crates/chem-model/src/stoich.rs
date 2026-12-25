@@ -263,8 +263,14 @@ pub fn calculate_component_formula(scene: &SceneGraph, atom_ids: &[AtomId]) -> F
         }
 
         // 3. Check organic superatom abbreviations BEFORE periodic table for organic staples
-        //    such as "Ac" (acetyl, not actinium) and "Ts" (tosyl, not tennessine).
-        if is_priority_organic_superatom(elem_trimmed)
+        //    such as "Ac" (acetyl, not actinium), "Ts" (tosyl, not tennessine), and monovalent
+        //    "Pr" (propyl, not praseodymium). Multi-valent or charged `Pr` (e.g. `PrCl3`, `Pr3+`)
+        //    resolves to the lanthanide element Praseodymium.
+        let treat_as_priority_superatom = match elem_trimmed {
+            "Pr" => atom_bo == 2 && atom.formal_charge == 0,
+            other => is_priority_organic_superatom(other),
+        };
+        if treat_as_priority_superatom
             && accumulate_superatom_label(elem_trimmed, &mut acc)
         {
             continue;
@@ -1379,7 +1385,7 @@ fn arrow_priority(kind: ArrowKind) -> u8 {
 fn select_primary_reaction_arrow(arrows: &[SchemeArrow]) -> Option<&SchemeArrow> {
     arrows
         .iter()
-        .filter(|a| arrow_length_sq(a) > 1e-6)
+        .filter(|a| arrow_priority(a.kind) > 0 && arrow_length_sq(a) > 1e-6)
         .max_by(|a, b| {
             arrow_priority(a.kind)
                 .cmp(&arrow_priority(b.kind))
@@ -1635,26 +1641,46 @@ fn infer_aromatic_five_ring_nh_atoms(
     }
 
     // Enumerate unique 5-membered all-aromatic rings canonically (start atom is minimum ID).
+    // Bound aromatic degree (`<= 6`) and total loop budget to prevent O(V*d^4) clique DoS.
+    const MAX_AROMATIC_FIVE_RING_DEGREE: usize = 6;
+    const MAX_AROMATIC_FIVE_RING_STEPS: usize = 100_000;
     let mut cycles: BTreeSet<[AtomId; 5]> = BTreeSet::new();
+    let mut steps: usize = 0;
     let nodes: Vec<AtomId> = adj.keys().copied().collect();
-    for &v0 in &nodes {
+    'outer: for &v0 in &nodes {
         let Some(n0) = adj.get(&v0) else { continue };
+        if n0.len() > MAX_AROMATIC_FIVE_RING_DEGREE {
+            continue;
+        }
         for &v1 in n0 {
             if v1 <= v0 {
                 continue;
             }
             let Some(n1) = adj.get(&v1) else { continue };
+            if n1.len() > MAX_AROMATIC_FIVE_RING_DEGREE {
+                continue;
+            }
             for &v2 in n1 {
                 if v2 <= v0 || v2 == v1 {
                     continue;
                 }
                 let Some(n2) = adj.get(&v2) else { continue };
+                if n2.len() > MAX_AROMATIC_FIVE_RING_DEGREE {
+                    continue;
+                }
                 for &v3 in n2 {
                     if v3 <= v0 || v3 == v1 || v3 == v2 {
                         continue;
                     }
                     let Some(n3) = adj.get(&v3) else { continue };
+                    if n3.len() > MAX_AROMATIC_FIVE_RING_DEGREE {
+                        continue;
+                    }
                     for &v4 in n3 {
+                        steps += 1;
+                        if steps > MAX_AROMATIC_FIVE_RING_STEPS {
+                            break 'outer;
+                        }
                         if v4 <= v0 || v4 == v1 || v4 == v2 || v4 == v3 || v4 <= v1 {
                             continue;
                         }
@@ -2250,6 +2276,7 @@ const ELEMENTS: &[ElementData] = &[
     ElementData { symbol: "Zr", average_weight: 91.224, monoisotopic_mass: 89.904_697_7 },
     ElementData { symbol: "Nb", average_weight: 92.906, monoisotopic_mass: 92.906_373_0 },
     ElementData { symbol: "Mo", average_weight: 95.95, monoisotopic_mass: 97.905_404_82 },
+    ElementData { symbol: "Tc", average_weight: 98.0, monoisotopic_mass: 97.907_212_4 },
     ElementData { symbol: "Ru", average_weight: 101.07, monoisotopic_mass: 101.904_344_1 },
     ElementData { symbol: "Rh", average_weight: 102.91, monoisotopic_mass: 102.905_498_0 },
     ElementData { symbol: "Pd", average_weight: 106.42, monoisotopic_mass: 105.903_480_4 },
@@ -2265,10 +2292,19 @@ const ELEMENTS: &[ElementData] = &[
     ElementData { symbol: "Ba", average_weight: 137.33, monoisotopic_mass: 137.905_247_0 },
     ElementData { symbol: "La", average_weight: 138.91, monoisotopic_mass: 138.906_356_3 },
     ElementData { symbol: "Ce", average_weight: 140.12, monoisotopic_mass: 139.905_443_1 },
+    ElementData { symbol: "Pr", average_weight: 140.91, monoisotopic_mass: 140.907_657_6 },
+    ElementData { symbol: "Nd", average_weight: 144.24, monoisotopic_mass: 141.907_729_0 },
+    ElementData { symbol: "Pm", average_weight: 145.0, monoisotopic_mass: 144.912_755_9 },
     ElementData { symbol: "Sm", average_weight: 150.36, monoisotopic_mass: 151.919_739_7 },
     ElementData { symbol: "Eu", average_weight: 151.96, monoisotopic_mass: 152.921_238_0 },
     ElementData { symbol: "Gd", average_weight: 157.25, monoisotopic_mass: 157.924_112_3 },
+    ElementData { symbol: "Tb", average_weight: 158.93, monoisotopic_mass: 158.925_354_7 },
+    ElementData { symbol: "Dy", average_weight: 162.50, monoisotopic_mass: 163.929_181_9 },
+    ElementData { symbol: "Ho", average_weight: 164.93, monoisotopic_mass: 164.930_328_8 },
+    ElementData { symbol: "Er", average_weight: 167.26, monoisotopic_mass: 165.930_299_5 },
+    ElementData { symbol: "Tm", average_weight: 168.93, monoisotopic_mass: 168.934_217_9 },
     ElementData { symbol: "Yb", average_weight: 173.05, monoisotopic_mass: 173.938_866_4 },
+    ElementData { symbol: "Lu", average_weight: 174.97, monoisotopic_mass: 174.940_775_2 },
     ElementData { symbol: "Hf", average_weight: 178.49, monoisotopic_mass: 179.946_557_0 },
     ElementData { symbol: "Ta", average_weight: 180.95, monoisotopic_mass: 180.947_995_8 },
     ElementData { symbol: "W", average_weight: 183.84, monoisotopic_mass: 183.950_930_92 },
@@ -2281,8 +2317,41 @@ const ELEMENTS: &[ElementData] = &[
     ElementData { symbol: "Tl", average_weight: 204.38, monoisotopic_mass: 204.974_427_8 },
     ElementData { symbol: "Pb", average_weight: 207.2, monoisotopic_mass: 207.976_652_5 },
     ElementData { symbol: "Bi", average_weight: 208.98, monoisotopic_mass: 208.980_399_1 },
+    ElementData { symbol: "Po", average_weight: 209.0, monoisotopic_mass: 208.982_430_8 },
     ElementData { symbol: "At", average_weight: 210.0, monoisotopic_mass: 209.987_147_9 },
+    ElementData { symbol: "Rn", average_weight: 222.0, monoisotopic_mass: 222.017_578_2 },
+    ElementData { symbol: "Fr", average_weight: 223.0, monoisotopic_mass: 223.019_736_0 },
+    ElementData { symbol: "Ra", average_weight: 226.0, monoisotopic_mass: 226.025_410_3 },
+    ElementData { symbol: "Ac", average_weight: 227.0, monoisotopic_mass: 227.027_752_3 },
+    ElementData { symbol: "Th", average_weight: 232.04, monoisotopic_mass: 232.038_055_8 },
+    ElementData { symbol: "Pa", average_weight: 231.04, monoisotopic_mass: 231.035_884_2 },
     ElementData { symbol: "U", average_weight: 238.03, monoisotopic_mass: 238.050_786_9 },
+    ElementData { symbol: "Np", average_weight: 237.0, monoisotopic_mass: 237.048_173_6 },
+    ElementData { symbol: "Pu", average_weight: 244.0, monoisotopic_mass: 244.064_205_3 },
+    ElementData { symbol: "Am", average_weight: 243.0, monoisotopic_mass: 243.061_381_3 },
+    ElementData { symbol: "Cm", average_weight: 247.0, monoisotopic_mass: 247.070_354_1 },
+    ElementData { symbol: "Bk", average_weight: 247.0, monoisotopic_mass: 247.070_307_3 },
+    ElementData { symbol: "Cf", average_weight: 251.0, monoisotopic_mass: 251.079_588_6 },
+    ElementData { symbol: "Es", average_weight: 252.0, monoisotopic_mass: 252.082_980_0 },
+    ElementData { symbol: "Fm", average_weight: 257.0, monoisotopic_mass: 257.095_106_1 },
+    ElementData { symbol: "Md", average_weight: 258.0, monoisotopic_mass: 258.098_431_5 },
+    ElementData { symbol: "No", average_weight: 259.0, monoisotopic_mass: 259.101_000_0 },
+    ElementData { symbol: "Lr", average_weight: 266.0, monoisotopic_mass: 266.119_830_0 },
+    ElementData { symbol: "Rf", average_weight: 267.0, monoisotopic_mass: 267.121_790_0 },
+    ElementData { symbol: "Db", average_weight: 268.0, monoisotopic_mass: 268.125_670_0 },
+    ElementData { symbol: "Sg", average_weight: 269.0, monoisotopic_mass: 269.128_630_0 },
+    ElementData { symbol: "Bh", average_weight: 270.0, monoisotopic_mass: 270.133_360_0 },
+    ElementData { symbol: "Hs", average_weight: 277.0, monoisotopic_mass: 277.151_900_0 },
+    ElementData { symbol: "Mt", average_weight: 278.0, monoisotopic_mass: 278.156_310_0 },
+    ElementData { symbol: "Ds", average_weight: 281.0, monoisotopic_mass: 281.164_510_0 },
+    ElementData { symbol: "Rg", average_weight: 282.0, monoisotopic_mass: 282.169_120_0 },
+    ElementData { symbol: "Cn", average_weight: 285.0, monoisotopic_mass: 285.177_120_0 },
+    ElementData { symbol: "Nh", average_weight: 286.0, monoisotopic_mass: 286.182_210_0 },
+    ElementData { symbol: "Fl", average_weight: 289.0, monoisotopic_mass: 289.190_420_0 },
+    ElementData { symbol: "Mc", average_weight: 290.0, monoisotopic_mass: 290.195_980_0 },
+    ElementData { symbol: "Lv", average_weight: 293.0, monoisotopic_mass: 293.204_490_0 },
+    ElementData { symbol: "Ts", average_weight: 294.0, monoisotopic_mass: 294.210_460_0 },
+    ElementData { symbol: "Og", average_weight: 294.0, monoisotopic_mass: 294.213_920_0 },
 ];
 
 fn lookup_element_data(symbol: &str) -> Option<ElementData> {
@@ -2381,6 +2450,18 @@ fn escape_md_cell(s: &str) -> String {
         }
     }
     out
+}
+
+/// Neutralizes spreadsheet formula injection (CWE-1236) in text cells by prefixing a
+/// leading single quote `'` whenever the cell (ignoring leading ASCII spaces) begins with
+/// `=`, `+`, `-`, `@`, `\t`, or `\r`.
+fn neutralize_spreadsheet_formula(s: &str) -> std::borrow::Cow<'_, str> {
+    let first = s.trim_start_matches(' ').chars().next();
+    if matches!(first, Some('=' | '+' | '-' | '@' | '\t' | '\r')) {
+        std::borrow::Cow::Owned(format!("'{s}"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 fn escape_csv_field(s: &str) -> String {
@@ -2491,10 +2572,10 @@ fn format_delimited(rows: &[StoichRowResult], sep: char, is_csv: bool) -> String
 
     for r in rows {
         let fields = [
-            r.name.clone(),
-            r.role.as_str().to_owned(),
+            neutralize_spreadsheet_formula(&r.name).into_owned(),
+            neutralize_spreadsheet_formula(r.role.as_str()).into_owned(),
             if r.is_limiting { "yes" } else { "no" }.to_owned(),
-            r.formula.clone(),
+            neutralize_spreadsheet_formula(&r.formula).into_owned(),
             format!("{:.2}", r.mw),
             format!("{:.2}", r.equivalents),
             format!("{:.3}", r.mmol),
@@ -2513,7 +2594,10 @@ fn format_delimited(rows: &[StoichRowResult], sep: char, is_csv: bool) -> String
             if is_csv {
                 out.push_str(&escape_csv_field(f));
             } else {
-                out.push_str(&sanitize_tsv_field(f));
+                // Re-neutralize after tab/CR replacement in case a leading `\t`/`\r` was
+                // stripped before `=`, `+`, `-`, `@`.
+                let cleaned = sanitize_tsv_field(f);
+                out.push_str(&neutralize_spreadsheet_formula(&cleaned));
             }
         }
         out.push('\n');

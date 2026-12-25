@@ -86,11 +86,42 @@ pub fn is_experiment_dir(p: &Path) -> bool {
     has_file_ci(p, "acqus") && (has_file_ci(p, "fid") || has_processed_1r(p))
 }
 
-/// `NUC1` from `acqus` (`<1H>` -> `1H`), without reading the FID.
+fn open_regular_file_nofollow(path: &Path) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
+    Ok(file)
+}
+
+/// `NUC1` from `acqus` (`<1H>` -> `1H`), without reading the FID (bounded, nofollow).
 #[must_use]
 pub fn read_nucleus(exp: &Path) -> String {
+    const MAX_ACQUS_PROBE_BYTES: u64 = 1024 * 1024;
     find_child_ci(exp, "acqus")
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| open_regular_file_nofollow(&p).ok())
+        .and_then(|file| {
+            let mut buf = Vec::new();
+            file.take(MAX_ACQUS_PROBE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.len() as u64 > MAX_ACQUS_PROBE_BYTES {
+                return None;
+            }
+            String::from_utf8(buf).ok()
+        })
         .and_then(|t| {
             t.lines()
                 .find(|l| l.starts_with("##$NUC1="))
@@ -212,8 +243,7 @@ fn discover(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 /// an entry-count limit (4,096), and streaming byte-counted decompression capped at 1 GiB.
 /// Cleans up the destination temp directory automatically on any error.
 pub fn extract_zip(zip_path: &Path) -> Result<PathBuf, String> {
-    let file =
-        fs::File::open(zip_path).map_err(|e| format!("cannot open {}: {e}", zip_path.display()))?;
+    let file = open_regular_file_nofollow(zip_path)?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("not a readable .zip archive: {e}"))?;
     if archive.len() > MAX_ZIP_ENTRIES {

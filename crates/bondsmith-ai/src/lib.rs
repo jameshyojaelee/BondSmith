@@ -54,7 +54,8 @@ pub use scheme_builder::{
 pub use tools::{
     ChemRenderExporter, ExportFormat, ExportedFigure, FigureExporter, MAX_INLINE_SVG_BYTES,
     PrivacyTier, ToolAnnotations, ToolContext, ToolEngine, ToolExecutionOutput, ToolSpec,
-    default_osi_vault_root, fetch_live_nmr, fetch_live_scene, fetch_live_selection,
-    fetch_live_study, format_atom_topology_table, format_structure_warnings_summary,
-    load_embedded_canonical_styles, parse_live_study_warnings, validate_path_within_workspace,
+    default_osi_vault_root, enforce_privacy_egress, fetch_live_nmr, fetch_live_scene,
+    fetch_live_selection, fetch_live_study, format_atom_topology_table,
+    format_structure_warnings_summary, is_strict_offline, load_embedded_canonical_styles,
+    parse_live_study_warnings, validate_path_within_workspace,
 };

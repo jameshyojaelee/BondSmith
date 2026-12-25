@@ -17,6 +17,52 @@ pub const EXPECTED_ABI_VERSION: u32 = 1;
 /// Environment variable that overrides library discovery (file or directory).
 pub const LIB_ENV_VAR: &str = "BONDSMITH_RDKIT_LIB";
 
+/// Upper bound on raw coordinate buffer bytes returned by `chem_bridge_smiles_coords_f32`
+/// (`20_000` atoms × 2 `f32` coords × 4 bytes = 160 KiB).
+const MAX_COORDS_BYTES: usize = 20_000 * 8;
+
+/// Decodes an interleaved little-endian `[f32; 2]` buffer returned by `chem_bridge_smiles_coords_f32`,
+/// rejecting oversized buffers, trailing non-multiple-of-8 bytes, and non-finite coordinates.
+#[cfg(any(
+    not(any(target_os = "ios", target_arch = "wasm32")),
+    bondsmith_ios_static_rdkit
+))]
+fn decode_smiles_coords_bytes(bytes: &[u8]) -> Result<Vec<[f32; 2]>, crate::error::BridgeError> {
+    use crate::error::{BridgeError, StatusCode};
+
+    if bytes.len() > MAX_COORDS_BYTES {
+        return Err(BridgeError::Native {
+            code: StatusCode::Internal,
+            message: format!(
+                "coordinate buffer length {} exceeds limit {MAX_COORDS_BYTES}",
+                bytes.len()
+            ),
+        });
+    }
+    if bytes.len() % 8 != 0 {
+        return Err(BridgeError::Native {
+            code: StatusCode::Internal,
+            message: format!(
+                "coordinate buffer length {} is not a multiple of 8 bytes",
+                bytes.len()
+            ),
+        });
+    }
+    let mut coords = Vec::with_capacity(bytes.len() / 8);
+    for chunk in bytes.chunks_exact(8) {
+        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if !x.is_finite() || !y.is_finite() {
+            return Err(BridgeError::Native {
+                code: StatusCode::Internal,
+                message: "libchem_rdkit returned non-finite 2D coordinates".to_owned(),
+            });
+        }
+        coords.push([x, y]);
+    }
+    Ok(coords)
+}
+
 /// Normalizes a Rust `u32` seed into a strictly positive `c_int` for RDKit ETKDGv3.
 ///
 /// RDKit treats negative seeds as unseeded and computes per-conformer seeds as
@@ -168,11 +214,140 @@ mod desktop {
         unsafe { lib.get::<T>(cname.as_bytes()) }.ok().map(|s| *s)
     }
 
+    /// Validates a shared library path before invoking `dlopen` (`Library::new`).
+    ///
+    /// Rejects relative paths, symlinks, non-regular files, files/parents not owned by the
+    /// current effective UID or root, group/world-writable library files, and world-writable
+    /// parent directories (such as `/tmp`).
+    pub(crate) fn validate_library_path(path: &Path) -> Result<PathBuf, BridgeError> {
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to load shared library from non-absolute path `{}`",
+                path.display()
+            )));
+        }
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Still reject a world-writable existing parent directory before returning.
+                #[cfg(unix)]
+                if let Some(parent) = path.parent()
+                    && let Ok(pmeta) = std::fs::symlink_metadata(parent)
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if (pmeta.mode() & 0o002) != 0 {
+                        return Err(BridgeError::InvalidInput(format!(
+                            "refusing to load shared library from world-writable directory `{}`",
+                            parent.display()
+                        )));
+                    }
+                }
+                return Ok(path.to_path_buf());
+            }
+            Err(e) => {
+                return Err(BridgeError::InvalidInput(format!(
+                    "cannot inspect shared library `{}`: {e}",
+                    path.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to load symlinked shared library `{}`",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to load non-regular shared library `{}`",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        check_unix_library_ownership_and_mode(path, &meta)?;
+
+        let canonical = std::fs::canonicalize(path).map_err(|e| {
+            BridgeError::InvalidInput(format!(
+                "cannot canonicalize shared library `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        let canon_meta = std::fs::symlink_metadata(&canonical).map_err(|e| {
+            BridgeError::InvalidInput(format!(
+                "cannot inspect canonical shared library `{}`: {e}",
+                canonical.display()
+            ))
+        })?;
+        if canon_meta.file_type().is_symlink() || !canon_meta.file_type().is_file() {
+            return Err(BridgeError::InvalidInput(format!(
+                "canonical shared library `{}` is not a regular file",
+                canonical.display()
+            )));
+        }
+        #[cfg(unix)]
+        check_unix_library_ownership_and_mode(&canonical, &canon_meta)?;
+        Ok(canonical)
+    }
+
+    #[cfg(unix)]
+    fn check_unix_library_ownership_and_mode(
+        path: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Result<(), BridgeError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let uid = meta.uid();
+        if uid != euid && uid != 0 {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to load shared library `{}` owned by untrusted uid {uid}",
+                path.display()
+            )));
+        }
+        let mode = meta.mode();
+        if (mode & 0o022) != 0 {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to load group/world-writable shared library `{}` (mode {:04o})",
+                path.display(),
+                mode & 0o7777
+            )));
+        }
+        if let Some(parent) = path.parent() {
+            let pmeta = std::fs::metadata(parent).map_err(|e| {
+                BridgeError::InvalidInput(format!(
+                    "cannot inspect parent directory of `{}`: {e}",
+                    path.display()
+                ))
+            })?;
+            let puid = pmeta.uid();
+            if puid != euid && puid != 0 {
+                return Err(BridgeError::InvalidInput(format!(
+                    "refusing to load shared library `{}` from directory owned by untrusted uid {puid}",
+                    path.display()
+                )));
+            }
+            let pmode = pmeta.mode();
+            if (pmode & 0o002) != 0 {
+                return Err(BridgeError::InvalidInput(format!(
+                    "refusing to load shared library `{}` from world-writable directory `{}` (mode {:04o})",
+                    path.display(),
+                    parent.display(),
+                    pmode & 0o7777
+                )));
+            }
+        }
+        Ok(())
+    }
+
     impl RdkitBridge {
         /// Searches [`candidate_paths`] and loads the first library that exists.
         pub fn discover() -> Result<Self, BridgeError> {
             let candidates = candidate_paths();
-            match candidates.iter().find(|p| p.is_file()) {
+            match candidates
+                .iter()
+                .find(|p| std::fs::symlink_metadata(p).is_ok())
+            {
                 Some(p) => Self::load(p),
                 None => Err(BridgeError::LibraryNotFound {
                     searched: candidates,
@@ -182,7 +357,7 @@ mod desktop {
 
         /// Loads the library at `path` and verifies its ABI revision.
         pub fn load(path: impl AsRef<Path>) -> Result<Self, BridgeError> {
-            let path = path.as_ref().to_path_buf();
+            let path = validate_library_path(path.as_ref())?;
             // SAFETY: loading runs the library's static initialisers. libchem_rdkit's are
             // RDKit's own (periodic table, loggers) and have no preconditions.
             let lib = unsafe { Library::new(&path) }.map_err(|source| BridgeError::Load {
@@ -201,8 +376,15 @@ mod desktop {
             }
             // SAFETY: `VersionFn` matches `chem_bridge_rdkit_version` in chem_bridge.h.
             let version: VersionFn = unsafe { sym(&lib, &path, "chem_bridge_rdkit_version") }?;
-            // SAFETY: returns a static NUL-terminated string owned by the library.
-            let rdkit_version = unsafe { CStr::from_ptr(version()) }
+            // SAFETY: returns a static NUL-terminated string owned by the library (or NULL on broken libs).
+            let version_ptr = unsafe { version() };
+            if version_ptr.is_null() {
+                return Err(BridgeError::Native {
+                    code: StatusCode::Internal,
+                    message: "chem_bridge_rdkit_version returned NULL".to_owned(),
+                });
+            }
+            let rdkit_version = unsafe { CStr::from_ptr(version_ptr) }
                 .to_string_lossy()
                 .into_owned();
             // SAFETY: each symbol type alias matches the exact C ABI declaration in chem_bridge.h
@@ -350,27 +532,17 @@ mod desktop {
                 });
             }
             let coords = if buf.is_null() || len == 0 {
-                Vec::new()
+                Ok(Vec::new())
             } else {
                 // SAFETY: the library guarantees `len` readable bytes at `buf`.
                 let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
-                bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| {
-                        [
-                            f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
-                            f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
-                        ]
-                    })
-                    .collect()
+                super::decode_smiles_coords_bytes(bytes)
             };
             if !buf.is_null() {
                 // SAFETY: library-allocated buffer, freed once by the library.
                 unsafe { (self.free_buffer)(buf) };
             }
-            Ok(coords)
+            coords
         }
 
         /// SMILES -> RDKit ETKDGv3 multi-conformer ensemble + MMFF94s/UFF optimization as JSON.
@@ -522,8 +694,15 @@ mod ios {
                         found: abi_version,
                     });
                 }
-                // SAFETY: returns a static NUL-terminated string owned by the library.
-                let rdkit_version = unsafe { CStr::from_ptr(chem_bridge_rdkit_version()) }
+                // SAFETY: returns a static NUL-terminated string owned by the library (or NULL on broken libs).
+                let version_ptr = unsafe { chem_bridge_rdkit_version() };
+                if version_ptr.is_null() {
+                    return Err(BridgeError::Native {
+                        code: StatusCode::Internal,
+                        message: "chem_bridge_rdkit_version returned NULL".to_owned(),
+                    });
+                }
+                let rdkit_version = unsafe { CStr::from_ptr(version_ptr) }
                     .to_string_lossy()
                     .into_owned();
                 let resolved_path = if path.as_ref().as_os_str().is_empty() {
@@ -746,27 +925,17 @@ mod ios {
                     });
                 }
                 let coords = if buf.is_null() || len == 0 {
-                    Vec::new()
+                    Ok(Vec::new())
                 } else {
                     // SAFETY: the library guarantees `len` readable bytes at `buf`.
                     let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
-                    bytes
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|c| {
-                            [
-                                f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
-                                f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
-                            ]
-                        })
-                        .collect()
+                    super::decode_smiles_coords_bytes(bytes)
                 };
                 if !buf.is_null() {
                     // SAFETY: library-allocated buffer, freed once by the library.
                     unsafe { chem_bridge_free_buffer(buf) };
                 }
-                Ok(coords)
+                coords
             }
             #[cfg(not(bondsmith_ios_static_rdkit))]
             {
@@ -786,3 +955,92 @@ pub use ios::{RdkitBridge, candidate_paths, library_file_name};
 // `RdkitBridge` is Send + Sync automatically (Library/static symbols, fn pointers, owned strings).
 // That is sound because chem_bridge.h documents every entry point as safe to call concurrently
 // (CoordGen, InChI, CIP labeling, and 3D conformer embedding/dedup are serialized inside the library).
+
+#[cfg(all(test, not(any(target_os = "ios", target_arch = "wasm32"))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dlopen_rejects_relative_symlink_and_world_writable_paths() {
+        // 1. Relative path must be rejected before dlopen.
+        let rel_err = RdkitBridge::load("libchem_rdkit.dylib").unwrap_err();
+        assert!(matches!(rel_err, crate::error::BridgeError::InvalidInput(_)), "{rel_err:?}");
+
+        let base = std::env::temp_dir().join(format!(
+            "bondsmith-ffi-sec-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            // 2. Symlink must be rejected before dlopen.
+            let real_file = base.join("real_dummy.dylib");
+            let link_file = base.join("link_dummy.dylib");
+            std::fs::write(&real_file, b"not-a-dylib").unwrap();
+            std::fs::set_permissions(&real_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            symlink(&real_file, &link_file).unwrap();
+            let sym_err = RdkitBridge::load(&link_file).unwrap_err();
+            assert!(
+                matches!(sym_err, crate::error::BridgeError::InvalidInput(ref m) if m.contains("symlink")),
+                "expected symlink rejection, got {sym_err:?}"
+            );
+
+            // 3. World-writable file must be rejected before dlopen.
+            let ww_file = base.join("world_writable.dylib");
+            std::fs::write(&ww_file, b"not-a-dylib").unwrap();
+            std::fs::set_permissions(&ww_file, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let ww_err = RdkitBridge::load(&ww_file).unwrap_err();
+            assert!(
+                matches!(ww_err, crate::error::BridgeError::InvalidInput(ref m) if m.contains("writable")),
+                "expected writable rejection, got {ww_err:?}"
+            );
+
+            // 4. File inside a world-writable parent directory must be rejected before dlopen.
+            let ww_dir = base.join("public_dir");
+            std::fs::create_dir_all(&ww_dir).unwrap();
+            std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let in_ww = ww_dir.join("clean_file.dylib");
+            std::fs::write(&in_ww, b"not-a-dylib").unwrap();
+            std::fs::set_permissions(&in_ww, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let dir_err = RdkitBridge::load(&in_ww).unwrap_err();
+            assert!(
+                matches!(dir_err, crate::error::BridgeError::InvalidInput(ref m) if m.contains("world-writable directory")),
+                "expected world-writable parent dir rejection, got {dir_err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decode_smiles_coords_rejects_trailing_oversized_and_non_finite() {
+        // Valid 2-atom buffer
+        let mut ok_buf = Vec::new();
+        for f in [1.0_f32, -2.5_f32, 3.25_f32, 0.0_f32] {
+            ok_buf.extend_from_slice(&f.to_le_bytes());
+        }
+        let coords = decode_smiles_coords_bytes(&ok_buf).unwrap();
+        assert_eq!(coords, vec![[1.0, -2.5], [3.25, 0.0]]);
+
+        // Trailing bytes (not multiple of 8)
+        let err = decode_smiles_coords_bytes(&[0u8; 10]).unwrap_err();
+        assert!(matches!(err, crate::error::BridgeError::Native { .. }), "{err:?}");
+
+        // Non-finite coordinate (NaN)
+        let mut nan_buf = Vec::new();
+        nan_buf.extend_from_slice(&f32::NAN.to_le_bytes());
+        nan_buf.extend_from_slice(&0.0_f32.to_le_bytes());
+        let err = decode_smiles_coords_bytes(&nan_buf).unwrap_err();
+        assert!(matches!(err, crate::error::BridgeError::Native { .. }), "{err:?}");
+
+        // Oversized buffer
+        let huge = vec![0u8; MAX_COORDS_BYTES + 8];
+        let err = decode_smiles_coords_bytes(&huge).unwrap_err();
+        assert!(matches!(err, crate::error::BridgeError::Native { .. }), "{err:?}");
+    }
+}

@@ -192,10 +192,20 @@ pub fn extract_scene_from_svg(svg: &str) -> Result<Option<SceneGraph>, RenderErr
         ));
     };
     let payload = svg[payload_start..payload_start + rel_end].trim();
+    const MAX_SVG_SCENE_METADATA_BYTES: usize = 32 * 1024 * 1024;
+    if payload.len() > MAX_SVG_SCENE_METADATA_BYTES {
+        return Err(RenderError::MetadataDecode(format!(
+            "embedded SVG scene metadata exceeds {MAX_SVG_SCENE_METADATA_BYTES}-byte limit"
+        )));
+    }
     if payload.starts_with('{') || payload.starts_with("&#") {
         let json = unescape_xml_text(payload);
         if json.trim_start().starts_with('{') {
-            return Ok(Some(serde_json::from_str(&json)?));
+            let scene: SceneGraph = serde_json::from_str(&json)?;
+            scene.validate().map_err(|e| {
+                RenderError::MetadataDecode(format!("invalid embedded SVG scene: {e}"))
+            })?;
+            return Ok(Some(scene));
         }
     }
     // Legacy compact form (`zstd` + Base64), accepted for files written by earlier builds.
@@ -259,7 +269,7 @@ fn write_semantic_group(
     if group.is_empty() {
         return;
     }
-    let gid = escape_xml(&group.id);
+    let gid = sanitize_svg_id(&group.id);
     let _ = writeln!(svg, "  <g id=\"{gid}\">");
 
     // 1. Backdrop fills & strokes: emit polygon/line backdrops (`RingFill`) BEFORE
@@ -631,34 +641,57 @@ fn escape_xml_text(input: &str) -> String {
     out
 }
 
+/// Normalizes a semantic `<g id="...">` attribute to `[A-Za-z0-9_.-]` so every group ID
+/// survives `osi-core::svg_firewall::sanitize_svg` intact.
+fn sanitize_svg_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().max(1));
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("group");
+    }
+    out
+}
+
 fn unescape_xml_text(input: &str) -> String {
     if !input.contains('&') {
         return input.to_owned();
     }
+    // Bound entity lookahead to 12 bytes (all valid XML named/numeric entities are <= 10 bytes)
+    // so worst-case complexity on adversarial `&&&&...&` input is strictly O(N).
+    const MAX_XML_ENTITY_LEN: usize = 12;
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(rel_semi) = input[i + 1..].find(';')
-        {
-            let ent = &input[i + 1..i + 1 + rel_semi];
-            let decoded = match ent {
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "amp" => Some('&'),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+        if bytes[i] == b'&' {
+            let scan_end = (i + 1 + MAX_XML_ENTITY_LEN).min(bytes.len());
+            if let Some(rel_semi) = bytes[i + 1..scan_end].iter().position(|&b| b == b';') {
+                let ent = &input[i + 1..i + 1 + rel_semi];
+                let decoded = match ent {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "amp" => Some('&'),
+                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                        u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                    }
+                    _ if ent.starts_with('#') => {
+                        ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += rel_semi + 2;
+                    continue;
                 }
-                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                i += rel_semi + 2;
-                continue;
             }
         }
         let ch = input[i..].chars().next().expect("valid utf-8");

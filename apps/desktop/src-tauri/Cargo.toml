@@ -28,6 +28,9 @@ tauri-build = { version = "2", features = [] }
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1.2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dependencies]
 bondsmith-ai = { path = "../../../crates/bondsmith-ai" }
 chem-clipboard = { path = "../../../crates/chem-clipboard" }

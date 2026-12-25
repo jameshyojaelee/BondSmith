@@ -403,8 +403,12 @@ fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, S
 }
 
 /// Blocking: queries GitHub `releases/latest` (4 s timeout, 1 MiB response cap). Never returns an error.
+/// Short-circuits immediately with zero outbound network calls when `StrictOffline` is active.
 #[must_use]
 pub fn check_update_blocking() -> UpdateInfo {
+    if bondsmith_ai::is_strict_offline(None) {
+        return offline_info(CURRENT_VERSION);
+    }
     let Ok(client) = http_client(Some(CHECK_TIMEOUT)) else {
         return offline_info(CURRENT_VERSION);
     };
@@ -463,19 +467,39 @@ fn private_updates_dir() -> Result<PathBuf, String> {
         None => std::env::temp_dir().join(format!("bondsmith-updates-{}", Uuid::new_v4())),
     };
 
-    if dir.exists() {
-        refuse_symlink(&dir, "private updates directory")?;
-    } else {
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
+    // Always inspect via `symlink_metadata` (never `dir.exists()`, which returns `false`
+    // for dangling symlinks on POSIX).
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing unsafe private updates directory `{}`",
+                    dir.display()
+                ));
+            }
+            refuse_symlink(&dir, "private updates directory")?;
         }
-        builder
-            .create(&dir)
-            .map_err(|e| format!("cannot create private updates directory {}: {e}", dir.display()))?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(&dir).map_err(|e| {
+                format!(
+                    "cannot create private updates directory {}: {e}",
+                    dir.display()
+                )
+            })?;
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect private updates directory {}: {e}",
+                dir.display()
+            ));
+        }
     }
     #[cfg(unix)]
     {
@@ -507,11 +531,16 @@ fn fetch_text(client: &reqwest::blocking::Client, url: &Url) -> Result<String, S
     if !resp.status().is_success() {
         return Err(format!("download failed: HTTP {}", resp.status()));
     }
-    let mut buf = String::new();
-    resp.take(MAX_SUMS_BYTES)
-        .read_to_string(&mut buf)
+    let mut buf = Vec::new();
+    resp.take(MAX_SUMS_BYTES + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read {SHA256SUMS_NAME}: {e}"))?;
-    Ok(buf)
+    if buf.len() as u64 > MAX_SUMS_BYTES {
+        return Err(format!(
+            "{SHA256SUMS_NAME} exceeds maximum size of {MAX_SUMS_BYTES} bytes"
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {SHA256SUMS_NAME}: {e}"))
 }
 
 fn create_private_staging_file(dir: &Path, resolved_asset: &str) -> Result<(PathBuf, fs::File), String> {
@@ -646,6 +675,12 @@ fn resolve_authoritative_download<'a>(
 }
 
 fn download_and_open_blocking(req: &DownloadUpdateRequest) -> Result<DownloadUpdateResult, String> {
+    if bondsmith_ai::is_strict_offline(None) {
+        return Err(
+            "STRICT_OFFLINE_BLOCKED: update downloads are disabled under PrivacyTier::StrictOffline"
+                .to_owned(),
+        );
+    }
     let (_req_installer, _req_sums) = validate_download_request(req)?;
     // Re-resolve authoritative release metadata & asset URLs from GitHub API inside Rust rather
     // than trusting webview-supplied URLs alone.

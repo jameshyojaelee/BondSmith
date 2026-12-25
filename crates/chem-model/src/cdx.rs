@@ -1380,6 +1380,8 @@ struct SceneReader {
     fonts: Fonts,
     colors: Vec<[u8; 3]>,
     page_origin: Option<Point2D>,
+    total_atoms: usize,
+    total_bonds: usize,
 }
 
 /// Chemical content of a node object, independent of where it is stored.
@@ -1414,6 +1416,8 @@ impl SceneReader {
             fonts: table(PROP_FONT_TABLE).map_or_else(|| Ok(Fonts::default()), Fonts::parse)?,
             colors: table(PROP_COLOR_TABLE).map_or_else(|| Ok(Vec::new()), parse_color_table)?,
             page_origin: None,
+            total_atoms: 0,
+            total_bonds: 0,
         })
     }
 
@@ -1462,9 +1466,10 @@ impl SceneReader {
     }
 
     fn import_atom(&mut self, obj: &Object<'_>, fragment: Option<usize>) -> Result<(), ImportError> {
-        if self.scene.atoms.len() >= MAX_IMPORT_ATOMS {
+        if self.total_atoms >= MAX_IMPORT_ATOMS || self.scene.atoms.len() >= MAX_IMPORT_ATOMS {
             return Err(limit(format!("atom count exceeds {MAX_IMPORT_ATOMS}")));
         }
+        self.total_atoms += 1;
         let id = AtomId(self.scene.atoms.len() as u64 + 1);
         let mut node = self.read_node(obj, id)?;
         if !node.has_position {
@@ -1601,7 +1606,7 @@ impl SceneReader {
     /// through different atoms. A [`SuperatomSubgraph`] has a single attachment, so keeping such a
     /// structure would silently describe another molecule; the caller keeps the label instead.
     fn read_subgraph(
-        &self,
+        &mut self,
         frag: &Object<'_>,
         anchor: Point2D,
     ) -> Result<Option<SuperatomSubgraph>, ImportError> {
@@ -1613,6 +1618,10 @@ impl SceneReader {
                 external.insert(child.id);
                 continue;
             }
+            if self.total_atoms >= MAX_IMPORT_ATOMS {
+                return Err(limit(format!("atom count exceeds {MAX_IMPORT_ATOMS}")));
+            }
+            self.total_atoms += 1;
             let id = AtomId(atoms.len() as u64 + 1);
             let mut node = self.read_node(child, id)?;
             node.atom.position = if node.has_position {
@@ -1629,6 +1638,10 @@ impl SceneReader {
             atoms.push(node.atom);
         }
         if atoms.is_empty() {
+            if self.total_atoms >= MAX_IMPORT_ATOMS {
+                return Err(limit(format!("atom count exceeds {MAX_IMPORT_ATOMS}")));
+            }
+            self.total_atoms += 1;
             atoms.push(SceneAtom::new(AtomId(1), "*", 0.0, 0.0));
         }
 
@@ -1642,6 +1655,10 @@ impl SceneReader {
                 (true, false) => attachments.extend(ids.get(&end)),
                 (false, true) => attachments.extend(ids.get(&begin)),
                 (false, false) => {
+                    if self.total_bonds >= MAX_IMPORT_BONDS {
+                        return Err(limit(format!("bond count exceeds {MAX_IMPORT_BONDS}")));
+                    }
+                    self.total_bonds += 1;
                     let (Some(&a), Some(&b)) = (ids.get(&begin), ids.get(&end)) else {
                         return Err(invalid(format!(
                             "bond {} references an unknown node",
@@ -1885,9 +1902,10 @@ impl SceneReader {
     }
 
     fn import_bond(&mut self, obj: &Object<'_>, fragment: Option<usize>) -> Result<(), ImportError> {
-        if self.scene.bonds.len() >= MAX_IMPORT_BONDS {
+        if self.total_bonds >= MAX_IMPORT_BONDS || self.scene.bonds.len() >= MAX_IMPORT_BONDS {
             return Err(limit(format!("bond count exceeds {MAX_IMPORT_BONDS}")));
         }
+        self.total_bonds += 1;
         let (begin, end) = bond_endpoints(obj)?;
         let resolve = |id: u32| {
             fragment

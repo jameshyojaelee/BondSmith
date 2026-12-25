@@ -17,6 +17,7 @@ pub mod lint;
 pub mod mechanism;
 pub mod naming;
 pub mod nmredata;
+pub mod osi;
 pub mod package;
 pub mod scene;
 pub mod scheme;
@@ -40,6 +41,9 @@ pub use keymap::{
     load_keymaps_dir, normalize_chord, validate_keymap_set,
 };
 pub use lint::{LintReport, StructureWarning, WarningCategory, WarningSeverity, lint_scene};
+pub use osi::{
+    OSI_MOLECULE_SCHEMA_VERSION, OSI_PANEL_SVG_CONTRACT, OsiMoleculeV1, OsiStoichiometrySummary,
+};
 pub use package::{
     MAX_PREVIEW_SVG_BYTES, PackageError, convert_chem_dir_to_chemz, convert_chemz_to_chem_dir,
     is_valid_sha256_hex, load_chem_dir, load_chemz, save_chem_dir, save_chemz, sha256_hex,
@@ -852,8 +856,9 @@ mod tests {
                 label: Some("Boc t-Bu".to_owned()),
             },
         ];
-        spec.raw_files
-            .insert("fid".to_owned(), vec![0x00, 0x01, 0x7f, 0xff, 0x42, 0x99]);
+        let fid_bytes = vec![0x00, 0x01, 0x7f, 0xff, 0x42, 0x99];
+        spec.meta.raw_sha256 = sha256_hex(&fid_bytes);
+        spec.raw_files.insert("fid".to_owned(), fid_bytes);
         spec.raw_files
             .insert("acqus".to_owned(), b"##TITLE= Parameter file\n##$SFO1= 500.13\n".to_vec());
         spec.raw_files

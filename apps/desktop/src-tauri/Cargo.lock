@@ -204,6 +204,7 @@ dependencies = [
  "chem-rdkit-bridge",
  "chem-render",
  "getrandom 0.3.4",
+ "libc",
  "nmr-dsp",
  "reqwest 0.12.28",
  "rfd",
@@ -444,6 +445,7 @@ version = "1.1.0"
 dependencies = [
  "bondsmith-memfs",
  "libc",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
@@ -457,6 +459,7 @@ dependencies = [
 name = "chem-rdkit-bridge"
 version = "1.1.0"
 dependencies = [
+ "libc",
  "libloading 0.8.9",
  "serde",
  "serde_json",

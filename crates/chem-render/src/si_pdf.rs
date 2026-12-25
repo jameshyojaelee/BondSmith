@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use chem_layout::{
-    DisplayLine, DisplayPolygon, DisplayScene, FontRegistry, LayoutOptions, LineCap, RichTextStyle,
-    compile_scene, shape_rich_text_with_options,
+    DisplayLine, DisplayPolygon, DisplayScene, DisplayVectorPath, FontRegistry, LayoutOptions,
+    LineCap, PathVerb, RichTextStyle, VectorPathLayer, compile_scene,
+    shape_rich_text_with_options,
 };
 use chem_model::{JournalStyle, RichRun, RichText, SceneGraph, TextAlign, TextScript};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
@@ -1463,6 +1464,7 @@ fn compile_structures(
                 && scene.backdrop_lines.is_empty()
                 && scene.lines.is_empty()
                 && scene.polygons.is_empty()
+                && scene.vector_paths.is_empty()
                 && scene.glyph_outlines.is_empty();
             if is_blank {
                 return Ok(None);
@@ -1513,6 +1515,61 @@ fn draw_lines(surface: &mut Surface<'_>, lines: &[DisplayLine]) {
     }
 }
 
+fn draw_vector_paths(
+    surface: &mut Surface<'_>,
+    paths: &[DisplayVectorPath],
+    layer: VectorPathLayer,
+) {
+    for vp in paths {
+        if vp.layer != layer || vp.verbs.is_empty() {
+            continue;
+        }
+        let build_path = || {
+            let mut pb = PathBuilder::new();
+            for &verb in &vp.verbs {
+                match verb {
+                    PathVerb::MoveTo(p) if p[0].is_finite() && p[1].is_finite() => {
+                        pb.move_to(p[0], p[1]);
+                    }
+                    PathVerb::LineTo(p) if p[0].is_finite() && p[1].is_finite() => {
+                        pb.line_to(p[0], p[1]);
+                    }
+                    PathVerb::QuadTo(c, p)
+                        if [c[0], c[1], p[0], p[1]].iter().all(|v| v.is_finite()) =>
+                    {
+                        pb.quad_to(c[0], c[1], p[0], p[1]);
+                    }
+                    PathVerb::CurveTo(c1, c2, p)
+                        if [c1[0], c1[1], c2[0], c2[1], p[0], p[1]]
+                            .iter()
+                            .all(|v| v.is_finite()) =>
+                    {
+                        pb.cubic_to(c1[0], c1[1], c2[0], c2[1], p[0], p[1]);
+                    }
+                    PathVerb::Close => pb.close(),
+                    _ => {}
+                }
+            }
+            pb
+        };
+        if let Some(rgba) = vp.fill_rgba {
+            fill_builder(surface, build_path(), rgba);
+        }
+        if let Some(rgba) = vp.stroke_rgba
+            && vp.stroke_width_pt.is_finite()
+            && vp.stroke_width_pt > 0.0
+        {
+            let cap = match vp.stroke_cap {
+                LineCap::Round => KrillaLineCap::Round,
+                LineCap::Butt => KrillaLineCap::Butt,
+                LineCap::Square => KrillaLineCap::Square,
+            };
+            let dash = vp.dashed.then_some([2.4, 1.8]);
+            stroke_builder(surface, build_path(), rgba, vp.stroke_width_pt, cap, dash);
+        }
+    }
+}
+
 /// Same paint order as the single-structure PDF exporter (`pdf.rs`).
 fn draw_structure(surface: &mut Surface<'_>, scene: &DisplayScene, x: f64, y: f64, scale: f64) {
     let s = scale as f32;
@@ -1526,7 +1583,9 @@ fn draw_structure(surface: &mut Surface<'_>, scene: &DisplayScene, x: f64, y: f6
     ));
     draw_polygons(surface, &scene.backdrop_polygons);
     draw_lines(surface, &scene.backdrop_lines);
+    draw_vector_paths(surface, &scene.vector_paths, VectorPathLayer::Backdrop);
     draw_lines(surface, &scene.lines);
+    draw_vector_paths(surface, &scene.vector_paths, VectorPathLayer::Front);
     draw_polygons(surface, &scene.polygons);
     fill_outlines(surface, &scene.glyph_outlines, |p| p);
     surface.pop();

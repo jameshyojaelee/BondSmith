@@ -100,7 +100,8 @@ impl Composition {
     /// Adds `n` atoms of element `z` with mass number `isotope` (0 = natural).
     pub fn add(&mut self, z: u8, isotope: u16, n: u32) {
         if n > 0 {
-            *self.counts.entry(Nuclide { z, isotope }).or_insert(0) += n;
+            let entry = self.counts.entry(Nuclide { z, isotope }).or_insert(0);
+            *entry = entry.saturating_add(n);
         }
     }
 
@@ -175,7 +176,7 @@ impl Composition {
                 let _ = write!(s, "{q}+");
             }
             q => {
-                let _ = write!(s, "{}-", -q);
+                let _ = write!(s, "{}-", q.unsigned_abs());
             }
         }
         s

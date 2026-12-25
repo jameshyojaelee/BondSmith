@@ -662,7 +662,10 @@ fn build_blocking_http_client(
 ) -> Result<reqwest::blocking::Client, AiError> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .redirect(Policy::none());
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(crate::async_stream::SsrfSafeDnsResolver::new(
+            no_proxy,
+        )));
     if no_proxy {
         builder = builder.no_proxy();
     }
@@ -757,12 +760,14 @@ impl AiClient {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .redirect(Policy::none())
+            .dns_resolver(Arc::new(crate::async_stream::SsrfSafeDnsResolver::new(false)))
             .build()
             .expect("blocking reqwest client");
         let http_local = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(300))
             .redirect(Policy::none())
             .no_proxy()
+            .dns_resolver(Arc::new(crate::async_stream::SsrfSafeDnsResolver::new(true)))
             .build()
             .expect("blocking local reqwest client");
         Self {
@@ -795,6 +800,15 @@ impl AiClient {
         messages: &[MultimodalChatMessage],
         ctx: &mut ToolContext,
     ) -> Result<ChatResponse, AiError> {
+        let endpoint = match settings.active_provider {
+            ProviderKind::OllamaLocal => Some(settings.ollama_base_url.as_str()),
+            _ => None,
+        };
+        crate::tools::enforce_privacy_egress(
+            settings.active_provider,
+            endpoint,
+            Some(ctx.privacy_tier),
+        )?;
         let normalized = validate_all_message_images(messages)?;
         let messages = normalized.as_slice();
         let max_rounds = settings.max_tool_rounds.clamp(1, 16);
@@ -842,6 +856,20 @@ impl AiClient {
     {
         if cancel.load(Ordering::Relaxed) {
             let err = AiError::Cancelled;
+            on_event(StreamEvent::Error {
+                message: err.to_string(),
+            });
+            return Err(err);
+        }
+        let endpoint = match settings.active_provider {
+            ProviderKind::OllamaLocal => Some(settings.ollama_base_url.as_str()),
+            _ => None,
+        };
+        if let Err(err) = crate::tools::enforce_privacy_egress(
+            settings.active_provider,
+            endpoint,
+            Some(ctx.privacy_tier),
+        ) {
             on_event(StreamEvent::Error {
                 message: err.to_string(),
             });
@@ -3634,11 +3662,11 @@ fn append_tool_outputs_to_text(cleaned: &str, outputs: &[(String, String, bool)]
 fn format_cli_error(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if !stderr.is_empty() {
-        return stderr;
+        return crate::async_stream::scrub_common_credential_patterns(&stderr);
     }
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !stdout.is_empty() {
-        return stdout;
+        return crate::async_stream::scrub_common_credential_patterns(&stdout);
     }
     format!("process exited with status {}", output.status)
 }
@@ -3835,9 +3863,17 @@ pub(crate) fn run_command_with_timeout(
 
     let stdout_handle = child.stdout.take().map(|mut pipe| {
         thread::spawn(move || {
+            const MAX_CLI_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            let _ = (&mut pipe)
+                .take(MAX_CLI_STDOUT_BYTES + 1)
+                .read_to_end(&mut buf);
+            let truncated = buf.len() as u64 > MAX_CLI_STDOUT_BYTES;
+            if truncated {
+                buf.truncate(MAX_CLI_STDOUT_BYTES as usize);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            (buf, truncated)
         })
     });
     let stderr_handle = child.stderr.take().map(|mut pipe| {
@@ -3889,12 +3925,18 @@ pub(crate) fn run_command_with_timeout(
     if let Some(h) = stdin_handle {
         let _ = h.join();
     }
-    let stdout = stdout_handle
+    let (stdout, stdout_truncated) = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    if stdout_truncated {
+        return Err(AiError::Provider {
+            provider: provider.to_owned(),
+            message: format!("`{program}` stdout exceeded 16 MiB safety limit"),
+        });
+    }
 
     Ok(Output {
         status,
@@ -4149,6 +4191,11 @@ where
 /// - `GeminiApi`: queries `GET /v1beta/models` (using `x-goog-api-key` header) when authenticated, falling back to curated Gemini models
 /// - Subscription CLIs: returns curated subscription CLI model entries
 pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
+    let endpoint = match settings.active_provider {
+        ProviderKind::OllamaLocal => Some(settings.ollama_base_url.as_str()),
+        _ => None,
+    };
+    crate::tools::enforce_privacy_egress(settings.active_provider, endpoint, None)?;
     let timeout = Duration::from_secs(5);
 
     match settings.active_provider {
@@ -4312,6 +4359,21 @@ pub fn list_models(settings: &AiSettings) -> Result<Vec<ModelInfo>, AiError> {
 pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
     let started = Instant::now();
     let elapsed_ms = |t: Instant| t.elapsed().as_millis() as u64;
+    let endpoint = match settings.active_provider {
+        ProviderKind::OllamaLocal => Some(settings.ollama_base_url.as_str()),
+        _ => None,
+    };
+    if let Err(err) =
+        crate::tools::enforce_privacy_egress(settings.active_provider, endpoint, None)
+    {
+        return ConnectionTestResult {
+            ok: false,
+            latency_ms: elapsed_ms(started),
+            summary: err.to_string(),
+            detected_version: None,
+            models: Vec::new(),
+        };
+    }
 
     match settings.active_provider {
         ProviderKind::ClaudeCli | ProviderKind::CodexCli | ProviderKind::GeminiCli => {
@@ -5201,11 +5263,13 @@ fn read_bounded_error_body(
     if truncated {
         buf.truncate(MAX_HTTP_ERROR_BODY_BYTES);
     }
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if let Some(key) = secret_key.map(str::trim).filter(|k| !k.is_empty()) {
-        let redacted = crate::config::redact_secret(key);
-        text = text.replace(key, &redacted);
-    }
+    let raw = String::from_utf8_lossy(&buf);
+    let secrets: Vec<String> = secret_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| vec![k.to_owned()])
+        .unwrap_or_default();
+    let mut text = crate::async_stream::redact_secrets_in_text(&raw, &secrets);
     if truncated {
         text.push_str("… [truncated]");
     }
@@ -5245,20 +5309,27 @@ where
     let (tx, rx) = mpsc::channel::<String>();
     let stdout_handle = child.stdout.take().map(|pipe| {
         thread::spawn(move || {
+            const MAX_CLI_STDOUT_BYTES: usize = 16 * 1024 * 1024;
             let mut reader = BufReader::new(pipe);
             let mut full = Vec::new();
             let mut line_bytes = Vec::new();
+            let mut truncated = false;
             loop {
                 match read_bounded_bytes_line(&mut reader, &mut line_bytes, MAX_SSE_LINE_BYTES) {
                     Ok((0, false)) | Err(_) => break,
                     Ok(_) => {
+                        if full.len().saturating_add(line_bytes.len()) > MAX_CLI_STDOUT_BYTES {
+                            truncated = true;
+                            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                            break;
+                        }
                         full.extend_from_slice(&line_bytes);
                         let line_str = String::from_utf8_lossy(&line_bytes).into_owned();
                         let _ = tx.send(line_str);
                     }
                 }
             }
-            full
+            (full, truncated)
         })
     });
     let stderr_handle = child.stderr.take().map(|mut pipe| {
@@ -5341,12 +5412,18 @@ where
     if let Some(h) = stdin_handle {
         let _ = h.join();
     }
-    let stdout = stdout_handle
+    let (stdout, stdout_truncated) = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    if stdout_truncated {
+        return Err(AiError::Provider {
+            provider: provider.to_owned(),
+            message: format!("`{program}` stdout exceeded 16 MiB safety limit"),
+        });
+    }
     while let Ok(line) = rx.try_recv() {
         on_line(&line);
     }

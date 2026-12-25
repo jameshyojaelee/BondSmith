@@ -168,8 +168,9 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Validates a user-supplied filesystem path, rejecting empty inputs, NUL bytes, oversized
-/// paths, and `..` parent-directory traversal components.
+/// Validates a user-supplied filesystem path, rejecting empty inputs, NUL/control bytes,
+/// NTFS alternate data streams (`:` outside a Windows drive prefix), oversized paths, and
+/// `..` parent-directory traversal components.
 pub fn validate_path_syntax(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -180,8 +181,19 @@ pub fn validate_path_syntax(raw: &str) -> Result<PathBuf, String> {
             "path exceeds maximum length of {MAX_IPC_PATH_BYTES} bytes"
         ));
     }
-    if trimmed.bytes().any(|b| b == 0) {
-        return Err("path must not contain NUL bytes".to_owned());
+    if trimmed.bytes().any(|b| b == 0) || trimmed.chars().any(char::is_control) {
+        return Err("path must not contain NUL or control characters".to_owned());
+    }
+    let after_drive = if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    if after_drive.contains(':') {
+        return Err("path must not contain `:` alternate data stream markers".to_owned());
     }
     let path = PathBuf::from(trimmed);
     for comp in path.components() {
@@ -192,11 +204,16 @@ pub fn validate_path_syntax(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Validates a readable filesystem path (file or directory) and checks that it exists.
+/// Validates a readable filesystem path (file or directory), rejecting symlinks and checking existence.
 pub fn validate_existing_input_path(raw: &str) -> Result<PathBuf, String> {
     let path = validate_path_syntax(raw)?;
-    if !path.exists() {
-        return Err(format!("path does not exist: `{}`", path.display()));
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|_| format!("path does not exist: `{}`", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to open symbolic link `{}`",
+            path.display()
+        ));
     }
     Ok(path)
 }

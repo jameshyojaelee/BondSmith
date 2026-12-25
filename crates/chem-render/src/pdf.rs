@@ -3,7 +3,10 @@
 //! All text glyphs are emitted as vector paths from `chem-layout`'s `swash` outlines for 100%
 //! font-independent fidelity in Keynote, Pages, Word, PowerPoint, Illustrator, and Affinity.
 
-use chem_layout::{DisplayLine, DisplayPolygon, DisplayScene, LineCap, PathVerb};
+use chem_layout::{
+    DisplayLine, DisplayPolygon, DisplayScene, DisplayVectorPath, LineCap, PathVerb,
+    VectorPathLayer,
+};
 use chem_model::SceneGraph;
 use krilla::color::rgb;
 use krilla::configure::{ConfigurationBuilder, PdfVersion};
@@ -107,11 +110,15 @@ fn render_pdf_inner(
         }
     }
 
-    // Paint order: backdrop fills -> backdrop strokes -> bond lines -> wedge/arrowhead
-    // polygons -> glyphs (identical to SVG / PNG / Canvas2D).
+    // Paint order: backdrop fills -> backdrop strokes -> backdrop vector paths (badges, radical
+    // lobes, callouts, header bars, arcs, stamp fills) -> foreground lines -> foreground vector
+    // paths (curved mechanism/fishhook arrows) -> wedge/arrowhead polygons -> glyphs (identical
+    // to SVG / PNG / Canvas2D).
     fill_polygons(&mut surface, &display.backdrop_polygons, ox, oy);
     stroke_lines(&mut surface, &display.backdrop_lines, ox, oy);
+    draw_vector_paths(&mut surface, &display.vector_paths, VectorPathLayer::Backdrop, ox, oy);
     stroke_lines(&mut surface, &display.lines, ox, oy);
+    draw_vector_paths(&mut surface, &display.vector_paths, VectorPathLayer::Front, ox, oy);
     fill_polygons(&mut surface, &display.polygons, ox, oy);
 
     // 3. Fill all outlined vector glyphs (from `swash`).
@@ -194,11 +201,17 @@ pub fn extract_scene_from_pdf(pdf_bytes: &[u8]) -> Result<Option<SceneGraph>, Re
         return Ok(None);
     };
     let payload_start = start + needle.len();
+    const MAX_PDF_SCENE_B64_BYTES: usize = 16 * 1024 * 1024;
     let mut b64 = String::new();
     let mut idx = payload_start;
     while idx < pdf_bytes.len() {
         let b = pdf_bytes[idx];
         if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
+            if b64.len() >= MAX_PDF_SCENE_B64_BYTES {
+                return Err(RenderError::MetadataDecode(format!(
+                    "embedded PDF scene Base64 payload exceeds {MAX_PDF_SCENE_B64_BYTES}-byte limit"
+                )));
+            }
             b64.push(b as char);
             idx += 1;
         } else if b.is_ascii_whitespace() {
@@ -251,6 +264,96 @@ fn stroke_lines(surface: &mut Surface<'_>, lines: &[DisplayLine], ox: f32, oy: f
             dash,
         }));
         surface.draw_path(&path);
+    }
+}
+
+fn draw_vector_paths(
+    surface: &mut Surface<'_>,
+    paths: &[DisplayVectorPath],
+    layer: VectorPathLayer,
+    ox: f32,
+    oy: f32,
+) {
+    for vp in paths {
+        if vp.layer != layer || vp.verbs.is_empty() {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        for &verb in &vp.verbs {
+            match verb {
+                PathVerb::MoveTo(p) => {
+                    let (x, y) = (p[0] - ox, p[1] - oy);
+                    if x.is_finite() && y.is_finite() {
+                        pb.move_to(x, y);
+                    }
+                }
+                PathVerb::LineTo(p) => {
+                    let (x, y) = (p[0] - ox, p[1] - oy);
+                    if x.is_finite() && y.is_finite() {
+                        pb.line_to(x, y);
+                    }
+                }
+                PathVerb::QuadTo(c, p) => {
+                    let (cx, cy, px, py) = (c[0] - ox, c[1] - oy, p[0] - ox, p[1] - oy);
+                    if [cx, cy, px, py].iter().all(|v| v.is_finite()) {
+                        pb.quad_to(cx, cy, px, py);
+                    }
+                }
+                PathVerb::CurveTo(c1, c2, p) => {
+                    let (c1x, c1y, c2x, c2y, px, py) = (
+                        c1[0] - ox,
+                        c1[1] - oy,
+                        c2[0] - ox,
+                        c2[1] - oy,
+                        p[0] - ox,
+                        p[1] - oy,
+                    );
+                    if [c1x, c1y, c2x, c2y, px, py].iter().all(|v| v.is_finite()) {
+                        pb.cubic_to(c1x, c1y, c2x, c2y, px, py);
+                    }
+                }
+                PathVerb::Close => pb.close(),
+            }
+        }
+        let Some(path) = pb.finish() else {
+            continue;
+        };
+        if let Some(rgba) = vp.fill_rgba {
+            let (color, opacity) = rgba_to_krilla(rgba);
+            surface.set_stroke(None);
+            surface.set_fill(Some(Fill {
+                paint: color.into(),
+                opacity,
+                rule: FillRule::NonZero,
+            }));
+            surface.draw_path(&path);
+        }
+        if let Some(rgba) = vp.stroke_rgba
+            && vp.stroke_width_pt.is_finite()
+            && vp.stroke_width_pt > 0.0
+        {
+            let (color, opacity) = rgba_to_krilla(rgba);
+            let cap = match vp.stroke_cap {
+                LineCap::Round => KrillaLineCap::Round,
+                LineCap::Butt => KrillaLineCap::Butt,
+                LineCap::Square => KrillaLineCap::Square,
+            };
+            let dash = vp.dashed.then(|| StrokeDash {
+                array: vec![2.4, 1.8],
+                offset: 0.0,
+            });
+            surface.set_fill(None);
+            surface.set_stroke(Some(Stroke {
+                paint: color.into(),
+                width: vp.stroke_width_pt,
+                miter_limit: 4.0,
+                line_cap: cap,
+                line_join: LineJoin::Round,
+                opacity,
+                dash,
+            }));
+            surface.draw_path(&path);
+        }
     }
 }
 

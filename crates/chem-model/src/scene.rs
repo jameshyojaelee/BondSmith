@@ -26,6 +26,12 @@ pub const MAX_SCENE_SPAN_PT: f64 = 25_000.0;
 /// string in [`SceneGraph::validate`].
 pub const MAX_LABEL_BYTES: usize = 16_384;
 
+/// Maximum cumulative atoms (top-level + all superatom internal subgraphs) allowed in a scene.
+pub const MAX_TOTAL_SCENE_ATOMS: usize = 20_000;
+
+/// Maximum cumulative bonds (top-level + all superatom internal subgraphs) allowed in a scene.
+pub const MAX_TOTAL_SCENE_BONDS: usize = 30_000;
+
 /// Errors returned while validating a [`SceneGraph`].
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum SceneError {
@@ -102,6 +108,14 @@ pub enum SceneError {
         len: usize,
         max_bytes: usize,
     },
+    #[error("scene {kind} count {count} exceeds maximum allowed {max}")]
+    ResourceLimitExceeded {
+        kind: &'static str,
+        count: usize,
+        max: usize,
+    },
+    #[error("invalid hex color `{value}` in `{field}`")]
+    InvalidColor { field: &'static str, value: String },
 }
 
 /// 2D point in typographic points (`pt`).
@@ -504,6 +518,23 @@ impl SceneGraph {
 
         let (atom_ids, mut bond_ids) = validate_atoms_and_bonds(&self.atoms, &self.bonds)?;
 
+        let mut total_atoms = self.atoms.len();
+        let mut total_bonds = self.bonds.len();
+        if total_atoms > MAX_TOTAL_SCENE_ATOMS {
+            return Err(SceneError::ResourceLimitExceeded {
+                kind: "atom",
+                count: total_atoms,
+                max: MAX_TOTAL_SCENE_ATOMS,
+            });
+        }
+        if total_bonds > MAX_TOTAL_SCENE_BONDS {
+            return Err(SceneError::ResourceLimitExceeded {
+                kind: "bond",
+                count: total_bonds,
+                max: MAX_TOTAL_SCENE_BONDS,
+            });
+        }
+
         let mut sup_ids = BTreeSet::new();
         for sup in &self.superatoms {
             if !sup_ids.insert(sup.id) {
@@ -517,6 +548,22 @@ impl SceneGraph {
                 return Err(SceneError::MissingSuperatomAttachment {
                     sup: sup.id,
                     atom: sup.attachment_atom,
+                });
+            }
+            total_atoms = total_atoms.saturating_add(sup.internal_subgraph.atoms.len());
+            if total_atoms > MAX_TOTAL_SCENE_ATOMS {
+                return Err(SceneError::ResourceLimitExceeded {
+                    kind: "atom",
+                    count: total_atoms,
+                    max: MAX_TOTAL_SCENE_ATOMS,
+                });
+            }
+            total_bonds = total_bonds.saturating_add(sup.internal_subgraph.bonds.len());
+            if total_bonds > MAX_TOTAL_SCENE_BONDS {
+                return Err(SceneError::ResourceLimitExceeded {
+                    kind: "bond",
+                    count: total_bonds,
+                    max: MAX_TOTAL_SCENE_BONDS,
                 });
             }
             let (internal_ids, _) = validate_atoms_and_bonds(
@@ -552,10 +599,10 @@ impl SceneGraph {
                 return Err(SceneError::InvalidArrowGeometry(arr.id));
             }
             if let Some(ref c) = arr.color {
-                check_str_len(c, "arrow.color")?;
+                check_hex_color(c, "arrow.color")?;
             }
             if let Some(ref f) = arr.fill_hex {
-                check_str_len(f, "arrow.fill_hex")?;
+                check_hex_color(f, "arrow.fill_hex")?;
             }
             if let Some(ref lbl) = arr.above_label {
                 check_rich_text_len(lbl, "arrow.above_label")?;
@@ -582,7 +629,7 @@ impl SceneGraph {
             }
             check_rich_text_len(&tb.content, "text_box.content")?;
             if let Some(ref bg) = tb.bg_fill_hex {
-                check_str_len(bg, "text_box.bg_fill_hex")?;
+                check_hex_color(bg, "text_box.bg_fill_hex")?;
             }
         }
 
@@ -863,8 +910,24 @@ fn check_rich_text_len(rt: &crate::scheme::RichText, field: &'static str) -> Res
     }
     for run in &rt.runs {
         if let Some(ref c) = run.color {
-            check_str_len(c, field)?;
+            check_hex_color(c, field)?;
         }
+    }
+    Ok(())
+}
+
+fn check_hex_color(value: &str, field: &'static str) -> Result<(), SceneError> {
+    check_str_len(value, field)?;
+    let trimmed = value.trim();
+    let hex = trimmed.strip_prefix('#');
+    let valid = hex.is_some_and(|h| {
+        matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    if !valid {
+        return Err(SceneError::InvalidColor {
+            field,
+            value: value.chars().take(32).collect(),
+        });
     }
     Ok(())
 }

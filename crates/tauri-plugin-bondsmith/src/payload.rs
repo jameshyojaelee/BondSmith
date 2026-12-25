@@ -46,6 +46,12 @@ pub struct ExportPayloadBytesDto {
     pub mime_type: String,
     pub elapsed_ms: f64,
     pub study: Option<StudyStateDto>,
+    /// Lowercase hex SHA-256 of the exported payload bytes when emitted for OSI handoff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_sha256: Option<String>,
+    /// Canonical `osi.molecule/1` JSON sidecar accompanying FigSmith/OSI SVG/PDF handoffs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub osi_sidecar_json: Option<String>,
 }
 
 impl ExportPayloadBytesDto {
@@ -56,6 +62,8 @@ impl ExportPayloadBytesDto {
             mime_type: mime_for_extension(extension).to_owned(),
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             study: None,
+            raw_sha256: None,
+            osi_sidecar_json: None,
         }
     }
 }
@@ -93,19 +101,131 @@ fn file_stem_from_label(label: &str, fallback: &str) -> String {
     }
 }
 
-/// Lets an engine function that writes a file produce bytes, via a private temp directory that is
-/// removed again even when the export fails.
+/// Lets an engine function that writes a file produce bytes, via a private `0700` temp
+/// directory that is removed again even when the export fails.
 fn bytes_via_temp_file<T>(
     file_name: &str,
     write: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<Vec<u8>, String> {
     let dir = resolve_system_symlink(&std::env::temp_dir())
         .join(format!("bondsmith-export-{}", Uuid::now_v7()));
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create export folder: {e}"))?;
+    #[allow(unused_mut)]
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|e| format!("cannot create export folder: {e}"))?;
     let dir = TempDirGuard::new(dir);
     let path = dir.path().join(file_name);
     write(&path)?;
     fs::read(&path).map_err(|e| format!("cannot read exported file: {e}"))
+}
+
+/// Renders an editable-text SVG or PDF of the active structure together with its canonical
+/// `osi.molecule/1` JSON sidecar bound via `raw_svg_sha256` for OSI/FigSmith handoff.
+pub fn export_figsmith_handoff(
+    engine: &mut EngineCore,
+    format: &str,
+) -> Result<ExportPayloadBytesDto, String> {
+    use sha2::{Digest as _, Sha256};
+
+    let started = Instant::now();
+    let ext = match format.trim().to_ascii_lowercase().as_str() {
+        "svg" => "svg",
+        "pdf" | "pdf14" => "pdf",
+        other => {
+            return Err(format!(
+                "unsupported FigSmith handoff format `{other}` (expected svg or pdf)"
+            ));
+        }
+    };
+    engine.refresh_properties(true);
+    let label = engine.properties.label.clone();
+    let name = format!("{}.{ext}", file_stem_from_label(&label, "structure"));
+    let bytes = bytes_via_temp_file(&name, |path| {
+        engine.export_structure_with_options(ext, path, true, ext != "svg", 600)
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let raw_sha256 = format!("{:x}", hasher.finalize());
+
+    let style = engine.active_style();
+    let scene = engine.scene.clone();
+    let mut sidecar = chem_model::OsiMoleculeV1::new(
+        raw_sha256.clone(),
+        env!("CARGO_PKG_VERSION"),
+        scene.clone(),
+    );
+    sidecar.bond_length_pt = Some(style.geometry.fixed_bond_length_pt);
+    sidecar.style_id = Some(style.id.clone());
+    sidecar.compound_id = Some(engine.active_compound_id().to_owned());
+    sidecar.label = Some(engine.properties.label.clone());
+    sidecar.smiles = crate::v04_dto::clean_live_smiles(&engine.properties.smiles)
+        .map(ToOwned::to_owned)
+        .or_else(|| chem_model::naming::scene_to_smiles(&scene));
+    sidecar.inchi_key = (!engine.properties.inchi_key.trim().is_empty()
+        && engine.properties.inchi_key != "—")
+        .then(|| engine.properties.inchi_key.clone());
+    sidecar.formula = (!engine.properties.formula.trim().is_empty()
+        && engine.properties.formula != "—")
+        .then(|| engine.properties.formula.clone());
+    if engine.properties.ciaaw_mw.is_finite() && engine.properties.ciaaw_mw > 0.0 {
+        sidecar.molecular_weight = Some(engine.properties.ciaaw_mw);
+    }
+    if engine.properties.codata_exact_mass.is_finite() && engine.properties.codata_exact_mass > 0.0 {
+        sidecar.exact_mass = Some(engine.properties.codata_exact_mass);
+    }
+    let comps = chem_model::stoich::extract_reaction_components(&scene);
+    if comps.len() >= 2 {
+        let table = chem_model::stoich::compute_stoichiometry(&comps, 1.0, None);
+        sidecar.stoichiometry_summary = Some(chem_model::OsiStoichiometrySummary {
+            scale_mmol: table.scale_mmol,
+            limiting_reagent: table
+                .rows
+                .iter()
+                .find(|r| r.is_limiting)
+                .map(|r| r.name.clone()),
+            yield_pct: table.rows.iter().find_map(|r| r.yield_pct),
+            component_count: table.rows.len(),
+        });
+    }
+    let sidecar_json = serde_json::to_string_pretty(&sidecar)
+        .map_err(|e| format!("serialize osi.molecule/1 sidecar: {e}"))?;
+
+    let mut dto = ExportPayloadBytesDto::new(name, ext, &bytes, started);
+    dto.raw_sha256 = Some(raw_sha256);
+    dto.osi_sidecar_json = Some(sidecar_json);
+    Ok(dto)
+}
+
+#[cfg(test)]
+mod loop11_tests {
+    use super::*;
+
+    #[test]
+    fn export_figsmith_handoff_emits_canonical_osi_molecule_v1_sidecar() {
+        let mut engine = EngineCore::new();
+        engine.load_smiles("CCO").expect("load ethanol");
+        let dto = export_figsmith_handoff(&mut engine, "svg").expect("export figsmith handoff");
+        let raw_bytes = BASE64.decode(&dto.bytes_base64).expect("decode svg base64");
+        let expected_sha = chem_model::sha256_hex(&raw_bytes);
+        assert_eq!(dto.raw_sha256.as_deref(), Some(expected_sha.as_str()));
+        let sidecar_str = dto
+            .osi_sidecar_json
+            .as_deref()
+            .expect("osi_sidecar_json must be populated");
+        let sidecar: chem_model::OsiMoleculeV1 =
+            serde_json::from_str(sidecar_str).expect("valid OsiMoleculeV1");
+        assert_eq!(sidecar.schema_version, "osi.molecule/1");
+        assert_eq!(sidecar.raw_svg_sha256, expected_sha);
+        assert!(sidecar.bond_length_pt.is_some());
+        assert!(!sidecar.scene.atoms.is_empty());
+    }
 }
 
 /// What `export_payload_bytes` renders, plus the options that apply to it.

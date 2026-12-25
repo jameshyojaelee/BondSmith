@@ -44,6 +44,9 @@ thiserror = "2.0"
 uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tauri = { version = "2", default-features = false, features = ["test", "dynamic-acl"] }
 toml = "0.8"

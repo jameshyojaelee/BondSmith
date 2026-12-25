@@ -6929,10 +6929,11 @@ fn osi_v2_summary_only_redacts_paths_and_emits_sidecar_and_consistency_enum() {
     assert!(sidecar_disk.is_file(), "sidecar must be written beside SVG");
     let sidecar_json: Value =
         serde_json::from_str(&fs::read_to_string(&sidecar_disk).unwrap()).unwrap();
-    assert_eq!(sidecar_json["schema"], "osi.molecule/1");
-    assert_eq!(sidecar_json["raw_sha256"], expected_sha);
+    assert_eq!(sidecar_json["schema_version"], "osi.molecule/1");
+    assert_eq!(sidecar_json["raw_svg_sha256"], expected_sha);
     assert_eq!(sidecar_json["app_version"], env!("CARGO_PKG_VERSION"));
-    assert!(sidecar_json["scene_json"]["atoms"].is_array());
+    assert_eq!(sidecar_json["palette"], "okabe-ito");
+    assert!(sidecar_json["scene"]["atoms"].is_array());
 
     // 3. `calculate_stoichiometry` echoes compound_id / batch_id / assay_id for SigCurve join
     let stoich_out = engine

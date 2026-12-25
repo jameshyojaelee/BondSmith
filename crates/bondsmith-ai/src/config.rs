@@ -568,19 +568,66 @@ pub fn default_live_bridge_path() -> PathBuf {
     default_config_dir().join("live-bridge.json")
 }
 
+/// Maximum allowed size of an AI settings JSON file (`1 MiB`).
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+
 /// Loads [`AiSettings`] from `path`, returning [`AiSettings::default`] if the file does not exist.
 pub fn load_settings(path: &Path) -> Result<AiSettings, AiError> {
-    if !path.exists() {
-        return Ok(AiSettings::default());
+    use std::io::Read as _;
+
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AiSettings::default()),
+        Err(e) => return Err(e.into()),
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(AiError::Config(format!(
+                    "refusing to read symlinked AI settings file `{}`",
+                    path.display()
+                )));
+            }
+        }
     }
-    let raw = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&raw)?)
+    crate::mcp_configs::reject_config_symlinks(path)?;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(AiError::Config(format!(
+            "AI settings path `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err(AiError::Config(format!(
+            "AI settings file `{}` exceeds {MAX_SETTINGS_BYTES}-byte limit",
+            path.display()
+        )));
+    }
+    Ok(serde_json::from_slice(&raw)?)
 }
 
 /// Atomically writes [`AiSettings`] to `path` and sets `0600` permissions on Unix.
 pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), AiError> {
+    crate::mcp_configs::reject_config_symlinks(path)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        #[allow(unused_mut)]
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
     }
     let payload = serde_json::to_string_pretty(settings)?;
     let mut attempts = 0usize;

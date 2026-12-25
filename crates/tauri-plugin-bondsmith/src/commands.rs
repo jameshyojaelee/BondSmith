@@ -295,25 +295,15 @@ pub fn export_payload_bytes(
     state.with_engine(|e| payload::export_bytes(e, &request))
 }
 
-/// Transparent editable-text SVG (default) or PDF of the active structure, ready for
-/// `plugin:osi-platform|create_handoff` to FigSmith.
+/// Transparent editable-text SVG (default) or PDF of the active structure together with its
+/// canonical `osi.molecule/1` sidecar, ready for `plugin:osi-platform|create_handoff` to FigSmith.
 #[tauri::command(async)]
 pub fn export_open_in_figsmith(
     format: Option<String>,
     state: BondSmith<'_>,
 ) -> Result<ExportPayloadBytesDto, String> {
     let format = format.unwrap_or_else(|| "svg".to_owned());
-    if !matches!(format.as_str(), "svg" | "pdf") {
-        return Err(format!(
-            "unsupported FigSmith handoff format `{format}` (expected svg or pdf)"
-        ));
-    }
-    let request = ExportRequest {
-        kind: "structure".to_owned(),
-        format,
-        ..Default::default()
-    };
-    state.with_engine(|e| payload::export_bytes(e, &request))
+    state.with_engine(|e| payload::export_figsmith_handoff(e, &format))
 }
 
 fn required_export_path(

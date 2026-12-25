@@ -1795,8 +1795,9 @@ fn estimate_pka(ctx: &MolContext<'_>) -> Vec<PkaEstimate> {
                     }
                 }
                 if halo_shift > 0.0 {
-                    // Diminishing returns for di-/tri-halo substitution (e.g. CF3COOH ≈ 0.23)
-                    let eff = halo_shift.min(4.53) - (halo_shift - 1.9).max(0.0) * 0.30;
+                    // Monotonic diminishing returns for di-/tri-halo substitution
+                    // (FCH2COOH ≈ 2.86, F2CHCOOH ≈ 1.53, CCl3COOH ≈ 0.52, CF3COOH ≈ 0.23).
+                    let eff = (halo_shift - (halo_shift - 1.9).max(0.0) * 0.30).min(4.53);
                     val -= eff;
                     shifts.push("alpha-halogen EWG");
                 }
@@ -2658,7 +2659,9 @@ fn detect_structural_alerts(ctx: &MolContext<'_>) -> Vec<StructuralAlert> {
         }
     }
 
-    // 7. Quinone (6-membered non-aromatic carbocycle with 2 C=O and 2 endocyclic C=C)
+    // 7. Quinone (6-membered non-aromatic carbocycle with 2 C=O and 2 endocyclic C=C or
+    //    fused aromatic C:C bonds, covering benzoquinones, 1,4-naphthoquinones, and
+    //    9,10-anthraquinones)
     for ring in &ctx.rings {
         if ring.aromatic || ring.atoms.len() != 6 {
             continue;
@@ -2667,14 +2670,14 @@ fn detect_structural_alerts(ctx: &MolContext<'_>) -> Vec<StructuralAlert> {
             continue;
         }
         let carbonyls = ring.atoms.iter().filter(|&&a| ctx.is_carbonyl_c(a)).count();
-        let endo_doubles = ring
+        let endo_conjugated = ring
             .bonds
             .iter()
             .filter(|&&bi| {
-                !ctx.graph.bonds[bi].aromatic && ctx.graph.bonds[bi].kind == BondKind::Double
+                ctx.graph.bonds[bi].aromatic || ctx.graph.bonds[bi].kind == BondKind::Double
             })
             .count();
-        if carbonyls == 2 && endo_doubles >= 2 {
+        if carbonyls == 2 && endo_conjugated >= 2 {
             push(
                 "quinone",
                 "Quinone",

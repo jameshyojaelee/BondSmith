@@ -714,7 +714,13 @@ impl McpServer {
                     .and_then(|v| v.get("nmr_experiment"))
                     .is_some_and(|v| !v.is_null())
                     || self.ctx.live_nmr_snapshot.is_some();
-                let active_study = live_study.or_else(|| self.ctx.active_study_summary.clone());
+                let mut active_study =
+                    live_study.or_else(|| self.ctx.active_study_summary.clone());
+                if self.ctx.privacy_tier.redacts_paths()
+                    && let Some(ref mut study_val) = active_study
+                {
+                    redact_active_study_host_paths(study_val);
+                }
                 json!({
                     "active_study": active_study,
                     "active_scene": self.ctx.active_scene,
@@ -1062,6 +1068,40 @@ fn drain_ready_responses<W: Write>(
         }
     }
     Ok(())
+}
+
+fn redact_active_study_host_paths(study: &mut Value) {
+    fn to_basename(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        trimmed
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or("redacted")
+            .to_owned()
+    }
+
+    if let Some(obj) = study.as_object_mut() {
+        if let Some(dp) = obj.get("document_path").and_then(Value::as_str) {
+            let basename = to_basename(dp);
+            obj.insert(
+                "document_path".to_owned(),
+                if basename.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(basename)
+                },
+            );
+        }
+        if let Some(nmr) = obj.get_mut("nmr_experiment").and_then(Value::as_object_mut)
+            && let Some(folder) = nmr.get("folder").and_then(Value::as_str)
+        {
+            let basename = to_basename(folder);
+            nmr.insert("folder".to_owned(), Value::String(basename));
+        }
+    }
 }
 
 fn json_rpc_ok(id: Value, result: Value) -> Value {

@@ -312,6 +312,19 @@ fn study_summary(engine: &EngineCore) -> Value {
     let study = engine.study_state("");
     let report = engine.current_lint_report();
     let p = &engine.properties;
+    let mut nmr_experiment = engine.bruker_summary();
+    if let Some(ref mut nmr_val) = nmr_experiment
+        && let Some(obj) = nmr_val.as_object_mut()
+        && let Some(folder) = obj.get("folder").and_then(Value::as_str).map(ToOwned::to_owned)
+    {
+        let base = folder
+            .trim()
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        obj.insert("folder".to_owned(), Value::String(base));
+    }
     json!({
         "source": "bondsmith_ios",
         "document_name": study.document_name,
@@ -330,7 +343,7 @@ fn study_summary(engine: &EngineCore) -> Value {
         "compound_count": engine.slots.len(),
         "multiplets_count": engine.multiplets.len(),
         "assignments_count": engine.assignments.len(),
-        "nmr_experiment": engine.bruker_summary(),
+        "nmr_experiment": nmr_experiment,
         "error_count": report.error_count,
         "warning_count": report.warning_count,
         "info_count": report.info_count,
@@ -347,6 +360,11 @@ fn tool_context(snapshot: &ChatSnapshot, paths: &StudioPaths) -> ToolContext {
     let _ = std::fs::create_dir_all(&vault_root);
     let _ = std::fs::create_dir_all(&export_dir);
     let mut ctx = ToolContext::new()
+        .with_privacy_tier(if bondsmith_ai::is_strict_offline(None) {
+            bondsmith_ai::PrivacyTier::StrictOffline
+        } else {
+            bondsmith_ai::PrivacyTier::SummaryOnly
+        })
         .with_scene(snapshot.scene.clone())
         .with_exporter(Arc::new(ChemRenderExporter::new()))
         .with_workspace_root(vault_root)

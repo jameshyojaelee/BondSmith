@@ -5416,9 +5416,10 @@ impl EngineCore {
     }
 
     /// Exports a semantic grouped editable-text transparent SVG plus an OSI v2
-    /// `osi.molecule/1` chemistry sidecar (`<stem>.osi-molecule.json`) to a safe temp directory
-    /// and opens the SVG in FigSmith on macOS (or returns `ok: false` with a clear manual-open
-    /// message on other operating systems).
+    /// `osi.molecule/1` chemistry sidecar (`<stem>.osi-molecule.json`) to a private per-user
+    /// `0700` handoff directory (never a predictable world-accessible `/tmp/bondsmith-figsmith`
+    /// path), hashing the rendered SVG bytes directly in memory before writing both files
+    /// atomically with `0600` permissions, and opens the SVG in FigSmith on macOS.
     pub fn export_open_in_figsmith(&mut self) -> Result<ActionReceipt, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static FIGSMITH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -5427,9 +5428,11 @@ impl EngineCore {
         if scheme_ops::fragment_is_empty(&self.scene) {
             return Err("Canvas is empty: nothing to export to FigSmith".into());
         }
-        let dir = std::env::temp_dir().join("bondsmith-figsmith");
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create FigSmith handoff dir: {e}"))?;
+        // Refresh properties before serializing `osi.molecule/1` so SMILES/InChIKey/formula/MW
+        // are always up to date instead of stale `"pending"`.
+        self.refresh_properties(true);
+
+        let dir = private_figsmith_handoff_dir()?;
         let slug: String = self
             .properties
             .label
@@ -5457,30 +5460,80 @@ impl EngineCore {
         let stem = format!("{slug}-{}-{stamp}-{seq}", std::process::id());
         let svg_path = dir.join(format!("{stem}.svg"));
         let sidecar_path = dir.join(format!("{stem}.osi-molecule.json"));
-        self.export_structure_with_options("svg", &svg_path, true, false, 600)?;
 
-        // Write OSI v2 chemistry sidecar alongside the SVG via symlink-safe atomic write so
-        // chemistry metadata survives FigSmith's SVG firewall.
-        let svg_bytes = std::fs::read(&svg_path).map_err(|e| {
-            format!(
-                "cannot read exported FigSmith SVG {}: {e}",
-                svg_path.display()
-            )
-        })?;
+        // Render SVG directly into memory so `raw_svg_sha256` hashes the exact rendered bytes
+        // with zero write-then-read TOCTOU window.
+        let style = self.active_style();
+        let scene = self.scene.clone();
+        let compile_scene_in = self.scene_for_compile();
+        let layout_opts = self.layout_options();
+        let display_scene = compile_scene(&compile_scene_in, &style, self.fonts_mut(), layout_opts)
+            .map_err(|e| format!("layout compile failed: {e}"))?;
+        let svg_bytes = render_svg_with_options(
+            &display_scene,
+            &scene,
+            ExportOptions {
+                transparent_bg: true,
+                outline_text: false,
+                dpi: 600,
+            },
+        )
+        .map_err(|e| format!("chem-render SVG failed: {e}"))?
+        .into_bytes();
+
         let mut hasher = Sha256::new();
         hasher.update(&svg_bytes);
         let raw_svg_sha256 = format!("{:x}", hasher.finalize());
-        let sidecar = serde_json::json!({
-            "schema_version": "osi.molecule/1",
-            "raw_svg_sha256": raw_svg_sha256,
-            "app_version": env!("CARGO_PKG_VERSION"),
-            "compound_id": self.active_compound_id(),
-            "label": self.properties.label,
-            "smiles": crate::v04_dto::clean_live_smiles(&self.properties.smiles),
-            "scene": &self.scene,
-        });
+
+        let mut sidecar = chem_model::OsiMoleculeV1::new(
+            raw_svg_sha256,
+            env!("CARGO_PKG_VERSION"),
+            scene.clone(),
+        );
+        sidecar.bond_length_pt = Some(style.geometry.fixed_bond_length_pt);
+        sidecar.style_id = Some(style.id.clone());
+        sidecar.compound_id = Some(self.active_compound_id().to_owned());
+        sidecar.label = Some(self.properties.label.clone());
+        sidecar.smiles = crate::v04_dto::clean_live_smiles(&self.properties.smiles)
+            .map(ToOwned::to_owned)
+            .or_else(|| chem_model::naming::scene_to_smiles(&scene));
+        sidecar.inchi_key = (!self.properties.inchi_key.trim().is_empty()
+            && self.properties.inchi_key != "—")
+            .then(|| self.properties.inchi_key.clone());
+        sidecar.formula = (!self.properties.formula.trim().is_empty()
+            && self.properties.formula != "—")
+            .then(|| self.properties.formula.clone());
+        if self.properties.ciaaw_mw.is_finite() && self.properties.ciaaw_mw > 0.0 {
+            sidecar.molecular_weight = Some(self.properties.ciaaw_mw);
+        }
+        if self.properties.codata_exact_mass.is_finite() && self.properties.codata_exact_mass > 0.0 {
+            sidecar.exact_mass = Some(self.properties.codata_exact_mass);
+        }
+        let comps = chem_model::stoich::extract_reaction_components(&scene);
+        if comps.len() >= 2 {
+            let table = chem_model::stoich::compute_stoichiometry(&comps, 1.0, None);
+            sidecar.stoichiometry_summary = Some(chem_model::OsiStoichiometrySummary {
+                scale_mmol: table.scale_mmol,
+                limiting_reagent: table
+                    .rows
+                    .iter()
+                    .find(|r| r.is_limiting)
+                    .map(|r| r.name.clone()),
+                yield_pct: table.rows.iter().find_map(|r| r.yield_pct),
+                component_count: table.rows.len(),
+            });
+        }
+        if let Some(ref session) = self.bruker
+            && chem_model::is_valid_sha256_hex(&session.exp.digests.fid_sha256)
+        {
+            sidecar
+                .raw_input_sha256s
+                .push(session.exp.digests.fid_sha256.clone());
+        }
         let sidecar_bytes = serde_json::to_vec_pretty(&sidecar)
             .map_err(|e| format!("serialize FigSmith OSI molecule sidecar: {e}"))?;
+
+        atomic_write_file(&svg_path, &svg_bytes)?;
         atomic_write_file(&sidecar_path, &sidecar_bytes)?;
 
         #[cfg(all(target_os = "macos", not(test)))]
@@ -10430,9 +10483,128 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 const MAX_CDX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DOCUMENT_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Returns a private per-user `0700` staging directory for BondSmith -> FigSmith handoff
+/// artifacts (never a predictable world-accessible `/tmp/bondsmith-figsmith` path), verifying
+/// non-symlink status and effective-UID ownership on Unix.
+fn private_figsmith_handoff_dir() -> Result<PathBuf, String> {
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Caches")
+                .join("BondSmith")
+                .join("figsmith-handoff")
+        })
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("BondSmith").join("figsmith-handoff"))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE").map(|h| {
+                    PathBuf::from(h)
+                        .join("AppData")
+                        .join("Local")
+                        .join("BondSmith")
+                        .join("figsmith-handoff")
+                })
+            })
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("BondSmith").join("figsmith-handoff"))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| {
+                    PathBuf::from(h)
+                        .join(".cache")
+                        .join("BondSmith")
+                        .join("figsmith-handoff")
+                })
+            })
+    };
+
+    let dir = match base {
+        Some(p) => p,
+        None => std::env::temp_dir().join(format!("bondsmith-figsmith-{}", Uuid::new_v4())),
+    };
+
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing unsafe FigSmith handoff directory `{}`",
+                    dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[allow(unused_mut)]
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&dir)
+                .map_err(|e| format!("cannot create FigSmith handoff dir {}: {e}", dir.display()))?;
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect FigSmith handoff dir {}: {e}",
+                dir.display()
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let meta = std::fs::symlink_metadata(&dir)
+            .map_err(|e| format!("cannot stat FigSmith handoff dir {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing symlinked FigSmith handoff directory `{}`",
+                dir.display()
+            ));
+        }
+        // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "refusing FigSmith handoff directory `{}` not owned by current user",
+                dir.display()
+            ));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot secure FigSmith handoff dir {}: {e}", dir.display()))?;
+    }
+
+    Ok(dir)
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
+    Ok(file)
+}
+
 fn has_cdx_magic(path: &Path) -> bool {
     use std::io::Read as _;
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = open_regular_file_nofollow(path) else {
         return false;
     };
     let mut magic = [0u8; 8];
@@ -10441,7 +10613,7 @@ fn has_cdx_magic(path: &Path) -> bool {
 
 fn has_zip_magic(path: &Path) -> bool {
     use std::io::Read as _;
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = open_regular_file_nofollow(path) else {
         return false;
     };
     let mut magic = [0u8; 4];
@@ -10451,7 +10623,7 @@ fn has_zip_magic(path: &Path) -> bool {
 
 fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let file = open_regular_file_nofollow(path)?;
     let mut buf = Vec::new();
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)

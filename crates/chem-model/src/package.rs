@@ -77,6 +77,12 @@ pub enum PackageError {
     UnsafeArchiveEntry(String),
     #[error("missing required package file `{0}`")]
     MissingRequiredFile(String),
+    #[error("integrity mismatch for spectrum `{spectrum_id}` raw files: expected SHA-256 `{expected}`, computed `{actual}`")]
+    IntegrityMismatch {
+        spectrum_id: String,
+        expected: String,
+        actual: String,
+    },
     #[error("package validation error: {0}")]
     Validation(String),
 }
@@ -91,6 +97,101 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Computes a canonical lowercase hex SHA-256 digest over a `.chem`/`.chemz` spectrum's
+/// embedded `raw_files` map: prefers the raw `fid` / `ser` / `1r` file (matching `spectra-io`'s
+/// `RawDigests::fid_sha256`), falling back to a single file's digest or a deterministic sorted
+/// tree digest across all embedded raw entries.
+#[must_use]
+pub fn compute_raw_files_sha256(raw_files: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    if raw_files.is_empty() {
+        return None;
+    }
+    if let Some((_, bytes)) = find_primary_raw_entry(raw_files) {
+        return Some(sha256_hex(bytes));
+    }
+    if raw_files.len() == 1
+        && let Some(bytes) = raw_files.values().next()
+    {
+        return Some(sha256_hex(bytes));
+    }
+    Some(canonical_raw_tree_sha256(raw_files))
+}
+
+fn find_primary_raw_entry(raw_files: &BTreeMap<String, Vec<u8>>) -> Option<(&str, &[u8])> {
+    for target in ["fid", "ser", "1r"] {
+        if let Some((k, v)) = raw_files.iter().find(|(k, _)| {
+            k.rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case(target))
+        }) {
+            return Some((k.as_str(), v.as_slice()));
+        }
+    }
+    None
+}
+
+fn canonical_raw_tree_sha256(raw_files: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in raw_files {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn verify_embedded_raw_sha256(
+    sid: &str,
+    expected: &str,
+    raw_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), PackageError> {
+    if raw_files.is_empty() || expected.is_empty() {
+        return Ok(());
+    }
+    let primary = compute_raw_files_sha256(raw_files).unwrap_or_default();
+    if primary == expected {
+        return Ok(());
+    }
+    // Also accept `spectra-io`'s combined `fid_acqus_sha256` (`sha256(fid || acqus)`) and
+    // full canonical tree hash.
+    if let Some((_, fid_bytes)) = find_primary_raw_entry(raw_files)
+        && let Some((_, acqus_bytes)) = raw_files.iter().find(|(k, _)| {
+            k.rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case("acqus"))
+        })
+    {
+        let mut h = Sha256::new();
+        h.update(fid_bytes);
+        h.update(acqus_bytes);
+        let digest = h.finalize();
+        let mut combined = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(combined, "{byte:02x}");
+        }
+        if combined == expected {
+            return Ok(());
+        }
+    }
+    let tree = canonical_raw_tree_sha256(raw_files);
+    if tree == expected {
+        return Ok(());
+    }
+    Err(PackageError::IntegrityMismatch {
+        spectrum_id: sid.to_owned(),
+        expected: expected.to_owned(),
+        actual: primary,
+    })
 }
 
 /// Returns `true` iff `s` is a valid 64-character lowercase hexadecimal SHA-256 string.
@@ -425,6 +526,7 @@ fn resolve_preview_svg(study: &Study) -> Result<String, PackageError> {
             actual_bytes: svg.len(),
         });
     }
+    validate_preview_svg_safe(&svg)?;
     Ok(svg)
 }
 
@@ -497,12 +599,14 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
                 compound_id: cid.clone(),
                 source,
             })?;
+        validate_compound_metadata_floats(&cid, &meta)?;
         let assignments: Vec<AssignmentLink> =
             if files.contains_key(&format!("compounds/{cid}/assignments.json")) {
                 parse_json_entry(files, &format!("compounds/{cid}/assignments.json"))?
             } else {
                 Vec::new()
             };
+        validate_assignments_floats(&cid, &assignments)?;
 
         let prefix = format!("compounds/{cid}/spectra/");
         let mut spectrum_ids = std::collections::BTreeSet::new();
@@ -531,12 +635,26 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
                     digest: spec_meta.raw_sha256,
                 });
             }
+            validate_spectrum_meta_floats(&cid, &sid, &spec_meta)?;
+            if spec_meta.spectrometer_mhz < 0.0 {
+                return Err(PackageError::Validation(format!(
+                    "negative spectrometer_mhz ({}) for spectrum `{sid}`",
+                    spec_meta.spectrometer_mhz
+                )));
+            }
             let recipe: DspRecipe =
                 if files.contains_key(&format!("compounds/{cid}/spectra/{sid}/recipe.json")) {
                     parse_json_entry(files, &format!("compounds/{cid}/spectra/{sid}/recipe.json"))?
                 } else {
                     DspRecipe::default()
                 };
+            validate_dsp_recipe_floats(&cid, &sid, &recipe)?;
+            if recipe.baseline.lambda <= 0.0 {
+                return Err(PackageError::Validation(format!(
+                    "non-positive baseline.lambda ({}) for spectrum `{sid}`",
+                    recipe.baseline.lambda
+                )));
+            }
             let multiplets: Vec<MultipletRecord> =
                 if files.contains_key(&format!("compounds/{cid}/spectra/{sid}/multiplets.json")) {
                     parse_json_entry(
@@ -546,6 +664,15 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
                 } else {
                     Vec::new()
                 };
+            validate_multiplets_floats(&cid, &sid, &multiplets)?;
+            for (idx, m) in multiplets.iter().enumerate() {
+                if m.ppm_high < m.ppm_low {
+                    return Err(PackageError::Validation(format!(
+                        "multiplet[{idx}] in spectrum `{sid}` has ppm_high ({}) < ppm_low ({})",
+                        m.ppm_high, m.ppm_low
+                    )));
+                }
+            }
             let raw_prefix = format!("compounds/{cid}/spectra/{sid}/raw/");
             let mut raw_files = BTreeMap::new();
             for (path, bytes) in files {
@@ -556,6 +683,7 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
                     raw_files.insert(rel.to_owned(), bytes.clone());
                 }
             }
+            verify_embedded_raw_sha256(&sid, &spec_meta.raw_sha256, &raw_files)?;
             spectra.insert(
                 sid,
                 SpectrumRecord {
@@ -612,19 +740,41 @@ pub fn save_chem_dir(study: &Study, dest_dir: &Path) -> Result<(), PackageError>
     let backup_dir = parent.join(format!(".{base_name}.bak-{token}"));
 
     let write_res: Result<(), PackageError> = (|| {
-        fs::create_dir(&tmp_dir).map_err(|source| PackageError::Io {
+        #[allow(unused_mut)]
+        let mut dir_builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            dir_builder.mode(0o700);
+        }
+        dir_builder.create(&tmp_dir).map_err(|source| PackageError::Io {
             path: tmp_dir.clone(),
             source,
         })?;
         for (rel_path, contents) in &files {
             let full_path = tmp_dir.join(rel_path);
             if let Some(p) = full_path.parent() {
-                fs::create_dir_all(p).map_err(|source| PackageError::Io {
+                #[allow(unused_mut)]
+                let mut sub_builder = fs::DirBuilder::new();
+                sub_builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    sub_builder.mode(0o700);
+                }
+                sub_builder.create(p).map_err(|source| PackageError::Io {
                     path: p.to_path_buf(),
                     source,
                 })?;
             }
-            let mut file = File::create(&full_path).map_err(|source| PackageError::Io {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&full_path).map_err(|source| PackageError::Io {
                 path: full_path.clone(),
                 source,
             })?;
@@ -645,7 +795,7 @@ pub fn save_chem_dir(study: &Study, dest_dir: &Path) -> Result<(), PackageError>
         return Err(err);
     }
 
-    let existed = fs::metadata(dest_dir).is_ok();
+    let existed = fs::symlink_metadata(dest_dir).is_ok();
     if existed {
         fs::rename(dest_dir, &backup_dir).map_err(|source| {
             let _ = fs::remove_dir_all(&tmp_dir);
@@ -689,7 +839,7 @@ pub fn load_chem_dir(src_dir: &Path) -> Result<Study, PackageError> {
     }
     let mut files = BTreeMap::new();
     let mut total_bytes = 0u64;
-    collect_dir_files(src_dir, src_dir, &mut files, &mut total_bytes)?;
+    collect_dir_files(src_dir, src_dir, 0, &mut files, &mut total_bytes)?;
     reconstruct_study(&files)
 }
 
@@ -726,68 +876,137 @@ fn open_package_file_nofollow(path: &Path) -> Result<File, PackageError> {
     }
 }
 
-fn validate_preview_svg_safe(svg: &str) -> Result<(), PackageError> {
+/// Strict XML-allowlist validator for untrusted `preview.svg` entries (aligned with
+/// `osi-core::svg_firewall::sanitize_svg`). Rejects DTDs/ENTITYs, processing instructions,
+/// active/script/SMIL/foreignObject elements, `on*` event handler attributes (on elements only,
+/// never false-positiving on benign `<text>one = 2</text>`), `<style>` / `url(` / `@import`,
+/// and any `href`/`xlink:href` other than an internal `#fragment`.
+pub fn validate_preview_svg_safe(svg: &str) -> Result<(), PackageError> {
+    if svg.is_empty() || svg.len() > MAX_PREVIEW_SVG_BYTES || svg.contains('\0') {
+        return Err(PackageError::InvalidPreviewSvg);
+    }
     let lower = svg.to_ascii_lowercase();
-    if !lower.contains("<svg") || lower.contains('\0') {
+    if lower.contains("<!doctype") || lower.contains("<!entity") {
         return Err(PackageError::InvalidPreviewSvg);
     }
-    // Reject active content, foreignObject, external network URIs, and inline event handlers.
-    const FORBIDDEN_SNIPPETS: &[&str] = &[
-        "<script",
-        ":script",
-        "<foreignobject",
-        ":foreignobject",
-        "<iframe",
-        ":iframe",
-        "<object",
-        ":object",
-        "<embed",
-        ":embed",
-        "javascript:",
-        "vbscript:",
-        "data:text/html",
-        "href=\"http://",
-        "href=\"https://",
-        "href='http://",
-        "href='https://",
+    let doc = roxmltree::Document::parse_with_options(
+        svg,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 50_000,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| PackageError::InvalidPreviewSvg)?;
+
+    let root = doc.root_element();
+    if !root.tag_name().name().eq_ignore_ascii_case("svg") {
+        return Err(PackageError::InvalidPreviewSvg);
+    }
+
+    const ALLOWED_ELEMENTS: &[&str] = &[
+        "svg",
+        "g",
+        "defs",
+        "clippath",
+        "rect",
+        "circle",
+        "ellipse",
+        "line",
+        "polyline",
+        "polygon",
+        "path",
+        "text",
+        "tspan",
+        "title",
+        "desc",
+        "lineargradient",
+        "radialgradient",
+        "stop",
     ];
-    if FORBIDDEN_SNIPPETS.iter().any(|pat| lower.contains(pat)) {
-        return Err(PackageError::InvalidPreviewSvg);
-    }
-    // Scan for `on[a-z]+\s*=` event handler attributes preceded by ASCII whitespace/quote/delimiter.
-    let bytes = lower.as_bytes();
-    let mut i = 0usize;
-    while i + 3 < bytes.len() {
-        let prev_is_delim = i == 0
-            || bytes[i - 1].is_ascii_whitespace()
-            || matches!(bytes[i - 1], b'"' | b'\'' | b'/');
-        if prev_is_delim
-            && bytes[i] == b'o'
-            && bytes[i + 1] == b'n'
-            && bytes[i + 2].is_ascii_lowercase()
-        {
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j].is_ascii_lowercase() {
-                j += 1;
-            }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
+
+    for node in doc.descendants() {
+        match node.node_type() {
+            roxmltree::NodeType::PI => {
+                // Allow only standard `<?xml ...?>` declaration (which roxmltree does not emit as PI);
+                // reject all XML processing instructions (`<?xml-stylesheet ...?>`, etc.).
                 return Err(PackageError::InvalidPreviewSvg);
             }
+            roxmltree::NodeType::Element => {
+                let tag = node.tag_name().name().to_ascii_lowercase();
+                if !ALLOWED_ELEMENTS.contains(&tag.as_str()) {
+                    return Err(PackageError::InvalidPreviewSvg);
+                }
+                for attr in node.attributes() {
+                    let name = attr.name().to_ascii_lowercase();
+                    let val = attr.value().trim();
+                    let val_lower = val.to_ascii_lowercase();
+
+                    // Reject all DOM event handlers (`onload`, `onclick`, `onbegin`, etc.).
+                    if name.starts_with("on") && name.len() >= 3 {
+                        return Err(PackageError::InvalidPreviewSvg);
+                    }
+                    // Reject script/HTML data schemes anywhere in attribute values.
+                    if val_lower.contains("javascript:")
+                        || val_lower.contains("vbscript:")
+                        || val_lower.contains("data:text/html")
+                        || val_lower.contains("data:image/svg+xml")
+                    {
+                        return Err(PackageError::InvalidPreviewSvg);
+                    }
+                    // Reject inline CSS external fetches / imports.
+                    if name == "style"
+                        && (val_lower.contains("url(")
+                            || val_lower.contains("@import")
+                            || val_lower.contains("expression("))
+                    {
+                        return Err(PackageError::InvalidPreviewSvg);
+                    }
+                    // Reject external/protocol-relative/file URIs in `href` / `xlink:href`.
+                    if name == "href" || name.ends_with(":href") {
+                        let valid_fragment = val.starts_with('#')
+                            && val.len() > 1
+                            && val[1..]
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+                        if !valid_fragment {
+                            return Err(PackageError::InvalidPreviewSvg);
+                        }
+                    }
+                    // Allow `url(#local-id)` only for paint/clip-path references.
+                    if val_lower.contains("url(") {
+                        let is_local_paint = matches!(name.as_str(), "fill" | "stroke" | "clip-path")
+                            && val.starts_with("url(#")
+                            && val.ends_with(')')
+                            && val[5..val.len() - 1]
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+                        if !is_local_paint {
+                            return Err(PackageError::InvalidPreviewSvg);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        i += 1;
     }
     Ok(())
 }
 
+const MAX_DIR_DEPTH: usize = 32;
+
 fn collect_dir_files(
     root: &Path,
     dir: &Path,
+    depth: usize,
     out: &mut BTreeMap<String, Vec<u8>>,
     total_bytes: &mut u64,
 ) -> Result<(), PackageError> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(PackageError::Validation(format!(
+            "package directory recursion exceeds maximum depth of {MAX_DIR_DEPTH}"
+        )));
+    }
     let entries = fs::read_dir(dir).map_err(|source| PackageError::Io {
         path: dir.to_path_buf(),
         source,
@@ -803,14 +1022,17 @@ fn collect_dir_files(
             source,
         })?;
         if file_type.is_symlink() {
-            continue;
+            return Err(PackageError::UnsafeArchiveEntry(format!(
+                "refusing symlink entry inside package directory: `{}`",
+                path.display()
+            )));
         }
         if file_type.is_dir() {
             // Skip gitignored `exports/` if present inside a user package.
             if path.strip_prefix(root).ok().and_then(|p| p.to_str()) == Some("exports") {
                 continue;
             }
-            collect_dir_files(root, &path, out, total_bytes)?;
+            collect_dir_files(root, &path, depth + 1, out, total_bytes)?;
         } else if file_type.is_file() {
             if out.len() >= MAX_PACKAGE_ENTRIES {
                 return Err(PackageError::Validation(format!(
@@ -878,14 +1100,17 @@ pub fn save_chemz(study: &Study, dest_zip: &Path) -> Result<(), PackageError> {
     let tmp_path = parent.join(format!(".{base_name}.tmp-{}", Uuid::new_v4()));
 
     let write_res: Result<(), PackageError> = (|| {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|source| PackageError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp_path).map_err(|source| PackageError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
         let mut writer = ZipWriter::new(file);
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
@@ -936,10 +1161,8 @@ pub fn save_chemz(study: &Study, dest_zip: &Path) -> Result<(), PackageError> {
 
 /// Loads a [`Study`] directly from a `.chemz` ZIP archive without writing temp files to disk.
 pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
-    let file = File::open(src_zip).map_err(|source| PackageError::Io {
-        path: src_zip.to_path_buf(),
-        source,
-    })?;
+    reject_symlinks(src_zip)?;
+    let file = open_package_file_nofollow(src_zip)?;
     let mut archive = ZipArchive::new(file).map_err(|source| PackageError::Zip {
         path: src_zip.to_path_buf(),
         source,
@@ -961,13 +1184,32 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
     }
 
     let mut files = BTreeMap::new();
-    let mut seen_names = BTreeSet::new();
+    let mut seen_names_ci = BTreeSet::new();
     let mut total_bytes: u64 = 0;
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx).map_err(|source| PackageError::Zip {
             path: src_zip.to_path_buf(),
             source,
         })?;
+        // Reject symlinks and special device/FIFO entries encoded in Unix external attributes.
+        if entry.is_symlink() {
+            return Err(PackageError::UnsafeArchiveEntry(
+                "refusing symlink ZIP entry".to_owned(),
+            ));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let file_type_bits = mode & 0o170000;
+            if file_type_bits == 0o120000
+                || (file_type_bits != 0
+                    && file_type_bits != 0o100000
+                    && file_type_bits != 0o040000)
+            {
+                return Err(PackageError::UnsafeArchiveEntry(format!(
+                    "refusing symlink or special ZIP entry (mode {:06o})",
+                    mode
+                )));
+            }
+        }
         if entry.is_dir() {
             continue;
         }
@@ -981,9 +1223,9 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
         if !is_safe_archive_path(&name) {
             return Err(PackageError::UnsafeArchiveEntry(name));
         }
-        if !seen_names.insert(name.clone()) {
+        if !seen_names_ci.insert(name.to_ascii_lowercase()) {
             return Err(PackageError::Validation(format!(
-                "duplicate archive entry `{name}`"
+                "duplicate or case-colliding archive entry `{name}`"
             )));
         }
         if name.starts_with("exports/") {

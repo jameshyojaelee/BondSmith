@@ -249,6 +249,12 @@ pub fn import_mol_v2000(text: &str) -> Result<SceneGraph, ImportError> {
                         detail: format!("M  CHG atom index {idx} out of range"),
                     });
                 }
+                if !(-15..=15).contains(&val) {
+                    return Err(ImportError::InvalidAtomLine {
+                        line: line_no,
+                        detail: format!("M  CHG value {val} outside CTfile range -15..=+15"),
+                    });
+                }
                 let chg = i8::try_from(val).map_err(|_| ImportError::InvalidAtomLine {
                     line: line_no,
                     detail: format!("M  CHG value {val} out of i8 range"),
@@ -269,7 +275,12 @@ pub fn import_mol_v2000(text: &str) -> Result<SceneGraph, ImportError> {
                         detail: format!("M  ISO atom index {idx} out of range"),
                     });
                 }
-                if val > 0 {
+                if val < 0 {
+                    return Err(ImportError::InvalidAtomLine {
+                        line: line_no,
+                        detail: format!("negative M  ISO value {val}"),
+                    });
+                } else if val > 0 {
                     let iso = u16::try_from(val).map_err(|_| ImportError::InvalidAtomLine {
                         line: line_no,
                         detail: format!("M  ISO value {val} out of u16 range"),
@@ -293,6 +304,12 @@ pub fn import_mol_v2000(text: &str) -> Result<SceneGraph, ImportError> {
                         detail: format!("M  RAD atom index {idx} out of range"),
                     });
                 }
+                if !(0..=3).contains(&val) {
+                    return Err(ImportError::InvalidAtomLine {
+                        line: line_no,
+                        detail: format!("invalid M  RAD code {val} (expected 0..=3)"),
+                    });
+                }
                 scene.atoms[idx - 1].radical_electrons = map_ctfile_radical(val);
             }
         }
@@ -301,7 +318,7 @@ pub fn import_mol_v2000(text: &str) -> Result<SceneGraph, ImportError> {
     if !coordination_bonds.is_empty() {
         set_scene_coordination_bonds(&mut scene, &coordination_bonds);
     }
-    normalize_and_scale_mol(&mut scene);
+    normalize_and_scale_mol(&mut scene)?;
     scene.validate()?;
     Ok(scene)
 }
@@ -358,6 +375,8 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
 
     let mut section = Section::Root;
     let mut saw_ctab = false;
+    let mut seen_end_ctab = false;
+    let mut expected_counts: Option<(usize, usize)> = None;
     let mut saw_sgroup = false;
     let mut saw_collection = false;
     let mut scene = SceneGraph::new(DEFAULT_STYLE_ID);
@@ -374,7 +393,8 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
             section = Section::Ctab;
             continue;
         }
-        if trimmed == "END CTAB" {
+        if trimmed == "END CTAB" && section == Section::Ctab {
+            seen_end_ctab = true;
             section = Section::Root;
             continue;
         }
@@ -436,6 +456,7 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
                             "V3000 bond count {n_bonds} exceeds {MAX_IMPORT_BONDS}"
                         )));
                     }
+                    expected_counts = Some((n_atoms, n_bonds));
                 }
             }
             Section::Atom => {
@@ -498,6 +519,12 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
                                     line: line_no,
                                     detail: format!("invalid CHG `{v}`"),
                                 })?;
+                                if !(-15..=15).contains(&chg) {
+                                    return Err(ImportError::InvalidAtomLine {
+                                        line: line_no,
+                                        detail: format!("V3000 CHG {chg} outside CTfile range -15..=+15"),
+                                    });
+                                }
                                 atom.formal_charge = chg;
                             }
                             "MASS" => {
@@ -515,6 +542,12 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
                                         line: line_no,
                                         detail: format!("invalid RAD `{v}`"),
                                     })?;
+                                if !(0..=3).contains(&rad_code) {
+                                    return Err(ImportError::InvalidAtomLine {
+                                        line: line_no,
+                                        detail: format!("invalid V3000 RAD code {rad_code} (expected 0..=3)"),
+                                    });
+                                }
                                 atom.radical_electrons = map_ctfile_radical(rad_code);
                             }
                             _ => {}
@@ -577,11 +610,23 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
                     });
                 }
                 let (order, coord_kind) = map_mol_bond_order(order_code, line_no)?;
+                let raw_bond_idx: u64 =
+                    tokens[0].parse().map_err(|_| ImportError::InvalidBondLine {
+                        line: line_no,
+                        detail: format!("invalid V3000 bond index `{}`", tokens[0]),
+                    })?;
+                if raw_bond_idx == 0 {
+                    return Err(ImportError::InvalidBondLine {
+                        line: line_no,
+                        detail: "V3000 bond index must be >= 1".to_owned(),
+                    });
+                }
                 let bond_id = BondId(next_bond_seq);
-                if let Ok(raw_bond_idx) = tokens[0].parse::<u64>()
-                    && raw_bond_idx > 0
-                {
-                    bond_id_map.entry(raw_bond_idx).or_insert(bond_id);
+                if bond_id_map.insert(raw_bond_idx, bond_id).is_some() {
+                    return Err(ImportError::InvalidBondLine {
+                        line: line_no,
+                        detail: format!("duplicate V3000 bond index {raw_bond_idx}"),
+                    });
                 }
                 let mut bond = SceneBond::new(bond_id, begin, end, order);
                 next_bond_seq += 1;
@@ -626,8 +671,27 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
 
     if !saw_ctab {
         return Err(ImportError::InvalidFormat(
-            "V3000 molblock missing `M  V30 BEGIN CTAB`".to_owned(),
+            "V3000 molblock missing `M  V3000 BEGIN CTAB`".to_owned(),
         ));
+    }
+    if !seen_end_ctab || section != Section::Root {
+        return Err(ImportError::InvalidFormat(
+            "truncated V3000 molblock: missing `END CTAB` or unclosed section".to_owned(),
+        ));
+    }
+    if let Some((exp_atoms, exp_bonds)) = expected_counts {
+        if scene.atoms.len() != exp_atoms {
+            return Err(ImportError::InvalidFormat(format!(
+                "V3000 atom count mismatch: COUNTS declared {exp_atoms}, parsed {}",
+                scene.atoms.len()
+            )));
+        }
+        if scene.bonds.len() != exp_bonds {
+            return Err(ImportError::InvalidFormat(format!(
+                "V3000 bond count mismatch: COUNTS declared {exp_bonds}, parsed {}",
+                scene.bonds.len()
+            )));
+        }
     }
 
     if !coordination_bonds.is_empty() {
@@ -693,7 +757,7 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
         }
     }
 
-    normalize_and_scale_mol(&mut scene);
+    normalize_and_scale_mol(&mut scene)?;
     scene.validate()?;
     Ok(scene)
 }
@@ -1080,22 +1144,39 @@ fn split_v3000_tokens(line: &str) -> Vec<&str> {
     tokens
 }
 
-fn normalize_and_scale_mol(scene: &mut SceneGraph) {
+fn normalize_and_scale_mol(scene: &mut SceneGraph) -> Result<(), ImportError> {
     if scene.atoms.is_empty() {
-        return;
+        return Ok(());
     }
 
-    // Center coordinates around the bounding-box midpoint before scaling.
+    // Center coordinates around the bounding-box midpoint overflow-safely before scaling.
     let (mut min_x, mut min_y, mut max_x, mut max_y) =
         (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for a in &scene.atoms {
+        if !a.position.x.is_finite() || !a.position.y.is_finite() {
+            return Err(ImportError::InvalidFormat(
+                "non-finite atom coordinates in molblock".to_owned(),
+            ));
+        }
         min_x = min_x.min(a.position.x);
         min_y = min_y.min(a.position.y);
         max_x = max_x.max(a.position.x);
         max_y = max_y.max(a.position.y);
     }
-    let cx = 0.5 * (min_x + max_x);
-    let cy = 0.5 * (min_y + max_y);
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    if !span_x.is_finite() || !span_y.is_finite() {
+        return Err(ImportError::InvalidFormat(
+            "molblock coordinate span overflows f64".to_owned(),
+        ));
+    }
+    let cx = min_x + 0.5 * span_x;
+    let cy = min_y + 0.5 * span_y;
+    if !cx.is_finite() || !cy.is_finite() {
+        return Err(ImportError::InvalidFormat(
+            "molblock coordinate midpoint overflows f64".to_owned(),
+        ));
+    }
 
     let pos_map: BTreeMap<AtomId, Point2D> =
         scene.atoms.iter().map(|a| (a.id, a.position)).collect();
@@ -1103,9 +1184,17 @@ fn normalize_and_scale_mol(scene: &mut SceneGraph) {
         .map_or(1.0, |median| DEFAULT_IMPORT_BOND_LENGTH_PT / median);
 
     for a in &mut scene.atoms {
-        a.position.x = (a.position.x - cx) * scale;
-        a.position.y = (a.position.y - cy) * scale;
+        let nx = (a.position.x - cx) * scale;
+        let ny = (a.position.y - cy) * scale;
+        if !nx.is_finite() || !ny.is_finite() {
+            return Err(ImportError::InvalidFormat(
+                "scaled molblock coordinates are non-finite".to_owned(),
+            ));
+        }
+        a.position.x = nx;
+        a.position.y = ny;
     }
+    Ok(())
 }
 
 fn median_bond_length_from_map(

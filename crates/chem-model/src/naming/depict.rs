@@ -31,14 +31,23 @@ pub struct Depiction {
     pub omitted_stereo: usize,
 }
 
-/// Draws `smiles` with bonds of `bond_len_pt`, or `None` when it cannot be read.
+/// Draws `smiles` with bonds of `bond_len_pt`, or `None` when it cannot be read or
+/// `bond_len_pt` is non-finite / out of valid drawing bounds (`1.0..=500.0 pt`).
 #[must_use]
 pub fn scene_from_smiles(smiles: &str, style_id: &str, bond_len_pt: f64) -> Option<Depiction> {
-    if smiles.len() > MAX_SMILES_BYTES {
+    if smiles.len() > MAX_SMILES_BYTES
+        || !bond_len_pt.is_finite()
+        || !(1.0..=500.0).contains(&bond_len_pt)
+    {
         return None;
     }
     let mol = parse_smiles(smiles.trim())?;
-    (mol.atoms.len() <= MAX_ATOMS).then(|| draw(mol, style_id, bond_len_pt).0)
+    if mol.atoms.len() > MAX_ATOMS {
+        return None;
+    }
+    let depiction = draw(mol, style_id, bond_len_pt).0;
+    depiction.scene.validate().ok()?;
+    Some(depiction)
 }
 
 /// The drawing of `mol`, and `mol` without the stereochemistry the drawing leaves undefined.
@@ -417,6 +426,12 @@ fn relax(
     stress_rounds: usize,
 ) -> BTreeMap<usize, P> {
     let n = atoms.len();
+    let max_rounds = if n > 0 {
+        (10_000_000usize / (n.saturating_mul(n)).max(1)).max(1)
+    } else {
+        0
+    };
+    let stress_rounds = stress_rounds.min(max_rounds);
     let index: BTreeMap<usize, usize> = atoms.iter().enumerate().map(|(i, &x)| (x, i)).collect();
     let mut p: Vec<P> = atoms.iter().map(|x| start[x]).collect();
     // Bond counts between all pairs.
@@ -1019,18 +1034,10 @@ mod tests {
             incomplete,
             [("rifampicin", 1), ("ivermectin B1a", 1), ("brefeldin A", 2)]
         );
-        // The drawings are fine; the reader does not know the charges of F-, PF6- and O2-.
-        assert_eq!(
-            unread,
-            [
-                "HATU",
-                "HBTU",
-                "PyBOP",
-                "cesium fluoride",
-                "potassium fluoride",
-                "tetrabutylammonium fluoride",
-                "silver oxide",
-            ]
+        // All built-in compounds (including F-, PF6-, and O2- salts) now survive a full round-trip.
+        assert!(
+            unread.is_empty(),
+            "all built-in compounds should round-trip cleanly, unread: {unread:?}"
         );
     }
 

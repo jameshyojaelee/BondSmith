@@ -350,15 +350,36 @@ fn format_structure_check_summary(report: &chem_model::LintReport) -> String {
     )
 }
 
+fn redact_summary_path(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn build_study_summary_json(engine: &crate::backend::EngineCore) -> Value {
     let p = &engine.properties;
     let state_dto = engine.study_state("");
     let report = engine.current_lint_report();
     let structure_check_summary = format_structure_check_summary(&report);
+    let mut nmr_experiment = engine.bruker_summary();
+    if let Some(ref mut nmr_val) = nmr_experiment
+        && let Some(obj) = nmr_val.as_object_mut()
+        && let Some(folder) = obj.get("folder").and_then(Value::as_str).map(ToOwned::to_owned)
+    {
+        obj.insert(
+            "folder".to_owned(),
+            Value::String(redact_summary_path(Some(&folder)).unwrap_or_default()),
+        );
+    }
     json!({
         "source": "bondsmith_desktop",
         "document_name": state_dto.document_name,
-        "document_path": state_dto.document_path,
+        "document_path": redact_summary_path(state_dto.document_path.as_deref()),
         "dirty": state_dto.dirty,
         "compound_id": engine.active_compound_id(),
         "label": p.label,
@@ -374,7 +395,7 @@ fn build_study_summary_json(engine: &crate::backend::EngineCore) -> Value {
         "compound_count": engine.slots.len(),
         "multiplets_count": engine.multiplets.len(),
         "assignments_count": engine.assignments.len(),
-        "nmr_experiment": engine.bruker_summary(),
+        "nmr_experiment": nmr_experiment,
         "warnings": report.warnings,
         "error_count": report.error_count,
         "warning_count": report.warning_count,

@@ -1213,7 +1213,11 @@ fn parse_smiles_raw(s: &str) -> Option<Mol> {
             }
             b'0'..=b'9' | b'%' => {
                 let digits = if c == b'%' {
-                    let d = s.get(i + 1..i + 3)?.parse::<u32>().ok()?;
+                    let slice = s.get(i + 1..i + 3)?;
+                    if !slice.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let d = slice.parse::<u32>().ok()?;
                     i += 3;
                     d
                 } else {
@@ -1337,7 +1341,7 @@ fn parse_smiles_raw(s: &str) -> Option<Mol> {
         a.h = if a.arom {
             match a.z {
                 C if has_pi => 4u8.checked_sub(valence)?,
-                C => 3u8.checked_sub(valence)?,
+                C | B => 3u8.checked_sub(valence)?,
                 _ => 0,
             }
         } else {
@@ -1405,6 +1409,12 @@ fn parse_bracket_atom(inner: &str) -> Option<(Atom, i8)> {
         if rest.starts_with("se") {
             atom.z = SE;
             len = 2;
+        } else if rest.starts_with("as") {
+            atom.z = 33;
+            len = 2;
+        } else if rest.starts_with("te") {
+            atom.z = 52;
+            len = 2;
         } else {
             atom.z = atomic_number(&first.to_ascii_uppercase().to_string())?;
         }
@@ -1422,6 +1432,13 @@ fn parse_bracket_atom(inner: &str) -> Option<(Atom, i8)> {
         let n = t.bytes().take_while(u8::is_ascii_digit).count();
         atom.h = if n > 0 { t[..n].parse().ok()? } else { 1 };
         tail = &t[n..];
+    }
+    // Strip optional Daylight/RDKit atom-map suffix (`:N`, non-empty ASCII digits) at end.
+    if let Some((before_colon, map_digits)) = tail.split_once(':') {
+        if map_digits.is_empty() || !map_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        tail = before_colon;
     }
     if let Some(sign) = tail.chars().next().filter(|c| matches!(c, '+' | '-')) {
         let run = tail.chars().take_while(|&c| c == sign).count();
@@ -2059,11 +2076,13 @@ fn missing_h(z: u8, charge: i8, valence: u8) -> Option<u8> {
         (N, -1) | (O | S | SE, 0) if z != S && z != SE => &[2],
         (O | S | SE, 1) | (B, 0) => &[3],
         (O | S | SE, -1) => &[1],
+        (O, -2) if valence == 0 => &[0],
         (S | SE, 0) => &[2, 4, 6],
         (P, 0) => &[3, 5],
+        (P, -1) if valence == 6 => &[6],
         (CL | BR | I, 0) if valence > 1 => return matches!(valence, 3 | 5 | 7).then_some(0),
         (H | F | CL | BR | I, 0) => &[1],
-        (CL | BR | I, _) if valence == 0 => &[0],
+        (F | CL | BR | I, _) if valence == 0 => &[0],
         _ => return None,
     };
     target.iter().find(|&&v| v >= valence).map(|v| v - valence)
@@ -2318,11 +2337,103 @@ fn fold_hydrogens(mol: &Mol) -> (Mol, HashMap<usize, usize>) {
 // CIP priorities
 // =================================================================================================
 
+/// CIP Rule 2 atomic mass in micro-Daltons (µDa), per IUPAC 2013 P-92.1.4.2.
+///
+/// Unspecified atoms (`isotope == 0`) use CIAAW standard atomic weights (for monoisotopic
+/// elements such as `F`, `P`, `I`, `Na`, this equals the single natural nuclide mass);
+/// explicit isotopes (`isotope > 0`) use accurate AME2020 nuclide masses so light-isotope
+/// labels (`[11C]`, `[18F]`, `[10B]`, `[1H]`, `[35Cl]`, `[79Br]`) rank strictly below
+/// natural-abundance analogues while heavier isotopes (`[13C]`, `[2H]`, `[15N]`, `[18O]`,
+/// `[37Cl]`, `[81Br]`) rank strictly above them.
+fn cip_mass_uda(z: u8, isotope: u16) -> u32 {
+    if isotope == 0 {
+        return match z {
+            0 => 0,
+            1 => 1_008_000,
+            2 => 4_002_602,
+            3 => 6_940_000,
+            4 => 9_012_183,
+            5 => 10_810_000,
+            6 => 12_011_000,
+            7 => 14_007_000,
+            8 => 15_999_000,
+            9 => 18_998_403,
+            10 => 20_179_700,
+            11 => 22_989_769,
+            12 => 24_305_000,
+            13 => 26_981_538,
+            14 => 28_085_000,
+            15 => 30_973_762,
+            16 => 32_060_000,
+            17 => 35_450_000,
+            18 => 39_948_000,
+            19 => 39_098_300,
+            20 => 40_078_000,
+            26 => 55_845_000,
+            29 => 63_546_000,
+            30 => 65_380_000,
+            32 => 72_630_000,
+            33 => 74_921_595,
+            34 => 78_971_000,
+            35 => 79_904_000,
+            46 => 106_420_000,
+            47 => 107_868_200,
+            50 => 118_710_000,
+            52 => 127_600_000,
+            53 => 126_904_472,
+            78 => 195_084_000,
+            79 => 196_966_569,
+            80 => 200_592_000,
+            other => u32::from(other).saturating_mul(2_000_000),
+        };
+    }
+    match (z, isotope) {
+        (1, 1) => 1_007_825,
+        (1, 2) => 2_014_102,
+        (1, 3) => 3_016_049,
+        (5, 10) => 10_012_937,
+        (5, 11) => 11_009_305,
+        (6, 11) => 11_011_433,
+        (6, 12) => 12_000_000,
+        (6, 13) => 13_003_355,
+        (6, 14) => 14_003_242,
+        (7, 13) => 13_005_739,
+        (7, 14) => 14_003_074,
+        (7, 15) => 15_000_109,
+        (8, 15) => 15_003_066,
+        (8, 16) => 15_994_915,
+        (8, 17) => 16_999_132,
+        (8, 18) => 17_999_160,
+        (9, 18) => 18_000_938,
+        (9, 19) => 18_998_403,
+        (11, 23) => 22_989_769,
+        (14, 28) => 27_976_927,
+        (14, 29) => 28_976_495,
+        (14, 30) => 29_973_770,
+        (15, 31) => 30_973_762,
+        (15, 32) => 31_973_907,
+        (16, 32) => 31_972_071,
+        (16, 33) => 32_971_459,
+        (16, 34) => 33_967_867,
+        (16, 35) => 34_969_032,
+        (17, 35) => 34_968_853,
+        (17, 37) => 36_965_903,
+        (35, 79) => 78_918_338,
+        (35, 81) => 80_916_290,
+        (53, 123) => 122_905_589,
+        (53, 125) => 124_904_630,
+        (53, 127) => 126_904_472,
+        (53, 131) => 130_906_125,
+        _ => u32::from(isotope).saturating_mul(1_000_000),
+    }
+}
+
 /// Node of the hierarchical digraph used by the CIP sequence rules.
 struct CipNode {
     /// Atomic number scaled by 60 so that delocalized duplicate atoms can carry a mean value.
     weight: u32,
-    mass: u16,
+    /// True atomic or nuclide mass in micro-Daltons (µDa) for CIP Rule 2.
+    mass_uda: u32,
     children: Vec<usize>,
 }
 
@@ -2335,10 +2446,10 @@ struct CipTree<'a> {
 const MAX_CIP_NODES: usize = 6_000;
 
 impl CipTree<'_> {
-    fn leaf(&mut self, weight: u32, mass: u16) -> usize {
+    fn leaf(&mut self, weight: u32, mass_uda: u32) -> usize {
         self.nodes.push(CipNode {
             weight,
-            mass,
+            mass_uda,
             children: Vec::new(),
         });
         self.nodes.len() - 1
@@ -2357,6 +2468,24 @@ impl CipTree<'_> {
         ring.iter().sum::<u32>() / u32::try_from(ring.len().max(1)).unwrap_or(1)
     }
 
+    /// Mass of the duplicate of `y` seen from `x` across a multiple bond (IUPAC P-92.1.4.2).
+    fn duplicate_mass_uda(&self, x: usize, y: usize, bond: usize) -> u32 {
+        if self.codes[bond] != AROM {
+            let ay = &self.mol.atoms[y];
+            return cip_mass_uda(ay.z, ay.isotope);
+        }
+        let ring: Vec<u64> = self.mol.adj[x]
+            .iter()
+            .filter(|&&b| self.codes[b] == AROM)
+            .map(|&b| {
+                let ay = &self.mol.atoms[self.mol.bonds[b].other(x)];
+                u64::from(cip_mass_uda(ay.z, ay.isotope))
+            })
+            .collect();
+        let avg = ring.iter().sum::<u64>() / u64::try_from(ring.len().max(1)).unwrap_or(1);
+        u32::try_from(avg).unwrap_or(u32::MAX)
+    }
+
     /// Expands `x` reached from the last atom on `path`; `None` when the tree gets too large.
     fn grow(&mut self, x: usize, path: &mut Vec<usize>, depth: usize) -> Option<usize> {
         if self.nodes.len() > MAX_CIP_NODES {
@@ -2364,7 +2493,10 @@ impl CipTree<'_> {
         }
         let atom = &self.mol.atoms[x];
         let (hydrogens, parent) = (atom.h, path.last().copied());
-        let node = self.leaf(u32::from(atom.z) * 60, atom.isotope);
+        let node = self.leaf(
+            u32::from(atom.z) * 60,
+            cip_mass_uda(atom.z, atom.isotope),
+        );
         if depth == 0 {
             return Some(node);
         }
@@ -2374,21 +2506,25 @@ impl CipTree<'_> {
             let y = self.mol.bonds[b].other(x);
             for _ in 1..self.mol.bonds[b].order {
                 let w = self.duplicate_weight(x, y, b);
-                children.push(self.leaf(w, 0));
+                let m = self.duplicate_mass_uda(x, y, b);
+                children.push(self.leaf(w, m));
             }
             if Some(y) == parent {
                 continue;
             }
             if path.contains(&y) {
-                let w = u32::from(self.mol.atoms[y].z) * 60;
-                children.push(self.leaf(w, 0));
+                let ay = &self.mol.atoms[y];
+                let w = u32::from(ay.z) * 60;
+                let m = cip_mass_uda(ay.z, ay.isotope);
+                children.push(self.leaf(w, m));
             } else {
                 children.push(self.grow(y, path, depth - 1)?);
             }
         }
         path.pop();
+        let natural_h_mass = cip_mass_uda(H, 0);
         for _ in 0..hydrogens {
-            children.push(self.leaf(60, 0));
+            children.push(self.leaf(60, natural_h_mass));
         }
         self.nodes[node].children = children;
         Some(node)
@@ -2396,7 +2532,7 @@ impl CipTree<'_> {
 
     fn key(&self, n: usize, by_mass: bool) -> u32 {
         if by_mass {
-            u32::from(self.nodes[n].mass)
+            self.nodes[n].mass_uda
         } else {
             self.nodes[n].weight
         }
@@ -2482,6 +2618,13 @@ fn cip_sorted(mol: &Mol, x: usize, skip: Option<usize>) -> Option<Vec<usize>> {
         for &y in &around {
             roots.push((tree.grow(y, &mut vec![x], depth)?, y));
         }
+        if mol.atoms[x].h == 1 {
+            // Rank implicit natural hydrogen directly alongside explicit ligands so `[1H]`
+            // (1.007825 Da) ranks strictly below implicit natural H (1.008000 Da), while
+            // explicit natural H ties with implicit H and returns `None`.
+            let h_node = tree.leaf(60, cip_mass_uda(H, 0));
+            roots.push((h_node, IMPLICIT));
+        }
         let mut memo = HashMap::new();
         let sorted = tree.sort_children(&mut memo);
         roots.sort_by(|a, b| tree.compare(b.0, a.0, &sorted, &mut memo));
@@ -2491,14 +2634,8 @@ fn cip_sorted(mol: &Mol, x: usize, skip: Option<usize>) -> Option<Vec<usize>> {
             }
         }
         let mut out: Vec<usize> = roots.iter().map(|r| r.1).collect();
-        // Protium neighbors that are graph atoms tie with an implicit hydrogen.
-        let explicit_h = around
-            .iter()
-            .any(|&y| mol.atoms[y].z == H && mol.atoms[y].isotope == 0);
-        if mol.atoms[x].h == 1 && explicit_h {
-            return None;
-        }
-        if out.len() < 4 {
+        // Lone pair on trigonal-pyramidal stereocenters (e.g. sulfoxides) has atomic number 0.
+        if mol.atoms[x].h == 0 && out.len() < 4 {
             out.push(IMPLICIT);
         }
         return Some(out);
@@ -2564,6 +2701,22 @@ fn ez_label(mol: &Mol, bond: usize) -> Option<u8> {
     } else {
         b'E'
     })
+}
+
+/// Computes pure-Rust CIP `(R/S)` atom labels and `(E/Z)` double-bond labels for `smiles`.
+///
+/// Returns `(atom_cip_labels, bond_ez_labels)` indexed by SMILES atom/bond order, or `None`
+/// if `smiles` fails to parse.
+#[must_use]
+pub fn smiles_cip_labels(smiles: &str) -> Option<(Vec<(usize, char)>, Vec<(usize, char)>)> {
+    let mol = parse_smiles(smiles.trim())?;
+    let atoms = (0..mol.atoms.len())
+        .filter_map(|x| cip_label(&mol, x).map(|c| (x, c as char)))
+        .collect();
+    let bonds = (0..mol.bonds.len())
+        .filter_map(|b| ez_label(&mol, b).map(|c| (b, c as char)))
+        .collect();
+    Some((atoms, bonds))
 }
 
 // =================================================================================================

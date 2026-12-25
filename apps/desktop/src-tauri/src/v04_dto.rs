@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chem_model::conformer::{Conformer3D, export_xyz};
 use chem_model::naming::{NameLookupHit, NameResolution};
@@ -732,7 +732,7 @@ pub fn adapt_stoich_table(
                 mw: r.mw,
                 equivalents: r.equivalents,
                 density_g_ml: orig.and_then(|o| o.density_g_ml).or(r.density_g_ml),
-                molarity_m: orig.and_then(|o| o.molarity_m).or(r.molarity_m),
+                molarity_m: r.molarity_m,
                 concentration_unit: unit,
                 is_limiting: r.is_limiting,
                 purity_pct: r.purity_pct,
@@ -1886,21 +1886,6 @@ pub fn imported_spectrum_to_bruker_compat(
         spec.raw_fid_re.as_ref().map_or(0, |r| r.len() * 2)
     };
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "bondsmith_multi_compat_{}",
-        Uuid::now_v7()
-    ));
-    fs::create_dir(&tmp_dir)
-        .map_err(|e| format!("cannot create compat temp dir: {e}"))?;
-
-    struct Guard(PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = Guard(tmp_dir.clone());
-
     let acqus_text = format!(
         "##TITLE= {}\n\
          ##$TD= {}\n\
@@ -1933,14 +1918,8 @@ pub fn imported_spectrum_to_bruker_compat(
         pulprog,
         te_kelvin.unwrap_or(298.15),
     );
-    fs::write(tmp_dir.join("acqus"), acqus_text.as_bytes())
-        .map_err(|e| format!("write compat acqus: {e}"))?;
-    fs::write(tmp_dir.join("fid"), [0u8; 16]).map_err(|e| format!("write compat fid: {e}"))?;
-
-    let mut bruker = Bruker1D::read(&tmp_dir)
-        .map_err(|e| format!("Bruker1D compat init failed: {e}"))?;
-    bruker.dir = source_path.to_path_buf();
-    bruker.acqus = AcquisitionParams {
+    let acqus_raw = ParamSet::parse(&acqus_text);
+    let acqus = AcquisitionParams {
         td: td_real,
         dtypa: SampleType::F64,
         bytorda: ByteOrder::Little,
@@ -1962,7 +1941,8 @@ pub fn imported_spectrum_to_bruker_compat(
         te_kelvin,
     };
 
-    if use_processed_only {
+    let acqus_sha256 = sha256_hex(acqus_text.as_bytes());
+    let bruker = if use_processed_only {
         let real = processed_real_opt.unwrap_or_else(|| spec.intensities.clone());
         let n = real.len();
         let procs = ProcessingParams {
@@ -1983,24 +1963,36 @@ pub fn imported_spectrum_to_bruker_compat(
             pknl: false,
             fcor: 0.5,
         };
-        let mut digest_bytes = Vec::with_capacity(n.min(4096) * 8);
-        for &v in real.iter().take(4096) {
-            digest_bytes.extend_from_slice(&v.to_le_bytes());
+        use sha2::{Digest as _, Sha256};
+        // Stream ALL samples into SHA-256 (never truncate to 4,096 samples) and bind
+        // `fid_acqus_sha256 = sha256(data_bytes || acqus_bytes)` matching `spectra-io`.
+        let mut h_data = Sha256::new();
+        for &v in &real {
+            h_data.update(v.to_le_bytes());
         }
-        let h = sha256_hex(&digest_bytes);
-        bruker.fid = Vec::new();
-        bruker.processed = Some(ProcessedSpectrum {
+        let mut h_both = h_data.clone();
+        h_both.update(acqus_text.as_bytes());
+        let data_hex = format!("{:x}", h_data.finalize());
+        let combined_hex = format!("{:x}", h_both.finalize());
+        let mut b = Bruker1D::from_in_memory(
+            source_path.to_path_buf(),
+            acqus,
+            acqus_raw,
+            Vec::new(),
+            RawDigests {
+                fid_sha256: data_hex,
+                acqus_sha256,
+                fid_acqus_sha256: combined_hex,
+            },
+        );
+        b.processed = Some(ProcessedSpectrum {
             procs,
             procs_raw: ParamSet::parse(""),
             real_unscaled: real.clone(),
             real,
             imag: None,
         });
-        bruker.digests = RawDigests {
-            fid_sha256: h.clone(),
-            acqus_sha256: sha256_hex(acqus_text.as_bytes()),
-            fid_acqus_sha256: h,
-        };
+        b
     } else {
         let re = spec.raw_fid_re.as_deref().unwrap_or(&[]);
         let im = spec.raw_fid_im.as_deref();
@@ -2009,20 +2001,28 @@ pub fn imported_spectrum_to_bruker_compat(
             .enumerate()
             .map(|(k, &r)| Complex64::new(r, im.and_then(|v| v.get(k).copied()).unwrap_or(0.0)))
             .collect();
-        let mut digest_bytes = Vec::with_capacity(fid.len().min(4096) * 16);
-        for z in fid.iter().take(4096) {
-            digest_bytes.extend_from_slice(&z.re.to_le_bytes());
-            digest_bytes.extend_from_slice(&z.im.to_le_bytes());
+        use sha2::{Digest as _, Sha256};
+        let mut h_fid = Sha256::new();
+        for z in &fid {
+            h_fid.update(z.re.to_le_bytes());
+            h_fid.update(z.im.to_le_bytes());
         }
-        let h = sha256_hex(&digest_bytes);
-        bruker.fid = fid;
-        bruker.processed = None;
-        bruker.digests = RawDigests {
-            fid_sha256: h.clone(),
-            acqus_sha256: sha256_hex(acqus_text.as_bytes()),
-            fid_acqus_sha256: h,
-        };
-    }
+        let mut h_both = h_fid.clone();
+        h_both.update(acqus_text.as_bytes());
+        let fid_hex = format!("{:x}", h_fid.finalize());
+        let combined_hex = format!("{:x}", h_both.finalize());
+        Bruker1D::from_in_memory(
+            source_path.to_path_buf(),
+            acqus,
+            acqus_raw,
+            fid,
+            RawDigests {
+                fid_sha256: fid_hex,
+                acqus_sha256,
+                fid_acqus_sha256: combined_hex,
+            },
+        )
+    };
 
     Ok((bruker, use_processed_only))
 }
@@ -2177,9 +2177,14 @@ pub fn symlink_safe_atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String
     let tmp = canon_parent.join(tmp_name);
 
     use std::io::Write as _;
-    let write_res = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    let write_res = open_opts
         .open(&tmp)
         .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()));
     if let Err(e) = write_res {
@@ -2208,7 +2213,8 @@ pub fn symlink_safe_atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String
     Ok(())
 }
 
-/// Checks if a SMILES string is a real structure rather than a UI placeholder (`"—"`, `"N/A"`, etc.).
+/// Checks if a SMILES string is a real structure rather than a UI placeholder (`"—"`, `"N/A"`, etc.)
+/// and rejects control characters / SDF record delimiters (`$$$$`).
 #[must_use]
 pub fn clean_live_smiles(raw: &str) -> Option<&str> {
     let s = raw.trim();
@@ -2217,6 +2223,8 @@ pub fn clean_live_smiles(raw: &str) -> Option<&str> {
         || s.starts_with("N/A")
         || s.starts_with("RDKit")
         || s.starts_with("pending")
+        || s.chars().any(char::is_control)
+        || s.contains("$$$$")
     {
         None
     } else {
@@ -2269,4 +2277,67 @@ pub fn scene_sdf_properties(scene: &SceneGraph, smiles: Option<&str>, inchikey: 
         props.push(("INCHIKEY".to_owned(), ik.to_owned()));
     }
     props
+}
+
+#[cfg(test)]
+mod loop11_tests {
+    use super::*;
+
+    #[test]
+    fn imported_spectrum_hashes_all_samples_beyond_4096_and_binds_acqus() {
+        let mut intensities = vec![0.0_f64; 8192];
+        let ppm_axis: Vec<f64> = (0..8192)
+            .map(|i| 12.0 - 12.0 * (i as f64) / 8191.0)
+            .collect();
+        let make_spec = |mhz: f64, vals: Vec<f64>| ImportedSpectrum1D {
+            title: "Loop11 Provenance Test".to_owned(),
+            vendor: crate::multi_spectra_import::DetectedVendorFormat::JcampDx,
+            source_label: "test.jdx".to_owned(),
+            nucleus: "1H".to_owned(),
+            spectrometer_mhz: mhz,
+            solvent: Some("CDCl3".to_owned()),
+            pulprog: Some("zg30".to_owned()),
+            te_kelvin: Some(298.15),
+            is_frequency_domain: true,
+            ppm_axis: ppm_axis.clone(),
+            intensities: vals,
+            raw_fid_re: None,
+            raw_fid_im: None,
+            sweep_width_hz: None,
+            o1p_ppm: None,
+        };
+
+        let s1 = make_spec(500.13, intensities.clone());
+        intensities[6000] = 42.5;
+        let s2 = make_spec(500.13, intensities.clone());
+        let s3 = make_spec(600.13, intensities);
+
+        let (b1, _) = imported_spectrum_to_bruker_compat(&s1, Path::new("s1.jdx")).unwrap();
+        let (b2, _) = imported_spectrum_to_bruker_compat(&s2, Path::new("s2.jdx")).unwrap();
+        let (b3, _) = imported_spectrum_to_bruker_compat(&s3, Path::new("s3.jdx")).unwrap();
+
+        assert_ne!(
+            b1.digests.fid_sha256, b2.digests.fid_sha256,
+            "mutating sample #6000 (past 4096) must change fid_sha256"
+        );
+        assert_ne!(
+            b1.digests.fid_acqus_sha256, b2.digests.fid_acqus_sha256,
+            "mutating sample #6000 must change fid_acqus_sha256"
+        );
+        assert_eq!(
+            b2.digests.fid_sha256, b3.digests.fid_sha256,
+            "same intensity array must keep same fid_sha256"
+        );
+        assert_ne!(
+            b2.digests.fid_acqus_sha256, b3.digests.fid_acqus_sha256,
+            "changing spectrometer_mhz must change combined fid_acqus_sha256"
+        );
+    }
+
+    #[test]
+    fn clean_live_smiles_rejects_newlines_and_sdf_delimiters() {
+        assert_eq!(clean_live_smiles("CCO"), Some("CCO"));
+        assert_eq!(clean_live_smiles("CCO\n> <EVIL>\n"), None);
+        assert_eq!(clean_live_smiles("CCO$$$$"), None);
+    }
 }
