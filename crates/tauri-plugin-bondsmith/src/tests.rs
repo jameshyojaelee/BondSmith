@@ -416,6 +416,8 @@ fn vector_copy_fills_every_pasteboard_type_the_host_reads() {
         assert_eq!(
             BTreeSet::from_iter(keys),
             BTreeSet::from([
+                "cdxBase64",
+                "cdxmlString",
                 "customDataBase64",
                 "customUti",
                 "pdfBase64",
@@ -424,6 +426,8 @@ fn vector_copy_fills_every_pasteboard_type_the_host_reads() {
             ])
         );
         let decode = |key: &str| BASE64.decode(payload[key].as_str().unwrap()).unwrap();
+        assert!(decode("cdxBase64").starts_with(b"VjCD0100"));
+        assert!(payload["cdxmlString"].as_str().unwrap().contains("<CDXML"));
         assert!(decode("pdfBase64").starts_with(b"%PDF-1.4"));
         assert!(decode("pngBase64").starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(payload["svgString"].as_str().unwrap().contains("<svg"));
@@ -1460,8 +1464,8 @@ fn document_save_refuses_vault_root_bare_directories_and_non_study_extensions() 
 #[test]
 fn v05_pure_enforces_si_docx_bounds_nmredata_flags_and_filters_rdkit_placeholders() {
     use crate::v05_pure::{
-        DocxCompoundInput, DocxCompoundInputDto, ExportNmreDataRequest, ExportSiDocxRequest,
-        MAX_SI_COMPOUNDS, run_export_nmredata, run_export_si_docx,
+        DocxCompoundInputDto, ExportNmreDataRequest, ExportSiDocxRequest, MAX_SI_COMPOUNDS,
+        run_export_nmredata, run_export_si_docx,
     };
 
     let mut engine = EngineCore::new();
@@ -1480,7 +1484,7 @@ fn v05_pure_enforces_si_docx_bounds_nmredata_flags_and_filters_rdkit_placeholder
     .unwrap_err();
     assert!(empty_err.contains("at least one compound"), "{empty_err}");
 
-    let sample_entry = DocxCompoundInput::from(DocxCompoundInputDto {
+    let sample_entry = DocxCompoundInputDto {
         label: "1a".to_owned(),
         name: "Aspirin".to_owned(),
         formula: Some("C9H8O4".to_owned()),
@@ -1496,7 +1500,7 @@ fn v05_pure_enforces_si_docx_bounds_nmredata_flags_and_filters_rdkit_placeholder
         nmr_31p: None,
         nmr_2d_summary: None,
         hrms: None,
-    });
+    };
     let over_limit_err = run_export_si_docx(
         &engine,
         &ExportSiDocxRequest {

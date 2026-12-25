@@ -763,7 +763,7 @@ fn pick_default_2d_peaks(
     .unwrap_or_default()
 }
 
-pub(crate) fn build_2d_summary(session: &Loaded2DSession, elapsed_ms: f64) -> Spectrum2DSummaryDto {
+pub fn build_2d_summary(session: &Loaded2DSession, elapsed_ms: f64) -> Spectrum2DSummaryDto {
     let (f2_min_ppm, f2_max_ppm) = axis_bounds(&session.processed.f2_ppm_axis);
     let (f1_min_ppm, f1_max_ppm) = axis_bounds(&session.processed.f1_ppm_axis);
     let eff_sigma = effective_noise_sigma(&session.processed);

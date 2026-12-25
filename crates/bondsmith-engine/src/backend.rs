@@ -1618,6 +1618,8 @@ impl EngineCore {
     /// snapshot is rejected on commit, and (when `sync_autosave_on_dirty` is `true`) optionally
     /// writes a synchronous throttled crash-recovery snapshot.
     pub(crate) fn mark_dirty(&mut self) {
+        self.invalidate_bsds_snapshot();
+        self.sync_nmr1_snapshot();
         self.dirty = true;
         self.autosave_epoch = self.autosave_epoch.wrapping_add(1);
         if self.sync_autosave_on_dirty {
@@ -1668,6 +1670,7 @@ impl EngineCore {
     /// immediately on app exit.
     pub fn cleanup_bruker_temp_dirs(&mut self) {
         self.bruker = None;
+        self.sync_nmr1_snapshot();
         for rec in &mut self.extra_spectra {
             rec.live_1d = None;
         }
@@ -2206,6 +2209,7 @@ impl EngineCore {
         self.multiplets = snap.multiplets;
         self.manual_peaks = snap.manual_peaks;
         self.assignments = snap.assignments;
+        self.sync_nmr1_snapshot();
         Ok(desc)
     }
 
@@ -3029,6 +3033,7 @@ impl EngineCore {
     /// Gated by [`scene_topology_hash`] so pure geometry drags, rotations, scheme moves, color
     /// changes, or alignment skip RDKit completely (`0 ms`).
     pub fn refresh_properties(&mut self, force_rdkit: bool) {
+        self.invalidate_bsds_snapshot();
         let rdkit_loaded = chem_rdkit_bridge::is_loaded();
         let topo_hash = scene_topology_hash(&self.scene);
         if let Some(ref cached) = self.cached_rdkit_props
@@ -3939,6 +3944,7 @@ impl EngineCore {
         self.properties.label = slot.label.clone();
         self.sync_active_style_from_scene();
         self.refresh_properties(false);
+        self.sync_nmr1_snapshot();
     }
 
     fn slot_index(&self, id: &str) -> Result<usize, String> {
@@ -4548,6 +4554,7 @@ impl EngineCore {
             let public_path = sess.public_source_path();
             let dto = build_spectra_dto(&sess, &restored_peaks, 0.0);
             self.bruker = Some(sess);
+            self.sync_nmr1_snapshot();
             self.persisted_spectrum = None;
             self.multiplets = restored_mults;
             self.manual_peaks = restored_peaks;
@@ -4578,6 +4585,7 @@ impl EngineCore {
                     let public_path = sess.public_source_path();
                     let dto = build_spectra_dto(&sess, &restored_peaks, 0.0);
                     self.bruker = Some(sess);
+                    self.sync_nmr1_snapshot();
                     self.persisted_spectrum = None;
                     self.multiplets = restored_mults;
                     self.manual_peaks = restored_peaks;
@@ -4594,6 +4602,7 @@ impl EngineCore {
                 }
                 Err(_) => {
                     self.bruker = None;
+                    self.sync_nmr1_snapshot();
                     self.persisted_spectrum = Some(spec_rec);
                     self.multiplets = restored_mults;
                     self.manual_peaks = restored_peaks;
@@ -6082,6 +6091,7 @@ impl EngineCore {
         };
         let dto = build_spectra_dto(&session, &[], started.elapsed().as_secs_f64() * 1000.0);
         self.bruker = Some(session);
+        self.sync_nmr1_snapshot();
         self.persisted_spectrum = None;
         self.active_extra_spectrum_id = None;
         self.multiplets.clear();
@@ -8985,6 +8995,7 @@ impl EngineCore {
         };
         let loaded = build_spectra_dto(&session, &[], started.elapsed().as_secs_f64() * 1000.0);
         self.bruker = Some(session);
+        self.sync_nmr1_snapshot();
         self.persisted_spectrum = None;
         self.active_extra_spectrum_id = None;
         self.multiplets.clear();

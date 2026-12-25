@@ -26,12 +26,13 @@ pub use crate::v05_dto::{
     DeconvRegionRequestDto as DeconvolveNmrRegionRequest,
     DeconvResultDto as DeconvolveNmrRegionResult,
     DetectImpuritiesRequestDto as DetectNmrImpuritiesRequest,
-    DetectImpuritiesResultDto as DetectNmrImpuritiesResult, DocxCompoundInputDto,
-    DocxHrmsInputDto, DocxIrInputDto, DocxNmr1DInputDto, DocxNmrPeakInputDto,
-    DocxOpticalRotationInputDto, DocxRfInputDto, ExportChemfigResultDto as ExportChemfigResult,
+    DetectImpuritiesResultDto as DetectNmrImpuritiesResult,
+    DocxCompoundInputDto as DocxCompoundInput, DocxCompoundInputDto, DocxHrmsInputDto,
+    DocxIrInputDto, DocxNmr1DInputDto, DocxNmrPeakInputDto, DocxOpticalRotationInputDto,
+    DocxRfInputDto, ExportChemfigResultDto as ExportChemfigResult,
     ExportNmreDataResultDto as ExportNmreDataResult, ExportSiDocxRequestDto as ExportSiDocxRequest,
     ExportSiDocxResultDto as ExportSiDocxResult, MAX_1D_IPC_POINTS, MAX_IPC_PEAKS,
-    NmreDataExportRequestDto as ExportNmreDataRequest,
+    NmreDataExportRequestDto as ExportNmreDataRequest, Peak1DInputDto as Peak1DInput,
 };
 
 /// Maximum compounds included in a single Supporting Information DOCX export.

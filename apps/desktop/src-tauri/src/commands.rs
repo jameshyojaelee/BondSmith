@@ -1944,7 +1944,8 @@ mod v05_wiring_tests {
         assert_eq!(expected_38.len(), 38);
         assert!(lib_src.contains("pub mod v05_dto;"));
         assert!(lib_src.contains("pub mod v05_commands;"));
-        assert!(lib_src.contains(".manage(v05_commands::V05SessionState::default())"));
+        assert!(lib_src.contains("let v05_session = state"));
+        assert!(lib_src.contains(".manage(v05_session)"));
         for cmd in expected_38 {
             assert!(
                 lib_src.contains(cmd),

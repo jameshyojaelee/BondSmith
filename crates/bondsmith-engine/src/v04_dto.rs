@@ -2097,7 +2097,7 @@ pub fn imported_spectrum_to_overlay_trace(
     })
 }
 
-pub(crate) fn is_macos_system_dir_symlink(anc: &Path) -> bool {
+pub fn is_macos_system_dir_symlink(anc: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         if anc == Path::new("/tmp") {
