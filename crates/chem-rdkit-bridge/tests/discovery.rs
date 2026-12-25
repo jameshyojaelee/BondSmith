@@ -45,6 +45,11 @@ fn candidates_cover_bundle_layouts_and_dev_build() {
 
 #[test]
 fn loading_a_missing_file_is_a_typed_error() {
-    let err = RdkitBridge::load("/nonexistent/dir/libchem_rdkit.so").unwrap_err();
+    let missing = if cfg!(windows) {
+        r"C:\nonexistent\dir\chem_rdkit.dll"
+    } else {
+        "/nonexistent/dir/libchem_rdkit.so"
+    };
+    let err = RdkitBridge::load(missing).unwrap_err();
     assert!(matches!(err, BridgeError::Load { .. }), "{err:?}");
 }
