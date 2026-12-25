@@ -1,0 +1,45 @@
+[package]
+name = "bondsmith-engine"
+description = "Tauri-free unified pure-Rust chemistry CAD, 1D/2D NMR DSP, LC-MS/HRMS, and publication engine for BondSmith Desktop, iOS plugin, CLI, and WASM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = ["rdkit"]
+# Enables runtime C++ RDKit bridge integration (CoordGen, InChIKey, CIP, ETKDG).
+# Pure-Rust chemistry math (mass, isotope, composition) remains available even when disabled.
+rdkit = []
+# Enables AI CASE referee and LiveNmrSnapshot integration via `bondsmith-ai`.
+ai = ["dep:bondsmith-ai"]
+# Lightweight viewer-only profile for compact browser embeds.
+viewer-only = []
+
+[dependencies]
+base64 = "0.22"
+bondsmith-ai = { path = "../bondsmith-ai", optional = true }
+bondsmith-memfs = { path = "../bondsmith-memfs" }
+chem-clipboard = { path = "../chem-clipboard" }
+chem-layout = { path = "../chem-layout" }
+chem-model = { path = "../chem-model" }
+chem-rdkit-bridge = { path = "../chem-rdkit-bridge" }
+chem-render = { path = "../chem-render" }
+nmr-dsp = { path = "../nmr-dsp" }
+serde = { workspace = true }
+serde_json = "1.0"
+sha2 = "0.10"
+spectra-io = { path = "../spectra-io" }
+thiserror = { workspace = true }
+toml = { workspace = true }
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1.11", features = ["v4", "v7", "serde", "js"] }
+
+[lints]
+workspace = true

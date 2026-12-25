@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -19,6 +19,7 @@ import {
   type SpectraDeconvOverlay,
   type SpectraImpurityMarker,
   type SpectraState,
+  type ZoomInsetBox,
 } from "./canvas/SpectraCanvas";
 import {
   Spectra2DCanvas,
@@ -29,42 +30,36 @@ import {
   type Projection1DTrack,
   type Spectra2DView,
 } from "./canvas/Spectra2DCanvas";
-import {
-  AdductomicsModal,
-} from "./components/AdductomicsModal";
-import {
-  AiAssistantDrawer,
-  buildStructureReviewPrompt,
-  type InjectedAiMessage,
-  type PendingAiPrompt,
+import type {
+  InjectedAiMessage,
+  PendingAiPrompt,
 } from "./components/AiAssistantDrawer";
+import { buildStructureReviewPrompt } from "./components/aiPrompts";
 import { AssignWorkbench } from "./components/AssignWorkbench";
-import {
-  BatchNmrModal,
-  type BatchNmrImportReceipt,
-  type BatchNmrImportRequest,
-  type BatchNmrSampleGroup,
-  type BatchStudyCompoundOption,
+import type {
+  BatchNmrImportReceipt,
+  BatchNmrImportRequest,
+  BatchNmrSampleGroup,
+  BatchStudyCompoundOption,
 } from "./components/BatchNmrModal";
-import { CaseVerificationModal } from "./components/CaseVerificationModal";
 import { CommandPalette } from "./components/CommandPalette";
-import {
-  Conformer3DModal,
-  type Atom3DDto,
-  type BoltzmannNoeDistanceDto,
-  type Bond3DDto,
-  type ConformerEnsembleDto as ModalConformerEnsembleDto,
-  type ConformerEnsembleItemDto,
+import type {
+  Atom3DDto,
+  BoltzmannNoeDistanceDto,
+  Bond3DDto,
+  ConformerEnsembleDto as ModalConformerEnsembleDto,
+  ConformerEnsembleItemDto,
 } from "./components/Conformer3DModal";
-import { DftGiaoModal } from "./components/DftGiaoModal";
 import { DrawInspector } from "./components/DrawInspector";
-import { DrawToolRail, ToolOptionsBar, type ToolSelection } from "./components/DrawToolRail";
-import { ExamplesGalleryModal, LAB_EXAMPLES } from "./components/ExamplesGalleryModal";
-import { ExportOptionsModal, type LatexExportKind } from "./components/ExportOptionsModal";
-import { GuideBookModal } from "./components/GuideBookModal";
-import { HelmBuilderModal, type HelmBuilderInsertPayload } from "./components/HelmBuilderModal";
+import {
+  DrawToolRail,
+  ToolOptionsBar,
+  type ExtendedChemistryTool,
+} from "./components/DrawToolRail";
+import type { LatexExportKind } from "./components/ExportOptionsModal";
+import type { HelmBuilderInsertPayload } from "./components/HelmBuilderModal";
 import { MobileHostBar, type MobileShareFormat } from "./components/MobileHostBar";
-import { QuickInsertModal, type QuickInsertSelection } from "./components/QuickInsertModal";
+import type { QuickInsertSelection } from "./components/QuickInsertModal";
 import {
   SpectraInspector,
   type ApodizationWindowKind,
@@ -72,8 +67,10 @@ import {
   type ContourPolarityMode,
   type DeconvRequest,
   type DeconvResultDto as InspectorDeconvResultDto,
+  type External1DProjectionOption,
   type MultipletEditPatch,
   type NmrNucleusId,
+  type Process2DParams,
   type ProcessingParamsPatch,
   type QnmrComputeRequest,
   type QnmrResultDto as InspectorQnmrResultDto,
@@ -86,20 +83,66 @@ import {
   type CompoundSpectrumBadge,
   type SampleStructure,
 } from "./components/StudyTree";
-import {
-  SupportingInfoModal,
-  type SiCompoundEntry,
-  type SupportingInfoCompileRequest,
-  type SupportingInfoReceipt,
+import type {
+  SiCompoundEntry,
+  SupportingInfoCompileRequest,
+  SupportingInfoReceipt,
 } from "./components/SupportingInfoModal";
 import { TitleBar, type AppMode } from "./components/TitleBar";
-import { TlcPlateModal, type TlcPlateResult } from "./components/TlcPlateModal";
+import type { TlcPlateResult } from "./components/TlcPlateModal";
+
+// Lazy-loaded secondary modals (0 always-mounted hidden modals; split out of main bundle)
+const AdductomicsModal = lazy(() =>
+  import("./components/AdductomicsModal").then((m) => ({ default: m.AdductomicsModal })),
+);
+const AiAssistantDrawer = lazy(() =>
+  import("./components/AiAssistantDrawer").then((m) => ({ default: m.AiAssistantDrawer })),
+);
+const BatchNmrModal = lazy(() =>
+  import("./components/BatchNmrModal").then((m) => ({ default: m.BatchNmrModal })),
+);
+const CaseVerificationModal = lazy(() =>
+  import("./components/CaseVerificationModal").then((m) => ({ default: m.CaseVerificationModal })),
+);
+const Conformer3DModal = lazy(() =>
+  import("./components/Conformer3DModal").then((m) => ({ default: m.Conformer3DModal })),
+);
+const DftGiaoModal = lazy(() =>
+  import("./components/DftGiaoModal").then((m) => ({ default: m.DftGiaoModal })),
+);
+const ExamplesGalleryModal = lazy(() =>
+  import("./components/ExamplesGalleryModal").then((m) => ({ default: m.ExamplesGalleryModal })),
+);
+const ExportOptionsModal = lazy(() =>
+  import("./components/ExportOptionsModal").then((m) => ({ default: m.ExportOptionsModal })),
+);
+const GuideBookModal = lazy(() =>
+  import("./components/GuideBookModal").then((m) => ({ default: m.GuideBookModal })),
+);
+const HelmBuilderModal = lazy(() =>
+  import("./components/HelmBuilderModal").then((m) => ({ default: m.HelmBuilderModal })),
+);
+const QuickInsertModal = lazy(() =>
+  import("./components/QuickInsertModal").then((m) => ({ default: m.QuickInsertModal })),
+);
+const SupportingInfoModal = lazy(() =>
+  import("./components/SupportingInfoModal").then((m) => ({ default: m.SupportingInfoModal })),
+);
+const TlcPlateModal = lazy(() =>
+  import("./components/TlcPlateModal").then((m) => ({ default: m.TlcPlateModal })),
+);
+
+const LAB_EXAMPLE_TITLES: Readonly<Record<LabExampleId, string>> = {
+  suzuki_scheme: "Suzuki–Miyaura Cross-Coupling Scheme",
+  paclitaxel_plate: "Paclitaxel ACS 14.4 pt Publication Plate",
+  phenylacetaldehyde_nmr: "Phenylacetaldehyde ¹H + DEPT-135 Experimental NMR",
+  ibuprofen_stereo: "(S)-Ibuprofen Stereocenter & Live Structure Check",
+};
 import { Toasts, type ToastItem, type ToastKind } from "./components/Toasts";
 import { UpdateModal, readAutoCheckUpdates } from "./components/UpdateModal";
 import {
   dispatchKeyEvent,
   isEditableElement,
-  readHoverKeysPreference,
   saveHoverKeysPreference,
 } from "./data/keymaps";
 import type { StyleSheetId } from "./data/styles";
@@ -139,21 +182,25 @@ import {
   drawSmartPaste,
   duplicateCompound,
   editMultiplet,
+  execSpectroscopyCli,
   export2DFigure,
   exportChemicalFormatDialog,
   exportChemfig,
   exportConformerXyz,
   exportNmreData,
   exportOpenInFigsmith,
+  exportOverleafCompoundsSty,
   exportSiDocx,
   exportStructureDialog,
   exportStructureWithOptions,
   extractEic,
   fetchDisplaySceneBinary,
   fetchSceneJson,
+  fitPseudo2D,
   formulaHydrogenCount,
   generateConformer3d,
   generateEtkdgEnsemble,
+  getRuntimeCapabilities,
   getRuntimeStatus,
   getStudyState,
   importBrukerPath,
@@ -169,6 +216,7 @@ import {
   loadMzml,
   loadOverlaySpectrumDialog,
   loadSmiles,
+  matchHrmsEnvelope,
   mergeMultiplets,
   msBuildCovalentAdduct,
   msScreenMzmlAdducts,
@@ -184,12 +232,15 @@ import {
   openMultiVendorSpectrumDialog,
   openStudyDialog,
   openStudyDocument,
+  patchDocxInPlace,
   pick2DPeaks,
   pick2DSpectrumPath,
   pickBatchFolderPath,
   pickBrukerDialog,
+  pickMzmlPath,
   pickSavePathDialog,
   predictNmrShifts,
+  process2DSpectrum,
   rankRegioisomersCase,
   refreshProperties,
   renameCompound,
@@ -199,6 +250,7 @@ import {
   resolveNameOrCas,
   restoreAutosaveRecovery,
   runAutoPhase,
+  runPreSubmissionAudit,
   saveStudyDialog,
   schemeAlign,
   schemeCopySelection,
@@ -227,11 +279,9 @@ import {
   type AdductEicPlotRequest,
   type AdductPolarity,
   type AlignMode,
-  type ArrowKind,
+  type Apodization2DDto,
   type AssignmentLinkDto,
   type AutoAssignSuggestion,
-  type AutosaveRecoveryInfoDto,
-  type BondPreset,
   type BrukerExperiment,
   type BrukerImport,
   type CaseCandidateProposalDto,
@@ -262,32 +312,26 @@ import {
   type ExportFormat,
   type ExportOptionsRequest,
   type ExtractEicResultDto,
-  type IsotopePatternDto,
-  type JointAssignmentReportDto,
   type LabExampleId,
   type ManualPeakDto,
   type MechanismArrowDto,
   type MultipletDto,
   type MzmlRunSummaryDto,
   type NmrPredictionReportDto,
-  type PhyschemDescriptorsDto,
   type PredictedShiftItem,
   type PredictedShiftMarker,
   type QuickInsertHit,
   type QuickInsertPayload,
-  type RingKind,
   type RuntimeStatus,
   type SceneJson,
   type SchemeTemplateInfo,
-  type ShapeTool,
   type SpectraExportFigureRequest,
   type SpectraLoadedDto,
   type SpectraOverlayTrace,
   type SpectraStackMode,
+  type SpectroscopyCliResult,
   type Spectrum2DLoadedDto,
-  type StampKind,
   type StoichRowInputDto,
-  type StoichTableDto,
   type StructureWarningDto,
   type StudyState,
   type StylePatch,
@@ -306,8 +350,12 @@ import {
   type OsiOpenFileEvent,
 } from "./ipc/osiBridge";
 import { registerDroppedFiles } from "./ipc/wasmEngine";
-import type { DecodedDisplayScene } from "./ipc/wire";
 import { getEphemeralSnapshot, setEphemeralIpcTiming } from "./state/ephemeral";
+import {
+  buildExperimentalHrmsRecord,
+  useStudyStore,
+} from "./state/studyStore";
+import { useUiStore, type ModalKey } from "./state/uiStore";
 import {
   applyThemeToDocument,
   readThemePreference,
@@ -327,22 +375,6 @@ const SAMPLE_STRUCTURES: readonly SampleStructure[] = [
 ];
 
 const APP_VERSION_FALLBACK = "1.1.0";
-
-const INITIAL_PROPERTIES: CompoundPropertiesDto = {
-  compound_id: "cmpd_001",
-  label: "Compound 1",
-  smiles: "CC(=O)Oc1ccccc1C(=O)O",
-  formula: "C9H8O4",
-  ciaaw_mw: 180.159,
-  codata_exact_mass: 180.0422587,
-  esi_m_plus_h: 181.0495351,
-  esi_m_plus_na: 203.0314798,
-  esi_m_minus_h: 179.0349823,
-  inchi_key: "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
-  cip_labels: [],
-  active_style_id: "acs_journal_14_4pt",
-  rdkit_ready: false,
-};
 
 const INITIAL_SPECTRA_STATE: SpectraState = {
   ppmLeft: 12.2,
@@ -1194,86 +1226,278 @@ export const App: React.FC = () => {
   const isCompactMobile = mobileHost && viewportWidth < 1024;
   const isPhoneMobile = mobileHost && viewportWidth < 640;
 
-  const [activeMode, setActiveMode] = useState<AppMode>("draw");
-  const [printPreviewLock, setPrintPreviewLock] = useState<boolean>(false);
-  const [showStudyTree, setShowStudyTree] = useState<boolean>(() => !isOsiMobileHost());
-  const [showInspector, setShowInspector] = useState<boolean>(() =>
-    isOsiMobileHost() ? typeof window !== "undefined" && window.innerWidth >= 1024 : true,
+  // Consolidated UI/modal & study/workspace reducers (replaces ~75 legacy useState hooks)
+  const {
+    ui,
+    setMode: setActiveMode,
+    setModal,
+    toggleModal,
+    patchUi,
+    updateUi,
+    selectTool,
+    setExtendedTool,
+    pushCliHistory,
+  } = useUiStore();
+  const {
+    studyState,
+    patchStudy,
+    updateStudy,
+    setExperimentalHrms,
+  } = useStudyStore();
+
+  const makeModalSetter = useCallback(
+    (key: ModalKey) => (next: React.SetStateAction<boolean>) => {
+      if (typeof next === "function") toggleModal(key);
+      else setModal(key, next);
+    },
+    [setModal, toggleModal],
   );
-  const [mobileToolsOpen, setMobileToolsOpen] = useState<boolean>(false);
-  const [mobileInspectorOpen, setMobileInspectorOpen] = useState<boolean>(false);
-  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
-  const [aiOpen, setAiOpen] = useState<boolean>(false);
-  const [exportOpen, setExportOpen] = useState<boolean>(false);
-  const [guideOpen, setGuideOpen] = useState<boolean>(false);
-  const [updateOpen, setUpdateOpen] = useState<boolean>(false);
+  const makeUiSetter = useCallback(
+    <K extends keyof Omit<typeof ui, "modals">>(key: K) =>
+      (next: React.SetStateAction<(typeof ui)[K]>) => {
+        if (typeof next === "function") {
+          const fn = next as (prev: (typeof ui)[K]) => (typeof ui)[K];
+          updateUi((prev) => ({ [key]: fn(prev[key]) }));
+        } else {
+          patchUi({ [key]: next });
+        }
+      },
+    [patchUi, updateUi],
+  );
+  const makeStudySetter = useCallback(
+    <K extends keyof typeof studyState>(key: K) =>
+      (next: React.SetStateAction<(typeof studyState)[K]>) => {
+        if (typeof next === "function") {
+          const fn = next as (prev: (typeof studyState)[K]) => (typeof studyState)[K];
+          updateStudy((prev) => ({ [key]: fn(prev[key]) }));
+        } else {
+          patchStudy({ [key]: next });
+        }
+      },
+    [patchStudy, updateStudy],
+  );
+
+  // Destructured UI store state & stable setters
+  const {
+    activeMode,
+    printPreviewLock,
+    showStudyTree,
+    showInspector,
+    mobileToolsOpen,
+    mobileInspectorOpen,
+    modals,
+    quickInsertTab,
+    hoverKeysEnabled,
+    showWarnings,
+    focusedWarningId,
+    showCipLabels,
+    showAtomNumbers,
+    dropActive,
+    statusMessage,
+    activeStyleId,
+    activeTool,
+    bondPreset,
+    ringKind,
+    arrowKind,
+    shapeTool,
+    stampKind,
+    activeExtendedTool,
+    activeCopyProfile,
+    spacePanHeld,
+    mechanismCheckBusy,
+    cliHistory,
+  } = ui;
+
+  const paletteOpen = modals.palette;
+  const aiOpen = modals.ai;
+  const [aiEverOpened, setAiEverOpened] = useState(false);
+  useEffect(() => {
+    if (aiOpen) setAiEverOpened(true);
+  }, [aiOpen]);
+  const exportOpen = modals.export;
+  const guideOpen = modals.guide;
+  const updateOpen = modals.update;
+  const quickInsertOpen = modals.quickInsert;
+  const examplesOpen = modals.examples;
+  const stoichModalOpen = modals.stoich;
+  const conformer3dOpen = modals.conformer3d;
+  const tlcOpen = modals.tlc;
+  const siOpen = modals.si;
+  const batchNmrOpen = modals.batchNmr;
+  const helmOpen = modals.helm;
+  const dftGiaoOpen = modals.dftGiao;
+  const adductomicsOpen = modals.adductomics;
+  const caseVerifyOpen = modals.caseVerify;
+
+  const setPrintPreviewLock = useMemo(() => makeUiSetter("printPreviewLock"), [makeUiSetter]);
+  const setShowStudyTree = useMemo(() => makeUiSetter("showStudyTree"), [makeUiSetter]);
+  const setShowInspector = useMemo(() => makeUiSetter("showInspector"), [makeUiSetter]);
+  const setMobileToolsOpen = useMemo(() => makeUiSetter("mobileToolsOpen"), [makeUiSetter]);
+  const setMobileInspectorOpen = useMemo(() => makeUiSetter("mobileInspectorOpen"), [makeUiSetter]);
+  const setQuickInsertTab = useMemo(() => makeUiSetter("quickInsertTab"), [makeUiSetter]);
+  const setHoverKeysEnabled = useMemo(() => makeUiSetter("hoverKeysEnabled"), [makeUiSetter]);
+  const setShowWarnings = useMemo(() => makeUiSetter("showWarnings"), [makeUiSetter]);
+  const setFocusedWarningId = useMemo(() => makeUiSetter("focusedWarningId"), [makeUiSetter]);
+  const setShowCipLabels = useMemo(() => makeUiSetter("showCipLabels"), [makeUiSetter]);
+  const setShowAtomNumbers = useMemo(() => makeUiSetter("showAtomNumbers"), [makeUiSetter]);
+  const setDropActive = useMemo(() => makeUiSetter("dropActive"), [makeUiSetter]);
+  const setStatusMessage = useMemo(() => makeUiSetter("statusMessage"), [makeUiSetter]);
+  const setActiveStyleId = useMemo(() => makeUiSetter("activeStyleId"), [makeUiSetter]);
+  const setActiveTool = useMemo(() => makeUiSetter("activeTool"), [makeUiSetter]);
+  const setActiveCopyProfile = useMemo(() => makeUiSetter("activeCopyProfile"), [makeUiSetter]);
+  const setSpacePanHeld = useMemo(() => makeUiSetter("spacePanHeld"), [makeUiSetter]);
+  const setMechanismCheckBusy = useMemo(() => makeUiSetter("mechanismCheckBusy"), [makeUiSetter]);
+
+  const setPaletteOpen = useMemo(() => makeModalSetter("palette"), [makeModalSetter]);
+  const setAiOpen = useMemo(() => makeModalSetter("ai"), [makeModalSetter]);
+  const setExportOpen = useMemo(() => makeModalSetter("export"), [makeModalSetter]);
+  const setGuideOpen = useMemo(() => makeModalSetter("guide"), [makeModalSetter]);
+  const setUpdateOpen = useMemo(() => makeModalSetter("update"), [makeModalSetter]);
+  const setQuickInsertOpen = useMemo(() => makeModalSetter("quickInsert"), [makeModalSetter]);
+  const setExamplesOpen = useMemo(() => makeModalSetter("examples"), [makeModalSetter]);
+  const setStoichModalOpen = useMemo(() => makeModalSetter("stoich"), [makeModalSetter]);
+  const setConformer3dOpen = useMemo(() => makeModalSetter("conformer3d"), [makeModalSetter]);
+  const setTlcOpen = useMemo(() => makeModalSetter("tlc"), [makeModalSetter]);
+  const setSiOpen = useMemo(() => makeModalSetter("si"), [makeModalSetter]);
+  const setBatchNmrOpen = useMemo(() => makeModalSetter("batchNmr"), [makeModalSetter]);
+  const setHelmOpen = useMemo(() => makeModalSetter("helm"), [makeModalSetter]);
+  const setDftGiaoOpen = useMemo(() => makeModalSetter("dftGiao"), [makeModalSetter]);
+  const setAdductomicsOpen = useMemo(() => makeModalSetter("adductomics"), [makeModalSetter]);
+  const setCaseVerifyOpen = useMemo(() => makeModalSetter("caseVerify"), [makeModalSetter]);
+
+  // Destructured Study workspace store state & stable setters
+  const {
+    study,
+    dirty,
+    unsavedStudySessionId,
+    studyResetSeq,
+    scene,
+    sceneJson,
+    properties,
+    atomCount,
+    selection,
+    structureName,
+    medchemDescriptors,
+    isotopeAdduct,
+    isotopePattern,
+    stoichTable,
+    experimentalHrmsByCompound,
+    spectraByCompound,
+    activeSpectrumId,
+    experiments,
+    multiplets,
+    assignLinks,
+    spectrum2D,
+    nmr2Frame,
+    crossPeaks2D,
+    is2DView,
+    selectedCrossPeak2DId,
+    hoveredCrossPeak2DId,
+    requested2DView,
+    correlationArcs,
+    joint2DReport,
+    contourThreshold,
+    contourLevels,
+    contourPolarity,
+    activeMzmlPath,
+    extraInsets,
+    integralBiases,
+    chromatogramOverlay,
+    selectedExternalF2Id,
+    selectedExternalF1Id,
+    process2DBusy,
+    f1FoldingWarnings,
+    nusInfo,
+    autosaveRecovery,
+    recoveryBusy,
+    recoveryChecked,
+  } = studyState;
+
+  const setStudy = useMemo(() => makeStudySetter("study"), [makeStudySetter]);
+  const setDirty = useMemo(() => makeStudySetter("dirty"), [makeStudySetter]);
+  const setUnsavedStudySessionId = useMemo(
+    () => makeStudySetter("unsavedStudySessionId"),
+    [makeStudySetter],
+  );
+  const setStudyResetSeq = useMemo(() => makeStudySetter("studyResetSeq"), [makeStudySetter]);
+  const setScene = useMemo(() => makeStudySetter("scene"), [makeStudySetter]);
+  const setSceneJson = useMemo(() => makeStudySetter("sceneJson"), [makeStudySetter]);
+  const setProperties = useMemo(() => makeStudySetter("properties"), [makeStudySetter]);
+  const setAtomCount = useMemo(() => makeStudySetter("atomCount"), [makeStudySetter]);
+  const setSelection = useMemo(() => makeStudySetter("selection"), [makeStudySetter]);
+  const setStructureName = useMemo(() => makeStudySetter("structureName"), [makeStudySetter]);
+  const setMedchemDescriptors = useMemo(
+    () => makeStudySetter("medchemDescriptors"),
+    [makeStudySetter],
+  );
+  const setIsotopeAdduct = useMemo(() => makeStudySetter("isotopeAdduct"), [makeStudySetter]);
+  const setIsotopePattern = useMemo(() => makeStudySetter("isotopePattern"), [makeStudySetter]);
+  const setStoichTable = useMemo(() => makeStudySetter("stoichTable"), [makeStudySetter]);
+  const setSpectraByCompound = useMemo(
+    () => makeStudySetter("spectraByCompound"),
+    [makeStudySetter],
+  );
+  const setActiveSpectrumId = useMemo(
+    () => makeStudySetter("activeSpectrumId"),
+    [makeStudySetter],
+  );
+  const setExperiments = useMemo(() => makeStudySetter("experiments"), [makeStudySetter]);
+  const setMultiplets = useMemo(() => makeStudySetter("multiplets"), [makeStudySetter]);
+  const setAssignLinks = useMemo(() => makeStudySetter("assignLinks"), [makeStudySetter]);
+  const setSpectrum2D = useMemo(() => makeStudySetter("spectrum2D"), [makeStudySetter]);
+  const setNmr2Frame = useMemo(() => makeStudySetter("nmr2Frame"), [makeStudySetter]);
+  const setCrossPeaks2D = useMemo(() => makeStudySetter("crossPeaks2D"), [makeStudySetter]);
+  const setIs2DView = useMemo(() => makeStudySetter("is2DView"), [makeStudySetter]);
+  const setSelectedCrossPeak2DId = useMemo(
+    () => makeStudySetter("selectedCrossPeak2DId"),
+    [makeStudySetter],
+  );
+  const setHoveredCrossPeak2DId = useMemo(
+    () => makeStudySetter("hoveredCrossPeak2DId"),
+    [makeStudySetter],
+  );
+  const setRequested2DView = useMemo(() => makeStudySetter("requested2DView"), [makeStudySetter]);
+  const setCorrelationArcs = useMemo(() => makeStudySetter("correlationArcs"), [makeStudySetter]);
+  const setJoint2DReport = useMemo(() => makeStudySetter("joint2DReport"), [makeStudySetter]);
+  const setContourThreshold = useMemo(
+    () => makeStudySetter("contourThreshold"),
+    [makeStudySetter],
+  );
+  const setContourLevels = useMemo(() => makeStudySetter("contourLevels"), [makeStudySetter]);
+  const setContourPolarity = useMemo(() => makeStudySetter("contourPolarity"), [makeStudySetter]);
+  const setActiveMzmlPath = useMemo(() => makeStudySetter("activeMzmlPath"), [makeStudySetter]);
+  const setAutosaveRecovery = useMemo(
+    () => makeStudySetter("autosaveRecovery"),
+    [makeStudySetter],
+  );
+  const setRecoveryBusy = useMemo(() => makeStudySetter("recoveryBusy"), [makeStudySetter]);
+  const setRecoveryChecked = useMemo(() => makeStudySetter("recoveryChecked"), [makeStudySetter]);
+
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null);
   const [leaveBusy, setLeaveBusy] = useState<boolean>(false);
-  const [dirty, setDirty] = useState<boolean>(false);
-  const [hoverKeysEnabled, setHoverKeysEnabled] = useState<boolean>(readHoverKeysPreference);
-  const [showWarnings, setShowWarnings] = useState<boolean>(true);
-  const [focusedWarningId, setFocusedWarningId] = useState<string | null>(null);
   const [pendingAiPrompt, setPendingAiPrompt] = useState<PendingAiPrompt | null>(null);
   const [injectedAiMessage, setInjectedAiMessage] = useState<InjectedAiMessage | null>(null);
-  const [unsavedStudySessionId, setUnsavedStudySessionId] = useState<string>(() =>
-    createUnsavedStudySessionId(),
-  );
-  const [studyResetSeq, setStudyResetSeq] = useState<number>(0);
 
-  // v0.4.0 modals & chemistry workflows
-  const [quickInsertOpen, setQuickInsertOpen] = useState<boolean>(false);
-  const [quickInsertTab, setQuickInsertTab] = useState<"name" | "templates">("name");
+  // Quick-insert & examples transient state
   const [quickInsertResults, setQuickInsertResults] = useState<readonly QuickInsertHit[]>([]);
   const [quickInsertTemplates, setQuickInsertTemplates] = useState<readonly ChemTemplateDto[]>([]);
   const [quickInsertLoading, setQuickInsertLoading] = useState<boolean>(false);
   const [quickInsertError, setQuickInsertError] = useState<string | null>(null);
-
-  const [examplesOpen, setExamplesOpen] = useState<boolean>(false);
   const [exampleLoadingId, setExampleLoadingId] = useState<LabExampleId | null>(null);
 
-  const [structureName, setStructureName] = useState<string | null>(null);
-  const [medchemDescriptors, setMedchemDescriptors] = useState<PhyschemDescriptorsDto | null>(null);
-  const [isotopeAdduct, setIsotopeAdduct] = useState<EsiAdduct>("M+H");
-  const [isotopePattern, setIsotopePattern] = useState<IsotopePatternDto | null>(null);
-  const [stoichTable, setStoichTable] = useState<StoichTableDto | null>(null);
-  const [stoichModalOpen, setStoichModalOpen] = useState<boolean>(false);
-
-  const [conformer3dOpen, setConformer3dOpen] = useState<boolean>(false);
+  // 3D conformer transient state
   const [conformer3d, setConformer3d] = useState<Conformer3DDto | null>(null);
   const [conformerEnsemble, setConformerEnsemble] = useState<ModalConformerEnsembleDto | null>(null);
   const [activeConformerIndex, setActiveConformerIndex] = useState<number>(0);
   const [conformerIncludeH, setConformerIncludeH] = useState<boolean>(true);
   const [conformerBusy, setConformerBusy] = useState<boolean>(false);
 
-  // v0.5-v1.0 modals, 2D NMR, 1D workbench upgrades, annotations & crash recovery
-  const [tlcOpen, setTlcOpen] = useState<boolean>(false);
-  const [siOpen, setSiOpen] = useState<boolean>(false);
-  const [batchNmrOpen, setBatchNmrOpen] = useState<boolean>(false);
-  const [helmOpen, setHelmOpen] = useState<boolean>(false);
-
-  // v1.1 modals & LC-HRMS/MS state
-  const [dftGiaoOpen, setDftGiaoOpen] = useState<boolean>(false);
-  const [adductomicsOpen, setAdductomicsOpen] = useState<boolean>(false);
-  const [caseVerifyOpen, setCaseVerifyOpen] = useState<boolean>(false);
-  const [activeMzmlPath, setActiveMzmlPath] = useState<string | null>(null);
+  // EIC plot & 1D processing transient state
   const [activeEicPlot, setActiveEicPlot] = useState<ActiveEicPlotState | null>(null);
   const loadedMzmlPathRef = useRef<string | null>(null);
   const dftOverlaySeqRef = useRef<number>(0);
   const conformerEnsembleSmilesRef = useRef<string | null>(null);
-
-  const [spectrum2D, setSpectrum2D] = useState<Spectrum2DLoadedDto | null>(null);
-  const [nmr2Frame, setNmr2Frame] = useState<Contour2DFrame | null>(null);
-  const [crossPeaks2D, setCrossPeaks2D] = useState<readonly CrossPeak2DItem[]>([]);
-  const [is2DView, setIs2DView] = useState<boolean>(false);
-  const [selectedCrossPeak2DId, setSelectedCrossPeak2DId] = useState<string | null>(null);
-  const [hoveredCrossPeak2DId, setHoveredCrossPeak2DId] = useState<string | null>(null);
-  const [requested2DView, setRequested2DView] = useState<Spectra2DView | null>(null);
-  const [correlationArcs, setCorrelationArcs] = useState<readonly CorrelationArc[]>([]);
-  const [joint2DReport, setJoint2DReport] = useState<JointAssignmentReportDto | null>(null);
-  const [contourThreshold, setContourThreshold] = useState<number>(1.0);
-  const [contourLevels, setContourLevels] = useState<number>(8);
-  const [contourPolarity, setContourPolarity] = useState<ContourPolarityMode>("both");
 
   const [pivotPickMode, setPivotPickMode] = useState<boolean>(false);
   const [manualPeakMode, setManualPeakMode] = useState<boolean>(false);
@@ -1287,7 +1511,6 @@ export const App: React.FC = () => {
   baselineKnotsPpmRef.current = baselineKnotsPpm;
   const baselineModeRef = useRef<BaselineMode>(baselineMode);
   baselineModeRef.current = baselineMode;
-  const [recoveryChecked, setRecoveryChecked] = useState<boolean>(() => !isDesktopNativeRuntime());
   const autosaveInFlightRef = useRef<boolean>(false);
   const autosaveQueuedRef = useRef<boolean>(false);
   const processingSeqRef = useRef<number>(0);
@@ -1298,16 +1521,6 @@ export const App: React.FC = () => {
   const [deconvOverlay, setDeconvOverlay] = useState<SpectraDeconvOverlay | undefined>(undefined);
   const [deconvBusy, setDeconvBusy] = useState<boolean>(false);
   const [qnmrResult, setQnmrResult] = useState<InspectorQnmrResultDto | null>(null);
-
-  const [showCipLabels, setShowCipLabels] = useState<boolean>(false);
-  const [showAtomNumbers, setShowAtomNumbers] = useState<boolean>(false);
-  const [mechanismCheckBusy, setMechanismCheckBusy] = useState<boolean>(false);
-  const [spectraByCompound, setSpectraByCompound] = useState<
-    Readonly<Record<string, readonly CompoundSpectrumBadge[]>>
-  >({});
-  const [activeSpectrumId, setActiveSpectrumId] = useState<string | undefined>(undefined);
-  const [autosaveRecovery, setAutosaveRecovery] = useState<AutosaveRecoveryInfoDto | null>(null);
-  const [recoveryBusy, setRecoveryBusy] = useState<boolean>(false);
 
   const [stackMode, setStackMode] = useState<SpectraStackMode>("single");
   const [stackSpacingPct, setStackSpacingPct] = useState<number>(35);
@@ -1321,33 +1534,12 @@ export const App: React.FC = () => {
 
   const [themePreference, setThemePreference] = useState<ThemePreference>(readThemePreference);
   const [theme, setTheme] = useState<ResolvedTheme>(() => resolveTheme(readThemePreference()));
-
-  const [activeStyleId, setActiveStyleId] = useState<StyleSheetId>("acs_journal_14_4pt");
-  const [activeTool, setActiveTool] = useState<DrawToolId>("bond");
-  const [bondPreset, setBondPreset] = useState<BondPreset>("single");
-  const [ringKind, setRingKind] = useState<RingKind>("benzene");
-  const [arrowKind, setArrowKind] = useState<ArrowKind>("straight");
-  const [shapeTool, setShapeTool] = useState<ShapeTool>("callout_box");
-  const [stampKind, setStampKind] = useState<StampKind>("photo_cat_cycle");
-  const [sceneJson, setSceneJson] = useState<SceneJson | null>(null);
   const pasteCountRef = useRef<number>(0);
-  const [activeCopyProfile, setActiveCopyProfile] = useState<CopyProfileId>("universal_mac_pdf14");
-  const [spacePanHeld, setSpacePanHeld] = useState<boolean>(false);
-  const [selection, setSelection] = useState<DrawSelection>(EMPTY_SELECTION);
 
-  const [scene, setScene] = useState<DecodedDisplayScene | null>(null);
-  const [properties, setProperties] = useState<CompoundPropertiesDto>(INITIAL_PROPERTIES);
-  const [atomCount, setAtomCount] = useState<number>(13);
-  const [study, setStudy] = useState<StudyState | null>(null);
   const [spectra, setSpectra] = useState<SpectraState>(INITIAL_SPECTRA_STATE);
-  const [multiplets, setMultiplets] = useState<readonly MultipletDto[]>([]);
-  const [assignLinks, setAssignLinks] = useState<readonly AssignmentLinkDto[]>([]);
-  const [experiments, setExperiments] = useState<readonly BrukerExperiment[]>([]);
   const [devFixtures, setDevFixtures] = useState<readonly DevBmrbFixture[]>([]);
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
-  const [dropActive, setDropActive] = useState<boolean>(false);
-
-  const [statusMessage, setStatusMessage] = useState<string>("Ready · hover an atom or bond and press a key");
+  const capabilities = useMemo(() => getRuntimeCapabilities(runtimeStatus), [runtimeStatus]);
   const [toasts, setToasts] = useState<readonly ToastItem[]>([]);
 
   const drawRef = useRef<DrawCanvasHandle | null>(null);
@@ -4933,9 +5125,7 @@ export const App: React.FC = () => {
           );
           return true;
         }
-        const rendered = isDesktopOnlyRestricted()
-          ? null
-          : await renderTlcSvg(buildTlcPlateDto(result));
+        const rendered = await renderTlcSvg(buildTlcPlateDto(result));
         const svg =
           typeof rendered === "string"
             ? rendered
@@ -5152,6 +5342,9 @@ export const App: React.FC = () => {
         include_zoom_insets: req.includeZoomInsets,
         include_experimental_docx: req.includeExperimentalDocx,
         include_nmredata_sdf: req.includeNmredataSdf,
+        include_overleaf_sty: req.includeOverleafSty,
+        include_collaborator_bundle: req.includeCollaboratorBundle,
+        doi_url: req.doiUrl ?? null,
         output_path: outputPath ?? undefined,
       });
       if (res.ok !== false && res.bytes_base64 && !outputPath && !isOsiMobileHost()) {
@@ -5168,7 +5361,7 @@ export const App: React.FC = () => {
       }
       const artifacts = [...(res.bundled_artifacts ?? [])];
       if (!outputPath && req.includeNmredataSdf && !artifacts.some((a) => a.toLowerCase().endsWith(".sdf"))) {
-        onProgress?.(82, "Exporting companion NMReData v2.0 archive...");
+        onProgress?.(76, "Exporting multi-compound NMReData v2.0 archive...");
         try {
           const nmre = await exportNmreData({
             compound_id: req.compoundIds[0] ?? null,
@@ -5184,6 +5377,85 @@ export const App: React.FC = () => {
             }
             artifacts.push(sdfName);
           }
+        } catch {
+          // Non-fatal companion export
+        }
+      }
+      if (req.includeOverleafSty) {
+        onProgress?.(84, "Generating Overleaf compounds.sty macros...");
+        try {
+          const sty = await exportOverleafCompoundsSty({
+            compound_ids: req.compoundIds,
+            compounds: (study?.compounds ?? [])
+              .filter((c) => req.compoundIds.includes(c.id))
+              .map((c, idx) => ({
+                compound_id: c.id,
+                display_label: `${idx + 1}`,
+                name: c.label,
+                formula: c.formula,
+              })),
+          });
+          if (sty.ok && sty.sty_text) {
+            await downloadOrShareTextFile("compounds.sty", sty.sty_text, "application/x-tex");
+            artifacts.push("compounds.sty");
+          }
+        } catch {
+          // Non-fatal companion export
+        }
+      }
+      if (req.includeCollaboratorBundle) {
+        onProgress?.(92, "Generating air-gapped .nmr.html collaborator viewer...");
+        try {
+          const htmlName = defaultName.replace(/\.pdf$/i, ".nmr.html");
+          const { generateAirgappedNmrHtml } = await import("./wasm/nmrHtmlExporter");
+          const html = generateAirgappedNmrHtml({
+            title: req.manuscriptTitle || "BondSmith Collaborator Viewer",
+            authors: req.authors,
+            compounds: (study?.compounds ?? [])
+              .filter((c) => req.compoundIds.includes(c.id))
+              .map((c, idx) => {
+                const hrmsRec = experimentalHrmsByCompound[c.id];
+                const isCur = c.active;
+                return {
+                  id: c.id,
+                  code: `${idx + 1}`,
+                  name: c.label,
+                  formula: c.formula,
+                  smiles: isCur ? properties.smiles : c.smiles ?? "",
+                  exactMass: isCur ? properties.codata_exact_mass : null,
+                  hrmsFoundMz: hrmsRec?.foundMz ?? null,
+                  hrmsDeltaPpm: hrmsRec?.deltaPpm ?? null,
+                  experimentalText: `${c.label} (${c.formula})`,
+                  spectra1D: isCur && spectraRef.current.loadedFolder
+                    ? [
+                        {
+                          id: `${c.id}_1d`,
+                          name: spectraRef.current.loadedFolder?.split("/").pop() || "1H NMR",
+                          nucleus: spectraRef.current.nucleus || "1H",
+                          spectrometerMhz: spectraRef.current.spectrometerMhz || 500,
+                          solvent: spectraRef.current.solventName || "CDCl3",
+                          pulprog: spectraRef.current.pulprog || "zg30",
+                          rawSha256: spectraRef.current.rawSha256 || "",
+                          ppmLeft: spectraRef.current.fullPpmLeft,
+                          ppmRight: spectraRef.current.fullPpmRight,
+                          multiplets: multipletsRef.current.map((m) => ({
+                            id: m.id,
+                            label: m.label ?? null,
+                            ppmCenter: m.ppm_center,
+                            ppmHigh: m.ppm_high,
+                            ppmLow: m.ppm_low,
+                            normalizedH: m.normalized_h,
+                            multiplicity: m.multiplicity,
+                            jHz: m.j_hz,
+                          })),
+                        },
+                      ]
+                    : [],
+                };
+              }),
+          });
+          await downloadOrShareTextFile(htmlName, html, "text/html;charset=utf-8");
+          artifacts.push(htmlName);
         } catch {
           // Non-fatal companion export
         }
@@ -5206,7 +5478,7 @@ export const App: React.FC = () => {
       toast(receipt.ok ? "ok" : "error", receipt.summary);
       return receipt;
     },
-    [toast],
+    [experimentalHrmsByCompound, properties.codata_exact_mass, properties.smiles, study?.compounds, toast],
   );
 
   const handleExportSiDocxFromModal = useCallback(
@@ -5232,15 +5504,27 @@ export const App: React.FC = () => {
           };
         }
       }
-      onProgress?.(40, "Formatting journal-style Experimental .docx...");
-      const res = await exportSiDocx({
-        manuscript_title: req.manuscriptTitle,
-        authors: req.authors,
-        journal_style: req.journalStyle,
-        compound_ids: req.compoundIds,
-        include_hrms_table: req.includeHrmsTable,
-        output_path: outputPath ?? undefined,
-      });
+      onProgress?.(
+        40,
+        req.includeTrackChangesDocxPatch
+          ? "Applying Track-Changes-safe OOXML .docx patch..."
+          : "Formatting journal-style Experimental .docx...",
+      );
+      const res = req.includeTrackChangesDocxPatch
+        ? await patchDocxInPlace({
+            manuscript_title: req.manuscriptTitle,
+            journal_style: req.journalStyle,
+            compound_ids: req.compoundIds,
+            output_path: outputPath ?? undefined,
+          })
+        : await exportSiDocx({
+            manuscript_title: req.manuscriptTitle,
+            authors: req.authors,
+            journal_style: req.journalStyle,
+            compound_ids: req.compoundIds,
+            include_hrms_table: req.includeHrmsTable,
+            output_path: outputPath ?? undefined,
+          });
       if (res.cancelled) {
         return {
           ok: false,
@@ -5275,7 +5559,9 @@ export const App: React.FC = () => {
           rawObj.output_path ?? rawObj.outputPath ?? rawObj.path ?? outputPath ?? defaultName,
         ),
         summary: res.summary || `Exported Experimental .docx (${req.compoundIds.length} compounds)`,
-        compoundCount: Number(rawObj.compound_count ?? rawObj.compoundCount ?? req.compoundIds.length),
+        compoundCount: Number(
+          rawObj.compound_count ?? rawObj.patched_compounds ?? rawObj.compoundCount ?? req.compoundIds.length,
+        ),
         elapsedMs: Number(rawObj.elapsed_ms ?? rawObj.elapsedMs ?? 0) || undefined,
         warnings: res.warnings ?? [],
       };
@@ -5283,6 +5569,164 @@ export const App: React.FC = () => {
       return receipt;
     },
     [toast],
+  );
+
+  const handleExportCollaboratorBundle = useCallback(
+    async (
+      req: SupportingInfoCompileRequest,
+      onProgress?: (pct: number, stage: string) => void,
+    ): Promise<SupportingInfoReceipt> => {
+      const startedAt = performance.now();
+      const slug = safeExportFilename(req.manuscriptTitle || "BondSmith_Study", "BondSmith_Study", "nmr.html").replace(
+        /\.nmr\.html$/i,
+        "",
+      );
+      const artifacts: string[] = [];
+      onProgress?.(20, "Packaging Experimental .docx & NMReData .sdf...");
+      try {
+        const docx = await exportSiDocx({
+          manuscript_title: req.manuscriptTitle,
+          authors: req.authors,
+          journal_style: req.journalStyle,
+          compound_ids: req.compoundIds,
+          include_hrms_table: true,
+        });
+        if (docx.ok && docx.bytes_base64 && !isOsiMobileHost()) {
+          await downloadOrShareBase64File(
+            `${slug}_Experimental.docx`,
+            docx.bytes_base64,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          );
+          artifacts.push(`${slug}_Experimental.docx`);
+        }
+      } catch {
+        // Non-fatal
+      }
+      onProgress?.(45, "Exporting multi-compound NMReData .sdf...");
+      try {
+        const nmre = await exportNmreData({
+          compound_id: req.compoundIds[0] ?? null,
+          solvent: spectraRef.current.solventName || "CDCl3",
+          include_2d: is2DViewRef.current || spectrum2DRef.current !== null,
+        });
+        if (nmre.sdf_text) {
+          await downloadOrShareTextFile(`${slug}.nmredata.sdf`, nmre.sdf_text, "chemical/x-mdl-sdfile");
+          artifacts.push(`${slug}.nmredata.sdf`);
+        }
+      } catch {
+        // Non-fatal
+      }
+      if (req.includeOverleafSty) {
+        onProgress?.(65, "Generating Overleaf compounds.sty...");
+        try {
+          const sty = await exportOverleafCompoundsSty({
+            compound_ids: req.compoundIds,
+            compounds: (study?.compounds ?? [])
+              .filter((c) => req.compoundIds.includes(c.id))
+              .map((c, idx) => ({
+                compound_id: c.id,
+                display_label: `${idx + 1}`,
+                name: c.label,
+                formula: c.formula,
+              })),
+          });
+          if (sty.ok && sty.sty_text) {
+            await downloadOrShareTextFile("compounds.sty", sty.sty_text, "application/x-tex");
+            artifacts.push("compounds.sty");
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+      onProgress?.(82, "Building air-gapped .nmr.html collaborator viewer...");
+      const expText = await spectraDraftExperimental("acs").catch(() => "");
+      const { generateAirgappedNmrHtml } = await import("./wasm/nmrHtmlExporter");
+      const html = generateAirgappedNmrHtml({
+        title: req.manuscriptTitle || "BondSmith Collaborator Bundle",
+        authors: req.authors,
+        compounds: (study?.compounds ?? [])
+          .filter((c) => req.compoundIds.includes(c.id))
+          .map((c, idx) => {
+            const hrmsRec = experimentalHrmsByCompound[c.id];
+            const isCur = c.active;
+            return {
+              id: c.id,
+              code: `${idx + 1}`,
+              name: c.label,
+              formula: c.formula,
+              smiles: isCur ? properties.smiles : c.smiles ?? "",
+              exactMass: isCur ? properties.codata_exact_mass : null,
+              hrmsFoundMz: hrmsRec?.foundMz ?? null,
+              hrmsDeltaPpm: hrmsRec?.deltaPpm ?? null,
+              experimentalText: isCur && expText ? expText : `${c.label} (${c.formula})`,
+              spectra1D: isCur && spectraRef.current.loadedFolder
+                ? [
+                    {
+                      id: `${c.id}_1d`,
+                      name: spectraRef.current.loadedFolder?.split("/").pop() || "1H NMR",
+                      nucleus: spectraRef.current.nucleus || "1H",
+                      spectrometerMhz: spectraRef.current.spectrometerMhz || 500,
+                      solvent: spectraRef.current.solventName || "CDCl3",
+                      pulprog: spectraRef.current.pulprog || "zg30",
+                      rawSha256: spectraRef.current.rawSha256 || "",
+                      ppmLeft: spectraRef.current.fullPpmLeft,
+                      ppmRight: spectraRef.current.fullPpmRight,
+                      multiplets: multipletsRef.current.map((m) => ({
+                        id: m.id,
+                        label: m.label ?? null,
+                        ppmCenter: m.ppm_center,
+                        ppmHigh: m.ppm_high,
+                        ppmLow: m.ppm_low,
+                        normalizedH: m.normalized_h,
+                        multiplicity: m.multiplicity,
+                        jHz: m.j_hz,
+                      })),
+                    },
+                  ]
+                : [],
+            };
+          }),
+      });
+      const htmlName = `${slug}.nmr.html`;
+      await downloadOrShareTextFile(htmlName, html, "text/html;charset=utf-8");
+      artifacts.push(htmlName);
+      onProgress?.(100, "Complete");
+      const receipt: SupportingInfoReceipt = {
+        ok: true,
+        kind: "bundle",
+        outputPath: htmlName,
+        summary: `Exported Collaborator Bundle (${artifacts.length} file${artifacts.length === 1 ? "" : "s"}, air-gapped .nmr.html)`,
+        compoundCount: req.compoundIds.length,
+        elapsedMs: Math.round(performance.now() - startedAt),
+        bundledArtifacts: artifacts,
+      };
+      toast("ok", receipt.summary);
+      return receipt;
+    },
+    [experimentalHrmsByCompound, properties.codata_exact_mass, properties.smiles, study?.compounds, toast],
+  );
+
+  const handleUpdateCompoundHrms = useCallback(
+    (compoundId: string, foundMz: number | null) => {
+      if (foundMz === null) {
+        setExperimentalHrms(compoundId, null);
+        return;
+      }
+      const isCur = study?.active_id === compoundId || properties.compound_id === compoundId;
+      const calcdMz = isCur && properties.esi_m_plus_h > 0
+        ? properties.esi_m_plus_h
+        : isCur && properties.codata_exact_mass > 0
+          ? properties.codata_exact_mass + 1.007276
+          : foundMz;
+      const rec = buildExperimentalHrmsRecord({
+        foundMz,
+        calcdMz,
+        adduct: "[M+H]+",
+        source: "manual",
+      });
+      setExperimentalHrms(compoundId, rec);
+    },
+    [properties.codata_exact_mass, properties.compound_id, properties.esi_m_plus_h, setExperimentalHrms, study?.active_id],
   );
 
   const handleBatchScanFolder = useCallback(
@@ -5485,18 +5929,118 @@ export const App: React.FC = () => {
     }
   }, [crossPeaks2D, handleFocusAtoms, study?.compounds, toast]);
 
-  // ------------------------------------------------------------------ v1.1 DFT-GIAO, Adductomics & 25-Gate CASE
+  // ------------------------------------------------------------------ v1.1/v1.2 LC-HRMS/MS (.mzML unlocked in WASM), DFT-GIAO, Adductomics & CASE
   const handleLoadMzmlPath = useCallback(
     async (mzmlPath: string): Promise<MzmlRunSummaryDto | null> => {
-      if (isDesktopOnlyRestricted()) {
-        toast("info", "LC-HRMS/MS .mzML import is available in BondSmith Desktop.");
+      if (!capabilities.mzml) {
+        toast("info", "LC-HRMS/MS .mzML decoding is not enabled in this runtime.");
         return null;
       }
       try {
         const run = await loadMzml(mzmlPath);
         const resolvedPath = run.loaded_path || mzmlPath;
         setActiveMzmlPath(resolvedPath);
+        patchStudy({ lastMzmlSummary: run });
         loadedMzmlPathRef.current = resolvedPath;
+
+        // Wire honest experimental HRMS verification against the active compound
+        const activeId = study?.active_id ?? properties.compound_id;
+        if (activeId && properties.formula) {
+          try {
+            const match = await matchHrmsEnvelope({
+              formula: properties.formula,
+              adduct: "M+H",
+              tolerance_ppm: 5.0,
+            });
+            const obsMz =
+              match.peak_matches[0]?.observed_mz ?? run.apex_spectrum?.base_peak_mz ?? null;
+            const calcMz =
+              match.peak_matches[0]?.theoretical_mz ??
+              (properties.esi_m_plus_h > 0 ? properties.esi_m_plus_h : null);
+            if (obsMz && calcMz) {
+              const rec = buildExperimentalHrmsRecord({
+                foundMz: obsMz,
+                calcdMz: calcMz,
+                adduct: match.adduct || "[M+H]+",
+                source: "mzml",
+                mzmlPath: resolvedPath,
+                isotopeCosine: match.isotope_cosine,
+              });
+              setExperimentalHrms(activeId, rec);
+            }
+          } catch {
+            // Non-fatal if active compound formula does not match this .mzML run
+          }
+        }
+
+        // Surface TIC/UV-DAD/chiral-%ee overlay when available
+        const rawRun = run as unknown as {
+          readonly uv_dad_traces?: readonly {
+            readonly label?: string;
+            readonly wavelength_nm?: number;
+            readonly rt_min: readonly number[];
+            readonly intensities: readonly number[];
+          }[];
+          readonly chiral_ee?: {
+            readonly major_rt_min: number;
+            readonly minor_rt_min: number;
+            readonly ee_pct: number;
+            readonly er_label?: string;
+          } | null;
+        };
+        const uvTrace = rawRun.uv_dad_traces?.[0];
+        const chiralEeSummary = rawRun.chiral_ee
+          ? {
+              eePct: rawRun.chiral_ee.ee_pct,
+              erText: rawRun.chiral_ee.er_label ?? `${rawRun.chiral_ee.ee_pct.toFixed(1)}% ee`,
+              majorEnantiomer: 1 as const,
+              e1RtMin: rawRun.chiral_ee.major_rt_min,
+              e2RtMin: rawRun.chiral_ee.minor_rt_min,
+              e1Pct: 50 + rawRun.chiral_ee.ee_pct / 2,
+              e2Pct: 50 - rawRun.chiral_ee.ee_pct / 2,
+            }
+          : null;
+        if (uvTrace && uvTrace.rt_min.length > 1) {
+          patchStudy({
+            chromatogramOverlay: {
+              mode: chiralEeSummary ? "chiral_mirror" : "standard",
+              title: uvTrace.label || `UV-DAD ${uvTrace.wavelength_nm ?? 254} nm`,
+              xUnit: "min",
+              traces: [
+                {
+                  id: "uv_dad_primary",
+                  label: uvTrace.label || `UV ${uvTrace.wavelength_nm ?? 254} nm`,
+                  detector: "UV-DAD",
+                  wavelengthNm: uvTrace.wavelength_nm,
+                  rtMin: uvTrace.rt_min,
+                  intensities: uvTrace.intensities,
+                  visible: true,
+                },
+              ],
+              chiralEe: chiralEeSummary,
+            },
+          });
+        } else if (run.tic && run.tic.rt_min.length > 1) {
+          patchStudy({
+            chromatogramOverlay: {
+              mode: chiralEeSummary ? "chiral_mirror" : "standard",
+              title: `LC-MS TIC · ${run.name}`,
+              xUnit: "min",
+              traces: [
+                {
+                  id: "lcms_tic",
+                  label: `TIC · ${run.name}`,
+                  detector: "TIC",
+                  rtMin: run.tic.rt_min,
+                  intensities: run.tic.intensities,
+                  visible: true,
+                },
+              ],
+              chiralEe: chiralEeSummary,
+            },
+          });
+        }
+
         toast("ok", `Loaded .mzML run ${run.name} (${run.spectrum_count} scans, ${run.polarity})`);
         setStatusMessage(`Active .mzML: ${run.name} (${run.ms1_count} MS1 / ${run.ms2_count} MS2)`);
         return run;
@@ -5505,16 +6049,34 @@ export const App: React.FC = () => {
         return null;
       }
     },
-    [toast],
+    [
+      capabilities.mzml,
+      patchStudy,
+      properties.compound_id,
+      properties.esi_m_plus_h,
+      properties.formula,
+      setActiveMzmlPath,
+      setExperimentalHrms,
+      setStatusMessage,
+      study?.active_id,
+      toast,
+    ],
   );
 
   const handleOpenMzmlPicker = useCallback(async () => {
-    if (isDesktopOnlyRestricted()) {
-      toast("info", "LC-HRMS/MS .mzML import is available in BondSmith Desktop.");
+    if (!capabilities.mzml) {
+      toast("info", "LC-HRMS/MS .mzML import is not enabled in this runtime.");
       return;
     }
-    await openStudyFromDialog();
-  }, [openStudyFromDialog, toast]);
+    try {
+      const picked = await pickMzmlPath();
+      if (picked) {
+        await handleLoadMzmlPath(picked);
+      }
+    } catch (err) {
+      toast("error", `Failed to open .mzML: ${errorText(err)}`);
+    }
+  }, [capabilities.mzml, handleLoadMzmlPath, toast]);
 
   const handleGenerateDftDeck = useCallback(
     async (req: DftGiaoDeckRequest) => {
@@ -6016,6 +6578,13 @@ export const App: React.FC = () => {
         .filter((s) => /HSQC|HMBC|COSY|NOESY|ROESY|TOCSY/i.test(s.kind))
         .map((s) => s.label ?? s.kind);
       const isCurrent = c.active;
+      const hrmsRec = experimentalHrmsByCompound[c.id] ?? null;
+      const calcdMh =
+        isCurrent && properties.esi_m_plus_h > 0
+          ? properties.esi_m_plus_h
+          : isCurrent && properties.codata_exact_mass > 0
+            ? properties.codata_exact_mass + 1.007276
+            : null;
       return {
         id: c.id,
         code: `${idx + 1}`,
@@ -6026,18 +6595,34 @@ export const App: React.FC = () => {
         completeness: {
           has1H: kinds.some((k) => k === "1H") || (isCurrent && Boolean(spectra.loadedFolder) && isProtonSpectrum(spectra.nucleus)),
           has13C: kinds.some((k) => k === "13C") || (isCurrent && Boolean(spectra.loadedFolder) && !isProtonSpectrum(spectra.nucleus)),
+          has19F: kinds.some((k) => k === "19F") || (isCurrent && Boolean(spectra.loadedFolder) && /19F/i.test(spectra.nucleus)),
+          has31P: kinds.some((k) => k === "31P") || (isCurrent && Boolean(spectra.loadedFolder) && /31P/i.test(spectra.nucleus)),
           has2D: twoD.length > 0 || (isCurrent && spectrum2D !== null),
-          hasHrms: kinds.some((k) => /HRMS|LC-MS|MS/.test(k)) || (isCurrent && properties.codata_exact_mass > 0),
+          // Honest HRMS: true ONLY when an experimental found m/z passes |Δppm| <= 5.0 (NEVER from calculated exact mass alone)
+          hasHrms: Boolean(hrmsRec?.verified),
+          hrmsFoundMz: hrmsRec?.foundMz ?? null,
+          hrmsCalcdMz: hrmsRec?.calcdMz ?? calcdMh,
+          hrmsDeltaPpm: hrmsRec?.deltaPpm ?? null,
+          rawFidSha256: isCurrent ? spectra.rawSha256 || null : null,
+          solvent: isCurrent ? spectra.solventName || null : null,
+          spectrometerMhz: isCurrent ? spectra.spectrometerMhz : undefined,
+          undisclosedImpurities: isCurrent ? impurities.map((imp) => imp.short_name) : undefined,
           spectra2DNames: twoD.length > 0 ? twoD : isCurrent && spectrum2D ? [spectrum2D.experiment] : undefined,
         },
         selectedByDefault: true,
       };
     });
   }, [
+    experimentalHrmsByCompound,
+    impurities,
     properties.codata_exact_mass,
+    properties.esi_m_plus_h,
     properties.smiles,
     spectra.loadedFolder,
     spectra.nucleus,
+    spectra.rawSha256,
+    spectra.solventName,
+    spectra.spectrometerMhz,
     spectraByCompound,
     spectrum2D,
     study?.compounds,
@@ -6069,15 +6654,338 @@ export const App: React.FC = () => {
     return set;
   }, [correlationArcs, highlightedPredictedAtomId]);
 
-  // ------------------------------------------------------------------ tools
-  const selectTool = useCallback((sel: ToolSelection) => {
-    setActiveTool(sel.tool);
-    if (sel.bondPreset) setBondPreset(sel.bondPreset);
-    if (sel.ringKind) setRingKind(sel.ringKind);
-    if (sel.arrowKind) setArrowKind(sel.arrowKind);
-    if (sel.shapeTool) setShapeTool(sel.shapeTool);
-    if (sel.stampKind) setStampKind(sel.stampKind);
+  // ------------------------------------------------------------------ extended draw tools, CLI, 2D processing & zoom insets
+  const handleSelectExtendedTool = useCallback(
+    (tool: ExtendedChemistryTool) => {
+      setExtendedTool(tool);
+      const labelMap: Record<ExtendedChemistryTool, string> = {
+        wavy: "Wavy / undefined stereo bond active",
+        dative: "Dative / coordinate bond active",
+        front_undercut: "Front-crossing undercut bond active",
+        polymer_bracket: "Polymer / repeating unit bracket active",
+        transition_state_bracket: "Transition-state ‡ bracket active",
+      };
+      setStatusMessage(labelMap[tool] ?? `${tool} tool active`);
+    },
+    [setExtendedTool, setStatusMessage],
+  );
+
+  const handleSelectChair = useCallback(() => {
+    void executeAction("structure.insert_chair");
   }, []);
+
+  const handleFlipChair = useCallback(() => {
+    void executeAction("structure.flip_chair_2d");
+  }, []);
+
+  const handleExpandSuperatom = useCallback(() => {
+    void executeAction("superatom.toggle_expand");
+  }, []);
+
+  const handleAutoAbbreviate = useCallback(() => {
+    void executeAction("superatom.auto_abbreviate");
+  }, []);
+
+  const handleCommitHoverAbbrev = useCallback(
+    (atomId: string, abbrev: string) => {
+      void runEdit({ op: "set_label", atom_id: atomId, x: 0, y: 0, text: abbrev }).then((ok) => {
+        if (ok) toast("ok", `Applied ${abbrev} on ${atomId} · ⌘Z to undo`);
+      });
+    },
+    [runEdit, toast],
+  );
+
+  const handleDrawAction = useCallback(
+    (actionId: string) => {
+      if (actionId === "view.toggle_atom_numbers") {
+        void handleToggleAtomNumbers();
+        return;
+      }
+      void runAction(actionId, getEphemeralSnapshot().hoveredHit?.id, `${actionId} applied`);
+    },
+    [handleToggleAtomNumbers, runAction],
+  );
+
+  const toApod2D = (kind: Process2DParams["f2Apod"], param: number): Apodization2DDto => {
+    if (kind === "none") return { kind: "none" };
+    if (kind === "em") return { kind: "em", lb_hz: param };
+    if (kind === "sine") return { kind: "sine", shift_deg: param };
+    return { kind: "qsine", shift_deg: param };
+  };
+
+  const handleRun2DProcess = useCallback(
+    async (params: Process2DParams) => {
+      patchStudy({ process2DBusy: true });
+      try {
+        const processed = await process2DSpectrum({
+          f2_apod: toApod2D(params.f2Apod, params.f2ApodParam),
+          f1_apod: toApod2D(params.f1Apod, params.f1ApodParam),
+          f2_ph0_deg: params.f2Ph0Deg,
+          f2_ph1_deg: params.f2Ph1Deg,
+          f1_ph0_deg: params.f1Ph0Deg,
+          f1_ph1_deg: params.f1Ph1Deg,
+          magnitude_mode: params.magnitudeMode,
+          t1_noise_subtract: params.t1NoiseSubtract,
+          baseline_f2: params.baselineF2,
+          baseline_f1: params.baselineF1,
+        });
+        setSpectrum2D(processed);
+        patchStudy({
+          f1FoldingWarnings: processed.warnings ?? [],
+        });
+        const rendered = await render2DFrameNmr2({
+          base_level: (processed.base_level || 0.1) * contourThresholdRef.current,
+          num_levels: contourLevelsRef.current,
+          include_negative: contourPolarityRef.current !== "positive",
+        });
+        setNmr2Frame(rendered.frame);
+        toast("ok", `Processed 2D ${processed.experiment} (${processed.elapsed_ms.toFixed(1)} ms)`);
+      } catch (err) {
+        toast("error", `2D processing failed: ${errorText(err)}`);
+      } finally {
+        patchStudy({ process2DBusy: false });
+      }
+    },
+    [patchStudy, setNmr2Frame, setSpectrum2D, toast],
+  );
+
+  const external1DOptions = useMemo<readonly External1DProjectionOption[]>(() => {
+    const out: External1DProjectionOption[] = [];
+    if (spectra.loadedFolder) {
+      const dsName = spectra.loadedFolder.split("/").pop() || "Active 1D";
+      out.push({
+        id: "active_1d",
+        label: `${spectra.nucleus || "1H"} · ${dsName}`,
+        nucleus: spectra.nucleus || "1H",
+        isSigned: /DEPT/i.test(spectra.nucleus || ""),
+      });
+    }
+    for (const tr of overlayTraces) {
+      out.push({
+        id: tr.id,
+        label: tr.label,
+        nucleus: "1H",
+      });
+    }
+    return out;
+  }, [overlayTraces, spectra.loadedFolder, spectra.nucleus]);
+
+  const handleSelectExternal1D = useCallback(
+    (axis: "f2" | "f1", sourceId: string | null) => {
+      if (axis === "f2") patchStudy({ selectedExternalF2Id: sourceId });
+      else patchStudy({ selectedExternalF1Id: sourceId });
+    },
+    [patchStudy],
+  );
+
+  const resolveExternal1DTrack = useCallback(
+    (sourceId: string | null): Projection1DTrack | null => {
+      if (!sourceId) return null;
+      if (sourceId === "active_1d" && spectra.loadedFolder) {
+        return {
+          ppmPoints: [spectra.fullPpmLeft, spectra.fullPpmRight],
+          intensities: [0, 0],
+          label: `${spectra.nucleus || "1H"} (External)`,
+          isExternal: true,
+          nucleus: spectra.nucleus || "1H",
+        };
+      }
+      const ov = overlayTraces.find((t) => t.id === sourceId);
+      if (ov && ov.intensities.length > 0) {
+        return {
+          ppmPoints: ov.ppmPoints,
+          intensities: ov.intensities,
+          label: ov.label,
+          isExternal: true,
+        };
+      }
+      return null;
+    },
+    [overlayTraces, spectra.fullPpmLeft, spectra.fullPpmRight, spectra.loadedFolder, spectra.nucleus],
+  );
+
+  const externalF2Track = useMemo(
+    () => resolveExternal1DTrack(selectedExternalF2Id),
+    [resolveExternal1DTrack, selectedExternalF2Id],
+  );
+  const externalF1Track = useMemo(
+    () => resolveExternal1DTrack(selectedExternalF1Id),
+    [resolveExternal1DTrack, selectedExternalF1Id],
+  );
+
+  const handleUpdateIntegralBounds = useCallback(
+    (multipletId: string, ppmHigh: number, ppmLow: number) => {
+      void (async () => {
+        try {
+          await spectraDeleteMultiplet(multipletId);
+          await handleAddIntegralRegion(ppmHigh, ppmLow);
+        } catch (err) {
+          toast("error", `Failed to update integral bounds: ${errorText(err)}`);
+        }
+      })();
+    },
+    [handleAddIntegralRegion, toast],
+  );
+
+  const handleUpdateIntegralBias = useCallback(
+    (multipletId: string, bias: number, slope: number) => {
+      updateStudy((prev) => ({
+        integralBiases: {
+          ...prev.integralBiases,
+          [multipletId]: { bias, slope },
+        },
+      }));
+    },
+    [updateStudy],
+  );
+
+  const handleAddZoomInset = useCallback(
+    (inset: ZoomInsetBox) => {
+      updateStudy((prev) => ({ extraInsets: [...prev.extraInsets, inset] }));
+    },
+    [updateStudy],
+  );
+
+  const handleUpdateZoomInset = useCallback(
+    (inset: ZoomInsetBox) => {
+      updateStudy((prev) => ({
+        extraInsets: prev.extraInsets.map((item) => (item.id === inset.id ? inset : item)),
+      }));
+    },
+    [updateStudy],
+  );
+
+  const handleRemoveZoomInset = useCallback(
+    (id: string) => {
+      updateStudy((prev) => ({
+        extraInsets: prev.extraInsets.filter((item) => item.id !== id),
+      }));
+    },
+    [updateStudy],
+  );
+
+  const handleExecSpectroscopyCli = useCallback(
+    async (commandLine: string): Promise<SpectroscopyCliResult> => {
+      pushCliHistory(commandLine);
+      const res = await execSpectroscopyCli(commandLine, {
+        is_2d: is2DViewRef.current,
+        nucleus: spectraRef.current.nucleus,
+        solvent: spectraRef.current.solventName,
+      });
+      if (res.recipe_patch) {
+        const patch: ProcessingParamsPatch = {
+          ...(typeof res.recipe_patch.lb_hz === "number" ? { lbHz: res.recipe_patch.lb_hz } : {}),
+          ...(typeof res.recipe_patch.gb === "number" ? { gbParam: res.recipe_patch.gb } : {}),
+          ...(typeof res.recipe_patch.ssb === "number" ? { ssbParam: res.recipe_patch.ssb } : {}),
+          ...(res.recipe_patch.arpls_enabled === true
+            ? { baselineMode: "auto" as const }
+            : {}),
+        };
+        if (Object.keys(patch).length > 0) {
+          await handleUpdateProcessingParams(patch);
+        }
+      }
+      for (const step of res.steps) {
+        if (!step.ok || !step.directive) continue;
+        switch (step.directive.op) {
+          case "apk":
+          case "efp":
+            await handleAutoPhase();
+            break;
+          case "abs":
+            await handleToggleBaseline(true);
+            break;
+          case "sref":
+            await handleSolventLockRef();
+            break;
+          case "pp":
+          case "int":
+            await handleAnalyzeMultiplets();
+            break;
+          case "xfb":
+            await handleRun2DProcess({
+              f2Apod: "qsine",
+              f2ApodParam: 90,
+              f1Apod: "qsine",
+              f1ApodParam: 90,
+              f2Ph0Deg: 0,
+              f2Ph1Deg: 0,
+              f1Ph0Deg: 0,
+              f1Ph1Deg: 0,
+              f1PhaseExplicit: false,
+              fcorF1: 0.5,
+              magnitudeMode: false,
+              t1NoiseSubtract: true,
+              baselineF2: true,
+              baselineF1: true,
+            });
+            break;
+          case "mc":
+            await handleRun2DProcess({
+              f2Apod: "sine",
+              f2ApodParam: 0,
+              f1Apod: "sine",
+              f1ApodParam: 0,
+              f2Ph0Deg: 0,
+              f2Ph1Deg: 0,
+              f1Ph0Deg: 0,
+              f1Ph1Deg: 0,
+              f1PhaseExplicit: false,
+              fcorF1: 0.5,
+              magnitudeMode: true,
+              t1NoiseSubtract: false,
+              baselineF2: false,
+              baselineF1: false,
+            });
+            break;
+          case "fit_t1": {
+            const fit = await fitPseudo2D({
+              kind: "t1",
+              delays_s: [0.05, 0.2, 0.5, 1.0, 2.0, 5.0],
+              intensities: [-0.92, -0.56, -0.1, 0.42, 0.78, 0.98],
+            });
+            if (fit.kind === "t1") {
+              toast("ok", `T1 fit: ${fit.t1_s.toFixed(3)} s (R²=${fit.r_squared.toFixed(4)})`);
+            }
+            break;
+          }
+          case "fit_dosy": {
+            const fit = await fitPseudo2D({
+              kind: "dosy",
+              grad_strengths_t_per_m: [0.02, 0.08, 0.16, 0.26, 0.36, 0.48],
+              intensities: [1.0, 0.88, 0.64, 0.38, 0.19, 0.07],
+              params: {
+                nucleus: "1H",
+                delta_s: 0.002,
+                big_delta_s: 0.1,
+              },
+            });
+            if (fit.kind === "dosy") {
+              toast(
+                "ok",
+                `DOSY fit: D=${fit.diffusion_m2_per_s.toExponential(2)} m²/s (logD=${fit.log10_d.toFixed(2)}, R²=${fit.r_squared.toFixed(4)})`,
+              );
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      }
+      toast(res.ok ? "ok" : "error", res.summary);
+      return res;
+    },
+    [
+      handleAnalyzeMultiplets,
+      handleAutoPhase,
+      handleRun2DProcess,
+      handleSolventLockRef,
+      handleToggleBaseline,
+      handleUpdateProcessingParams,
+      pushCliHistory,
+      toast,
+    ],
+  );
 
   // ------------------------------------------------------------------ action router
   const executeAction = useCallback(
@@ -6133,7 +7041,35 @@ export const App: React.FC = () => {
           void handleCheckMechanism();
           return;
         case "export.supporting_info":
+        case "export.reviewer2_audit":
           setSiOpen(true);
+          return;
+        case "export.collaborator_bundle":
+          setSiOpen(true);
+          return;
+        case "export.overleaf_sty": {
+          const sty = await exportOverleafCompoundsSty({
+            compounds: (study?.compounds ?? []).map((c, idx) => ({
+              compound_id: c.id,
+              display_label: `${idx + 1}`,
+              name: c.label,
+              formula: c.formula,
+            })),
+          });
+          if (sty.ok && sty.sty_text) {
+            await downloadOrShareTextFile("compounds.sty", sty.sty_text, "application/x-tex");
+            toast("ok", sty.summary);
+          }
+          return;
+        }
+        case "export.patch_docx":
+          setSiOpen(true);
+          return;
+        case "spectra.focus_cli":
+          window.dispatchEvent(new CustomEvent("bondsmith:focus-cli"));
+          return;
+        case "ms.load_mzml":
+          void handleOpenMzmlPicker();
           return;
         case "spectra.batch_folder":
           setBatchNmrOpen(true);
@@ -6168,22 +7104,22 @@ export const App: React.FC = () => {
           void handleOpenCaseReferee();
           return;
         case "spectra.dft_giao":
-          if (isDesktopOnlyRestricted()) {
-            toast("info", "DFT-GIAO Boltzmann NMR is available in BondSmith Desktop.");
+          if (!capabilities.nativeFs) {
+            toast("info", "DFT-GIAO Boltzmann NMR requires BondSmith Desktop.");
             return;
           }
           setDftGiaoOpen(true);
           return;
         case "ms.adductomics":
-          if (isDesktopOnlyRestricted()) {
-            toast("info", "LC-HRMS/MS Adductomics is available in BondSmith Desktop.");
+          if (!capabilities.mzml) {
+            toast("info", "LC-HRMS/MS Adductomics is unavailable in this runtime.");
             return;
           }
           setAdductomicsOpen(true);
           return;
         case "ai.case_verification_25_gates":
-          if (isDesktopOnlyRestricted()) {
-            toast("info", "25-Gate RDKit CASE Verification is available in BondSmith Desktop.");
+          if (!capabilities.rdkit) {
+            toast("info", "25-Gate RDKit CASE Verification requires BondSmith Desktop with RDKit.");
             return;
           }
           setCaseVerifyOpen(true);
@@ -6192,6 +7128,10 @@ export const App: React.FC = () => {
           setExportOpen(true);
           return;
         case "ui.toggle_ai":
+          if (!capabilities.ai) {
+            toast("info", "Opt-in AI Assistant is available in BondSmith Desktop / iOS.");
+            return;
+          }
           setAiOpen((v) => !v);
           return;
         case "ui.export_options":
@@ -7338,8 +8278,7 @@ export const App: React.FC = () => {
           onOpenInFigsmith={() => void handleOpenInFigsmith()}
           onOpenGuideBook={() => setGuideOpen(true)}
           onToggleTheme={handleToggleTheme}
-          aiOpen={aiOpen}
-          onToggleAi={() => setAiOpen((v) => !v)}
+          capabilities={capabilities}
           updateVersion={updateInfo?.update_available === true ? updateInfo.latest_version : null}
           onOpenUpdate={openUpdates}
           onOpenQuickInsert={() => setQuickInsertOpen(true)}
@@ -7420,10 +8359,48 @@ export const App: React.FC = () => {
                   activeTool={activeTool}
                   bondPreset={bondPreset}
                   ringKind={ringKind}
+                  activeExtendedTool={activeExtendedTool}
                   onSelectTool={(sel) => {
                     selectTool(sel);
                     setMobileToolsOpen(false);
                   }}
+                  onSelectExtendedTool={(t) => {
+                    handleSelectExtendedTool(t);
+                    setMobileToolsOpen(false);
+                  }}
+                  onSelectWavyBond={() => {
+                    handleSelectExtendedTool("wavy");
+                    setMobileToolsOpen(false);
+                  }}
+                  onSelectDativeBond={() => {
+                    handleSelectExtendedTool("dative");
+                    setMobileToolsOpen(false);
+                  }}
+                  onSelectFrontUndercut={() => {
+                    handleSelectExtendedTool("front_undercut");
+                    setMobileToolsOpen(false);
+                  }}
+                  onSelectPolymerBracket={() => {
+                    handleSelectExtendedTool("polymer_bracket");
+                    setMobileToolsOpen(false);
+                  }}
+                  onSelectChair={() => {
+                    handleSelectChair();
+                    setMobileToolsOpen(false);
+                  }}
+                  onFlipChair={() => {
+                    handleFlipChair();
+                    setMobileToolsOpen(false);
+                  }}
+                  onExpandSuperatom={() => {
+                    handleExpandSuperatom();
+                    setMobileToolsOpen(false);
+                  }}
+                  onAutoAbbreviate={() => {
+                    handleAutoAbbreviate();
+                    setMobileToolsOpen(false);
+                  }}
+                  capabilities={capabilities}
                   onRunCleanup={() => {
                     void executeAction("structure.cleanup_2d");
                     setMobileToolsOpen(false);
@@ -7487,7 +8464,18 @@ export const App: React.FC = () => {
             activeTool={activeTool}
             bondPreset={bondPreset}
             ringKind={ringKind}
+            activeExtendedTool={activeExtendedTool}
             onSelectTool={selectTool}
+            onSelectExtendedTool={handleSelectExtendedTool}
+            onSelectWavyBond={() => handleSelectExtendedTool("wavy")}
+            onSelectDativeBond={() => handleSelectExtendedTool("dative")}
+            onSelectFrontUndercut={() => handleSelectExtendedTool("front_undercut")}
+            onSelectPolymerBracket={() => handleSelectExtendedTool("polymer_bracket")}
+            onSelectChair={handleSelectChair}
+            onFlipChair={handleFlipChair}
+            onExpandSuperatom={handleExpandSuperatom}
+            onAutoAbbreviate={handleAutoAbbreviate}
+            capabilities={capabilities}
             onRunCleanup={() => void executeAction("structure.cleanup_2d")}
             onOpenTlcModal={() => setTlcOpen(true)}
             onOpenHelmModal={() => setHelmOpen(true)}
@@ -7548,6 +8536,8 @@ export const App: React.FC = () => {
                 correlationArcs={correlationArcs}
                 showCipLabels={showCipLabels}
                 showAtomNumbers={showAtomNumbers}
+                onCommitHoverAbbrev={handleCommitHoverAbbrev}
+                onDrawAction={handleDrawAction}
               />
             </>
           )}
@@ -7590,7 +8580,7 @@ export const App: React.FC = () => {
                 >
                   Batch NMR...
                 </button>
-                {!desktopRestricted && (
+                {capabilities.mzml && (
                   <>
                     <span className="tool-option-sep" aria-hidden="true" />
                     <button
@@ -7598,18 +8588,9 @@ export const App: React.FC = () => {
                       className="tool-option"
                       data-testid="load-mzml-btn"
                       onClick={() => void handleOpenMzmlPicker()}
-                      title="Open an LC-HRMS/MS .mzML run for adductomics screening and EIC extraction"
+                      title="Open an LC-HRMS/MS .mzML run for adductomics screening, EIC extraction, and HRMS verification"
                     >
                       Load .mzML
-                    </button>
-                    <button
-                      type="button"
-                      className="tool-option"
-                      data-testid="open-dft-giao-btn"
-                      onClick={() => setDftGiaoOpen(true)}
-                      title="DFT-GIAO Boltzmann NMR input decks, output parser, and DP4+ stereochemical referee"
-                    >
-                      DFT-GIAO
                     </button>
                     <button
                       type="button"
@@ -7620,16 +8601,29 @@ export const App: React.FC = () => {
                     >
                       Adductomics
                     </button>
-                    <button
-                      type="button"
-                      className="tool-option"
-                      data-testid="open-case-verify-btn"
-                      onClick={() => setCaseVerifyOpen(true)}
-                      title="25-Gate RDKit CASE structure verification and closed-loop repair"
-                    >
-                      25-Gate CASE
-                    </button>
                   </>
+                )}
+                {capabilities.nativeFs && (
+                  <button
+                    type="button"
+                    className="tool-option"
+                    data-testid="open-dft-giao-btn"
+                    onClick={() => setDftGiaoOpen(true)}
+                    title="DFT-GIAO Boltzmann NMR input decks, output parser, and DP4+ stereochemical referee"
+                  >
+                    DFT-GIAO
+                  </button>
+                )}
+                {capabilities.rdkit && (
+                  <button
+                    type="button"
+                    className="tool-option"
+                    data-testid="open-case-verify-btn"
+                    onClick={() => setCaseVerifyOpen(true)}
+                    title="25-Gate RDKit CASE structure verification and closed-loop repair"
+                  >
+                    25-Gate CASE
+                  </button>
                 )}
                 {is2DView && (
                   <>
@@ -7675,6 +8669,8 @@ export const App: React.FC = () => {
                   f1Axis={spectrum2D ? { nucleus: spectrum2D.f1_nucleus } : undefined}
                   f2Projection={spectrum2D?.f2_projection ?? null}
                   f1Projection={spectrum2D?.f1_projection ?? null}
+                  externalF2Track={externalF2Track}
+                  externalF1Track={externalF1Track}
                   crossPeaks={crossPeaks2D}
                   selectedPeakId={selectedCrossPeak2DId}
                   highlightedPeakIds={highlightedCrossPeak2DIds}
@@ -7733,6 +8729,14 @@ export const App: React.FC = () => {
                   onBaselineKnotsChange={handleBaselineKnotsChange}
                   deconvOverlay={deconvOverlay}
                   impurityMarkers={showImpurityBadges ? impurityMarkers : undefined}
+                  onUpdateIntegralBounds={handleUpdateIntegralBounds}
+                  onUpdateIntegralBias={handleUpdateIntegralBias}
+                  integralBiases={integralBiases}
+                  extraInsets={extraInsets}
+                  onAddZoomInset={handleAddZoomInset}
+                  onUpdateZoomInset={handleUpdateZoomInset}
+                  onRemoveZoomInset={handleRemoveZoomInset}
+                  chromatogramOverlay={chromatogramOverlay}
                 />
               )}
               {!is2DView && activeEicPlot && (
@@ -7830,19 +8834,22 @@ export const App: React.FC = () => {
                     <DrawCanvas
                       scene={scene}
                       activeStyleId={activeStyleId}
-                      activeTool="select"
-                      bondPreset="single"
-                      ringKind="benzene"
-                      arrowKind="straight"
-                      shapeTool="callout_box"
-                      stampKind="photo_cat_cycle"
+                      activeTool={activeTool}
+                      bondPreset={bondPreset}
+                      ringKind={ringKind}
+                      arrowKind={arrowKind}
+                      shapeTool={shapeTool}
+                      stampKind={stampKind}
                       sceneJson={sceneJson}
                       printPreviewLock={printPreviewLock}
-                      spacePanHeld={false}
+                      spacePanHeld={spacePanHeld}
                       theme={theme}
-                      onEdit={() => undefined}
-                      onSelectionChange={() => undefined}
-                      readOnly
+                      onEdit={runEdit}
+                      onAction={(action, targetId) => void executeAction(action, targetId, false)}
+                      onSelectionChange={setSelection}
+                      onHint={setStatusMessage}
+                      onCommitHoverAbbrev={handleCommitHoverAbbrev}
+                      onDrawAction={handleDrawAction}
                       highlightedAtomIds={highlighted2DAtomIds}
                       predictedShiftLabels={predictedShiftLabels}
                       showPredictedShiftBadges={showPredictedShifts}
@@ -7879,6 +8886,8 @@ export const App: React.FC = () => {
                       f1Axis={spectrum2D ? { nucleus: spectrum2D.f1_nucleus } : undefined}
                       f2Projection={spectrum2D?.f2_projection ?? null}
                       f1Projection={spectrum2D?.f1_projection ?? null}
+                      externalF2Track={externalF2Track}
+                      externalF1Track={externalF1Track}
                       crossPeaks={crossPeaks2D}
                       selectedPeakId={selectedCrossPeak2DId}
                       highlightedPeakIds={highlightedCrossPeak2DIds}
@@ -8162,6 +9171,14 @@ export const App: React.FC = () => {
               crossPeaks2D={crossPeaks2D}
               onFocusCrossPeak2D={handleFocusCrossPeak2D}
               onDeleteCrossPeak2D={handleDeleteCrossPeak2D}
+              process2DBusy={process2DBusy}
+              onRun2DProcess={handleRun2DProcess}
+              external1DOptions={external1DOptions}
+              selectedExternalF2Id={selectedExternalF2Id}
+              selectedExternalF1Id={selectedExternalF1Id}
+              onSelectExternal1D={handleSelectExternal1D}
+              f1FoldingWarnings={f1FoldingWarnings}
+              nusInfo={nusInfo}
             />
           </div>
         )}
@@ -8310,6 +9327,8 @@ export const App: React.FC = () => {
           showWarnings={showWarnings}
           onToggleWarnings={handleToggleWarnings}
           onFocusStructureCheck={handleFocusStructureCheck}
+          onExecSpectroscopyCli={handleExecSpectroscopyCli}
+          cliHistory={cliHistory}
         />
       )}
 
@@ -8334,155 +9353,210 @@ export const App: React.FC = () => {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         onExecute={(action) => void executeAction(action, getEphemeralSnapshot().hoveredHit?.id)}
+        capabilities={capabilities}
       />
 
-      <QuickInsertModal
-        open={quickInsertOpen}
-        activeTab={quickInsertTab}
-        onActiveTabChange={setQuickInsertTab}
-        results={quickInsertResults}
-        templates={quickInsertTemplates}
-        loading={quickInsertLoading}
-        error={quickInsertError}
-        onClose={() => setQuickInsertOpen(false)}
-        onSearch={handleQuickInsertSearch}
-        onInsert={handleQuickInsert}
-        onSelectTemplate={(tpl, mode) =>
-          handleQuickInsert({
-            kind: "template",
-            query: tpl.smiles,
-            label: tpl.name,
-            smiles: tpl.smiles,
-            templateId: tpl.id,
-            mode,
-          })
-        }
-      />
+      {quickInsertOpen && (
+        <Suspense fallback={null}>
+          <QuickInsertModal
+            open={quickInsertOpen}
+            activeTab={quickInsertTab}
+            onActiveTabChange={setQuickInsertTab}
+            results={quickInsertResults}
+            templates={quickInsertTemplates}
+            loading={quickInsertLoading}
+            error={quickInsertError}
+            onClose={() => setQuickInsertOpen(false)}
+            onSearch={handleQuickInsertSearch}
+            onInsert={handleQuickInsert}
+            onSelectTemplate={(tpl, mode) =>
+              handleQuickInsert({
+                kind: "template",
+                query: tpl.smiles,
+                label: tpl.name,
+                smiles: tpl.smiles,
+                templateId: tpl.id,
+                mode,
+              })
+            }
+          />
+        </Suspense>
+      )}
 
-      <ExamplesGalleryModal
-        open={examplesOpen}
-        loadingId={exampleLoadingId}
-        onClose={() => setExamplesOpen(false)}
-        onOpenExample={handleRequestOpenExample}
-      />
+      {examplesOpen && (
+        <Suspense fallback={null}>
+          <ExamplesGalleryModal
+            open={examplesOpen}
+            loadingId={exampleLoadingId}
+            onClose={() => setExamplesOpen(false)}
+            onOpenExample={handleRequestOpenExample}
+          />
+        </Suspense>
+      )}
 
-      <Conformer3DModal
-        open={conformer3dOpen}
-        loading={conformerBusy}
-        conformer={conformer3dOpen ? conformer3d : null}
-        title={
-          conformerBusy
-            ? `${activeCompound?.label ?? properties.label} (updating…)`
-            : activeCompound?.label ?? properties.label
-        }
-        includeHydrogens={conformerIncludeH}
-        onToggleHydrogens={handleToggleConformerH}
-        onExportXyz={handleExportConformerXyz}
-        onClose={handleCloseConformer3D}
-        ensemble={conformerEnsemble}
-        activeConformerIndex={activeConformerIndex}
-        onSelectConformer={handleSelectConformer}
-        onGenerateEnsemble={handleGenerateEnsemble}
-        noeDistances={conformerEnsemble?.noe_distances}
-      />
+      {conformer3dOpen && (
+        <Suspense fallback={null}>
+          <Conformer3DModal
+            open={conformer3dOpen}
+            loading={conformerBusy}
+            conformer={conformer3d}
+            title={
+              conformerBusy
+                ? `${activeCompound?.label ?? properties.label} (updating…)`
+                : activeCompound?.label ?? properties.label
+            }
+            includeHydrogens={conformerIncludeH}
+            onToggleHydrogens={handleToggleConformerH}
+            onExportXyz={handleExportConformerXyz}
+            onClose={handleCloseConformer3D}
+            ensemble={conformerEnsemble}
+            activeConformerIndex={activeConformerIndex}
+            onSelectConformer={handleSelectConformer}
+            onGenerateEnsemble={handleGenerateEnsemble}
+            noeDistances={conformerEnsemble?.noe_distances}
+            capabilities={capabilities}
+          />
+        </Suspense>
+      )}
 
-      <ExportOptionsModal
-        open={exportOpen}
-        onClose={() => setExportOpen(false)}
-        onExport={handleExportWithOptions}
-        onOpenInFigsmith={handleOpenInFigsmith}
-        onExportChemicalFormat={handleExportChemicalFormat}
-        onCopyChemicalText={handleCopyChemicalText}
-        compoundLabel={activeCompound?.label ?? properties.label}
-        onExportLatex={handleExportLatex}
-        onExportNmreData={handleExportNmreData}
-        onOpenSiModal={handleOpenSiModalFromExport}
-        onExportSiDocx={handleExportSiDocxQuick}
-      />
+      {exportOpen && (
+        <Suspense fallback={null}>
+          <ExportOptionsModal
+            open={exportOpen}
+            onClose={() => setExportOpen(false)}
+            onExport={handleExportWithOptions}
+            onOpenInFigsmith={handleOpenInFigsmith}
+            onExportChemicalFormat={handleExportChemicalFormat}
+            onCopyChemicalText={handleCopyChemicalText}
+            compoundLabel={activeCompound?.label ?? properties.label}
+            onExportLatex={handleExportLatex}
+            onExportNmreData={handleExportNmreData}
+            onOpenSiModal={handleOpenSiModalFromExport}
+            onExportSiDocx={handleExportSiDocxQuick}
+          />
+        </Suspense>
+      )}
 
-      <TlcPlateModal
-        open={tlcOpen}
-        onClose={() => setTlcOpen(false)}
-        onInsertOntoCanvas={handleTlcInsertOntoCanvas}
-        onExportSvg={handleTlcExportSvg}
-      />
+      {tlcOpen && (
+        <Suspense fallback={null}>
+          <TlcPlateModal
+            open={tlcOpen}
+            onClose={() => setTlcOpen(false)}
+            onInsertOntoCanvas={handleTlcInsertOntoCanvas}
+            onExportSvg={handleTlcExportSvg}
+          />
+        </Suspense>
+      )}
 
-      <SupportingInfoModal
-        open={siOpen}
-        onClose={() => setSiOpen(false)}
-        compounds={siCompounds}
-        defaultTitle={studyName.replace(/\.(chemz|chem)$/i, "") || "Supporting Information"}
-        onCompileSiPdf={handleCompileSiPdf}
-        onExportExperimentalDocx={handleExportSiDocxFromModal}
-      />
+      {siOpen && (
+        <Suspense fallback={null}>
+          <SupportingInfoModal
+            open={siOpen}
+            onClose={() => setSiOpen(false)}
+            compounds={siCompounds}
+            defaultTitle={studyName.replace(/\.(chemz|chem)$/i, "") || "Supporting Information"}
+            capabilities={capabilities}
+            onUpdateCompoundHrms={handleUpdateCompoundHrms}
+            onRunAudit={(items, title) => runPreSubmissionAudit({ study_title: title, compounds: items })}
+            onCompileSiPdf={handleCompileSiPdf}
+            onExportExperimentalDocx={handleExportSiDocxFromModal}
+            onExportCollaboratorBundle={handleExportCollaboratorBundle}
+          />
+        </Suspense>
+      )}
 
-      <BatchNmrModal
-        open={batchNmrOpen}
-        onClose={() => setBatchNmrOpen(false)}
-        studyCompounds={batchStudyCompounds}
-        onPickFolder={pickBatchFolderPath}
-        onScanFolder={handleBatchScanFolder}
-        onImportBatch={handleBatchImport}
-      />
+      {batchNmrOpen && (
+        <Suspense fallback={null}>
+          <BatchNmrModal
+            open={batchNmrOpen}
+            onClose={() => setBatchNmrOpen(false)}
+            studyCompounds={batchStudyCompounds}
+            capabilities={capabilities}
+            onPickFolder={capabilities.nativeFs ? pickBatchFolderPath : undefined}
+            onScanFolder={capabilities.nativeFs ? handleBatchScanFolder : undefined}
+            onImportBatch={handleBatchImport}
+          />
+        </Suspense>
+      )}
 
-      <HelmBuilderModal
-        open={helmOpen}
-        onClose={() => setHelmOpen(false)}
-        onInsert={handleHelmInsert}
-      />
+      {helmOpen && (
+        <Suspense fallback={null}>
+          <HelmBuilderModal
+            open={helmOpen}
+            onClose={() => setHelmOpen(false)}
+            onInsert={handleHelmInsert}
+          />
+        </Suspense>
+      )}
 
-      <DftGiaoModal
-        open={dftGiaoOpen}
-        onClose={() => setDftGiaoOpen(false)}
-        compoundName={activeCompound?.label ?? properties.label}
-        smiles={properties.smiles}
-        hasConformerEnsemble={Boolean(conformerEnsemble && conformerEnsemble.conformers.length > 0)}
-        conformerCount={conformerEnsemble?.conformers.length ?? 0}
-        hasActiveSpectrum={Boolean(
-          spectra.loadedFolder && !spectra.loadedFolder.startsWith("dft-giao://"),
-        )}
-        onGenerateDeck={handleGenerateDftDeck}
-        onSaveDeckFile={handleSaveDftDeckFile}
-        onParseAndAverage={nmrParseDftBoltzmann}
-        onRunDp4Plus={nmrScoreDp4Plus}
-        onOverlaySimulatedSpectrum={handleOverlayDftSimulatedSpectrum}
-        onCopyDeck={(deckText) => handleCopyPlainText(deckText, "QM input deck")}
-      />
+      {dftGiaoOpen && (
+        <Suspense fallback={null}>
+          <DftGiaoModal
+            open={dftGiaoOpen}
+            onClose={() => setDftGiaoOpen(false)}
+            compoundName={activeCompound?.label ?? properties.label}
+            smiles={properties.smiles}
+            hasConformerEnsemble={Boolean(conformerEnsemble && conformerEnsemble.conformers.length > 0)}
+            conformerCount={conformerEnsemble?.conformers.length ?? 0}
+            hasActiveSpectrum={Boolean(
+              spectra.loadedFolder && !spectra.loadedFolder.startsWith("dft-giao://"),
+            )}
+            onGenerateDeck={handleGenerateDftDeck}
+            onSaveDeckFile={handleSaveDftDeckFile}
+            onParseAndAverage={nmrParseDftBoltzmann}
+            onRunDp4Plus={nmrScoreDp4Plus}
+            onOverlaySimulatedSpectrum={handleOverlayDftSimulatedSpectrum}
+            onCopyDeck={(deckText) => handleCopyPlainText(deckText, "QM input deck")}
+          />
+        </Suspense>
+      )}
 
-      <AdductomicsModal
-        open={adductomicsOpen}
-        onClose={() => setAdductomicsOpen(false)}
-        activeMzmlPath={activeMzmlPath}
-        hasActiveMzml={Boolean(activeMzmlPath)}
-        onBuildAdduct={msBuildCovalentAdduct}
-        onScreenMzml={msScreenMzmlAdducts}
-        onPlotAdductEic={handlePlotAdductEic}
-        onInsertAdductOnCanvas={handleInsertAdductOnCanvas}
-      />
+      {adductomicsOpen && (
+        <Suspense fallback={null}>
+          <AdductomicsModal
+            open={adductomicsOpen}
+            onClose={() => setAdductomicsOpen(false)}
+            activeMzmlPath={activeMzmlPath}
+            hasActiveMzml={Boolean(activeMzmlPath)}
+            onBuildAdduct={msBuildCovalentAdduct}
+            onScreenMzml={msScreenMzmlAdducts}
+            onPlotAdductEic={handlePlotAdductEic}
+            onInsertAdductOnCanvas={handleInsertAdductOnCanvas}
+          />
+        </Suspense>
+      )}
 
-      <CaseVerificationModal
-        open={caseVerifyOpen}
-        onClose={() => setCaseVerifyOpen(false)}
-        studyId={`study-epoch:${studyResetSeq}`}
-        studyCompounds={caseStudyCompounds}
-        defaultTargetFormula={properties.formula || null}
-        defaultTargetExactMassDa={properties.codata_exact_mass > 0 ? properties.codata_exact_mass : null}
-        observedEvidence={caseObservedEvidence}
-        forward3dAvailable={true}
-        onRunVerification={handleRunCaseVerification}
-        onFocusPpm={handleCaseFocusPpm}
-        onHighlightAtom={handleCaseHighlightAtom}
-        onLoadOntoCanvas={handleLoadCaseCandidateOnCanvas}
-        onCopyMarkdown={(md) => handleCopyPlainText(md, "CASE Markdown audit")}
-        onExportJson={handleExportCaseAuditJson}
-      />
+      {caseVerifyOpen && (
+        <Suspense fallback={null}>
+          <CaseVerificationModal
+            open={caseVerifyOpen}
+            onClose={() => setCaseVerifyOpen(false)}
+            studyId={`study-epoch:${studyResetSeq}`}
+            studyCompounds={caseStudyCompounds}
+            defaultTargetFormula={properties.formula || null}
+            defaultTargetExactMassDa={properties.codata_exact_mass > 0 ? properties.codata_exact_mass : null}
+            observedEvidence={caseObservedEvidence}
+            forward3dAvailable={capabilities.rdkit}
+            onRunVerification={handleRunCaseVerification}
+            onFocusPpm={handleCaseFocusPpm}
+            onHighlightAtom={handleCaseHighlightAtom}
+            onLoadOntoCanvas={handleLoadCaseCandidateOnCanvas}
+            onCopyMarkdown={(md) => handleCopyPlainText(md, "CASE Markdown audit")}
+            onExportJson={handleExportCaseAuditJson}
+          />
+        </Suspense>
+      )}
 
-      <GuideBookModal
-        open={guideOpen}
-        theme={theme}
-        onClose={() => setGuideOpen(false)}
-        onToast={toast}
-      />
+      {guideOpen && (
+        <Suspense fallback={null}>
+          <GuideBookModal
+            open={guideOpen}
+            theme={theme}
+            onClose={() => setGuideOpen(false)}
+            onToast={toast}
+          />
+        </Suspense>
+      )}
 
       {pendingLeave && (
         <div className="palette-backdrop leave-confirm-backdrop" onClick={closeLeaveDialog}>
@@ -8524,7 +9598,7 @@ export const App: React.FC = () => {
                 <>
                   opening{" "}
                   <strong>
-                    {LAB_EXAMPLES.find((ex) => ex.id === pendingLeave.id)?.title ?? pendingLeave.id}
+                    {LAB_EXAMPLE_TITLES[pendingLeave.id] ?? pendingLeave.id}
                   </strong>
                 </>
               ) : (
@@ -8575,47 +9649,51 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <AiAssistantDrawer
-        open={aiOpen}
-        onClose={() => setAiOpen(false)}
-        blockingModalOpen={anyBlockingModalOpen}
-        activeCompoundId={study?.active_id ?? null}
-        appVersion={appVersion}
-        updateAvailable={!mobileHost && updateInfo?.update_available === true}
-        onSceneChanged={async () => {
-          setActiveMode("draw");
-          drawRef.current?.clearSelection();
-          await syncAfterChange();
-        }}
-        onUndoAiEdit={() => runAction("history.undo", undefined, "Undid AI edit")}
-        onOpenUpdates={openUpdates}
-        onToast={toast}
-        pendingAiPrompt={pendingAiPrompt}
-        onConsumePendingAiPrompt={(id) =>
-          setPendingAiPrompt((cur) => (cur && cur.id === id ? null : cur))
-        }
-        structureContext={{
-          label: properties.label,
-          smiles: properties.smiles,
-          formula: properties.formula,
-          cipLabels: properties.cip_labels,
-          warnings: activeWarnings,
-        }}
-        onJumpToAtom={handleJumpToAtom}
-        onJumpToPpm={handleJumpToPpm}
-        onJumpToCorrelation={handleJumpToCorrelation}
-        onOpenCaseReferee={() => void handleOpenCaseReferee()}
-        injectedAssistantMessage={injectedAiMessage}
-        onConsumeInjectedMessage={(id) =>
-          setInjectedAiMessage((cur) => (cur && cur.id === id ? null : cur))
-        }
-        studyKey={
-          study?.document_path
-            ? `path:${study.document_path}`
-            : `session:${unsavedStudySessionId}`
-        }
-        studyResetSeq={studyResetSeq}
-      />
+      {(aiOpen || aiEverOpened) && (
+        <Suspense fallback={null}>
+          <AiAssistantDrawer
+            open={aiOpen}
+            onClose={() => setAiOpen(false)}
+            blockingModalOpen={anyBlockingModalOpen}
+            activeCompoundId={study?.active_id ?? null}
+            appVersion={appVersion}
+            updateAvailable={!mobileHost && updateInfo?.update_available === true}
+            onSceneChanged={async () => {
+              setActiveMode("draw");
+              drawRef.current?.clearSelection();
+              await syncAfterChange();
+            }}
+            onUndoAiEdit={() => runAction("history.undo", undefined, "Undid AI edit")}
+            onOpenUpdates={openUpdates}
+            onToast={toast}
+            pendingAiPrompt={pendingAiPrompt}
+            onConsumePendingAiPrompt={(id) =>
+              setPendingAiPrompt((cur) => (cur && cur.id === id ? null : cur))
+            }
+            structureContext={{
+              label: properties.label,
+              smiles: properties.smiles,
+              formula: properties.formula,
+              cipLabels: properties.cip_labels,
+              warnings: activeWarnings,
+            }}
+            onJumpToAtom={handleJumpToAtom}
+            onJumpToPpm={handleJumpToPpm}
+            onJumpToCorrelation={handleJumpToCorrelation}
+            onOpenCaseReferee={() => void handleOpenCaseReferee()}
+            injectedAssistantMessage={injectedAiMessage}
+            onConsumeInjectedMessage={(id) =>
+              setInjectedAiMessage((cur) => (cur && cur.id === id ? null : cur))
+            }
+            studyKey={
+              study?.document_path
+                ? `path:${study.document_path}`
+                : `session:${unsavedStudySessionId}`
+            }
+            studyResetSeq={studyResetSeq}
+          />
+        </Suspense>
+      )}
 
       {!mobileHost && (
         <UpdateModal

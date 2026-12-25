@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CANONICAL_STYLES, getStyleSpec, type StyleSheetId } from "../data/styles";
-import type { CopyProfileId } from "../ipc/client";
+import type { CopyProfileId, RuntimeCapabilities } from "../ipc/client";
 import type { ResolvedTheme, ThemePreference } from "../theme";
 import {
   ExportIcon,
@@ -35,8 +35,10 @@ export interface TitleBarProps {
   readonly onOpenInFigsmith: () => void;
   readonly onOpenGuideBook: () => void;
   readonly onToggleTheme: (followSystem: boolean) => void;
-  readonly aiOpen: boolean;
-  readonly onToggleAi: () => void;
+  /** Kept optional for backwards-compatibility; AI & MCP is strictly opt-in via ⇧⌘I / Command Palette. */
+  readonly aiOpen?: boolean;
+  readonly onToggleAi?: () => void;
+  readonly capabilities?: RuntimeCapabilities;
   readonly updateVersion: string | null;
   readonly onOpenUpdate: () => void;
   readonly onOpenQuickInsert?: () => void;
@@ -138,8 +140,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   onOpenInFigsmith,
   onOpenGuideBook,
   onToggleTheme,
-  aiOpen,
-  onToggleAi,
+  capabilities,
   updateVersion,
   onOpenUpdate,
   onOpenQuickInsert,
@@ -453,14 +454,14 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
         </button>
         <button
           type="button"
-          className={`chrome-pill-btn ai-toggle-btn ${aiOpen ? "is-accent" : ""}`}
-          onClick={onToggleAi}
-          title="AI Assistant & MCP Hub (⇧⌘I)"
-          aria-pressed={aiOpen}
+          className="chrome-pill-btn"
+          onClick={onOpenCommandPalette}
+          title={
+            capabilities?.ai
+              ? "Command Palette (⌘K · AI Assistant opt-in via ⇧⌘I)"
+              : "Command Palette (⌘K)"
+          }
         >
-          AI &amp; MCP
-        </button>
-        <button type="button" className="chrome-pill-btn" onClick={onOpenCommandPalette} title="Command Palette (⌘K)">
           ⌘K
         </button>
         <button

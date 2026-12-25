@@ -1,0 +1,4432 @@
+{
+  "schema_version": 1,
+  "challenge_id": "dirty-24-fluorinated-suzuki-v1.2",
+  "title": "Dirty 24-Compound Fluorinated Suzuki-Miyaura Challenge (3a-3x)",
+  "subtitle": "Real-world CDCl3 spectra with EtOAc, silicone grease, H2O, 7% regioisomer peaks, -CF3 13C quartets, 2D HMBC contours, and 3 intentional Reviewer #2 submission traps.",
+  "reaction_conditions": "Ar-Br (0.50 mmol), Ar'-B(OH)2 (1.2 equiv), Pd(dppf)Cl2 (2 mol%), K2CO3 (2.0 equiv), 1,4-dioxane/H2O (4:1), 85 C, 6 h",
+  "solvent": "CDCl3",
+  "spectrometer": "Bruker Avance III HD 500 MHz (500.13 MHz 1H / 470.59 MHz 19F / 125.77 MHz 13C)",
+  "fulmer_reference_cdcl3": [
+    {
+      "name": "CDCl3",
+      "kind": "solvent",
+      "peaks_1h": [
+        {
+          "ppm": 7.26,
+          "mult": "s",
+          "j_hz": [],
+          "rel_h": 0.42,
+          "label": "CDCl3 residual"
+        }
+      ]
+    },
+    {
+      "name": "EtOAc",
+      "kind": "impurity",
+      "peaks_1h": [
+        {
+          "ppm": 4.12,
+          "mult": "q",
+          "j_hz": [
+            7.1
+          ],
+          "rel_h": 0.18,
+          "label": "EtOAc CH2"
+        },
+        {
+          "ppm": 2.05,
+          "mult": "s",
+          "j_hz": [],
+          "rel_h": 0.27,
+          "label": "EtOAc COCH3"
+        },
+        {
+          "ppm": 1.26,
+          "mult": "t",
+          "j_hz": [
+            7.1
+          ],
+          "rel_h": 0.27,
+          "label": "EtOAc CH3"
+        }
+      ]
+    },
+    {
+      "name": "Silicone grease",
+      "kind": "impurity",
+      "peaks_1h": [
+        {
+          "ppm": 0.07,
+          "mult": "s",
+          "j_hz": [],
+          "rel_h": 0.16,
+          "label": "Silicone grease (PDMS)"
+        }
+      ]
+    },
+    {
+      "name": "H2O",
+      "kind": "impurity",
+      "peaks_1h": [
+        {
+          "ppm": 1.56,
+          "mult": "s",
+          "j_hz": [],
+          "rel_h": 0.35,
+          "label": "H2O in CDCl3"
+        }
+      ]
+    }
+  ],
+  "audit_rules": {
+    "duplicate_fid_cosine_threshold": 0.995,
+    "max_hrms_error_ppm": 5.0,
+    "mandatory_heteronuclei": [
+      "F",
+      "P"
+    ],
+    "fulmer_advisory_threshold_h": 0.05
+  },
+  "manuscript_template": "Under the optimized Pd(dppf)Cl2 conditions, electron-deficient and electron-rich aryl bromides coupled smoothly to afford fluorinated biaryls @ref{cmpd_001}-@ref{cmpd_005} (84-94%). Chemoselective C-Br activation left the aryl chloride intact in @ref{cmpd_006} (86%), while ketone @ref{cmpd_007}, nitro @ref{cmpd_008}, and ortho-methyl @ref{cmpd_010} remained well tolerated. Aldehyde @ref{cmpd_011}, heteroarenes @ref{cmpd_012}-@ref{cmpd_014}, and benzoxazole @ref{cmpd_019} completed the 24-compound scope through methylsulfone @ref{cmpd_024} (84%).",
+  "insertable_analogue": {
+    "id": "cmpd_025_new",
+    "proposed_insert_index": 5,
+    "proposed_label": "3f",
+    "notebook_id": "JL-04-025",
+    "name": "4-fluoro-2-methoxy-4'-(trifluoromethyl)-1,1'-biphenyl (Reviewer #1 control)",
+    "smiles": "COc1cc(F)ccc1-c1ccc(C(F)(F)F)cc1",
+    "formula": "C14H10F4O",
+    "yield_pct": 88
+  },
+  "compounds": [
+    {
+      "id": "cmpd_001",
+      "label": "3a",
+      "notebook_id": "JL-04-001",
+      "name": "4'-(trifluoromethyl)-[1,1'-biphenyl]-4-carbonitrile",
+      "smiles": "N#Cc1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C14H8F3N",
+      "element_counts": {
+        "C": 14,
+        "H": 8,
+        "F": 3,
+        "N": 1
+      },
+      "exact_mass": 247.0609,
+      "yield_pct": 91,
+      "coupling_partner": "4-bromobenzonitrile + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 248.0682,
+        "found_mz": 248.0684,
+        "delta_ppm": 0.81,
+        "pass": true
+      },
+      "regioisomer_pct": 7.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "Silicone grease",
+        "H2O"
+      ],
+      "notes": "Model substrate with trace EtOAc, silicone grease, H2O, and 7% meta-regioisomer visible in crude workup.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-001/10/fid",
+          "raw_sha256": "053e00908082c9d4200b66ec96aa29b8e5ce115ac5e2d469168f54808b3943f5",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.77,
+              "high": 7.82,
+              "low": 7.72,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H3/H5 (CN-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.73,
+              "high": 7.76,
+              "low": 7.7,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H3'/H5' (CF3-ring)"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.7,
+              "high": 7.73,
+              "low": 7.67,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H2/H6 (CN-ring)"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.68,
+              "high": 7.7,
+              "low": 7.64,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H2'/H6' (CF3-ring)"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "id": "reg1",
+              "ppm": 7.63,
+              "nH": 0.14,
+              "mult": "d",
+              "j_hz": [
+                8.0
+              ],
+              "label": "7% minor regioisomer (meta)"
+            },
+            {
+              "id": "reg2",
+              "ppm": 7.49,
+              "nH": 0.14,
+              "mult": "s",
+              "j_hz": [],
+              "label": "7% minor regioisomer"
+            }
+          ]
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-001/12/fid",
+          "raw_sha256": "46caad3d32c04ac1f056d9435fb8597dfe365863d736c00bc92abad945b22d53",
+          "peaks": [
+            {
+              "ppm": -62.64,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "ppm": -63.22,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 0.21,
+              "label": "7% minor regioisomer CF3"
+            }
+          ]
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-001/11/fid",
+          "raw_sha256": "e8d32dd6bb62fc2104078eb0a87a76b3d35838a1045029d2a820b86b2cc03d84",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.1,
+              "mult": "q",
+              "j_cf_hz": 272.1,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 130.5,
+              "mult": "q",
+              "j_cf_hz": 32.7,
+              "order": "2J(C,F)"
+            },
+            {
+              "carbon": "C3'/C5'",
+              "ppm": 126.1,
+              "mult": "q",
+              "j_cf_hz": 3.8,
+              "order": "3J(C,F)"
+            },
+            {
+              "carbon": "C2'/C6'",
+              "ppm": 127.7,
+              "mult": "s",
+              "j_cf_hz": 0.0,
+              "order": "4J(C,F) unresolved"
+            }
+          ],
+          "apparent_line_count": 24,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-001/20/ser",
+          "raw_sha256": "150972ea3a27d2ea08cf83308df9a02ba0308826606724cc34757b648a18280a",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.7,
+              "f1_ppm": 142.8,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.94
+            },
+            {
+              "f2_ppm": 7.68,
+              "f1_ppm": 144.2,
+              "label": "H2'/H6' -> C1 (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            },
+            {
+              "f2_ppm": 7.77,
+              "f1_ppm": 118.7,
+              "label": "H3/H5 -> CN",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.85
+            },
+            {
+              "f2_ppm": 7.73,
+              "f1_ppm": 124.1,
+              "label": "H3'/H5' -> CF3",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.78
+            },
+            {
+              "f2_ppm": 7.77,
+              "f1_ppm": 111.9,
+              "label": "H3/H5 -> C4 (ipso-CN)",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.62
+            },
+            {
+              "f2_ppm": 7.73,
+              "f1_ppm": 130.5,
+              "label": "H3'/H5' -> C4' (ipso-CF3)",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.68
+            },
+            {
+              "f2_ppm": 7.56,
+              "f1_ppm": 139.2,
+              "label": "7% minor regioisomer HMBC cross-peak",
+              "bonds": 3,
+              "diagnostic": false,
+              "is_regioisomer": true,
+              "intensity": 0.24
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_002",
+      "label": "3b",
+      "notebook_id": "JL-04-002",
+      "name": "4-methoxy-4'-(trifluoromethyl)-1,1'-biphenyl",
+      "smiles": "COc1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C14H11F3O",
+      "element_counts": {
+        "C": 14,
+        "H": 11,
+        "F": 3,
+        "O": 1
+      },
+      "exact_mass": 252.0762,
+      "yield_pct": 94,
+      "coupling_partner": "4-bromoanisole + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 253.0835,
+        "found_mz": 253.0832,
+        "delta_ppm": -1.19,
+        "pass": true
+      },
+      "regioisomer_pct": 7.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "H2O"
+      ],
+      "notes": "Electron-rich anisole partner; 7% minor isomer resolved in 1H and 19F.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-002/10/fid",
+          "raw_sha256": "20a47994ae254a9584cd23ff0121efec16d8eee27fcee0b09a202f26004de08c",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.67,
+              "high": 7.71,
+              "low": 7.63,
+              "nH": 4,
+              "mult": "m",
+              "j_hz": [
+                8.3
+              ],
+              "label": "Ar-H (CF3-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.55,
+              "high": 7.59,
+              "low": 7.51,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.8
+              ],
+              "label": "H2/H6 (OMe-ring)"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.01,
+              "high": 7.05,
+              "low": 6.97,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.8
+              ],
+              "label": "H3/H5 (OMe-ring)"
+            },
+            {
+              "id": "m4",
+              "ppm": 3.87,
+              "high": 3.9,
+              "low": 3.84,
+              "nH": 3,
+              "mult": "s",
+              "j_hz": [],
+              "label": "-OCH3"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "id": "reg1",
+              "ppm": 7.53,
+              "nH": 0.14,
+              "mult": "d",
+              "j_hz": [
+                8.0
+              ],
+              "label": "7% minor regioisomer (meta)"
+            },
+            {
+              "id": "reg2",
+              "ppm": 3.96,
+              "nH": 0.14,
+              "mult": "s",
+              "j_hz": [],
+              "label": "7% minor regioisomer"
+            }
+          ]
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-002/12/fid",
+          "raw_sha256": "29f063825c5d0bb4f5d209a3c26443652370e0ca1611e36ba5a7b94f76724cc4",
+          "peaks": [
+            {
+              "ppm": -62.38,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "ppm": -62.96,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 0.21,
+              "label": "7% minor regioisomer CF3"
+            }
+          ]
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-002/11/fid",
+          "raw_sha256": "22f7c4408b0eadc30421dcf3606a53ffd25aa65f306401cc5b3a9b36b687812f",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.5,
+              "mult": "q",
+              "j_cf_hz": 271.8,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 128.9,
+              "mult": "q",
+              "j_cf_hz": 32.4,
+              "order": "2J(C,F)"
+            },
+            {
+              "carbon": "C3'/C5'",
+              "ppm": 125.8,
+              "mult": "q",
+              "j_cf_hz": 3.8,
+              "order": "3J(C,F)"
+            }
+          ],
+          "apparent_line_count": 23,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-002/20/ser",
+          "raw_sha256": "f5721f2b318165a2cd6b84e592ae762df1e4dc3eeb6a445d0a2e36f35c8304e9",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.55,
+              "f1_ppm": 144.4,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.95
+            },
+            {
+              "f2_ppm": 7.67,
+              "f1_ppm": 132.3,
+              "label": "H2'/H6' -> C1 (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.88
+            },
+            {
+              "f2_ppm": 3.87,
+              "f1_ppm": 159.9,
+              "label": "OCH3 -> C4 (ipso-OMe)",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.97
+            },
+            {
+              "f2_ppm": 7.01,
+              "f1_ppm": 159.9,
+              "label": "H3/H5 -> C4",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.72
+            },
+            {
+              "f2_ppm": 7.41,
+              "f1_ppm": 140.8,
+              "label": "7% minor regioisomer HMBC cross-peak",
+              "bonds": 3,
+              "diagnostic": false,
+              "is_regioisomer": true,
+              "intensity": 0.24
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_003",
+      "label": "3c",
+      "notebook_id": "JL-04-003",
+      "name": "4-methyl-4'-(trifluoromethyl)-1,1'-biphenyl",
+      "smiles": "Cc1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C14H11F3",
+      "element_counts": {
+        "C": 14,
+        "H": 11,
+        "F": 3
+      },
+      "exact_mass": 236.0813,
+      "yield_pct": 89,
+      "coupling_partner": "4-bromotoluene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 237.0886,
+        "found_mz": 237.0887,
+        "delta_ppm": 0.42,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "Silicone grease"
+      ],
+      "notes": "Clean crystalline solid after silica plug; minor grease singlet at 0.07 ppm.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-003/10/fid",
+          "raw_sha256": "a3bf1857d1419603f4205f8b9fc7db31e8b2542eafc6b165f2febae82d0fc3dc",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.68,
+              "high": 7.72,
+              "low": 7.64,
+              "nH": 4,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Ar-H (CF3-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.51,
+              "high": 7.55,
+              "low": 7.47,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.1
+              ],
+              "label": "H2/H6 (Tol)"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.29,
+              "high": 7.33,
+              "low": 7.25,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.1
+              ],
+              "label": "H3/H5 (Tol)"
+            },
+            {
+              "id": "m4",
+              "ppm": 2.42,
+              "high": 2.45,
+              "low": 2.39,
+              "nH": 3,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Ar-CH3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-003/12/fid",
+          "raw_sha256": "d2fdca06f2b18b2f2fbdcb56292f77508fbf3a6d3982272faed528597e5a56ba",
+          "peaks": [
+            {
+              "ppm": -62.45,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-003/11/fid",
+          "raw_sha256": "2f0b97cf210b5e72dec567a10f2115ce7f437c72aeda3fd40a76f52a24b8a9a2",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.4,
+              "mult": "q",
+              "j_cf_hz": 271.9,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.2,
+              "mult": "q",
+              "j_cf_hz": 32.5,
+              "order": "2J(C,F)"
+            },
+            {
+              "carbon": "C3'/C5'",
+              "ppm": 125.8,
+              "mult": "q",
+              "j_cf_hz": 3.8,
+              "order": "3J(C,F)"
+            }
+          ],
+          "apparent_line_count": 23,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-003/20/ser",
+          "raw_sha256": "fc4484142e1ae58cb1f43da61117a041c3498f79ad42e9978830971bceff9502",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.51,
+              "f1_ppm": 144.8,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.92
+            },
+            {
+              "f2_ppm": 2.42,
+              "f1_ppm": 138.2,
+              "label": "CH3 -> C4",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.89
+            },
+            {
+              "f2_ppm": 2.42,
+              "f1_ppm": 129.7,
+              "label": "CH3 -> C3/C5",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.84
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_004",
+      "label": "3d",
+      "notebook_id": "JL-04-004",
+      "name": "methyl 4'-(trifluoromethyl)-[1,1'-biphenyl]-4-carboxylate",
+      "smiles": "COC(=O)c1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C15H11F3O2",
+      "element_counts": {
+        "C": 15,
+        "H": 11,
+        "F": 3,
+        "O": 2
+      },
+      "exact_mass": 280.0711,
+      "yield_pct": 87,
+      "coupling_partner": "methyl 4-bromobenzoate + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 281.0784,
+        "found_mz": 281.0782,
+        "delta_ppm": -0.71,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "H2O"
+      ],
+      "notes": "Authentic methyl ester FID (later accidentally duplicated into 3k).",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-004/10/fid",
+          "raw_sha256": "7991a930080b6bbf335f495a9f2e17c6047aea8b659265004af23770c9e04629",
+          "duplicate_cosine_vs_3d": 1.0,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.14,
+              "high": 8.18,
+              "low": 8.1,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H3/H5 (CO2Me-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.73,
+              "high": 7.77,
+              "low": 7.69,
+              "nH": 4,
+              "mult": "m",
+              "j_hz": [
+                8.2
+              ],
+              "label": "Ar-H (CF3-ring)"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.67,
+              "high": 7.7,
+              "low": 7.64,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H2/H6 (CO2Me-ring)"
+            },
+            {
+              "id": "m4",
+              "ppm": 3.96,
+              "high": 3.99,
+              "low": 3.93,
+              "nH": 3,
+              "mult": "s",
+              "j_hz": [],
+              "label": "-CO2CH3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-004/12/fid",
+          "raw_sha256": "8d9de072cee6ea466fe141b6785f172558a50ff9184d7bba9f00cd2a88cf16ec",
+          "peaks": [
+            {
+              "ppm": -62.58,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-004/11/fid",
+          "raw_sha256": "5938b612e95571989b2b603311f4dac9fbbf8fac077b765b4c81d93a0bbdfb78",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.2,
+              "mult": "q",
+              "j_cf_hz": 272.0,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 130.1,
+              "mult": "q",
+              "j_cf_hz": 32.6,
+              "order": "2J(C,F)"
+            },
+            {
+              "carbon": "C3'/C5'",
+              "ppm": 126.0,
+              "mult": "q",
+              "j_cf_hz": 3.8,
+              "order": "3J(C,F)"
+            }
+          ],
+          "apparent_line_count": 24,
+          "unique_carbon_count": 15
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-004/20/ser",
+          "raw_sha256": "8d4d195ae24067bda229fb1bc004accda18e237aadeb80006a93ac8412c0ec39",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.14,
+              "f1_ppm": 166.9,
+              "label": "H3/H5 -> C=O",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.93
+            },
+            {
+              "f2_ppm": 3.96,
+              "f1_ppm": 166.9,
+              "label": "OCH3 -> C=O",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.96
+            },
+            {
+              "f2_ppm": 7.67,
+              "f1_ppm": 143.7,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_005",
+      "label": "3e",
+      "notebook_id": "JL-04-005",
+      "name": "4-fluoro-4'-(trifluoromethyl)-1,1'-biphenyl",
+      "smiles": "Fc1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C13H8F4",
+      "element_counts": {
+        "C": 13,
+        "H": 8,
+        "F": 4
+      },
+      "exact_mass": 240.0562,
+      "yield_pct": 84,
+      "coupling_partner": "1-bromo-4-fluorobenzene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 241.0635,
+        "found_mz": 241.0638,
+        "delta_ppm": 1.24,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "H2O"
+      ],
+      "notes": "Dual 19F resonances (-62.52 CF3 and -114.21 aryl-F) cleanly integrated 3:1.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-005/10/fid",
+          "raw_sha256": "4bc78a8969658fde37c2fc7fceadb157f11d42ee4ca23e41b25de3a172bfad32",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.7,
+              "high": 7.74,
+              "low": 7.66,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H3'/H5'"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.65,
+              "high": 7.68,
+              "low": 7.62,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.56,
+              "high": 7.61,
+              "low": 7.51,
+              "nH": 2,
+              "mult": "dd",
+              "j_hz": [
+                8.8,
+                5.3
+              ],
+              "label": "H2/H6 (3J_HH, 4J_HF)"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.16,
+              "high": 7.21,
+              "low": 7.11,
+              "nH": 2,
+              "mult": "t",
+              "j_hz": [
+                8.7
+              ],
+              "label": "H3/H5 (3J_HH = 3J_HF)"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-005/12/fid",
+          "raw_sha256": "6f94184a6b28e6fb0c4f8a39042dcfefbc019ad31eeaf08deb594373e4dbca28",
+          "peaks": [
+            {
+              "ppm": -62.52,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            },
+            {
+              "ppm": -114.21,
+              "mult": "tt",
+              "j_hz": [
+                8.7,
+                5.3
+              ],
+              "nF": 1,
+              "label": "4-ArF"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-005/11/fid",
+          "raw_sha256": "748da0081ee0c1b5d35cf7697584bc013ef68c4618f486cbfe7e982530df4e6a",
+          "cf_multiplets": [
+            {
+              "carbon": "C4 (C-F)",
+              "ppm": 163.0,
+              "mult": "d",
+              "j_cf_hz": 247.8,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.3,
+              "mult": "q",
+              "j_cf_hz": 272.0,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.6,
+              "mult": "q",
+              "j_cf_hz": 32.6,
+              "order": "2J(C,F)"
+            },
+            {
+              "carbon": "C3/C5",
+              "ppm": 116.0,
+              "mult": "d",
+              "j_cf_hz": 21.6,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 21,
+          "unique_carbon_count": 13
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-005/20/ser",
+          "raw_sha256": "a43d58d0fd4dc3f739172d7a7dce0fd8ae5c9dd96d1b797f60b846ee0906795b",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.56,
+              "f1_ppm": 143.9,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            },
+            {
+              "f2_ppm": 7.56,
+              "f1_ppm": 163.0,
+              "label": "H2/H6 -> C4 (ipso-F)",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.88
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_006",
+      "label": "3f",
+      "notebook_id": "JL-04-006",
+      "name": "4-chloro-4'-(trifluoromethyl)-1,1'-biphenyl",
+      "smiles": "Clc1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C13H8ClF3",
+      "element_counts": {
+        "C": 13,
+        "H": 8,
+        "Cl": 1,
+        "F": 3
+      },
+      "exact_mass": 256.0267,
+      "yield_pct": 86,
+      "coupling_partner": "1-bromo-4-chlorobenzene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 257.0339,
+        "found_mz": 257.0337,
+        "delta_ppm": -0.78,
+        "pass": true
+      },
+      "regioisomer_pct": 7.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "Silicone grease"
+      ],
+      "notes": "Selective C-Br activation over C-Cl; 7% minor isomer visible.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-006/10/fid",
+          "raw_sha256": "f2de976aa3bdc0f05b388fa5f953be6d8ddf37ae255b4926063c56b027337863",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.71,
+              "high": 7.75,
+              "low": 7.67,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H3'/H5'"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.66,
+              "high": 7.69,
+              "low": 7.63,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.53,
+              "high": 7.57,
+              "low": 7.49,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.6
+              ],
+              "label": "H2/H6 (Cl-ring)"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.44,
+              "high": 7.48,
+              "low": 7.4,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.6
+              ],
+              "label": "H3/H5 (Cl-ring)"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "id": "reg1",
+              "ppm": 7.57,
+              "nH": 0.14,
+              "mult": "d",
+              "j_hz": [
+                8.0
+              ],
+              "label": "7% minor regioisomer (meta)"
+            },
+            {
+              "id": "reg2",
+              "ppm": 7.25,
+              "nH": 0.14,
+              "mult": "s",
+              "j_hz": [],
+              "label": "7% minor regioisomer"
+            }
+          ]
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-006/12/fid",
+          "raw_sha256": "4ae55e61b4064a9f18eac20fdf1b381c6938812d220386af808e784a133fc69e",
+          "peaks": [
+            {
+              "ppm": -62.55,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "ppm": -63.13,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 0.21,
+              "label": "7% minor regioisomer CF3"
+            }
+          ]
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-006/11/fid",
+          "raw_sha256": "f50ec4890884de0155d5226c4b729cae35d2725c17f1babc83e16694192115e7",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.2,
+              "mult": "q",
+              "j_cf_hz": 272.1,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.8,
+              "mult": "q",
+              "j_cf_hz": 32.5,
+              "order": "2J(C,F)"
+            },
+            {
+              "carbon": "C3'/C5'",
+              "ppm": 125.9,
+              "mult": "q",
+              "j_cf_hz": 3.8,
+              "order": "3J(C,F)"
+            }
+          ],
+          "apparent_line_count": 22,
+          "unique_carbon_count": 13
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-006/20/ser",
+          "raw_sha256": "9e5b5e05493a798e4c4b917497c8dc12d8f4b0a13da4ffa857545c5ddb3f7107",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.53,
+              "f1_ppm": 143.6,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.9
+            },
+            {
+              "f2_ppm": 7.44,
+              "f1_ppm": 134.4,
+              "label": "H3/H5 -> C4 (ipso-Cl)",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.74
+            },
+            {
+              "f2_ppm": 7.39,
+              "f1_ppm": 140.0,
+              "label": "7% minor regioisomer HMBC cross-peak",
+              "bonds": 3,
+              "diagnostic": false,
+              "is_regioisomer": true,
+              "intensity": 0.24
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_007",
+      "label": "3g",
+      "notebook_id": "JL-04-007",
+      "name": "1-(4'-(trifluoromethyl)-[1,1'-biphenyl]-4-yl)ethan-1-one",
+      "smiles": "CC(=O)c1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C15H11F3O",
+      "element_counts": {
+        "C": 15,
+        "H": 11,
+        "F": 3,
+        "O": 1
+      },
+      "exact_mass": 264.0762,
+      "yield_pct": 88,
+      "coupling_partner": "4'-bromoacetophenone + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 265.0835,
+        "found_mz": 265.0839,
+        "delta_ppm": 1.51,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "H2O"
+      ],
+      "notes": "Ketone carbonyl at 197.7 ppm confirmed by HMBC from methyl singlet.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-007/10/fid",
+          "raw_sha256": "738acc9f51a042bd82e64357105af63855a088c17db7631ca6fd90b7ef5e3b1e",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.06,
+              "high": 8.1,
+              "low": 8.02,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H3/H5 (Ac-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.72,
+              "high": 7.77,
+              "low": 7.68,
+              "nH": 6,
+              "mult": "m",
+              "j_hz": [
+                8.3
+              ],
+              "label": "Ar-H (overlapping)"
+            },
+            {
+              "id": "m3",
+              "ppm": 2.66,
+              "high": 2.69,
+              "low": 2.63,
+              "nH": 3,
+              "mult": "s",
+              "j_hz": [],
+              "label": "-COCH3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-007/12/fid",
+          "raw_sha256": "c436cdb44a51ca8a446070a497ea602f51981b2397e47684305c41c6f338cf7b",
+          "peaks": [
+            {
+              "ppm": -62.59,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-007/11/fid",
+          "raw_sha256": "16b557c0d8803703f81211a69d9dc83ea2e95787377511c3997d601b891096a2",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.2,
+              "mult": "q",
+              "j_cf_hz": 272.2,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 130.2,
+              "mult": "q",
+              "j_cf_hz": 32.6,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 21,
+          "unique_carbon_count": 15
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-007/20/ser",
+          "raw_sha256": "20ef3014c710be0ba104ce28433d1b513e38235acaa221947056f4a618b08367",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.06,
+              "f1_ppm": 197.7,
+              "label": "H3/H5 -> C=O (ketone)",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.92
+            },
+            {
+              "f2_ppm": 2.66,
+              "f1_ppm": 197.7,
+              "label": "CH3 -> C=O (ketone)",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.96
+            },
+            {
+              "f2_ppm": 7.72,
+              "f1_ppm": 143.6,
+              "label": "Ar-H -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.87
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_008",
+      "label": "3h",
+      "notebook_id": "JL-04-008",
+      "name": "4-nitro-4'-(trifluoromethyl)-1,1'-biphenyl",
+      "smiles": "O=[N+]([O-])c1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C13H8F3NO2",
+      "element_counts": {
+        "C": 13,
+        "H": 8,
+        "F": 3,
+        "N": 1,
+        "O": 2
+      },
+      "exact_mass": 267.0507,
+      "yield_pct": 79,
+      "coupling_partner": "1-bromo-4-nitrobenzene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 268.058,
+        "found_mz": 268.0576,
+        "delta_ppm": -1.49,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "EtOAc"
+      ],
+      "notes": "Yellow needles; electron-deficient coupling partner.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-008/10/fid",
+          "raw_sha256": "d952634e61ecbfb5adf77855a9e8328956d29b2c36fbfcd6305b56b81df02f45",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.34,
+              "high": 8.38,
+              "low": 8.3,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.8
+              ],
+              "label": "H3/H5 (NO2-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.76,
+              "high": 7.81,
+              "low": 7.72,
+              "nH": 6,
+              "mult": "m",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H2/H6 + CF3-ring"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-008/12/fid",
+          "raw_sha256": "6bc557fe3c9e60e97d1cfe57cd90652d9cdf126f89f8033324356aaba82b1d97",
+          "peaks": [
+            {
+              "ppm": -62.69,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-008/11/fid",
+          "raw_sha256": "f7c961ddd477d55dd6c6fdec7ae27cf479e291d7b4c12ac4f5249e7a9e992eb4",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.0,
+              "mult": "q",
+              "j_cf_hz": 272.3,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 130.8,
+              "mult": "q",
+              "j_cf_hz": 32.8,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 19,
+          "unique_carbon_count": 13
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-008/20/ser",
+          "raw_sha256": "1424e2795745f44b4ddc83545735c21de836d9e291de06b9299c4cda58082dbd",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.34,
+              "f1_ppm": 147.8,
+              "label": "H3/H5 -> C4 (ipso-NO2)",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.78
+            },
+            {
+              "f2_ppm": 7.76,
+              "f1_ppm": 142.4,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.89
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_009",
+      "label": "3i",
+      "notebook_id": "JL-04-009",
+      "name": "4-(tert-butyl)-4'-(trifluoromethyl)-1,1'-biphenyl",
+      "smiles": "CC(C)(C)c1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C17H17F3",
+      "element_counts": {
+        "C": 17,
+        "H": 17,
+        "F": 3
+      },
+      "exact_mass": 278.1282,
+      "yield_pct": 92,
+      "coupling_partner": "1-bromo-4-tert-butylbenzene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 279.1355,
+        "found_mz": 279.1356,
+        "delta_ppm": 0.36,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "Silicone grease"
+      ],
+      "notes": "High-yielding lipophilic analogue; trace silicone grease at 0.07 ppm.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-009/10/fid",
+          "raw_sha256": "54c1fa21349cfa3cbd7f2b16a950b85acc2d1b94d3cf09f927e03dc4f178f62c",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.69,
+              "high": 7.73,
+              "low": 7.65,
+              "nH": 4,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Ar-H (CF3-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.56,
+              "high": 7.6,
+              "low": 7.52,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H2/H6"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.5,
+              "high": 7.54,
+              "low": 7.46,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H3/H5"
+            },
+            {
+              "id": "m4",
+              "ppm": 1.38,
+              "high": 1.41,
+              "low": 1.35,
+              "nH": 9,
+              "mult": "s",
+              "j_hz": [],
+              "label": "-C(CH3)3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-009/12/fid",
+          "raw_sha256": "be2e2a05f08930226d5a931c4260cd6bdc6aab8ede42e6ae0e30f85de0dcafd9",
+          "peaks": [
+            {
+              "ppm": -62.42,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-009/11/fid",
+          "raw_sha256": "76b6e72bcea8a3f5e9af7c6d45631e927dda77698e79364ab2fc982aaf04d4b9",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.5,
+              "mult": "q",
+              "j_cf_hz": 271.9,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.1,
+              "mult": "q",
+              "j_cf_hz": 32.4,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 23,
+          "unique_carbon_count": 17
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-009/20/ser",
+          "raw_sha256": "3d58f28a0b274ad372251c2b78902066deb995d3c998a1c6d2910932619b3761",
+          "cross_peaks": [
+            {
+              "f2_ppm": 1.38,
+              "f1_ppm": 34.7,
+              "label": "tBu-CH3 -> C(q)",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.95
+            },
+            {
+              "f2_ppm": 1.38,
+              "f1_ppm": 151.3,
+              "label": "tBu-CH3 -> C4",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.86
+            },
+            {
+              "f2_ppm": 7.56,
+              "f1_ppm": 144.8,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_010",
+      "label": "3j",
+      "notebook_id": "JL-04-010",
+      "name": "2-methyl-4'-(trifluoromethyl)-1,1'-biphenyl",
+      "smiles": "Cc1ccccc1-c1ccc(C(F)(F)F)cc1",
+      "formula": "C14H11F3",
+      "element_counts": {
+        "C": 14,
+        "H": 11,
+        "F": 3
+      },
+      "exact_mass": 236.0813,
+      "yield_pct": 81,
+      "coupling_partner": "2-bromotoluene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 237.0886,
+        "found_mz": 237.0884,
+        "delta_ppm": -0.84,
+        "pass": true
+      },
+      "regioisomer_pct": 7.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "H2O"
+      ],
+      "notes": "Ortho-hindered biaryl; minor 7% protodeboronation/isomer peak tracked.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-010/10/fid",
+          "raw_sha256": "ae5b3abb2f4cad5f23244d883166218f79e50432b9c2a520eabfda741c439418",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.68,
+              "high": 7.72,
+              "low": 7.64,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.1
+              ],
+              "label": "H3'/H5'"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.45,
+              "high": 7.49,
+              "low": 7.41,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.1
+              ],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.31,
+              "high": 7.36,
+              "low": 7.21,
+              "nH": 4,
+              "mult": "m",
+              "j_hz": [],
+              "label": "o-Tol Ar-H"
+            },
+            {
+              "id": "m4",
+              "ppm": 2.28,
+              "high": 2.31,
+              "low": 2.25,
+              "nH": 3,
+              "mult": "s",
+              "j_hz": [],
+              "label": "2-CH3"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "id": "reg1",
+              "ppm": 7.54,
+              "nH": 0.14,
+              "mult": "d",
+              "j_hz": [
+                8.0
+              ],
+              "label": "7% minor regioisomer (meta)"
+            },
+            {
+              "id": "reg2",
+              "ppm": 2.37,
+              "nH": 0.14,
+              "mult": "s",
+              "j_hz": [],
+              "label": "7% minor regioisomer"
+            }
+          ]
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-010/12/fid",
+          "raw_sha256": "cd1eab1c71ba4a579371df44ecd4d1a3da796397a967f5c821834db58d90370f",
+          "peaks": [
+            {
+              "ppm": -62.48,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "ppm": -63.06,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 0.21,
+              "label": "7% minor regioisomer CF3"
+            }
+          ]
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-010/11/fid",
+          "raw_sha256": "20ba21998fc2ce5ad97d7417afdcff1be53dffcaf7e362089bd299262df72960",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.4,
+              "mult": "q",
+              "j_cf_hz": 272.0,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.3,
+              "mult": "q",
+              "j_cf_hz": 32.5,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 20,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-010/20/ser",
+          "raw_sha256": "3e4eb9c1d0ecc1342583c0c68c4b0f44c8e07c1695f38701d0478f673e258c4a",
+          "cross_peaks": [
+            {
+              "f2_ppm": 2.28,
+              "f1_ppm": 140.5,
+              "label": "2-CH3 -> C1 (biaryl)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.9
+            },
+            {
+              "f2_ppm": 7.45,
+              "f1_ppm": 140.5,
+              "label": "H2'/H6' -> C1 (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.88
+            },
+            {
+              "f2_ppm": 2.14,
+              "f1_ppm": 136.9,
+              "label": "7% minor regioisomer HMBC cross-peak",
+              "bonds": 3,
+              "diagnostic": false,
+              "is_regioisomer": true,
+              "intensity": 0.24
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_011",
+      "label": "3k",
+      "notebook_id": "JL-04-011",
+      "name": "4'-(trifluoromethyl)-[1,1'-biphenyl]-4-carbaldehyde",
+      "smiles": "O=Cc1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C14H9F3O",
+      "element_counts": {
+        "C": 14,
+        "H": 9,
+        "F": 3,
+        "O": 1
+      },
+      "exact_mass": 250.0605,
+      "yield_pct": 85,
+      "coupling_partner": "4-bromobenzaldehyde + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 251.0678,
+        "found_mz": 251.0681,
+        "delta_ppm": 1.19,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "H2O"
+      ],
+      "notes": "REVIEWER #2 TRAP: Student accidentally linked 3d's 1H Bruker folder into 3k (identical raw SHA-256 & cosine 0.9994).",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-004/10/fid",
+          "raw_sha256": "7991a930080b6bbf335f495a9f2e17c6047aea8b659265004af23770c9e04629",
+          "duplicate_cosine_vs_3d": 0.9994,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.14,
+              "high": 8.18,
+              "low": 8.1,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H3/H5 (copied from 3d!)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.73,
+              "high": 7.77,
+              "low": 7.69,
+              "nH": 4,
+              "mult": "m",
+              "j_hz": [
+                8.2
+              ],
+              "label": "Ar-H (copied from 3d!)"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.67,
+              "high": 7.7,
+              "low": 7.64,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H2/H6 (copied from 3d!)"
+            },
+            {
+              "id": "m4",
+              "ppm": 3.96,
+              "high": 3.99,
+              "low": 3.93,
+              "nH": 3,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Unexpected OMe singlet (3d FID!)"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-011/12/fid",
+          "raw_sha256": "17dbd2097590fff52435c933400204bc152db361c76be6853131f1da29bd26e0",
+          "peaks": [
+            {
+              "ppm": -62.61,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-011/11/fid",
+          "raw_sha256": "4befccb028751e9651c604fcde310f3192ebfa1ad34653a0b3887daa12237c20",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.1,
+              "mult": "q",
+              "j_cf_hz": 272.2,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 130.4,
+              "mult": "q",
+              "j_cf_hz": 32.6,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 20,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-011/20/ser",
+          "raw_sha256": "99fe450c5ba64dfbd11f7b686e9ec43f75062479d13071dfb240e4c69ebd993f",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.77,
+              "f1_ppm": 191.9,
+              "label": "H3/H5 -> CHO",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.9
+            },
+            {
+              "f2_ppm": 7.75,
+              "f1_ppm": 143.3,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.87
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_012",
+      "label": "3l",
+      "notebook_id": "JL-04-012",
+      "name": "3-(4-(trifluoromethyl)phenyl)pyridine",
+      "smiles": "FC(F)(F)c1ccc(-c2cccnc2)cc1",
+      "formula": "C12H8F3N",
+      "element_counts": {
+        "C": 12,
+        "H": 8,
+        "F": 3,
+        "N": 1
+      },
+      "exact_mass": 223.0609,
+      "yield_pct": 83,
+      "coupling_partner": "3-bromopyridine + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 224.0682,
+        "found_mz": 224.0679,
+        "delta_ppm": -1.34,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "H2O"
+      ],
+      "notes": "Heteroaryl pyridine coupling; clean 3-substituted pattern.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-012/10/fid",
+          "raw_sha256": "c4342900b6714ca0353ad52ad09de7f8c2a2fdf800519e0fb99e989b135e943a",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.87,
+              "high": 8.9,
+              "low": 8.84,
+              "nH": 1,
+              "mult": "d",
+              "j_hz": [
+                2.2
+              ],
+              "label": "Pyr H2"
+            },
+            {
+              "id": "m2",
+              "ppm": 8.66,
+              "high": 8.69,
+              "low": 8.63,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                4.8,
+                1.5
+              ],
+              "label": "Pyr H6"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.9,
+              "high": 7.94,
+              "low": 7.86,
+              "nH": 1,
+              "mult": "dt",
+              "j_hz": [
+                7.9,
+                1.9
+              ],
+              "label": "Pyr H4"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.73,
+              "high": 7.78,
+              "low": 7.68,
+              "nH": 4,
+              "mult": "m",
+              "j_hz": [
+                8.2
+              ],
+              "label": "Ar-H (CF3-ring)"
+            },
+            {
+              "id": "m5",
+              "ppm": 7.42,
+              "high": 7.46,
+              "low": 7.38,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                7.9,
+                4.8
+              ],
+              "label": "Pyr H5"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-012/12/fid",
+          "raw_sha256": "3e40278d85963ae65009b44434401d7db6c763074d8f8d01e54e89b4af219753",
+          "peaks": [
+            {
+              "ppm": -62.6,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-012/11/fid",
+          "raw_sha256": "066296d83abfb79da4ceec1eb4dcd1abc160719c28f2876a9aef3ce0a71a540f",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.2,
+              "mult": "q",
+              "j_cf_hz": 272.1,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 130.2,
+              "mult": "q",
+              "j_cf_hz": 32.6,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 18,
+          "unique_carbon_count": 12
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-012/20/ser",
+          "raw_sha256": "4bb62c72af0d72e8857e6af038b5eb8a8a26b1bc40c9c777716ac2e727bb4d7f",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.87,
+              "f1_ppm": 141.4,
+              "label": "Pyr H2 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            },
+            {
+              "f2_ppm": 7.9,
+              "f1_ppm": 141.4,
+              "label": "Pyr H4 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.86
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_013",
+      "label": "3m",
+      "notebook_id": "JL-04-013",
+      "name": "2-(4-(trifluoromethyl)phenyl)thiophene",
+      "smiles": "FC(F)(F)c1ccc(-c2cccs2)cc1",
+      "formula": "C11H7F3S",
+      "element_counts": {
+        "C": 11,
+        "H": 7,
+        "F": 3,
+        "S": 1
+      },
+      "exact_mass": 228.0221,
+      "yield_pct": 90,
+      "coupling_partner": "2-bromothiophene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 229.0293,
+        "found_mz": 229.0295,
+        "delta_ppm": 0.87,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "Silicone grease"
+      ],
+      "notes": "5-membered sulfur heterocycle coupling.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-013/10/fid",
+          "raw_sha256": "73e88b90b81cd3e086fa4a35b3c951f7f430872df9993879a172905cc2029aeb",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.71,
+              "high": 7.75,
+              "low": 7.67,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.3
+              ],
+              "label": "H3'/H5'"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.64,
+              "high": 7.68,
+              "low": 7.6,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.3
+              ],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.41,
+              "high": 7.44,
+              "low": 7.38,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                3.7,
+                1.1
+              ],
+              "label": "Thiophene H3"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.36,
+              "high": 7.39,
+              "low": 7.33,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                5.1,
+                1.1
+              ],
+              "label": "Thiophene H5"
+            },
+            {
+              "id": "m5",
+              "ppm": 7.12,
+              "high": 7.15,
+              "low": 7.09,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                5.1,
+                3.7
+              ],
+              "label": "Thiophene H4"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-013/12/fid",
+          "raw_sha256": "722e5f91debe4c7414279729b8261103128603762972252554085ce4bb4093ec",
+          "peaks": [
+            {
+              "ppm": -62.5,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-013/11/fid",
+          "raw_sha256": "3fb402efc8126c8f8f315ed121eaabd300058a2be7f4b177c5c3cb7d45e7531b",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.2,
+              "mult": "q",
+              "j_cf_hz": 271.9,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.3,
+              "mult": "q",
+              "j_cf_hz": 32.5,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 17,
+          "unique_carbon_count": 11
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-013/20/ser",
+          "raw_sha256": "6cedfeaca9e15af02d4550ac074c52c518e97438bba8b91bec69266783482122",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.41,
+              "f1_ppm": 137.8,
+              "label": "Thiophene H3 -> C1'",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.9
+            },
+            {
+              "f2_ppm": 7.64,
+              "f1_ppm": 142.8,
+              "label": "H2'/H6' -> Thiophene C2",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.92
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_014",
+      "label": "3n",
+      "notebook_id": "JL-04-014",
+      "name": "5-(4-(trifluoromethyl)phenyl)pyrimidine",
+      "smiles": "FC(F)(F)c1ccc(-c2cncnc2)cc1",
+      "formula": "C11H7F3N2",
+      "element_counts": {
+        "C": 11,
+        "H": 7,
+        "F": 3,
+        "N": 2
+      },
+      "exact_mass": 224.0561,
+      "yield_pct": 76,
+      "coupling_partner": "5-bromopyrimidine + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 225.0634,
+        "found_mz": 225.0667,
+        "delta_ppm": 14.66,
+        "pass": false
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "H2O"
+      ],
+      "notes": "REVIEWER #2 TRAP: Experimental HRMS [M+H]+ drifted by +14.8 ppm (exceeds 5.0 ppm ACS/RSC threshold).",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-014/10/fid",
+          "raw_sha256": "3037fc7b45dcd665882cd9fa93929e18793284f6b36689b91b7462ea1da866de",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 9.27,
+              "high": 9.3,
+              "low": 9.24,
+              "nH": 1,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Pyrim H2"
+            },
+            {
+              "id": "m2",
+              "ppm": 8.99,
+              "high": 9.02,
+              "low": 8.96,
+              "nH": 2,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Pyrim H4/H6"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.79,
+              "high": 7.83,
+              "low": 7.75,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H3'/H5'"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.72,
+              "high": 7.76,
+              "low": 7.68,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H2'/H6'"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-014/12/fid",
+          "raw_sha256": "108efb696e8f9bb9f828d7643abf5114d5fe88860e6d427b73331e32961b6d22",
+          "peaks": [
+            {
+              "ppm": -62.71,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-014/11/fid",
+          "raw_sha256": "fdd593183e31f9ad23e87055be75bbd67b37ada45da928425fd30cddd04cbe3f",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.0,
+              "mult": "q",
+              "j_cf_hz": 272.2,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 131.0,
+              "mult": "q",
+              "j_cf_hz": 32.8,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 17,
+          "unique_carbon_count": 11
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-014/20/ser",
+          "raw_sha256": "1208080663a80783fb07844958bcec0ef5b1948f4041bd317541e92053885005",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.99,
+              "f1_ppm": 137.9,
+              "label": "Pyrim H4/H6 -> C1'",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.93
+            },
+            {
+              "f2_ppm": 7.72,
+              "f1_ppm": 133.2,
+              "label": "H2'/H6' -> Pyrim C5",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.89
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_015",
+      "label": "3o",
+      "notebook_id": "JL-04-015",
+      "name": "2-(4-(trifluoromethyl)phenyl)naphthalene",
+      "smiles": "FC(F)(F)c1ccc(-c2ccc3ccccc3c2)cc1",
+      "formula": "C17H11F3",
+      "element_counts": {
+        "C": 17,
+        "H": 11,
+        "F": 3
+      },
+      "exact_mass": 272.0813,
+      "yield_pct": 93,
+      "coupling_partner": "2-bromonaphthalene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 273.0886,
+        "found_mz": 273.0884,
+        "delta_ppm": -0.73,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "EtOAc"
+      ],
+      "notes": "Extended pi-system naphthyl analogue.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-015/10/fid",
+          "raw_sha256": "69a8b5831e55ea16acae11e36675d5cade0af29280f6de7453935f641499f905",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.07,
+              "high": 8.1,
+              "low": 8.04,
+              "nH": 1,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Naph H1"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.93,
+              "high": 7.98,
+              "low": 7.88,
+              "nH": 3,
+              "mult": "m",
+              "j_hz": [],
+              "label": "Naph H4/H5/H8"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.81,
+              "high": 7.85,
+              "low": 7.77,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.74,
+              "high": 7.78,
+              "low": 7.7,
+              "nH": 3,
+              "mult": "m",
+              "j_hz": [],
+              "label": "H3'/H5' + Naph H3"
+            },
+            {
+              "id": "m5",
+              "ppm": 7.54,
+              "high": 7.58,
+              "low": 7.5,
+              "nH": 2,
+              "mult": "m",
+              "j_hz": [],
+              "label": "Naph H6/H7"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-015/12/fid",
+          "raw_sha256": "400ee5e9a5508c9e27f5a6eb311887841e37f94944de3e7eaea024f3240a2b57",
+          "peaks": [
+            {
+              "ppm": -62.41,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-015/11/fid",
+          "raw_sha256": "a7cd7baa08c63792703f637b388dd47666a778e38db5d65af4d3509e9831dbda",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.5,
+              "mult": "q",
+              "j_cf_hz": 271.9,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.4,
+              "mult": "q",
+              "j_cf_hz": 32.5,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 23,
+          "unique_carbon_count": 17
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-015/20/ser",
+          "raw_sha256": "a697c2f55d77457ec3797fb203f21a655a8d81764389d1a1e97e914413843aea",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.07,
+              "f1_ppm": 144.8,
+              "label": "Naph H1 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            },
+            {
+              "f2_ppm": 7.81,
+              "f1_ppm": 137.4,
+              "label": "H2'/H6' -> Naph C2",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.89
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_016",
+      "label": "3p",
+      "notebook_id": "JL-04-016",
+      "name": "4'-(trifluoromethoxy)-[1,1'-biphenyl]-4-carbonitrile",
+      "smiles": "N#Cc1ccc(-c2ccc(OC(F)(F)F)cc2)cc1",
+      "formula": "C14H8F3NO",
+      "element_counts": {
+        "C": 14,
+        "H": 8,
+        "F": 3,
+        "N": 1,
+        "O": 1
+      },
+      "exact_mass": 263.0558,
+      "yield_pct": 88,
+      "coupling_partner": "4-bromobenzonitrile + 4-(OCF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 264.0631,
+        "found_mz": 264.0634,
+        "delta_ppm": 1.14,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "H2O"
+      ],
+      "notes": "Trifluoromethoxy motif (-57.82 ppm in 19F; 1J_CF = 257.6 Hz).",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-016/10/fid",
+          "raw_sha256": "f61985c514a650b0e56756820f39be074c53b8a50ebdc6a6f7aefbd5b87af410",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.75,
+              "high": 7.79,
+              "low": 7.71,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H3/H5 (CN-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.67,
+              "high": 7.71,
+              "low": 7.63,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H2/H6 (CN-ring)"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.61,
+              "high": 7.65,
+              "low": 7.57,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.7
+              ],
+              "label": "H2'/H6' (OCF3-ring)"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.34,
+              "high": 7.38,
+              "low": 7.3,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.7
+              ],
+              "label": "H3'/H5' (OCF3-ring)"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-016/12/fid",
+          "raw_sha256": "67749e7d6102b4e8ea7c0bdc1f556dd28de1d3a8c5f6d1c6c68c08d5284caa7f",
+          "peaks": [
+            {
+              "ppm": -57.82,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-OCF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-016/11/fid",
+          "raw_sha256": "73b9c6864b7da9dea26be955530951f66b35103aa30e1ccb8e8d6904b24006df",
+          "cf_multiplets": [
+            {
+              "carbon": "C-OCF3",
+              "ppm": 120.6,
+              "mult": "q",
+              "j_cf_hz": 257.6,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 149.6,
+              "mult": "q",
+              "j_cf_hz": 1.8,
+              "order": "3J(C,F)"
+            }
+          ],
+          "apparent_line_count": 20,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-016/20/ser",
+          "raw_sha256": "ae00c26706c8d655407c4378e21d78520ae296a9a21fda0f31e1d95848ce69c7",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.67,
+              "f1_ppm": 137.9,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.92
+            },
+            {
+              "f2_ppm": 7.61,
+              "f1_ppm": 144.4,
+              "label": "H2'/H6' -> C1",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_017",
+      "label": "3q",
+      "notebook_id": "JL-04-017",
+      "name": "3',5'-bis(trifluoromethyl)-[1,1'-biphenyl]-4-carbonitrile",
+      "smiles": "N#Cc1ccc(-c2cc(C(F)(F)F)cc(C(F)(F)F)c2)cc1",
+      "formula": "C15H7F6N",
+      "element_counts": {
+        "C": 15,
+        "H": 7,
+        "F": 6,
+        "N": 1
+      },
+      "exact_mass": 315.0483,
+      "yield_pct": 84,
+      "coupling_partner": "4-bromobenzonitrile + 3,5-(CF3)2PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 316.0555,
+        "found_mz": 316.0551,
+        "delta_ppm": -1.27,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "Silicone grease"
+      ],
+      "notes": "Bis-CF3 septet at C4' (3J_CF = 3.8 Hz) cleanly resolved.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-017/10/fid",
+          "raw_sha256": "75ee01f5433b5f364cd57f22233a9e860a32ca33acc26545be03824698a809ff",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.02,
+              "high": 8.05,
+              "low": 7.99,
+              "nH": 2,
+              "mult": "s",
+              "j_hz": [],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.94,
+              "high": 7.97,
+              "low": 7.91,
+              "nH": 1,
+              "mult": "s",
+              "j_hz": [],
+              "label": "H4'"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.81,
+              "high": 7.85,
+              "low": 7.77,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H3/H5"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.72,
+              "high": 7.76,
+              "low": 7.68,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H2/H6"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-017/12/fid",
+          "raw_sha256": "7f07dc6f1827248883db1f588f28664e73d087f714585a4d7df53d020d284185",
+          "peaks": [
+            {
+              "ppm": -62.94,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 6,
+              "label": "3',5'-(CF3)2"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-017/11/fid",
+          "raw_sha256": "c2c7d8683f1052f0fe24bf8e6b07f160e874b2d28dadd773de28a5d46a67d147",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3 (x2)",
+              "ppm": 123.3,
+              "mult": "q",
+              "j_cf_hz": 272.8,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C3'/C5'",
+              "ppm": 132.6,
+              "mult": "q",
+              "j_cf_hz": 33.5,
+              "order": "2J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 122.2,
+              "mult": "sept",
+              "j_cf_hz": 3.8,
+              "order": "3J(C,F)"
+            }
+          ],
+          "apparent_line_count": 22,
+          "unique_carbon_count": 15
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-017/20/ser",
+          "raw_sha256": "e95a2f22b6791efc73aa176dda6513209ecbb0220318caed18014f7d8739faa9",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.02,
+              "f1_ppm": 142.6,
+              "label": "H2'/H6' -> C1 (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.93
+            },
+            {
+              "f2_ppm": 7.72,
+              "f1_ppm": 141.3,
+              "label": "H2/H6 -> C1'",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.89
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_018",
+      "label": "3r",
+      "notebook_id": "JL-04-018",
+      "name": "2'-fluoro-4'-(trifluoromethyl)-[1,1'-biphenyl]-4-carbonitrile",
+      "smiles": "N#Cc1ccc(-c2ccc(C(F)(F)F)cc2F)cc1",
+      "formula": "C14H7F4N",
+      "element_counts": {
+        "C": 14,
+        "H": 7,
+        "F": 4,
+        "N": 1
+      },
+      "exact_mass": 265.0515,
+      "yield_pct": 78,
+      "coupling_partner": "4-bromobenzonitrile + 2-F-4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 266.0587,
+        "found_mz": 266.0589,
+        "delta_ppm": 0.75,
+        "pass": true
+      },
+      "regioisomer_pct": 7.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "H2O"
+      ],
+      "notes": "Ortho-fluoro substituent; 7% minor isomer resolved in 19F (-116.4 ppm).",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-018/10/fid",
+          "raw_sha256": "3e87c982bd9f3d703ba4d9ba36c4d68e5a904b21bb9ff97f9165da72601dccbf",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.77,
+              "high": 7.81,
+              "low": 7.73,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.3
+              ],
+              "label": "H3/H5"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.67,
+              "high": 7.71,
+              "low": 7.63,
+              "nH": 2,
+              "mult": "dd",
+              "j_hz": [
+                8.3,
+                1.5
+              ],
+              "label": "H2/H6"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.56,
+              "high": 7.61,
+              "low": 7.51,
+              "nH": 2,
+              "mult": "m",
+              "j_hz": [],
+              "label": "H5'/H6'"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.48,
+              "high": 7.51,
+              "low": 7.45,
+              "nH": 1,
+              "mult": "d",
+              "j_hz": [
+                10.4
+              ],
+              "label": "H3' (3J_HF)"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "id": "reg1",
+              "ppm": 7.63,
+              "nH": 0.14,
+              "mult": "d",
+              "j_hz": [
+                8.0
+              ],
+              "label": "7% minor regioisomer (meta)"
+            },
+            {
+              "id": "reg2",
+              "ppm": 7.29,
+              "nH": 0.14,
+              "mult": "s",
+              "j_hz": [],
+              "label": "7% minor regioisomer"
+            }
+          ]
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-018/12/fid",
+          "raw_sha256": "dd8967a82924f210af8fdd34850c08a2fd59e3f4460e807290271ea29fabc1cd",
+          "peaks": [
+            {
+              "ppm": -62.88,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            },
+            {
+              "ppm": -115.62,
+              "mult": "t",
+              "j_hz": [
+                9.4
+              ],
+              "nF": 1,
+              "label": "2'-ArF"
+            }
+          ],
+          "regioisomer_peaks": [
+            {
+              "ppm": -63.46,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 0.21,
+              "label": "7% minor regioisomer CF3"
+            }
+          ]
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-018/11/fid",
+          "raw_sha256": "5732e07938e6371a688028c2eeb1e12ca802a65445646f4c1eb2d8a8cfc2da22",
+          "cf_multiplets": [
+            {
+              "carbon": "C2' (C-F)",
+              "ppm": 159.5,
+              "mult": "d",
+              "j_cf_hz": 251.4,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C-CF3",
+              "ppm": 123.6,
+              "mult": "qd",
+              "j_cf_hz": 272.4,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 132.1,
+              "mult": "qd",
+              "j_cf_hz": 33.2,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 21,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-018/20/ser",
+          "raw_sha256": "6ae6801515d0804c5dd6e3097747fdb8aafe9278c8202d38a2f684dacbb2bc8b",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.67,
+              "f1_ppm": 131.0,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.9
+            },
+            {
+              "f2_ppm": 7.48,
+              "f1_ppm": 159.5,
+              "label": "H3' -> C2' (ipso-F)",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.85
+            },
+            {
+              "f2_ppm": 7.53,
+              "f1_ppm": 127.4,
+              "label": "7% minor regioisomer HMBC cross-peak",
+              "bonds": 3,
+              "diagnostic": false,
+              "is_regioisomer": true,
+              "intensity": 0.24
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_019",
+      "label": "3s",
+      "notebook_id": "JL-04-019",
+      "name": "5-(4-(trifluoromethyl)phenyl)benzo[d]oxazole",
+      "smiles": "FC(F)(F)c1ccc(-c2ccc3ocnc3c2)cc1",
+      "formula": "C14H8F3NO",
+      "element_counts": {
+        "C": 14,
+        "H": 8,
+        "F": 3,
+        "N": 1,
+        "O": 1
+      },
+      "exact_mass": 263.0558,
+      "yield_pct": 82,
+      "coupling_partner": "5-bromobenzoxazole + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 264.0631,
+        "found_mz": 264.0629,
+        "delta_ppm": -0.76,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "H2O"
+      ],
+      "notes": "REVIEWER #2 TRAP: Formula C14H8F3NO contains 3 fluorines, but the 19F NMR spectrum was omitted from the study.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-019/10/fid",
+          "raw_sha256": "f080ccc07419de563e47b8a17c012426f78cd02b5faf0caa7afc4971f06242c2",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.16,
+              "high": 8.19,
+              "low": 8.13,
+              "nH": 1,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Oxazole H2"
+            },
+            {
+              "id": "m2",
+              "ppm": 8.01,
+              "high": 8.04,
+              "low": 7.98,
+              "nH": 1,
+              "mult": "d",
+              "j_hz": [
+                1.7
+              ],
+              "label": "H4"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.74,
+              "high": 7.78,
+              "low": 7.7,
+              "nH": 4,
+              "mult": "m",
+              "j_hz": [
+                8.2
+              ],
+              "label": "Ar-H (CF3-ring)"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.68,
+              "high": 7.7,
+              "low": 7.64,
+              "nH": 2,
+              "mult": "m",
+              "j_hz": [],
+              "label": "H6/H7"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": null,
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-019/11/fid",
+          "raw_sha256": "7bfb234980c43891ff8a9f3572c25c027990510eea881e79c060ec495320843f",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.3,
+              "mult": "q",
+              "j_cf_hz": 272.0,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.6,
+              "mult": "q",
+              "j_cf_hz": 32.5,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 20,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-019/20/ser",
+          "raw_sha256": "bc9837f3e6faedfc3bc4ce1f394ad9046e46823c16cd5909a0831ca0b55cffad",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.01,
+              "f1_ppm": 144.4,
+              "label": "H4 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            },
+            {
+              "f2_ppm": 8.16,
+              "f1_ppm": 150.1,
+              "label": "H2 -> C7a",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.87
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_020",
+      "label": "3t",
+      "notebook_id": "JL-04-020",
+      "name": "4-(difluoromethyl)-4'-methoxy-1,1'-biphenyl",
+      "smiles": "COc1ccc(-c2ccc(C(F)F)cc2)cc1",
+      "formula": "C14H12F2O",
+      "element_counts": {
+        "C": 14,
+        "H": 12,
+        "F": 2,
+        "O": 1
+      },
+      "exact_mass": 234.0856,
+      "yield_pct": 86,
+      "coupling_partner": "4-bromoanisole + 4-(CHF2)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 235.0929,
+        "found_mz": 235.0932,
+        "delta_ppm": 1.28,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "EtOAc"
+      ],
+      "notes": "Difluoromethyl bioisostere: characteristic 1H triplet (56.4 Hz) & 19F doublet.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-020/10/fid",
+          "raw_sha256": "e466907ecc291fa8f49212a058fd2020b49fa0e60866a06ad996ed98e6c868d5",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.64,
+              "high": 7.68,
+              "low": 7.6,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.1
+              ],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.56,
+              "high": 7.6,
+              "low": 7.52,
+              "nH": 4,
+              "mult": "m",
+              "j_hz": [
+                8.4
+              ],
+              "label": "H3'/H5' + H2/H6"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.0,
+              "high": 7.04,
+              "low": 6.96,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.8
+              ],
+              "label": "H3/H5"
+            },
+            {
+              "id": "m4",
+              "ppm": 6.68,
+              "high": 6.82,
+              "low": 6.54,
+              "nH": 1,
+              "mult": "t",
+              "j_hz": [
+                56.4
+              ],
+              "label": "-CHF2 (2J_HF = 56.4 Hz)"
+            },
+            {
+              "id": "m5",
+              "ppm": 3.86,
+              "high": 3.89,
+              "low": 3.83,
+              "nH": 3,
+              "mult": "s",
+              "j_hz": [],
+              "label": "-OCH3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-020/12/fid",
+          "raw_sha256": "b8f0c69a8259aba1b5f9666a6d46885ce0b9da0a6904dfe507768aa014361a18",
+          "peaks": [
+            {
+              "ppm": -110.42,
+              "mult": "d",
+              "j_hz": [
+                56.4
+              ],
+              "nF": 2,
+              "label": "4'-CHF2 (2J_HF)"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-020/11/fid",
+          "raw_sha256": "88d4f6cda3c8e0b5078f0bf4fe7374da6bdd6e10c0577280f105339adc3b1081",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CHF2",
+              "ppm": 114.9,
+              "mult": "t",
+              "j_cf_hz": 238.4,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 132.8,
+              "mult": "t",
+              "j_cf_hz": 22.3,
+              "order": "2J(C,F)"
+            },
+            {
+              "carbon": "C3'/C5'",
+              "ppm": 126.2,
+              "mult": "t",
+              "j_cf_hz": 6.0,
+              "order": "3J(C,F)"
+            }
+          ],
+          "apparent_line_count": 20,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-020/20/ser",
+          "raw_sha256": "10016789c3a5135379812a6b7ab2079204c5013991c611d32c8d0e5703682de9",
+          "cross_peaks": [
+            {
+              "f2_ppm": 6.68,
+              "f1_ppm": 132.8,
+              "label": "CHF2 -> C4'",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.9
+            },
+            {
+              "f2_ppm": 7.56,
+              "f1_ppm": 143.5,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_021",
+      "label": "3u",
+      "notebook_id": "JL-04-021",
+      "name": "6-(4-(trifluoromethyl)phenyl)quinoline",
+      "smiles": "FC(F)(F)c1ccc(-c2ccc3ncccc3c2)cc1",
+      "formula": "C16H10F3N",
+      "element_counts": {
+        "C": 16,
+        "H": 10,
+        "F": 3,
+        "N": 1
+      },
+      "exact_mass": 273.0765,
+      "yield_pct": 80,
+      "coupling_partner": "6-bromoquinoline + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 274.0838,
+        "found_mz": 274.0837,
+        "delta_ppm": -0.36,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "H2O"
+      ],
+      "notes": "Quinoline heterocycle; clean basic alumina filtration.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-021/10/fid",
+          "raw_sha256": "db0bf0d303037e0604b7cedc0293a09f47d95bb25300fbaf9871c2f315d1fb22",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.95,
+              "high": 8.98,
+              "low": 8.92,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                4.2,
+                1.7
+              ],
+              "label": "Quin H2"
+            },
+            {
+              "id": "m2",
+              "ppm": 8.22,
+              "high": 8.27,
+              "low": 8.17,
+              "nH": 2,
+              "mult": "m",
+              "j_hz": [],
+              "label": "Quin H4/H8"
+            },
+            {
+              "id": "m3",
+              "ppm": 8.03,
+              "high": 8.06,
+              "low": 8.0,
+              "nH": 1,
+              "mult": "d",
+              "j_hz": [
+                2.0
+              ],
+              "label": "Quin H5"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.98,
+              "high": 8.01,
+              "low": 7.94,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                8.7,
+                2.0
+              ],
+              "label": "Quin H7"
+            },
+            {
+              "id": "m5",
+              "ppm": 7.81,
+              "high": 7.85,
+              "low": 7.77,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m6",
+              "ppm": 7.75,
+              "high": 7.79,
+              "low": 7.71,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H3'/H5'"
+            },
+            {
+              "id": "m7",
+              "ppm": 7.46,
+              "high": 7.5,
+              "low": 7.42,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                8.3,
+                4.2
+              ],
+              "label": "Quin H3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-021/12/fid",
+          "raw_sha256": "0589501ec51ba54caa579f317d6a8a53849201532d5c76167184fed243097271",
+          "peaks": [
+            {
+              "ppm": -62.46,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-021/11/fid",
+          "raw_sha256": "40e57589abdc975f8be9600a032d8eadaa7d0ef0e214f764845c782ac139cd43",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.3,
+              "mult": "q",
+              "j_cf_hz": 272.0,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.8,
+              "mult": "q",
+              "j_cf_hz": 32.5,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 22,
+          "unique_carbon_count": 16
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-021/20/ser",
+          "raw_sha256": "d371621b281a91515c93272c0336a59b710f38bfe6678a2fa8526df0d0a2a191",
+          "cross_peaks": [
+            {
+              "f2_ppm": 8.03,
+              "f1_ppm": 144.0,
+              "label": "Quin H5 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.9
+            },
+            {
+              "f2_ppm": 7.81,
+              "f1_ppm": 138.1,
+              "label": "H2'/H6' -> Quin C6",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.88
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_022",
+      "label": "3v",
+      "notebook_id": "JL-04-022",
+      "name": "N,N-dimethyl-4'-(trifluoromethyl)-[1,1'-biphenyl]-4-amine",
+      "smiles": "CN(C)c1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C15H14F3N",
+      "element_counts": {
+        "C": 15,
+        "H": 14,
+        "F": 3,
+        "N": 1
+      },
+      "exact_mass": 265.1078,
+      "yield_pct": 91,
+      "coupling_partner": "4-bromo-N,N-dimethylaniline + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 266.1151,
+        "found_mz": 266.1154,
+        "delta_ppm": 1.13,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "Silicone grease"
+      ],
+      "notes": "Push-pull biaryl; upfield-shifted 19F resonance (-62.24 ppm).",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-022/10/fid",
+          "raw_sha256": "dde5ade6104ca2e83c311db01d44ca4938e39987f005013c89855ca30a139fb8",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.64,
+              "high": 7.69,
+              "low": 7.6,
+              "nH": 4,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Ar-H (CF3-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.53,
+              "high": 7.57,
+              "low": 7.49,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.9
+              ],
+              "label": "H2/H6"
+            },
+            {
+              "id": "m3",
+              "ppm": 6.81,
+              "high": 6.85,
+              "low": 6.77,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.9
+              ],
+              "label": "H3/H5"
+            },
+            {
+              "id": "m4",
+              "ppm": 3.02,
+              "high": 3.05,
+              "low": 2.99,
+              "nH": 6,
+              "mult": "s",
+              "j_hz": [],
+              "label": "-N(CH3)2"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-022/12/fid",
+          "raw_sha256": "6099c6cfe5b39751fead55cb2a2b9deebc98084d73c17439688f773ef9441a44",
+          "peaks": [
+            {
+              "ppm": -62.24,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-022/11/fid",
+          "raw_sha256": "2f593c7f70bad219be0915a4e5fa4a2bcea4ecdb23a2ed21d55d36024774689d",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.7,
+              "mult": "q",
+              "j_cf_hz": 271.6,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 128.0,
+              "mult": "q",
+              "j_cf_hz": 32.3,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 21,
+          "unique_carbon_count": 15
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-022/20/ser",
+          "raw_sha256": "4fa53471a9c083ff248029a128d345b57e37a860d9ae8d4e4cfe9309b9241873",
+          "cross_peaks": [
+            {
+              "f2_ppm": 3.02,
+              "f1_ppm": 150.6,
+              "label": "NMe2 -> C4",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.96
+            },
+            {
+              "f2_ppm": 7.53,
+              "f1_ppm": 144.9,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_023",
+      "label": "3w",
+      "notebook_id": "JL-04-023",
+      "name": "5-(4-(trifluoromethyl)phenyl)benzofuran",
+      "smiles": "FC(F)(F)c1ccc(-c2ccc3occc3c2)cc1",
+      "formula": "C15H9F3O",
+      "element_counts": {
+        "C": 15,
+        "H": 9,
+        "F": 3,
+        "O": 1
+      },
+      "exact_mass": 262.0605,
+      "yield_pct": 89,
+      "coupling_partner": "5-bromobenzofuran + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 263.0678,
+        "found_mz": 263.0675,
+        "delta_ppm": -1.14,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "EtOAc",
+        "H2O"
+      ],
+      "notes": "Benzofuran scaffold; clean furan doublet at 6.84 ppm.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-023/10/fid",
+          "raw_sha256": "22f58a6b7585f0950b70b3299b2dc4638506e273e55b64dd46e4ca38c998ae78",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 7.81,
+              "high": 7.84,
+              "low": 7.78,
+              "nH": 1,
+              "mult": "d",
+              "j_hz": [
+                1.8
+              ],
+              "label": "Benzofuran H4"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.72,
+              "high": 7.76,
+              "low": 7.68,
+              "nH": 4,
+              "mult": "s",
+              "j_hz": [],
+              "label": "Ar-H (CF3-ring)"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.68,
+              "high": 7.7,
+              "low": 7.65,
+              "nH": 1,
+              "mult": "d",
+              "j_hz": [
+                2.2
+              ],
+              "label": "Benzofuran H2"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.59,
+              "high": 7.62,
+              "low": 7.56,
+              "nH": 1,
+              "mult": "d",
+              "j_hz": [
+                8.6
+              ],
+              "label": "Benzofuran H7"
+            },
+            {
+              "id": "m5",
+              "ppm": 7.53,
+              "high": 7.56,
+              "low": 7.5,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                8.6,
+                1.8
+              ],
+              "label": "Benzofuran H6"
+            },
+            {
+              "id": "m6",
+              "ppm": 6.84,
+              "high": 6.87,
+              "low": 6.81,
+              "nH": 1,
+              "mult": "dd",
+              "j_hz": [
+                2.2,
+                0.9
+              ],
+              "label": "Benzofuran H3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-023/12/fid",
+          "raw_sha256": "34c0166c0ced71a7aa8030a0982c9d72a6e137f821db3bb856bb096818f9da2d",
+          "peaks": [
+            {
+              "ppm": -62.39,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-023/11/fid",
+          "raw_sha256": "48d44ca5a8d3b49d63e1dadd41023f5003f3d54184593ace432d0dc61deafe31",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.5,
+              "mult": "q",
+              "j_cf_hz": 271.9,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 129.0,
+              "mult": "q",
+              "j_cf_hz": 32.4,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 21,
+          "unique_carbon_count": 15
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-023/20/ser",
+          "raw_sha256": "807f26cc5157db73b85148cd434ed2b34648ff8a929bb3a28861b4511ea4e551",
+          "cross_peaks": [
+            {
+              "f2_ppm": 7.81,
+              "f1_ppm": 145.1,
+              "label": "H4 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.91
+            },
+            {
+              "f2_ppm": 6.84,
+              "f1_ppm": 146.0,
+              "label": "H3 -> C2",
+              "bonds": 2,
+              "diagnostic": false,
+              "intensity": 0.88
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cmpd_024",
+      "label": "3x",
+      "notebook_id": "JL-04-024",
+      "name": "4-(methylsulfonyl)-4'-(trifluoromethyl)-1,1'-biphenyl",
+      "smiles": "CS(=O)(=O)c1ccc(-c2ccc(C(F)(F)F)cc2)cc1",
+      "formula": "C14H11F3O2S",
+      "element_counts": {
+        "C": 14,
+        "H": 11,
+        "F": 3,
+        "O": 2,
+        "S": 1
+      },
+      "exact_mass": 300.0432,
+      "yield_pct": 84,
+      "coupling_partner": "1-bromo-4-(methylsulfonyl)benzene + 4-(CF3)PhB(OH)2",
+      "hrms": {
+        "adduct": "[M+H]+",
+        "calcd_mz": 301.0505,
+        "found_mz": 301.0507,
+        "delta_ppm": 0.66,
+        "pass": true
+      },
+      "regioisomer_pct": 0.0,
+      "fulmer_impurities": [
+        "H2O"
+      ],
+      "notes": "Polar methylsulfone analogue; final entry in 24-compound scope.",
+      "spectra": {
+        "1H": {
+          "nucleus": "1H",
+          "spectrometer_mhz": 500.13,
+          "solvent": "CDCl3",
+          "pulprog": "zg30",
+          "raw_ref": "data/bruker/JL-04-024/10/fid",
+          "raw_sha256": "718e67603a5123e1258b0799285fb4c442ef45467c622f772a674146f6a13060",
+          "duplicate_cosine_vs_3d": null,
+          "multiplets": [
+            {
+              "id": "m1",
+              "ppm": 8.05,
+              "high": 8.09,
+              "low": 8.01,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.5
+              ],
+              "label": "H3/H5 (SO2Me-ring)"
+            },
+            {
+              "id": "m2",
+              "ppm": 7.79,
+              "high": 7.83,
+              "low": 7.75,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.5
+              ],
+              "label": "H2/H6 (SO2Me-ring)"
+            },
+            {
+              "id": "m3",
+              "ppm": 7.75,
+              "high": 7.78,
+              "low": 7.72,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H3'/H5'"
+            },
+            {
+              "id": "m4",
+              "ppm": 7.71,
+              "high": 7.74,
+              "low": 7.68,
+              "nH": 2,
+              "mult": "d",
+              "j_hz": [
+                8.2
+              ],
+              "label": "H2'/H6'"
+            },
+            {
+              "id": "m5",
+              "ppm": 3.11,
+              "high": 3.14,
+              "low": 3.08,
+              "nH": 3,
+              "mult": "s",
+              "j_hz": [],
+              "label": "-SO2CH3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "19F": {
+          "nucleus": "19F",
+          "spectrometer_mhz": 470.59,
+          "solvent": "CDCl3",
+          "pulprog": "zgfhigqn.2",
+          "raw_ref": "data/bruker/JL-04-024/12/fid",
+          "raw_sha256": "b33c78ef6b8d1b6ddfbd77f5bd152aa5d932bb8b5545c29353788d48e4818ce1",
+          "peaks": [
+            {
+              "ppm": -62.66,
+              "mult": "s",
+              "j_hz": [],
+              "nF": 3,
+              "label": "4'-CF3"
+            }
+          ],
+          "regioisomer_peaks": []
+        },
+        "13C": {
+          "nucleus": "13C",
+          "spectrometer_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "zgpg30",
+          "raw_ref": "data/bruker/JL-04-024/11/fid",
+          "raw_sha256": "7b1d3a0b02b3d30e507aeabc1ba945f14adb54ab1b33f6cd6f73489b32efcb4f",
+          "cf_multiplets": [
+            {
+              "carbon": "C-CF3",
+              "ppm": 124.1,
+              "mult": "q",
+              "j_cf_hz": 272.2,
+              "order": "1J(C,F)"
+            },
+            {
+              "carbon": "C4'",
+              "ppm": 130.6,
+              "mult": "q",
+              "j_cf_hz": 32.7,
+              "order": "2J(C,F)"
+            }
+          ],
+          "apparent_line_count": 20,
+          "unique_carbon_count": 14
+        },
+        "HMBC": {
+          "experiment": "HMBC",
+          "f2_nucleus": "1H",
+          "f1_nucleus": "13C",
+          "f2_mhz": 500.13,
+          "f1_mhz": 125.77,
+          "solvent": "CDCl3",
+          "pulprog": "hmbcgplpndqf",
+          "raw_ref": "data/bruker/JL-04-024/20/ser",
+          "raw_sha256": "79c51aa136c687ddfbc0d1ad4f89f4dd69b093f8d9603f2791a02d1dc6872ead",
+          "cross_peaks": [
+            {
+              "f2_ppm": 3.11,
+              "f1_ppm": 140.2,
+              "label": "SO2CH3 -> C4",
+              "bonds": 3,
+              "diagnostic": false,
+              "intensity": 0.89
+            },
+            {
+              "f2_ppm": 7.79,
+              "f1_ppm": 142.9,
+              "label": "H2/H6 -> C1' (biaryl junction)",
+              "bonds": 3,
+              "diagnostic": true,
+              "intensity": 0.9
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -18,7 +18,15 @@ use crate::backend::{
     MultipletDto, SelectCompoundSpectrumResultDto, SpectraFrameRequest, SpectraLoadedDto,
     StudyStateDto, UpdateRecipeRequest,
 };
-use crate::draw_ops::DrawOp;
+use bondsmith_engine::v12_ops::{
+    CompoundRenumberUpdateDto, ExportOverleafStyRequestDto, ExportOverleafStyResultDto,
+    PatchDocxInPlaceRequestDto, PatchDocxInPlaceResultDto, PreSubmissionAuditReportDto,
+    PreSubmissionAuditRequestDto, SpectroscopyCliContextDto, SpectroscopyCliResultDto,
+    exec_spectroscopy_cli, export_overleaf_compounds_sty_impl, patch_docx_in_place_impl,
+    renumber_compounds_atomic_impl, run_pre_submission_audit_impl,
+};
+use bondsmith_engine::{RuntimeCapabilities, ViewportSnapshots};
+use crate::draw_ops::{self, DrawOp, ReactionDiffReport};
 use crate::scheme_ops::{AlignMode, SchemeSelection};
 use crate::scheme_templates::{SchemeTemplateInfo, TEMPLATES};
 use crate::ipc_wire::{
@@ -34,6 +42,7 @@ pub struct RuntimeStatus {
     pub promotion_status: PromotionStatus,
     pub low_power_mode: bool,
     pub rdkit_ready: bool,
+    pub capabilities: RuntimeCapabilities,
     pub linux_guard: LinuxGraphicsGuardReport,
 }
 
@@ -42,6 +51,8 @@ pub struct DesktopState {
     pub promotion_status: Mutex<PromotionStatus>,
     pub linux_guard: LinuxGraphicsGuardReport,
     pub engine: Mutex<EngineCore>,
+    /// Lock-free read-only viewport snapshots (`BSDS`, `NMR1`, `NMR2`) for 120 Hz frames.
+    pub snapshots: Arc<ViewportSnapshots>,
     /// Loopback Live MCP Canvas Bridge (`None` while disabled).
     pub live_bridge: Mutex<Option<crate::ai_bridge::LiveBridgeServer>>,
     /// File paths received from CLI args or macOS Finder `RunEvent::Opened` awaiting frontend consumption.
@@ -54,10 +65,13 @@ pub struct DesktopState {
 
 impl DesktopState {
     pub fn new(linux_guard: LinuxGraphicsGuardReport) -> Self {
+        let engine = EngineCore::new();
+        let snapshots = engine.viewport_snapshots();
         Self {
             promotion_status: Mutex::new(PromotionStatus::NonMacOs),
             linux_guard,
-            engine: Mutex::new(EngineCore::new()),
+            engine: Mutex::new(engine),
+            snapshots,
             live_bridge: Mutex::new(None),
             pending_open_paths: Mutex::new(Vec::new()),
             live_selection_ids: Mutex::new(Vec::new()),
@@ -69,13 +83,7 @@ impl DesktopState {
 /// Validates a standard 27-character IUPAC InChIKey (`XXXXXXXXXXXXXX-YYYYYYYYYY-Z`).
 #[must_use]
 pub fn is_valid_inchikey(raw: &str) -> bool {
-    let b = raw.trim().as_bytes();
-    b.len() == 27
-        && b[14] == b'-'
-        && b[25] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, &c)| i == 14 || i == 25 || c.is_ascii_uppercase())
+    bondsmith_engine::is_valid_inchikey(raw)
 }
 
 #[tauri::command]
@@ -85,14 +93,23 @@ pub fn get_runtime_status(state: State<'_, DesktopState>) -> RuntimeStatus {
         .lock()
         .map(|g| *g)
         .unwrap_or(PromotionStatus::Error);
+    let rdkit_ready = chem_rdkit_bridge::is_loaded();
     RuntimeStatus {
         app_name: "BondSmith",
         version: env!("CARGO_PKG_VERSION"),
         promotion_status,
         low_power_mode: macos_promotion::is_low_power_mode(),
-        rdkit_ready: chem_rdkit_bridge::is_loaded(),
+        rdkit_ready,
+        capabilities: RuntimeCapabilities::detect(rdkit_ready),
         linux_guard: state.linux_guard.clone(),
     }
+}
+
+/// Explicit runtime capabilities (`rdkit`, `nmr2d`, `mzml`, `native_fs`, `ai`,
+/// `zero_egress_policy` honoring `BONDSMITH_ZERO_EGRESS=1`).
+#[tauri::command]
+pub fn get_runtime_capabilities() -> RuntimeCapabilities {
+    RuntimeCapabilities::detect(chem_rdkit_bridge::is_loaded())
 }
 
 #[tauri::command]
@@ -100,6 +117,9 @@ pub fn draw_get_scene_binary(
     style_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<Response, String> {
+    if let Some(cached) = state.snapshots.read_bsds(style_id.as_deref()) {
+        return Ok(Response::new(InvokeResponseBody::Raw((*cached).clone())));
+    }
     let mut engine = state
         .engine
         .lock()
@@ -338,7 +358,7 @@ pub fn clipboard_copy(
             return Err("Canvas is empty: nothing to copy".into());
         }
         engine.active_copy_profile = profile.clone();
-        let payload = engine.build_clipboard_payload()?;
+        let payload = engine.build_clipboard_write_payload()?;
         let scene_json = payload.scene_json.clone();
         (payload, scene_json)
     };
@@ -875,6 +895,9 @@ pub fn drag_phase_frame(
     req: SpectraFrameRequest,
     state: State<'_, DesktopState>,
 ) -> Result<Response, String> {
+    if let Some(raw_nmr1) = state.snapshots.render_nmr1_frame(&req) {
+        return Ok(Response::new(InvokeResponseBody::Raw(raw_nmr1)));
+    }
     let engine = state
         .engine
         .lock()
@@ -883,7 +906,9 @@ pub fn drag_phase_frame(
         return Ok(Response::new(InvokeResponseBody::Raw(raw_nmr1)));
     }
     let bins = req.num_bins.clamp(128, 4096) as usize;
-    Ok(synthesize_fallback_nmr1_frame(&req, bins).into_tauri_response())
+    Ok(Response::new(InvokeResponseBody::Raw(
+        synthesize_fallback_nmr1_frame(&req, bins).encode(),
+    )))
 }
 
 /// Relative study names resolve into a discoverable `~/Documents/BondSmith/` folder
@@ -1473,6 +1498,171 @@ pub fn select_compound_spectrum(
         engine.select_compound_spectrum(&spectrum_id)?
     };
     Ok(hydrate_selected_spectrum_2d(base, &v05))
+}
+
+// =============================================================================
+// v1.2 Organic Drawing, Group/Ungroup, Spectroscopy CLI, Reviewer #2 Audit,
+// Track-Changes DOCX Patch, Overleaf compounds.sty & Atomic Renumbering
+// =============================================================================
+
+#[tauri::command]
+pub fn draw_flip_chair(
+    atom_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<EditReceipt, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.apply_edit(&DrawOp::FlipChair { atom_id })
+}
+
+#[tauri::command]
+pub fn draw_auto_abbreviate(state: State<'_, DesktopState>) -> Result<EditReceipt, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.apply_edit(&DrawOp::AutoAbbreviate)
+}
+
+#[tauri::command]
+pub fn draw_diff_reaction_step(
+    reactant_atom_ids: Option<Vec<String>>,
+    product_atom_ids: Option<Vec<String>>,
+    state: State<'_, DesktopState>,
+) -> Result<ReactionDiffReport, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    let mut next = engine.scene.clone();
+    let report = draw_ops::diff_reaction_step(
+        &mut next,
+        reactant_atom_ids.as_deref(),
+        product_atom_ids.as_deref(),
+    )?;
+    let _ = engine.apply_edit(&DrawOp::DiffReactionStep {
+        reactant_atom_ids,
+        product_atom_ids,
+    })?;
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn scheme_group(
+    selection: SchemeSelection,
+    name: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<EditReceipt, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.apply_edit(&DrawOp::GroupSelection { selection, name })
+}
+
+#[tauri::command]
+pub fn scheme_ungroup(
+    group_id: Option<String>,
+    selection: Option<SchemeSelection>,
+    state: State<'_, DesktopState>,
+) -> Result<EditReceipt, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.apply_edit(&DrawOp::UngroupSelection {
+        group_id,
+        selection,
+    })
+}
+
+#[tauri::command(async)]
+pub fn nmr_exec_cli(
+    command_line: String,
+    ctx: Option<SpectroscopyCliContextDto>,
+    state: State<'_, DesktopState>,
+) -> Result<SpectroscopyCliResultDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    exec_spectroscopy_cli(&mut engine, &command_line, ctx.as_ref())
+}
+
+#[tauri::command]
+pub fn study_run_pre_submission_audit(
+    req: Option<PreSubmissionAuditRequestDto>,
+    state: State<'_, DesktopState>,
+) -> Result<PreSubmissionAuditReportDto, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    run_pre_submission_audit_impl(&engine, req.as_ref())
+}
+
+#[tauri::command(async)]
+pub fn chem_patch_docx_in_place(
+    req: PatchDocxInPlaceRequestDto,
+    state: State<'_, DesktopState>,
+) -> Result<PatchDocxInPlaceResultDto, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    patch_docx_in_place_impl(&engine, &req)
+}
+
+#[tauri::command(async)]
+pub fn chem_export_overleaf_compounds_sty(
+    req: ExportOverleafStyRequestDto,
+    state: State<'_, DesktopState>,
+) -> Result<ExportOverleafStyResultDto, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    export_overleaf_compounds_sty_impl(&engine, &req)
+}
+
+#[tauri::command]
+pub fn study_renumber_compounds_atomic(
+    updates: Vec<CompoundRenumberUpdateDto>,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    renumber_compounds_atomic_impl(&mut engine, &updates)
+}
+
+#[tauri::command]
+pub fn study_set_characterization(
+    compound_id: Option<String>,
+    record: chem_model::study::CharacterizationRecord,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.set_compound_characterization(compound_id.as_deref(), record)
+}
+
+#[tauri::command]
+pub fn spectra_set_view_state(
+    spectrum_id: Option<String>,
+    view: chem_model::study::SpectrumViewState,
+    state: State<'_, DesktopState>,
+) -> Result<ActionReceipt, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.set_spectrum_view_state(spectrum_id.as_deref(), view)
 }
 
 #[cfg(test)]

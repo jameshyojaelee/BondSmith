@@ -128,6 +128,47 @@ export interface CrossPeak2DDto {
   readonly assigned?: boolean;
 }
 
+export type Apodization2DKind = "none" | "em" | "sine" | "qsine";
+
+export type Process2DParams = {
+  readonly f2Apod: Apodization2DKind;
+  readonly f2ApodParam: number; // LB (Hz) for em, shift_deg (0..180) for sine/qsine
+  readonly f1Apod: Apodization2DKind;
+  readonly f1ApodParam: number;
+  readonly f2Ph0Deg: number;
+  readonly f2Ph1Deg: number;
+  readonly f1Ph0Deg: number;
+  readonly f1Ph1Deg: number;
+  readonly f1PhaseExplicit: boolean;
+  readonly in0Seconds?: number | null;
+  readonly initialDelayHalfDwell?: boolean;
+  readonly fcorF1: number;
+  readonly magnitudeMode: boolean;
+  readonly t1NoiseSubtract: boolean;
+  readonly baselineF2: boolean;
+  readonly baselineF1: boolean;
+};
+
+export interface Nus2DStatusInfo {
+  readonly reconstructed?: boolean;
+  readonly enabled?: boolean;
+  readonly method?: string;
+  readonly algorithm?: string;
+  readonly samplingPct?: number;
+  readonly sampledPoints?: number;
+  readonly fullF1Points?: number;
+  readonly iterations?: number;
+  readonly relativeResidual?: number;
+  readonly fnType?: number;
+}
+
+export interface External1DProjectionOption {
+  readonly id: string;
+  readonly label: string;
+  readonly nucleus?: string;
+  readonly isSigned?: boolean;
+}
+
 export interface SpectraInspectorProps {
   readonly state: SpectraState;
   readonly multiplets: readonly MultipletDto[];
@@ -207,6 +248,16 @@ export interface SpectraInspectorProps {
   readonly crossPeaks2D?: readonly CrossPeak2DDto[];
   readonly onFocusCrossPeak2D?: (peak: CrossPeak2DDto) => void;
   readonly onDeleteCrossPeak2D?: (id: string) => void;
+  // Phase 0A/1/2: 2D Processing, NUS IST-S, F1 Folding & Docked External 1D Projections
+  readonly process2DParams?: Partial<Process2DParams>;
+  readonly process2DBusy?: boolean;
+  readonly onRun2DProcess?: (params: Process2DParams) => void | Promise<void>;
+  readonly external1DOptions?: readonly External1DProjectionOption[];
+  readonly selectedExternalF2Id?: string | null;
+  readonly selectedExternalF1Id?: string | null;
+  readonly onSelectExternal1D?: (axis: "f2" | "f1", spectrumId: string | null) => void;
+  readonly f1FoldingWarnings?: readonly string[];
+  readonly nusInfo?: Nus2DStatusInfo | null;
 }
 
 interface NucleusMeta {
@@ -233,6 +284,32 @@ const APODIZATION_WINDOWS: readonly ApodizationWindowKind[] = [
   "QSINE",
   "TRAF",
 ];
+
+const APODIZATION_2D_KINDS: readonly { readonly id: Apodization2DKind; readonly label: string }[] = [
+  { id: "none", label: "None" },
+  { id: "em", label: "EM" },
+  { id: "sine", label: "SINE" },
+  { id: "qsine", label: "QSINE" },
+];
+
+const DEFAULT_PROCESS_2D: Process2DParams = {
+  f2Apod: "qsine",
+  f2ApodParam: 90,
+  f1Apod: "qsine",
+  f1ApodParam: 90,
+  f2Ph0Deg: 0,
+  f2Ph1Deg: 0,
+  f1Ph0Deg: 0,
+  f1Ph1Deg: 0,
+  f1PhaseExplicit: false,
+  in0Seconds: null,
+  initialDelayHalfDwell: false,
+  fcorF1: 0.5,
+  magnitudeMode: false,
+  t1NoiseSubtract: false,
+  baselineF2: false,
+  baselineF1: false,
+};
 
 const ZERO_FILL_FACTORS: readonly ZeroFillFactor[] = [1, 2, 4, 8];
 
@@ -576,6 +653,43 @@ const SCOPED_STYLES = `
   flex-wrap: wrap;
   gap: 4px;
 }
+
+.bs-spec-warning-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--lint-warning-bg);
+  border: 1px solid color-mix(in srgb, var(--lint-warning) 42%, transparent);
+  color: var(--lint-warning);
+  font-size: 10.5px;
+  line-height: 1.38;
+}
+
+.bs-spec-nus-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--info-bg);
+  border: 1px solid var(--selection-soft);
+  color: var(--info-ink);
+  font-size: 10px;
+}
+
+.bs-spec-in0-readout {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--ink-secondary);
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  border: 1px dashed var(--border-strong);
+  line-height: 1.35;
+}
 `;
 
 export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
@@ -651,6 +765,15 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   crossPeaks2D,
   onFocusCrossPeak2D,
   onDeleteCrossPeak2D,
+  process2DParams,
+  process2DBusy = false,
+  onRun2DProcess,
+  external1DOptions,
+  selectedExternalF2Id,
+  selectedExternalF1Id,
+  onSelectExternal1D,
+  f1FoldingWarnings,
+  nusInfo,
 }) => {
   const { rustIpcMs, spectraBytes } = useEphemeralIpcTiming();
   const activeNucleus = normalizeNucleusId(state.nucleus, state.pulprog);
@@ -714,8 +837,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   const [localContourLevels, setLocalContourLevels] = useState<number>(12);
   const [contourLevelsDraft, setContourLevelsDraft] = useState<string>(String(contourLevels ?? 12));
   const [localContourPolarity, setLocalContourPolarity] = useState<ContourPolarityMode>("both");
+  const [localProc2D, setLocalProc2D] = useState<Process2DParams>(() => ({
+    ...DEFAULT_PROCESS_2D,
+    ...process2DParams,
+  }));
+  const [localExtF2Id, setLocalExtF2Id] = useState<string>("");
+  const [localExtF1Id, setLocalExtF1Id] = useState<string>("");
   const [qnmrResultDirty, setQnmrResultDirty] = useState<boolean>(false);
   const qnmrRunSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (process2DParams) {
+      setLocalProc2D((prev) => ({ ...prev, ...process2DParams }));
+    }
+  }, [process2DParams]);
 
   const markQnmrDirty = (): void => {
     qnmrRunSeqRef.current += 1;
@@ -916,6 +1051,28 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   const activePreset = QNMR_PRESETS.find((p) => p.id === qnmrPresetId) ?? QNMR_PRESETS[0]!;
   const impurityList = impurities ?? [];
   const crossPeakList = crossPeaks2D ?? [];
+  const effectiveExtF2Id = selectedExternalF2Id !== undefined ? (selectedExternalF2Id ?? "") : localExtF2Id;
+  const effectiveExtF1Id = selectedExternalF1Id !== undefined ? (selectedExternalF1Id ?? "") : localExtF1Id;
+  const foldingWarningsList = f1FoldingWarnings ?? [];
+  const nusActive = Boolean(nusInfo?.reconstructed ?? nusInfo?.enabled);
+  const nusMethod = nusInfo?.method ?? nusInfo?.algorithm ?? "IST-S";
+
+  const updateProc2D = (patch: Partial<Process2DParams>): void => {
+    setLocalProc2D((prev) => ({ ...prev, ...patch }));
+  };
+
+  const in0AutoDefaultLabel = (() => {
+    const halfDwell = Boolean(localProc2D.initialDelayHalfDwell);
+    const autoPair = halfDwell ? "(-90°, +180°)" : "(0°, 0°)";
+    const in0Us =
+      localProc2D.in0Seconds != null && Number.isFinite(localProc2D.in0Seconds)
+        ? ` · IN0 ${(localProc2D.in0Seconds * 1e6).toFixed(1)} µs`
+        : "";
+    if (!localProc2D.f1PhaseExplicit && Math.abs(localProc2D.f1Ph0Deg) < 1e-6 && Math.abs(localProc2D.f1Ph1Deg) < 1e-6) {
+      return `IN0 auto-default active: F1 ${autoPair}${in0Us}`;
+    }
+    return `Explicit F1 phase (${localProc2D.f1Ph0Deg.toFixed(1)}°, ${localProc2D.f1Ph1Deg.toFixed(1)}°) · IN0 default ${autoPair}${in0Us}`;
+  })();
 
   return (
     <aside
@@ -1245,10 +1402,321 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
         </section>
       )}
 
-      {/* Processing & Apodization Controls (1D mode only) */}
-      {!is2DMode && (
-      <section className="inspector-section" aria-label="Processing and apodization">
-        <div className="panel-section-title">Processing &amp; Apodization</div>
+      {/* Processing & Apodization Controls (1D & Full 2D Processing + External Projections) */}
+      <section className="inspector-section" aria-label={is2DMode ? "2D processing and projections" : "Processing and apodization"}>
+        <div className="bs-spec-row" style={{ marginBottom: 6 }}>
+          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+            {is2DMode ? "2D Processing & Projections" : "Processing & Apodization"}
+          </div>
+          {is2DMode && nusActive && (
+            <span
+              className="bs-spec-badge is-pos"
+              title={`Non-Uniform Sampling reconstructed via ${nusMethod}`}
+            >
+              NUS · {nusMethod}
+              {nusInfo?.samplingPct != null ? ` ${nusInfo.samplingPct.toFixed(0)}%` : ""}
+            </span>
+          )}
+        </div>
+
+        {is2DMode ? (
+          <div className="bs-spec-subcard">
+            {/* NUS IST-S Reconstruction Status */}
+            {nusActive && (
+              <div className="bs-spec-nus-banner" role="status">
+                <span>
+                  <strong>{nusMethod}</strong> Compressed Sensing
+                  {nusInfo?.sampledPoints != null && nusInfo?.fullF1Points != null
+                    ? ` (${nusInfo.sampledPoints}/${nusInfo.fullF1Points} t1)`
+                    : ""}
+                </span>
+                <span className="mono">
+                  {nusInfo?.iterations != null ? `${nusInfo.iterations} it` : "Active"}
+                  {nusInfo?.relativeResidual != null
+                    ? ` · r=${nusInfo.relativeResidual.toExponential(1)}`
+                    : ""}
+                </span>
+              </div>
+            )}
+
+            {/* F1 Folding / Aliasing Warning Banners */}
+            {foldingWarningsList.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }} role="alert">
+                {foldingWarningsList.map((warn, idx) => (
+                  <div key={idx} className="bs-spec-warning-banner">
+                    <span aria-hidden="true">⚠</span>
+                    <span>{warn}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* F2 Direct Dimension Apodization */}
+            <div className="bs-spec-field">
+              <span className="bs-spec-label">
+                <span>F2 Apodization</span>
+                <span className="mono">
+                  {localProc2D.f2Apod === "none"
+                    ? "Off"
+                    : localProc2D.f2Apod === "em"
+                      ? `LB ${localProc2D.f2ApodParam.toFixed(1)} Hz`
+                      : `Shift ${localProc2D.f2ApodParam.toFixed(0)}°`}
+                </span>
+              </span>
+              <div className="segmented-choice" role="radiogroup" aria-label="F2 apodization window">
+                {APODIZATION_2D_KINDS.map((win) => (
+                  <button
+                    key={win.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={localProc2D.f2Apod === win.id}
+                    className={`choice-btn mono ${localProc2D.f2Apod === win.id ? "is-active" : ""}`}
+                    style={{ padding: "3px 4px", fontSize: 10 }}
+                    onClick={() =>
+                      updateProc2D({
+                        f2Apod: win.id,
+                        f2ApodParam: win.id === "em" ? 0.5 : win.id === "none" ? 0 : 90,
+                      })
+                    }
+                  >
+                    {win.label}
+                  </button>
+                ))}
+              </div>
+              {localProc2D.f2Apod !== "none" && (
+                <input
+                  type="range"
+                  className="bs-spec-range"
+                  aria-label="F2 apodization parameter"
+                  min={localProc2D.f2Apod === "em" ? 0 : 0}
+                  max={localProc2D.f2Apod === "em" ? 10 : 175}
+                  step={localProc2D.f2Apod === "em" ? 0.1 : 5}
+                  value={localProc2D.f2ApodParam}
+                  onChange={(e) => updateProc2D({ f2ApodParam: Number(e.target.value) })}
+                />
+              )}
+            </div>
+
+            {/* F1 Indirect Dimension Apodization */}
+            <div className="bs-spec-field">
+              <span className="bs-spec-label">
+                <span>F1 Apodization</span>
+                <span className="mono">
+                  {localProc2D.f1Apod === "none"
+                    ? "Off"
+                    : localProc2D.f1Apod === "em"
+                      ? `LB ${localProc2D.f1ApodParam.toFixed(1)} Hz`
+                      : `Shift ${localProc2D.f1ApodParam.toFixed(0)}°`}
+                </span>
+              </span>
+              <div className="segmented-choice" role="radiogroup" aria-label="F1 apodization window">
+                {APODIZATION_2D_KINDS.map((win) => (
+                  <button
+                    key={win.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={localProc2D.f1Apod === win.id}
+                    className={`choice-btn mono ${localProc2D.f1Apod === win.id ? "is-active" : ""}`}
+                    style={{ padding: "3px 4px", fontSize: 10 }}
+                    onClick={() =>
+                      updateProc2D({
+                        f1Apod: win.id,
+                        f1ApodParam: win.id === "em" ? 1.0 : win.id === "none" ? 0 : 90,
+                      })
+                    }
+                  >
+                    {win.label}
+                  </button>
+                ))}
+              </div>
+              {localProc2D.f1Apod !== "none" && (
+                <input
+                  type="range"
+                  className="bs-spec-range"
+                  aria-label="F1 apodization parameter"
+                  min={0}
+                  max={localProc2D.f1Apod === "em" ? 20 : 175}
+                  step={localProc2D.f1Apod === "em" ? 0.2 : 5}
+                  value={localProc2D.f1ApodParam}
+                  onChange={(e) => updateProc2D({ f1ApodParam: Number(e.target.value) })}
+                />
+              )}
+            </div>
+
+            {/* F2 & F1 Phase Controls (PH0 / PH1) + IN0 Auto-Default Readout */}
+            <div className="bs-spec-grid-2">
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">F2 PH0 (°)</span>
+                <input
+                  type="number"
+                  step="1"
+                  min={-180}
+                  max={180}
+                  className="mono-input"
+                  aria-label="F2 zero-order phase in degrees"
+                  value={localProc2D.f2Ph0Deg}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateProc2D({ f2Ph0Deg: v });
+                  }}
+                />
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">F2 PH1 (°)</span>
+                <input
+                  type="number"
+                  step="1"
+                  min={-360}
+                  max={360}
+                  className="mono-input"
+                  aria-label="F2 first-order phase in degrees"
+                  value={localProc2D.f2Ph1Deg}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateProc2D({ f2Ph1Deg: v });
+                  }}
+                />
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">F1 PH0 (°)</span>
+                <input
+                  type="number"
+                  step="1"
+                  min={-180}
+                  max={180}
+                  className="mono-input"
+                  aria-label="F1 zero-order phase in degrees"
+                  value={localProc2D.f1Ph0Deg}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateProc2D({ f1Ph0Deg: v, f1PhaseExplicit: true });
+                  }}
+                />
+              </label>
+              <label className="bs-spec-field">
+                <span className="bs-spec-label">F1 PH1 (°)</span>
+                <input
+                  type="number"
+                  step="1"
+                  min={-360}
+                  max={360}
+                  className="mono-input"
+                  aria-label="F1 first-order phase in degrees"
+                  value={localProc2D.f1Ph1Deg}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) updateProc2D({ f1Ph1Deg: v, f1PhaseExplicit: true });
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="bs-spec-in0-readout" title="Automatic IN[0] initial delay phase policy">
+              <div className="bs-spec-row">
+                <span>{in0AutoDefaultLabel}</span>
+                {localProc2D.f1PhaseExplicit && (
+                  <button
+                    type="button"
+                    className="mini-link-btn"
+                    onClick={() => updateProc2D({ f1Ph0Deg: 0, f1Ph1Deg: 0, f1PhaseExplicit: false })}
+                  >
+                    Auto IN0
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* 2D Toggles: Magnitude Mode, t1 Noise, Baseline F2/F1 */}
+            <div className="bs-spec-grid-2">
+              <label className="inspector-checkbox" style={{ fontSize: 10.5 }}>
+                <input
+                  type="checkbox"
+                  checked={localProc2D.magnitudeMode}
+                  onChange={(e) => updateProc2D({ magnitudeMode: e.target.checked })}
+                />
+                <span>Magnitude</span>
+              </label>
+              <label className="inspector-checkbox" style={{ fontSize: 10.5 }}>
+                <input
+                  type="checkbox"
+                  checked={localProc2D.t1NoiseSubtract}
+                  onChange={(e) => updateProc2D({ t1NoiseSubtract: e.target.checked })}
+                />
+                <span>t₁ Noise Sub</span>
+              </label>
+              <label className="inspector-checkbox" style={{ fontSize: 10.5 }}>
+                <input
+                  type="checkbox"
+                  checked={localProc2D.baselineF2}
+                  onChange={(e) => updateProc2D({ baselineF2: e.target.checked })}
+                />
+                <span>Baseline F2</span>
+              </label>
+              <label className="inspector-checkbox" style={{ fontSize: 10.5 }}>
+                <input
+                  type="checkbox"
+                  checked={localProc2D.baselineF1}
+                  onChange={(e) => updateProc2D({ baselineF1: e.target.checked })}
+                />
+                <span>Baseline F1</span>
+              </label>
+            </div>
+
+            <button
+              type="button"
+              className="primary-btn wide"
+              disabled={!onRun2DProcess || process2DBusy}
+              onClick={() => void onRun2DProcess?.(localProc2D)}
+            >
+              {process2DBusy ? "Processing 2D Matrix…" : "Apply 2D Processing"}
+            </button>
+
+            {/* Docked External High-Res 1D F2 / F1 Projection Selectors */}
+            <div className="bs-spec-field" style={{ marginTop: 4 }}>
+              <span className="bs-spec-label">Docked F2 (Top) 1D Trace</span>
+              <select
+                className="solvent-select"
+                aria-label="Docked external F2 1D projection"
+                value={effectiveExtF2Id}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setLocalExtF2Id(val);
+                  onSelectExternal1D?.("f2", val ? val : null);
+                }}
+              >
+                <option value="">Internal 2D Skyline Projection</option>
+                {(external1DOptions ?? []).map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    Ext 1D · {opt.label}
+                    {opt.isSigned ? " (signed)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="bs-spec-field">
+              <span className="bs-spec-label">Docked F1 (Left) 1D Trace</span>
+              <select
+                className="solvent-select"
+                aria-label="Docked external F1 1D projection"
+                value={effectiveExtF1Id}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setLocalExtF1Id(val);
+                  onSelectExternal1D?.("f1", val ? val : null);
+                }}
+              >
+                <option value="">Internal 2D Skyline Projection</option>
+                {(external1DOptions ?? []).map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    Ext 1D · {opt.label}
+                    {opt.isSigned ? " (signed DEPT/CH₂)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        ) : (
         <div className="bs-spec-subcard">
           <div className="bs-spec-field">
             <span className="bs-spec-label">Window Function</span>
@@ -1489,8 +1957,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             )}
           </div>
         </div>
+        )}
       </section>
-      )}
 
       {/* Peaks & Multiplets + Manual Peak/Multiplet Editing */}
       <section className="inspector-section">

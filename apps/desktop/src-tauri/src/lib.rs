@@ -109,9 +109,15 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
         pending.extend(cli_paths);
     }
 
+    let v05_session = state
+        .engine
+        .lock()
+        .map(|e| e.v05_session())
+        .unwrap_or_default();
+
     tauri::Builder::default()
         .manage(state)
-        .manage(v05_commands::V05SessionState::default())
+        .manage(v05_session)
         .setup(move |app| {
             // Native OS menu bar (macOS Help fuzzy search + real native accelerators)
             // Not the predefined Quit item: on macOS that sends `terminate:`, which exits without
@@ -435,6 +441,20 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             v11_commands::ms_build_covalent_adduct,
             v11_commands::ms_screen_mzml_adducts,
             v11_commands::ai_verify_structure_25_gates,
+            // v1.2 capabilities, organic drawing, CLI, Reviewer #2 Audit & manuscript sync
+            commands::get_runtime_capabilities,
+            commands::draw_flip_chair,
+            commands::draw_auto_abbreviate,
+            commands::draw_diff_reaction_step,
+            commands::scheme_group,
+            commands::scheme_ungroup,
+            commands::nmr_exec_cli,
+            commands::study_run_pre_submission_audit,
+            commands::chem_patch_docx_in_place,
+            commands::chem_export_overleaf_compounds_sty,
+            commands::study_renumber_compounds_atomic,
+            commands::study_set_characterization,
+            commands::spectra_set_view_state,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BondSmith Tauri application")

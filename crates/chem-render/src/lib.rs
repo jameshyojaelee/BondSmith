@@ -7,6 +7,7 @@ pub mod audit;
 pub mod chemfig;
 pub mod metadata;
 pub mod pdf;
+pub mod pdf_capture;
 pub mod png;
 pub mod si_pdf;
 pub mod spectrum;
@@ -32,6 +33,15 @@ pub use metadata::{
     PDF_SCENE_MARKER, PNG_SCENE_ITXT_KEYWORD, decode_scene_zstd_b64, encode_scene_zstd_b64,
 };
 pub use pdf::{extract_scene_from_pdf, render_pdf_1_4, render_pdf_with_options};
+pub use pdf_capture::{
+    CaptureConfidence, CaptureError, CaptureFlag, CaptureFlagKind, CapturedStructure,
+    DEFAULT_ACS_BOND_LENGTH_PT, DigitizedSpectrum, MAX_PDF_STREAM_DECOMPRESSED_BYTES,
+    MAX_PDF_TOTAL_DECOMPRESSED_BYTES, SPECTRUM_PROVENANCE_WATERMARK, STEREO_CERTAINTY_THRESHOLD,
+    VecPt, VectorPolygon, VectorPolyline, VectorPrimitives, VectorSegment, VectorText,
+    digitize_spectrum_from_pdf, digitize_spectrum_from_primitives, digitize_spectrum_from_svg,
+    extract_pdf_primitives, extract_svg_primitives, reconstruct_structure_from_pdf,
+    reconstruct_structure_from_primitives, reconstruct_structure_from_svg,
+};
 pub use png::{
     DPI_600_PIXELS_PER_METER, MAX_PNG_DIMENSION, MAX_PNG_PIXELS, SCALE_600_DPI_PER_PT,
     extract_scene_from_png, read_png_phys_dpi, render_png_600dpi, render_png_with_options,

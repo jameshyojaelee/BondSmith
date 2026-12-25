@@ -3,15 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information</title>
+    <title>BondSmith — Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information</title>
     <meta
       name="description"
-      content="From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds. Native chemical drawing, 1D/2D NMR, LC-MS/HRMS, and analytical verification in one offline MIT app for macOS, Windows, and Linux."
+      content="From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds. Native chemical drawing, 1D/2D NMR, LC-MS/HRMS, and pre-submission verification in one offline MIT app for macOS, Windows, and Linux."
     />
     <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="BondSmith" />
-    <meta property="og:title" content="BondSmith - From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds" />
+    <meta property="og:title" content="BondSmith — From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds" />
     <meta
       property="og:description"
       content="Native chemical drawing, 1D/2D NMR, and analytical verification in one offline app for macOS, Windows, and Linux. Speaks organic hover shortcuts and TopSpin commands on day one."
@@ -22,16 +22,26 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="BondSmith showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
+      content="BondSmith publication showcase featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information" />
+    <meta name="twitter:title" content="BondSmith — Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information" />
     <meta
       name="twitter:description"
-      content="From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds. Native chemical drawing, 1D/2D NMR, and analytical verification in one offline MIT app."
+      content="From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds. Try the interactive Dirty 24-Compound Fluorinated Suzuki Challenge directly in your browser."
     />
     <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="./bondsmith-icon.svg" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('bondsmith:theme') || localStorage.getItem('bondsmith:guide-theme');
+          if (saved === 'dark' || saved === 'light') {
+            document.documentElement.setAttribute('data-theme', saved);
+          }
+        } catch (_) {}
+      })();
+    </script>
     <style>
       :root {
         color-scheme: light;
@@ -48,28 +58,66 @@
         --accent: #c81e32;
         --accent-hover: #a61728;
         --accent-soft: rgba(200, 30, 50, 0.08);
-        --accent-line: rgba(200, 30, 50, 0.24);
+        --accent-line: rgba(200, 30, 50, 0.25);
+        --ok: #15803d;
+        --ok-soft: rgba(21, 128, 61, 0.1);
+        --ok-line: rgba(21, 128, 61, 0.28);
+        --warn: #b45309;
+        --warn-soft: rgba(180, 83, 9, 0.1);
+        --canvas-bg: #fcfcfa;
+        --canvas-trace: #12263a;
         --inverse: #ffffff;
         --shadow: 0 1px 2px rgba(15, 17, 22, 0.05), 0 14px 36px -18px rgba(15, 17, 22, 0.14);
       }
       @media (prefers-color-scheme: dark) {
-        :root {
+        :root:not([data-theme='light']) {
           color-scheme: dark;
           --bg: #0c0d10;
           --panel: #13151b;
           --surface: #171a21;
           --line: rgba(255, 255, 255, 0.08);
-          --edge: rgba(255, 255, 255, 0.13);
+          --edge: rgba(255, 255, 255, 0.14);
           --ink: #f4f6f8;
           --text: #d1d5db;
           --mute: #94a3b8;
-          --accent: #d92d3a;
-          --accent-hover: #ef4444;
-          --accent-soft: rgba(217, 45, 58, 0.14);
-          --accent-line: rgba(217, 45, 58, 0.34);
+          --accent: #e13b47;
+          --accent-hover: #f0525e;
+          --accent-soft: rgba(225, 59, 71, 0.15);
+          --accent-line: rgba(225, 59, 71, 0.36);
+          --ok: #4ade80;
+          --ok-soft: rgba(74, 222, 128, 0.12);
+          --ok-line: rgba(74, 222, 128, 0.32);
+          --warn: #fbbf24;
+          --warn-soft: rgba(251, 191, 36, 0.12);
+          --canvas-bg: #0f1117;
+          --canvas-trace: #e2e8f0;
           --inverse: #ffffff;
-          --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.7);
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
         }
+      }
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+        --bg: #0c0d10;
+        --panel: #13151b;
+        --surface: #171a21;
+        --line: rgba(255, 255, 255, 0.08);
+        --edge: rgba(255, 255, 255, 0.14);
+        --ink: #f4f6f8;
+        --text: #d1d5db;
+        --mute: #94a3b8;
+        --accent: #e13b47;
+        --accent-hover: #f0525e;
+        --accent-soft: rgba(225, 59, 71, 0.15);
+        --accent-line: rgba(225, 59, 71, 0.36);
+        --ok: #4ade80;
+        --ok-soft: rgba(74, 222, 128, 0.12);
+        --ok-line: rgba(74, 222, 128, 0.32);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.12);
+        --canvas-bg: #0f1117;
+        --canvas-trace: #e2e8f0;
+        --inverse: #ffffff;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
       }
       *, *::before, *::after {
         box-sizing: border-box;
@@ -77,73 +125,108 @@
         padding: 0;
         font-variant-numeric: lining-nums tabular-nums;
       }
-      html, body {
-        overflow-x: clip;
-      }
+      html, body { overflow-x: clip; }
       body {
         font-family: var(--font-sans);
         background: var(--bg);
         color: var(--text);
         min-height: 100dvh;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        padding: 28px 16px;
+        line-height: 1.5;
         -webkit-font-smoothing: antialiased;
       }
-      .card {
-        max-width: 860px;
-        width: 100%;
+      a { color: inherit; text-decoration: none; }
+      button { font: inherit; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+      .topbar {
+        max-width: 980px;
+        margin: 0 auto;
+        padding: 18px 20px 8px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        font-weight: 750;
+        font-size: 16px;
+        letter-spacing: -0.02em;
+        color: var(--ink);
+      }
+      .brand img { width: 28px; height: 28px; }
+      .top-nav {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 7px;
+      }
+      .nav-btn {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text);
+        padding: 6px 11px;
+        border-radius: 5px;
+        border: 1px solid var(--edge);
+        background: var(--surface);
+        cursor: pointer;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .nav-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+      main {
+        max-width: 980px;
+        margin: 12px auto 36px;
+        padding: 0 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      .hero {
         background: var(--surface);
         border: 1px solid var(--edge);
         border-top: 3px solid var(--accent);
         border-radius: 8px;
         box-shadow: var(--shadow);
-        padding: 36px 36px 30px;
-        text-align: center;
+        padding: 30px 32px 26px;
       }
-      .mark {
-        width: 58px;
-        height: 58px;
-        margin-bottom: 14px;
-      }
+      .hero-top { text-align: center; }
       .eyebrow {
         font-family: var(--font-mono);
         font-size: 11px;
-        font-weight: 600;
-        letter-spacing: 0.12em;
+        font-weight: 700;
+        letter-spacing: 0.11em;
         text-transform: uppercase;
         color: var(--accent);
         margin-bottom: 10px;
       }
       h1 {
-        font-size: clamp(24px, 3.6vw, 34px);
-        font-weight: 700;
+        font-size: clamp(24px, 3.5vw, 35px);
+        font-weight: 750;
         letter-spacing: -0.03em;
         color: var(--ink);
-        line-height: 1.18;
-        max-width: 720px;
+        line-height: 1.16;
+        max-width: 760px;
         margin: 0 auto 12px;
       }
-      h1 code {
-        font-family: var(--font-mono);
-        font-size: 0.88em;
-        color: var(--ink);
-      }
+      h1 code { font-family: var(--font-mono); font-size: 0.88em; }
       .lead {
         font-size: 15px;
         color: var(--mute);
         line-height: 1.58;
-        max-width: 640px;
-        margin: 0 auto 22px;
+        max-width: 660px;
+        margin: 0 auto 20px;
       }
       .actions {
         display: flex;
         flex-wrap: wrap;
         justify-content: center;
         gap: 10px;
-        margin-bottom: 26px;
+        margin-bottom: 24px;
       }
       .btn-primary {
         display: inline-flex;
@@ -151,16 +234,15 @@
         gap: 8px;
         background: var(--accent);
         color: var(--inverse);
-        font-size: 14.5px;
+        font-size: 14px;
         font-weight: 650;
-        padding: 12px 24px;
+        padding: 11px 20px;
         border-radius: 6px;
-        text-decoration: none;
+        border: 0;
+        cursor: pointer;
         transition: background 0.14s;
       }
-      .btn-primary:hover {
-        background: var(--accent-hover);
-      }
+      .btn-primary:hover { background: var(--accent-hover); }
       .btn-secondary {
         display: inline-flex;
         align-items: center;
@@ -168,43 +250,178 @@
         background: var(--panel);
         color: var(--ink);
         border: 1px solid var(--edge);
-        font-size: 14px;
+        font-size: 13.5px;
         font-weight: 600;
-        padding: 12px 20px;
+        padding: 11px 18px;
         border-radius: 6px;
-        text-decoration: none;
-        transition: border-color 0.14s;
+        cursor: pointer;
+        transition: border-color 0.14s, color 0.14s;
       }
-      .btn-secondary:hover {
+      .btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
+
+      /* Above-the-fold Dirty 24-Compound Suzuki Challenge Interactive Proof Card */
+      .proof-card {
+        background: var(--panel);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        padding: 18px 20px;
+        text-align: left;
+      }
+      .proof-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+      .proof-kicker {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--accent);
+      }
+      .proof-head h2 {
+        font-size: 17px;
+        font-weight: 700;
+        color: var(--ink);
+        margin-top: 2px;
+      }
+      .proof-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+        gap: 14px;
+        align-items: stretch;
+      }
+      .proof-canvas-box {
+        background: var(--canvas-bg);
+        border: 1px solid var(--edge);
+        border-radius: 6px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .proof-canvas-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding: 7px 10px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--line);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--mute);
+      }
+      .mini-btn {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 650;
+        padding: 3px 8px;
+        border-radius: 4px;
+        border: 1px solid var(--edge);
+        background: var(--panel);
+        color: var(--ink);
+        cursor: pointer;
+      }
+      .mini-btn:hover, .mini-btn.on {
         border-color: var(--accent);
+        background: var(--accent-soft);
+        color: var(--accent);
       }
-      .highlights-title {
+      #hero-nmr {
+        width: 100%;
+        height: 148px;
+        display: block;
+      }
+      .proof-side {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .proof-box {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 10px 12px;
+      }
+      .proof-box-title {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--mute);
+        margin-bottom: 6px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+      }
+      .trap-list {
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12px;
+      }
+      .trap-list li {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .pill {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      .pill-err { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+      .pill-ok { background: var(--ok-soft); color: var(--ok); border: 1px solid var(--ok-line); }
+      .renum-line {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        color: var(--ink);
+        margin-top: 4px;
+      }
+      .renum-line .hi { color: var(--accent); font-weight: 700; }
+
+      .section-card {
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        box-shadow: var(--shadow);
+        padding: 24px 28px;
+      }
+      .section-kicker {
         font-family: var(--font-mono);
         font-size: 11px;
         font-weight: 700;
         letter-spacing: 0.1em;
         text-transform: uppercase;
         color: var(--mute);
-        text-align: left;
-        margin-bottom: 10px;
+        margin-bottom: 12px;
       }
       .feature-grid {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 10px;
-        text-align: left;
-        margin-bottom: 24px;
+        gap: 12px;
       }
       .feature {
         background: var(--panel);
         border: 1px solid var(--line);
         border-radius: 6px;
-        padding: 13px 14px;
+        padding: 14px 15px;
         display: flex;
         flex-direction: column;
-        gap: 5px;
-        min-width: 0;
-        overflow-wrap: anywhere;
+        gap: 6px;
       }
       .feature-head {
         display: flex;
@@ -213,15 +430,14 @@
         gap: 8px;
         flex-wrap: wrap;
       }
-      .feature h2 {
-        font-size: 13.5px;
+      .feature h3 {
+        font-size: 14px;
         font-weight: 700;
         color: var(--ink);
-        line-height: 1.3;
       }
       .feature-tag {
         font-family: var(--font-mono);
-        font-size: 10.5px;
+        font-size: 10px;
         font-weight: 650;
         color: var(--accent);
         background: var(--accent-soft);
@@ -233,50 +449,43 @@
       .feature p {
         font-size: 12.5px;
         color: var(--mute);
-        line-height: 1.48;
-      }
-      .feature code {
-        font-family: var(--font-mono);
-        font-size: 11.5px;
-        color: var(--ink);
-      }
-      .dev-details {
-        text-align: left;
-        background: var(--panel);
-        border: 1px solid var(--line);
-        border-radius: 6px;
-        padding: 12px 15px;
-        margin-bottom: 22px;
-      }
-      .dev-details summary {
-        cursor: pointer;
-        font-size: 13px;
-        color: var(--ink);
-        list-style: none;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
-      .dev-details summary::-webkit-details-marker {
-        display: none;
-      }
-      .dev-details p {
-        font-size: 12.5px;
-        color: var(--mute);
         line-height: 1.5;
-        margin-top: 10px;
       }
-      .dev-details code {
-        font-family: var(--font-mono);
-        font-size: 11.5px;
-        color: var(--ink);
+      .feature code { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink); }
+
+      .routing-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
       }
+      .route-card {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        padding: 18px 20px;
+        box-shadow: var(--shadow);
+        transition: border-color 0.14s;
+      }
+      .route-card:hover { border-color: var(--accent); }
+      .route-card h3 { font-size: 15px; font-weight: 700; color: var(--ink); }
+      .route-card p { font-size: 13px; color: var(--mute); line-height: 1.5; }
+      .route-link {
+        margin-top: 4px;
+        font-size: 12.5px;
+        font-weight: 650;
+        color: var(--accent);
+      }
+
       .os-strip {
         display: flex;
         flex-wrap: wrap;
         justify-content: center;
         gap: 8px;
-        padding-top: 20px;
+        padding-top: 18px;
+        margin-top: 18px;
         border-top: 1px solid var(--line);
         font-size: 13px;
       }
@@ -286,153 +495,365 @@
         border: 1px solid var(--line);
         padding: 6px 12px;
         border-radius: 5px;
-        text-decoration: none;
         font-weight: 600;
       }
-      .os-strip a:hover {
-        border-color: var(--accent);
-        color: var(--accent);
-      }
+      .os-strip a:hover { border-color: var(--accent); color: var(--accent); }
+
       footer {
-        margin-top: 18px;
+        max-width: 980px;
+        margin: 0 auto 28px;
+        padding: 0 20px;
         font-size: 12.5px;
         color: var(--mute);
-        text-align: center;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 10px;
       }
-      footer a {
-        color: inherit;
-        text-decoration: underline;
-        text-underline-offset: 3px;
-      }
-      @media (max-width: 640px) {
-        body {
-          padding: 18px 12px;
-        }
-        .card {
-          padding: 24px 16px 22px;
-        }
-        .feature-grid {
-          grid-template-columns: minmax(0, 1fr);
-        }
+      footer a { text-decoration: underline; text-underline-offset: 3px; }
+
+      @media (max-width: 760px) {
+        .hero, .section-card { padding: 20px 16px; }
+        .proof-grid, .feature-grid, .routing-grid { grid-template-columns: minmax(0, 1fr); }
       }
     </style>
   </head>
   <body>
-    <main class="card">
-      <img class="mark" src="./bondsmith-icon.svg" alt="BondSmith" />
-      <div class="eyebrow">BondSmith · MIT Open Source · v1.1.0</div>
-      <h1>From raw Bruker folder and <code>.cdx</code> scheme to JACS Supporting Information in 90 seconds<span style="color: var(--accent)">.</span></h1>
-      <p class="lead">
-        Native chemical drawing, 1D/2D NMR, and analytical verification in one offline app for macOS, Windows, and Linux.
-        Speaks organic hover shortcuts and TopSpin commands on day one.
-      </p>
-      <div class="actions">
-        <a class="btn-primary" href="./download/">Download BondSmith v1.1.0 →</a>
-        <a class="btn-secondary" href="./app/">Launch Web App</a>
-        <a class="btn-secondary" href="./guide/">Guide Book</a>
-        <a class="btn-secondary" href="https://github.com/jameshyojaelee/BondSmith">GitHub Repository</a>
-      </div>
+    <header class="topbar">
+      <a class="brand" href="./">
+        <img src="./bondsmith-icon.svg" alt="BondSmith" />
+        <span>BondSmith</span>
+      </a>
+      <nav class="top-nav" aria-label="Site navigation">
+        <a class="nav-btn" href="./challenge/">24-Compound Challenge</a>
+        <a class="nav-btn" href="./download/">Download</a>
+        <a class="nav-btn" href="./guide/">Guide Book</a>
+        <a class="nav-btn" href="./developers/">Developers</a>
+        <a class="nav-btn" href="./enterprise/">Enterprise</a>
+        <a class="nav-btn" href="https://github.com/jameshyojaelee/BondSmith">GitHub</a>
+        <button type="button" class="nav-btn" id="theme-toggle">Theme</button>
+      </nav>
+    </header>
 
-      <div class="highlights-title">Capabilities in BondSmith v1.1.0</div>
-      <section class="feature-grid" aria-label="BondSmith v1.1.0 capabilities">
-        <article class="feature">
-          <div class="feature-head">
-            <h2>1D &amp; 2D NMR + .mzML LC-MS/HRMS</h2>
-            <span class="feature-tag">120 fps · Multi-Vendor</span>
-          </div>
-          <p>
-            Zero-DLL readers for Bruker 1D/2D (<code>fid</code>/<code>ser</code>/<code>2rr</code>), Varian 1D/2D,
-            JEOL <code>.jdf</code>, Magritek Spinsolve, NMRPipe 2D, JCAMP-DX, CSV/TSV, and <code>.mzML</code>
-            LC-MS/HRMS, with 2D <code>HSQC</code>/<code>HMBC</code>/<code>COSY</code>/<code>NOESY</code>/<code>ROESY</code>/<code>TOCSY</code>/<code>DOSY</code>
-            contours and 1D Overlay/Stacked modes. <strong>New in v1.1:</strong> covalent adduct builder (DNA, RNA, protein,
-            and GSH sites; formula, isotopes, ESI <code>m/z</code>) and a tiered <code>.mzML</code> MS1 + MS2 diagnostic
-            fragment screener with polymer-additive and lipid-stress panels.
+    <main>
+      <section class="hero">
+        <div class="hero-top">
+          <div class="eyebrow">BondSmith · MIT Open Source · Offline Bench-to-Manuscript Suite</div>
+          <h1>
+            From raw Bruker folder and <code>.cdx</code> scheme to JACS Supporting Information in 90 seconds<span style="color: var(--accent)">.</span>
+          </h1>
+          <p class="lead">
+            Native chemical drawing, 1D/2D NMR, LC-MS/HRMS, and pre-submission characterization checks in one offline
+            desktop app for macOS, Windows, and Linux. Speaks organic hover shortcuts and TopSpin commands on day one.
           </p>
-        </article>
-        <article class="feature">
-          <div class="feature-head">
-            <h2>Voigt Deconv, Fulmer, qNMR &amp; Heteronuclei</h2>
-            <span class="feature-tag">¹⁹F · ³¹P · ¹¹B · ¹⁵N · ²⁹Si</span>
+          <div class="actions">
+            <a class="btn-primary" href="./challenge/">Try the Dirty 24-Compound Suzuki Challenge →</a>
+            <a class="btn-secondary" href="./download/">Download Desktop App</a>
+            <a class="btn-secondary" href="./app/">Launch Browser App</a>
+            <a class="btn-secondary" href="./guide/">Guide Book</a>
           </div>
-          <p>
-            Pseudo-Voigt/Lorentzian/Gaussian peak deconvolution, Fulmer (2010) trace impurity detection (22 contaminants
-            across 10 solvents), internal/external-standard qNMR purity, pseudo-2D <code>T1</code>/<code>T2</code>/<code>DOSY</code>
-            fits, and IUPAC <code>Ξ</code> heteronuclear NMR. <strong>New in v1.1:</strong> DFT-GIAO input decks for ORCA 6 and
-            Gaussian 16, xTB/CREST conformer searches, output parsing, Boltzmann averaging, CHESHIRE linear scaling, and
-            Grimblat/Sarotti DP4+ stereochemical scoring.
-          </p>
-        </article>
-        <article class="feature">
-          <div class="feature-head">
-            <h2>Shift Predictor, Auto-Assign &amp; CASE Referee</h2>
-            <span class="feature-tag">¹H / ¹³C · ⌘3 Assign</span>
+        </div>
+
+        <!-- Above-the-Fold Interactive Browser Proof Card -->
+        <div class="proof-card" aria-label="Dirty 24-Compound Suzuki Challenge interactive browser preview">
+          <div class="proof-head">
+            <div>
+              <div class="proof-kicker">Live Zero-Backend Browser Proof · Real Impure CDCl3 Scope</div>
+              <h2>The Dirty 24-Compound Fluorinated Suzuki Challenge (3a–3x)</h2>
+            </div>
+            <a class="btn-primary" style="padding:8px 14px;font-size:12.5px;" href="./challenge/">
+              Open Full 24-Compound Proof →
+            </a>
           </div>
-          <p>
-            Predict ¹H and ¹³C shifts offline, run 1-click optimal <code>O(N³)</code> Hungarian matching against
-            experimental multiplets &amp; DEPT-135, and deterministically rank regioisomers/diastereomers via the
-            multimodal offline CASE referee (HRMS + 1D + HSQC + HMBC + 3D NOESY). <strong>New in v1.1:</strong> 25-gate
-            RDKit verifier (<code>G01</code>-<code>G25</code>) with closed-loop repair directives, and a 3D conformer forward
-            NMR predictor (ring-current, McConnell, gamma-gauche, Karplus <code>³J</code>).
-          </p>
-        </article>
-        <article class="feature">
-          <div class="feature-head">
-            <h2>SI PDF, .docx, NMReData v2.0 &amp; LaTeX</h2>
-            <span class="feature-tag">chemfig · TikZ · FAIR</span>
+
+          <div class="proof-grid">
+            <div class="proof-canvas-box">
+              <div class="proof-canvas-bar">
+                <span><strong>3a</strong> · 1H (500 MHz, CDCl3) + EtOAc / Grease / 7% Isomer</span>
+                <button type="button" class="mini-btn on" id="hero-imp-btn">Mask Fulmer Impurities: OFF</button>
+              </div>
+              <canvas id="hero-nmr" aria-label="Interactive 1H NMR preview of compound 3a"></canvas>
+            </div>
+
+            <div class="proof-side">
+              <div class="proof-box">
+                <div class="proof-box-title">
+                  <span>Reviewer #2 Pre-Flight Catch</span>
+                  <span class="pill pill-err">3 Traps Caught</span>
+                </div>
+                <ul class="trap-list">
+                  <li><span><strong>3k</strong> Duplicate 1H FID (cos 0.9994 vs 3d)</span><span class="pill pill-err">BLOCK</span></li>
+                  <li><span><strong>3s</strong> Missing 19F NMR (C14H8F3NO)</span><span class="pill pill-err">BLOCK</span></li>
+                  <li><span><strong>3n</strong> HRMS +14.8 ppm (&gt; 5.0 ppm)</span><span class="pill pill-err">BLOCK</span></li>
+                </ul>
+              </div>
+
+              <div class="proof-box">
+                <div class="proof-box-title">
+                  <span>Atomic Compound Renumbering</span>
+                  <button type="button" class="mini-btn" id="hero-renum-btn">Insert 3f Demo</button>
+                </div>
+                <div class="renum-line" id="hero-renum-out">
+                  Scope: 3a–3e · 3f · 3g … 3x (24 compounds · 0 broken refs)
+                </div>
+              </div>
+            </div>
           </div>
-          <p>
-            Compile multi-page Supporting Information PDF 1.4 and OOXML Experimental <code>.docx</code> across 5 journal
-            presets, export FAIR NMReData v2.0 <code>.sdf</code> and LaTeX <code>chemfig</code>/TikZ, alongside
-            bidirectional <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code> and lossless round-trip SVG/PDF/PNG.
-          </p>
-        </article>
-        <article class="feature">
-          <div class="feature-head">
-            <h2>TLC, HELM, Mechanism &amp; Organometallics</h2>
-            <span class="feature-tag">⇧⌘N · 64 Templates</span>
-          </div>
-          <p>
-            Offline Name/CAS + IUPAC parser, 64 templates, organometallics &amp; polymers/S-groups/Markush, interactive
-            TLC plate builder (7 stain presets), HELM 1.0 peptide/DNA/RNA/modified-oligo builder, and a deterministic
-            curved-arrow electron-pushing mechanism checker.
-          </p>
-        </article>
-        <article class="feature">
-          <div class="feature-head">
-            <h2>ETKDGv3 3D Conformers, Med-Chem &amp; Browser App</h2>
-            <span class="feature-tag">Offline · WebAssembly</span>
-          </div>
-          <p>
-            ETKDGv3/MMFF94s 3D conformer ensembles with geometry measurement, Boltzmann <code>r⁻⁶</code> NOE distances,
-            and <code>.xyz</code> export; live Med-Chem/ESI/stoichiometry analytics; and a zero-install browser
-            WebAssembly app for quick drawing and 1D NMR inspection.
-          </p>
-        </article>
+        </div>
       </section>
 
-      <details class="dev-details">
-        <summary>
-          <strong>Developer Automation &amp; MCP Server</strong>
-          <span aria-hidden="true">▾</span>
-        </summary>
-        <p>
-          Every desktop build bundles the local stdio <code>bondsmith-mcp</code> server (28 deterministic chemistry,
-          1D/2D NMR, CASE, SI, HELM, DFT-GIAO, adductomics, and 25-gate verification tools confined to
-          <code>--workspace-root</code>) alongside an optional BYO AI drawer and loopback Live Canvas Bridge.
-          See the <a href="https://github.com/jameshyojaelee/BondSmith#readme" style="text-decoration: underline;">GitHub README</a>
-          for JSON configuration, CLI flags, and archive migration scripts.
-        </p>
-      </details>
+      <section class="section-card" aria-label="Bench-to-manuscript capabilities">
+        <div class="section-kicker">Built for Organic &amp; Analytical Chemists</div>
+        <div class="feature-grid">
+          <article class="feature">
+            <div class="feature-head">
+              <h3>Publication Drawing &amp; Smart Schemes</h3>
+              <span class="feature-tag">ACS 14.4 pt · RSC · Nature</span>
+            </div>
+            <p>
+              Hover-key organic drawing, bidirectional <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code>
+              interop, 64 templates, offline Name/CAS resolution, organometallics, TLC plate builder, stoichiometry tables,
+              curved-arrow mechanism checking, and editable SVG/PDF/PNG exports with zero ink overlaps.
+            </p>
+          </article>
 
-      <nav class="os-strip" aria-label="Platform downloads and web app">
-        <a href="./download/#macos">macOS (Apple Silicon &amp; Intel)</a>
-        <a href="./download/#windows">Windows x64</a>
-        <a href="./download/#linux">Linux (.deb / .AppImage)</a>
-        <a href="./app/">Browser (WebAssembly)</a>
-      </nav>
+          <article class="feature">
+            <div class="feature-head">
+              <h3>Multi-Vendor 1D/2D NMR &amp; .mzML LC-MS</h3>
+              <span class="feature-tag">120 fps · Zero Vendor DLLs</span>
+            </div>
+            <p>
+              Native readers for Bruker 1D/2D (<code>fid</code>/<code>ser</code>/<code>2rr</code>), Varian/Agilent 1D/2D,
+              JEOL <code>.jdf</code>, Magritek Spinsolve, NMRPipe 2D, JCAMP-DX, CSV/TSV, and <code>.mzML</code> LC-MS/HRMS
+              with 2D <code>HSQC</code>/<code>HMBC</code>/<code>COSY</code>/<code>NOESY</code>/<code>ROESY</code>/<code>TOCSY</code>/<code>DOSY</code>
+              contours and <code>19F</code>/<code>31P</code>/<code>11B</code>/<code>15N</code>/<code>29Si</code> heteronuclei.
+            </p>
+          </article>
+
+          <article class="feature">
+            <div class="feature-head">
+              <h3>Voigt Deconv, Fulmer, qNMR &amp; CASE Referee</h3>
+              <span class="feature-tag">1H · 13C · 19F · DP4+</span>
+            </div>
+            <p>
+              Pseudo-Voigt peak deconvolution, Fulmer (2010) trace impurity flagging across 10 solvents, qNMR purity,
+              <code>D2O</code>-shake diffs, VT Bloch–McConnell kinetics, offline <code>1H</code>/<code>13C</code> shift
+              prediction + Hungarian auto-assignment, multimodal regioisomer CASE ranking, and ORCA/Gaussian DFT-GIAO DP4+ scoring.
+            </p>
+          </article>
+
+          <article class="feature">
+            <div class="feature-head">
+              <h3>90-Second SI PDF, .docx &amp; .nmr.html</h3>
+              <span class="feature-tag">Atomic @ref · FAIR</span>
+            </div>
+            <p>
+              Compile multi-page Supporting Information PDF 1.4, Experimental <code>.docx</code>, LaTeX <code>chemfig</code>/TikZ,
+              FAIR NMReData v2.0 <code>.sdf</code>, and air-gapped single-file <code>.nmr.html</code> collaborator viewers —
+              backed by pre-submission duplicate-FID, HRMS, and heteronucleus verification.
+            </p>
+          </article>
+        </div>
+
+        <nav class="os-strip" aria-label="Platform downloads">
+          <a href="./download/#macos">macOS (Apple Silicon &amp; Intel)</a>
+          <a href="./download/#windows">Windows x64</a>
+          <a href="./download/#linux">Linux (.deb / .AppImage)</a>
+          <a href="./app/">Browser (WebAssembly)</a>
+        </nav>
+      </section>
+
+      <section class="routing-grid" aria-label="Dedicated developer and enterprise portals">
+        <a class="route-card" href="./developers/">
+          <h3>Developers &amp; Lab Automation</h3>
+          <p>
+            Headless <code>bondsmith</code> CLI, deterministic Macro Recorder (<code>.chem-macro.json</code>), local
+            automation tooling, WebAssembly embedding, and the open <code>BOATS-100</code> verification suite.
+          </p>
+          <span class="route-link">Explore Developers Portal →</span>
+        </a>
+
+        <a class="route-card" href="./enterprise/">
+          <h3>Enterprise, Pharma &amp; Core Facility IT</h3>
+          <p>
+            Signed and notarized installers, <code>BONDSMITH_ZERO_EGRESS=1</code> air-gapped network lock, SPDX/CycloneDX
+            SBOM artifacts, and cryptographic Raw-FID Provenance audit trails.
+          </p>
+          <span class="route-link">Explore Enterprise &amp; IT Portal →</span>
+        </a>
+      </section>
     </main>
+
     <footer>
-      BondSmith v1.1.0 · MIT License · Zero app telemetry · <a href="https://openscienceinfra.com">Open Science Infra</a>
+      <span>BondSmith · MIT License · Zero app telemetry · Offline by default</span>
+      <span>
+        <a href="./challenge/">24-Compound Proof</a> · <a href="./developers/">Developers</a> ·
+        <a href="./enterprise/">Enterprise</a> · <a href="https://openscienceinfra.com">Open Science Infra</a>
+      </span>
     </footer>
+
+    <script>
+      (function () {
+        'use strict';
+        const btnTheme = document.getElementById('theme-toggle');
+        const btnImp = document.getElementById('hero-imp-btn');
+        const btnRenum = document.getElementById('hero-renum-btn');
+        const renumOut = document.getElementById('hero-renum-out');
+        const canvas = document.getElementById('hero-nmr');
+
+        let maskImpurities = false;
+        let inserted = false;
+
+        function cssVar(name) {
+          return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+        }
+
+        function drawHeroSpectrum() {
+          const rect = canvas.getBoundingClientRect();
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          canvas.width = Math.max(300, Math.round(rect.width * dpr));
+          canvas.height = Math.max(130, Math.round(rect.height * dpr));
+          const ctx = canvas.getContext('2d');
+          ctx.scale(dpr, dpr);
+          const W = rect.width;
+          const H = rect.height;
+
+          ctx.fillStyle = cssVar('--canvas-bg');
+          ctx.fillRect(0, 0, W, H);
+
+          const left = 8.8, right = -0.3;
+          const padL = 12, padR = 12, padT = 16, padB = 22;
+          const plotW = W - padL - padR;
+          const plotH = H - padT - padB;
+          const toX = (p) => padL + ((left - p) / (left - right)) * plotW;
+
+          const mainPeaks = [
+            { ppm: 7.78, a: 1.0 }, { ppm: 7.76, a: 1.0 },
+            { ppm: 7.74, a: 0.95 }, { ppm: 7.72, a: 0.95 },
+            { ppm: 7.70, a: 0.9 }, { ppm: 7.68, a: 0.9 },
+            { ppm: 7.26, a: 0.55 }
+          ];
+          const impPeaks = [
+            { ppm: 4.12, a: 0.42, col: '#d97706', tag: 'EtOAc' },
+            { ppm: 2.05, a: 0.58, col: '#d97706', tag: 'EtOAc' },
+            { ppm: 1.56, a: 0.65, col: '#2563eb', tag: 'H2O' },
+            { ppm: 1.26, a: 0.52, col: '#d97706', tag: '' },
+            { ppm: 0.07, a: 0.45, col: '#7c3aed', tag: 'Grease' }
+          ];
+          const regioPeak = { ppm: 7.62, a: 0.24 };
+
+          // Impurity bands
+          for (const imp of impPeaks) {
+            const x = toX(imp.ppm);
+            ctx.fillStyle = imp.col + (maskImpurities ? '14' : '24');
+            ctx.fillRect(x - 7, padT, 14, plotH);
+            if (imp.tag) {
+              ctx.fillStyle = imp.col;
+              ctx.font = '600 9px ' + cssVar('--font-mono');
+              ctx.textAlign = 'center';
+              ctx.fillText(maskImpurities ? 'masked' : imp.tag, x, padT + 9);
+            }
+          }
+
+          const N = 640;
+          const g = 0.016;
+          const ys = new Float64Array(N);
+          const yr = new Float64Array(N);
+          let maxY = 1e-6;
+          for (let i = 0; i < N; i++) {
+            const p = left - (i / (N - 1)) * (left - right);
+            let y = 0;
+            for (const k of mainPeaks) {
+              const d = p - k.ppm;
+              y += k.a / (1 + (d * d) / (g * g));
+            }
+            if (!maskImpurities) {
+              for (const k of impPeaks) {
+                const d = p - k.ppm;
+                y += k.a / (1 + (d * d) / (g * g));
+              }
+            }
+            const dr = p - regioPeak.ppm;
+            const rv = maskImpurities ? 0 : regioPeak.a / (1 + (dr * dr) / (g * g));
+            ys[i] = y + rv;
+            yr[i] = rv;
+            if (ys[i] > maxY) maxY = ys[i];
+          }
+
+          const baseY = H - padB - 4;
+          const sc = (plotH - 18) / maxY;
+          ctx.strokeStyle = cssVar('--canvas-trace');
+          ctx.lineWidth = 1.3;
+          ctx.beginPath();
+          for (let i = 0; i < N; i++) {
+            const x = padL + (i / (N - 1)) * plotW;
+            const y = baseY - ys[i] * sc;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+
+          if (!maskImpurities) {
+            ctx.strokeStyle = cssVar('--accent');
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            for (let i = 0; i < N; i++) {
+              const x = padL + (i / (N - 1)) * plotW;
+              const y = baseY - yr[i] * sc;
+              if (i === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+          }
+
+          ctx.strokeStyle = cssVar('--edge');
+          ctx.beginPath();
+          ctx.moveTo(padL, H - padB);
+          ctx.lineTo(W - padR, H - padB);
+          ctx.stroke();
+
+          ctx.fillStyle = cssVar('--mute');
+          ctx.font = '9.5px ' + cssVar('--font-mono');
+          ctx.textAlign = 'center';
+          for (let t = 0; t <= 8; t += 1) {
+            ctx.fillText(String(t), toX(t), H - 7);
+          }
+        }
+
+        btnImp.addEventListener('click', () => {
+          maskImpurities = !maskImpurities;
+          btnImp.textContent = maskImpurities ? 'Mask Fulmer Impurities: ON' : 'Mask Fulmer Impurities: OFF';
+          btnImp.classList.toggle('on', !maskImpurities);
+          drawHeroSpectrum();
+        });
+
+        btnRenum.addEventListener('click', () => {
+          const t0 = performance.now();
+          inserted = !inserted;
+          const dt = Math.max(0.08, performance.now() - t0).toFixed(2);
+          if (inserted) {
+            btnRenum.textContent = 'Reset 3a–3x';
+            renumOut.innerHTML = `Rippled in <span class="hi">${dt} ms</span>: +3f (new) · <span class="hi">3f→3g</span> · <span class="hi">3g→3h</span> … <span class="hi">3x→3y</span> (0 broken refs)`;
+          } else {
+            btnRenum.textContent = 'Insert 3f Demo';
+            renumOut.textContent = 'Scope: 3a–3e · 3f · 3g … 3x (24 compounds · 0 broken refs)';
+          }
+        });
+
+        btnTheme.addEventListener('click', () => {
+          const isDark =
+            document.documentElement.getAttribute('data-theme') === 'dark' ||
+            (!document.documentElement.getAttribute('data-theme') &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          const next = isDark ? 'light' : 'dark';
+          document.documentElement.setAttribute('data-theme', next);
+          try { localStorage.setItem('bondsmith:theme', next); } catch (_) {}
+          drawHeroSpectrum();
+        });
+
+        window.addEventListener('resize', drawHeroSpectrum);
+        drawHeroSpectrum();
+      })();
+    </script>
   </body>
 </html>

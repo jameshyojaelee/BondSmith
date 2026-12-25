@@ -4,6 +4,7 @@
 &[
     // Runtime
     "get_runtime_status",
+    "get_runtime_capabilities",
     // Draw CAD
     "draw_get_scene_binary",
     "draw_get_scene_json",
@@ -18,8 +19,13 @@
     "draw_refresh_properties",
     "draw_validate_structure",
     "draw_apply_lint_fix",
+    "draw_flip_chair",
+    "draw_auto_abbreviate",
+    "draw_diff_reaction_step",
     // Schemes
     "scheme_align",
+    "scheme_group",
+    "scheme_ungroup",
     "scheme_copy_selection",
     "scheme_insert_template",
     "scheme_list_templates",
@@ -38,12 +44,15 @@
     "study_open_path",
     "study_export_bytes",
     "study_open_lab_example",
+    "study_run_pre_submission_audit",
+    "study_renumber_compounds_atomic",
+    "study_set_characterization",
     "compound_new",
     "compound_select",
     "compound_rename",
     "compound_duplicate",
     "compound_delete",
-    // 1D NMR
+    // 1D NMR & Spectroscopy CLI
     "list_dev_bmrb_fixtures",
     "open_bruker_1d",
     "spectra_import_path",
@@ -58,16 +67,29 @@
     "spectra_calibrate_integral",
     "spectra_draft_experimental",
     "spectra_export_figure",
+    "spectra_set_view_state",
+    "nmr_exec_cli",
     // Structure <-> NMR assignment
     "assign_list_links",
     "assign_create_link",
     "assign_delete_link",
     "nmr_predict_shifts",
     "nmr_auto_assign",
-    // v0.5 pure-compute NMR analysis
+    // v0.5–v1.2 pure-compute NMR, 2D NMR2, qNMR, pseudo-2D, .mzML
     "nmr_detect_impurities",
     "nmr_deconvolve_region",
-    // Naming, templates, med-chem, MS, stoichiometry, 3D
+    "nmr_load_2d_spectrum",
+    "nmr_process_2d_spectrum",
+    "nmr_render_2d_frame_nmr2",
+    "nmr_pick_2d_peaks",
+    "nmr_auto_assign_2d",
+    "nmr_export_2d_figure",
+    "nmr_compute_qnmr",
+    "nmr_fit_pseudo2d",
+    "ms_load_mzml",
+    "ms_extract_eic",
+    "ms_match_hrms_envelope",
+    // Naming, templates, med-chem, MS, stoichiometry, 3D, TLC, mechanism
     "chem_search_names",
     "chem_resolve_name",
     "chem_structure_to_name",
@@ -78,10 +100,16 @@
     "chem_compute_stoichiometry",
     "chem_generate_conformer_3d",
     "chem_copy_format_text",
-    // v0.5 pure-compute publishing & biopolymers
+    "chem_measure_3d_geometry",
+    "chem_check_mechanism_step",
+    "chem_render_tlc_svg",
+    // v0.5–v1.2 pure-compute publishing, Track-Changes DOCX, Overleaf .sty, SI PDF & biopolymers
     "chem_export_chemfig",
     "chem_export_nmredata",
     "chem_export_si_docx",
+    "chem_compile_si_pdf",
+    "chem_patch_docx_in_place",
+    "chem_export_overleaf_compounds_sty",
     "chem_build_helm_biopolymer",
     // BYO-key AI (direct HTTPS / local server)
     "ai_detect_providers",

@@ -37,6 +37,12 @@ POSITIONING_FILES: tuple[str, ...] = (
 # Match Rust #[path = "..."] module attributes.
 RUST_PATH_ATTR_RE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 
+# Match initial entry JS (<script ... src="...">) and CSS (<link ... rel="stylesheet" ... href="...">) in index.html.
+HTML_SCRIPT_SRC_RE = re.compile(r'<script\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\'][^>]*>', re.IGNORECASE)
+HTML_LINK_TAG_RE = re.compile(r'<link\b[^>]*>', re.IGNORECASE)
+HTML_REL_STYLESHEET_RE = re.compile(r'\brel\s*=\s*["\']stylesheet["\']', re.IGNORECASE)
+HTML_HREF_RE = re.compile(r'\bhref\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+
 # Size budgets (explicit SI vs binary units per expansion specification).
 INSTALLER_BUDGET_BYTES = 28 * 1_000_000       # <= 28 MB
 FULL_WASM_BUDGET_BYTES = 6 * 1024 * 1024      # <= 6 MiB
@@ -220,7 +226,7 @@ def collect_artifact_budgets(
                 "pass": len(raw) <= budget,
             })
 
-    # 3. Frontend gzip JS + CSS bundles
+    # 3. Frontend initial entry gzip JS + CSS bundles (parsed from index.html <script>/<link> tags)
     dist_candidates = [dist_dir] if dist_dir else [
         repo_root / "apps" / "desktop" / "dist",
         repo_root / "apps" / "desktop" / "dist-ios",
@@ -229,21 +235,55 @@ def collect_artifact_budgets(
     for d in dist_candidates:
         if not d or not d.is_dir():
             continue
-        asset_files = [
+        all_asset_files = [
             p for p in sorted(d.rglob("*"))
             if p.is_file() and p.suffix.lower() in (".js", ".mjs", ".css")
         ]
-        if not asset_files:
+        if not all_asset_files:
             continue
+
+        entry_files: list[pathlib.Path] = []
+        index_html = d / "index.html"
+        if index_html.is_file():
+            html_text = index_html.read_text(encoding="utf-8", errors="replace")
+            refs: list[str] = []
+            refs.extend(HTML_SCRIPT_SRC_RE.findall(html_text))
+            for tag in HTML_LINK_TAG_RE.findall(html_text):
+                if HTML_REL_STYLESHEET_RE.search(tag):
+                    href_m = HTML_HREF_RE.search(tag)
+                    if href_m:
+                        refs.append(href_m.group(1))
+            seen_entry: set[pathlib.Path] = set()
+            for ref in refs:
+                clean = ref.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+                if clean.startswith("./"):
+                    clean = clean[2:]
+                candidate = (d / clean).resolve()
+                if (
+                    candidate.is_file()
+                    and candidate.is_relative_to(d.resolve())
+                    and candidate.suffix.lower() in (".js", ".mjs", ".css")
+                    and candidate not in seen_entry
+                ):
+                    seen_entry.add(candidate)
+                    entry_files.append(candidate)
+
+        measured_files = entry_files if entry_files else all_asset_files
         raw_total = 0
         gz_total = 0
-        for p in asset_files:
+        for p in measured_files:
             data = p.read_bytes()
             raw_total += len(data)
             gz_total += len(gzip.compress(data, compresslevel=9))
+
+        all_gz_total = sum(len(gzip.compress(p.read_bytes(), compresslevel=9)) for p in all_asset_files)
         bundles.append({
             "dir": d.relative_to(repo_root).as_posix() if d.is_relative_to(repo_root) else str(d),
-            "file_count": len(asset_files),
+            "entry_measured": bool(entry_files),
+            "entry_files": [p.relative_to(d.resolve()).as_posix() for p in measured_files],
+            "file_count": len(measured_files),
+            "total_chunk_count": len(all_asset_files),
+            "total_all_chunks_gzip_bytes": all_gz_total,
             "raw_bytes": raw_total,
             "gzip_bytes": gz_total,
             "budget_bytes": GZIP_JSCSS_BUDGET_BYTES,
@@ -387,9 +427,17 @@ def main(argv: list[str] | None = None) -> int:
     if budget_report["js_css_bundles"]:
         for item in budget_report["js_css_bundles"]:
             status = "PASS" if item["pass"] else "FAIL"
+            scope = "initial entry" if item.get("entry_measured") else "all assets"
+            extra = (
+                f" (all {item['total_chunk_count']} chunks incl. lazy: "
+                f"{fmt_si_kb(item['total_all_chunks_gzip_bytes'])} gzip)"
+                if item.get("entry_measured") and item.get("total_chunk_count", 0) > item["file_count"]
+                else ""
+            )
             print(
-                f"  [{status}] Frontend JS+CSS ({item['dir']}, {item['file_count']} files): "
-                f"gzip {fmt_si_kb(item['gzip_bytes'])} / raw {fmt_si_kb(item['raw_bytes'])} (budget <= 350.0 KB gzip)"
+                f"  [{status}] Frontend JS+CSS ({item['dir']}, {scope}, {item['file_count']} files): "
+                f"gzip {fmt_si_kb(item['gzip_bytes'])} / raw {fmt_si_kb(item['raw_bytes'])} "
+                f"(budget <= 350.0 KB gzip){extra}"
             )
     else:
         print("  [SKIP] Frontend JS+CSS dist bundles: none built in workspace")

@@ -12,13 +12,38 @@ use serde_json::Value;
 use tauri::State;
 use tauri::ipc::{InvokeResponseBody, Response};
 
+use crate::RuntimeCapabilities;
 use crate::backend::{
     ActionReceipt, AssignmentLinkDto, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
     EditPreviewDto, EditReceipt, EngineCore, MultipletDto, PreparedBrukerImport,
     SpectraFrameRequest, SpectraLoadedDto, StudyStateDto, UpdateRecipeRequest,
     prepare_bruker_import_confined,
 };
-use crate::draw_ops::DrawOp;
+use crate::draw_ops::{self, DrawOp, ReactionDiffReport};
+use crate::v05_dto::{
+    AutoAssign2DRequestDto, CompileSiPdfRequestDto, CompileSiPdfResultDto,
+    Export2DFigureRequestDto, Export2DFigureResultDto, ExtractEicRequestDto, ExtractEicResultDto,
+    Geometry3DMeasurementDto, HrmsMatchReportDto, JointAssignmentReportDto, MatchHrmsRequestDto,
+    Measure3DGeometryRequestDto, MechanismCheckRequestDto, MechanismStepResultDto, MzmlSummaryDto,
+    Nmr2FrameResponseDto, Pick2DPeaksRequestDto, Pick2DPeaksResultDto, Process2DSpectrumRequestDto,
+    Pseudo2DRequestDto, Pseudo2DResultDto, QnmrRequestDto, Render2DFrameRequestDto,
+    RenderTlcSvgResultDto, Spectrum2DSummaryDto, TlcPlateInputDto,
+};
+use crate::v05_engine::{
+    HrmsCanvasFallback, StudyExportSnapshot, chem_check_mechanism_step_impl,
+    chem_compile_si_pdf_impl, chem_measure_3d_geometry_impl, chem_render_tlc_svg_impl,
+    ms_extract_eic_impl, ms_load_mzml_impl, ms_match_hrms_envelope_impl, nmr_auto_assign_2d_impl,
+    nmr_compute_qnmr_impl, nmr_export_2d_figure_impl, nmr_fit_pseudo2d_impl,
+    nmr_load_2d_spectrum_impl, nmr_pick_2d_peaks_impl, nmr_process_2d_spectrum_impl,
+    nmr_render_2d_frame_nmr2_impl,
+};
+use crate::v12_ops::{
+    CompoundRenumberUpdateDto, ExportOverleafStyRequestDto, ExportOverleafStyResultDto,
+    PatchDocxInPlaceRequestDto, PatchDocxInPlaceResultDto, PreSubmissionAuditReportDto,
+    PreSubmissionAuditRequestDto, SpectroscopyCliContextDto, SpectroscopyCliResultDto,
+    exec_spectroscopy_cli, export_overleaf_compounds_sty_impl, patch_docx_in_place_impl,
+    renumber_compounds_atomic_impl, run_pre_submission_audit_impl,
+};
 use crate::ipc_wire::{
     NMR1_FLAG_AUTO_PHASED, NMR1_FLAG_BASELINE_APPLIED, NMR1_FLAG_SOLVENT_REFERENCED, Nmr1Envelope,
 };
@@ -69,6 +94,7 @@ pub struct RuntimeStatus {
     pub promotion_status: &'static str,
     pub low_power_mode: bool,
     pub rdkit_ready: bool,
+    pub capabilities: RuntimeCapabilities,
     pub linux_guard: GraphicsStatus,
 }
 
@@ -87,12 +113,14 @@ pub fn get_runtime_status() -> RuntimeStatus {
     static WARM_UP: Once = Once::new();
     WARM_UP.call_once(|| drop(chem_rdkit_bridge::init_in_background()));
 
+    let rdkit_ready = chem_rdkit_bridge::is_loaded();
     RuntimeStatus {
         app_name: "BondSmith",
         version: env!("CARGO_PKG_VERSION"),
         promotion_status: "non_mac_os",
         low_power_mode: false,
-        rdkit_ready: chem_rdkit_bridge::is_loaded(),
+        rdkit_ready,
+        capabilities: RuntimeCapabilities::detect(rdkit_ready),
         linux_guard: GraphicsStatus {
             platform: std::env::consts::OS,
             effective_mode: "auto",
@@ -102,16 +130,27 @@ pub fn get_runtime_status() -> RuntimeStatus {
     }
 }
 
+/// Explicit runtime capabilities (`rdkit`, `nmr2d`, `mzml`, `native_fs`, `ai`,
+/// `zero_egress_policy` honoring `BONDSMITH_ZERO_EGRESS=1`).
+#[tauri::command]
+pub fn get_runtime_capabilities() -> RuntimeCapabilities {
+    RuntimeCapabilities::detect(chem_rdkit_bridge::is_loaded())
+}
+
 // =============================================================================
 // Draw CAD
 // =============================================================================
 
 /// `BSDS` display scene as raw bytes (an `ArrayBuffer` in the webview, no JSON).
+/// Reads lock-free from `ViewportSnapshots` when cached so 120 Hz draws never stall on I/O.
 #[tauri::command]
 pub fn draw_get_scene_binary(
     style_id: Option<String>,
     state: BondSmith<'_>,
 ) -> Result<Response, String> {
+    if let Some(cached) = state.snapshots.read_bsds(style_id.as_deref()) {
+        return Ok(Response::new(InvokeResponseBody::Raw((*cached).clone())));
+    }
     let bytes = state.with_engine(|e| e.encode_active_scene_bsds(style_id.as_deref()))?;
     Ok(Response::new(InvokeResponseBody::Raw(bytes)))
 }
@@ -852,11 +891,15 @@ pub fn spectra_auto_phase(state: BondSmith<'_>) -> Result<AutoPhaseDto, String> 
 }
 
 /// `NMR1` viewport / phase-drag frame as raw bytes, called once per display frame while dragging.
+/// Reads lock-free from `ViewportSnapshots` when populated so 120 Hz drags never stall on mutexes.
 #[tauri::command]
 pub fn drag_phase_frame(
     req: SpectraFrameRequest,
     state: BondSmith<'_>,
 ) -> Result<Response, String> {
+    if let Some(bytes) = state.snapshots.render_nmr1_frame(&req) {
+        return Ok(Response::new(InvokeResponseBody::Raw(bytes)));
+    }
     let bytes = state.with_engine(|e| Ok(nmr1_frame(e, &req)))?;
     Ok(Response::new(InvokeResponseBody::Raw(bytes)))
 }
@@ -1294,4 +1337,300 @@ pub fn nmr_deconvolve_region(
     state: BondSmith<'_>,
 ) -> Result<DeconvolveNmrRegionResult, String> {
     state.with_engine(|e| v05_pure::run_deconvolve_region(e, &req))
+}
+
+// =============================================================================
+// v1.2 Organic Drawing, Group/Ungroup, 2D NMR2, .mzML, CLI, Audit & Sync Commands
+// =============================================================================
+
+#[tauri::command]
+pub fn draw_flip_chair(
+    atom_id: Option<String>,
+    state: BondSmith<'_>,
+) -> Result<EditReceipt, String> {
+    state.with_engine(|e| e.apply_edit(&DrawOp::FlipChair { atom_id }))
+}
+
+#[tauri::command]
+pub fn draw_auto_abbreviate(state: BondSmith<'_>) -> Result<EditReceipt, String> {
+    state.with_engine(|e| e.apply_edit(&DrawOp::AutoAbbreviate))
+}
+
+#[tauri::command]
+pub fn draw_diff_reaction_step(
+    reactant_atom_ids: Option<Vec<String>>,
+    product_atom_ids: Option<Vec<String>>,
+    state: BondSmith<'_>,
+) -> Result<ReactionDiffReport, String> {
+    state.with_engine(|e| {
+        let mut next = e.scene.clone();
+        let report = draw_ops::diff_reaction_step(
+            &mut next,
+            reactant_atom_ids.as_deref(),
+            product_atom_ids.as_deref(),
+        )?;
+        let _ = e.apply_edit(&DrawOp::DiffReactionStep {
+            reactant_atom_ids,
+            product_atom_ids,
+        })?;
+        Ok(report)
+    })
+}
+
+#[tauri::command]
+pub fn scheme_group(
+    selection: SchemeSelection,
+    name: Option<String>,
+    state: BondSmith<'_>,
+) -> Result<EditReceipt, String> {
+    state.with_engine(|e| e.apply_edit(&DrawOp::GroupSelection { selection, name }))
+}
+
+#[tauri::command]
+pub fn scheme_ungroup(
+    group_id: Option<String>,
+    selection: Option<SchemeSelection>,
+    state: BondSmith<'_>,
+) -> Result<EditReceipt, String> {
+    state.with_engine(|e| {
+        e.apply_edit(&DrawOp::UngroupSelection {
+            group_id,
+            selection,
+        })
+    })
+}
+
+#[tauri::command]
+pub fn study_run_pre_submission_audit(
+    req: Option<PreSubmissionAuditRequestDto>,
+    state: BondSmith<'_>,
+) -> Result<PreSubmissionAuditReportDto, String> {
+    state.with_engine(|e| run_pre_submission_audit_impl(e, req.as_ref()))
+}
+
+#[tauri::command]
+pub fn study_renumber_compounds_atomic(
+    updates: Vec<CompoundRenumberUpdateDto>,
+    state: BondSmith<'_>,
+) -> Result<StudyStateDto, String> {
+    state.with_engine(|e| renumber_compounds_atomic_impl(e, &updates))
+}
+
+#[tauri::command]
+pub fn study_set_characterization(
+    compound_id: Option<String>,
+    record: chem_model::study::CharacterizationRecord,
+    state: BondSmith<'_>,
+) -> Result<StudyStateDto, String> {
+    state.with_engine(|e| e.set_compound_characterization(compound_id.as_deref(), record))
+}
+
+#[tauri::command]
+pub fn spectra_set_view_state(
+    spectrum_id: Option<String>,
+    view: chem_model::study::SpectrumViewState,
+    state: BondSmith<'_>,
+) -> Result<ActionReceipt, String> {
+    state.with_engine(|e| e.set_spectrum_view_state(spectrum_id.as_deref(), view))
+}
+
+#[tauri::command(async)]
+pub fn nmr_exec_cli(
+    command_line: String,
+    ctx: Option<SpectroscopyCliContextDto>,
+    state: BondSmith<'_>,
+) -> Result<SpectroscopyCliResultDto, String> {
+    state.with_engine(|e| exec_spectroscopy_cli(e, &command_line, ctx.as_ref()))
+}
+
+#[tauri::command(async)]
+pub fn nmr_load_2d_spectrum(
+    path: String,
+    state: BondSmith<'_>,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let resolved = state.resolve_document_path(&path)?;
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    nmr_load_2d_spectrum_impl(&resolved.to_string_lossy(), &v05)
+}
+
+#[tauri::command(async)]
+pub fn nmr_process_2d_spectrum(
+    recipe: Process2DSpectrumRequestDto,
+    state: BondSmith<'_>,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    nmr_process_2d_spectrum_impl(&recipe, &v05)
+}
+
+#[tauri::command]
+pub fn nmr_render_2d_frame_nmr2(
+    req: Render2DFrameRequestDto,
+    state: BondSmith<'_>,
+) -> Result<Nmr2FrameResponseDto, String> {
+    if let Some(res) = state.snapshots.render_nmr2_frame(&req) {
+        return res;
+    }
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    nmr_render_2d_frame_nmr2_impl(&req, &v05)
+}
+
+#[tauri::command(async)]
+pub fn nmr_pick_2d_peaks(
+    req: Pick2DPeaksRequestDto,
+    state: BondSmith<'_>,
+) -> Result<Pick2DPeaksResultDto, String> {
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    nmr_pick_2d_peaks_impl(&req, &v05)
+}
+
+#[tauri::command(async)]
+pub fn nmr_auto_assign_2d(
+    req: AutoAssign2DRequestDto,
+    state: BondSmith<'_>,
+) -> Result<JointAssignmentReportDto, String> {
+    state.with_engine(|e| {
+        let v05 = e.v05_session();
+        nmr_auto_assign_2d_impl(e, &v05, &req)
+    })
+}
+
+#[tauri::command(async)]
+pub fn nmr_export_2d_figure(
+    mut req: Export2DFigureRequestDto,
+    state: BondSmith<'_>,
+) -> Result<Export2DFigureResultDto, String> {
+    req.path = None;
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    nmr_export_2d_figure_impl(&req, &v05)
+}
+
+#[tauri::command(async)]
+pub fn nmr_compute_qnmr(req: QnmrRequestDto) -> Result<nmr_dsp::qnmr::QnmrResult, String> {
+    nmr_compute_qnmr_impl(&req)
+}
+
+#[tauri::command(async)]
+pub fn nmr_fit_pseudo2d(req: Pseudo2DRequestDto) -> Result<Pseudo2DResultDto, String> {
+    nmr_fit_pseudo2d_impl(&req)
+}
+
+#[tauri::command(async)]
+pub fn ms_load_mzml(path: String, state: BondSmith<'_>) -> Result<MzmlSummaryDto, String> {
+    let resolved = state.resolve_document_path(&path)?;
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    ms_load_mzml_impl(&resolved.to_string_lossy(), &v05)
+}
+
+#[tauri::command(async)]
+pub fn ms_extract_eic(
+    req: ExtractEicRequestDto,
+    state: BondSmith<'_>,
+) -> Result<ExtractEicResultDto, String> {
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    ms_extract_eic_impl(&req, &v05)
+}
+
+#[tauri::command(async)]
+pub fn ms_match_hrms_envelope(
+    req: MatchHrmsRequestDto,
+    state: BondSmith<'_>,
+) -> Result<HrmsMatchReportDto, String> {
+    let (canvas_fallback, v05) = state.with_engine(|e| {
+        let fb = if req.theoretical_peaks.as_ref().is_none_or(Vec::is_empty)
+            && req.formula.as_deref().map(str::trim).is_none_or(str::is_empty)
+        {
+            let adduct = req.adduct.as_deref().unwrap_or("M+H");
+            e.simulate_isotope(adduct, Some(10_000.0)).map(|pat| {
+                let peaks: Vec<(f64, f64)> = pat
+                    .peaks
+                    .into_iter()
+                    .map(|p| (p.mz, p.rel_intensity))
+                    .collect();
+                HrmsCanvasFallback {
+                    formula: pat.formula.unwrap_or_default(),
+                    adduct: adduct.to_owned(),
+                    peaks,
+                }
+            })
+        } else {
+            None
+        };
+        Ok((fb, e.v05_session()))
+    })?;
+    ms_match_hrms_envelope_impl(&req, canvas_fallback.as_ref(), &v05)
+}
+
+#[tauri::command(async)]
+pub fn chem_measure_3d_geometry(
+    req: Measure3DGeometryRequestDto,
+    state: BondSmith<'_>,
+) -> Result<Geometry3DMeasurementDto, String> {
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    chem_measure_3d_geometry_impl(&req, &v05)
+}
+
+#[tauri::command(async)]
+pub fn chem_check_mechanism_step(
+    req: MechanismCheckRequestDto,
+    state: BondSmith<'_>,
+) -> Result<MechanismStepResultDto, String> {
+    state.with_engine(|e| chem_check_mechanism_step_impl(e, &req))
+}
+
+#[tauri::command(async)]
+pub fn chem_render_tlc_svg(plate: TlcPlateInputDto) -> Result<RenderTlcSvgResultDto, String> {
+    chem_render_tlc_svg_impl(&plate)
+}
+
+#[tauri::command(async)]
+pub fn chem_compile_si_pdf(
+    mut req: CompileSiPdfRequestDto,
+    state: BondSmith<'_>,
+) -> Result<CompileSiPdfResultDto, String> {
+    let dest = match req
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(resolve_vault_export_path(&state, raw, "pdf")?),
+        None => None,
+    };
+    req.output_path = dest.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let (snap, v05) = state.with_engine(|e| Ok((StudyExportSnapshot::capture(e), e.v05_session())))?;
+    chem_compile_si_pdf_impl(&req, Some(&snap), Some(&v05))
+}
+
+#[tauri::command(async)]
+pub fn chem_patch_docx_in_place(
+    mut req: PatchDocxInPlaceRequestDto,
+    state: BondSmith<'_>,
+) -> Result<PatchDocxInPlaceResultDto, String> {
+    if let Some(ref existing) = req.existing_docx_path
+        && !existing.trim().is_empty()
+    {
+        let resolved = state.resolve_document_path(existing)?;
+        req.existing_docx_path = Some(resolved.to_string_lossy().into_owned());
+    }
+    if let Some(ref out_p) = req.output_path
+        && !out_p.trim().is_empty()
+    {
+        let resolved = resolve_vault_export_path(&state, out_p, "docx")?;
+        req.output_path = Some(resolved.to_string_lossy().into_owned());
+    }
+    state.with_engine(|e| patch_docx_in_place_impl(e, &req))
+}
+
+#[tauri::command(async)]
+pub fn chem_export_overleaf_compounds_sty(
+    mut req: ExportOverleafStyRequestDto,
+    state: BondSmith<'_>,
+) -> Result<ExportOverleafStyResultDto, String> {
+    if let Some(ref out_p) = req.output_path
+        && !out_p.trim().is_empty()
+    {
+        let resolved = resolve_vault_export_path(&state, out_p, "sty")?;
+        req.output_path = Some(resolved.to_string_lossy().into_owned());
+    }
+    state.with_engine(|e| export_overleaf_compounds_sty_impl(e, &req))
 }

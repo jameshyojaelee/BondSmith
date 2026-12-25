@@ -9,6 +9,7 @@
 pub mod apodize;
 pub mod assign2d;
 pub mod baseline;
+pub mod bench_nmr;
 pub mod contour2d;
 pub mod deconv;
 pub mod dft_giao;
@@ -27,6 +28,7 @@ pub mod predict;
 pub mod pseudo2d;
 pub mod qnmr;
 pub mod reference;
+pub mod spin_sim;
 
 pub use apodize::{Apodization, DcOffsetReport, apply_apodization, apply_first_point_scale, remove_dc_offset};
 pub use baseline::{
@@ -70,4 +72,20 @@ pub use reference::{
     Solvent, SolventMultiplet, SolventReferenceEntry, SolventReferenceResult,
     auto_reference_solvent, auto_reference_solvent_with_window, d2o_hod_ppm, iupac_xi_ratio,
     parse_solvent, propagate_iupac_xi_sf, solvent_entry, stride4_mad_sigma,
+};
+pub use bench_nmr::{
+    D2oShakeConfig, D2oShakeRegion, D2oShakeResult, DEFAULT_PROBE_TEMP_UNCERTAINTY_K,
+    IrradiationSpec, MAX_COALESCENCE_POP_ASYMMETRY, NoeDistanceTier, PureShiftStitchConfig,
+    PureShiftStitchResult, Selective1DConfig, Selective1DExperiment, Selective1DResult,
+    Selective1DSignal, VtEyringResult, VtFitConfig, VtSpectrumTrace, VtTempRateFit,
+    WideSweepConfig, WideSweepPeak, WideSweepRegion, WideSweepResult, analyze_d2o_shake,
+    analyze_selective_1d, analyze_wide_sweep_1d, bloch_mcconnell_2site_lineshape,
+    coalescence_rate_approx, fit_vt_bloch_mcconnell_eyring, process_wide_sweep_fid_1d,
+    stitch_pureshift_chunks,
+};
+pub use spin_sim::{
+    JTreeNode, MAX_FORWARD_SIM_BLOCKS, MAX_FORWARD_SIM_NUCLEI, MAX_INTERACTIVE_FIT_BLOCKS,
+    SpinCoupling, SpinFitConfig, SpinFitResult, SpinGroup, SpinIsotope, SpinSimResult, SpinSystem,
+    SpinTransition, build_j_trees, composite_spin_irreps, evaluate_lorentzian_envelope,
+    fit_spin_system, simulate_spin_system, simulate_spin_transitions,
 };
