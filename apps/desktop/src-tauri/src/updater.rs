@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const OSI_UPDATES_API_URL: &str = "https://openscienceinfra.com/api/updates/bondsmith";
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/jameshyojaelee/BondSmith/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/jameshyojaelee/BondSmith/releases";
@@ -27,6 +28,68 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_API_BYTES: u64 = 1024 * 1024;
 const MAX_SUMS_BYTES: u64 = 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Normalized OS token for the Open Science Infra edge updates proxy (`macos`, `windows`, `linux`).
+#[must_use]
+pub const fn current_os() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// Normalized CPU architecture token for the Open Science Infra edge updates proxy
+/// (`arm64`, `x64`, or `unknown`).
+#[must_use]
+pub const fn current_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else {
+        "unknown"
+    }
+}
+
+/// Builds the zero-PII Open Science Infra edge update-check URL:
+/// `https://openscienceinfra.com/api/updates/bondsmith?v=<version>&os=<os>&arch=<arch>`.
+#[must_use]
+pub fn build_osi_update_check_url(current_version: &str, os: &str, arch: &str) -> String {
+    let params = [
+        ("v", current_version.trim()),
+        ("os", os.trim()),
+        ("arch", arch.trim()),
+    ];
+    Url::parse_with_params(OSI_UPDATES_API_URL, &params)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| {
+            format!(
+                "{OSI_UPDATES_API_URL}?v={}&os={}&arch={}",
+                current_version.trim(),
+                os.trim(),
+                arch.trim()
+            )
+        })
+}
+
+#[must_use]
+const fn resolve_offline_lock(strict_offline: bool, zero_egress: bool) -> bool {
+    strict_offline || zero_egress
+}
+
+/// Returns `true` when `PrivacyTier::StrictOffline` (`OSI_PRIVACY_TIER=strict_offline` /
+/// `OSI_STRICT_OFFLINE=1`) or enterprise zero-egress lock (`BONDSMITH_ZERO_EGRESS=1`) is active,
+/// forbidding all outbound update checks and downloads.
+#[must_use]
+pub fn is_offline_locked() -> bool {
+    resolve_offline_lock(
+        bondsmith_ai::is_strict_offline(None),
+        bondsmith_engine::capabilities::is_zero_egress_enforced(),
+    )
+}
 
 fn user_agent() -> String {
     format!("BondSmith/{CURRENT_VERSION}")
@@ -130,6 +193,8 @@ struct GhRelease {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
     assets: Vec<GhAsset>,
 }
 
@@ -168,6 +233,9 @@ pub fn parse_release_json(raw: &str, current: &str, asset: Option<&str>) -> Upda
     let Ok(rel) = serde_json::from_str::<GhRelease>(raw) else {
         return offline_info(current);
     };
+    if rel.draft {
+        return offline_info(current);
+    }
     let Some(latest) = parse_semver(&rel.tag_name) else {
         return offline_info(current);
     };
@@ -223,6 +291,18 @@ fn is_allowed_redirect_url(url: &Url) -> bool {
         && url.password().is_none()
         && url.port().is_none()
         && url.host_str().is_some_and(allowed_redirect_host)
+}
+
+fn allowed_api_redirect_host(host: &str) -> bool {
+    matches!(host, "openscienceinfra.com" | "api.github.com")
+}
+
+fn is_allowed_api_redirect_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.host_str().is_some_and(allowed_api_redirect_host)
 }
 
 /// Accepts only `https://github.com/jameshyojaelee/BondSmith/…` as a starting download URL
@@ -402,33 +482,72 @@ fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, S
         .map_err(|e| format!("HTTP client init failed: {e}"))
 }
 
-/// Blocking: queries GitHub `releases/latest` (4 s timeout, 1 MiB response cap). Never returns an error.
-/// Short-circuits immediately with zero outbound network calls when `StrictOffline` is active.
+fn check_http_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        let ok = attempt.previous().len() < 3 && is_allowed_api_redirect_url(attempt.url());
+        if ok {
+            attempt.follow()
+        } else {
+            attempt.error("redirect left the trusted update metadata hosts")
+        }
+    });
+    reqwest::blocking::Client::builder()
+        .user_agent(user_agent())
+        .redirect(policy)
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))
+}
+
+fn fetch_release_info_from(
+    client: &reqwest::blocking::Client,
+    endpoint_url: &str,
+    current: &str,
+    asset: Option<&str>,
+) -> Option<UpdateInfo> {
+    let resp = client
+        .get(endpoint_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    resp.take(MAX_API_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > MAX_API_BYTES {
+        return None;
+    }
+    let body = String::from_utf8(bytes).ok()?;
+    let info = parse_release_json(&body, current, asset);
+    (info.status != "offline_or_private").then_some(info)
+}
+
+/// Blocking: queries the zero-PII Open Science Infra edge proxy
+/// (`openscienceinfra.com/api/updates/bondsmith?v=...&os=...&arch=...`) with automatic fallback to
+/// GitHub `releases/latest` (4 s timeout, 1 MiB response cap). Never returns an error.
+/// Short-circuits immediately with zero outbound network calls when `StrictOffline` or
+/// `BONDSMITH_ZERO_EGRESS=1` is active.
 #[must_use]
 pub fn check_update_blocking() -> UpdateInfo {
-    if bondsmith_ai::is_strict_offline(None) {
+    if is_offline_locked() {
         return offline_info(CURRENT_VERSION);
     }
-    let Ok(client) = http_client(Some(CHECK_TIMEOUT)) else {
+    let Ok(client) = check_http_client(CHECK_TIMEOUT) else {
         return offline_info(CURRENT_VERSION);
     };
-    let resp = client
-        .get(RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send();
-    match resp {
-        Ok(r) if r.status().is_success() => {
-            let mut bytes = Vec::new();
-            match r.take(MAX_API_BYTES + 1).read_to_end(&mut bytes) {
-                Ok(_) if (bytes.len() as u64) <= MAX_API_BYTES => match String::from_utf8(bytes) {
-                    Ok(body) => parse_release_json(&body, CURRENT_VERSION, platform_asset_name()),
-                    Err(_) => offline_info(CURRENT_VERSION),
-                },
-                _ => offline_info(CURRENT_VERSION),
-            }
-        }
-        _ => offline_info(CURRENT_VERSION),
+    let asset = platform_asset_name();
+    let osi_url = build_osi_update_check_url(CURRENT_VERSION, current_os(), current_arch());
+    if let Some(info) = fetch_release_info_from(&client, &osi_url, CURRENT_VERSION, asset) {
+        return info;
     }
+    if is_offline_locked() {
+        return offline_info(CURRENT_VERSION);
+    }
+    fetch_release_info_from(&client, RELEASES_API_URL, CURRENT_VERSION, asset)
+        .unwrap_or_else(|| offline_info(CURRENT_VERSION))
 }
 
 fn private_updates_dir() -> Result<PathBuf, String> {
@@ -675,9 +794,9 @@ fn resolve_authoritative_download<'a>(
 }
 
 fn download_and_open_blocking(req: &DownloadUpdateRequest) -> Result<DownloadUpdateResult, String> {
-    if bondsmith_ai::is_strict_offline(None) {
+    if is_offline_locked() {
         return Err(
-            "STRICT_OFFLINE_BLOCKED: update downloads are disabled under PrivacyTier::StrictOffline"
+            "STRICT_OFFLINE_BLOCKED: update downloads are disabled under PrivacyTier::StrictOffline or BONDSMITH_ZERO_EGRESS"
                 .to_owned(),
         );
     }
@@ -1015,5 +1134,90 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn osi_proxy_url_redirect_isolation_draft_rejection_and_offline_lock() {
+        assert_eq!(
+            build_osi_update_check_url("1.2.0", "macos", "arm64"),
+            "https://openscienceinfra.com/api/updates/bondsmith?v=1.2.0&os=macos&arch=arm64"
+        );
+        assert!(matches!(current_os(), "macos" | "windows" | "linux"));
+        assert!(matches!(current_arch(), "arm64" | "x64" | "unknown"));
+
+        // Offline lock must trigger for EITHER StrictOffline OR BONDSMITH_ZERO_EGRESS.
+        assert!(!resolve_offline_lock(false, false));
+        assert!(resolve_offline_lock(true, false));
+        assert!(resolve_offline_lock(false, true));
+        assert!(resolve_offline_lock(true, true));
+
+        // Metadata redirect allowlist permits only openscienceinfra.com and api.github.com over HTTPS.
+        assert!(is_allowed_api_redirect_url(
+            &Url::parse("https://openscienceinfra.com/api/updates/bondsmith?v=1.2.0").unwrap()
+        ));
+        assert!(is_allowed_api_redirect_url(
+            &Url::parse("https://api.github.com/repos/jameshyojaelee/BondSmith/releases/latest").unwrap()
+        ));
+        for bad in [
+            "http://openscienceinfra.com/api/updates/bondsmith",
+            "https://openscienceinfra.com:8443/api/updates/bondsmith",
+            "https://user@openscienceinfra.com/api/updates/bondsmith",
+            "https://evil.example/api/updates/bondsmith",
+        ] {
+            assert!(
+                !is_allowed_api_redirect_url(&Url::parse(bad).unwrap()),
+                "metadata redirect must reject {bad}"
+            );
+        }
+        // Binary download redirect allowlist must NEVER accept openscienceinfra.com.
+        assert!(!allowed_redirect_host("openscienceinfra.com"));
+
+        // Exact OSI edge proxy payload shape (with extra `openscienceinfra` object) parses cleanly,
+        // while draft releases or non-GitHub asset URLs are rejected.
+        let osi_payload = r#"{
+            "tag_name": "v1.2.0",
+            "name": "BondSmith v1.2.0",
+            "html_url": "https://github.com/jameshyojaelee/BondSmith/releases/tag/v1.2.0",
+            "published_at": "2026-12-25T21:00:00Z",
+            "prerelease": false,
+            "draft": false,
+            "body": "v1.2.0 release",
+            "assets": [
+              {"name": "BondSmith-macOS-arm64.dmg", "browser_download_url": "https://github.com/jameshyojaelee/BondSmith/releases/download/v1.2.0/BondSmith-macOS-arm64.dmg"},
+              {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/jameshyojaelee/BondSmith/releases/download/v1.2.0/SHA256SUMS.txt"}
+            ],
+            "openscienceinfra": {
+              "app": "bondsmith",
+              "latestVersion": "1.2.0",
+              "downloadBase": "https://openscienceinfra.com/dl/bondsmith"
+            }
+        }"#;
+        let parsed = parse_release_json(osi_payload, "1.1.0", Some("BondSmith-macOS-arm64.dmg"));
+        assert_eq!(parsed.status, "update_available");
+        assert!(parsed.update_available);
+        assert_eq!(parsed.latest_version, "1.2.0");
+        assert_eq!(
+            parsed.download_url.as_deref(),
+            Some("https://github.com/jameshyojaelee/BondSmith/releases/download/v1.2.0/BondSmith-macOS-arm64.dmg")
+        );
+
+        let draft_payload = r#"{"tag_name":"v1.2.0","draft":true,"assets":[]}"#;
+        assert_eq!(
+            parse_release_json(draft_payload, "1.1.0", Some("BondSmith-macOS-arm64.dmg")),
+            offline_info("1.1.0")
+        );
+
+        let tampered_asset = r#"{
+            "tag_name": "v1.2.0",
+            "assets": [
+              {"name": "BondSmith-macOS-arm64.dmg", "browser_download_url": "https://openscienceinfra.com/dl/bondsmith/BondSmith-macOS-arm64.dmg"}
+            ]
+        }"#;
+        let parsed_tampered =
+            parse_release_json(tampered_asset, "1.1.0", Some("BondSmith-macOS-arm64.dmg"));
+        assert!(
+            parsed_tampered.download_url.is_none(),
+            "non-GitHub asset URLs must be rejected even if returned by metadata proxy"
+        );
     }
 }

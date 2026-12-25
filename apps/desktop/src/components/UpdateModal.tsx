@@ -8,6 +8,8 @@ import {
 } from "../ipc/client";
 
 export const AUTO_CHECK_UPDATES_KEY = "bondsmith:autoCheckUpdates";
+export const LAST_UPDATE_CHECK_AT_KEY = "bondsmith:lastUpdateCheckAt";
+export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 /** `localStorage` flag (default on); never throws in private / restricted storage contexts. */
 export function readAutoCheckUpdates(): boolean {
@@ -15,6 +17,28 @@ export function readAutoCheckUpdates(): boolean {
     return window.localStorage.getItem(AUTO_CHECK_UPDATES_KEY) !== "false";
   } catch {
     return true;
+  }
+}
+
+/** Returns `true` when at least 24 hours have elapsed since the last recorded automatic check. */
+export function shouldRunDailyAutoUpdateCheck(nowMs: number = Date.now()): boolean {
+  try {
+    const raw = window.localStorage.getItem(LAST_UPDATE_CHECK_AT_KEY);
+    if (!raw) return true;
+    const prev = Number(raw);
+    if (!Number.isFinite(prev) || prev <= 0) return true;
+    return nowMs - prev >= UPDATE_CHECK_INTERVAL_MS;
+  } catch {
+    return true;
+  }
+}
+
+/** Persists the last update-check timestamp so startup checks run at most once per 24 hours. */
+export function recordAutoUpdateCheck(nowMs: number = Date.now()): void {
+  try {
+    window.localStorage.setItem(LAST_UPDATE_CHECK_AT_KEY, String(nowMs));
+  } catch {
+    // Storage unavailable: skip persistence.
   }
 }
 
@@ -77,6 +101,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ open, onClose, current
     setChecking(true);
     setResult(null);
     try {
+      recordAutoUpdateCheck();
       onInfo(await appCheckUpdate(currentVersion));
     } finally {
       setChecking(false);

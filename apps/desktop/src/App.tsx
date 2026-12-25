@@ -139,7 +139,12 @@ const LAB_EXAMPLE_TITLES: Readonly<Record<LabExampleId, string>> = {
   ibuprofen_stereo: "(S)-Ibuprofen Stereocenter & Live Structure Check",
 };
 import { Toasts, type ToastItem, type ToastKind } from "./components/Toasts";
-import { UpdateModal, readAutoCheckUpdates } from "./components/UpdateModal";
+import {
+  UpdateModal,
+  readAutoCheckUpdates,
+  recordAutoUpdateCheck,
+  shouldRunDailyAutoUpdateCheck,
+} from "./components/UpdateModal";
 import {
   dispatchKeyEvent,
   isEditableElement,
@@ -2197,11 +2202,22 @@ export const App: React.FC = () => {
   const appVersion = runtimeStatus?.version ?? APP_VERSION_FALLBACK;
   const appVersionRef = useRef<string>(appVersion);
   appVersionRef.current = appVersion;
+  const zeroEgressRef = useRef<boolean>(false);
+  zeroEgressRef.current = runtimeStatus?.capabilities?.zero_egress_policy === true;
 
   useEffect(() => {
-    if (mobileHost || !hasNativeBondSmithPlugin() || !readAutoCheckUpdates()) return;
+    if (
+      mobileHost ||
+      !hasNativeBondSmithPlugin() ||
+      !readAutoCheckUpdates() ||
+      !shouldRunDailyAutoUpdateCheck()
+    ) {
+      return;
+    }
     let cancelled = false;
     const timer = window.setTimeout(() => {
+      if (cancelled || zeroEgressRef.current) return;
+      recordAutoUpdateCheck();
       void appCheckUpdate(appVersionRef.current)
         .then((info) => {
           if (!cancelled && info.update_available === true) setUpdateInfo(info);
@@ -2217,6 +2233,7 @@ export const App: React.FC = () => {
   const openUpdates = useCallback(() => {
     if (mobileHost) return;
     setUpdateOpen(true);
+    recordAutoUpdateCheck();
     void appCheckUpdate(appVersionRef.current).then(setUpdateInfo).catch(() => undefined);
   }, [mobileHost]);
 
