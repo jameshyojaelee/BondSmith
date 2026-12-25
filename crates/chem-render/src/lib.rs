@@ -3,9 +3,11 @@
 //! - Standalone SVG 1.1/2.0 (outlined `<path>` or editable `<text>`, explicit `pt`, `<metadata>`) + `< 30 KB` `.chem/preview.svg`
 //! - 600-DPI PNG via `resvg` + `tiny-skia` with exact `pHYs` (`23,622 px/m`) + zstd `iTXt` (`BioForHumanityChemScene`)
 
+pub mod audit;
 pub mod chemfig;
 pub mod metadata;
 pub mod pdf;
+pub mod pdf_capture;
 pub mod png;
 pub mod si_pdf;
 pub mod spectrum;
@@ -16,17 +18,47 @@ use chem_layout::{DisplayScene, FontRegistry, LayoutError, LayoutOptions, compil
 use chem_model::{JournalStyle, SceneGraph, to_canonical_json_string};
 use thiserror::Error;
 
+pub use audit::{
+    AdvisoryOverride, AuditCompoundInput, AuditMultiplet, AuditSpectrumInput, CoupledMultipletPair,
+    DUPLICATE_FID_COSINE_THRESHOLD, FULMER_TRACE_IMPURITY_THRESHOLD_H, FidProvenanceRecord,
+    HardBlocker, HardBlockerKind, MAX_HRMS_ERROR_PPM, MIN_QNMR_REPETITION_T1_MULTIPLE,
+    PhysicsAdvisory, PhysicsAdvisoryKind, QnmrAcquisitionClaim, StudyAuditInput, StudyAuditReport,
+    masked_spectral_cosine, parse_molecular_formula_counts, run_pre_submission_audit,
+};
+pub use chemfig::{
+    ChemfigOptions, LatexCompoundMacro, escape_latex, export_chemfig, export_tikz_standalone,
+    generate_overleaf_compounds_sty,
+};
 pub use metadata::{
     PDF_SCENE_MARKER, PNG_SCENE_ITXT_KEYWORD, decode_scene_zstd_b64, encode_scene_zstd_b64,
 };
 pub use pdf::{extract_scene_from_pdf, render_pdf_1_4, render_pdf_with_options};
+pub use pdf_capture::{
+    CaptureConfidence, CaptureError, CaptureFlag, CaptureFlagKind, CapturedStructure,
+    DEFAULT_ACS_BOND_LENGTH_PT, DigitizedSpectrum, MAX_PDF_STREAM_DECOMPRESSED_BYTES,
+    MAX_PDF_TOTAL_DECOMPRESSED_BYTES, SPECTRUM_PROVENANCE_WATERMARK, STEREO_CERTAINTY_THRESHOLD,
+    VecPt, VectorPolygon, VectorPolyline, VectorPrimitives, VectorSegment, VectorText,
+    digitize_spectrum_from_pdf, digitize_spectrum_from_primitives, digitize_spectrum_from_svg,
+    extract_pdf_primitives, extract_svg_primitives, reconstruct_structure_from_pdf,
+    reconstruct_structure_from_primitives, reconstruct_structure_from_svg,
+};
 pub use png::{
     DPI_600_PIXELS_PER_METER, MAX_PNG_DIMENSION, MAX_PNG_PIXELS, SCALE_600_DPI_PER_PT,
     extract_scene_from_png, read_png_phys_dpi, render_png_600dpi, render_png_with_options,
 };
+pub use si_pdf::{
+    SiCompoundEntry, SiJournalPreset, SiPdfOptions, SupportingInfoDocument,
+    compile_supporting_info_pdf, compile_supporting_info_pdf_with_options, validate_si_doi_url,
+};
 pub use spectrum::{
-    SpectrumExportSpec, SpectrumInsetSpec, SpectrumIntegralMark, SpectrumPeakMark,
-    render_spectrum_pdf, render_spectrum_svg,
+    SpectrumExportSpec, SpectrumImpurityMark, SpectrumInsetSpec, SpectrumIntegralMark,
+    SpectrumOverlayExportTrace, SpectrumPeakMark, SpectrumPlateStamp, SpectrumStackExportMode,
+    render_spectrum_pdf, render_spectrum_plate_pdf, render_spectrum_plate_svg, render_spectrum_svg,
+};
+pub use spectrum2d::{
+    ContourLevelPlot, CrossPeakLabel, Spectrum2DExperiment, Spectrum2DExportSpec,
+    extract_external_1d_trace, render_spectrum_2d_pdf, render_spectrum_2d_plate_pdf,
+    render_spectrum_2d_plate_svg, render_spectrum_2d_svg, skyline_projections_from_matrix,
 };
 pub use svg::{
     SvgOptions, extract_scene_from_svg, render_preview_svg, render_svg, render_svg_with_options,

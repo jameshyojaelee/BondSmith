@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-auto-assign-2d"
+description = "Enables the nmr_auto_assign_2d command without any pre-configured scope."
+commands.allow = ["nmr_auto_assign_2d"]
+
+[[permission]]
+identifier = "deny-nmr-auto-assign-2d"
+description = "Denies the nmr_auto_assign_2d command without any pre-configured scope."
+commands.deny = ["nmr_auto_assign_2d"]

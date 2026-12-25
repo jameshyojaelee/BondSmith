@@ -9,6 +9,7 @@ use bondsmith_ai::nmr_assist::{LiveNmrSnapshot, process_live_nmr_snapshot};
 use bondsmith_ai::tools::{ToolContext, ToolEngine};
 use chem_model::package::{load_chem_dir, save_chem_dir};
 use chem_model::study::Study;
+use chem_model::{AtomId, BondId, BondOrder, SceneAtom, SceneBond, SceneGraph};
 use serde_json::{Value, json};
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -192,11 +193,24 @@ fn p2_bs_1_and_feature_mcp_nested_unknown_args_and_multiplet_qc_in_outputs() {
     );
 
     // 2. `auto_assign_nmr` surfaces `multiplet_qc` and flags overlapping integration windows
+    //    (use a pure-Rust ethanol SceneGraph so this test runs cleanly even without libchem_rdkit).
+    let mut ethanol = SceneGraph::new("acs_journal_14_4pt");
+    let mut c1 = SceneAtom::new(AtomId(1), "C", 0.0, 0.0);
+    c1.implicit_h = 3;
+    let mut c2 = SceneAtom::new(AtomId(2), "C", 14.4, 0.0);
+    c2.implicit_h = 2;
+    let mut o3 = SceneAtom::new(AtomId(3), "O", 28.8, 0.0);
+    o3.implicit_h = 1;
+    ethanol.atoms.extend([c1, c2, o3]);
+    ethanol.bonds.extend([
+        SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Single),
+        SceneBond::new(BondId(2), AtomId(2), AtomId(3), BondOrder::Single),
+    ]);
+    ctx.active_scene = Some(ethanol);
     let assign_out = engine
         .execute(
             "auto_assign_nmr",
             json!({
-                "smiles": "CCO",
                 "nucleus": "1H",
                 "multiplets": [
                     { "id": "M1", "ppm_center": 3.68, "ppm_range": [3.78, 3.55], "multiplicity": "q", "integral": 2.0 },

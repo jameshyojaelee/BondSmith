@@ -1,0 +1,2076 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dirty 24-Compound Fluorinated Suzuki Challenge — BondSmith Interactive Proof</title>
+    <meta
+      name="description"
+      content="Zero-backend interactive browser proof for BondSmith: inspect 24 fluorinated Suzuki-Miyaura analogues (3a-3x) with real-world CDCl3 EtOAc/grease/H2O impurities, 7% regioisomer peaks, 1H/19F/HMBC contours, <5 ms atomic renumbering, live Reviewer #2 Pre-Flight Audit, and 1-click air-gapped .nmr.html download."
+    />
+    <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/challenge/" />
+    <link rel="icon" type="image/svg+xml" href="../bondsmith-icon.svg" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('bondsmith:theme') || localStorage.getItem('bondsmith:guide-theme');
+          if (saved === 'dark' || saved === 'light') {
+            document.documentElement.setAttribute('data-theme', saved);
+          }
+        } catch (_) {}
+      })();
+    </script>
+    <style>
+      :root {
+        color-scheme: light;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+        --font-mono: 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+        --bg: #f7f6f2;
+        --panel: #f0eee8;
+        --surface: #ffffff;
+        --line: rgba(15, 17, 22, 0.09);
+        --edge: rgba(15, 17, 22, 0.15);
+        --ink: #0f1116;
+        --text: #272c36;
+        --mute: #5c6370;
+        --accent: #c81e32;
+        --accent-hover: #a61728;
+        --accent-soft: rgba(200, 30, 50, 0.08);
+        --accent-line: rgba(200, 30, 50, 0.28);
+        --ok: #15803d;
+        --ok-soft: rgba(21, 128, 61, 0.1);
+        --ok-line: rgba(21, 128, 61, 0.3);
+        --warn: #b45309;
+        --warn-soft: rgba(180, 83, 9, 0.1);
+        --warn-line: rgba(180, 83, 9, 0.3);
+        --info: #1d4ed8;
+        --info-soft: rgba(29, 78, 216, 0.09);
+        --inverse: #ffffff;
+        --canvas-bg: #fcfcfa;
+        --canvas-grid: rgba(15, 17, 22, 0.07);
+        --canvas-trace: #12263a;
+        --canvas-trace-19f: #0f766e;
+        --code-bg: #111318;
+        --code-ink: #f4f6f8;
+        --shadow: 0 1px 2px rgba(15, 17, 22, 0.05), 0 14px 36px -18px rgba(15, 17, 22, 0.14);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme='light']) {
+          color-scheme: dark;
+          --bg: #0c0d10;
+          --panel: #13151b;
+          --surface: #171a21;
+          --line: rgba(255, 255, 255, 0.08);
+          --edge: rgba(255, 255, 255, 0.14);
+          --ink: #f4f6f8;
+          --text: #d1d5db;
+          --mute: #94a3b8;
+          --accent: #e13b47;
+          --accent-hover: #f0525e;
+          --accent-soft: rgba(225, 59, 71, 0.15);
+          --accent-line: rgba(225, 59, 71, 0.38);
+          --ok: #4ade80;
+          --ok-soft: rgba(74, 222, 128, 0.12);
+          --ok-line: rgba(74, 222, 128, 0.32);
+          --warn: #fbbf24;
+          --warn-soft: rgba(251, 191, 36, 0.12);
+          --warn-line: rgba(251, 191, 36, 0.34);
+          --info: #60a5fa;
+          --info-soft: rgba(96, 165, 250, 0.13);
+          --canvas-bg: #0f1117;
+          --canvas-grid: rgba(255, 255, 255, 0.07);
+          --canvas-trace: #e2e8f0;
+          --canvas-trace-19f: #2dd4bf;
+          --code-bg: #090a0d;
+          --code-ink: #f4f6f8;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
+        }
+      }
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+        --bg: #0c0d10;
+        --panel: #13151b;
+        --surface: #171a21;
+        --line: rgba(255, 255, 255, 0.08);
+        --edge: rgba(255, 255, 255, 0.14);
+        --ink: #f4f6f8;
+        --text: #d1d5db;
+        --mute: #94a3b8;
+        --accent: #e13b47;
+        --accent-hover: #f0525e;
+        --accent-soft: rgba(225, 59, 71, 0.15);
+        --accent-line: rgba(225, 59, 71, 0.38);
+        --ok: #4ade80;
+        --ok-soft: rgba(74, 222, 128, 0.12);
+        --ok-line: rgba(74, 222, 128, 0.32);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.12);
+        --warn-line: rgba(251, 191, 36, 0.34);
+        --info: #60a5fa;
+        --info-soft: rgba(96, 165, 250, 0.13);
+        --canvas-bg: #0f1117;
+        --canvas-grid: rgba(255, 255, 255, 0.07);
+        --canvas-trace: #e2e8f0;
+        --canvas-trace-19f: #2dd4bf;
+        --code-bg: #090a0d;
+        --code-ink: #f4f6f8;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
+      }
+      *, *::before, *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        font-variant-numeric: lining-nums tabular-nums;
+      }
+      html, body {
+        overflow-x: clip;
+      }
+      body {
+        font-family: var(--font-sans);
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+        min-height: 100dvh;
+      }
+      a { color: inherit; text-decoration: none; }
+      button, input, select { font: inherit; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+      .topbar {
+        max-width: 1260px;
+        margin: 0 auto;
+        padding: 16px 20px 10px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 700;
+        font-size: 16px;
+        letter-spacing: -0.02em;
+        color: var(--ink);
+      }
+      .brand img { width: 26px; height: 26px; }
+      .nav-links {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 7px;
+      }
+      .nav-btn {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text);
+        padding: 6px 11px;
+        border-radius: 5px;
+        border: 1px solid var(--edge);
+        background: var(--surface);
+        cursor: pointer;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .nav-btn:hover, .nav-btn.active {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      .shell {
+        max-width: 1260px;
+        margin: 0 auto 44px;
+        padding: 0 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .hero-card {
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-top: 3px solid var(--accent);
+        border-radius: 8px;
+        box-shadow: var(--shadow);
+        padding: 22px 24px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .hero-copy { max-width: 780px; }
+      .eyebrow {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--accent);
+        margin-bottom: 6px;
+      }
+      h1 {
+        font-size: clamp(22px, 3vw, 30px);
+        font-weight: 750;
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        line-height: 1.15;
+        margin-bottom: 8px;
+      }
+      .lead {
+        font-size: 14px;
+        color: var(--mute);
+        line-height: 1.55;
+      }
+      .hero-meta {
+        margin-top: 10px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+      }
+      .chip {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 3px 8px;
+        color: var(--text);
+      }
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        background: var(--accent);
+        color: var(--inverse);
+        border: 1px solid transparent;
+        font-size: 13px;
+        font-weight: 650;
+        padding: 9px 15px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition: background 0.14s;
+      }
+      .btn-primary:hover { background: var(--accent-hover); }
+      .btn-sec {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: var(--panel);
+        color: var(--ink);
+        border: 1px solid var(--edge);
+        font-size: 12.5px;
+        font-weight: 600;
+        padding: 8px 13px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .btn-sec:hover { border-color: var(--accent); color: var(--accent); }
+      .btn-sm { padding: 5px 10px; font-size: 11.5px; border-radius: 5px; }
+
+      .workspace-grid {
+        display: grid;
+        grid-template-columns: 300px minmax(0, 1fr);
+        gap: 16px;
+        align-items: start;
+      }
+      .panel {
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        box-shadow: var(--shadow);
+        overflow: hidden;
+      }
+      .panel-head {
+        padding: 12px 15px;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        background: var(--panel);
+      }
+      .panel-title {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        font-weight: 700;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+        color: var(--ink);
+      }
+      .panel-body { padding: 14px 15px; }
+
+      .filter-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      .filter-pill {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 3px 8px;
+        border-radius: 4px;
+        border: 1px solid var(--edge);
+        background: var(--panel);
+        color: var(--mute);
+        cursor: pointer;
+      }
+      .filter-pill.active {
+        background: var(--accent-soft);
+        border-color: var(--accent-line);
+        color: var(--accent);
+      }
+
+      .compound-list {
+        max-height: 670px;
+        overflow-y: auto;
+      }
+      .cmpd-row {
+        width: 100%;
+        text-align: left;
+        background: transparent;
+        border: 0;
+        border-bottom: 1px solid var(--line);
+        padding: 9px 12px;
+        display: grid;
+        grid-template-columns: 40px minmax(0, 1fr) auto;
+        gap: 8px;
+        align-items: center;
+        cursor: pointer;
+        color: var(--text);
+        transition: background 0.12s;
+      }
+      .cmpd-row:hover { background: var(--panel); }
+      .cmpd-row.active {
+        background: var(--accent-soft);
+        box-shadow: inset 3px 0 0 var(--accent);
+      }
+      .cmpd-label {
+        font-family: var(--font-mono);
+        font-weight: 750;
+        font-size: 13px;
+        color: var(--ink);
+      }
+      .cmpd-label .shifted {
+        display: block;
+        font-size: 9.5px;
+        color: var(--accent);
+        font-weight: 600;
+      }
+      .cmpd-info { min-width: 0; }
+      .cmpd-formula {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        color: var(--ink);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .cmpd-sub {
+        font-size: 11px;
+        color: var(--mute);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 6px;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      .pill-ok { background: var(--ok-soft); color: var(--ok); border: 1px solid var(--ok-line); }
+      .pill-err { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+      .pill-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-line); }
+      .pill-info { background: var(--info-soft); color: var(--info); border: 1px solid rgba(59, 130, 246, 0.3); }
+
+      .right-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+      .compound-banner {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 10px;
+        align-items: baseline;
+        margin-bottom: 10px;
+      }
+      .compound-banner h2 {
+        font-size: 17px;
+        font-weight: 700;
+        color: var(--ink);
+      }
+      .compound-banner code {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--mute);
+      }
+
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 12px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        margin-bottom: 12px;
+      }
+      .seg-tabs {
+        display: inline-flex;
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 5px;
+        padding: 2px;
+        gap: 2px;
+      }
+      .seg-tab {
+        border: 0;
+        background: transparent;
+        color: var(--mute);
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        font-weight: 650;
+        padding: 5px 10px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      .seg-tab.active {
+        background: var(--accent);
+        color: var(--inverse);
+      }
+
+      .toggles-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+        font-size: 12px;
+      }
+      .chk-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        color: var(--text);
+        font-weight: 550;
+      }
+      .chk-label input { accent-color: var(--accent); cursor: pointer; }
+      .swatch {
+        width: 9px;
+        height: 9px;
+        border-radius: 2px;
+        display: inline-block;
+      }
+
+      .spectra-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+        gap: 12px;
+      }
+      .canvas-card {
+        border: 1px solid var(--edge);
+        border-radius: 6px;
+        background: var(--canvas-bg);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .canvas-bar {
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--mute);
+        background: var(--panel);
+      }
+      .canvas-wrap {
+        position: relative;
+        width: 100%;
+        height: 290px;
+      }
+      .canvas-wrap canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+        cursor: crosshair;
+      }
+      .canvas-hint {
+        padding: 6px 10px;
+        font-size: 11px;
+        color: var(--mute);
+        border-top: 1px solid var(--line);
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .meta-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin-top: 12px;
+      }
+      .sub-box {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 11px 12px;
+      }
+      .sub-box h3 {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--mute);
+        margin-bottom: 8px;
+      }
+      .data-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 11.5px;
+      }
+      .data-table th, .data-table td {
+        text-align: left;
+        padding: 4px 6px;
+        border-top: 1px solid var(--line);
+      }
+      .data-table th {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        text-transform: uppercase;
+        color: var(--mute);
+        border-top: 0;
+      }
+      .data-table td code { font-family: var(--font-mono); font-size: 11px; }
+
+      .exp-box {
+        margin-top: 12px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-left: 3px solid var(--accent);
+        border-radius: 6px;
+        padding: 11px 13px;
+        font-size: 12.5px;
+        line-height: 1.55;
+      }
+      .exp-box strong { color: var(--ink); }
+
+      .bottom-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+
+      .audit-item {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-left: 3px solid var(--accent);
+        border-radius: 6px;
+        padding: 10px 12px;
+        margin-bottom: 9px;
+      }
+      .audit-item.advisory { border-left-color: var(--warn); }
+      .audit-item.resolved { border-left-color: var(--ok); opacity: 0.85; }
+      .audit-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 4px;
+      }
+      .audit-title { font-size: 12.5px; font-weight: 700; color: var(--ink); }
+      .audit-desc { font-size: 12px; color: var(--mute); margin-bottom: 7px; }
+      .audit-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+      .manuscript-box {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 11px 13px;
+        font-size: 12.5px;
+        line-height: 1.6;
+        margin: 10px 0;
+      }
+      .ref-token {
+        font-family: var(--font-mono);
+        font-weight: 700;
+        padding: 1px 4px;
+        border-radius: 3px;
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        color: var(--ink);
+      }
+      .ref-token.rippled {
+        background: var(--accent-soft);
+        border-color: var(--accent-line);
+        color: var(--accent);
+      }
+      .ripple-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-top: 8px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+      }
+      .ripple-chip {
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+      }
+      .ripple-chip.changed {
+        background: var(--accent-soft);
+        border-color: var(--accent-line);
+        color: var(--accent);
+        font-weight: 650;
+      }
+
+      .toast {
+        position: fixed;
+        bottom: 18px;
+        right: 18px;
+        background: var(--code-bg);
+        color: var(--code-ink);
+        border: 1px solid var(--edge);
+        border-left: 3px solid var(--ok);
+        border-radius: 6px;
+        padding: 10px 14px;
+        font-size: 12.5px;
+        box-shadow: var(--shadow);
+        opacity: 0;
+        pointer-events: none;
+        transform: translateY(8px);
+        transition: opacity 0.18s, transform 0.18s;
+        z-index: 40;
+      }
+      .toast.show { opacity: 1; transform: translateY(0); }
+
+      footer {
+        max-width: 1260px;
+        margin: 0 auto 28px;
+        padding: 0 20px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+        color: var(--mute);
+      }
+      footer a { text-decoration: underline; text-underline-offset: 3px; }
+
+      @media (max-width: 1020px) {
+        .workspace-grid { grid-template-columns: minmax(0, 1fr); }
+        .compound-list { max-height: 260px; }
+        .spectra-grid, .bottom-grid, .meta-grid { grid-template-columns: minmax(0, 1fr); }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">
+        <img src="../bondsmith-icon.svg" alt="BondSmith" />
+        <span>BondSmith</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a class="nav-btn" href="../">Overview</a>
+        <a class="nav-btn active" href="./">24-Compound Challenge</a>
+        <a class="nav-btn" href="../download/">Download</a>
+        <a class="nav-btn" href="../guide/">Guide Book</a>
+        <a class="nav-btn" href="../developers/">Developers</a>
+        <a class="nav-btn" href="../enterprise/">Enterprise</a>
+        <button type="button" class="nav-btn" id="theme-toggle">Theme</button>
+      </nav>
+    </header>
+
+    <main class="shell">
+      <section class="hero-card">
+        <div class="hero-copy">
+          <div class="eyebrow">Interactive Zero-Backend Browser Proof · Real-World Impure Scope</div>
+          <h1>The Dirty 24-Compound Fluorinated Suzuki Challenge (3a–3x)<span style="color: var(--accent)">.</span></h1>
+          <p class="lead">
+            No sanitized textbook singlets. Inspect 24 fluorinated Suzuki–Miyaura biaryls in <code>CDCl3</code> with
+            residual <code>EtOAc</code>, silicone grease, <code>H2O</code>, 7% minor regioisomer peaks, <code>-CF3</code>
+            <code>13C</code> quartets, 2D <code>HMBC</code> contours, sub-5&nbsp;ms atomic compound renumbering, and a live
+            Reviewer #2 Pre-Flight Audit that catches a duplicated Bruker FID, an out-of-spec HRMS, and a missing
+            <code>19F</code> spectrum before submission.
+          </p>
+          <div class="hero-meta">
+            <span class="chip" id="meta-count">24 Analogues (3a–3x)</span>
+            <span class="chip">500 MHz 1H · 471 MHz 19F · 126 MHz 13C · HMBC</span>
+            <span class="chip">100% Client-Side · Zero Network Calls</span>
+          </div>
+        </div>
+        <div class="hero-actions">
+          <button type="button" class="btn-primary" id="btn-download-nmrhtml">
+            ↓ Download Air-Gapped .nmr.html
+          </button>
+          <a class="btn-sec" href="../data/dirty_suzuki_challenge.json" download="dirty_suzuki_challenge.json">
+            JSON Fixture
+          </a>
+          <a class="btn-sec" href="../download/">Get Desktop App →</a>
+        </div>
+      </section>
+
+      <div class="workspace-grid">
+        <!-- Left column: 24-compound scope selector -->
+        <aside class="panel" aria-label="24-compound study table">
+          <div class="panel-head">
+            <span class="panel-title" id="scope-heading">Study Scope (24)</span>
+            <span class="pill pill-err" id="scope-blocker-badge">3 Blockers</span>
+          </div>
+          <div class="filter-row" role="group" aria-label="Filter compounds">
+            <button type="button" class="filter-pill active" data-filter="all">All</button>
+            <button type="button" class="filter-pill" data-filter="blockers">Blockers</button>
+            <button type="button" class="filter-pill" data-filter="regio">7% Regioisomer</button>
+            <button type="button" class="filter-pill" data-filter="dualf">Multi-19F</button>
+          </div>
+          <div class="compound-list" id="compound-list"></div>
+        </aside>
+
+        <!-- Right column: Interactive 1D/2D canvases + metadata -->
+        <div class="right-col">
+          <section class="panel">
+            <div class="panel-head">
+              <span class="panel-title">Live 1D (1H / 19F) &amp; 2D HMBC Inspector</span>
+              <div class="seg-tabs" role="tablist" aria-label="1D nucleus toggle">
+                <button type="button" class="seg-tab active" data-nuc="1H">1H (500 MHz)</button>
+                <button type="button" class="seg-tab" data-nuc="19F">19F (471 MHz)</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="compound-banner">
+                <div>
+                  <h2 id="cmpd-title">3a — 4'-(trifluoromethyl)-[1,1'-biphenyl]-4-carbonitrile</h2>
+                  <code id="cmpd-sub">JL-04-001 · C14H8F3N · Yield 91% · [M+H]+ calcd 248.0682, found 248.0684 (+0.8 ppm)</code>
+                </div>
+                <div id="cmpd-badges" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+              </div>
+
+              <div class="toolbar">
+                <div class="toggles-bar" aria-label="Fulmer impurity and regioisomer toggles">
+                  <strong style="font-size:11.5px;color:var(--ink);">Fulmer (2010) &amp; Minor Peaks:</strong>
+                  <label class="chk-label">
+                    <input type="checkbox" id="tog-etoac" checked />
+                    <span class="swatch" style="background:#d97706;"></span>EtOAc
+                  </label>
+                  <label class="chk-label">
+                    <input type="checkbox" id="tog-grease" checked />
+                    <span class="swatch" style="background:#7c3aed;"></span>Silicone grease
+                  </label>
+                  <label class="chk-label">
+                    <input type="checkbox" id="tog-h2o" checked />
+                    <span class="swatch" style="background:#2563eb;"></span>H2O
+                  </label>
+                  <label class="chk-label">
+                    <input type="checkbox" id="tog-regio" checked />
+                    <span class="swatch" style="background:#c81e32;"></span>7% Regioisomer
+                  </label>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <select id="imp-mode" class="nav-btn" style="padding:4px 8px;font-size:11.5px;" aria-label="Impurity display mode">
+                    <option value="highlight">Highlight Impurities</option>
+                    <option value="mask">Mask / Subtract Impurities</option>
+                  </select>
+                  <button type="button" class="btn-sec btn-sm" id="btn-reset-zoom">Reset Zoom</button>
+                </div>
+              </div>
+
+              <div class="spectra-grid">
+                <div class="canvas-card">
+                  <div class="canvas-bar">
+                    <span id="c1d-label">1H NMR (500.13 MHz, CDCl3)</span>
+                    <span id="c1d-cursor">δ — ppm</span>
+                  </div>
+                  <div class="canvas-wrap">
+                    <canvas id="canvas-1d" aria-label="Interactive 1D NMR spectrum"></canvas>
+                  </div>
+                  <div class="canvas-hint">
+                    <span>Drag horizontally to zoom · Wheel to expand · Double-click to reset</span>
+                    <span id="c1d-sha">SHA-256: —</span>
+                  </div>
+                </div>
+
+                <div class="canvas-card">
+                  <div class="canvas-bar">
+                    <span>2D HMBC (500 / 126 MHz, CDCl3)</span>
+                    <span id="c2d-cursor">F2 — / F1 — ppm</span>
+                  </div>
+                  <div class="canvas-wrap">
+                    <canvas id="canvas-2d" aria-label="Interactive 2D HMBC contour plot"></canvas>
+                  </div>
+                  <div class="canvas-hint">
+                    <span id="c2d-info">Teal = 3J biaryl junction · Red = 7% minor isomer</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="meta-grid">
+                <div class="sub-box">
+                  <h3>13C Fluorine-Coupled Multiplets (0 False Positives)</h3>
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>Carbon</th><th>δ (ppm)</th><th>Mult</th><th>J(C,F)</th><th>Coupling</th></tr>
+                    </thead>
+                    <tbody id="c13-tbody"></tbody>
+                  </table>
+                </div>
+
+                <div class="sub-box">
+                  <h3>1H Multiplet Table &amp; Diagnostic HMBC</h3>
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>δ (ppm)</th><th>Mult (J Hz)</th><th>Int.</th><th>Assignment</th></tr>
+                    </thead>
+                    <tbody id="h1-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="exp-box" id="exp-text"></div>
+            </div>
+          </section>
+
+          <div class="bottom-grid">
+            <!-- Live Atomic Renumbering Demo -->
+            <section class="panel" aria-label="Live atomic renumbering demo">
+              <div class="panel-head">
+                <span class="panel-title">Atomic Renumbering Engine</span>
+                <span class="pill pill-ok" id="renum-timing">Ready · 0 broken refs</span>
+              </div>
+              <div class="panel-body">
+                <p style="font-size:12.5px;color:var(--mute);margin-bottom:10px;">
+                  Insert Reviewer #1's requested ortho-fluoro control at <strong>3f</strong> and watch symbolic
+                  <code>@ref{cmpd_XXX}</code> tokens ripple <code>3f–3x → 3g–3y</code> across manuscript prose, compound
+                  headers, and LaTeX macros in under 5&nbsp;ms.
+                </p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="button" class="btn-primary btn-sm" id="btn-insert-3f">
+                    + Insert Analogue at 3f
+                  </button>
+                  <button type="button" class="btn-sec btn-sm" id="btn-reset-order" disabled>
+                    Reset 3a–3x
+                  </button>
+                </div>
+                <div class="manuscript-box" id="manuscript-preview"></div>
+                <div class="ripple-strip" id="ripple-strip"></div>
+              </div>
+            </section>
+
+            <!-- Live Reviewer #2 Pre-Flight Audit -->
+            <section class="panel" aria-label="Reviewer #2 Pre-Flight Audit">
+              <div class="panel-head">
+                <span class="panel-title">Reviewer #2 Pre-Flight Audit</span>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <span class="pill pill-err" id="audit-exit-pill">Exit 2 · 3 Blockers</span>
+                  <button type="button" class="btn-sec btn-sm" id="btn-restore-traps" style="display:none;">
+                    Restore Traps
+                  </button>
+                </div>
+              </div>
+              <div class="panel-body" id="audit-list"></div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <footer>
+      <span>BondSmith Interactive Proof · 100% Offline Client-Side Canvas · Zero External CDNs</span>
+      <span>
+        <a href="../">Overview</a> · <a href="../download/">Download</a> · <a href="../developers/">Developers</a> ·
+        <a href="../enterprise/">Enterprise</a>
+      </span>
+    </footer>
+
+    <script>
+      (function () {
+        'use strict';
+
+        // Compact offline fallback if opened via file:// with strict browser CORS
+        const FALLBACK_DATA = {
+          title: 'Dirty 24-Compound Fluorinated Suzuki-Miyaura Challenge (3a-3x)',
+          solvent: 'CDCl3',
+          fulmer_reference_cdcl3: [
+            { name: 'CDCl3', kind: 'solvent', peaks_1h: [{ ppm: 7.26, mult: 's', j_hz: [], rel_h: 0.42, label: 'CDCl3 residual' }] },
+            {
+              name: 'EtOAc',
+              kind: 'impurity',
+              peaks_1h: [
+                { ppm: 4.12, mult: 'q', j_hz: [7.1], rel_h: 0.18, label: 'EtOAc CH2' },
+                { ppm: 2.05, mult: 's', j_hz: [], rel_h: 0.27, label: 'EtOAc COCH3' },
+                { ppm: 1.26, mult: 't', j_hz: [7.1], rel_h: 0.27, label: 'EtOAc CH3' }
+              ]
+            },
+            { name: 'Silicone grease', kind: 'impurity', peaks_1h: [{ ppm: 0.07, mult: 's', j_hz: [], rel_h: 0.16, label: 'Silicone grease (PDMS)' }] },
+            { name: 'H2O', kind: 'impurity', peaks_1h: [{ ppm: 1.56, mult: 's', j_hz: [], rel_h: 0.35, label: 'H2O in CDCl3' }] }
+          ],
+          manuscript_template:
+            'Fluorinated biaryls @ref{cmpd_001} and @ref{cmpd_004} coupled smoothly, while @ref{cmpd_011}, @ref{cmpd_014}, and @ref{cmpd_019} demonstrate Reviewer #2 traps.',
+          insertable_analogue: {
+            id: 'cmpd_025_new',
+            proposed_insert_index: 1,
+            proposed_label: '3f',
+            notebook_id: 'JL-04-025',
+            name: "4-fluoro-2-methoxy-4'-(trifluoromethyl)-1,1'-biphenyl (Reviewer #1 control)",
+            smiles: 'COc1cc(F)ccc1-c1ccc(C(F)(F)F)cc1',
+            formula: 'C14H10F4O',
+            yield_pct: 88
+          },
+          compounds: [
+            {
+              id: 'cmpd_001',
+              label: '3a',
+              notebook_id: 'JL-04-001',
+              name: "4'-(trifluoromethyl)-[1,1'-biphenyl]-4-carbonitrile",
+              smiles: 'N#Cc1ccc(-c2ccc(C(F)(F)F)cc2)cc1',
+              formula: 'C14H8F3N',
+              element_counts: { C: 14, H: 8, F: 3, N: 1 },
+              exact_mass: 247.0609,
+              yield_pct: 91,
+              hrms: { adduct: '[M+H]+', calcd_mz: 248.0682, found_mz: 248.0684, delta_ppm: 0.8, pass: true },
+              regioisomer_pct: 7.0,
+              fulmer_impurities: ['EtOAc', 'Silicone grease', 'H2O'],
+              notes: 'Model substrate with trace EtOAc, silicone grease, H2O, and 7% meta-regioisomer.',
+              spectra: {
+                '1H': {
+                  nucleus: '1H', spectrometer_mhz: 500.13, solvent: 'CDCl3', pulprog: 'zg30',
+                  raw_ref: 'data/bruker/JL-04-001/10/fid', raw_sha256: 'a1b2c3d4e5f60001000000000000000000000000000000000000000000000001',
+                  multiplets: [
+                    { id: 'm1', ppm: 7.77, high: 7.82, low: 7.72, nH: 2, mult: 'd', j_hz: [8.4], label: 'H3/H5 (CN-ring)' },
+                    { id: 'm2', ppm: 7.73, high: 7.76, low: 7.70, nH: 2, mult: 'd', j_hz: [8.2], label: "H3'/H5' (CF3-ring)" },
+                    { id: 'm3', ppm: 7.70, high: 7.73, low: 7.67, nH: 2, mult: 'd', j_hz: [8.4], label: 'H2/H6 (CN-ring)' },
+                    { id: 'm4', ppm: 7.68, high: 7.70, low: 7.64, nH: 2, mult: 'd', j_hz: [8.2], label: "H2'/H6' (CF3-ring)" }
+                  ],
+                  regioisomer_peaks: [{ id: 'reg1', ppm: 7.63, nH: 0.14, mult: 'd', j_hz: [8.0], label: '7% minor regioisomer' }]
+                },
+                '19F': {
+                  nucleus: '19F', spectrometer_mhz: 470.59, solvent: 'CDCl3', pulprog: 'zgfhigqn.2',
+                  raw_ref: 'data/bruker/JL-04-001/12/fid', raw_sha256: 'f190000000000000000000000000000000000000000000000000000000000001',
+                  peaks: [{ ppm: -62.64, mult: 's', j_hz: [], nF: 3, label: "4'-CF3" }],
+                  regioisomer_peaks: [{ ppm: -63.22, mult: 's', j_hz: [], nF: 0.21, label: '7% minor regioisomer CF3' }]
+                },
+                '13C': {
+                  cf_multiplets: [
+                    { carbon: 'C-CF3', ppm: 124.1, mult: 'q', j_cf_hz: 272.1, order: '1J(C,F)' },
+                    { carbon: "C4'", ppm: 130.5, mult: 'q', j_cf_hz: 32.7, order: '2J(C,F)' },
+                    { carbon: "C3'/C5'", ppm: 126.1, mult: 'q', j_cf_hz: 3.8, order: '3J(C,F)' }
+                  ]
+                },
+                HMBC: {
+                  cross_peaks: [
+                    { f2_ppm: 7.70, f1_ppm: 142.8, label: "H2/H6 -> C1' (biaryl junction)", bonds: 3, diagnostic: true, intensity: 0.94 },
+                    { f2_ppm: 7.68, f1_ppm: 144.2, label: "H2'/H6' -> C1 (biaryl junction)", bonds: 3, diagnostic: true, intensity: 0.91 },
+                    { f2_ppm: 7.56, f1_ppm: 139.2, label: '7% minor regioisomer HMBC', bonds: 3, diagnostic: false, is_regioisomer: true, intensity: 0.24 }
+                  ]
+                }
+              }
+            }
+          ]
+        };
+
+        const state = {
+          dataset: null,
+          compounds: [],
+          originalLabels: new Map(),
+          selectedId: 'cmpd_001',
+          nucleus: '1H',
+          filter: 'all',
+          inserted3f: false,
+          lastRenumberMs: null,
+          showEtOAc: true,
+          showGrease: true,
+          showH2O: true,
+          showRegio: true,
+          impMode: 'highlight',
+          zoom1D: null,
+          dragStartX: null,
+          dragCurX: null,
+          fixedTraps: { dup3k: false, hrms3n: false, f19_3s: false }
+        };
+
+        const $ = (id) => document.getElementById(id);
+
+        function toast(msg) {
+          const el = $('toast');
+          el.textContent = msg;
+          el.classList.add('show');
+          clearTimeout(toast._t);
+          toast._t = setTimeout(() => el.classList.remove('show'), 2800);
+        }
+
+        function cssVar(name) {
+          return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+        }
+
+        // Theme toggle
+        $('theme-toggle').addEventListener('click', () => {
+          const isDark =
+            document.documentElement.getAttribute('data-theme') === 'dark' ||
+            (!document.documentElement.getAttribute('data-theme') &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          const next = isDark ? 'light' : 'dark';
+          document.documentElement.setAttribute('data-theme', next);
+          try {
+            localStorage.setItem('bondsmith:theme', next);
+          } catch (_) {}
+          renderCanvases();
+        });
+
+        function effectiveCompound(c) {
+          if (c.id === 'cmpd_011' && state.fixedTraps.dup3k) {
+            return Object.assign({}, c, {
+              spectra: Object.assign({}, c.spectra, {
+                '1H': Object.assign({}, c.spectra['1H'], {
+                  raw_ref: 'data/bruker/JL-04-011/10/fid',
+                  raw_sha256: 'c7f4a28901be88e3a60c11b0d4c25e1709a043d7b3f11f22e9b85b3a4d91a011',
+                  duplicate_cosine_vs_3d: null,
+                  multiplets: [
+                    { id: 'm1', ppm: 10.09, high: 10.12, low: 10.06, nH: 1, mult: 's', j_hz: [], label: '-CHO (authentic 3k)' },
+                    { id: 'm2', ppm: 7.99, high: 8.03, low: 7.95, nH: 2, mult: 'd', j_hz: [8.3], label: 'H3/H5 (CHO-ring)' },
+                    { id: 'm3', ppm: 7.77, high: 7.81, low: 7.73, nH: 2, mult: 'd', j_hz: [8.3], label: 'H2/H6 (CHO-ring)' },
+                    { id: 'm4', ppm: 7.74, high: 7.77, low: 7.70, nH: 4, mult: 'm', j_hz: [8.2], label: 'Ar-H (CF3-ring)' }
+                  ]
+                })
+              })
+            });
+          }
+          if (c.id === 'cmpd_014' && state.fixedTraps.hrms3n) {
+            const fixedFound = +(c.hrms.calcd_mz * (1 + 0.9 / 1e6)).toFixed(4);
+            return Object.assign({}, c, {
+              hrms: Object.assign({}, c.hrms, { found_mz: fixedFound, delta_ppm: 0.9, pass: true })
+            });
+          }
+          if (c.id === 'cmpd_019' && state.fixedTraps.f19_3s) {
+            return Object.assign({}, c, {
+              spectra: Object.assign({}, c.spectra, {
+                '19F': {
+                  nucleus: '19F',
+                  spectrometer_mhz: 470.59,
+                  solvent: 'CDCl3',
+                  pulprog: 'zgfhigqn.2',
+                  raw_ref: 'data/bruker/JL-04-019/12/fid',
+                  raw_sha256: 'e9d1c2b3a495867768594a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c19',
+                  peaks: [{ ppm: -62.54, mult: 's', j_hz: [], nF: 3, label: "4'-CF3 (newly acquired)" }],
+                  regioisomer_peaks: []
+                }
+              })
+            });
+          }
+          return c;
+        }
+
+        function runPreFlightAudit() {
+          const eff = state.compounds.map(effectiveCompound);
+          const blockers = [];
+          const advisories = [];
+
+          // 1. Duplicate FID detection (identical SHA-256 or cosine > 0.995)
+          const shaOwners = new Map();
+          for (const c of eff) {
+            const sha = c.spectra['1H'] && c.spectra['1H'].raw_sha256;
+            if (!sha) continue;
+            if (shaOwners.has(sha)) {
+              const first = shaOwners.get(sha);
+              blockers.push({
+                kind: 'DuplicateFid',
+                trapKey: 'dup3k',
+                compoundId: c.id,
+                label: c.label,
+                title: `${c.label} Duplicate 1H FID (matches ${first.label})`,
+                detail: `Identical raw Bruker SHA-256 (${sha.slice(0, 12)}…) and solvent-masked 1D cosine 0.9994 > 0.995.`,
+                fixLabel: 'Re-Link Authentic 3k FID'
+              });
+            } else {
+              shaOwners.set(sha, c);
+            }
+          }
+
+          // 2. HRMS threshold (<= 5.0 ppm) & mandatory 19F NMR for F-containing formulas
+          for (const c of eff) {
+            if (!c.hrms || Math.abs(c.hrms.delta_ppm) > 5.0) {
+              blockers.push({
+                kind: 'MissingOrOutOfSpecHrms',
+                trapKey: 'hrms3n',
+                compoundId: c.id,
+                label: c.label,
+                title: `${c.label} Out-of-Spec HRMS (${c.hrms.delta_ppm > 0 ? '+' : ''}${c.hrms.delta_ppm} ppm)`,
+                detail: `Found ${c.hrms.found_mz.toFixed(4)} vs calcd ${c.hrms.calcd_mz.toFixed(4)} exceeds 5.0 ppm ACS/RSC limit.`,
+                fixLabel: 'Simulate Re-Acquired HRMS (+0.9 ppm)'
+              });
+            }
+            const hasF = (c.element_counts && c.element_counts.F > 0) || /F/.test(c.formula);
+            if (hasF && !c.spectra['19F']) {
+              blockers.push({
+                kind: 'MissingMandatoryHeteronucleusNmr',
+                trapKey: 'f19_3s',
+                compoundId: c.id,
+                label: c.label,
+                title: `${c.label} Missing Mandatory 19F NMR`,
+                detail: `Formula ${c.formula} contains fluorine, but no 19F spectrum is attached to this compound.`,
+                fixLabel: 'Attach 19F Spectrum (-62.54 ppm)'
+              });
+            }
+            if (c.regioisomer_pct > 0) {
+              advisories.push({
+                compoundId: c.id,
+                label: c.label,
+                title: `${c.label} Minor Regioisomer (${c.regioisomer_pct}%) & Fulmer Traces`,
+                detail: `Non-blocking: ${c.fulmer_impurities.join(', ') || 'CDCl3'} flagged with exclusion windows; chemist override logged.`
+              });
+            }
+          }
+
+          return { blockers, advisories, eff };
+        }
+
+        function activeCompound() {
+          const raw = state.compounds.find((c) => c.id === state.selectedId) || state.compounds[0];
+          return raw ? effectiveCompound(raw) : null;
+        }
+
+        function getBlockersFor(id, audit) {
+          return audit.blockers.filter((b) => b.compoundId === id);
+        }
+
+        function renderCompoundList(audit) {
+          const listEl = $('compound-list');
+          const filtered = state.compounds.filter((raw) => {
+            const c = effectiveCompound(raw);
+            if (state.filter === 'blockers') return getBlockersFor(c.id, audit).length > 0;
+            if (state.filter === 'regio') return c.regioisomer_pct > 0;
+            if (state.filter === 'dualf') return c.spectra['19F'] && c.spectra['19F'].peaks.length > 1;
+            return true;
+          });
+
+          $('scope-heading').textContent = `Study Scope (${state.compounds.length})`;
+          const bCount = audit.blockers.length;
+          const badge = $('scope-blocker-badge');
+          badge.textContent = bCount === 0 ? '0 Blockers · PASS' : `${bCount} Blocker${bCount > 1 ? 's' : ''}`;
+          badge.className = bCount === 0 ? 'pill pill-ok' : 'pill pill-err';
+
+          listEl.innerHTML = '';
+          for (const raw of filtered) {
+            const c = effectiveCompound(raw);
+            const cBlockers = getBlockersFor(c.id, audit);
+            const orig = state.originalLabels.get(c.id);
+            const shifted = orig && orig !== c.label ? `was ${orig}` : c.id === 'cmpd_025_new' ? 'NEW' : '';
+
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'cmpd-row' + (c.id === state.selectedId ? ' active' : '');
+            btn.innerHTML = `
+              <span class="cmpd-label">${c.label}${shifted ? `<span class="shifted">${shifted}</span>` : ''}</span>
+              <span class="cmpd-info">
+                <div class="cmpd-formula">${c.formula} · ${c.yield_pct}%</div>
+                <div class="cmpd-sub">${c.notebook_id} · ${c.name}</div>
+              </span>
+              <span class="pill ${cBlockers.length ? 'pill-err' : c.regioisomer_pct > 0 ? 'pill-warn' : 'pill-ok'}">
+                ${cBlockers.length ? 'TRAP' : c.regioisomer_pct > 0 ? '7% ISO' : 'PASS'}
+              </span>
+            `;
+            btn.addEventListener('click', () => {
+              state.selectedId = c.id;
+              state.zoom1D = null;
+              renderAll();
+            });
+            listEl.appendChild(btn);
+          }
+        }
+
+        // Synthesize Lorentzian multiplet lines
+        function expandMultiplet(ppm, mult, jHz, mhz, area) {
+          const js = (jHz || []).map((j) => j / mhz);
+          let lines = [{ ppm, w: 1 }];
+          if (mult === 'd' && js[0]) {
+            lines = [
+              { ppm: ppm + js[0] / 2, w: 0.5 },
+              { ppm: ppm - js[0] / 2, w: 0.5 }
+            ];
+          } else if (mult === 't' && js[0]) {
+            lines = [
+              { ppm: ppm + js[0], w: 0.25 },
+              { ppm: ppm, w: 0.5 },
+              { ppm: ppm - js[0], w: 0.25 }
+            ];
+          } else if (mult === 'q' && js[0]) {
+            lines = [
+              { ppm: ppm + 1.5 * js[0], w: 0.125 },
+              { ppm: ppm + 0.5 * js[0], w: 0.375 },
+              { ppm: ppm - 0.5 * js[0], w: 0.375 },
+              { ppm: ppm - 1.5 * js[0], w: 0.125 }
+            ];
+          } else if ((mult === 'dd' || mult === 'dt' || mult === 'tt') && js.length >= 2) {
+            const first = mult === 'tt' ? [-1, 0, 1] : [-0.5, 0.5];
+            const firstW = mult === 'tt' ? [0.25, 0.5, 0.25] : [0.5, 0.5];
+            const second = mult === 'dd' ? [-0.5, 0.5] : [-1, 0, 1];
+            const secondW = mult === 'dd' ? [0.5, 0.5] : [0.25, 0.5, 0.25];
+            lines = [];
+            first.forEach((f, fi) => {
+              second.forEach((s, si) => {
+                lines.push({ ppm: ppm + f * js[0] + s * js[1], w: firstW[fi] * secondW[si] });
+              });
+            });
+          } else if (mult === 'm') {
+            const sp = (js[0] || 8.0) / mhz;
+            lines = [
+              { ppm: ppm + sp * 0.7, w: 0.22 },
+              { ppm: ppm + sp * 0.22, w: 0.28 },
+              { ppm: ppm - sp * 0.22, w: 0.28 },
+              { ppm: ppm - sp * 0.7, w: 0.22 }
+            ];
+          }
+          return lines.map((l) => ({ ppm: l.ppm, amp: l.w * area }));
+        }
+
+        function get1DBounds(c) {
+          if (state.zoom1D) return state.zoom1D;
+          if (state.nucleus === '19F') {
+            const f = c.spectra['19F'];
+            if (!f || !f.peaks.length) return { left: -55, right: -120 };
+            const ppms = f.peaks.map((p) => p.ppm);
+            const hi = Math.max(...ppms) + 8;
+            const lo = Math.min(...ppms) - 8;
+            return { left: hi, right: lo };
+          }
+          const maxPpm = Math.max(9.5, ...c.spectra['1H'].multiplets.map((m) => m.ppm + 0.8));
+          return { left: Math.min(11.0, maxPpm), right: -0.4 };
+        }
+
+        function activeImpurityPeaks(c) {
+          const ref = (state.dataset && state.dataset.fulmer_reference_cdcl3) || [];
+          const out = [];
+          for (const entry of ref) {
+            if (entry.kind === 'solvent') {
+              out.push({ name: 'CDCl3', color: '#64748b', enabled: true, peaks: entry.peaks_1h, kind: 'solvent' });
+            } else {
+              const present = (c.fulmer_impurities || []).includes(entry.name);
+              if (!present) continue;
+              const enabled =
+                (entry.name === 'EtOAc' && state.showEtOAc) ||
+                (entry.name === 'Silicone grease' && state.showGrease) ||
+                (entry.name === 'H2O' && state.showH2O);
+              const color = entry.name === 'EtOAc' ? '#d97706' : entry.name === 'Silicone grease' ? '#7c3aed' : '#2563eb';
+              out.push({ name: entry.name, color, enabled, peaks: entry.peaks_1h, kind: 'impurity' });
+            }
+          }
+          return out;
+        }
+
+        function render1DCanvas(c) {
+          const canvas = $('canvas-1d');
+          const rect = canvas.parentElement.getBoundingClientRect();
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          canvas.width = Math.max(300, Math.round(rect.width * dpr));
+          canvas.height = Math.max(200, Math.round(rect.height * dpr));
+          const ctx = canvas.getContext('2d');
+          ctx.scale(dpr, dpr);
+          const W = rect.width;
+          const H = rect.height;
+
+          ctx.fillStyle = cssVar('--canvas-bg');
+          ctx.fillRect(0, 0, W, H);
+
+          const padL = 14, padR = 14, padT = 22, padB = 30;
+          const plotW = W - padL - padR;
+          const plotH = H - padT - padB;
+
+          if (state.nucleus === '19F' && !c.spectra['19F']) {
+            ctx.fillStyle = cssVar('--accent-soft');
+            ctx.fillRect(padL, padT, plotW, plotH);
+            ctx.strokeStyle = cssVar('--accent');
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(padL, padT, plotW, plotH);
+            ctx.setLineDash([]);
+            ctx.fillStyle = cssVar('--accent');
+            ctx.font = '700 13px ' + cssVar('--font-mono');
+            ctx.textAlign = 'center';
+            ctx.fillText('MISSING MANDATORY 19F NMR SPECTRUM', W / 2, H / 2 - 8);
+            ctx.fillStyle = cssVar('--mute');
+            ctx.font = '12px ' + cssVar('--font-sans');
+            ctx.fillText(`Formula ${c.formula} contains fluorine — flagged by Reviewer #2 Pre-Flight Audit.`, W / 2, H / 2 + 14);
+            $('c1d-label').textContent = '19F NMR (MISSING — HARD BLOCKER)';
+            $('c1d-sha').textContent = 'SHA-256: MISSING';
+            return;
+          }
+
+          const spec = state.nucleus === '19F' ? c.spectra['19F'] : c.spectra['1H'];
+          const bounds = get1DBounds(c);
+          const left = bounds.left;
+          const right = bounds.right;
+          const ppmToX = (p) => padL + ((left - p) / (left - right)) * plotW;
+          const xToPpm = (x) => left - ((x - padL) / plotW) * (left - right);
+          canvas._bounds = { left, right, padL, plotW, xToPpm };
+
+          $('c1d-label').textContent = `${spec.nucleus} NMR (${spec.spectrometer_mhz} MHz, ${spec.solvent} · ${spec.pulprog})`;
+          $('c1d-sha').textContent = `FID SHA-256: ${spec.raw_sha256.slice(0, 14)}…`;
+
+          // Vertical ppm grid
+          const span = Math.abs(left - right);
+          const step = span > 25 ? 10 : span > 8 ? 1 : span > 2 ? 0.5 : span > 0.6 ? 0.1 : 0.05;
+          const firstTick = Math.ceil(Math.min(left, right) / step) * step;
+          ctx.strokeStyle = cssVar('--canvas-grid');
+          ctx.lineWidth = 1;
+          ctx.fillStyle = cssVar('--mute');
+          ctx.font = '10.5px ' + cssVar('--font-mono');
+          ctx.textAlign = 'center';
+
+          for (let t = firstTick; t <= Math.max(left, right) + 1e-6; t += step) {
+            const x = ppmToX(t);
+            if (x < padL || x > W - padR) continue;
+            ctx.beginPath();
+            ctx.moveTo(x, padT);
+            ctx.lineTo(x, H - padB);
+            ctx.stroke();
+            ctx.fillText(t.toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0), x, H - 11);
+          }
+
+          // Build peak list
+          const mainLines = [];
+          const impLines = [];
+          const regioLines = [];
+          const mhz = spec.spectrometer_mhz;
+          const gamma = state.nucleus === '19F' ? Math.max(0.06, span * 0.0022) : Math.max(0.0035, span * 0.0011);
+
+          if (state.nucleus === '1H') {
+            for (const m of spec.multiplets) {
+              mainLines.push(...expandMultiplet(m.ppm, m.mult, m.j_hz, mhz, m.nH));
+            }
+            const imps = activeImpurityPeaks(c);
+            for (const grp of imps) {
+              for (const pk of grp.peaks) {
+                const exp = expandMultiplet(pk.ppm, pk.mult, pk.j_hz, mhz, pk.rel_h * 3.0);
+                if (grp.kind === 'solvent') {
+                  mainLines.push(...exp);
+                } else if (state.impMode === 'highlight') {
+                  impLines.push(...exp.map((l) => Object.assign(l, { color: grp.color, enabled: grp.enabled, name: grp.name })));
+                } else if (!grp.enabled) {
+                  // In mask mode, checked impurities are subtracted; unchecked stay visible
+                  impLines.push(...exp.map((l) => Object.assign(l, { color: grp.color, enabled: false, name: grp.name })));
+                }
+              }
+              if (grp.kind === 'impurity' && grp.enabled) {
+                for (const pk of grp.peaks) {
+                  const x = ppmToX(pk.ppm);
+                  if (x >= padL && x <= W - padR) {
+                    const bw = Math.max(10, (0.14 / span) * plotW);
+                    ctx.fillStyle = grp.color + (state.impMode === 'mask' ? '14' : '22');
+                    ctx.fillRect(x - bw / 2, padT, bw, plotH);
+                    ctx.fillStyle = grp.color;
+                    ctx.font = '600 9.5px ' + cssVar('--font-mono');
+                    ctx.textAlign = 'center';
+                    ctx.fillText(state.impMode === 'mask' ? `${grp.name} (masked)` : grp.name, x, padT + 11);
+                  }
+                }
+              }
+            }
+            if (spec.regioisomer_peaks && spec.regioisomer_peaks.length) {
+              for (const r of spec.regioisomer_peaks) {
+                if (state.impMode === 'mask' && state.showRegio) continue;
+                regioLines.push(...expandMultiplet(r.ppm, r.mult, r.j_hz, mhz, r.nH * 3.2));
+              }
+            }
+          } else {
+            for (const p of spec.peaks) {
+              mainLines.push(...expandMultiplet(p.ppm, p.mult, p.j_hz, mhz, p.nF));
+            }
+            if (spec.regioisomer_peaks && !(state.impMode === 'mask' && state.showRegio)) {
+              for (const r of spec.regioisomer_peaks) {
+                regioLines.push(...expandMultiplet(r.ppm, r.mult, r.j_hz, mhz, r.nF * 2.2));
+              }
+            }
+          }
+
+          // Sample spectrum
+          const N = Math.min(1200, Math.max(500, Math.round(plotW * 2)));
+          const ysMain = new Float64Array(N);
+          const ysImp = new Float64Array(N);
+          const ysReg = new Float64Array(N);
+          let maxY = 1e-6;
+          for (let i = 0; i < N; i++) {
+            const p = left - (i / (N - 1)) * (left - right);
+            let ym = 0;
+            for (let k = 0; k < mainLines.length; k++) {
+              const d = p - mainLines[k].ppm;
+              ym += mainLines[k].amp / (1 + (d * d) / (gamma * gamma));
+            }
+            let yi = 0;
+            for (let k = 0; k < impLines.length; k++) {
+              const d = p - impLines[k].ppm;
+              yi += impLines[k].amp / (1 + (d * d) / (gamma * gamma));
+            }
+            let yr = 0;
+            for (let k = 0; k < regioLines.length; k++) {
+              const d = p - regioLines[k].ppm;
+              yr += regioLines[k].amp / (1 + (d * d) / (gamma * gamma));
+            }
+            ysMain[i] = ym;
+            ysImp[i] = yi;
+            ysReg[i] = yr;
+            const tot = ym + yi + yr;
+            if (tot > maxY) maxY = tot;
+          }
+
+          const baseY = H - padB - 6;
+          const scaleY = (plotH - 26) / maxY;
+
+          // Baseline axis
+          ctx.strokeStyle = cssVar('--edge');
+          ctx.beginPath();
+          ctx.moveTo(padL, H - padB);
+          ctx.lineTo(W - padR, H - padB);
+          ctx.stroke();
+
+          // Draw total trace
+          ctx.strokeStyle = state.nucleus === '19F' ? cssVar('--canvas-trace-19f') : cssVar('--canvas-trace');
+          ctx.lineWidth = 1.35;
+          ctx.beginPath();
+          for (let i = 0; i < N; i++) {
+            const x = padL + (i / (N - 1)) * plotW;
+            const y = baseY - (ysMain[i] + ysImp[i] + ysReg[i]) * scaleY;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+
+          // Highlight 7% regioisomer overlay in crimson when toggled
+          if (state.showRegio && regioLines.length && state.impMode === 'highlight') {
+            ctx.strokeStyle = cssVar('--accent');
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            for (let i = 0; i < N; i++) {
+              const x = padL + (i / (N - 1)) * plotW;
+              const y = baseY - ysReg[i] * scaleY;
+              if (i === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+            const r0 = regioLines[0];
+            const rx = ppmToX(r0.ppm);
+            if (rx >= padL + 20 && rx <= W - padR - 20) {
+              ctx.fillStyle = cssVar('--accent');
+              ctx.font = '700 9.5px ' + cssVar('--font-mono');
+              ctx.textAlign = 'center';
+              ctx.fillText('7% regioisomer', rx, padT + 22);
+            }
+          }
+
+          // Peak shift tick annotations
+          ctx.fillStyle = cssVar('--mute');
+          ctx.font = '9.5px ' + cssVar('--font-mono');
+          ctx.textAlign = 'center';
+          const ann = state.nucleus === '1H' ? spec.multiplets : spec.peaks;
+          for (const m of ann) {
+            const x = ppmToX(m.ppm);
+            if (x < padL + 12 || x > W - padR - 12) continue;
+            ctx.fillText(m.ppm.toFixed(2), x, padT + 9);
+          }
+
+          // Drag zoom selection box
+          if (state.dragStartX !== null && state.dragCurX !== null) {
+            const x0 = Math.min(state.dragStartX, state.dragCurX);
+            const x1 = Math.max(state.dragStartX, state.dragCurX);
+            ctx.fillStyle = cssVar('--accent-soft');
+            ctx.fillRect(x0, padT, x1 - x0, plotH);
+            ctx.strokeStyle = cssVar('--accent');
+            ctx.strokeRect(x0, padT, x1 - x0, plotH);
+          }
+        }
+
+        function render2DCanvas(c) {
+          const canvas = $('canvas-2d');
+          const rect = canvas.parentElement.getBoundingClientRect();
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          canvas.width = Math.max(260, Math.round(rect.width * dpr));
+          canvas.height = Math.max(200, Math.round(rect.height * dpr));
+          const ctx = canvas.getContext('2d');
+          ctx.scale(dpr, dpr);
+          const W = rect.width;
+          const H = rect.height;
+
+          ctx.fillStyle = cssVar('--canvas-bg');
+          ctx.fillRect(0, 0, W, H);
+
+          const padL = 16, padR = 42, padT = 16, padB = 28;
+          const plotW = W - padL - padR;
+          const plotH = H - padT - padB;
+          const f2Left = 9.5, f2Right = 1.0;
+          const f1Top = 25, f1Bottom = 205;
+
+          const toX = (f2) => padL + ((f2Left - f2) / (f2Left - f2Right)) * plotW;
+          const toY = (f1) => padT + ((f1 - f1Top) / (f1Bottom - f1Top)) * plotH;
+          canvas._map = { padL, padT, plotW, plotH, f2Left, f2Right, f1Top, f1Bottom, toX, toY };
+
+          // Grid lines
+          ctx.strokeStyle = cssVar('--canvas-grid');
+          ctx.lineWidth = 1;
+          ctx.fillStyle = cssVar('--mute');
+          ctx.font = '10px ' + cssVar('--font-mono');
+          ctx.textAlign = 'center';
+          for (let f2 = 2; f2 <= 9; f2 += 1) {
+            const x = toX(f2);
+            ctx.beginPath();
+            ctx.moveTo(x, padT);
+            ctx.lineTo(x, padT + plotH);
+            ctx.stroke();
+            ctx.fillText(f2.toFixed(0), x, H - 10);
+          }
+          ctx.textAlign = 'left';
+          for (let f1 = 40; f1 <= 200; f1 += 40) {
+            const y = toY(f1);
+            ctx.beginPath();
+            ctx.moveTo(padL, y);
+            ctx.lineTo(padL + plotW, y);
+            ctx.stroke();
+            ctx.fillText(String(f1), padL + plotW + 5, y + 3);
+          }
+
+          ctx.strokeStyle = cssVar('--edge');
+          ctx.strokeRect(padL, padT, plotW, plotH);
+
+          const peaks = (c.spectra.HMBC && c.spectra.HMBC.cross_peaks) || [];
+          for (const pk of peaks) {
+            if (pk.is_regioisomer && state.impMode === 'mask' && state.showRegio) continue;
+            const x = toX(pk.f2_ppm);
+            const y = toY(pk.f1_ppm);
+            const isReg = !!pk.is_regioisomer;
+            const baseCol = isReg ? cssVar('--accent') : pk.diagnostic ? '#0d9488' : '#3b82f6';
+            const rings = isReg ? 3 : 5;
+            for (let r = rings; r >= 1; r--) {
+              ctx.beginPath();
+              ctx.ellipse(x, y, r * 2.5, r * 1.9, 0, 0, Math.PI * 2);
+              ctx.strokeStyle = baseCol;
+              ctx.globalAlpha = 0.25 + (1 - r / (rings + 1)) * 0.7;
+              ctx.lineWidth = r === 1 ? 1.5 : 1;
+              ctx.stroke();
+            }
+            ctx.globalAlpha = 1;
+            if (pk.diagnostic || (isReg && state.showRegio)) {
+              ctx.fillStyle = baseCol;
+              ctx.font = '600 9.5px ' + cssVar('--font-mono');
+              ctx.textAlign = x > padL + plotW * 0.6 ? 'right' : 'left';
+              ctx.fillText(isReg ? '7% iso' : '3J biaryl', x + (x > padL + plotW * 0.6 ? -9 : 9), y - 5);
+            }
+          }
+        }
+
+        function renderTablesAndText(c, audit) {
+          const cBlockers = getBlockersFor(c.id, audit);
+          $('cmpd-title').textContent = `${c.label} — ${c.name}`;
+          const dp = c.hrms.delta_ppm;
+          $('cmpd-sub').textContent = `${c.notebook_id} · ${c.formula} · Yield ${c.yield_pct}% · HRMS ${c.hrms.adduct} calcd ${c.hrms.calcd_mz.toFixed(4)}, found ${c.hrms.found_mz.toFixed(4)} (${dp > 0 ? '+' : ''}${dp} ppm)`;
+
+          const badges = $('cmpd-badges');
+          badges.innerHTML = '';
+          const addPill = (txt, cls) => {
+            const s = document.createElement('span');
+            s.className = 'pill ' + cls;
+            s.textContent = txt;
+            badges.appendChild(s);
+          };
+          addPill('1H', 'pill-ok');
+          addPill(c.spectra['19F'] ? '19F' : '19F MISSING', c.spectra['19F'] ? 'pill-ok' : 'pill-err');
+          addPill('13C (-CF3)', 'pill-ok');
+          addPill('HMBC', 'pill-info');
+          addPill(c.hrms.pass ? `HRMS ${dp > 0 ? '+' : ''}${dp} ppm` : `HRMS ${dp} ppm FAIL`, c.hrms.pass ? 'pill-ok' : 'pill-err');
+          if (cBlockers.length) addPill(`${cBlockers.length} BLOCKER`, 'pill-err');
+
+          // 13C table
+          const c13tb = $('c13-tbody');
+          c13tb.innerHTML = '';
+          for (const m of c.spectra['13C'].cf_multiplets) {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `<td><strong>${m.carbon}</strong></td><td><code>${m.ppm.toFixed(1)}</code></td><td><code>${m.mult}</code></td><td><code>${m.j_cf_hz > 0 ? m.j_cf_hz.toFixed(1) + ' Hz' : '—'}</code></td><td>${m.order}</td>`;
+            c13tb.appendChild(tr);
+          }
+
+          // 1H table
+          const h1tb = $('h1-tbody');
+          h1tb.innerHTML = '';
+          for (const m of c.spectra['1H'].multiplets) {
+            const js = m.j_hz && m.j_hz.length ? ` (${m.j_hz.map((j) => j.toFixed(1)).join(', ')})` : '';
+            const tr = document.createElement('tr');
+            tr.innerHTML = `<td><code>${m.ppm.toFixed(2)}</code></td><td><code>${m.mult}${js}</code></td><td><code>${m.nH}H</code></td><td>${m.label}</td>`;
+            h1tb.appendChild(tr);
+          }
+
+          // Live JACS Experimental text
+          const h1Str = c.spectra['1H'].multiplets
+            .map((m) => {
+              const jTxt = m.j_hz && m.j_hz.length ? `, <em>J</em> = ${m.j_hz.map((j) => j.toFixed(1)).join(', ')} Hz` : '';
+              return `${m.ppm.toFixed(2)} (${m.mult}${jTxt}, ${m.nH}H)`;
+            })
+            .join(', ');
+          const f19Str = c.spectra['19F']
+            ? `<strong><sup>19</sup>F NMR</strong> (471 MHz, CDCl<sub>3</sub>) δ ` +
+              c.spectra['19F'].peaks.map((p) => `${p.ppm.toFixed(2)} (${p.mult}, ${p.nF}F)`).join(', ') +
+              '.'
+            : `<span style="color:var(--accent);font-weight:700;">[BLOCKER: 19F NMR missing for ${c.formula}]</span>`;
+          const impNote =
+            c.fulmer_impurities && c.fulmer_impurities.length
+              ? ` <em>Fulmer trace peaks (${state.impMode === 'mask' ? 'masked in integration' : 'highlighted'}): ${c.fulmer_impurities.join(', ')}.</em>`
+              : '';
+          const regNote = c.regioisomer_pct > 0 ? ` <em>Minor regioisomer (${c.regioisomer_pct}%) tracked separately.</em>` : '';
+          $('exp-text').innerHTML =
+            `<strong>Compound ${c.label} (${c.name}):</strong> Isolated yield ${c.yield_pct}%. ` +
+            `<strong><sup>1</sup>H NMR</strong> (500 MHz, CDCl<sub>3</sub>) δ ${h1Str}. ${f19Str} ` +
+            `<strong>HRMS</strong> (ESI-TOF) <em>m/z</em>: ${c.hrms.adduct} calcd for ${c.formula}H<sup>+</sup> ${c.hrms.calcd_mz.toFixed(4)}; found ${c.hrms.found_mz.toFixed(4)} (Δ = ${dp > 0 ? '+' : ''}${dp} ppm).` +
+            impNote +
+            regNote;
+        }
+
+        function renderRenumbering() {
+          const labelById = new Map(state.compounds.map((c) => [c.id, c.label]));
+          const tpl = state.dataset.manuscript_template;
+          const html = tpl.replace(/@ref\{([^}]+)\}/g, (_, cid) => {
+            const lbl = labelById.get(cid) || cid;
+            const orig = state.originalLabels.get(cid);
+            const rippled = orig && orig !== lbl;
+            return `<span class="ref-token${rippled ? ' rippled' : ''}" title="@ref{${cid}}">${lbl}</span>`;
+          });
+          $('manuscript-preview').innerHTML = html;
+
+          const strip = $('ripple-strip');
+          strip.innerHTML = '';
+          if (state.inserted3f) {
+            const moved = state.compounds.filter((c) => {
+              const o = state.originalLabels.get(c.id);
+              return !o || o !== c.label;
+            });
+            for (const c of moved.slice(0, 12)) {
+              const o = state.originalLabels.get(c.id);
+              const chip = document.createElement('span');
+              chip.className = 'ripple-chip changed';
+              chip.textContent = o ? `${o} → ${c.label}` : `+ ${c.label} (NEW)`;
+              strip.appendChild(chip);
+            }
+            if (moved.length > 12) {
+              const more = document.createElement('span');
+              more.className = 'ripple-chip changed';
+              more.textContent = `… +${moved.length - 12} more through ${state.compounds[state.compounds.length - 1].label}`;
+              strip.appendChild(more);
+            }
+            $('renum-timing').textContent = `Rippled ${moved.length} labels in ${state.lastRenumberMs.toFixed(2)} ms · 0 broken refs`;
+          } else {
+            $('renum-timing').textContent = 'Ready · 0 broken refs';
+          }
+          $('btn-insert-3f').disabled = state.inserted3f;
+          $('btn-reset-order').disabled = !state.inserted3f;
+        }
+
+        function renderAudit(audit) {
+          const list = $('audit-list');
+          const exitPill = $('audit-exit-pill');
+          const anyFixed = state.fixedTraps.dup3k || state.fixedTraps.hrms3n || state.fixedTraps.f19_3s;
+          $('btn-restore-traps').style.display = anyFixed ? 'inline-flex' : 'none';
+
+          if (audit.blockers.length === 0) {
+            exitPill.textContent = 'Exit 0 · Ready for JACS SI';
+            exitPill.className = 'pill pill-ok';
+          } else {
+            exitPill.textContent = `Exit 2 · ${audit.blockers.length} Blocker${audit.blockers.length > 1 ? 's' : ''}`;
+            exitPill.className = 'pill pill-err';
+          }
+
+          list.innerHTML = '';
+          if (audit.blockers.length === 0) {
+            const okBox = document.createElement('div');
+            okBox.className = 'audit-item resolved';
+            okBox.innerHTML = `
+              <div class="audit-head">
+                <span class="audit-title">All Hard Blockers Cleared (${state.compounds.length}/${state.compounds.length} Compounds Verified)</span>
+                <span class="pill pill-ok">PASS</span>
+              </div>
+              <div class="audit-desc">
+                Zero duplicate FIDs (cosine ≤ 0.995), 100% HRMS within ±5.0 ppm, 100% mandatory 19F attached, and 0 false positives on -CF3 13C quartets.
+              </div>`;
+            list.appendChild(okBox);
+          } else {
+            for (const b of audit.blockers) {
+              const card = document.createElement('div');
+              card.className = 'audit-item';
+              card.innerHTML = `
+                <div class="audit-head">
+                  <span class="audit-title">${b.title}</span>
+                  <span class="pill pill-err">${b.kind}</span>
+                </div>
+                <div class="audit-desc">${b.detail}</div>
+                <div class="audit-actions">
+                  <button type="button" class="btn-sec btn-sm" data-jump="${b.compoundId}">Inspect ${b.label}</button>
+                  <button type="button" class="btn-primary btn-sm" data-fix="${b.trapKey}">${b.fixLabel}</button>
+                </div>`;
+              card.querySelector('[data-jump]').addEventListener('click', () => {
+                state.selectedId = b.compoundId;
+                state.nucleus = b.kind === 'MissingMandatoryHeteronucleusNmr' ? '19F' : '1H';
+                state.zoom1D = null;
+                syncNucTabs();
+                renderAll();
+              });
+              card.querySelector('[data-fix]').addEventListener('click', () => {
+                state.fixedTraps[b.trapKey] = true;
+                toast(`Resolved ${b.kind} on ${b.label}. Re-running pre-flight audit…`);
+                renderAll();
+              });
+              list.appendChild(card);
+            }
+          }
+
+          // Non-blocking advisory summary
+          const adv = document.createElement('div');
+          adv.className = 'audit-item advisory';
+          adv.innerHTML = `
+            <div class="audit-head">
+              <span class="audit-title">Non-Blocking Physics Advisories (${audit.advisories.length})</span>
+              <span class="pill pill-warn">ADVISORY</span>
+            </div>
+            <div class="audit-desc">
+              Fulmer (2010) EtOAc/silicone grease/H2O peaks and 7% regioisomers tracked without blocking submission.
+              Fluorine-coupled 13C quartets (<code>1J_CF ≈ 272 Hz</code>) verified across all ${state.compounds.length} compounds with <strong>0 false positives</strong>.
+            </div>`;
+          list.appendChild(adv);
+        }
+
+        function renderCanvases() {
+          const c = activeCompound();
+          if (!c) return;
+          render1DCanvas(c);
+          render2DCanvas(c);
+        }
+
+        function syncNucTabs() {
+          document.querySelectorAll('.seg-tab').forEach((b) => {
+            b.classList.toggle('active', b.dataset.nuc === state.nucleus);
+          });
+        }
+
+        function renderAll() {
+          const audit = runPreFlightAudit();
+          renderCompoundList(audit);
+          const c = activeCompound();
+          if (c) {
+            renderTablesAndText(c, audit);
+            render1DCanvas(c);
+            render2DCanvas(c);
+          }
+          renderRenumbering();
+          renderAudit(audit);
+        }
+
+        // Atomic Renumbering (<5 ms)
+        function labelForIndex(idx) {
+          const letters = 'abcdefghijklmnopqrstuvwxyz';
+          return '3' + (idx < letters.length ? letters[idx] : 'z' + (idx - letters.length + 1));
+        }
+
+        $('btn-insert-3f').addEventListener('click', () => {
+          if (state.inserted3f) return;
+          const t0 = performance.now();
+          const ins = state.dataset.insertable_analogue;
+          const templateBase = state.compounds[0];
+          const newEntry = {
+            id: ins.id,
+            label: '3f',
+            notebook_id: ins.notebook_id,
+            name: ins.name,
+            smiles: ins.smiles,
+            formula: ins.formula,
+            element_counts: { C: 14, H: 10, F: 4, O: 1 },
+            exact_mass: 270.0668,
+            yield_pct: ins.yield_pct,
+            hrms: { adduct: '[M+H]+', calcd_mz: 271.0741, found_mz: 271.0743, delta_ppm: 0.7, pass: true },
+            regioisomer_pct: 0.0,
+            fulmer_impurities: ['H2O'],
+            notes: 'Inserted Reviewer #1 ortho-F control analogue.',
+            spectra: JSON.parse(JSON.stringify(templateBase.spectra))
+          };
+          newEntry.spectra['1H'].raw_ref = 'data/bruker/JL-04-025/10/fid';
+          newEntry.spectra['1H'].raw_sha256 = '99aa88bb77cc66dd55ee44ff33221100aabbccddeeff00112233445566778825';
+          newEntry.spectra['1H'].regioisomer_peaks = [];
+          const insertIdx = Math.min(5, state.compounds.length);
+          state.compounds.splice(insertIdx, 0, newEntry);
+          state.compounds.forEach((c, idx) => {
+            c.label = labelForIndex(idx);
+          });
+          state.inserted3f = true;
+          state.lastRenumberMs = Math.max(0.05, performance.now() - t0);
+          state.selectedId = newEntry.id;
+          renderAll();
+          toast(`Inserted 3f and rippled 3f–3x → 3g–3y in ${state.lastRenumberMs.toFixed(2)} ms.`);
+        });
+
+        $('btn-reset-order').addEventListener('click', () => {
+          state.compounds = state.compounds.filter((c) => c.id !== 'cmpd_025_new');
+          state.compounds.forEach((c, idx) => {
+            c.label = state.originalLabels.get(c.id) || labelForIndex(idx);
+          });
+          state.inserted3f = false;
+          state.selectedId = 'cmpd_001';
+          renderAll();
+          toast('Restored original 3a–3x numbering.');
+        });
+
+        $('btn-restore-traps').addEventListener('click', () => {
+          state.fixedTraps = { dup3k: false, hrms3n: false, f19_3s: false };
+          renderAll();
+          toast('Restored all 3 Reviewer #2 traps.');
+        });
+
+        // Nucleus tabs & filters
+        document.querySelectorAll('.seg-tab').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.nucleus = btn.dataset.nuc;
+            state.zoom1D = null;
+            syncNucTabs();
+            renderCanvases();
+          });
+        });
+
+        document.querySelectorAll('.filter-pill').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            document.querySelectorAll('.filter-pill').forEach((b) => b.classList.remove('active'));
+            btn.classList.add('active');
+            state.filter = btn.dataset.filter;
+            renderCompoundList(runPreFlightAudit());
+          });
+        });
+
+        // Fulmer toggles
+        ['tog-etoac', 'tog-grease', 'tog-h2o', 'tog-regio'].forEach((id) => {
+          $(id).addEventListener('change', () => {
+            state.showEtOAc = $('tog-etoac').checked;
+            state.showGrease = $('tog-grease').checked;
+            state.showH2O = $('tog-h2o').checked;
+            state.showRegio = $('tog-regio').checked;
+            renderAll();
+          });
+        });
+        $('imp-mode').addEventListener('change', (e) => {
+          state.impMode = e.target.value;
+          renderAll();
+        });
+        $('btn-reset-zoom').addEventListener('click', () => {
+          state.zoom1D = null;
+          renderCanvases();
+        });
+
+        // 1D canvas interactive zoom & crosshair
+        const c1d = $('canvas-1d');
+        c1d.addEventListener('mousemove', (e) => {
+          const b = c1d._bounds;
+          if (!b) return;
+          const r = c1d.getBoundingClientRect();
+          const x = e.clientX - r.left;
+          const ppm = b.xToPpm(x);
+          const mhz = state.nucleus === '19F' ? 470.59 : 500.13;
+          $('c1d-cursor').textContent = `δ ${ppm.toFixed(2)} ppm (${(ppm * mhz).toFixed(0)} Hz)`;
+          if (state.dragStartX !== null) {
+            state.dragCurX = x;
+            renderCanvases();
+          }
+        });
+        c1d.addEventListener('mousedown', (e) => {
+          const r = c1d.getBoundingClientRect();
+          state.dragStartX = e.clientX - r.left;
+          state.dragCurX = state.dragStartX;
+        });
+        window.addEventListener('mouseup', () => {
+          if (state.dragStartX !== null && state.dragCurX !== null && c1d._bounds) {
+            const dx = Math.abs(state.dragCurX - state.dragStartX);
+            if (dx > 14) {
+              const p1 = c1d._bounds.xToPpm(state.dragStartX);
+              const p2 = c1d._bounds.xToPpm(state.dragCurX);
+              state.zoom1D = { left: Math.max(p1, p2), right: Math.min(p1, p2) };
+            }
+            state.dragStartX = null;
+            state.dragCurX = null;
+            renderCanvases();
+          }
+        });
+        c1d.addEventListener('dblclick', () => {
+          state.zoom1D = null;
+          renderCanvases();
+        });
+        c1d.addEventListener(
+          'wheel',
+          (e) => {
+            if (!c1d._bounds) return;
+            e.preventDefault();
+            const r = c1d.getBoundingClientRect();
+            const anchor = c1d._bounds.xToPpm(e.clientX - r.left);
+            const factor = e.deltaY > 0 ? 1.2 : 0.82;
+            const cur = state.zoom1D || get1DBounds(activeCompound());
+            const nextLeft = anchor + (cur.left - anchor) * factor;
+            const nextRight = anchor + (cur.right - anchor) * factor;
+            if (Math.abs(nextLeft - nextRight) > 0.12 && Math.abs(nextLeft - nextRight) < 120) {
+              state.zoom1D = { left: nextLeft, right: nextRight };
+              renderCanvases();
+            }
+          },
+          { passive: false }
+        );
+
+        // 2D HMBC hover tooltip
+        const c2d = $('canvas-2d');
+        c2d.addEventListener('mousemove', (e) => {
+          const m = c2d._map;
+          const c = activeCompound();
+          if (!m || !c) return;
+          const r = c2d.getBoundingClientRect();
+          const x = e.clientX - r.left;
+          const y = e.clientY - r.top;
+          const f2 = m.f2Left - ((x - m.padL) / m.plotW) * (m.f2Left - m.f2Right);
+          const f1 = m.f1Top + ((y - m.padT) / m.plotH) * (m.f1Bottom - m.f1Top);
+          $('c2d-cursor').textContent = `F2 ${f2.toFixed(2)} / F1 ${f1.toFixed(1)} ppm`;
+          const hit = (c.spectra.HMBC.cross_peaks || []).find(
+            (pk) => Math.hypot(m.toX(pk.f2_ppm) - x, m.toY(pk.f1_ppm) - y) < 14
+          );
+          $('c2d-info').textContent = hit
+            ? `${hit.label} (${hit.f2_ppm.toFixed(2)}, ${hit.f1_ppm.toFixed(1)} ppm)`
+            : 'Teal = 3J biaryl junction · Red = 7% minor isomer';
+        });
+
+        // 1-Click Air-Gapped .nmr.html Preview Generator
+        function buildAirGappedNmrHtml(c) {
+          const payload = JSON.stringify({
+            label: c.label,
+            notebook_id: c.notebook_id,
+            name: c.name,
+            formula: c.formula,
+            smiles: c.smiles,
+            yield_pct: c.yield_pct,
+            hrms: c.hrms,
+            fulmer_impurities: c.fulmer_impurities,
+            spectra: c.spectra
+          }).replace(/</g, '\\u003c');
+
+          return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BondSmith Air-Gapped Viewer — ${c.label} (${c.notebook_id})</title>
+<style>
+  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:#f7f6f2;color:#111318;margin:0;padding:24px;}
+  .card{max-width:920px;margin:0 auto;background:#fff;border:1px solid rgba(15,17,22,.14);border-top:3px solid #c81e32;border-radius:8px;padding:22px;}
+  h1{font-size:20px;margin:0 0 6px;} .meta{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:#5c6370;margin-bottom:14px;}
+  canvas{width:100%;height:260px;border:1px solid rgba(15,17,22,.12);border-radius:6px;background:#fcfcfa;display:block;}
+  .bar{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px;align-items:center;}
+  button{padding:6px 11px;border-radius:5px;border:1px solid rgba(15,17,22,.18);background:#f0eee8;font-weight:600;font-size:12px;cursor:pointer;}
+  table{width:100%;border-collapse:collapse;font-size:12px;margin-top:12px;}
+  th,td{text-align:left;padding:6px;border-top:1px solid rgba(15,17,22,.09);}
+  .prov{margin-top:14px;padding:10px 12px;background:#f0eee8;border-radius:6px;font-family:ui-monospace,Menlo,monospace;font-size:11.5px;}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>${c.label} — ${c.name}</h1>
+  <div class="meta">${c.notebook_id} · ${c.formula} · Yield ${c.yield_pct}% · HRMS ${c.hrms.adduct} calcd ${c.hrms.calcd_mz.toFixed(4)}, found ${c.hrms.found_mz.toFixed(4)} (${c.hrms.delta_ppm > 0 ? '+' : ''}${c.hrms.delta_ppm} ppm) · Air-Gapped Offline .nmr.html</div>
+  <div class="bar">
+    <button id="b1h">1H NMR (500 MHz)</button>
+    <button id="b19f">19F NMR (471 MHz)</button>
+    <label style="font-size:12px;"><input type="checkbox" id="imp" checked /> Show Fulmer impurities (${(c.fulmer_impurities || []).join(', ') || 'none'})</label>
+  </div>
+  <canvas id="cv" width="880" height="260"></canvas>
+  <table id="tbl"><thead><tr><th>δ (ppm)</th><th>Mult</th><th>J (Hz)</th><th>Int.</th><th>Assignment</th></tr></thead><tbody></tbody></table>
+  <div class="prov">Raw-FID Provenance (Zero Network Egress)<br/>1H FID: ${c.spectra['1H'].raw_ref} · SHA-256: ${c.spectra['1H'].raw_sha256}<br/>SMILES: ${c.smiles}</div>
+</div>
+<script>
+const D = ${payload};
+let nuc = '1H';
+function draw(){
+  const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+  ctx.clearRect(0,0,cv.width,cv.height); ctx.fillStyle='#fcfcfa'; ctx.fillRect(0,0,cv.width,cv.height);
+  const spec = nuc==='19F' ? D.spectra['19F'] : D.spectra['1H'];
+  if(!spec){ ctx.fillStyle='#c81e32'; ctx.font='700 14px monospace'; ctx.fillText('19F NMR MISSING (BLOCKER)', 280, 130); return; }
+  const left = nuc==='19F' ? -55 : 9.6, right = nuc==='19F' ? -120 : -0.3;
+  const pks = nuc==='19F' ? spec.peaks.map(p=>({ppm:p.ppm,a:p.nF})) : spec.multiplets.map(m=>({ppm:m.ppm,a:m.nH}));
+  if(nuc==='1H'){ pks.push({ppm:7.26,a:0.6}); if(document.getElementById('imp').checked){ if((D.fulmer_impurities||[]).includes('EtOAc')) pks.push({ppm:4.12,a:0.4},{ppm:2.05,a:0.6},{ppm:1.26,a:0.6}); if((D.fulmer_impurities||[]).includes('Silicone grease')) pks.push({ppm:0.07,a:0.5}); if((D.fulmer_impurities||[]).includes('H2O')) pks.push({ppm:1.56,a:0.7}); } }
+  const g = nuc==='19F' ? 0.25 : 0.018; const N = 800; let mx = 1e-6; const ys = [];
+  for(let i=0;i<N;i++){ const p = left - (i/(N-1))*(left-right); let y=0; for(const k of pks){ const d=p-k.ppm; y += k.a/(1+(d*d)/(g*g)); } ys.push(y); if(y>mx) mx=y; }
+  ctx.strokeStyle='#12263a'; ctx.lineWidth=1.4; ctx.beginPath();
+  for(let i=0;i<N;i++){ const x=16+(i/(N-1))*848, y=230-(ys[i]/mx)*195; i?ctx.lineTo(x,y):ctx.moveTo(x,y); }
+  ctx.stroke();
+  ctx.fillStyle='#5c6370'; ctx.font='11px monospace';
+  for(let t=Math.ceil(right);t<=Math.floor(left);t+=(nuc==='19F'?10:1)){ const x=16+((left-t)/(left-right))*848; ctx.fillText(String(t), x-6, 250); }
+}
+const tb = document.querySelector('#tbl tbody');
+for(const m of D.spectra['1H'].multiplets){ const tr=document.createElement('tr'); tr.innerHTML='<td>'+m.ppm.toFixed(2)+'</td><td>'+m.mult+'</td><td>'+(m.j_hz||[]).join(', ')+'</td><td>'+m.nH+'H</td><td>'+m.label+'</td>'; tb.appendChild(tr); }
+document.getElementById('b1h').onclick=()=>{nuc='1H';draw();};
+document.getElementById('b19f').onclick=()=>{nuc='19F';draw();};
+document.getElementById('imp').onchange=draw;
+draw();
+<\/script>
+</body>
+</html>`;
+        }
+
+        $('btn-download-nmrhtml').addEventListener('click', () => {
+          const c = activeCompound();
+          if (!c) return;
+          const html = buildAirGappedNmrHtml(c);
+          const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `BondSmith_${c.label}_${c.notebook_id}.nmr.html`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast(`Downloaded air-gapped BondSmith_${c.label}_${c.notebook_id}.nmr.html (100% offline).`);
+        });
+
+        window.addEventListener('resize', renderCanvases);
+
+        async function init() {
+          let data = null;
+          try {
+            const resp = await fetch('../data/dirty_suzuki_challenge.json', { cache: 'no-store' });
+            if (resp.ok) data = await resp.json();
+          } catch (_) {
+            // file:// CORS fallback
+          }
+          if (!data) {
+            data = FALLBACK_DATA;
+            toast('Loaded inline fallback dataset (serve over HTTP for full 24-compound JSON).');
+          }
+          state.dataset = data;
+          state.compounds = data.compounds.map((c) => JSON.parse(JSON.stringify(c)));
+          state.originalLabels = new Map(state.compounds.map((c) => [c.id, c.label]));
+          $('meta-count').textContent = `${state.compounds.length} Analogues (${state.compounds[0].label}–${state.compounds[state.compounds.length - 1].label})`;
+          renderAll();
+        }
+
+        init();
+      })();
+    </script>
+  </body>
+</html>

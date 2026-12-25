@@ -287,9 +287,14 @@ mod tests {
     fn canonical_keymaps_parse_with_zero_collisions() {
         let keymaps = load_keymaps_dir(&workspace_root().join("keymaps"))
             .expect("all canonical keymaps must load with zero intra-scope or Global collisions");
-        assert_eq!(keymaps.len(), 2, "expected organic_hover and spectroscopy keymaps");
+        assert_eq!(
+            keymaps.len(),
+            3,
+            "expected organic_hover, classic_organic, and spectroscopy keymaps"
+        );
 
         let organic = &keymaps["organic_hover"];
+        let classic = &keymaps["classic_organic"];
         let spectra = &keymaps["spectroscopy"];
 
         let count_scope = |km: &Keymap, scope: KeyScope| -> usize {
@@ -300,7 +305,16 @@ mod tests {
         assert_eq!(count_scope(organic, KeyScope::DrawHoverAtom), 36);
         assert_eq!(count_scope(organic, KeyScope::DrawHoverBond), 21);
         assert_eq!(count_scope(organic, KeyScope::DrawOpenSpace), 17);
+        assert_eq!(count_scope(classic, KeyScope::Global), 14);
+        assert_eq!(count_scope(classic, KeyScope::DrawHoverAtom), 37);
+        assert_eq!(count_scope(classic, KeyScope::DrawHoverBond), 22);
+        assert_eq!(count_scope(classic, KeyScope::DrawOpenSpace), 22);
         assert_eq!(count_scope(spectra, KeyScope::Spectra), 17);
+
+        validate_keymap_set(&[organic.clone(), spectra.clone()])
+            .expect("organic_hover + spectroscopy must have zero collisions");
+        validate_keymap_set(&[classic.clone(), spectra.clone()])
+            .expect("classic_organic + spectroscopy must have zero collisions");
     }
 
     #[test]

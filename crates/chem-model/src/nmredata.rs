@@ -21,7 +21,7 @@ use crate::ids::{AtomId, ChemTargetId, SpectralTargetId, SuperatomId};
 use crate::import::{ImportError, MAX_IMPORT_BYTES, MAX_IMPORT_RECORDS, import_mol};
 use crate::package::sha256_hex;
 use crate::scene::SceneGraph;
-use crate::study::Compound;
+use crate::study::{Compound, Study};
 
 /// Canonical NMReData format version emitted by this codec.
 pub const NMREDATA_VERSION: &str = "2.0";
@@ -459,6 +459,31 @@ impl NmreDataRecord {
         let mut record = Self::new(title, compound.structure.clone());
         record.smiles = compound.meta.smiles.clone();
         record.formula = compound.meta.formula.clone();
+        for (raw_k, raw_v) in &compound.meta.properties {
+            if let Ok(clean_k) = validate_tag_key(raw_k)
+                && !clean_k.eq_ignore_ascii_case("NAME")
+                && !is_managed_nmredata_tag(&clean_k)
+            {
+                let mut clean_lines = Vec::new();
+                let mut all_valid = true;
+                for line in raw_v.split(['\n', '\r']) {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match sanitize_sdf_tag_value(&clean_k, line) {
+                        Ok(cl) if !cl.is_empty() => clean_lines.push(cl),
+                        Ok(_) => {}
+                        Err(_) => {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if all_valid && !clean_lines.is_empty() {
+                    record.extra_tags.insert(clean_k, clean_lines.join("\n"));
+                }
+            }
+        }
 
         // Compute 1-based CTfile atom indices using the exact superatom-expansion slot walk
         // performed by `export::Ctab::build` so `NMREDATA_ASSIGNMENT` indices remain accurate
@@ -852,18 +877,78 @@ pub fn export_nmredata_sdf_multi(records: &[NmreDataRecord]) -> Result<String, N
     Ok(out)
 }
 
-/// Verifies that an exported NMReData `.sdf` record carries a matching `SHA256=<64-hex>`
+/// Exports **all** compounds in a [`Study`] (ordered by `study.manifest.compound_order`, followed
+/// by any remaining entries in `study.compounds`) into a single valid multi-record NMReData v2.0
+/// `.sdf` document.
+pub fn export_study_nmredata_sdf(study: &Study) -> Result<String, NmreDataError> {
+    if study.compounds.is_empty() {
+        return Err(NmreDataError::EmptyInput);
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut records = Vec::with_capacity(study.compounds.len());
+    for cid in &study.manifest.compound_order {
+        if visited.insert(cid.as_str())
+            && let Some(compound) = study.compounds.get(cid)
+        {
+            records.push(NmreDataRecord::from_compound(compound)?);
+        }
+    }
+    for (cid, compound) in &study.compounds {
+        if visited.insert(cid.as_str()) {
+            records.push(NmreDataRecord::from_compound(compound)?);
+        }
+    }
+    export_nmredata_sdf_multi(&records)
+}
+
+/// Verifies that every NMReData `.sdf` record in `sdf` carries a matching `SHA256=<64-hex>`
 /// provenance digest in `>  <NMREDATA_ID>`.
 pub fn verify_nmredata_provenance(sdf: &str) -> Result<bool, NmreDataError> {
-    let (canonical_without_id, embedded_id) = extract_provenance_parts(sdf)?;
-    let Some(id_val) = embedded_id else {
-        return Ok(false);
-    };
-    let Some(expected_hex) = id_val.strip_prefix("SHA256=") else {
-        return Ok(false);
-    };
-    let actual_hex = sha256_hex(canonical_without_id.as_bytes());
-    Ok(actual_hex.eq_ignore_ascii_case(expected_hex))
+    if sdf.len() > MAX_IMPORT_BYTES {
+        return Err(NmreDataError::ResourceLimitExceeded(format!(
+            "NMReData input size {} exceeds {MAX_IMPORT_BYTES} bytes",
+            sdf.len()
+        )));
+    }
+    if sdf.trim().is_empty() {
+        return Err(NmreDataError::EmptyInput);
+    }
+    let normalized = sdf.replace("\r\n", "\n");
+    let mut record_chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in normalized.split('\n') {
+        if line.trim() == "$$$$" {
+            if !cur.trim().is_empty() {
+                cur.push_str("$$$$\n");
+                record_chunks.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        } else {
+            cur.push_str(line);
+            cur.push('\n');
+        }
+    }
+    if !cur.trim().is_empty() {
+        record_chunks.push(cur);
+    }
+    if record_chunks.is_empty() {
+        return Err(NmreDataError::EmptyInput);
+    }
+    for chunk in &record_chunks {
+        let (canonical_without_id, embedded_id) = extract_provenance_parts(chunk)?;
+        let Some(id_val) = embedded_id else {
+            return Ok(false);
+        };
+        let Some(expected_hex) = id_val.strip_prefix("SHA256=") else {
+            return Ok(false);
+        };
+        let actual_hex = sha256_hex(canonical_without_id.as_bytes());
+        if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn export_single_record(record: &NmreDataRecord) -> Result<String, NmreDataError> {

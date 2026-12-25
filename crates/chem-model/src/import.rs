@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
 use crate::chem_ext::{
-    BracketKind, CoordinationBond, PolymerBracket, PolymerConnectivity, RepeatPattern,
-    ZeroOrderStyle, parse_v3000_enhanced_stereo, parse_v3000_sgroup_block,
+    BracketKind, CoordinationBond, EnhancedStereoGroup, EnhancedStereoKind, PolymerBracket,
+    PolymerConnectivity, RepeatPattern, ZeroOrderStyle, parse_v3000_enhanced_stereo,
+    parse_v3000_sgroup_block,
 };
 use crate::export::{
     bulge_from_sweep, control_from_chord_frame, parse_hex_rgb, set_scene_coordination_bonds,
@@ -23,7 +24,8 @@ use crate::scene::{
     SceneError, SceneGraph, SuperatomGroup, SuperatomSubgraph,
 };
 use crate::scheme::{
-    ArrowKind, RichRun, RichText, RingFill, SchemeArrow, TextAlign, TextBox, TextScript,
+    ArrowKind, RichRun, RichText, RingCrossingBond, RingFill, SchemeArrow, TextAlign, TextBox,
+    TextScript,
 };
 
 /// Default publication bond length in typographic points (`pt`) used for MOL/SDF scaling.
@@ -47,6 +49,20 @@ pub const MAX_BRACKETS: usize = 256;
 pub const MAX_IMPORT_BRACKETS: usize = MAX_BRACKETS;
 /// Maximum number of records accepted in a single SDF file.
 pub const MAX_IMPORT_RECORDS: usize = 5_000;
+/// Maximum number of `> <TAG>` data fields accepted per SDF record.
+pub const MAX_SDF_TAGS_PER_RECORD: usize = 4_096;
+
+/// Single SDF record imported with all preserved `> <TAG>` data properties (SAR `IC50`,
+/// `Batch_ID`, `ELN_ID`, `Purity`, etc.).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ImportedSdfRecord {
+    /// Record title (from `> <NAME>` when present, otherwise molblock title line or `"record_<n>"`).
+    pub name: String,
+    /// Imported and normalized 2D chemical structure (`14.4 pt` standard bond length).
+    pub scene: SceneGraph,
+    /// All preserved `> <TAG>` SDF data blocks keyed by trimmed tag name.
+    pub properties: BTreeMap<String, String>,
+}
 /// Maximum XML nesting depth accepted by [`import_cdxml`].
 const MAX_XML_DEPTH: usize = 128;
 /// Maximum XML element count accepted by [`import_cdxml`].
@@ -765,14 +781,24 @@ pub fn import_mol_v3000(text: &str) -> Result<SceneGraph, ImportError> {
 /// Parses a multi-record SDF file (delimited by `$$$$` lines) into `(record_name, SceneGraph)` pairs.
 ///
 /// Extracts each record's name from `> <NAME>` (case-insensitive) when present, falling back to
-/// the molblock header title line (or `"record_<n>"` if both are blank).
+/// the molblock header title line (or `"record_<n>"` if both are blank). To retain all `> <TAG>`
+/// data blocks (`IC50`, `Batch_ID`, `ELN_ID`, `Purity`, etc.), call [`import_sdf_with_properties`].
 pub fn import_sdf(text: &str) -> Result<Vec<(String, SceneGraph)>, ImportError> {
+    Ok(import_sdf_with_properties(text)?
+        .into_iter()
+        .map(|rec| (rec.name, rec.scene))
+        .collect())
+}
+
+/// Parses a multi-record SDF file (delimited by `$$$$` lines) while preserving **all** `> <TAG>`
+/// data blocks (`IC50`, `Batch_ID`, `ELN_ID`, `Purity`, etc.) into [`ImportedSdfRecord::properties`].
+pub fn import_sdf_with_properties(text: &str) -> Result<Vec<ImportedSdfRecord>, ImportError> {
     check_input_bounds(text)?;
-    let mut records: Vec<(String, SceneGraph)> = Vec::new();
+    let mut records: Vec<ImportedSdfRecord> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
 
     let flush_record = |lines: &mut Vec<&str>,
-                        out: &mut Vec<(String, SceneGraph)>|
+                        out: &mut Vec<ImportedSdfRecord>|
      -> Result<(), ImportError> {
         if lines.iter().all(|l| l.trim().is_empty()) {
             lines.clear();
@@ -796,25 +822,46 @@ pub fn import_sdf(text: &str) -> Result<Vec<(String, SceneGraph)>, ImportError> 
         let mol_block = lines[..=m_end_idx].join("\n");
         let scene = import_mol(&mol_block)?;
 
-        // Parse optional `> <NAME>` property after `M  END`.
+        // Parse ALL `> <TAG>` property blocks after `M  END`.
         let mut prop_name: Option<String> = None;
+        let mut properties: BTreeMap<String, String> = BTreeMap::new();
         let prop_lines = &lines[m_end_idx + 1..];
         let mut idx = 0usize;
         while idx < prop_lines.len() {
             let line = prop_lines[idx].trim();
-            if let Some(tag) = parse_sdf_tag_name(line)
-                && tag.eq_ignore_ascii_case("NAME")
-                && idx + 1 < prop_lines.len()
-            {
-                let mut vals = Vec::new();
+            if let Some(tag) = parse_sdf_tag_name(line) {
+                if properties.len() >= MAX_SDF_TAGS_PER_RECORD {
+                    return Err(ImportError::ResourceLimitExceeded(format!(
+                        "SDF tag count in record #{} exceeds {MAX_SDF_TAGS_PER_RECORD}",
+                        out.len() + 1
+                    )));
+                }
                 idx += 1;
-                while idx < prop_lines.len() && !prop_lines[idx].trim().is_empty() {
-                    vals.push(prop_lines[idx].trim());
+                let mut raw_vals: Vec<&str> = Vec::new();
+                while idx < prop_lines.len() {
+                    let vline = prop_lines[idx];
+                    let vtrimmed = vline.trim();
+                    if vtrimmed.is_empty() || parse_sdf_tag_name(vtrimmed).is_some() {
+                        break;
+                    }
+                    raw_vals.push(vline.trim_end_matches('\r'));
                     idx += 1;
                 }
-                let joined = vals.join(" ");
-                if !joined.is_empty() {
-                    prop_name = Some(joined);
+                if tag.eq_ignore_ascii_case("NAME") && prop_name.is_none() {
+                    let joined_name = raw_vals
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !joined_name.is_empty() {
+                        prop_name = Some(joined_name);
+                    }
+                }
+                let joined_val = raw_vals.join("\n");
+                let trimmed_val = joined_val.trim();
+                if !trimmed_val.is_empty() {
+                    properties.insert(tag.to_owned(), trimmed_val.to_owned());
                 }
                 continue;
             }
@@ -824,7 +871,11 @@ pub fn import_sdf(text: &str) -> Result<Vec<(String, SceneGraph)>, ImportError> 
         let name = prop_name
             .or_else(|| (!title_line.is_empty()).then(|| title_line.to_owned()))
             .unwrap_or_else(|| format!("record_{}", out.len() + 1));
-        out.push((name, scene));
+        out.push(ImportedSdfRecord {
+            name,
+            scene,
+            properties,
+        });
         lines.clear();
         Ok(())
     };
@@ -835,7 +886,7 @@ pub fn import_sdf(text: &str) -> Result<Vec<(String, SceneGraph)>, ImportError> 
         } else {
             current.push(raw_line);
         }
-    }
+    };
     if !current.is_empty() {
         flush_record(&mut current, &mut records)?;
     }
@@ -845,6 +896,22 @@ pub fn import_sdf(text: &str) -> Result<Vec<(String, SceneGraph)>, ImportError> 
     Ok(records)
 }
 
+/// Imports a multi-record SAR `.sdf` directly into [`crate::study::Compound`] entries with all
+/// `> <TAG>` data blocks preserved in `compound.meta.properties`.
+pub fn import_sdf_compounds(text: &str) -> Result<Vec<crate::study::Compound>, ImportError> {
+    let records = import_sdf_with_properties(text)?;
+    let mut compounds = Vec::with_capacity(records.len());
+    for (idx, rec) in records.into_iter().enumerate() {
+        let id = format!("cmpd_{:03}", idx + 1);
+        let label = format!("{}", idx + 1);
+        let mut cmpd = crate::study::Compound::new(id, label, rec.scene);
+        cmpd.meta.name = Some(rec.name);
+        cmpd.meta.properties = rec.properties;
+        compounds.push(cmpd);
+    }
+    Ok(compounds)
+}
+
 fn parse_sdf_tag_name(line: &str) -> Option<&str> {
     if !line.starts_with('>') {
         return None;
@@ -852,7 +919,11 @@ fn parse_sdf_tag_name(line: &str) -> Option<&str> {
     let open = line.find('<')?;
     let rest = &line[open + 1..];
     let close = rest.find('>')?;
-    Some(rest[..close].trim())
+    let name = rest[..close].trim();
+    if name.is_empty() || name.contains('<') || name.chars().any(char::is_control) {
+        return None;
+    }
+    Some(name)
 }
 
 fn check_input_bounds(text: &str) -> Result<(), ImportError> {
@@ -1342,6 +1413,7 @@ struct CdxmlBracketGraphic {
 struct CdxmlRestState<'a> {
     colors: &'a CdxmlColorTable,
     node_id_map: &'a BTreeMap<String, AtomId>,
+    multi_attachments: &'a BTreeMap<String, Vec<AtomId>>,
     arrow_xml_ids: &'a BTreeSet<String>,
     superseded_arrow_types: &'a BTreeMap<String, String>,
     seen_bond_pairs: BTreeSet<(AtomId, AtomId)>,
@@ -1388,7 +1460,9 @@ pub fn import_cdxml(xml: &str) -> Result<SceneGraph, ImportError> {
 
     let mut scene = SceneGraph::new(DEFAULT_STYLE_ID);
     let mut node_id_map: BTreeMap<String, AtomId> = BTreeMap::new();
+    let mut raw_multi_attachments: Vec<(String, Vec<String>)> = Vec::new();
     let mut fragment_atoms: BTreeMap<String, Vec<AtomId>> = BTreeMap::new();
+    let mut enhanced_stereo_map: BTreeMap<EnhancedStereoKind, Vec<AtomId>> = BTreeMap::new();
     let mut next_atom = 1u64;
     let mut next_superatom = 1u64;
 
@@ -1399,16 +1473,40 @@ pub fn import_cdxml(xml: &str) -> Result<SceneGraph, ImportError> {
         &colors,
         &mut scene,
         &mut node_id_map,
+        &mut raw_multi_attachments,
         &mut fragment_atoms,
+        &mut enhanced_stereo_map,
         &mut next_atom,
         &mut next_superatom,
     )?;
+    let mut multi_attachments: BTreeMap<String, Vec<AtomId>> = BTreeMap::new();
+    for (m_id, target_xml_ids) in raw_multi_attachments {
+        let mut ring_atoms = Vec::new();
+        for tid in target_xml_ids {
+            if let Some(&aid) = node_id_map.get(&tid)
+                && !ring_atoms.contains(&aid)
+            {
+                ring_atoms.push(aid);
+            }
+        }
+        if ring_atoms.len() >= 3 {
+            multi_attachments.insert(m_id, ring_atoms);
+        }
+    }
+    if !enhanced_stereo_map.is_empty() {
+        let groups: Vec<EnhancedStereoGroup> = enhanced_stereo_map
+            .into_iter()
+            .map(|(kind, atom_ids)| EnhancedStereoGroup { kind, atom_ids })
+            .collect();
+        set_scene_enhanced_stereo(&mut scene, &groups);
+    }
 
     // Pass 2: collect `<b>` bonds, `<t>` text boxes, `<arrow>`/`<graphic>` arrows, `<step>` links,
     // `<bracketedgroup>`s, and `<coloredmoleculararea>` ring fills.
     let mut state = CdxmlRestState {
         colors: &colors,
         node_id_map: &node_id_map,
+        multi_attachments: &multi_attachments,
         arrow_xml_ids: &arrow_xml_ids,
         superseded_arrow_types: &superseded_arrow_types,
         seen_bond_pairs: BTreeSet::new(),
@@ -1573,11 +1671,23 @@ fn collect_cdxml_atoms(
     colors: &CdxmlColorTable,
     scene: &mut SceneGraph,
     id_map: &mut BTreeMap<String, AtomId>,
+    raw_multi_attachments: &mut Vec<(String, Vec<String>)>,
     fragment_atoms: &mut BTreeMap<String, Vec<AtomId>>,
+    enhanced_stereo_map: &mut BTreeMap<EnhancedStereoKind, Vec<AtomId>>,
     next_atom: &mut u64,
     next_superatom: &mut u64,
 ) -> Result<(), ImportError> {
     if node.name == "n" {
+        if matches!(
+            node.attr("NodeType").map(str::trim),
+            Some("MultiAttachment" | "VariableAttachment")
+        ) && let Some(xml_id) = node.attr("id").map(str::trim).filter(|s| !s.is_empty())
+            && let Some(atts) = node.attr("Attachments")
+        {
+            let targets: Vec<String> = atts.split_whitespace().map(str::to_owned).collect();
+            raw_multi_attachments.push((xml_id.to_owned(), targets));
+            return Ok(());
+        }
         if scene.atoms.len() >= MAX_IMPORT_ATOMS {
             return Err(ImportError::ResourceLimitExceeded(format!(
                 "CDXML atom count exceeds {MAX_IMPORT_ATOMS}"
@@ -1740,6 +1850,22 @@ fn collect_cdxml_atoms(
         if let Some(cip @ ("R" | "S" | "r" | "s")) = node.attr("AS").map(str::trim) {
             atom.cip = Some(cip.to_owned());
         }
+        if let Some(est) = node.attr("EnhancedStereoType").map(str::trim) {
+            let group_id = node
+                .attr("EnhancedStereoGroupNum")
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&g| g >= 1)
+                .unwrap_or(1);
+            let parsed_kind = match est.to_ascii_lowercase().as_str() {
+                "absolute" | "abs" | "2" => Some(EnhancedStereoKind::Abs),
+                "or" | "rel" | "relative" | "3" => Some(EnhancedStereoKind::Or { group_id }),
+                "and" | "rac" | "racemic" | "4" => Some(EnhancedStereoKind::And { group_id }),
+                _ => None,
+            };
+            if let Some(kind) = parsed_kind {
+                enhanced_stereo_map.entry(kind).or_default().push(aid);
+            }
+        }
         atom.color = colors.fg_hex(node.attr("color")).or_else(|| {
             t_child.and_then(|t| uniform_text_color(t, colors))
         });
@@ -1774,7 +1900,9 @@ fn collect_cdxml_atoms(
             colors,
             scene,
             id_map,
+            raw_multi_attachments,
             fragment_atoms,
+            enhanced_stereo_map,
             next_atom,
             next_superatom,
         )?;
@@ -2135,6 +2263,42 @@ fn collect_cdxml_rest<'a>(
             let e_ref = node
                 .attr("E")
                 .ok_or_else(|| ImportError::InvalidXml("<b> bond missing `E` endpoint".to_owned()))?;
+            if let Some((ring_atom_ids, external_atom)) = state
+                .multi_attachments
+                .get(b_ref)
+                .and_then(|r| state.node_id_map.get(e_ref).map(|&ext| (r.clone(), ext)))
+                .or_else(|| {
+                    state
+                        .multi_attachments
+                        .get(e_ref)
+                        .and_then(|r| state.node_id_map.get(b_ref).map(|&ext| (r.clone(), ext)))
+                })
+            {
+                let order = match node
+                    .attr("Order")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("2" | "double") => BondOrder::Double,
+                    Some("3" | "triple") => BondOrder::Triple,
+                    Some("4" | "quadruple") => BondOrder::Quadruple,
+                    Some("1.5" | "aromatic" | "delocalized") => BondOrder::Aromatic,
+                    _ => BondOrder::Single,
+                };
+                let bid = BondId(state.next_bond);
+                state.next_bond += 1;
+                if let Some(xml_id) = node.attr("id").map(str::trim).filter(|s| !s.is_empty()) {
+                    state.bond_id_map.insert(xml_id.to_owned(), bid);
+                }
+                scene.ring_crossing_bonds.push(RingCrossingBond {
+                    id: bid,
+                    ring_atom_ids,
+                    external_atom,
+                    order,
+                    color: state.colors.fg_hex(node.attr("color")),
+                });
+                return Ok(());
+            }
             let Some(&mut_b) = state.node_id_map.get(b_ref) else {
                 return Err(ImportError::InvalidXml(format!(
                     "<b> references unknown atom B=\"{b_ref}\""

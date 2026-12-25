@@ -1,4 +1,13 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  computeHrmsDeltaPpm,
+  isExperimentalHrmsVerified,
+  runPreSubmissionAudit,
+  validateSiDoiUrl,
+  type PreSubmissionAuditCompoundInput,
+  type PreSubmissionAuditReportDto,
+  type RuntimeCapabilities,
+} from "../ipc/client";
 import { formatChemTypography } from "./MarkdownChem";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
@@ -52,8 +61,23 @@ export const SI_JOURNAL_STYLES: readonly SiJournalStyleOption[] = [
 export interface SiCompoundCompleteness {
   readonly has1H: boolean;
   readonly has13C: boolean;
+  readonly has19F?: boolean;
+  readonly has31P?: boolean;
   readonly has2D: boolean;
+  /** True ONLY when an experimentally measured `hrmsFoundMz` exists and passes `|Δppm| <= 5.0`. */
   readonly hasHrms: boolean;
+  readonly hrmsFoundMz?: number | null;
+  readonly hrmsCalcdMz?: number | null;
+  readonly hrmsDeltaPpm?: number | null;
+  readonly rawFidSha256?: string | null;
+  readonly solvent?: string | null;
+  readonly spectrometerMhz?: number;
+  readonly staleLinkCount?: number;
+  readonly qnmrD1S?: number | null;
+  readonly qnmrAqS?: number | null;
+  readonly qnmrT1S?: number | null;
+  readonly undisclosedImpurities?: readonly string[];
+  readonly reciprocalJMismatchHz?: number | null;
   readonly spectra2DNames?: readonly string[];
 }
 
@@ -77,13 +101,18 @@ export interface SupportingInfoCompileRequest {
   readonly includeHrmsTable: boolean;
   readonly includeZoomInsets: boolean;
   readonly includeExperimentalDocx: boolean;
+  readonly includeTrackChangesDocxPatch: boolean;
+  readonly includeOverleafSty: boolean;
   readonly includeNmredataSdf: boolean;
+  readonly includeCollaboratorBundle: boolean;
+  /** Opt-in persistent DOI URL (`https://doi.org/10....`); omitted when empty. */
+  readonly doiUrl?: string | null;
 }
 
 export interface SupportingInfoReceipt {
   readonly ok: boolean;
   readonly cancelled?: boolean;
-  readonly kind: "pdf" | "docx";
+  readonly kind: "pdf" | "docx" | "bundle";
   readonly outputPath?: string;
   readonly summary: string;
   readonly pageCount?: number;
@@ -100,11 +129,21 @@ export interface SupportingInfoModalProps {
   readonly defaultTitle?: string;
   readonly defaultAuthors?: string;
   readonly defaultJournalStyle?: SiJournalStyleId;
+  readonly capabilities?: RuntimeCapabilities;
+  readonly onUpdateCompoundHrms?: (compoundId: string, foundMz: number | null) => void;
+  readonly onRunAudit?: (
+    compounds: readonly PreSubmissionAuditCompoundInput[],
+    title: string,
+  ) => Promise<PreSubmissionAuditReportDto>;
   readonly onCompileSiPdf?: (
     req: SupportingInfoCompileRequest,
     onProgress?: (pct: number, stage: string) => void,
   ) => Promise<SupportingInfoReceipt>;
   readonly onExportExperimentalDocx?: (
+    req: SupportingInfoCompileRequest,
+    onProgress?: (pct: number, stage: string) => void,
+  ) => Promise<SupportingInfoReceipt>;
+  readonly onExportCollaboratorBundle?: (
     req: SupportingInfoCompileRequest,
     onProgress?: (pct: number, stage: string) => void,
   ) => Promise<SupportingInfoReceipt>;
@@ -433,6 +472,119 @@ const SCOPED_STYLES = `
   color: var(--ok);
 }
 
+.bs-si-pill.is-warn {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border-subtle));
+  background: var(--lint-error-bg);
+  color: var(--danger);
+}
+
+.bs-si-hrms-input {
+  width: 82px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  user-select: text;
+}
+
+.bs-si-audit-panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.bs-si-audit-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border: none;
+  background: var(--bg-chrome);
+  color: var(--ink-primary);
+  cursor: pointer;
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.bs-si-audit-head:hover {
+  background: var(--bg-hover);
+}
+
+.bs-si-audit-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.bs-si-audit-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bs-si-audit-group-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.bs-si-audit-item {
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.bs-si-audit-item.is-blocker {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border-subtle));
+  background: var(--lint-error-bg);
+  color: var(--danger);
+}
+
+.bs-si-audit-item.is-advisory {
+  border-color: color-mix(in srgb, var(--lint-warning) 42%, var(--border-subtle));
+  color: var(--ink-primary);
+}
+
+.bs-si-prov-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+}
+
+.bs-si-doi-error {
+  font-size: 10.5px;
+  color: var(--danger);
+  margin-top: 2px;
+}
+
+.bs-si-doi-ok {
+  font-size: 10.5px;
+  color: var(--ok);
+  margin-top: 2px;
+}
+
 .bs-si-empty {
   padding: 18px 14px;
   text-align: center;
@@ -621,12 +773,16 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
   defaultTitle = "Supporting Information",
   defaultAuthors = "",
   defaultJournalStyle = "jacs_acs",
+  onUpdateCompoundHrms,
+  onRunAudit,
   onCompileSiPdf,
   onExportExperimentalDocx,
+  onExportCollaboratorBundle,
 }) => {
   const titleId = useId();
   const manuscriptInputId = useId();
   const authorsInputId = useId();
+  const doiInputId = useId();
 
   const [manuscriptTitle, setManuscriptTitle] = useState(defaultTitle);
   const [authors, setAuthors] = useState(defaultAuthors);
@@ -637,9 +793,17 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
   const [includeHrmsTable, setIncludeHrmsTable] = useState(true);
   const [includeZoomInsets, setIncludeZoomInsets] = useState(true);
   const [includeExperimentalDocx, setIncludeExperimentalDocx] = useState(true);
+  const [includeTrackChangesDocxPatch, setIncludeTrackChangesDocxPatch] = useState(false);
+  const [includeOverleafSty, setIncludeOverleafSty] = useState(false);
   const [includeNmredataSdf, setIncludeNmredataSdf] = useState(true);
+  const [includeCollaboratorBundle, setIncludeCollaboratorBundle] = useState(false);
+  const [doiUrl, setDoiUrl] = useState("");
+  const [auditOpen, setAuditOpen] = useState(true);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [auditReport, setAuditReport] = useState<PreSubmissionAuditReportDto | null>(null);
+  const [hrmsDraftById, setHrmsDraftById] = useState<Record<string, string>>({});
 
-  const [busyKind, setBusyKind] = useState<"pdf" | "docx" | null>(null);
+  const [busyKind, setBusyKind] = useState<"pdf" | "docx" | "bundle" | null>(null);
   const [progressPct, setProgressPct] = useState(0);
   const [progressStage, setProgressStage] = useState("");
   const [receipt, setReceipt] = useState<SupportingInfoReceipt | null>(null);
@@ -695,6 +859,111 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
     [compounds, selectedIds],
   );
 
+  const resolveHonestHrms = useCallback(
+    (c: SiCompoundEntry): {
+      readonly foundMz: number | null;
+      readonly calcdMz: number | null;
+      readonly deltaPpm: number | null;
+      readonly verified: boolean;
+    } => {
+      const draftRaw = hrmsDraftById[c.id];
+      const parsedDraft =
+        draftRaw !== undefined && draftRaw.trim() !== "" ? Number(draftRaw.trim()) : null;
+      const foundMz =
+        parsedDraft !== null && Number.isFinite(parsedDraft) && parsedDraft > 0
+          ? parsedDraft
+          : typeof c.completeness.hrmsFoundMz === "number" &&
+              Number.isFinite(c.completeness.hrmsFoundMz) &&
+              c.completeness.hrmsFoundMz > 0
+            ? c.completeness.hrmsFoundMz
+            : null;
+      const calcdMz =
+        typeof c.completeness.hrmsCalcdMz === "number" && c.completeness.hrmsCalcdMz > 0
+          ? c.completeness.hrmsCalcdMz
+          : typeof c.exactMass === "number" && c.exactMass > 0
+            ? c.exactMass + 1.007276
+            : null;
+      const deltaPpm =
+        foundMz !== null && calcdMz !== null
+          ? computeHrmsDeltaPpm(foundMz, calcdMz)
+          : c.completeness.hrmsDeltaPpm ?? null;
+      const verified =
+        foundMz !== null && calcdMz !== null
+          ? isExperimentalHrmsVerified(foundMz, calcdMz)
+          : foundMz !== null && deltaPpm !== null
+            ? Math.abs(deltaPpm) <= 5.0
+            : false;
+      return { foundMz, calcdMz, deltaPpm, verified };
+    },
+    [hrmsDraftById],
+  );
+
+  const doiValidation = useMemo(() => {
+    const trimmed = doiUrl.trim();
+    if (!trimmed) return { valid: true, normalized: null as string | null, error: null as string | null };
+    const check = validateSiDoiUrl(trimmed);
+    return {
+      valid: check.ok,
+      normalized: check.ok ? check.normalized ?? trimmed : null,
+      error: check.ok ? null : check.error ?? "Invalid DOI URL",
+    };
+  }, [doiUrl]);
+
+  const auditInputs = useMemo<readonly PreSubmissionAuditCompoundInput[]>(
+    () =>
+      selectedCompounds.map((c) => {
+        const hrms = resolveHonestHrms(c);
+        return {
+          compound_id: c.id,
+          code: c.code,
+          name: c.name,
+          formula: c.formula,
+          smiles: c.smiles,
+          hrms_calcd_mz: hrms.calcdMz,
+          hrms_found_mz: hrms.foundMz,
+          has_1h: c.completeness.has1H,
+          has_13c: c.completeness.has13C,
+          has_19f: c.completeness.has19F,
+          has_31p: c.completeness.has31P,
+          has_2d: c.completeness.has2D,
+          solvent: c.completeness.solvent ?? null,
+          raw_fid_sha256: c.completeness.rawFidSha256 ?? null,
+          spectrometer_mhz: c.completeness.spectrometerMhz,
+          stale_link_count: c.completeness.staleLinkCount ?? 0,
+          qnmr_d1_s: c.completeness.qnmrD1S ?? null,
+          qnmr_aq_s: c.completeness.qnmrAqS ?? null,
+          qnmr_t1_s: c.completeness.qnmrT1S ?? null,
+          undisclosed_impurities: c.completeness.undisclosedImpurities,
+          reciprocal_j_mismatch_hz: c.completeness.reciprocalJMismatchHz ?? null,
+        };
+      }),
+    [resolveHonestHrms, selectedCompounds],
+  );
+
+  const executePreFlightAudit = useCallback(async () => {
+    if (!open || auditInputs.length === 0) {
+      setAuditReport(null);
+      return;
+    }
+    setAuditBusy(true);
+    try {
+      const title = manuscriptTitle.trim() || "Supporting Information";
+      const report = onRunAudit
+        ? await onRunAudit(auditInputs, title)
+        : await runPreSubmissionAudit({ study_title: title, compounds: auditInputs });
+      if (mountedRef.current) setAuditReport(report);
+    } catch {
+      // Keep last audit report on transient failure
+    } finally {
+      if (mountedRef.current) setAuditBusy(false);
+    }
+  }, [auditInputs, manuscriptTitle, onRunAudit, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    void executePreFlightAudit();
+  }, [open, executePreFlightAudit]);
+
   const completenessSummary = useMemo(() => {
     const totalSlots = selectedCompounds.length * 4;
     if (totalSlots === 0) return { filled: 0, total: 0, pct: 0 };
@@ -703,14 +972,14 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
       if (c.completeness.has1H) filled += 1;
       if (c.completeness.has13C) filled += 1;
       if (c.completeness.has2D) filled += 1;
-      if (c.completeness.hasHrms) filled += 1;
+      if (resolveHonestHrms(c).verified) filled += 1;
     }
     return {
       filled,
       total: totalSlots,
       pct: Math.round((filled / totalSlots) * 100),
     };
-  }, [selectedCompounds]);
+  }, [resolveHonestHrms, selectedCompounds]);
 
   const toggleCompound = useCallback((id: string) => {
     setSelectedIds((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }));
@@ -735,7 +1004,11 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
       includeHrmsTable,
       includeZoomInsets,
       includeExperimentalDocx,
+      includeTrackChangesDocxPatch,
+      includeOverleafSty,
       includeNmredataSdf,
+      includeCollaboratorBundle,
+      doiUrl: doiValidation.valid ? doiValidation.normalized : null,
     }),
     [
       manuscriptTitle,
@@ -746,13 +1019,18 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
       includeHrmsTable,
       includeZoomInsets,
       includeExperimentalDocx,
+      includeTrackChangesDocxPatch,
+      includeOverleafSty,
       includeNmredataSdf,
+      includeCollaboratorBundle,
+      doiValidation.normalized,
+      doiValidation.valid,
     ],
   );
 
   const runAction = useCallback(
-    async (kind: "pdf" | "docx") => {
-      if (busyKind !== null || selectedCompounds.length === 0) return;
+    async (kind: "pdf" | "docx" | "bundle") => {
+      if (busyKind !== null || selectedCompounds.length === 0 || !doiValidation.valid) return;
       const req = buildRequest();
       const startedAt = performance.now();
       setBusyKind(kind);
@@ -761,7 +1039,11 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
       setProgressStage(
         kind === "pdf"
           ? "Assembling title page and compound order..."
-          : "Formatting journal-style Experimental paragraphs...",
+          : kind === "bundle"
+            ? "Packaging .cdx, .docx, NMReData .sdf, and air-gapped .nmr.html..."
+            : req.includeTrackChangesDocxPatch
+              ? "Patching OOXML Experimental .docx with Track Changes preservation..."
+              : "Formatting journal-style Experimental paragraphs...",
       );
 
       const updateProgress = (pct: number, stage: string): void => {
@@ -771,7 +1053,12 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
       };
 
       try {
-        const handler = kind === "pdf" ? onCompileSiPdf : onExportExperimentalDocx;
+        const handler =
+          kind === "pdf"
+            ? onCompileSiPdf
+            : kind === "bundle"
+              ? onExportCollaboratorBundle
+              : onExportExperimentalDocx;
         if (handler) {
           const res = await handler(req, updateProgress);
           if (!mountedRef.current) return;
@@ -793,10 +1080,15 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
                   { pct: 68, label: "Rendering NMR spectrum plates and zoom insets..." },
                   { pct: 92, label: "Embedding Table of Contents and HRMS summary..." },
                 ]
-              : [
-                  { pct: 48, label: "Compiling ¹H, ¹³C, and HRMS characterization lines..." },
-                  { pct: 90, label: "Writing OpenXML Experimental Section document..." },
-                ];
+              : kind === "bundle"
+                ? [
+                    { pct: 45, label: "Generating air-gapped .nmr.html and .cdx payloads..." },
+                    { pct: 90, label: "Bundling .docx and multi-compound NMReData .sdf..." },
+                  ]
+                : [
+                    { pct: 48, label: "Compiling ¹H, ¹³C, and HRMS characterization lines..." },
+                    { pct: 90, label: "Writing OpenXML Experimental Section document..." },
+                  ];
           for (const st of stages) {
             await new Promise((resolve) => window.setTimeout(resolve, 140));
             if (!mountedRef.current) return;
@@ -811,7 +1103,12 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
           if (kind === "pdf") {
             artifacts.push(`${slug}_SI.pdf`);
             if (req.includeExperimentalDocx) artifacts.push(`${slug}_Experimental.docx`);
+            if (req.includeOverleafSty) artifacts.push("compounds.sty");
             if (req.includeNmredataSdf) artifacts.push(`${slug}_NMReData.sdf`);
+            if (req.includeCollaboratorBundle) artifacts.push(`${slug}_Viewer.nmr.html`);
+          } else if (kind === "bundle") {
+            artifacts.push(`${slug}.cdx`, `${slug}_Experimental.docx`, `${slug}_NMReData.sdf`, `${slug}_Viewer.nmr.html`);
+            if (req.includeOverleafSty) artifacts.push("compounds.sty");
           } else {
             artifacts.push(`${slug}_Experimental.docx`);
           }
@@ -828,7 +1125,9 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
             summary:
               kind === "pdf"
                 ? `Compiled ${styleObj?.label ?? "ACS"} Supporting Information PDF for ${req.compoundIds.length} compound${req.compoundIds.length === 1 ? "" : "s"}.`
-                : `Exported ${styleObj?.label ?? "ACS"} Experimental .docx for ${req.compoundIds.length} compound${req.compoundIds.length === 1 ? "" : "s"}.`,
+                : kind === "bundle"
+                  ? `Exported Collaborator Bundle (${artifacts.length} artifacts, air-gapped .nmr.html) for ${req.compoundIds.length} compound${req.compoundIds.length === 1 ? "" : "s"}.`
+                  : `Exported ${styleObj?.label ?? "ACS"} Experimental .docx for ${req.compoundIds.length} compound${req.compoundIds.length === 1 ? "" : "s"}.`,
             pageCount: kind === "pdf" ? estimatedPages : undefined,
             compoundCount: req.compoundIds.length,
             elapsedMs: Math.round(performance.now() - startedAt),
@@ -851,12 +1150,20 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
         }
       }
     },
-    [busyKind, selectedCompounds.length, buildRequest, onCompileSiPdf, onExportExperimentalDocx],
+    [
+      busyKind,
+      selectedCompounds.length,
+      doiValidation.valid,
+      buildRequest,
+      onCompileSiPdf,
+      onExportCollaboratorBundle,
+      onExportExperimentalDocx,
+    ],
   );
 
   if (!open) return null;
 
-  const canRun = selectedCompounds.length > 0 && busyKind === null;
+  const canRun = selectedCompounds.length > 0 && busyKind === null && doiValidation.valid;
 
   return (
     <div
@@ -992,54 +1299,195 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
                       : c.completeness.has2D
                         ? "2D NMR attached"
                         : "No 2D NMR attached";
-                  return (
-                    <label key={c.id} className="bs-si-compound-row">
-                      <div className="bs-si-compound-main">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleCompound(c.id)}
-                        />
-                        <span className="bs-si-code">{c.code}</span>
-                        <div className="bs-si-compound-info">
-                          <span className="bs-si-compound-name">{c.name}</span>
-                          <span className="bs-si-compound-formula">
-                            {formatChemTypography(c.formula)}
-                            {typeof c.exactMass === "number"
-                              ? ` · Exact Mass ${c.exactMass.toFixed(4)}`
-                              : ""}
-                          </span>
+                      const hrms = resolveHonestHrms(c);
+                      const hrmsOutOfSpec = hrms.foundMz !== null && !hrms.verified;
+                      const hrmsTitle = hrms.verified
+                        ? `Experimental HRMS verified: ${hrms.foundMz?.toFixed(4)} (${hrms.deltaPpm !== null ? `${hrms.deltaPpm >= 0 ? "+" : ""}${hrms.deltaPpm.toFixed(2)} ppm` : "≤ 5 ppm"})`
+                        : hrmsOutOfSpec
+                          ? `Experimental HRMS out of ±5.0 ppm spec (${hrms.deltaPpm !== null ? `${hrms.deltaPpm.toFixed(2)} ppm` : "invalid"})`
+                          : "Experimental HRMS found m/z missing (calculated mass alone never verifies HRMS)";
+                      return (
+                        <div key={c.id} className="bs-si-compound-row">
+                          <label className="bs-si-compound-main">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleCompound(c.id)}
+                            />
+                            <span className="bs-si-code">{c.code}</span>
+                            <div className="bs-si-compound-info">
+                              <span className="bs-si-compound-name">{c.name}</span>
+                              <span className="bs-si-compound-formula">
+                                {formatChemTypography(c.formula)}
+                                {typeof c.exactMass === "number"
+                                  ? ` · Calcd [M+H]+ ${(c.exactMass + 1.007276).toFixed(4)}`
+                                  : ""}
+                              </span>
+                            </div>
+                          </label>
+                          <div className="bs-si-pills" aria-label={`Data completeness for ${c.code}`}>
+                            {onUpdateCompoundHrms && (
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                className="bs-si-hrms-input"
+                                aria-label={`Experimental HRMS found m/z for ${c.code}`}
+                                placeholder="Found m/z"
+                                value={
+                                  hrmsDraftById[c.id] ??
+                                  (typeof c.completeness.hrmsFoundMz === "number"
+                                    ? c.completeness.hrmsFoundMz.toFixed(4)
+                                    : "")
+                                }
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setHrmsDraftById((prev) => ({ ...prev, [c.id]: raw }));
+                                  const num = Number(raw.trim());
+                                  if (raw.trim() === "") {
+                                    onUpdateCompoundHrms(c.id, null);
+                                  } else if (Number.isFinite(num) && num > 0) {
+                                    onUpdateCompoundHrms(c.id, num);
+                                  }
+                                }}
+                                title="Enter experimental HRMS found m/z (verified only if |Δppm| ≤ 5.0)"
+                              />
+                            )}
+                            <span
+                              className={`bs-si-pill ${c.completeness.has1H ? "is-ok" : ""}`}
+                              title={c.completeness.has1H ? "1H NMR attached" : "1H NMR missing"}
+                            >
+                              ¹H {c.completeness.has1H ? "✓" : "·"}
+                            </span>
+                            <span
+                              className={`bs-si-pill ${c.completeness.has13C ? "is-ok" : ""}`}
+                              title={c.completeness.has13C ? "13C NMR attached" : "13C NMR missing"}
+                            >
+                              ¹³C {c.completeness.has13C ? "✓" : "·"}
+                            </span>
+                            <span
+                              className={`bs-si-pill ${c.completeness.has2D ? "is-ok" : ""}`}
+                              title={twoDTitle}
+                            >
+                              2D {c.completeness.has2D ? "✓" : "·"}
+                            </span>
+                            <span
+                              className={`bs-si-pill ${hrms.verified ? "is-ok" : hrmsOutOfSpec ? "is-warn" : ""}`}
+                              title={hrmsTitle}
+                            >
+                              HRMS {hrms.verified ? "✓" : hrmsOutOfSpec ? "!" : "·"}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                      <div className="bs-si-pills" aria-label={`Data completeness for ${c.code}`}>
-                        <span
-                          className={`bs-si-pill ${c.completeness.has1H ? "is-ok" : ""}`}
-                          title={c.completeness.has1H ? "1H NMR attached" : "1H NMR missing"}
-                        >
-                          ¹H {c.completeness.has1H ? "✓" : "·"}
-                        </span>
-                        <span
-                          className={`bs-si-pill ${c.completeness.has13C ? "is-ok" : ""}`}
-                          title={c.completeness.has13C ? "13C NMR attached" : "13C NMR missing"}
-                        >
-                          ¹³C {c.completeness.has13C ? "✓" : "·"}
-                        </span>
-                        <span
-                          className={`bs-si-pill ${c.completeness.has2D ? "is-ok" : ""}`}
-                          title={twoDTitle}
-                        >
-                          2D {c.completeness.has2D ? "✓" : "·"}
-                        </span>
-                        <span
-                          className={`bs-si-pill ${c.completeness.hasHrms ? "is-ok" : ""}`}
-                          title={c.completeness.hasHrms ? "HRMS verified" : "HRMS missing"}
-                        >
-                          HRMS {c.completeness.hasHrms ? "✓" : "·"}
-                        </span>
-                      </div>
-                    </label>
-                  );
+                      );
                 })
+              )}
+            </div>
+          </section>
+
+          {/* 3B. Collapsible Reviewer #2 Pre-Submission Audit & Raw-FID Provenance */}
+          <section className="bs-si-section" aria-label="Reviewer #2 Pre-Submission Audit">
+            <div className="bs-si-audit-panel">
+              <button
+                type="button"
+                className="bs-si-audit-head"
+                aria-expanded={auditOpen}
+                onClick={() => setAuditOpen((v) => !v)}
+              >
+                <span>
+                  {auditOpen ? "▾ " : "▸ "}Reviewer #2 Pre-Submission Audit
+                </span>
+                <span className="bs-si-pills">
+                  {auditBusy ? (
+                    <span className="bs-si-pill">Auditing...</span>
+                  ) : auditReport ? (
+                    <>
+                      <span
+                        className={`bs-si-pill ${
+                          auditReport.hard_blockers.length === 0 ? "is-ok" : "is-warn"
+                        }`}
+                      >
+                        {auditReport.hard_blockers.length === 0
+                          ? "0 Blockers"
+                          : `${auditReport.hard_blockers.length} Blocker${
+                              auditReport.hard_blockers.length === 1 ? "" : "s"
+                            }`}
+                      </span>
+                      <span className="bs-si-pill">
+                        {auditReport.physics_advisories.length} Advisories
+                      </span>
+                    </>
+                  ) : (
+                    <span className="bs-si-pill">Pending</span>
+                  )}
+                </span>
+              </button>
+
+              {auditOpen && auditReport && (
+                <div className="bs-si-audit-body">
+                  <div className="bs-si-audit-group">
+                    <div className="bs-si-section-head">
+                      <span className="bs-si-audit-group-title">
+                        Hard Blockers ({auditReport.hard_blockers.length})
+                      </span>
+                      <button
+                        type="button"
+                        className="bs-si-text-btn"
+                        disabled={auditBusy}
+                        onClick={() => void executePreFlightAudit()}
+                      >
+                        Re-run audit
+                      </button>
+                    </div>
+                    {auditReport.hard_blockers.length === 0 ? (
+                      <div className="bs-si-audit-item">
+                        ✓ All selected compounds pass pre-submission hard checks (experimental HRMS ≤ ±5.0 ppm, unique FIDs, mandatory heteronuclei, clean links).
+                      </div>
+                    ) : (
+                      auditReport.hard_blockers.map((b, idx) => (
+                        <div key={`blk-${idx}-${b.compound_id}-${b.kind}`} className="bs-si-audit-item is-blocker">
+                          <strong>{b.kind.replace(/_/g, " ")}</strong>: {b.message}
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="bs-si-audit-group">
+                    <span className="bs-si-audit-group-title">
+                      Physics Advisories ({auditReport.physics_advisories.length})
+                    </span>
+                    {auditReport.physics_advisories.length === 0 ? (
+                      <div className="bs-si-audit-item">
+                        No rotamer, Fulmer impurity, reciprocal-J, or relativistic spin-orbit advisories triggered.
+                      </div>
+                    ) : (
+                      auditReport.physics_advisories.map((a, idx) => (
+                        <div key={`adv-${idx}-${a.compound_id}-${a.kind}`} className="bs-si-audit-item is-advisory">
+                          <strong>{a.kind.replace(/_/g, " ")}</strong>: {a.message}
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="bs-si-audit-group">
+                    <span className="bs-si-audit-group-title">
+                      Raw-FID Provenance ({auditReport.provenance_records.length})
+                    </span>
+                    {auditReport.provenance_records.length === 0 ? (
+                      <div className="bs-si-audit-item">
+                        No raw spectrometer FID SHA-256 digests attached yet. Import raw FID / JCAMP files to stamp cryptographic provenance.
+                      </div>
+                    ) : (
+                      auditReport.provenance_records.map((rec, idx) => (
+                        <div key={`prov-${idx}-${rec.compound_id}-${rec.spectrum_id}`} className="bs-si-prov-row">
+                          <span>
+                            {rec.compound_label} · {rec.nucleus} ({rec.spectrometer_mhz} MHz, {rec.solvent || "—"})
+                          </span>
+                          <span title={rec.raw_sha256}>sha256:{rec.raw_sha256.slice(0, 14)}…</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           </section>
@@ -1070,7 +1518,7 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
                 />
                 <span className="bs-si-toggle-text">
                   <span className="bs-si-toggle-title">HRMS Summary Table</span>
-                  <span className="bs-si-toggle-sub">Calculated vs. observed m/z and mass error (ppm)</span>
+                  <span className="bs-si-toggle-sub">Calculated vs. experimental m/z and mass error (ppm)</span>
                 </span>
               </label>
 
@@ -1098,6 +1546,30 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
                 </span>
               </label>
 
+              <label className={`bs-si-toggle-card ${includeTrackChangesDocxPatch ? "is-on" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={includeTrackChangesDocxPatch}
+                  onChange={(e) => setIncludeTrackChangesDocxPatch(e.target.checked)}
+                />
+                <span className="bs-si-toggle-text">
+                  <span className="bs-si-toggle-title">Track-Changes-Safe .docx Patch</span>
+                  <span className="bs-si-toggle-sub">In-place OOXML update preserving advisor comments and revisions</span>
+                </span>
+              </label>
+
+              <label className={`bs-si-toggle-card ${includeOverleafSty ? "is-on" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={includeOverleafSty}
+                  onChange={(e) => setIncludeOverleafSty(e.target.checked)}
+                />
+                <span className="bs-si-toggle-text">
+                  <span className="bs-si-toggle-title">Overleaf compounds.sty</span>
+                  <span className="bs-si-toggle-sub">Synchronized LaTeX \cmpd, \yield, and \hrms macros</span>
+                </span>
+              </label>
+
               <label className={`bs-si-toggle-card ${includeNmredataSdf ? "is-on" : ""}`}>
                 <input
                   type="checkbox"
@@ -1105,10 +1577,44 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
                   onChange={(e) => setIncludeNmredataSdf(e.target.checked)}
                 />
                 <span className="bs-si-toggle-text">
-                  <span className="bs-si-toggle-title">NMReData .sdf Bundle</span>
-                  <span className="bs-si-toggle-sub">FAIR-compliant SDF archive with chemical shifts and couplings</span>
+                  <span className="bs-si-toggle-title">Multi-Compound NMReData .sdf</span>
+                  <span className="bs-si-toggle-sub">FAIR-compliant multi-record SDF archive with shifts and J couplings</span>
                 </span>
               </label>
+
+              <label className={`bs-si-toggle-card ${includeCollaboratorBundle ? "is-on" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={includeCollaboratorBundle}
+                  onChange={(e) => setIncludeCollaboratorBundle(e.target.checked)}
+                />
+                <span className="bs-si-toggle-text">
+                  <span className="bs-si-toggle-title">Collaborator Bundle (.nmr.html)</span>
+                  <span className="bs-si-toggle-sub">.cdx + .docx + .sdf + air-gapped offline .nmr.html viewer</span>
+                </span>
+              </label>
+            </div>
+
+            <div className="bs-si-field" style={{ marginTop: 4 }}>
+              <label htmlFor={doiInputId}>Opt-In Persistent DOI SI Link (optional · DOI-only)</label>
+              <input
+                id={doiInputId}
+                type="url"
+                className="bs-si-input"
+                value={doiUrl}
+                onChange={(e) => setDoiUrl(e.target.value)}
+                placeholder="https://doi.org/10.5281/zenodo.1234567 (non-DOI URLs rejected)"
+              />
+              {doiUrl.trim() !== "" && !doiValidation.valid && (
+                <div className="bs-si-doi-error" role="alert">
+                  ✕ {doiValidation.error}
+                </div>
+              )}
+              {doiUrl.trim() !== "" && doiValidation.valid && (
+                <div className="bs-si-doi-ok">
+                  ✓ Verified persistent DOI link: {doiValidation.normalized}
+                </div>
+              )}
             </div>
           </section>
 
@@ -1178,9 +1684,22 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
               type="button"
               className={`secondary-btn ${!canRun ? "bs-si-btn-disabled" : ""}`}
               disabled={!canRun}
+              onClick={() => void runAction("bundle")}
+              title="Export .cdx + .docx + NMReData .sdf + air-gapped offline .nmr.html viewer"
+            >
+              {busyKind === "bundle" ? "Bundling..." : "Collaborator Bundle"}
+            </button>
+            <button
+              type="button"
+              className={`secondary-btn ${!canRun ? "bs-si-btn-disabled" : ""}`}
+              disabled={!canRun}
               onClick={() => void runAction("docx")}
             >
-              {busyKind === "docx" ? "Exporting .docx..." : "Export Experimental .docx"}
+              {busyKind === "docx"
+                ? "Exporting .docx..."
+                : includeTrackChangesDocxPatch
+                  ? "Patch .docx (Track Changes)"
+                  : "Export Experimental .docx"}
             </button>
             <button
               type="button"

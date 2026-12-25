@@ -11,6 +11,8 @@ members = [
     "crates/verify-oracle",
     "crates/bondsmith-ai",
     "crates/bondsmith-memfs",
+    "crates/bondsmith-engine",
+    "crates/bondsmith-cli",
 ]
 
 [workspace.package]

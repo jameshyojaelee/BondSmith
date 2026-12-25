@@ -19,6 +19,13 @@ use crate::reference::Solvent;
 pub const QNMR_MAX_RSD_PCT: f64 = 2.0;
 /// Purity (%) above which a result is flagged as physically implausible.
 pub const QNMR_MAX_PURITY_PCT: f64 = 102.0;
+/// Conservative default longest spin-lattice relaxation time `T1` (s) assumed for slow-relaxing
+/// internal standards (e.g. 1,3,5-trimethoxybenzene, maleic acid, dimethyl sulfone) when unspecified.
+pub const QNMR_DEFAULT_CONSERVATIVE_T1_S: f64 = 5.0;
+/// Minimum quantitative recycle delay multiplier `(D1 + AQ) / T1` (`5 * T1` -> `99.33%` recovery at `90°`).
+pub const QNMR_REQUIRED_T1_MULTIPLIER: f64 = 5.0;
+/// Default RF excitation flip angle (degrees) assumed when `flip_angle_deg` is unspecified.
+pub const QNMR_DEFAULT_FLIP_ANGLE_DEG: f64 = 90.0;
 
 /// How analyte integrals are converted to an absolute amount of substance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,6 +81,60 @@ pub struct QnmrAnalyteInput {
     pub signals: Vec<QnmrSignal>,
 }
 
+/// Complete `qNMR` calculation input combining [`QnmrMode`], [`QnmrAnalyteInput`], and optional
+/// acquisition relaxation parameters (`#[serde(default)]` backwards-compatible) for
+/// `D1 + AQ < 5 * T1` Ernst-equation saturation auditing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QnmrInput {
+    /// Calibration mode (`InternalStandard` or `ExternalCalibration`).
+    pub mode: QnmrMode,
+    /// Weighed analyte and integrated signals.
+    pub analyte: QnmrAnalyteInput,
+    /// Optional relaxation delay `D1` in seconds (`$D[1]` from Bruker `acqus`).
+    #[serde(default)]
+    pub d1_s: Option<f64>,
+    /// Optional acquisition duration `AQ` in seconds (`TD / (2 * SW_h)` or `$AQ` from Bruker `acqus`).
+    #[serde(default)]
+    pub aq_s: Option<f64>,
+    /// Optional estimated longest `T1` relaxation time in seconds (defaults to [`QNMR_DEFAULT_CONSERVATIVE_T1_S`] = `5.0 s`).
+    #[serde(default)]
+    pub estimated_t1_s: Option<f64>,
+    /// Optional RF pulse flip angle in degrees (defaults to [`QNMR_DEFAULT_FLIP_ANGLE_DEG`] = `90.0°`).
+    #[serde(default)]
+    pub flip_angle_deg: Option<f64>,
+}
+
+impl QnmrInput {
+    /// Construct a [`QnmrInput`] automatically populated with `d1_s`, `aq_s`, and pulse-program
+    /// flip angle (`30°` for `*30*` sequences like `zg30`, else `90°`) from a [`spectra_io::Bruker1D`].
+    #[must_use]
+    pub fn from_bruker(
+        mode: QnmrMode,
+        analyte: QnmrAnalyteInput,
+        exp: &spectra_io::Bruker1D,
+        estimated_t1_s: Option<f64>,
+    ) -> Self {
+        let pp = exp.acqus.pulprog.to_ascii_lowercase();
+        let flip = if pp.contains("30") { 30.0 } else { 90.0 };
+        Self {
+            mode,
+            analyte,
+            d1_s: exp.acq_params.d1_s,
+            aq_s: exp.acq_params.aq_s,
+            estimated_t1_s,
+            flip_angle_deg: Some(flip),
+        }
+    }
+
+    /// Evaluate `qNMR` purity, concentration, and relaxation-delay saturation audit.
+    ///
+    /// # Errors
+    /// Propagates validation or numerical errors from [`compute_qnmr_purity_with_input`].
+    pub fn compute(&self) -> Result<QnmrResult, NmrDspError> {
+        compute_qnmr_purity_with_input(self)
+    }
+}
+
 /// Purity estimate from a single analyte signal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QnmrSignalResult {
@@ -110,6 +171,20 @@ pub enum QnmrWarning {
     },
     /// Only one signal was supplied, so its consistency cannot be assessed.
     SingleSignal,
+    /// Total repetition time `D1 + AQ` is shorter than `5 * T1`, causing longitudinal saturation bias.
+    InsufficientRelaxationDelay {
+        /// Observed recycle time `D1 + AQ` in seconds.
+        recycle_time_s: f64,
+        /// Minimum recommended `5 * T1` recycle time in seconds.
+        required_recycle_s: f64,
+        /// Spin-lattice relaxation time `T1` used for the audit (seconds).
+        assumed_t1_s: f64,
+        /// Excitation pulse flip angle used for the Ernst calculation (degrees).
+        flip_angle_deg: f64,
+        /// Analytical Ernst-equation fractional steady-state saturation loss
+        /// `1 - (1 - exp(-TR/T1)) / (1 - exp(-TR/T1) * cos(alpha))` in `[0.0, 1.0]`.
+        ernst_saturation_fraction: f64,
+    },
 }
 
 impl fmt::Display for QnmrWarning {
@@ -130,6 +205,17 @@ impl fmt::Display for QnmrWarning {
             Self::SingleSignal => {
                 f.write_str("only one analyte signal: signal-to-signal consistency (RSD) is undefined")
             }
+            Self::InsufficientRelaxationDelay {
+                recycle_time_s,
+                required_recycle_s,
+                assumed_t1_s,
+                flip_angle_deg,
+                ernst_saturation_fraction,
+            } => write!(
+                f,
+                "recycle time D1 + AQ = {recycle_time_s:.2} s is below 5*T1 = {required_recycle_s:.2} s (T1 = {assumed_t1_s:.2} s, flip = {flip_angle_deg:.0} deg): Ernst fractional saturation risk is {:.2}%",
+                ernst_saturation_fraction * 100.0
+            ),
         }
     }
 }
@@ -278,6 +364,139 @@ pub fn compute_qnmr_purity(
         concentration_mmol_per_l,
         warnings,
     })
+}
+
+/// Compute the analytical Ernst-equation fractional steady-state saturation loss:
+/// `S = 1 - (1 - E1) / (1 - E1 * cos(alpha)) = E1 * (1 - cos(alpha)) / (1 - E1 * cos(alpha))`,
+/// where `E1 = exp(-recycle_time_s / t1_s)` and `alpha = flip_angle_deg.to_radians()`.
+///
+/// # Errors
+/// Returns [`NmrDspError::InvalidParameter`] if `recycle_time_s < 0`, `t1_s <= 0`, or
+/// `flip_angle_deg` is outside `(0.0, 180.0]`, or if any input is non-finite.
+pub fn ernst_fractional_saturation(
+    recycle_time_s: f64,
+    t1_s: f64,
+    flip_angle_deg: f64,
+) -> Result<f64, NmrDspError> {
+    if !(recycle_time_s.is_finite() && recycle_time_s >= 0.0) {
+        return Err(NmrDspError::InvalidParameter {
+            param: "recycle_time_s",
+            reason: format!("must be finite and >= 0, got {recycle_time_s}"),
+        });
+    }
+    require_positive("estimated_t1_s", t1_s)?;
+    if !(flip_angle_deg.is_finite() && flip_angle_deg > 0.0 && flip_angle_deg <= 180.0) {
+        return Err(NmrDspError::InvalidParameter {
+            param: "flip_angle_deg",
+            reason: format!("must be finite and in (0, 180], got {flip_angle_deg}"),
+        });
+    }
+    let e1 = (-recycle_time_s / t1_s).exp();
+    let cos_a = flip_angle_deg.to_radians().cos();
+    let denom = 1.0 - e1 * cos_a;
+    if !(denom.is_finite() && denom > 0.0) {
+        return Ok(1.0);
+    }
+    let sat = (e1 * (1.0 - cos_a) / denom).clamp(0.0, 1.0);
+    Ok(sat)
+}
+
+/// Audit `D1 + AQ < 5 * T1` steady-state relaxation delay sufficiency, returning
+/// `Some(QnmrWarning::InsufficientRelaxationDelay { .. })` when under-relaxed.
+///
+/// If both `d1_s` and `aq_s` are `None`, no timing audit was requested and `Ok(None)` is returned.
+///
+/// # Errors
+/// Returns [`NmrDspError::InvalidParameter`] if any supplied delay, `T1`, or flip angle is out of range.
+pub fn audit_qnmr_relaxation_delay(
+    d1_s: Option<f64>,
+    aq_s: Option<f64>,
+    estimated_t1_s: Option<f64>,
+    flip_angle_deg: Option<f64>,
+) -> Result<Option<QnmrWarning>, NmrDspError> {
+    if d1_s.is_none() && aq_s.is_none() {
+        // Still validate estimated_t1_s / flip_angle_deg if explicitly supplied.
+        if let Some(t1) = estimated_t1_s {
+            require_positive("estimated_t1_s", t1)?;
+        }
+        if let Some(fl) = flip_angle_deg
+            && !(fl.is_finite() && fl > 0.0 && fl <= 180.0)
+        {
+            return Err(NmrDspError::InvalidParameter {
+                param: "flip_angle_deg",
+                reason: format!("must be finite and in (0, 180], got {fl}"),
+            });
+        }
+        return Ok(None);
+    }
+    let d1 = match d1_s {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        Some(v) => {
+            return Err(NmrDspError::InvalidParameter {
+                param: "d1_s",
+                reason: format!("must be finite and >= 0, got {v}"),
+            });
+        }
+        None => 0.0,
+    };
+    let aq = match aq_s {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        Some(v) => {
+            return Err(NmrDspError::InvalidParameter {
+                param: "aq_s",
+                reason: format!("must be finite and >= 0, got {v}"),
+            });
+        }
+        None => 0.0,
+    };
+    let recycle_time_s = d1 + aq;
+    if !recycle_time_s.is_finite() {
+        return Err(NmrDspError::Numerical {
+            stage: "qNMR relaxation audit",
+            detail: "D1 + AQ overflowed f64".to_owned(),
+        });
+    }
+    let assumed_t1_s = match estimated_t1_s {
+        Some(t1) => {
+            require_positive("estimated_t1_s", t1)?;
+            t1
+        }
+        None => QNMR_DEFAULT_CONSERVATIVE_T1_S,
+    };
+    let eff_flip = flip_angle_deg.unwrap_or(QNMR_DEFAULT_FLIP_ANGLE_DEG);
+    let ernst_saturation_fraction =
+        ernst_fractional_saturation(recycle_time_s, assumed_t1_s, eff_flip)?;
+    let required_recycle_s = QNMR_REQUIRED_T1_MULTIPLIER * assumed_t1_s;
+
+    if recycle_time_s < required_recycle_s {
+        Ok(Some(QnmrWarning::InsufficientRelaxationDelay {
+            recycle_time_s,
+            required_recycle_s,
+            assumed_t1_s,
+            flip_angle_deg: eff_flip,
+            ernst_saturation_fraction,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Compute analyte purity, concentration, and `D1 + AQ < 5 * T1` Ernst saturation warnings from a [`QnmrInput`].
+///
+/// # Errors
+/// Propagates validation or numerical errors from [`compute_qnmr_purity`] and [`audit_qnmr_relaxation_delay`].
+pub fn compute_qnmr_purity_with_input(input: &QnmrInput) -> Result<QnmrResult, NmrDspError> {
+    let relax_warn = audit_qnmr_relaxation_delay(
+        input.d1_s,
+        input.aq_s,
+        input.estimated_t1_s,
+        input.flip_angle_deg,
+    )?;
+    let mut res = compute_qnmr_purity(&input.mode, &input.analyte)?;
+    if let Some(w) = relax_warn {
+        res.warnings.push(w);
+    }
+    Ok(res)
 }
 
 /// Validate `mode` and reduce it to mmol per proton-normalized area plus an optional volume (mL).

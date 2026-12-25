@@ -1,5 +1,9 @@
-import React, { useState } from "react";
-import type { RuntimeStatus, StructureWarningDto } from "../ipc/client";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  RuntimeStatus,
+  SpectroscopyCliResult,
+  StructureWarningDto,
+} from "../ipc/client";
 import { useEphemeralSnapshot } from "../state/ephemeral";
 import type { AppMode } from "./TitleBar";
 
@@ -14,6 +18,80 @@ export interface StatusBarProps {
   readonly showWarnings?: boolean;
   readonly onToggleWarnings?: () => void;
   readonly onFocusStructureCheck?: () => void;
+  readonly onExecSpectroscopyCli?: (
+    commandLine: string,
+  ) => Promise<SpectroscopyCliResult | void> | SpectroscopyCliResult | void;
+  readonly cliHistory?: readonly string[];
+}
+
+const CLI_STYLES = `
+.status-cli-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  max-width: 310px;
+  min-width: 170px;
+  transition: border-color 110ms ease, box-shadow 110ms ease;
+}
+.status-cli-form:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-tint);
+}
+.status-cli-prefix {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--accent);
+  user-select: none;
+}
+.status-cli-input {
+  width: 100%;
+  min-width: 110px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 0;
+  user-select: text;
+}
+.status-cli-input::placeholder {
+  color: var(--ink-muted);
+}
+.status-cli-feedback {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status-cli-feedback.is-ok {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border-subtle));
+  color: var(--ok);
+}
+.status-cli-feedback.is-err {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border-subtle));
+  color: var(--danger);
+}
+`;
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return target.isContentEditable;
 }
 
 export const StatusBar: React.FC<StatusBarProps> = React.memo(({
@@ -27,10 +105,129 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
   showWarnings = true,
   onToggleWarnings,
   onFocusStructureCheck,
+  onExecSpectroscopyCli,
+  cliHistory = [],
 }) => {
   const { hoveredHit, cursorWorldPt, hoverLabel, hoverWarningSeverity, cursorPpm, telemetry, rustIpcMs } =
     useEphemeralSnapshot();
   const [showDevTelemetry, setShowDevTelemetry] = useState<boolean>(false);
+  const [cliText, setCliText] = useState<string>("");
+  const [cliBusy, setCliBusy] = useState<boolean>(false);
+  const [historyCursor, setHistoryCursor] = useState<number>(-1);
+  const [cliFeedback, setCliFeedback] = useState<{ readonly ok: boolean; readonly text: string } | null>(null);
+  const cliInputRef = useRef<HTMLInputElement | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+
+  const showCliPrompt = Boolean(onExecSpectroscopyCli);
+
+  const flashFeedback = useCallback((ok: boolean, text: string) => {
+    setCliFeedback({ ok, text });
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setCliFeedback(null);
+      feedbackTimerRef.current = null;
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Keyboard shortcut: press `/` or `:` outside text inputs to focus the spectroscopy CLI prompt.
+  useEffect(() => {
+    if (!showCliPrompt) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isEditableElement(e.target)) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      if (e.key === "/" || e.key === ":") {
+        // In draw mode, only grab `:` so `/` never interferes with drawing hotkeys.
+        if (mode === "draw" && e.key === "/") return;
+        e.preventDefault();
+        cliInputRef.current?.focus();
+        cliInputRef.current?.select();
+      }
+    };
+    const onFocusCliEvent = (): void => {
+      cliInputRef.current?.focus();
+      cliInputRef.current?.select();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("bondsmith:focus-cli", onFocusCliEvent);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("bondsmith:focus-cli", onFocusCliEvent);
+    };
+  }, [mode, showCliPrompt]);
+
+  const handleSubmitCli = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!onExecSpectroscopyCli || cliBusy) return;
+      const trimmed = cliText.trim().replace(/^[:/]\s*/, "");
+      if (!trimmed) {
+        cliInputRef.current?.blur();
+        return;
+      }
+      setCliBusy(true);
+      try {
+        const res = await onExecSpectroscopyCli(trimmed);
+        if (res) {
+          flashFeedback(res.ok, res.summary);
+        } else {
+          flashFeedback(true, `Ran: ${trimmed}`);
+        }
+        setCliText("");
+        setHistoryCursor(-1);
+        cliInputRef.current?.blur();
+      } catch (err) {
+        flashFeedback(false, err instanceof Error ? err.message : String(err));
+      } finally {
+        setCliBusy(false);
+      }
+    },
+    [cliBusy, cliText, flashFeedback, onExecSpectroscopyCli],
+  );
+
+  const handleCliKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCliText("");
+        setHistoryCursor(-1);
+        cliInputRef.current?.blur();
+        return;
+      }
+      if (e.key === "ArrowUp" && cliHistory.length > 0) {
+        e.preventDefault();
+        const nextIdx =
+          historyCursor < 0 ? cliHistory.length - 1 : Math.max(0, historyCursor - 1);
+        setHistoryCursor(nextIdx);
+        setCliText(cliHistory[nextIdx] ?? "");
+        return;
+      }
+      if (e.key === "ArrowDown" && cliHistory.length > 0) {
+        e.preventDefault();
+        if (historyCursor < 0) return;
+        const nextIdx = historyCursor + 1;
+        if (nextIdx >= cliHistory.length) {
+          setHistoryCursor(-1);
+          setCliText("");
+        } else {
+          setHistoryCursor(nextIdx);
+          setCliText(cliHistory[nextIdx] ?? "");
+        }
+      }
+    },
+    [cliHistory, historyCursor],
+  );
 
   let errorCount = 0;
   let warningCount = 0;
@@ -72,6 +269,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
         if (e.altKey) setShowDevTelemetry((v) => !v);
       }}
     >
+      <style>{CLI_STYLES}</style>
       <div className="status-left">
         <span className="status-item">{statusMessage}</span>
         {mode === "draw" && hoveredHit && hoverLabel && (
@@ -88,12 +286,49 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
             ({cursorWorldPt.x.toFixed(1)}, {cursorWorldPt.y.toFixed(1)}) pt
           </span>
         )}
-        {mode === "spectra" && cursorPpm !== null && (
+        {(mode === "spectra" || mode === "assign") && cursorPpm !== null && (
           <span className="status-badge mono">δ {cursorPpm.toFixed(3)} ppm</span>
         )}
       </div>
 
       <div className="status-right">
+        {showCliPrompt && (
+          <form
+            className="status-cli-form"
+            onSubmit={(e) => void handleSubmitCli(e)}
+            onClick={(e) => e.stopPropagation()}
+            title="Spectroscopy CLI (press / or :): chain commands with ; e.g. efp; apk; abs; lb 0.3; sref; pp; int; xfb"
+          >
+            <span className="status-cli-prefix" aria-hidden="true">:</span>
+            <input
+              ref={cliInputRef}
+              type="text"
+              className="status-cli-input"
+              aria-label="Spectroscopy CLI command prompt"
+              value={cliText}
+              disabled={cliBusy}
+              onChange={(e) => {
+                setCliText(e.target.value);
+                setHistoryCursor(-1);
+              }}
+              onKeyDown={handleCliKeyDown}
+              placeholder="efp; apk; abs; lb 0.3; sref; pp; int"
+              spellCheck={false}
+              autoComplete="off"
+            />
+          </form>
+        )}
+        {cliFeedback && (
+          <span
+            className={`status-cli-feedback ${cliFeedback.ok ? "is-ok" : "is-err"}`}
+            role="status"
+            aria-live="polite"
+            title={cliFeedback.text}
+          >
+            {cliFeedback.ok ? "✓ " : "✕ "}
+            {cliFeedback.text}
+          </span>
+        )}
         {mode === "draw" && (onToggleWarnings || onFocusStructureCheck) && (
           <button
             type="button"

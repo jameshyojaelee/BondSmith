@@ -74,7 +74,7 @@ pub struct KeyBinding {
     pub repeat_behavior: Option<String>,
 }
 
-/// A parsed keymap file (`organic_hover.toml` or `spectroscopy.toml`).
+/// A parsed keymap file (`organic_hover.toml`, `classic_organic.toml`, or `spectroscopy.toml`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Keymap {
     pub schema_version: u32,
@@ -383,7 +383,26 @@ pub fn validate_keymap_set(keymaps: &[Keymap]) -> Result<(), KeymapError> {
     }
 }
 
+/// Returns `true` when a keymap defines draw or global bindings (a mutually exclusive draw preset
+/// such as `organic_hover` or `classic_organic`, as opposed to a companion mode keymap such as
+/// `spectroscopy`).
+fn is_draw_preset_keymap(km: &Keymap) -> bool {
+    km.bindings.iter().any(|b| {
+        matches!(
+            b.scope,
+            KeyScope::Global
+                | KeyScope::DrawHoverAtom
+                | KeyScope::DrawHoverBond
+                | KeyScope::DrawOpenSpace
+        )
+    })
+}
+
 /// Loads and cross-validates all `.toml` keymap files in a directory.
+///
+/// Mutually exclusive draw presets (e.g. `organic_hover`, `classic_organic`) are validated
+/// individually paired with all companion mode keymaps (e.g. `spectroscopy`) so alternative draw
+/// presets are not falsely flagged for colliding with one another.
 pub fn load_keymaps_dir(dir: &Path) -> Result<BTreeMap<String, Keymap>, KeymapError> {
     let entries = fs::read_dir(dir).map_err(|source| KeymapError::Io {
         path: dir.to_path_buf(),
@@ -410,7 +429,25 @@ pub fn load_keymaps_dir(dir: &Path) -> Result<BTreeMap<String, Keymap>, KeymapEr
         keymaps.insert(km.id.clone(), km);
     }
 
-    let all: Vec<Keymap> = keymaps.values().cloned().collect();
-    validate_keymap_set(&all)?;
+    let mut draw_presets = Vec::new();
+    let mut companions = Vec::new();
+    for km in keymaps.values() {
+        if is_draw_preset_keymap(km) {
+            draw_presets.push(km.clone());
+        } else {
+            companions.push(km.clone());
+        }
+    }
+
+    if draw_presets.is_empty() {
+        validate_keymap_set(&companions)?;
+    } else {
+        for preset in draw_presets {
+            let mut active_set = Vec::with_capacity(1 + companions.len());
+            active_set.push(preset);
+            active_set.extend(companions.iter().cloned());
+            validate_keymap_set(&active_set)?;
+        }
+    }
     Ok(keymaps)
 }

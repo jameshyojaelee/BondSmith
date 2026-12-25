@@ -122,6 +122,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "bondsmith-cli"
+version = "1.1.0"
+dependencies = [
+ "chem-layout",
+ "chem-model",
+ "chem-render",
+ "flate2",
+ "nmr-dsp",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spectra-io",
+ "thiserror",
+]
+
+[[package]]
+name = "bondsmith-engine"
+version = "1.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bondsmith-ai",
+ "bondsmith-memfs",
+ "chem-clipboard",
+ "chem-layout",
+ "chem-model",
+ "chem-rdkit-bridge",
+ "chem-render",
+ "libc",
+ "nmr-dsp",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spectra-io",
+ "thiserror",
+ "toml",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "bondsmith-memfs"
 version = "1.1.0"
 

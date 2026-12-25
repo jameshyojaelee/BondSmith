@@ -1,0 +1,603 @@
+# Canonical Clean-Room Classic Organic Keymap
+# Zero intra-scope and global shortcut collisions enforced by CI unit tests.
+# Modifier convention: Mod = Command (macOS) / Control (Windows/Linux).
+# Familiar organic synthesis bindings: `t` -> t-Bu, `Shift+T` -> TMS, `0` -> Chair,
+# `Shift+F` -> 2D Chair Ring-Flip, `Mod+E` -> Expand/Contract Superatom,
+# `Shift+Mod+A` -> Auto-Abbreviate, `'` -> Toggle Atom Numbers, `/` -> Atom Properties.
+
+schema_version = 1
+id = "classic_organic"
+name = "Classic Organic Keymap"
+
+# ---------------------------------------------------------------------------
+# Global Scope
+# ---------------------------------------------------------------------------
+[[bindings]]
+scope = "Global"
+chord = "Mod+1"
+action = "mode.draw"
+description = "Switch Mode: Draw"
+
+[[bindings]]
+scope = "Global"
+chord = "Mod+2"
+action = "mode.spectra"
+description = "Switch Mode: Spectra"
+
+[[bindings]]
+scope = "Global"
+chord = "Mod+3"
+action = "mode.assign_si"
+description = "Switch Mode: Assign & SI"
+
+[[bindings]]
+scope = "Global"
+chord = "Mod+K"
+action = "ui.command_palette"
+description = "Open Fuzzy Command Palette"
+
+[[bindings]]
+scope = "Global"
+chord = "Shift+Mod+P"
+action = "view.print_preview_lock"
+description = "Toggle Publication Print Preview Lock"
+
+[[bindings]]
+scope = "Global"
+chord = "Mod+\\"
+action = "ui.toggle_inspector"
+description = "Toggle Inspector Panel"
+
+[[bindings]]
+scope = "Global"
+chord = "Shift+Mod+B"
+action = "ui.toggle_study_tree"
+description = "Toggle Study Tree Panel"
+
+[[bindings]]
+scope = "Global"
+chord = "Mod+C"
+action = "clipboard.copy_vector"
+description = "Vector Copy (Active Profile)"
+
+[[bindings]]
+scope = "Global"
+chord = "Shift+Alt+Mod+C"
+action = "clipboard.copy_ms_office_svg_first"
+description = "MS Office Cross-Platform SVG-First Copy"
+
+[[bindings]]
+scope = "Global"
+chord = "Alt+Mod+C"
+action = "clipboard.copy_smiles"
+description = "Copy SMILES"
+
+[[bindings]]
+scope = "Global"
+chord = "Shift+Mod+C"
+action = "clipboard.copy_context_text"
+description = "Copy Context Text (JOC / InChIKey)"
+
+[[bindings]]
+scope = "Global"
+chord = "Mod+V"
+action = "clipboard.smart_paste"
+description = "Smart Paste (Scene -> legacy CDX/CDXML -> MOL -> PDF/PNG/SVG -> SMILES/Name)"
+
+[[bindings]]
+scope = "Global"
+chord = "Mod+Z"
+action = "history.undo"
+description = "Atomic Undo"
+
+[[bindings]]
+scope = "Global"
+chord = "Shift+Mod+Z"
+action = "history.redo"
+description = "Atomic Redo"
+
+# ---------------------------------------------------------------------------
+# DrawHoverAtom Scope
+# ---------------------------------------------------------------------------
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "c"
+action = "atom.set_element.C"
+description = "Set element Carbon (C) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "n"
+action = "atom.set_element.N"
+description = "Set element Nitrogen (N) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "o"
+action = "atom.set_element.O"
+description = "Set element Oxygen (O) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "s"
+action = "atom.set_element.S"
+description = "Set element Sulfur (S) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "p"
+action = "atom.set_element.P"
+description = "Set element Phosphorus (P) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "f"
+action = "atom.set_element.F"
+description = "Set element Fluorine (F) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "l"
+action = "atom.set_element.Cl"
+description = "Set element Chlorine (Cl) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "b"
+action = "atom.set_element.Br"
+description = "Set element Bromine (Br) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "i"
+action = "atom.set_element.I"
+description = "Set element Iodine (I) with auto implicit H & RTL flip"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "h"
+action = "atom.set_element.H"
+description = "Set element Hydrogen (H)"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "d"
+action = "atom.set_element.D"
+description = "Set element Deuterium (D)"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "k"
+action = "atom.set_element.K"
+description = "Set element Potassium (K)"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "m"
+action = "atom.set_superatom.Me"
+description = "Apply non-destructive superatom Me"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "e"
+action = "atom.set_superatom.Et"
+description = "Apply non-destructive superatom Et"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "a"
+action = "atom.set_superatom.Ph"
+description = "Apply non-destructive superatom Ph"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "t"
+action = "atom.set_superatom.t-Bu"
+description = "Apply non-destructive superatom t-Bu (tert-butyl)"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "Shift+T"
+action = "atom.set_superatom.TMS"
+description = "Apply non-destructive superatom TMS"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "y"
+action = "atom.set_superatom.Boc"
+description = "Apply non-destructive superatom Boc"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "1"
+action = "atom.set_superatom.n-Bu"
+description = "Apply non-destructive superatom n-Bu"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "2"
+action = "atom.set_superatom.Ac"
+description = "Apply non-destructive superatom Ac"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "7"
+action = "atom.set_superatom.CH2OH"
+description = "Apply non-destructive superatom CH2OH"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "8"
+action = "atom.set_superatom.NH2"
+description = "Apply non-destructive superatom NH2"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "9"
+action = "atom.set_superatom.COOH"
+description = "Apply non-destructive superatom COOH"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "3"
+action = "atom.sprout_ring.3"
+description = "Sprout 3-membered ring"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "4"
+action = "atom.sprout_ring.4"
+description = "Sprout 4-membered ring"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "5"
+action = "atom.sprout_ring.5"
+description = "Sprout 5-membered ring"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "6"
+action = "atom.sprout_ring.6"
+description = "Sprout 6-membered ring"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "0"
+action = "atom.sprout_chair"
+description = "Sprout cyclohexane chair conformation"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "r"
+action = "atom.set_generic.R"
+description = "Set generic group R"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "x"
+action = "atom.set_generic.X"
+description = "Set generic group X"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "q"
+action = "atom.set_generic.Q"
+description = "Set generic group Q"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "+"
+action = "atom.charge_increment"
+description = "Increment formal charge (+1)"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "-"
+action = "atom.charge_decrement"
+description = "Decrement formal charge (-1)"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "'"
+action = "atom.toggle_number"
+description = "Toggle atom number label"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "/"
+action = "atom.properties_popover"
+description = "Open atom properties popover"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "Enter"
+action = "atom.inline_label_edit"
+description = "Inline label & condensed-formula editor"
+
+[[bindings]]
+scope = "DrawHoverAtom"
+chord = "Backspace"
+action = "atom.delete"
+description = "Delete atom"
+
+# ---------------------------------------------------------------------------
+# DrawHoverBond Scope
+# ---------------------------------------------------------------------------
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "1"
+action = "bond.set_order.single"
+description = "Set single bond"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "2"
+action = "bond.set_order.double"
+description = "Set double bond"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "3"
+action = "bond.set_order.triple"
+description = "Set triple bond"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "Shift+4"
+action = "bond.set_order.quadruple"
+description = "Set quadruple bond"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "w"
+action = "bond.set_style.solid_wedge"
+description = "Solid wedge (repeat flips direction)"
+repeat_behavior = "flip_direction"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "h"
+action = "bond.set_style.hashed_wedge"
+description = "Hashed wedge (repeat flips direction)"
+repeat_behavior = "flip_direction"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "b"
+action = "bond.set_style.bold"
+description = "Bold bond"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "d"
+action = "bond.set_style.dashed"
+description = "Dashed bond"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "y"
+action = "bond.set_style.wavy"
+description = "Wavy stereobond"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "f"
+action = "bond.set_style.front_undercut"
+description = "Front crossing undercut"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "l"
+action = "bond.double_offset.left"
+description = "Double-bond offset: Left"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "c"
+action = "bond.double_offset.centered"
+description = "Double-bond offset: Centered"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "r"
+action = "bond.double_offset.right"
+description = "Double-bond offset: Right"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "a"
+action = "bond.fuse_ring.benzene"
+description = "Fuse benzene ring outward (repeat flips side)"
+repeat_behavior = "flip_side"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "z"
+action = "bond.fuse_ring.cyclopentadiene"
+description = "Fuse cyclopentadiene ring outward (repeat flips side)"
+repeat_behavior = "flip_side"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "Shift+3"
+action = "bond.fuse_ring.3"
+description = "Fuse 3-membered ring outward (repeat flips side)"
+repeat_behavior = "flip_side"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "4"
+action = "bond.fuse_ring.4"
+description = "Fuse 4-membered ring outward (repeat flips side)"
+repeat_behavior = "flip_side"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "5"
+action = "bond.fuse_ring.5"
+description = "Fuse 5-membered ring outward (repeat flips side)"
+repeat_behavior = "flip_side"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "6"
+action = "bond.fuse_ring.6"
+description = "Fuse 6-membered ring outward (repeat flips side)"
+repeat_behavior = "flip_side"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "7"
+action = "bond.fuse_ring.7"
+description = "Fuse 7-membered ring outward (repeat flips side)"
+repeat_behavior = "flip_side"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "8"
+action = "bond.fuse_ring.8"
+description = "Fuse 8-membered ring outward (repeat flips side)"
+repeat_behavior = "flip_side"
+
+[[bindings]]
+scope = "DrawHoverBond"
+chord = "Backspace"
+action = "bond.delete"
+description = "Delete bond"
+
+# ---------------------------------------------------------------------------
+# DrawOpenSpace Scope
+# ---------------------------------------------------------------------------
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Space"
+action = "draw.select_molecule_or_marquee"
+hold_action = "draw.pan_canvas"
+description = "Tap: Select Molecule & Marquee; Hold+Drag: Pan"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+Space"
+action = "draw.toggle_lasso"
+description = "Toggle Lasso Selection Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "x"
+action = "tool.bond"
+description = "Activate Bond Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+X"
+action = "tool.chain"
+description = "Activate Acyclic Chain Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "t"
+action = "tool.text"
+description = "Activate Text Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+T"
+action = "tool.brackets"
+description = "Activate Brackets Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "e"
+action = "tool.reaction_arrows"
+description = "Activate Reaction Arrows Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+E"
+action = "tool.symbols"
+description = "Activate Chemical Symbols Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "j"
+action = "tool.benzene"
+description = "Activate Benzene Ring Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+J"
+action = "tool.cyclohexane"
+description = "Activate Cyclohexane Ring Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "g"
+action = "tool.eraser"
+description = "Activate Eraser Tool"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "0"
+action = "structure.insert_chair"
+description = "Insert Cyclohexane Chair"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+F"
+action = "structure.flip_chair_2d"
+description = "2D Cyclohexane Chair Ring-Flip"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Mod+E"
+action = "superatom.toggle_expand"
+description = "Expand / Contract Superatom"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+Mod+A"
+action = "superatom.auto_abbreviate"
+description = "Substructure Auto-Abbreviate Protecting Groups"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "'"
+action = "atom.toggle_number"
+description = "Toggle Atom Numbers"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "/"
+action = "atom.properties_popover"
+description = "Open Atom Properties Popover"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+Mod+K"
+action = "structure.cleanup_2d"
+description = "Clean Up 2D Coordinates (CoordGen)"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+Mod+E"
+action = "ui.export_options"
+description = "Export Options (CDX / CDXML / MOL / SDF / XYZ / SVG / PDF / PNG)"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+Mod+N"
+action = "structure.name_to_structure"
+description = "Quick-Insert: Name / CAS-to-Structure & Templates"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+Mod+H"
+action = "structure.flip_horizontal"
+description = "Flip Selection Horizontally"
+
+[[bindings]]
+scope = "DrawOpenSpace"
+chord = "Shift+Mod+V"
+action = "structure.flip_vertical"
+description = "Flip Selection Vertically"

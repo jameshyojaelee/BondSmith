@@ -39,7 +39,7 @@ fn decode_smiles_coords_bytes(bytes: &[u8]) -> Result<Vec<[f32; 2]>, crate::erro
             ),
         });
     }
-    if bytes.len() % 8 != 0 {
+    if !bytes.len().is_multiple_of(8) {
         return Err(BridgeError::Native {
             code: StatusCode::Internal,
             message: format!(
@@ -49,7 +49,7 @@ fn decode_smiles_coords_bytes(bytes: &[u8]) -> Result<Vec<[f32; 2]>, crate::erro
         });
     }
     let mut coords = Vec::with_capacity(bytes.len() / 8);
-    for chunk in bytes.chunks_exact(8) {
+    for chunk in bytes.as_chunks::<8>().0 {
         let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         if !x.is_finite() || !y.is_finite() {

@@ -6,7 +6,7 @@ use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
 use crate::fft::{FftCache, ifftshift};
-use crate::reference::d2o_hod_ppm;
+use crate::reference::{Solvent, d2o_hod_ppm, parse_solvent};
 
 /// `NMR1` Tier-2 binary wire magic (`'N','M','R','1'`), matching `apps/desktop/src-tauri/src/ipc_wire.rs`.
 pub const NMR1_MAGIC: u32 = 0x4E4D_5231;
@@ -449,11 +449,15 @@ pub fn is_phase_edited_pulprog(pulprog: &str) -> bool {
         || p.contains("hsqced")
 }
 
-/// Detect presaturation / WATERGATE / excitation-sculpting pulse programs needing a widened
-/// `±0.8 ppm` water exclusion mask.
+/// Detect presaturation / WATERGATE / excitation-sculpting / WET pulse programs needing
+/// carrier-anchored (`o1p`) and multi-frequency (`fq1list_hz`) solvent exclusion masking.
 #[must_use]
 pub fn is_presat_watergate_pulprog(pulprog: &str) -> bool {
-    let p = pulprog.trim().to_ascii_lowercase();
+    let p = pulprog
+        .trim()
+        .trim_matches(['<', '>'])
+        .trim()
+        .to_ascii_lowercase();
     p.contains("zgesgp")
         || p.contains("esgp")
         || p.contains("noesygppr")
@@ -536,39 +540,169 @@ fn complex_noise_sigma(spec: &[Complex64]) -> f64 {
     1.4826 * *med
 }
 
-/// Compute optional water mask index range `(k_lo, k_hi)` for presat/WATERGATE spectra.
-fn water_mask_indices(cfg: &AutoPhaseConfig, n: usize) -> Option<(usize, usize)> {
-    let (lo_ppm, hi_ppm) = if let Some(explicit) = cfg.water_mask_ppm {
-        explicit
-    } else if is_presat_watergate_pulprog(&cfg.pulprog) {
-        let center = d2o_hod_ppm(cfg.temp_k.unwrap_or(298.15));
-        (center - 0.8, center + 0.8)
-    } else {
-        return None;
-    };
-    if cfg.sw_hz <= 0.0 || cfg.sf_mhz <= 0.0 {
-        return None;
+/// Default half-width (ppm) around each solvent-suppression carrier / multi-frequency WET offset.
+pub const SOLVENT_SUPPRESSION_MASK_HALF_WIDTH_PPM: f64 = 0.8;
+
+/// Compute sorted, merged half-open `[k_lo, k_hi)` bin exclusion intervals for solvent-suppressed
+/// 1D spectra (`zgpr`, `zgesgp`, `watergate`, `wet`, etc.).
+///
+/// Anchors the primary mask to the actual transmitter carrier `o1p_ppm` (`o1p ± 0.8 ppm`),
+/// falling back to `d2o_hod_ppm(temp) ± 0.8 ppm` **only** when `o1p_ppm` is absent/invalid AND
+/// `solvent` resolves to `D2O` (`D2O` / `H2O+D2O`). Additionally emits exclusion bands at
+/// `(o1p + offset_hz / sf_mhz) ± 0.8 ppm` for every finite offset in `fq1list_hz` (multi-frequency WET).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn solvent_suppression_mask_ranges_raw(
+    pulprog: &str,
+    solvent: &str,
+    temp_k: Option<f64>,
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    explicit_mask_ppm: Option<(f64, f64)>,
+    o1p_ppm: Option<f64>,
+    fq1list_hz: &[f64],
+    n: usize,
+) -> Vec<(usize, usize)> {
+    if n < 8
+        || !(sw_hz.is_finite() && sw_hz > 0.0)
+        || !(sf_mhz.is_finite() && sf_mhz > 0.0)
+        || !offset_ppm.is_finite()
+    {
+        return Vec::new();
     }
-    let sw_ppm = cfg.sw_hz / cfg.sf_mhz;
+    let sw_ppm = sw_hz / sf_mhz;
+    if !(sw_ppm.is_finite() && sw_ppm > 0.0) {
+        return Vec::new();
+    }
+    let left_ppm = offset_ppm;
+    let right_ppm = offset_ppm - sw_ppm;
+    let valid_o1p =
+        o1p_ppm.filter(|&c| c.is_finite() && c >= right_ppm - 2.0 && c <= left_ppm + 2.0);
+
+    let mut bands_ppm: Vec<(f64, f64)> = Vec::new();
+    if let Some((lo, hi)) = explicit_mask_ppm {
+        if lo.is_finite() && hi.is_finite() {
+            bands_ppm.push((lo.min(hi), lo.max(hi)));
+        }
+    } else if is_presat_watergate_pulprog(pulprog) {
+        let primary_center = if let Some(c) = valid_o1p {
+            Some(c)
+        } else if parse_solvent(solvent) == Some(Solvent::D2O) {
+            let t = temp_k
+                .filter(|t| t.is_finite() && (250.0..=400.0).contains(t))
+                .unwrap_or(298.15);
+            Some(d2o_hod_ppm(t))
+        } else {
+            None
+        };
+        if let Some(c) = primary_center {
+            bands_ppm.push((
+                c - SOLVENT_SUPPRESSION_MASK_HALF_WIDTH_PPM,
+                c + SOLVENT_SUPPRESSION_MASK_HALF_WIDTH_PPM,
+            ));
+        }
+    }
+
+    if (explicit_mask_ppm.is_some() || is_presat_watergate_pulprog(pulprog))
+        && let Some(c) = valid_o1p
+    {
+        for &off_hz in fq1list_hz {
+            if off_hz.is_finite() {
+                let wet_ppm = c + off_hz / sf_mhz;
+                if wet_ppm.is_finite() {
+                    bands_ppm.push((
+                        wet_ppm - SOLVENT_SUPPRESSION_MASK_HALF_WIDTH_PPM,
+                        wet_ppm + SOLVENT_SUPPRESSION_MASK_HALF_WIDTH_PPM,
+                    ));
+                }
+            }
+        }
+    }
+
+    if bands_ppm.is_empty() {
+        return Vec::new();
+    }
+
     let ppm_per_bin = sw_ppm / n as f64;
-    let idx_hi_ppm = ((cfg.offset_ppm - hi_ppm) / ppm_per_bin).floor().max(0.0);
-    let idx_lo_ppm = ((cfg.offset_ppm - lo_ppm) / ppm_per_bin).ceil().min((n - 1) as f64);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let a = idx_hi_ppm as usize;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let b = idx_lo_ppm as usize;
-    if a < b && b < n { Some((a, b)) } else { None }
+    let nf = n as f64;
+    let mut raw_ranges: Vec<(usize, usize)> = Vec::with_capacity(bands_ppm.len());
+    for (lo_ppm, hi_ppm) in bands_ppm {
+        if lo_ppm >= hi_ppm {
+            continue;
+        }
+        let idx_hi = ((offset_ppm - hi_ppm) / ppm_per_bin).floor().clamp(0.0, nf);
+        let idx_lo = ((offset_ppm - lo_ppm) / ppm_per_bin).ceil().clamp(0.0, nf);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let a = idx_hi as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let b = idx_lo as usize;
+        if a < b && (b - a) < (n * 9) / 10 {
+            raw_ranges.push((a, b));
+        }
+    }
+    raw_ranges.sort_by_key(|r| r.0);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
+    for (lo, hi) in raw_ranges {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+            continue;
+        }
+        merged.push((lo, hi));
+    }
+    merged
 }
 
-/// Select top isolated peaks in `|spec_hp|` (excluding any masked region) for fast,
+/// Compute carrier-anchored and multi-frequency WET `[k_lo, k_hi)` bin exclusion ranges for
+/// [`AutoPhaseConfig`].
+#[must_use]
+pub fn solvent_suppression_mask_ranges(
+    cfg: &AutoPhaseConfig,
+    o1p_ppm: Option<f64>,
+    fq1list_hz: &[f64],
+    n: usize,
+) -> Vec<(usize, usize)> {
+    solvent_suppression_mask_ranges_raw(
+        &cfg.pulprog,
+        &cfg.solvent,
+        cfg.temp_k,
+        cfg.offset_ppm,
+        cfg.sw_hz,
+        cfg.sf_mhz,
+        cfg.water_mask_ppm,
+        o1p_ppm,
+        fq1list_hz,
+        n,
+    )
+}
+
+/// Compute optional water mask index ranges `(k_lo, k_hi)` for presat/WATERGATE/WET spectra.
+fn water_mask_indices(
+    cfg: &AutoPhaseConfig,
+    o1p_ppm: Option<f64>,
+    fq1list_hz: &[f64],
+    n: usize,
+) -> Vec<(usize, usize)> {
+    solvent_suppression_mask_ranges(cfg, o1p_ppm, fq1list_hz, n)
+}
+
+fn is_bin_masked_with_guard(i: usize, masks: &[(usize, usize)], guard: usize) -> bool {
+    masks
+        .iter()
+        .any(|&(mlo, mhi)| i >= mlo.saturating_sub(guard) && i < mhi.saturating_add(guard))
+}
+
+/// Select top isolated peaks in `|spec_hp|` (excluding any masked regions) for fast,
 /// noise-resistant ACME & wing-symmetry phasing.
 ///
-/// Uses a 3-point binomial magnitude smoother for peak detection (boosts narrow-peak SNR by
+/// Uses a 5-point binomial magnitude smoother for peak detection (boosts narrow-peak SNR by
 /// `~1.5x` over white noise!) paired with a Rayleigh extreme-value noise gate so random
 /// Gaussian noise spikes in 16K-64K spectra never masquerade as signal peaks at low SNR.
 fn detect_isolated_peaks(
     spec_hp: &[Complex64],
-    mask: Option<(usize, usize)>,
+    masks: &[(usize, usize)],
     sigma: f64,
     min_sep: usize,
     max_peaks: usize,
@@ -590,13 +724,12 @@ fn detect_isolated_peaks(
             / 16.0;
         smooth_mags[i] = z.norm();
     }
-    // Compute max_mag strictly OUTSIDE any water mask (so a 500x water peak never inflates threshold!)
+    // Compute max_mag strictly OUTSIDE any solvent mask (so a 500x solvent peak never inflates threshold!)
     let mut max_mag = 0.0_f64;
     for (i, &m) in smooth_mags.iter().enumerate() {
-        if let Some((mlo, mhi)) = mask
-            && i >= mlo.saturating_sub(8) && i <= mhi + 8 {
-                continue;
-            }
+        if is_bin_masked_with_guard(i, masks, 8) {
+            continue;
+        }
         if m > max_mag {
             max_mag = m;
         }
@@ -609,11 +742,9 @@ fn detect_isolated_peaks(
     let collect_above = |th: f64| -> Vec<(usize, f64)> {
         let mut cands: Vec<(usize, f64)> = Vec::new();
         for i in 4..(n - 4) {
-            if let Some((mlo, mhi)) = mask {
-                // Skip 8 bins past mask edge so cut-off water wings never create fake peaks
-                if i >= mlo.saturating_sub(8) && i <= mhi + 8 {
-                    continue;
-                }
+            // Skip 8 bins past mask edge so cut-off solvent wings never create fake peaks
+            if is_bin_masked_with_guard(i, masks, 8) {
+                continue;
             }
             let m = smooth_mags[i];
             if m >= th && m >= smooth_mags[i - 1] && m > smooth_mags[i + 1] {
@@ -832,7 +963,7 @@ fn nelder_mead_2d<F: Fn(f64, f64) -> f64>(
 /// Hardened High-Pass Pre-Flattened ACME auto-phaser.
 fn auto_phase_highpass_acme(
     spec_hp: &[Complex64],
-    mask: Option<(usize, usize)>,
+    masks: &[(usize, usize)],
     cfg: &AutoPhaseConfig,
     sigma: f64,
 ) -> AutoPhaseResult {
@@ -841,7 +972,7 @@ fn auto_phase_highpass_acme(
     // Keep min_sep <= 3 Hz so both lines of a 6-8 Hz doublet are retained symmetrically
     // (their intra-doublet dispersive tails cancel out instead of biasing one side!).
     let min_sep = ((3.0 / hz_per_bin).round() as usize).clamp(3, 32);
-    let peaks = detect_isolated_peaks(spec_hp, mask, sigma, min_sep, 24);
+    let peaks = detect_isolated_peaks(spec_hp, masks, sigma, min_sep, 24);
 
     // Build merged peak windows (half-width ~18 Hz around each detected peak) so ACME focuses
     // cleanly on genuine signals and wings without drowning in 95% empty noise bins.
@@ -865,20 +996,24 @@ fn auto_phase_highpass_acme(
         windows.push((lo, hi));
     }
 
-    // Clamp windows against any active water mask
-    if let Some((mlo, mhi)) = mask {
-        let mut clipped = Vec::new();
-        for &(lo, hi) in &windows {
-            if hi <= mlo || lo >= mhi {
-                clipped.push((lo, hi));
-            } else {
-                if lo < mlo {
-                    clipped.push((lo, mlo));
-                }
-                if hi > mhi {
-                    clipped.push((mhi, hi));
+    // Clamp windows against every active solvent-suppression mask band
+    if !masks.is_empty() {
+        let mut clipped = windows.clone();
+        for &(mlo, mhi) in masks {
+            let mut next = Vec::with_capacity(clipped.len() + 1);
+            for (lo, hi) in clipped {
+                if hi <= mlo || lo >= mhi {
+                    next.push((lo, hi));
+                } else {
+                    if lo < mlo {
+                        next.push((lo, mlo));
+                    }
+                    if hi > mhi {
+                        next.push((mhi, hi));
+                    }
                 }
             }
+            clipped = next;
         }
         if !clipped.is_empty() {
             windows = clipped;
@@ -1100,7 +1235,7 @@ fn auto_phase_highpass_acme(
             pivot_frac: cfg.pivot_frac,
         },
         method: AutoPhaseMethod::HighPassAcme,
-        water_mask_applied: mask.is_some(),
+        water_mask_applied: !masks.is_empty(),
         objective: final_val,
     }
 }
@@ -1115,20 +1250,20 @@ fn auto_phase_highpass_acme(
 ///    (standard DEPT-135 polarity where `CH`/`CH3` are positive and `CH2` are negative).
 fn auto_phase_wing_symmetry(
     spec_hp: &[Complex64],
-    mask: Option<(usize, usize)>,
+    masks: &[(usize, usize)],
     cfg: &AutoPhaseConfig,
     sigma: f64,
 ) -> AutoPhaseResult {
     let n = spec_hp.len();
     let hz_per_bin = (cfg.sw_hz / n as f64).max(1e-6);
     let min_sep = ((10.0 / hz_per_bin).round() as usize).clamp(4, 64);
-    let peaks = detect_isolated_peaks(spec_hp, mask, sigma, min_sep, 25);
+    let peaks = detect_isolated_peaks(spec_hp, masks, sigma, min_sep, 25);
 
     if peaks.is_empty() {
         return AutoPhaseResult {
             params: PhaseParams { ph0_deg: 0.0, ph1_deg: 0.0, pivot_frac: cfg.pivot_frac },
             method: AutoPhaseMethod::WingSymmetry,
-            water_mask_applied: mask.is_some(),
+            water_mask_applied: !masks.is_empty(),
             objective: 0.0,
         };
     }
@@ -1209,7 +1344,7 @@ fn auto_phase_wing_symmetry(
             pivot_frac: cfg.pivot_frac,
         },
         method: AutoPhaseMethod::WingSymmetry,
-        water_mask_applied: mask.is_some(),
+        water_mask_applied: !masks.is_empty(),
         objective: fval,
     }
 }
@@ -1220,9 +1355,24 @@ fn auto_phase_wing_symmetry(
 /// * `DEPT-135` / `APT` / edited experiments -> sign-invariant [`AutoPhaseMethod::WingSymmetry`]
 /// * Standard 1D (`1H`, `13C`, `19F`, `31P`) -> hardened [`AutoPhaseMethod::HighPassAcme`]
 ///   with complex high-pass pre-flattening (immune to broad glass/PTFE humps) and automatic
-///   `±0.8 ppm` water masking on `zgesgp`/`noesygppr1d`/`zgpr`/`zgcppr` sequences.
+///   `±0.8 ppm` water masking on `zgesgp`/`noesygppr1d`/`zgpr`/`zgcppr`/`wet` sequences.
 #[must_use]
 pub fn auto_phase(spec: &[Complex64], cfg: &AutoPhaseConfig) -> AutoPhaseResult {
+    auto_phase_with_carrier(spec, cfg, None, &[])
+}
+
+/// Carrier- and multi-frequency-WET-aware variant of [`auto_phase`].
+///
+/// Anchors solvent-suppression exclusion bands to `o1p_ppm` (`o1p ± 0.8 ppm`, falling back to
+/// `d2o_hod_ppm` only when `o1p_ppm` is absent/invalid and `cfg.solvent` is `D2O`/`H2O+D2O`),
+/// plus additional `(o1p + offset_hz / sf_mhz) ± 0.8 ppm` bands for every entry in `fq1list_hz`.
+#[must_use]
+pub fn auto_phase_with_carrier(
+    spec: &[Complex64],
+    cfg: &AutoPhaseConfig,
+    o1p_ppm: Option<f64>,
+    fq1list_hz: &[f64],
+) -> AutoPhaseResult {
     let n = spec.len();
     if n < 8 {
         return AutoPhaseResult {
@@ -1262,18 +1412,22 @@ pub fn auto_phase(spec: &[Complex64], cfg: &AutoPhaseConfig) -> AutoPhaseResult 
         1
     };
 
-    let (work_spec, work_sigma, work_mask) = if oversample_factor > 1 {
+    let (work_spec, work_sigma, work_masks) = if oversample_factor > 1 {
         let over = oversample_bruker_spectrum(&spec_hp_raw, oversample_factor);
-        let m = water_mask_indices(cfg, over.len());
+        let m = water_mask_indices(cfg, o1p_ppm, fq1list_hz, over.len());
         (over, raw_sigma, m)
     } else {
-        let m = water_mask_indices(cfg, n);
+        let m = water_mask_indices(cfg, o1p_ppm, fq1list_hz, n);
         (spec_hp_raw, raw_sigma, m)
     };
 
     match method {
-        AutoPhaseMethod::HighPassAcme => auto_phase_highpass_acme(&work_spec, work_mask, cfg, work_sigma),
-        AutoPhaseMethod::WingSymmetry => auto_phase_wing_symmetry(&work_spec, work_mask, cfg, work_sigma),
+        AutoPhaseMethod::HighPassAcme => {
+            auto_phase_highpass_acme(&work_spec, &work_masks, cfg, work_sigma)
+        }
+        AutoPhaseMethod::WingSymmetry => {
+            auto_phase_wing_symmetry(&work_spec, &work_masks, cfg, work_sigma)
+        }
     }
 }
 

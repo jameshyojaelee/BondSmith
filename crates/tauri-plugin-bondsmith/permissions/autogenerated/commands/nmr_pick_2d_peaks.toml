@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-pick-2d-peaks"
+description = "Enables the nmr_pick_2d_peaks command without any pre-configured scope."
+commands.allow = ["nmr_pick_2d_peaks"]
+
+[[permission]]
+identifier = "deny-nmr-pick-2d-peaks"
+description = "Denies the nmr_pick_2d_peaks command without any pre-configured scope."
+commands.deny = ["nmr_pick_2d_peaks"]

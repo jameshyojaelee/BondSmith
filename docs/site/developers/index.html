@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Developers &amp; Automation — BondSmith CLI, Macro Recorder, MCP &amp; WASM</title>
+    <meta
+      name="description"
+      content="BondSmith developer reference: headless bondsmith CLI, deterministic .chem-macro.json Macro Recorder, 28 local stdio bondsmith-mcp tools, WebAssembly embedding, and the BOATS-100 open verification benchmark."
+    />
+    <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/developers/" />
+    <link rel="icon" type="image/svg+xml" href="../bondsmith-icon.svg" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('bondsmith:theme') || localStorage.getItem('bondsmith:guide-theme');
+          if (saved === 'dark' || saved === 'light') {
+            document.documentElement.setAttribute('data-theme', saved);
+          }
+        } catch (_) {}
+      })();
+    </script>
+    <style>
+      :root {
+        color-scheme: light;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+        --font-mono: 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+        --bg: #f7f6f2;
+        --panel: #f0eee8;
+        --surface: #ffffff;
+        --line: rgba(15, 17, 22, 0.09);
+        --edge: rgba(15, 17, 22, 0.14);
+        --ink: #0f1116;
+        --text: #272c36;
+        --mute: #5c6370;
+        --accent: #c81e32;
+        --accent-hover: #a61728;
+        --accent-soft: rgba(200, 30, 50, 0.08);
+        --accent-line: rgba(200, 30, 50, 0.25);
+        --ok: #15803d;
+        --code-bg: #111318;
+        --code-ink: #f4f6f8;
+        --inverse: #ffffff;
+        --shadow: 0 1px 2px rgba(15, 17, 22, 0.05), 0 14px 36px -18px rgba(15, 17, 22, 0.14);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme='light']) {
+          color-scheme: dark;
+          --bg: #0c0d10;
+          --panel: #13151b;
+          --surface: #171a21;
+          --line: rgba(255, 255, 255, 0.08);
+          --edge: rgba(255, 255, 255, 0.14);
+          --ink: #f4f6f8;
+          --text: #d1d5db;
+          --mute: #94a3b8;
+          --accent: #e13b47;
+          --accent-hover: #f0525e;
+          --accent-soft: rgba(225, 59, 71, 0.15);
+          --accent-line: rgba(225, 59, 71, 0.36);
+          --ok: #4ade80;
+          --code-bg: #090a0d;
+          --code-ink: #f4f6f8;
+          --inverse: #ffffff;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
+        }
+      }
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+        --bg: #0c0d10;
+        --panel: #13151b;
+        --surface: #171a21;
+        --line: rgba(255, 255, 255, 0.08);
+        --edge: rgba(255, 255, 255, 0.14);
+        --ink: #f4f6f8;
+        --text: #d1d5db;
+        --mute: #94a3b8;
+        --accent: #e13b47;
+        --accent-hover: #f0525e;
+        --accent-soft: rgba(225, 59, 71, 0.15);
+        --accent-line: rgba(225, 59, 71, 0.36);
+        --ok: #4ade80;
+        --code-bg: #090a0d;
+        --code-ink: #f4f6f8;
+        --inverse: #ffffff;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
+      }
+      *, *::before, *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        font-variant-numeric: lining-nums tabular-nums;
+      }
+      body {
+        font-family: var(--font-sans);
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.55;
+        -webkit-font-smoothing: antialiased;
+      }
+      a { color: inherit; text-decoration: none; }
+      button { font: inherit; }
+      .topbar {
+        max-width: 980px;
+        margin: 0 auto;
+        padding: 18px 20px 8px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        font-weight: 750;
+        font-size: 16px;
+        color: var(--ink);
+      }
+      .brand img { width: 26px; height: 26px; }
+      .top-nav { display: flex; flex-wrap: wrap; gap: 7px; }
+      .nav-btn {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text);
+        padding: 6px 11px;
+        border-radius: 5px;
+        border: 1px solid var(--edge);
+        background: var(--surface);
+        cursor: pointer;
+      }
+      .nav-btn:hover, .nav-btn.active { border-color: var(--accent); color: var(--accent); }
+
+      main {
+        max-width: 980px;
+        margin: 12px auto 40px;
+        padding: 0 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        box-shadow: var(--shadow);
+        padding: 24px 26px;
+      }
+      .card.hero { border-top: 3px solid var(--accent); }
+      .eyebrow {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--accent);
+        margin-bottom: 8px;
+      }
+      h1 {
+        font-size: clamp(24px, 3.3vw, 32px);
+        font-weight: 750;
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        line-height: 1.15;
+        margin-bottom: 10px;
+      }
+      h2 {
+        font-size: 18px;
+        font-weight: 700;
+        color: var(--ink);
+        margin-bottom: 8px;
+      }
+      h3 {
+        font-size: 14px;
+        font-weight: 700;
+        color: var(--ink);
+        margin-bottom: 5px;
+      }
+      p { font-size: 13.5px; color: var(--mute); margin-bottom: 10px; }
+      p code, li code, td code {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        padding: 1px 5px;
+        border-radius: 3px;
+        color: var(--ink);
+      }
+      pre {
+        background: var(--code-bg);
+        color: var(--code-ink);
+        border-radius: 6px;
+        padding: 13px 15px;
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.55;
+        margin: 10px 0 12px;
+      }
+      .grid-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin-top: 10px;
+      }
+      .sub-card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 13px 15px;
+      }
+      .sub-card p { font-size: 12.5px; margin-bottom: 0; }
+      .pill {
+        display: inline-block;
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 4px;
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-line);
+        color: var(--accent);
+        margin-bottom: 6px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+        margin-top: 8px;
+      }
+      th, td {
+        text-align: left;
+        padding: 8px 9px;
+        border-top: 1px solid var(--line);
+      }
+      th {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--mute);
+        border-top: 0;
+      }
+      .btn-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        background: var(--accent);
+        color: var(--inverse);
+        font-size: 13px;
+        font-weight: 650;
+        padding: 9px 16px;
+        border-radius: 6px;
+      }
+      .btn-primary:hover { background: var(--accent-hover); }
+      .btn-sec {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        background: var(--panel);
+        color: var(--ink);
+        border: 1px solid var(--edge);
+        font-size: 13px;
+        font-weight: 600;
+        padding: 9px 15px;
+        border-radius: 6px;
+      }
+      .btn-sec:hover { border-color: var(--accent); color: var(--accent); }
+      footer {
+        max-width: 980px;
+        margin: 0 auto 28px;
+        padding: 0 20px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+        color: var(--mute);
+      }
+      footer a { text-decoration: underline; text-underline-offset: 3px; }
+      @media (max-width: 720px) {
+        .card { padding: 18px 16px; }
+        .grid-2 { grid-template-columns: minmax(0, 1fr); }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">
+        <img src="../bondsmith-icon.svg" alt="BondSmith" />
+        <span>BondSmith</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary navigation">
+        <a class="nav-btn" href="../">Overview</a>
+        <a class="nav-btn" href="../challenge/">24-Compound Challenge</a>
+        <a class="nav-btn" href="../download/">Download</a>
+        <a class="nav-btn" href="../guide/">Guide Book</a>
+        <a class="nav-btn active" href="./">Developers</a>
+        <a class="nav-btn" href="../enterprise/">Enterprise</a>
+        <button type="button" class="nav-btn" id="theme-toggle">Theme</button>
+      </nav>
+    </header>
+
+    <main>
+      <section class="card hero">
+        <div class="eyebrow">BondSmith Developers · Headless Automation &amp; Embedding</div>
+        <h1>Deterministic Chemistry, NMR DSP, MCP &amp; WASM<span style="color: var(--accent)">.</span></h1>
+        <p>
+          Everything built for computational chemists, automation engineers, and lab pipelines lives here: the headless
+          <code>bondsmith</code> CLI, deterministic <code>.chem-macro.json</code> replay, 28 local stdio
+          <code>bondsmith-mcp</code> tools, sandboxed WebAssembly modules, and open verification benchmarks.
+        </p>
+        <div class="btn-row">
+          <a class="btn-primary" href="../challenge/">Inspect Dirty 24-Compound Proof →</a>
+          <a class="btn-sec" href="https://github.com/jameshyojaelee/BondSmith">GitHub Source</a>
+          <a class="btn-sec" href="../guide/#ch-ai-mcp">Full MCP Handbook</a>
+        </div>
+      </section>
+
+      <!-- 1. Headless CLI -->
+      <section class="card" id="cli">
+        <span class="pill">crates/bondsmith-cli</span>
+        <h2>Headless CLI (<code>bondsmith</code>)</h2>
+        <p>
+          Zero-GUI Rust binary for batch Bruker/Varian processing, metadata-only local PhD Vault indexing, semantic
+          study diffs, CI pre-submission auditing (Exit <code>0</code> pass / Exit <code>2</code> hard blockers), and
+          headless Supporting Information compilation (PDF 1.4, Experimental <code>.docx</code>, Overleaf
+          <code>compounds.sty</code>).
+        </p>
+<pre># Index a local PhD Vault (metadata-only gzip index, never duplicates raw FIDs)
+bondsmith vault index ~/lab-data --index ~/.bondsmith/vault.idx.gz --json
+
+# Query by nucleus, solvent, molecular formula, notebook ID, or SMILES
+bondsmith vault search --index ~/.bondsmith/vault.idx.gz --nucleus 19F --solvent CDCl3 --formula C14H8F3N
+
+# Replay a recorded deterministic macro over a folder of Bruker 1D/2D datasets
+bondsmith batch ./suzuki-scope --macro workup.chem-macro.json --out-json batch_summary.json
+
+# Run Reviewer #2 Pre-Submission Audit in CI (exit 2 on duplicate FID, out-of-spec HRMS, missing 19F/31P)
+bondsmith audit ./suzuki_24.chemz --json
+
+# Semantic diff between two study revisions &amp; headless SI compilation
+bondsmith diff ./suzuki_v1.chemz ./suzuki_v2.chemz --json
+bondsmith compile-si ./suzuki_24.chemz --out-pdf SI.pdf --out-docx Experimental.docx --out-sty compounds.sty</pre>
+      </section>
+
+      <!-- 2. Macro Recorder -->
+      <section class="card" id="macro-recorder">
+        <span class="pill">L2 ≤ 1e-12 Replay Parity</span>
+        <h2>Deterministic Macro Recorder (<code>.chem-macro.json</code>)</h2>
+        <p>
+          Record interactive 1D/2D NMR workups (apodization, zero-fill, FFT, auto-phase, baseline correction, solvent
+          referencing, and TopSpin-style CLI chains such as <code>lb 0.4; si 2048; efp; abs</code>) into a canonical,
+          key-sorted <code>.chem-macro.json</code> recipe. Replaying via <code>bondsmith batch</code> matches direct
+          <code>Pipeline1D</code> / <code>Pipeline2D</code> execution to <code>L2 ≤ 1e-12</code> with identical BLAKE3
+          stage hashes, and exports runnable shell or Python replay wrappers.
+        </p>
+        <div class="grid-2">
+          <div class="sub-card">
+            <h3>Canonical JSON Recipe</h3>
+            <p>
+              Git-diffable, recursively key-sorted schema storing explicit DSP steps, phase/baseline flags, and Fulmer
+              referencing rules with zero hidden GUI state.
+            </p>
+          </div>
+          <div class="sub-card">
+            <h3>Shell &amp; Python Replay Emitters</h3>
+            <p>
+              Generate reproducible <code>.sh</code> or Python orchestration scripts calling <code>bondsmith batch</code>
+              so any lab member or CI runner reproduces identical spectra across macOS, Windows, and Linux.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Local Stdio MCP Server -->
+      <section class="card" id="mcp">
+        <span class="pill">28 Deterministic Local Tools</span>
+        <h2>Local Stdio MCP Server (<code>bondsmith-mcp</code>)</h2>
+        <p>
+          Every desktop release bundles the local stdio <code>bondsmith-mcp</code> server (also invokable via
+          <code>--mcp</code> on Linux <code>.AppImage</code>) plus a loopback Live Canvas Bridge. All file reads and
+          exports are strictly sandboxed to <code>--workspace-root</code> (or <code>BONDSMITH_WORKSPACE_ROOT</code>).
+        </p>
+<pre>{
+  "mcpServers": {
+    "bondsmith": {
+      "command": "/Applications/BondSmith.app/Contents/MacOS/bondsmith-mcp",
+      "args": ["--workspace-root", "/path/to/your/lab-data"]
+    }
+  }
+}</pre>
+        <table>
+          <thead>
+            <tr><th>Tool Group</th><th>Count</th><th>Representative Deterministic Offline Tools</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Structure, Scheme &amp; 1D NMR</strong></td>
+              <td><code>16</code></td>
+              <td><code>analyze_molecule</code>, <code>build_reaction_scheme</code>, <code>export_publication_figure</code>, <code>process_bruker_1d_nmr</code>, <code>predict_nmr_shifts</code>, <code>auto_assign_nmr</code>, <code>calculate_stoichiometry</code></td>
+            </tr>
+            <tr>
+              <td><strong>2D NMR, Quantitative DSP, CASE &amp; SI</strong></td>
+              <td><code>7</code></td>
+              <td><code>process_2d_nmr</code>, <code>rank_regioisomers_case</code>, <code>deconvolve_nmr_region</code>, <code>detect_nmr_impurities</code>, <code>compute_qnmr_purity</code>, <code>compile_supporting_info</code>, <code>build_biopolymer_helm</code></td>
+            </tr>
+            <tr>
+              <td><strong>DFT-GIAO DP4+, 3D NMR, Adductomics &amp; 25-Gate Verifier</strong></td>
+              <td><code>5</code></td>
+              <td><code>generate_dft_giao_deck</code>, <code>analyze_dft_giao_nmr</code>, <code>predict_nmr_3d_forward</code>, <code>build_or_screen_adductome</code>, <code>verify_structure_25_gates</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- 4. WASM Embedding & Offline Viewers -->
+      <section class="card" id="wasm">
+        <span class="pill">crates/bondsmith-wasm</span>
+        <h2>WebAssembly Embedding &amp; Air-Gapped <code>.nmr.html</code></h2>
+        <p>
+          Embed BondSmith's pure-Rust 1D/2D NMR DSP, <code>.mzML</code> parser, and publication layout engine directly in
+          electronic lab notebooks (ELNs), course portals, or journal review pages with zero backend servers and
+          guaranteed zero network egress (<code>RuntimeCapabilities::for_wasm()</code>).
+        </p>
+        <table>
+          <thead>
+            <tr><th>Artifact Target</th><th>CI Size Budget</th><th>Capabilities Included</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Full Browser WASM</strong></td>
+              <td><code>≤ 6.00 MiB</code></td>
+              <td>Chemical drawing, pure-Rust 1D &amp; 2D <code>NMR2</code> contouring, <code>.mzML</code> LC-MS/HRMS, zero egress</td>
+            </tr>
+            <tr>
+              <td><strong>Viewer-Only WASM</strong></td>
+              <td><code>≤ 2.00 MiB</code></td>
+              <td>Compact read-only structure &amp; 1D spectrum viewer for journal/ELN embedding</td>
+            </tr>
+            <tr>
+              <td><strong>Frontend JS + CSS Bundle</strong></td>
+              <td><code>≤ 350.0 KB gzip</code></td>
+              <td>Zero-CDN UI bundle deployed at <a href="../app/" style="text-decoration:underline;"><code>/app/</code></a></td>
+            </tr>
+            <tr>
+              <td><strong>Air-Gapped <code>.nmr.html</code></strong></td>
+              <td>Single HTML file</td>
+              <td>Self-contained collaborator bundle with interactive zoom, Fulmer toggles, and FID SHA-256 provenance</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- 5. BOATS-100 & Verified Benchmarks -->
+      <section class="card" id="benchmarks">
+        <span class="pill">Open Reproducible Benchmarks</span>
+        <h2><code>BOATS-100</code> Benchmark &amp; Empirical Verification</h2>
+        <p>
+          <strong>BOATS-100</strong> (<em>Bench Organic &amp; Analytical Tasks Suite — 100</em>) is BondSmith's open
+          reproducible verification benchmark spanning 100 real-world organic synthesis and analytical workflows: bridged
+          polycyclic layouts, fluorinated <code>19F</code>/<code>13C</code> coupling, 2D <code>HSQC</code>/<code>HMBC</code>
+          assignment, dirty workup impurity screening, and Reviewer #2 pre-submission traps.
+        </p>
+        <table>
+          <thead>
+            <tr><th>Verification Suite</th><th>Scope</th><th>Verified Result</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Dirty 24-Compound Suzuki Challenge</strong></td>
+              <td>24 fluorinated analogues (<code>3a–3x</code>), <code>CDCl3</code> + impurities + 3 traps</td>
+              <td><a href="../challenge/" style="color:var(--accent);font-weight:650;text-decoration:underline;">Interactive Browser Proof →</a></td>
+            </tr>
+            <tr>
+              <td><strong>Chemistry Oracle &amp; Layout Stress</strong></td>
+              <td><code>6,589</code> diverse PubChem molecules (<code>67,265</code> assertions)</td>
+              <td><strong>6,589 / 6,589 PASS</strong> · <code>0</code> ink overlaps · exact mass <code>≤ 8.04e-10 Da</code></td>
+            </tr>
+            <tr>
+              <td><strong>Real Bruker 1D NMR Parity</strong></td>
+              <td><code>45</code> CC0 BMRB datasets (<code>1H</code>/<code>13C</code>/<code>DEPT</code>, <code>baseopt</code>)</td>
+              <td><strong>45 / 45 bit-exact FID</strong> · <code>L2 ≤ 2.66e-13</code> vs <code>nmrglue</code> · <code>r = 1.0000000</code></td>
+            </tr>
+            <tr>
+              <td><strong>Real-Time DSP &amp; Startup (macOS arm64)</strong></td>
+              <td>64K FFT · 256K drag-phase · 64K arPLS · Tauri v2 GUI</td>
+              <td><code>0.32 ms</code> FFT · <code>0.55 ms</code> drag-phase · <code>10.7 ms</code> arPLS · <code>224 ms</code> launch</td>
+            </tr>
+            <tr>
+              <td><strong>BOATS-100 &amp; CI Guardrails</strong></td>
+              <td>100 organic/analytical tasks + <code>cargo-deny</code> (0% GPL/LGPL/ODbL core)</td>
+              <td><a href="https://github.com/jameshyojaelee/BondSmith/tree/main/tests/oracle" style="color:var(--accent);font-weight:650;text-decoration:underline;">Inspect Oracle &amp; BOATS-100 Fixtures on GitHub →</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+
+    <footer>
+      <span>BondSmith Developers · MIT Open Source · Zero External CDNs</span>
+      <span>
+        <a href="../">Overview</a> · <a href="../challenge/">24-Compound Proof</a> ·
+        <a href="../enterprise/">Enterprise</a> · <a href="../download/">Download</a>
+      </span>
+    </footer>
+
+    <script>
+      document.getElementById('theme-toggle').addEventListener('click', function () {
+        var isDark =
+          document.documentElement.getAttribute('data-theme') === 'dark' ||
+          (!document.documentElement.getAttribute('data-theme') &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var next = isDark ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem('bondsmith:theme', next); } catch (_) {}
+      });
+    </script>
+  </body>
+</html>

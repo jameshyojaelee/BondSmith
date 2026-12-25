@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use num_complex::Complex64;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::dsp_table::dspfvs_group_delay;
@@ -444,6 +444,319 @@ impl ProcessingParams {
     }
 }
 
+/// Extended Bruker acquisition and reference metadata parsed from `acqus` (and `procs` when
+/// available), with full `#[serde(default)]` backwards compatibility.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrukerAcqParams {
+    /// `BF1` (MHz): basic transmitter frequency (`0.0` when default-constructed).
+    #[serde(default)]
+    pub bf1_mhz: f64,
+    /// Relaxation delay `D1` in seconds (`$D` element 1, falling back to scalar `$D1`).
+    #[serde(default)]
+    pub d1_s: Option<f64>,
+    /// Acquisition duration `AQ` in seconds (`$AQ` if present and positive, else `TD / (2 * SW_h)`).
+    #[serde(default)]
+    pub aq_s: Option<f64>,
+    /// Sample temperature `$TE` in Kelvin.
+    #[serde(default)]
+    pub te_k: Option<f64>,
+    /// Multi-frequency WET / presaturation offsets in Hz relative to `O1` (`$FQ1LIST`).
+    #[serde(default)]
+    pub fq1list_hz: Vec<f64>,
+    /// Selective pulse frequency offsets `$SPOFFS` in Hz.
+    #[serde(default)]
+    pub spoffs_hz: Vec<f64>,
+    /// `$CNST` element 21 (ppm) for 1D selective NOESY/TOCSY target chemical shift.
+    #[serde(default)]
+    pub cnst21_ppm: Option<f64>,
+    /// Spectrometer 0-ppm reference frequency `$SF` (MHz) from `procs` if available.
+    #[serde(default)]
+    pub sf_mhz: Option<f64>,
+    /// Spectrum reference offset `$SR` (Hz) from `procs` if available (explicit `$SR` or `(SF - BF1) * 1e6`).
+    #[serde(default)]
+    pub sr_hz: Option<f64>,
+}
+
+/// Backwards-compatible type alias for [`BrukerAcqParams`].
+pub type AcqusParams = BrukerAcqParams;
+
+/// Maximum number of frequency offsets retained from `$FQ1LIST` or `$SPOFFS`.
+const MAX_OFFSET_LIST_ITEMS: usize = 512;
+
+/// Maximum size in bytes for a companion Bruker frequency list file inside `exp_dir`.
+const MAX_FQLIST_FILE_BYTES: usize = 64 * 1024;
+
+fn parse_array_elem_f64(p: &ParamSet, key: &str, idx: usize) -> Option<f64> {
+    match p.get(key)? {
+        crate::jcamp::ParamValue::Array(items) => items
+            .get(idx)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite()),
+        crate::jcamp::ParamValue::Scalar(_) => None,
+    }
+}
+
+fn parse_numeric_tokens_strict(text: &str, max_items: usize) -> Option<Vec<f64>> {
+    let trimmed = text.trim().trim_matches(['<', '>']).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for tok in trimmed.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+        if tok.is_empty() {
+            continue;
+        }
+        let v = tok.parse::<f64>().ok().filter(|x| x.is_finite())?;
+        if out.len() < max_items {
+            out.push(v);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_param_f64_vec(p: &ParamSet, key: &str, max_items: usize) -> Vec<f64> {
+    match p.get(key) {
+        Some(crate::jcamp::ParamValue::Array(items)) => items
+            .iter()
+            .take(max_items)
+            .filter_map(|s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
+            .collect(),
+        Some(crate::jcamp::ParamValue::Scalar(s)) => {
+            parse_numeric_tokens_strict(s, max_items).unwrap_or_default()
+        }
+        None => Vec::new(),
+    }
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.chars().any(char::is_control)
+}
+
+fn parse_companion_fqlist_text(text: &str, bf1_mhz: f64, o1_hz: f64, o1p_ppm: f64) -> Vec<f64> {
+    #[derive(Clone, Copy)]
+    enum FqUnit {
+        OffsetFromO1Hz,
+        OffsetFromBf1Hz,
+        Ppm,
+    }
+
+    let mut unit = FqUnit::OffsetFromO1Hz;
+    let mut saw_header_or_value = false;
+    let mut out = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = match raw_line.find("$$") {
+            Some(i) => &raw_line[..i],
+            None => raw_line,
+        };
+        let line = match line.find('#') {
+            Some(i) => &line[..i],
+            None => line,
+        }
+        .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !saw_header_or_value {
+            let mut parts = line.split_ascii_whitespace();
+            if let Some(first) = parts.next() {
+                let tag = first.to_ascii_uppercase();
+                match tag.as_str() {
+                    "P" | "PPM" => {
+                        unit = FqUnit::Ppm;
+                        saw_header_or_value = true;
+                        continue;
+                    }
+                    "B" | "BF1" => {
+                        unit = FqUnit::OffsetFromBf1Hz;
+                        saw_header_or_value = true;
+                        continue;
+                    }
+                    "O" | "O1" | "SFO1" => {
+                        unit = FqUnit::OffsetFromO1Hz;
+                        saw_header_or_value = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        saw_header_or_value = true;
+        for tok in line.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+            if tok.is_empty() {
+                continue;
+            }
+            if let Ok(val) = tok.parse::<f64>()
+                && val.is_finite()
+            {
+                let hz_from_o1 = match unit {
+                    FqUnit::OffsetFromO1Hz => val,
+                    FqUnit::OffsetFromBf1Hz => val - o1_hz,
+                    FqUnit::Ppm => {
+                        if bf1_mhz.is_finite() && bf1_mhz > 0.0 {
+                            (val - o1p_ppm) * bf1_mhz
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                if hz_from_o1.is_finite() && out.len() < MAX_OFFSET_LIST_ITEMS {
+                    out.push(hz_from_o1);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_fq1list_hz(
+    acqus_raw: &ParamSet,
+    bf1_mhz: f64,
+    o1_hz: f64,
+    o1p_ppm: f64,
+    exp_dir: Option<&Path>,
+) -> Vec<f64> {
+    match acqus_raw.get("FQ1LIST") {
+        Some(crate::jcamp::ParamValue::Array(items)) => items
+            .iter()
+            .take(MAX_OFFSET_LIST_ITEMS)
+            .filter_map(|s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
+            .collect(),
+        Some(crate::jcamp::ParamValue::Scalar(s)) => {
+            let cleaned = s.trim().trim_matches(['<', '>']).trim();
+            if cleaned.is_empty()
+                || cleaned.eq_ignore_ascii_case("none")
+                || cleaned.eq_ignore_ascii_case("off")
+            {
+                return Vec::new();
+            }
+            if let Some(nums) = parse_numeric_tokens_strict(cleaned, MAX_OFFSET_LIST_ITEMS) {
+                return nums;
+            }
+            if let Some(dir) = exp_dir
+                && is_safe_single_filename(cleaned)
+                && let Some(path) = find_entry_for_open_case_insensitive(dir, cleaned)
+                && let Ok(bytes) = read_file_bounded(&path, MAX_FQLIST_FILE_BYTES)
+            {
+                let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+                return parse_companion_fqlist_text(&text, bf1_mhz, o1_hz, o1p_ppm);
+            }
+            Vec::new()
+        }
+        None => Vec::new(),
+    }
+}
+
+impl BrukerAcqParams {
+    /// Extract extended Bruker metadata from parsed `acqus` and optional `procs` parameter sets.
+    #[must_use]
+    pub fn from_acqus_and_procs(
+        acqus: Option<&AcquisitionParams>,
+        acqus_raw: &ParamSet,
+        procs: Option<&ProcessingParams>,
+        procs_raw: Option<&ParamSet>,
+        exp_dir: Option<&Path>,
+    ) -> Self {
+        let bf1_mhz = acqus
+            .map(|a| a.bf1)
+            .or_else(|| acqus_raw.get_f64("BF1").filter(|&v| v.is_finite() && v > 0.0))
+            .unwrap_or(0.0);
+        let sw_hz = acqus
+            .map(|a| a.sw_hz)
+            .or_else(|| acqus_raw.get_f64("SW_h").filter(|&v| v.is_finite() && v > 0.0));
+        let td = acqus.map(|a| a.td).or_else(|| {
+            acqus_raw
+                .get_i64("TD")
+                .and_then(|v| usize::try_from(v).ok())
+        });
+        let o1_hz = acqus
+            .map(|a| a.o1)
+            .or_else(|| acqus_raw.get_f64("O1").filter(|v| v.is_finite()))
+            .unwrap_or(0.0);
+        let o1p_ppm = acqus
+            .map(|a| a.o1p)
+            .or_else(|| {
+                if bf1_mhz > 0.0 {
+                    Some(o1_hz / bf1_mhz)
+                } else {
+                    None
+                }
+            })
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+
+        let d1_s = parse_array_elem_f64(acqus_raw, "D", 1)
+            .or_else(|| acqus_raw.get_f64("D1"))
+            .filter(|&v| v.is_finite() && v >= 0.0);
+
+        let aq_s = acqus_raw
+            .get_f64("AQ")
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .or_else(|| match (td, sw_hz) {
+                (Some(td_pts), Some(sw)) if td_pts > 0 && sw.is_finite() && sw > 0.0 => {
+                    let derived = (td_pts as f64) / (2.0 * sw);
+                    (derived.is_finite() && derived > 0.0).then_some(derived)
+                }
+                _ => None,
+            });
+
+        let te_k = acqus
+            .and_then(|a| a.te_kelvin)
+            .or_else(|| {
+                acqus_raw
+                    .get_f64("TE")
+                    .filter(|&v| v.is_finite() && v > 0.0 && v <= 10_000.0)
+            });
+
+        let fq1list_hz = parse_fq1list_hz(acqus_raw, bf1_mhz, o1_hz, o1p_ppm, exp_dir);
+        let spoffs_hz = parse_param_f64_vec(acqus_raw, "SPOFFS", MAX_OFFSET_LIST_ITEMS);
+        let cnst21_ppm = parse_array_elem_f64(acqus_raw, "CNST", 21)
+            .or_else(|| acqus_raw.get_f64("CNST21").filter(|v| v.is_finite()));
+
+        let sf_mhz = procs
+            .map(|p| p.sf)
+            .or_else(|| procs_raw.and_then(|pr| pr.get_f64("SF")))
+            .filter(|&v| v.is_finite() && v > 0.0);
+
+        let sr_hz = procs_raw
+            .and_then(|pr| pr.get_f64("SR"))
+            .filter(|v| v.is_finite())
+            .or_else(|| match sf_mhz {
+                Some(sf) if bf1_mhz.is_finite() && bf1_mhz > 0.0 => {
+                    let derived = (sf - bf1_mhz) * 1.0e6;
+                    derived.is_finite().then_some(derived)
+                }
+                _ => None,
+            });
+
+        Self {
+            bf1_mhz,
+            d1_s,
+            aq_s,
+            te_k,
+            fq1list_hz,
+            spoffs_hz,
+            cnst21_ppm,
+            sf_mhz,
+            sr_hz,
+        }
+    }
+
+    /// Parse extended metadata directly from a raw `acqus` [`ParamSet`] (with optional `procs`).
+    #[must_use]
+    pub fn from_raw_params(acqus_raw: &ParamSet, procs_raw: Option<&ParamSet>) -> Self {
+        Self::from_acqus_and_procs(None, acqus_raw, None, procs_raw, None)
+    }
+}
+
 /// `nmrglue.fileiobase.unit_conversion` ppm mapping as built by `bruker.guess_udic` when both
 /// `acqus` and `procs` are present (`sw = SW_h`, `obs = SF`, `car = (SFO1 - SF) * 1e6`).
 /// Kept operation-for-operation identical to nmrglue for `< 1e-12 ppm` oracle parity.
@@ -564,6 +877,9 @@ pub struct Bruker1D {
     pub dir: PathBuf,
     /// Typed `acqus`.
     pub acqus: AcquisitionParams,
+    /// Extended `acqus` + `procs` metadata (`D1`, `AQ`, `TE`, `FQ1LIST`, `SPOFFS`, `CNST21`, `SF`, `SR`).
+    #[serde(default)]
+    pub acq_params: BrukerAcqParams,
     /// Raw `acqus` parameters.
     pub acqus_raw: ParamSet,
     /// Complex FID exactly as stored: every complete complex pair in the file, including
@@ -588,6 +904,7 @@ impl PartialEq for Bruker1D {
     fn eq(&self, other: &Self) -> bool {
         self.dir == other.dir
             && self.acqus == other.acqus
+            && self.acq_params == other.acq_params
             && self.acqus_raw == other.acqus_raw
             && self.fid == other.fid
             && self.processed == other.processed
@@ -1009,9 +1326,12 @@ impl Bruker1D {
         fid: Vec<Complex64>,
         digests: RawDigests,
     ) -> Self {
+        let acq_params =
+            BrukerAcqParams::from_acqus_and_procs(Some(&acqus), &acqus_raw, None, None, None);
         Self {
             dir,
             acqus,
+            acq_params,
             acqus_raw,
             fid,
             processed: None,
@@ -1078,7 +1398,7 @@ impl Bruker1D {
 
         let pdata_dir = resolve_pdata_dir(&dir, Some(opts.procno)).map(|(_, p)| p);
 
-        let (fid, fid_hasher, processed, lazy_pdata_dir, procs_meta, procs_sha256) =
+        let (fid, fid_hasher, processed, lazy_pdata_dir, procs_meta, procs_raw_lazy, procs_sha256) =
             if let Some(fid_path) = find_entry_for_open_case_insensitive(&dir, "fid") {
                 let (fid, fid_hasher) =
                     read_decode_hash_fid(&fid_path, acqus.dtypa, acqus.bytorda)?;
@@ -1091,18 +1411,21 @@ impl Bruker1D {
                         Some((p, hash)) => (Some(p), Some(hash)),
                         None => (None, None),
                     };
-                    (fid, fid_hasher, processed, None, None, procs_sha)
+                    (fid, fid_hasher, processed, None, None, None, procs_sha)
                 } else {
-                    let (lazy_dir, meta, procs_sha) = match pdata_dir {
+                    let (lazy_dir, meta, raw_meta, procs_sha) = match pdata_dir {
                         Some(pdir) => match Self::read_procs_meta(&pdir) {
-                            Ok((procs, has_nonempty_1r, hash)) => {
-                                (has_nonempty_1r.then_some(pdir), Some(procs), Some(hash))
-                            }
-                            Err(_) => (None, None, None),
+                            Ok((procs, procs_raw, has_nonempty_1r, hash)) => (
+                                has_nonempty_1r.then_some(pdir),
+                                Some(procs),
+                                Some(procs_raw),
+                                Some(hash),
+                            ),
+                            Err(_) => (None, None, None, None),
                         },
-                        None => (None, None, None),
+                        None => (None, None, None, None),
                     };
-                    (fid, fid_hasher, None, lazy_dir, meta, procs_sha)
+                    (fid, fid_hasher, None, lazy_dir, meta, raw_meta, procs_sha)
                 }
             } else {
                 let (processed, procs_sha) = match pdata_dir.map(|pdir| Self::read_pdata_with_hash(&pdir)) {
@@ -1112,7 +1435,7 @@ impl Bruker1D {
                 };
                 if processed.as_ref().is_some_and(|p| !p.real.is_empty()) {
                     // Processed-1r-only Bruker folder: no raw `fid`, but valid `pdata/<n>/{procs,1r}`.
-                    (Vec::new(), Sha256::new(), processed, None, None, procs_sha)
+                    (Vec::new(), Sha256::new(), processed, None, None, None, procs_sha)
                 } else {
                     return Err(SpectraIoError::Io {
                         path: dir.join("fid"),
@@ -1124,10 +1447,24 @@ impl Bruker1D {
                 }
             };
 
+        let procs_ref = processed.as_ref().map(|p| &p.procs).or(procs_meta.as_ref());
+        let procs_raw_ref = processed
+            .as_ref()
+            .map(|p| &p.procs_raw)
+            .or(procs_raw_lazy.as_ref());
+        let acq_params = BrukerAcqParams::from_acqus_and_procs(
+            Some(&acqus),
+            &acqus_raw,
+            procs_ref,
+            procs_raw_ref,
+            Some(&dir),
+        );
+
         let digests = RawDigests::from_fid_hasher(fid_hasher, &acqus_bytes);
         Ok(Self {
             dir,
             acqus,
+            acq_params,
             acqus_raw,
             fid,
             processed,
@@ -1138,7 +1475,9 @@ impl Bruker1D {
         })
     }
 
-    fn read_procs_meta(pdir: &Path) -> Result<(ProcessingParams, bool, String), SpectraIoError> {
+    fn read_procs_meta(
+        pdir: &Path,
+    ) -> Result<(ProcessingParams, ParamSet, bool, String), SpectraIoError> {
         let procs_path = find_file_case_insensitive(pdir, "procs")
             .unwrap_or_else(|| pdir.join("procs"));
         let (text, procs_bytes) = read_text(&procs_path)?;
@@ -1149,7 +1488,7 @@ impl Bruker1D {
         let has_nonempty_1r = find_file_case_insensitive(pdir, "1r")
             .and_then(|p| fs::metadata(p).ok())
             .is_some_and(|m| m.len() > 0 && m.len().is_multiple_of(sample_width));
-        Ok((procs, has_nonempty_1r, procs_sha))
+        Ok((procs, procs_raw, has_nonempty_1r, procs_sha))
     }
 
     fn read_pdata_with_hash(pdir: &Path) -> Result<(ProcessedSpectrum, String), SpectraIoError> {
@@ -1195,6 +1534,13 @@ impl Bruker1D {
         }
         if let Some(pdir) = self.lazy_pdata_dir.as_deref() {
             let (parsed, procs_sha) = Self::read_pdata_with_hash(pdir)?;
+            self.acq_params = BrukerAcqParams::from_acqus_and_procs(
+                Some(&self.acqus),
+                &self.acqus_raw,
+                Some(&parsed.procs),
+                Some(&parsed.procs_raw),
+                Some(&self.dir),
+            );
             self.processed = Some(parsed);
             self.procs_sha256 = Some(procs_sha);
             self.lazy_pdata_dir = None;

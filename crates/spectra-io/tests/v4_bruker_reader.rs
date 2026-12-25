@@ -282,3 +282,92 @@ fn lazy_pdata_and_single_pass_digests_match_eager_read() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn extended_acqus_and_procs_metadata_parses_with_serde_default_backwards_compat() {
+    use spectra_io::ParamSet;
+    use spectra_io::bruker::{AcqusParams, BrukerAcqParams};
+
+    // 1. Real BMRB bmse000001_1H fixture: D[1]=2 s, derived AQ, TE=298.16 K, SPOFFS(32), CNST[21]=1, SF & derived SR.
+    let dir = oracle_root().join("fixtures/bmrb/bmse000001_1H");
+    let exp = Bruker1D::read(&dir).unwrap();
+    let ext = &exp.acq_params;
+    assert_eq!(ext.bf1_mhz, 499.84);
+    assert_eq!(ext.d1_s, Some(2.0));
+    let expected_aq = 19478.0 / (2.0 * 6493.50649350649);
+    assert!((ext.aq_s.unwrap() - expected_aq).abs() < 1e-12);
+    assert_eq!(ext.te_k, Some(298.16));
+    assert!(
+        ext.fq1list_hz.is_empty(),
+        "placeholder <freqlist> without companion file must yield empty fq1list_hz"
+    );
+    assert_eq!(ext.spoffs_hz.len(), 32);
+    assert!(ext.spoffs_hz.iter().all(|&v| v == 0.0));
+    assert_eq!(ext.cnst21_ppm, Some(1.0));
+    assert_eq!(ext.sf_mhz, Some(499.839931909633));
+    let expected_sr = (499.839931909633 - 499.84) * 1.0e6;
+    assert!((ext.sr_hz.unwrap() - expected_sr).abs() < 1e-6);
+
+    // 2. Synthetic acqus + procs with explicit $AQ, multi-frequency $FQ1LIST, $SPOFFS, $CNST[21], and explicit $SR.
+    let mut cnst_items: Vec<String> = (0..32).map(|i| format!("{i}.0")).collect();
+    cnst_items[21] = "3.825".to_string();
+    let acqus_txt = format!(
+        "##$TD= 32768\n\
+         ##$SW= 16.0\n\
+         ##$SW_h= 8000.0\n\
+         ##$SFO1= 500.132350\n\
+         ##$BF1= 500.130000\n\
+         ##$O1= 2350.0\n\
+         ##$AQ= 2.048\n\
+         ##$TE= 303.15\n\
+         ##$D= (0..3)\n\
+         0.00002 15.5 0.0 0.0\n\
+         ##$FQ1LIST= (0..2)\n\
+         -615.0 0.0 420.5\n\
+         ##$SPOFFS= (0..3)\n\
+         0.0 -125.5 340.25 0.0\n\
+         ##$CNST= (0..31)\n\
+         {}\n\
+         ##END=\n",
+        cnst_items.join(" ")
+    );
+    let procs_txt = "##$SI= 65536\n\
+                     ##$SW_p= 8000.0\n\
+                     ##$SF= 500.129950\n\
+                     ##$SR= -50.0\n\
+                     ##$OFFSET= 12.7\n\
+                     ##END=\n";
+    let parsed = BrukerAcqParams::from_raw_params(
+        &ParamSet::parse(&acqus_txt),
+        Some(&ParamSet::parse(procs_txt)),
+    );
+    assert_eq!(parsed.bf1_mhz, 500.13);
+    assert_eq!(parsed.d1_s, Some(15.5));
+    assert_eq!(parsed.aq_s, Some(2.048));
+    assert_eq!(parsed.te_k, Some(303.15));
+    assert_eq!(parsed.fq1list_hz, vec![-615.0, 0.0, 420.5]);
+    assert_eq!(parsed.spoffs_hz, vec![0.0, -125.5, 340.25, 0.0]);
+    assert_eq!(parsed.cnst21_ppm, Some(3.825));
+    assert_eq!(parsed.sf_mhz, Some(500.129950));
+    assert_eq!(parsed.sr_hz, Some(-50.0));
+
+    // 3. Companion fq1list file on disk inside a Bruker directory + #[serde(default)] backwards compatibility.
+    let tmp = std::env::temp_dir().join(format!("bondsmith-w2-fq1list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::copy(dir.join("fid"), tmp.join("fid")).unwrap();
+    let base_acqus = std::fs::read_to_string(dir.join("acqus"))
+        .unwrap()
+        .replace("##$FQ1LIST= <freqlist>", "##$FQ1LIST= <wet_dual>");
+    std::fs::write(tmp.join("acqus"), base_acqus).unwrap();
+    std::fs::write(tmp.join("wet_dual"), "# WET offsets relative to O1 (Hz)\n-735.0\n410.25\n").unwrap();
+    let wet_exp = Bruker1D::read(&tmp).unwrap();
+    assert_eq!(wet_exp.acq_params.fq1list_hz, vec![-735.0, 410.25]);
+    assert_eq!(wet_exp.acq_params.sf_mhz, None);
+    assert_eq!(wet_exp.acq_params.sr_hz, None);
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Empty JSON object deserializes cleanly via #[serde(default)] on AcqusParams / BrukerAcqParams.
+    let empty_deser: AcqusParams = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty_deser, BrukerAcqParams::default());
+}

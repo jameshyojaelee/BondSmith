@@ -6,10 +6,20 @@
 //! chemistry stamps, translucent ring fills, ring-crossing generic bonds, and framing
 //! callout boxes / header bars / arc brackets.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ArrowId, AtomId, BondId, RingFillId, ShapeId, StampId, TextBoxId};
-use crate::scene::{BondOrder, Point2D};
+use crate::scene::{BondOrder, Point2D, SceneGraph};
+
+const fn default_dagger_label() -> String {
+    String::new()
+}
+
+fn default_black_hex() -> String {
+    "#000000".to_owned()
+}
 
 const fn is_false(v: &bool) -> bool {
     !*v
@@ -640,4 +650,117 @@ pub enum SchemeShapeKind {
 pub struct SchemeShape {
     pub id: ShapeId,
     pub kind: SchemeShapeKind,
+}
+
+/// Extended reaction-arrow styles (`NoReaction` crossed-out `X`, `Dashed` theoretical/planned
+/// step, `Convergent` multi-branch synthesis, and `UnequalEquilibrium` biased reversible step)
+/// preserved across `.cdx` / `SceneGraph` interchange without breaking legacy exhaustive matchers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtendedArrowKind {
+    NoReaction,
+    Dashed,
+    Convergent,
+    UnequalEquilibrium,
+}
+
+/// Extended chemical bracket shapes (`[...]‡` transition-state brackets and `[...]⁺/⁻` charged
+/// complex brackets) preserved across `.cdx` / `SceneGraph` interchange.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtendedShapeKind {
+    TransitionStateBracket {
+        min: Point2D,
+        max: Point2D,
+        #[serde(default = "default_black_hex")]
+        stroke_hex: String,
+        #[serde(default = "default_stroke_width_pt")]
+        stroke_width_pt: f64,
+        #[serde(default = "default_dagger_label", skip_serializing_if = "String::is_empty")]
+        dagger_label: String,
+    },
+    ChargedBracket {
+        min: Point2D,
+        max: Point2D,
+        charge_label: String,
+        #[serde(default = "default_black_hex")]
+        stroke_hex: String,
+        #[serde(default = "default_stroke_width_pt")]
+        stroke_width_pt: f64,
+    },
+}
+
+/// Positioned extended bracket shape stored in `SceneGraph::style_overrides.extra`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedSchemeShape {
+    pub id: ShapeId,
+    pub kind: ExtendedShapeKind,
+}
+
+/// `style_overrides.extra` key storing per-arrow [`ExtendedArrowKind`] annotations.
+pub const EXTRA_EXTENDED_ARROW_KINDS_KEY: &str = "extended_arrow_kinds";
+/// `style_overrides.extra` key storing [`ExtendedSchemeShape`] bracket annotations.
+pub const EXTRA_EXTENDED_SHAPES_KEY: &str = "extended_shapes";
+
+/// Reads per-arrow [`ExtendedArrowKind`] annotations from `scene.style_overrides.extra`.
+#[must_use]
+pub fn scene_extended_arrow_kinds(scene: &SceneGraph) -> BTreeMap<ArrowId, ExtendedArrowKind> {
+    scene
+        .style_overrides
+        .extra
+        .get(EXTRA_EXTENDED_ARROW_KINDS_KEY)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Stores per-arrow [`ExtendedArrowKind`] annotations on `scene.style_overrides.extra`.
+pub fn set_scene_extended_arrow_kinds(
+    scene: &mut SceneGraph,
+    styles: &BTreeMap<ArrowId, ExtendedArrowKind>,
+) {
+    if styles.is_empty() {
+        scene
+            .style_overrides
+            .extra
+            .remove(EXTRA_EXTENDED_ARROW_KINDS_KEY);
+    } else if let Ok(val) = serde_json::to_value(styles) {
+        scene
+            .style_overrides
+            .extra
+            .insert(EXTRA_EXTENDED_ARROW_KINDS_KEY.to_owned(), val);
+    }
+}
+
+/// Tags a single [`ArrowId`] on `scene` with an [`ExtendedArrowKind`].
+pub fn set_arrow_extended_kind(scene: &mut SceneGraph, arrow_id: ArrowId, kind: ExtendedArrowKind) {
+    let mut map = scene_extended_arrow_kinds(scene);
+    map.insert(arrow_id, kind);
+    set_scene_extended_arrow_kinds(scene, &map);
+}
+
+/// Reads [`ExtendedSchemeShape`] annotations (`TransitionStateBracket`, `ChargedBracket`) from
+/// `scene.style_overrides.extra`.
+#[must_use]
+pub fn scene_extended_shapes(scene: &SceneGraph) -> Vec<ExtendedSchemeShape> {
+    scene
+        .style_overrides
+        .extra
+        .get(EXTRA_EXTENDED_SHAPES_KEY)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Stores [`ExtendedSchemeShape`] annotations on `scene.style_overrides.extra`.
+pub fn set_scene_extended_shapes(scene: &mut SceneGraph, shapes: &[ExtendedSchemeShape]) {
+    if shapes.is_empty() {
+        scene
+            .style_overrides
+            .extra
+            .remove(EXTRA_EXTENDED_SHAPES_KEY);
+    } else if let Ok(val) = serde_json::to_value(shapes) {
+        scene
+            .style_overrides
+            .extra
+            .insert(EXTRA_EXTENDED_SHAPES_KEY.to_owned(), val);
+    }
 }

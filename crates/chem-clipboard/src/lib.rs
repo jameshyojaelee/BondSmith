@@ -1,14 +1,18 @@
-//! `chem-clipboard`: Native multi-representation OS clipboard engines for BondSmith
-//!.
+//! `chem-clipboard`: Native multi-representation OS clipboard engines for BondSmith.
 //!
-//! - macOS: `NSPasteboard` + lazy `NSPasteboardItemDataProvider` (`UniversalMac` & `MsOfficeSvgFirst`)
-//! - Windows: Win32 delayed rendering (`WM_RENDERFORMAT` / `WM_RENDERALLFORMATS`) + `CF_ENHMETAFILE` (`EmfPlusDual` + `GDICOMMENT`)
-//! - Linux: Wayland/X11 MIME offers with graceful headless fallback
-//! - iOS: Multi-UTI payload serializer (`IosClipboardPayload`) for `UIPasteboard` bridge
+//! - macOS: `NSPasteboard` + lazy `NSPasteboardItemDataProvider` (`UniversalMac` & `MsOfficeSvgFirst`),
+//!   including native binary `CDX` (`UTI_CDX`, `UTI_CDX_LEGACY`) and
+//!   `CDXML` (`UTI_CDXML`, `UTI_CDXML_TEXT`).
+//! - Windows: Win32 delayed rendering (`WM_RENDERFORMAT` / `WM_RENDERALLFORMATS`) + passive
+//!   binary `CDX` (`WIN_FORMAT_CDX`) and `CDXML` (`WIN_FORMAT_CDXML`, `WIN_FORMAT_CDXML_ALT`)
+//!   (`RegisterClipboardFormatW`, zero COM/OLE2 `IOleObject`) + `CF_ENHMETAFILE` (`EmfPlusDual` +
+//!   v2 `BFHS` `GDICOMMENT` with exact physical bounding-box dimensions).
+//! - Linux: Wayland/X11 MIME offers including `chemical/x-cdx` and `chemical/x-cdxml` with graceful
+//!   headless fallback.
+//! - iOS: Multi-UTI payload serializer (`IosClipboardPayload`) for `UIPasteboard` bridge.
 //!
 //! Strictly omits `public.tiff` and plain-text SMILES (`public.utf8-plain-text` / `CF_UNICODETEXT`)
 //! on vector copy (`⌘C` / `⇧⌥⌘C`); plain-text SMILES is exposed exclusively via [`copy_smiles_text`] (`⌥⌘C`).
-//! CDX/CDXML clipboard UTIs are deliberately omitted in `v0.1` (deferred to `v1.0` alongside `cdx-rs`).
 
 pub mod emf;
 pub mod emf_comment;
@@ -25,22 +29,39 @@ pub mod windows;
 pub mod linux;
 
 pub use emf_comment::{
-    EMF_GDICOMMENT_MAGIC, EMF_GDICOMMENT_VERSION, EMR_COMMENT_RECORD_TYPE, decode_gdicomment_payload,
-    encode_emr_comment_record, encode_gdicomment_payload, extract_scene_from_emf_bytes,
-    inject_scene_comment_into_emf,
+    EMF_GDICOMMENT_MAGIC, EMF_GDICOMMENT_VERSION, EMF_GDICOMMENT_VERSION_WITH_BOUNDS,
+    EMR_COMMENT_RECORD_TYPE, EmfPhysicalBounds, EmfSceneWithBounds, decode_gdicomment_payload,
+    decode_gdicomment_payload_with_bounds, encode_emr_comment_record,
+    encode_emr_comment_record_with_bounds, encode_gdicomment_payload,
+    encode_gdicomment_payload_with_bounds, extract_emf_header_bounds_pt,
+    extract_emf_scene_with_bounds, extract_scene_from_emf_bytes, inject_scene_comment_into_emf,
+    inject_scene_comment_with_bounds_into_emf,
 };
-pub use ios::{IosClipboardPayload, serialize_ios_clipboard};
+pub use ios::{IosClipboardPayload, serialize_ios_clipboard, serialize_ios_clipboard_write};
 pub use types::{
-    ClipboardError, ClipboardPayload, ClipboardReadResult, CopyProfile, MIME_PDF, MIME_PLAIN_TEXT,
-    MIME_PNG, MIME_SCENE, MIME_SVG, UTI_PDF, UTI_PLAIN_TEXT, UTI_PNG, UTI_SCENE, UTI_SVG,
-    UTI_TIFF_FORBIDDEN, WIN_FORMAT_PNG, WIN_FORMAT_SCENE, WIN_FORMAT_SVG,
+    CDX_MAGIC, CDX_PREAMBLE_LEN, ClipboardError, ClipboardPayload, ClipboardPlatform,
+    ClipboardReadResult, ClipboardWritePayload, CopyProfile, LINUX_CDX_MIMES, LINUX_CDXML_MIMES,
+    LINUX_MOL_MIMES, MACOS_CDX_UTIS, MACOS_CDXML_UTIS, MACOS_MOL_UTIS, MAX_CDX_BYTES, MIME_CDX,
+    MIME_CDXML, MIME_MOL, MIME_PDF, MIME_PLAIN_TEXT, MIME_PNG, MIME_SCENE, MIME_SDF, MIME_SVG,
+    SmartPasteContent, SmartPastePriority, UTI_CDX, UTI_CDX_LEGACY, UTI_CDXML, UTI_CDXML_TEXT,
+    UTI_MOL, UTI_PDF, UTI_PLAIN_TEXT, UTI_PNG, UTI_SCENE, UTI_SDF, UTI_SVG, UTI_TIFF_FORBIDDEN,
+    WIN_CDX_FORMATS, WIN_CDXML_FORMATS, WIN_FORMAT_CDX, WIN_FORMAT_CDXML, WIN_FORMAT_CDXML_ALT,
+    WIN_FORMAT_EMF_LABEL, WIN_FORMAT_MOL, WIN_FORMAT_PNG, WIN_FORMAT_SCENE, WIN_FORMAT_SVG,
+    WIN_MOL_FORMATS, is_mol_or_sdf_text, resolve_smart_paste_offers, resolve_smart_paste_with,
+    validate_cdx_bytes, validate_cdxml_str,
 };
 
 #[cfg(target_os = "macos")]
 pub use macos::{LazyProviderStats, MacPasteboard};
 
 /// Copies a multi-representation vector payload to the OS system clipboard (`⌘C` / `⇧⌥⌘C`).
-pub fn copy_vector(payload: ClipboardPayload, profile: CopyProfile) -> Result<(), ClipboardError> {
+///
+/// Accepts either [`ClipboardPayload`] (backwards-compatible) or [`ClipboardWritePayload`]
+/// carrying optional binary `CDX` and `CDXML` interchange representations.
+pub fn copy_vector(
+    payload: impl Into<ClipboardWritePayload>,
+    profile: CopyProfile,
+) -> Result<(), ClipboardError> {
     #[cfg(target_os = "macos")]
     {
         macos::copy_vector(payload, profile)
@@ -55,7 +76,7 @@ pub fn copy_vector(payload: ClipboardPayload, profile: CopyProfile) -> Result<()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = (payload, profile);
+        let _ = (payload.into(), profile);
         Err(ClipboardError::PlatformUnavailable(
             "unsupported operating system".to_owned(),
         ))
@@ -107,6 +128,30 @@ pub fn read_smart_paste() -> Result<ClipboardReadResult, ClipboardError> {
     }
 }
 
+/// Reads the highest-fidelity chemical or graphic representation from the OS system clipboard
+/// (`⌘V` / `Ctrl+V`), including native binary `CDX`, `CDXML`, `MOL/SDF`, and Windows EMF `BFHS`
+/// physical bounding-box dimensions.
+pub fn read_smart_paste_content() -> Result<SmartPasteContent, ClipboardError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_smart_paste_content()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::read_smart_paste_content()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::read_smart_paste_content()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Err(ClipboardError::PlatformUnavailable(
+            "unsupported operating system".to_owned(),
+        ))
+    }
+}
+
 /// Materializes any pending OS delayed-rendered clipboard promises before process exit.
 ///
 /// On Windows this synchronously dispatches `WM_RENDERALLFORMATS` to the hidden clipboard owner
@@ -134,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_profiles_enforce_exact_uti_and_mime_ordering_with_zero_cdx_or_tiff_or_text() {
+    fn copy_profiles_enforce_exact_uti_and_mime_ordering_with_cdx_cdxml_and_zero_tiff_or_text() {
         let mac_universal = CopyProfile::UniversalMac.macos_uti_order();
         assert_eq!(mac_universal, [UTI_SCENE, UTI_PDF, UTI_SVG, UTI_PNG]);
 
@@ -144,10 +189,39 @@ mod tests {
         for list in [mac_universal, mac_office] {
             assert!(!list.contains(&UTI_TIFF_FORBIDDEN));
             assert!(!list.contains(&UTI_PLAIN_TEXT));
-            assert!(
-                !list.iter().any(|u| u.to_ascii_lowercase().contains("cdx")),
-                "v0.1 must not emit CDX/CDXML clipboard UTIs"
-            );
+        }
+
+        let mac_univ_chem = CopyProfile::UniversalMac.macos_uti_order_with_chem();
+        assert_eq!(
+            mac_univ_chem,
+            [
+                UTI_SCENE,
+                UTI_CDX,
+                UTI_CDX_LEGACY,
+                UTI_CDXML,
+                UTI_CDXML_TEXT,
+                UTI_PDF,
+                UTI_SVG,
+                UTI_PNG,
+            ]
+        );
+        let mac_office_chem = CopyProfile::MsOfficeSvgFirst.macos_uti_order_with_chem();
+        assert_eq!(
+            mac_office_chem,
+            [
+                UTI_SCENE,
+                UTI_CDX,
+                UTI_CDX_LEGACY,
+                UTI_CDXML,
+                UTI_CDXML_TEXT,
+                UTI_SVG,
+                UTI_PDF,
+                UTI_PNG,
+            ]
+        );
+        for list in [mac_univ_chem, mac_office_chem] {
+            assert!(!list.contains(&UTI_TIFF_FORBIDDEN));
+            assert!(!list.contains(&UTI_PLAIN_TEXT));
         }
 
         assert_eq!(
@@ -158,10 +232,29 @@ mod tests {
             CopyProfile::MsOfficeSvgFirst.linux_mime_order(),
             [MIME_SCENE, MIME_SVG, MIME_PDF, MIME_PNG]
         );
+        assert_eq!(
+            CopyProfile::UniversalMac.linux_mime_order_with_chem(),
+            [MIME_SCENE, MIME_CDX, MIME_CDXML, MIME_PDF, MIME_SVG, MIME_PNG]
+        );
+        assert_eq!(
+            CopyProfile::MsOfficeSvgFirst.linux_mime_order_with_chem(),
+            [MIME_SCENE, MIME_CDX, MIME_CDXML, MIME_SVG, MIME_PDF, MIME_PNG]
+        );
         assert!(
             !CopyProfile::UniversalMac
-                .linux_mime_order()
+                .linux_mime_order_with_chem()
                 .contains(&MIME_PLAIN_TEXT)
+        );
+        assert_eq!(
+            CopyProfile::UniversalMac.windows_custom_format_order_with_chem(),
+            [
+                WIN_FORMAT_SCENE,
+                WIN_FORMAT_CDX,
+                WIN_FORMAT_CDXML,
+                WIN_FORMAT_CDXML_ALT,
+                WIN_FORMAT_SVG,
+                WIN_FORMAT_PNG,
+            ]
         );
     }
 
@@ -237,7 +330,6 @@ mod tests {
         );
         assert!(!types.iter().any(|t| t == UTI_TIFF_FORBIDDEN));
         assert!(!types.iter().any(|t| t == UTI_PLAIN_TEXT));
-        assert!(!types.iter().any(|t| t.to_ascii_lowercase().contains("cdx")));
 
         // Reading PDF triggers exactly 1 lazy delivery and returns exact PDF 1.4 bytes.
         let pdf_read = pb.read_type(UTI_PDF).expect("read com.adobe.pdf");

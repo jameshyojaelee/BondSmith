@@ -33,6 +33,7 @@ libc = "0.2"
 
 [dependencies]
 bondsmith-ai = { path = "../../../crates/bondsmith-ai" }
+bondsmith-engine = { path = "../../../crates/bondsmith-engine", features = ["ai"] }
 chem-clipboard = { path = "../../../crates/chem-clipboard" }
 chem-layout = { path = "../../../crates/chem-layout" }
 chem-model = { path = "../../../crates/chem-model" }

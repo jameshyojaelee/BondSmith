@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Enterprise &amp; Pharma IT — BondSmith Zero-Egress, SBOM &amp; Raw-FID Provenance</title>
+    <meta
+      name="description"
+      content="Enterprise IT and QA guide for BondSmith: signed/notarized installers, BONDSMITH_ZERO_EGRESS=1 air-gapped network lock, SPDX 2.3 and CycloneDX 1.5 SBOMs, SHA-256 verification, and cryptographic Raw-FID Provenance audit trails."
+    />
+    <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/enterprise/" />
+    <link rel="icon" type="image/svg+xml" href="../bondsmith-icon.svg" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('bondsmith:theme') || localStorage.getItem('bondsmith:guide-theme');
+          if (saved === 'dark' || saved === 'light') {
+            document.documentElement.setAttribute('data-theme', saved);
+          }
+        } catch (_) {}
+      })();
+    </script>
+    <style>
+      :root {
+        color-scheme: light;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+        --font-mono: 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+        --bg: #f7f6f2;
+        --panel: #f0eee8;
+        --surface: #ffffff;
+        --line: rgba(15, 17, 22, 0.09);
+        --edge: rgba(15, 17, 22, 0.14);
+        --ink: #0f1116;
+        --text: #272c36;
+        --mute: #5c6370;
+        --accent: #c81e32;
+        --accent-hover: #a61728;
+        --accent-soft: rgba(200, 30, 50, 0.08);
+        --accent-line: rgba(200, 30, 50, 0.25);
+        --ok: #15803d;
+        --ok-soft: rgba(21, 128, 61, 0.1);
+        --ok-line: rgba(21, 128, 61, 0.28);
+        --code-bg: #111318;
+        --code-ink: #f4f6f8;
+        --inverse: #ffffff;
+        --shadow: 0 1px 2px rgba(15, 17, 22, 0.05), 0 14px 36px -18px rgba(15, 17, 22, 0.14);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme='light']) {
+          color-scheme: dark;
+          --bg: #0c0d10;
+          --panel: #13151b;
+          --surface: #171a21;
+          --line: rgba(255, 255, 255, 0.08);
+          --edge: rgba(255, 255, 255, 0.14);
+          --ink: #f4f6f8;
+          --text: #d1d5db;
+          --mute: #94a3b8;
+          --accent: #e13b47;
+          --accent-hover: #f0525e;
+          --accent-soft: rgba(225, 59, 71, 0.15);
+          --accent-line: rgba(225, 59, 71, 0.36);
+          --ok: #4ade80;
+          --ok-soft: rgba(74, 222, 128, 0.12);
+          --ok-line: rgba(74, 222, 128, 0.32);
+          --code-bg: #090a0d;
+          --code-ink: #f4f6f8;
+          --inverse: #ffffff;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
+        }
+      }
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+        --bg: #0c0d10;
+        --panel: #13151b;
+        --surface: #171a21;
+        --line: rgba(255, 255, 255, 0.08);
+        --edge: rgba(255, 255, 255, 0.14);
+        --ink: #f4f6f8;
+        --text: #d1d5db;
+        --mute: #94a3b8;
+        --accent: #e13b47;
+        --accent-hover: #f0525e;
+        --accent-soft: rgba(225, 59, 71, 0.15);
+        --accent-line: rgba(225, 59, 71, 0.36);
+        --ok: #4ade80;
+        --ok-soft: rgba(74, 222, 128, 0.12);
+        --ok-line: rgba(74, 222, 128, 0.32);
+        --code-bg: #090a0d;
+        --code-ink: #f4f6f8;
+        --inverse: #ffffff;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 44px -20px rgba(0, 0, 0, 0.72);
+      }
+      *, *::before, *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        font-variant-numeric: lining-nums tabular-nums;
+      }
+      body {
+        font-family: var(--font-sans);
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.55;
+        -webkit-font-smoothing: antialiased;
+      }
+      a { color: inherit; text-decoration: none; }
+      button { font: inherit; }
+
+      .topbar {
+        max-width: 980px;
+        margin: 0 auto;
+        padding: 18px 20px 8px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        font-weight: 750;
+        font-size: 16px;
+        color: var(--ink);
+      }
+      .brand img { width: 26px; height: 26px; }
+      .top-nav { display: flex; flex-wrap: wrap; gap: 7px; }
+      .nav-btn {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text);
+        padding: 6px 11px;
+        border-radius: 5px;
+        border: 1px solid var(--edge);
+        background: var(--surface);
+        cursor: pointer;
+      }
+      .nav-btn:hover, .nav-btn.active { border-color: var(--accent); color: var(--accent); }
+
+      main {
+        max-width: 980px;
+        margin: 12px auto 40px;
+        padding: 0 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        box-shadow: var(--shadow);
+        padding: 24px 26px;
+      }
+      .card.hero { border-top: 3px solid var(--accent); }
+      .eyebrow {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--accent);
+        margin-bottom: 8px;
+      }
+      h1 {
+        font-size: clamp(24px, 3.3vw, 32px);
+        font-weight: 750;
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        line-height: 1.15;
+        margin-bottom: 10px;
+      }
+      h2 { font-size: 18px; font-weight: 700; color: var(--ink); margin-bottom: 8px; }
+      h3 { font-size: 14px; font-weight: 700; color: var(--ink); margin-bottom: 5px; }
+      p { font-size: 13.5px; color: var(--mute); margin-bottom: 10px; }
+      p code, li code, td code {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        padding: 1px 5px;
+        border-radius: 3px;
+        color: var(--ink);
+      }
+      pre {
+        background: var(--code-bg);
+        color: var(--code-ink);
+        border-radius: 6px;
+        padding: 13px 15px;
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.55;
+        margin: 10px 0 12px;
+      }
+      .pill {
+        display: inline-block;
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 4px;
+        background: var(--ok-soft);
+        border: 1px solid var(--ok-line);
+        color: var(--ok);
+        margin-bottom: 6px;
+      }
+      .grid-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin-top: 10px;
+      }
+      .sub-card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 13px 15px;
+      }
+      .sub-card p { font-size: 12.5px; margin-bottom: 0; }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+        margin-top: 8px;
+      }
+      th, td {
+        text-align: left;
+        padding: 8px 9px;
+        border-top: 1px solid var(--line);
+      }
+      th {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--mute);
+        border-top: 0;
+      }
+      .btn-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        background: var(--accent);
+        color: var(--inverse);
+        font-size: 13px;
+        font-weight: 650;
+        padding: 9px 16px;
+        border-radius: 6px;
+      }
+      .btn-primary:hover { background: var(--accent-hover); }
+      .btn-sec {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        background: var(--panel);
+        color: var(--ink);
+        border: 1px solid var(--edge);
+        font-size: 13px;
+        font-weight: 600;
+        padding: 9px 15px;
+        border-radius: 6px;
+      }
+      .btn-sec:hover { border-color: var(--accent); color: var(--accent); }
+      footer {
+        max-width: 980px;
+        margin: 0 auto 28px;
+        padding: 0 20px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+        color: var(--mute);
+      }
+      footer a { text-decoration: underline; text-underline-offset: 3px; }
+      @media (max-width: 720px) {
+        .card { padding: 18px 16px; }
+        .grid-2 { grid-template-columns: minmax(0, 1fr); }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">
+        <img src="../bondsmith-icon.svg" alt="BondSmith" />
+        <span>BondSmith</span>
+      </a>
+      <nav class="top-nav" aria-label="Primary navigation">
+        <a class="nav-btn" href="../">Overview</a>
+        <a class="nav-btn" href="../challenge/">24-Compound Challenge</a>
+        <a class="nav-btn" href="../download/">Download</a>
+        <a class="nav-btn" href="../guide/">Guide Book</a>
+        <a class="nav-btn" href="../developers/">Developers</a>
+        <a class="nav-btn active" href="./">Enterprise</a>
+        <button type="button" class="nav-btn" id="theme-toggle">Theme</button>
+      </nav>
+    </header>
+
+    <main>
+      <section class="card hero">
+        <div class="eyebrow">BondSmith Enterprise · Air-Gapped Pharma, Biotech &amp; Core Facility IT</div>
+        <h1>Zero-Egress Deployment, Verifiable SBOMs &amp; Raw-FID Provenance<span style="color: var(--accent)">.</span></h1>
+        <p>
+          BondSmith runs 100% locally with zero license servers, zero cloud accounts, and zero telemetry. Every desktop
+          release ships with cryptographic checksums, SPDX 2.3 and CycloneDX 1.5 SBOMs, a process-level air-gap lock
+          (<code>BONDSMITH_ZERO_EGRESS=1</code>), and tamper-evident Raw-FID Provenance audit trails aligned with
+          regulated QA expectations.
+        </p>
+        <div class="btn-row">
+          <a class="btn-primary" href="../download/">Download Verified Installers →</a>
+          <a class="btn-sec" href="../challenge/">Inspect Live Audit Demo</a>
+          <a class="btn-sec" href="https://github.com/jameshyojaelee/BondSmith/blob/main/SECURITY.md">SECURITY.md</a>
+        </div>
+      </section>
+
+      <!-- 1. Air-Gapped IT Policy -->
+      <section class="card" id="zero-egress">
+        <span class="pill">Hardened Air-Gap Lock</span>
+        <h2>Air-Gapped Zero-Egress Policy (<code>BONDSMITH_ZERO_EGRESS=1</code>)</h2>
+        <p>
+          Enforce zero outbound network traffic across managed lab fleets using a single environment variable inspected
+          directly inside <code>crates/bondsmith-engine/src/capabilities.rs</code>. Setting
+          <code>BONDSMITH_ZERO_EGRESS=1</code> (also accepts <code>true</code>, <code>yes</code>, <code>on</code>)
+          deterministically disables all external cloud AI connectors (<code>capabilities.ai = false</code>,
+          <code>zero_egress_policy = true</code>) while preserving 100% of native structure drawing, RDKit geometry,
+          1D/2D NMR processing, <code>.mzML</code> LC-MS, Reviewer #2 auditing, and Supporting Information compilation.
+        </p>
+<pre># macOS (MDM / LaunchAgent plist or shell profile)
+launchctl setenv BONDSMITH_ZERO_EGRESS 1
+
+# Windows (Group Policy / Machine-wide PowerShell)
+[Environment]::SetEnvironmentVariable("BONDSMITH_ZERO_EGRESS", "1", "Machine")
+
+# Linux (/etc/profile.d/bondsmith-zero-egress.sh)
+export BONDSMITH_ZERO_EGRESS=1</pre>
+        <div class="grid-2">
+          <div class="sub-card">
+            <h3>Zero Telemetry &amp; No License Servers</h3>
+            <p>
+              BondSmith performs zero analytics beacons, zero phone-home license pings, and never uploads structures,
+              SMILES, or spectrometer FIDs outside the local workstation.
+            </p>
+          </div>
+          <div class="sub-card">
+            <h3>Sandboxed Workspace Root</h3>
+            <p>
+              Local automation tools and MCP servers enforce strict canonical path confinement to
+              <code>--workspace-root</code>, rejecting symlink escapes, UNC paths, and untrusted archive auto-reads.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Signed/Notarized Installers & Verification -->
+      <section class="card" id="installers">
+        <span class="pill">≤ 28 MB Compact Footprint</span>
+        <h2>Signed &amp; Notarized Installers + SHA-256 Verification</h2>
+        <p>
+          Release workflows in <code>.github/workflows/release.yml</code> build compact native installers for macOS
+          (Apple Silicon &amp; Intel <code>.dmg</code>), Windows x64 (<code>Setup.exe</code>), and Linux
+          (<code>.deb</code> / <code>.AppImage</code>), supporting Apple Developer ID code signing,
+          <code>notarytool</code> notarization &amp; ticket stapling, and Authenticode signing when release certificates
+          are configured. Every asset is hashed in <code>SHA256SUMS.txt</code>; the in-app updater validates open-handle
+          SHA-256 digests in a private <code>0700</code> staging directory and deletes any mismatch before launch.
+        </p>
+<pre># Verify downloaded release artifacts offline against SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+# macOS alternative:
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing</pre>
+      </section>
+
+      <!-- 3. SBOM & Permissive Supply Chain -->
+      <section class="card" id="sbom">
+        <span class="pill">SPDX 2.3 · CycloneDX 1.5</span>
+        <h2>Machine-Readable SBOM &amp; Clean-Room MIT Supply Chain</h2>
+        <p>
+          Every GitHub Release automatically generates and hashes full machine-readable Software Bills of Materials
+          alongside installer binaries so enterprise security teams can ingest BondSmith directly into vulnerability
+          scanners and license compliance gates.
+        </p>
+        <table>
+          <thead>
+            <tr><th>Release Artifact / CI Gate</th><th>Format / Policy</th><th>Verification Link</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>SPDX 2.3 SBOM</strong></td>
+              <td><code>sbom.spdx.json</code> (hashed in <code>SHA256SUMS.txt</code>)</td>
+              <td><a href="https://github.com/jameshyojaelee/BondSmith/releases/latest" style="color:var(--accent);text-decoration:underline;">Latest Release Assets →</a></td>
+            </tr>
+            <tr>
+              <td><strong>CycloneDX 1.5 SBOM</strong></td>
+              <td><code>sbom.cdx.json</code> (hashed in <code>SHA256SUMS.txt</code>)</td>
+              <td><a href="https://github.com/jameshyojaelee/BondSmith/releases/latest" style="color:var(--accent);text-decoration:underline;">Latest Release Assets →</a></td>
+            </tr>
+            <tr>
+              <td><strong>Permissive License Gate</strong></td>
+              <td>CI-enforced <code>cargo-deny</code> across all 4 Rust graphs (0% GPL/LGPL/AGPL/ODbL in core)</td>
+              <td><a href="https://github.com/jameshyojaelee/BondSmith/blob/main/deny.toml" style="color:var(--accent);text-decoration:underline;"><code>deny.toml</code> →</a></td>
+            </tr>
+            <tr>
+              <td><strong>Font Provenance Gate</strong></td>
+              <td>5 bundled <code>OFL-1.1</code> / <code>Apache-2.0</code> font families (zero LPPL fonts)</td>
+              <td><a href="https://github.com/jameshyojaelee/BondSmith/blob/main/assets/fonts/PROVENANCE.md" style="color:var(--accent);text-decoration:underline;"><code>PROVENANCE.md</code> →</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- 4. Raw-FID Provenance & Tamper-Evident Audit Trail -->
+      <section class="card" id="provenance">
+        <span class="pill">Tamper-Evident Data Integrity (ALCOA+ Aligned)</span>
+        <h2>Raw-FID Provenance &amp; Pre-Submission Audit Trail</h2>
+        <p>
+          BondSmith preserves an unbroken cryptographic chain from original spectrometer binary files through every
+          phasing, baseline, multiplet, and Supporting Information export — supporting institutional data-integrity
+          reviews and ALCOA+ audit expectations without burdening bench chemists.
+        </p>
+        <div class="grid-2">
+          <div class="sub-card">
+            <h3>SHA-256 Raw FID Fingerprinting</h3>
+            <p>
+              Every imported Bruker <code>fid</code>/<code>ser</code>, Varian, JEOL, or <code>.mzML</code> file is hashed
+              at ingest. Duplicate-FID collisions across compounds are caught immediately by both exact SHA-256 match and
+              solvent-masked spectral cosine (<code>&gt; 0.995</code>).
+            </p>
+          </div>
+          <div class="sub-card">
+            <h3>Hash-Chained <code>provenance.jsonl</code></h3>
+            <p>
+              <code>.chem/</code> and <code>.chemz</code> study packages record an append-only, SHA-256 hash-chained
+              provenance log (<code>verify_provenance_chain</code>) that flags any retroactive tampering with compound
+              labels, recipes, or override rationales.
+            </p>
+          </div>
+          <div class="sub-card">
+            <h3>Verified FAIR NMReData v2.0</h3>
+            <p>
+              Multi-compound NMReData <code>.sdf</code> exports embed deterministic <code>&gt;  &lt;NMREDATA_ID&gt;</code>
+              SHA-256 digests verified per record (<code>verify_nmredata_provenance</code>) with SDF delimiter-injection
+              protection.
+            </p>
+          </div>
+          <div class="sub-card">
+            <h3>Non-Quantitative Capture Guardrails</h3>
+            <p>
+              Vectorized PDF spectrum captures carry an immutable non-quantitative provenance watermark
+              (<code>allow_quantitative_analysis = false</code>) so literature crops can never masquerade as raw
+              instrument FIDs in qNMR or audit sign-off.
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>BondSmith Enterprise · MIT License · Zero Telemetry · Zero External CDNs</span>
+      <span>
+        <a href="../">Overview</a> · <a href="../challenge/">24-Compound Proof</a> ·
+        <a href="../developers/">Developers</a> · <a href="../download/">Download</a>
+      </span>
+    </footer>
+
+    <script>
+      document.getElementById('theme-toggle').addEventListener('click', function () {
+        var isDark =
+          document.documentElement.getAttribute('data-theme') === 'dark' ||
+          (!document.documentElement.getAttribute('data-theme') &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var next = isDark ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem('bondsmith:theme', next); } catch (_) {}
+      });
+    </script>
+  </body>
+</html>

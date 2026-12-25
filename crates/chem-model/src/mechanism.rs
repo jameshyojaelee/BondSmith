@@ -12,12 +12,12 @@
 //!   main-group elements (`Si`, `P`, `S`, `Se`, `Cl`, `Br`, `I`).
 //! - Balanced fishhook pairing for homolytic bond cleavage and radical bond formation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AtomId, BondId};
-use crate::scene::{BondOrder, DoubleBondOffset, SceneAtom, SceneBond, SceneGraph};
+use crate::scene::{BondOrder, BondStereo, DoubleBondOffset, SceneAtom, SceneBond, SceneGraph};
 use crate::scheme::ArrowKind;
 
 /// Electron multiplicity carried by a curved mechanism arrow.
@@ -96,32 +96,53 @@ pub fn apply_mechanism_step(
         return Err("mechanism step requires at least one electron-pushing arrow".to_owned());
     }
 
-    let atom_map: BTreeMap<AtomId, &SceneAtom> = scene.atoms.iter().map(|a| (a.id, a)).collect();
-    let bond_map: BTreeMap<BondId, &SceneBond> = scene.bonds.iter().map(|b| (b.id, b)).collect();
-    let mut pair_to_bond: BTreeMap<(AtomId, AtomId), BondId> = BTreeMap::new();
-
+    // Pre-validate basic bond endpoint integrity before Kekulizing aromatic systems.
+    let pre_atom_ids: BTreeSet<AtomId> = scene.atoms.iter().map(|a| a.id).collect();
     for bond in &scene.bonds {
         if bond.begin == bond.end
-            || !atom_map.contains_key(&bond.begin)
-            || !atom_map.contains_key(&bond.end)
+            || !pre_atom_ids.contains(&bond.begin)
+            || !pre_atom_ids.contains(&bond.end)
         {
             return Err(format!(
                 "input scene contains invalid bond `{}` referencing missing or identical endpoints",
                 bond.id
             ));
         }
+    }
+
+    // Freeze pre-step attached hydrogens (accounting for 5-membered aromatic pyrrolic NH) and
+    // auto-Kekulize aromatic rings in a working copy so SEAr / SNAr / pericyclic / radical steps
+    // operate seamlessly on RDKit aromatic graphs.
+    let pre_bo = effective_bond_orders(&scene.atoms, &scene.bonds);
+    let pyrrolic_nh = infer_pyrrolic_aromatic_nh(&scene.atoms, &scene.bonds);
+    let mut attached_h: BTreeMap<AtomId, u32> = BTreeMap::new();
+    for atom in &scene.atoms {
+        let bo = pre_bo.get(&atom.id).copied().unwrap_or(0);
+        let base_h = initial_attached_h(atom, bo);
+        let extra_h = if atom.implicit_h == 0
+            && atom.explicit_h == 0
+            && pyrrolic_nh.contains(&atom.id)
+        {
+            1
+        } else {
+            0
+        };
+        attached_h.insert(atom.id, base_h + extra_h);
+    }
+
+    let (work_scene, kekule_diagnostics) = auto_kekulize_for_mechanism(scene, arrows, &attached_h);
+    let scene = &work_scene;
+
+    let atom_map: BTreeMap<AtomId, &SceneAtom> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+    let bond_map: BTreeMap<BondId, &SceneBond> = scene.bonds.iter().map(|b| (b.id, b)).collect();
+    let mut pair_to_bond: BTreeMap<(AtomId, AtomId), BondId> = BTreeMap::new();
+
+    for bond in &scene.bonds {
         let pair = canonical_pair(bond.begin, bond.end);
         pair_to_bond.insert(pair, bond.id);
     }
 
     let initial_bo = effective_bond_orders(&scene.atoms, &scene.bonds);
-
-    // Freeze each atom's attached hydrogen count across the step.
-    let mut attached_h: BTreeMap<AtomId, u32> = BTreeMap::new();
-    for atom in &scene.atoms {
-        let bo = initial_bo.get(&atom.id).copied().unwrap_or(0);
-        attached_h.insert(atom.id, initial_attached_h(atom, bo));
-    }
 
     // Track electron-accounting deltas.
     let mut charge_delta: BTreeMap<AtomId, i32> = BTreeMap::new();
@@ -275,7 +296,7 @@ pub fn apply_mechanism_step(
         )
     });
 
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = kekule_diagnostics;
     let mut formed_bonds = Vec::new();
     let mut cleaved_bonds = Vec::new();
     let mut updated_bonds = Vec::new();
@@ -501,6 +522,11 @@ pub fn apply_mechanism_step(
             ));
         }
     }
+
+    // Clear stale `SolidWedge` / `HashedWedge` tetrahedral stereobonds (and stale atomic `(R)/(S)`
+    // CIP descriptors) on planarized sp2 / sp centers (carbocations, alkenes, alkynes, imines,
+    // carbonyls, and trigonal-planar carbon radicals).
+    clear_planarized_wedge_stereo(&mut next_scene, &final_bo, &attached_h, &mut diagnostics);
 
     next_scene
         .validate()
@@ -1288,5 +1314,441 @@ fn inferred_implicit_h(
             _ => 0,
         },
         _ => 0,
+    }
+}
+
+/// Identifies neutral 2-connected `N` atoms inside 5-membered all-aromatic cycles (e.g., pyrrole,
+/// indole) whose lone pair completes Hückel's 6π sextet and therefore carry 1 implicit NH when
+/// imported from aromatic graphs with `implicit_h == 0`.
+fn infer_pyrrolic_aromatic_nh(atoms: &[SceneAtom], bonds: &[SceneBond]) -> BTreeSet<AtomId> {
+    let atom_map: BTreeMap<AtomId, &SceneAtom> = atoms.iter().map(|a| (a.id, a)).collect();
+    let mut total_deg: BTreeMap<AtomId, usize> = BTreeMap::new();
+    let mut arom_adj: BTreeMap<AtomId, Vec<AtomId>> = BTreeMap::new();
+    for b in bonds {
+        *total_deg.entry(b.begin).or_insert(0) += 1;
+        *total_deg.entry(b.end).or_insert(0) += 1;
+        if b.order == BondOrder::Aromatic {
+            arom_adj.entry(b.begin).or_default().push(b.end);
+            arom_adj.entry(b.end).or_default().push(b.begin);
+        }
+    }
+    if arom_adj.len() < 5 {
+        return BTreeSet::new();
+    }
+    for nbrs in arom_adj.values_mut() {
+        nbrs.sort();
+        nbrs.dedup();
+    }
+
+    let mut cycles: BTreeSet<[AtomId; 5]> = BTreeSet::new();
+    let nodes: Vec<AtomId> = arom_adj.keys().copied().collect();
+    for &v0 in &nodes {
+        let Some(n0) = arom_adj.get(&v0) else { continue };
+        for &v1 in n0 {
+            if v1 <= v0 {
+                continue;
+            }
+            let Some(n1) = arom_adj.get(&v1) else { continue };
+            for &v2 in n1 {
+                if v2 <= v0 || v2 == v1 {
+                    continue;
+                }
+                let Some(n2) = arom_adj.get(&v2) else { continue };
+                for &v3 in n2 {
+                    if v3 <= v0 || v3 == v1 || v3 == v2 {
+                        continue;
+                    }
+                    let Some(n3) = arom_adj.get(&v3) else { continue };
+                    for &v4 in n3 {
+                        if v4 <= v0 || v4 == v1 || v4 == v2 || v4 == v3 || v4 <= v1 {
+                            continue;
+                        }
+                        if n0.contains(&v4) {
+                            let mut cyc = [v0, v1, v2, v3, v4];
+                            cyc.sort();
+                            cycles.insert(cyc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    for cyc in cycles {
+        let mut fixed_pi = 0usize;
+        let mut candidate_n = Vec::new();
+        let mut ok = true;
+        for aid in cyc {
+            let Some(a) = atom_map.get(&aid) else {
+                ok = false;
+                break;
+            };
+            if out.contains(&aid) {
+                fixed_pi += 2;
+                continue;
+            }
+            let h_sum = a.implicit_h.saturating_add(a.explicit_h);
+            let deg = total_deg.get(&aid).copied().unwrap_or(0);
+            match (a.element.trim(), a.formal_charge, deg, h_sum) {
+                ("C" | "Si", _, _, _) => fixed_pi += 1,
+                ("O" | "S" | "Se", 0, 2, 0) => fixed_pi += 2,
+                ("N", 0, 2, 0) if a.radical_electrons == 0 => candidate_n.push(aid),
+                ("N", _, _, _) => fixed_pi += 2,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !candidate_n.is_empty() && fixed_pi + candidate_n.len() < 6 {
+            let needed = (6 - fixed_pi - candidate_n.len()).min(candidate_n.len());
+            for aid in candidate_n.into_iter().take(needed) {
+                out.insert(aid);
+            }
+        }
+    }
+    out
+}
+
+/// Auto-Kekulizes connected components of `BondOrder::Aromatic` bonds prior to curved-arrow
+/// electron accounting, selecting the Kekulé resonance contributor most compatible with `arrows`
+/// (preferring `Double` on aromatic bonds pushed as `ElectronSource::BondPair` and `Single` on
+/// aromatic bonds incremented via `ElectronSink::BondForm`).
+fn auto_kekulize_for_mechanism(
+    scene: &SceneGraph,
+    arrows: &[MechanismArrow],
+    attached_h: &BTreeMap<AtomId, u32>,
+) -> (SceneGraph, Vec<String>) {
+    if !scene.bonds.iter().any(|b| b.order == BondOrder::Aromatic) {
+        return (scene.clone(), Vec::new());
+    }
+
+    let atom_map: BTreeMap<AtomId, &SceneAtom> = scene.atoms.iter().map(|a| (a.id, a)).collect();
+
+    // Score preferences per canonical aromatic atom pair based on `arrows`:
+    // +100 if pushed as a BondPair source (must be Double so cleaving 1 π-pair leaves a σ-bond),
+    // -50  if targeted by BondForm (prefer Single so adding 1 π-pair forms Double, not Triple).
+    let mut pair_pref: BTreeMap<(AtomId, AtomId), i32> = BTreeMap::new();
+    let mut bond_by_id: BTreeMap<BondId, (AtomId, AtomId)> = BTreeMap::new();
+    for b in &scene.bonds {
+        if b.order == BondOrder::Aromatic {
+            bond_by_id.insert(b.id, canonical_pair(b.begin, b.end));
+        }
+    }
+    for arrow in arrows {
+        if let ElectronSource::BondPair(bid) = arrow.source
+            && let Some(&pair) = bond_by_id.get(&bid)
+        {
+            *pair_pref.entry(pair).or_insert(0) += 100;
+        }
+        if let ElectronSink::BondForm { from, to } = arrow.sink {
+            let pair = canonical_pair(from, to);
+            if bond_by_id.values().any(|&p| p == pair) {
+                *pair_pref.entry(pair).or_insert(0) -= 50;
+            }
+        }
+    }
+
+    // Build aromatic adjacency and count sigma + localized extra orders per atom.
+    let mut arom_adj: BTreeMap<AtomId, Vec<AtomId>> = BTreeMap::new();
+    let mut sigma_and_localized: BTreeMap<AtomId, u32> = BTreeMap::new();
+    for b in &scene.bonds {
+        match b.order {
+            BondOrder::Aromatic => {
+                *sigma_and_localized.entry(b.begin).or_insert(0) += 1;
+                *sigma_and_localized.entry(b.end).or_insert(0) += 1;
+                arom_adj.entry(b.begin).or_default().push(b.end);
+                arom_adj.entry(b.end).or_default().push(b.begin);
+            }
+            BondOrder::Single => {
+                *sigma_and_localized.entry(b.begin).or_insert(0) += 1;
+                *sigma_and_localized.entry(b.end).or_insert(0) += 1;
+            }
+            BondOrder::Double => {
+                *sigma_and_localized.entry(b.begin).or_insert(0) += 2;
+                *sigma_and_localized.entry(b.end).or_insert(0) += 2;
+            }
+            BondOrder::Triple => {
+                *sigma_and_localized.entry(b.begin).or_insert(0) += 3;
+                *sigma_and_localized.entry(b.end).or_insert(0) += 3;
+            }
+            BondOrder::Quadruple => {
+                *sigma_and_localized.entry(b.begin).or_insert(0) += 4;
+                *sigma_and_localized.entry(b.end).or_insert(0) += 4;
+            }
+        }
+    }
+    for nbrs in arom_adj.values_mut() {
+        nbrs.sort();
+        nbrs.dedup();
+    }
+
+    let mut out_scene = scene.clone();
+    let mut diagnostics = Vec::new();
+    let mut seen: BTreeSet<AtomId> = BTreeSet::new();
+    let mut double_pairs: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
+    let mut kekulized_atoms: BTreeSet<AtomId> = BTreeSet::new();
+
+    for &root in arom_adj.keys() {
+        if !seen.insert(root) {
+            continue;
+        }
+        let mut comp = vec![root];
+        let mut q_idx = 0;
+        while let Some(&curr) = comp.get(q_idx) {
+            q_idx += 1;
+            if let Some(nbrs) = arom_adj.get(&curr) {
+                for &nxt in nbrs {
+                    if seen.insert(nxt) {
+                        comp.push(nxt);
+                    }
+                }
+            }
+        }
+        if comp.len() > 256 {
+            continue;
+        }
+
+        // Determine which atoms in `comp` need a π double bond (`need_pi == 1`).
+        let mut open_atoms: BTreeSet<AtomId> = BTreeSet::new();
+        let mut valid_comp = true;
+        for &aid in &comp {
+            let Some(atom) = atom_map.get(&aid) else {
+                valid_comp = false;
+                break;
+            };
+            let used = sigma_and_localized.get(&aid).copied().unwrap_or(0)
+                + attached_h.get(&aid).copied().unwrap_or(0)
+                + u32::from(atom.radical_electrons);
+            let q = i32::from(atom.formal_charge);
+            let need = match atom.element.trim() {
+                "C" | "Si" => (4 - q.abs()) - (used as i32),
+                "N" | "P" | "As" => (3 + q) - (used as i32),
+                "O" | "S" | "Se" => (2 + q) - (used as i32),
+                "B" => (3 - q) - (used as i32),
+                _ => {
+                    valid_comp = false;
+                    break;
+                }
+            };
+            match need {
+                0 => {}
+                1 => {
+                    open_atoms.insert(aid);
+                }
+                _ => {
+                    valid_comp = false;
+                    break;
+                }
+            }
+        }
+        if !valid_comp || !open_atoms.len().is_multiple_of(2) {
+            continue;
+        }
+
+        let mut best_matching: Option<(i32, BTreeSet<(AtomId, AtomId)>)> = None;
+        let mut cur_matching: BTreeSet<(AtomId, AtomId)> = BTreeSet::new();
+        let mut budget = 4_000usize;
+        let has_prefs = comp.iter().any(|&u| {
+            arom_adj.get(&u).is_some_and(|ns| {
+                ns.iter()
+                    .any(|&v| pair_pref.get(&canonical_pair(u, v)).copied().unwrap_or(0) != 0)
+            })
+        });
+
+        search_kekule_matching(
+            &arom_adj,
+            &pair_pref,
+            &mut open_atoms,
+            &mut cur_matching,
+            0,
+            has_prefs,
+            &mut budget,
+            &mut best_matching,
+        );
+
+        if let Some((_, matched)) = best_matching {
+            for &aid in &comp {
+                kekulized_atoms.insert(aid);
+            }
+            double_pairs.extend(matched);
+        }
+    }
+
+    if kekulized_atoms.is_empty() {
+        return (out_scene, diagnostics);
+    }
+
+    let mut kekulized_bond_count = 0usize;
+    for bond in &mut out_scene.bonds {
+        if bond.order == BondOrder::Aromatic
+            && kekulized_atoms.contains(&bond.begin)
+            && kekulized_atoms.contains(&bond.end)
+        {
+            let pair = canonical_pair(bond.begin, bond.end);
+            bond.order = if double_pairs.contains(&pair) {
+                BondOrder::Double
+            } else {
+                BondOrder::Single
+            };
+            kekulized_bond_count += 1;
+        }
+    }
+    if kekulized_bond_count > 0 {
+        // Persist frozen hydrogen counts on Kekulized atoms (e.g., pyrrolic NH) so downstream
+        // stages see identical molecular formulas.
+        for atom in &mut out_scene.atoms {
+            if kekulized_atoms.contains(&atom.id)
+                && atom.implicit_h == 0
+                && atom.explicit_h == 0
+                && let Some(&h) = attached_h.get(&atom.id)
+                && h > 0
+                && let Ok(h_u8) = u8::try_from(h)
+            {
+                atom.implicit_h = h_u8;
+            }
+        }
+        diagnostics.push(format!(
+            "Auto-Kekulized {kekulized_bond_count} aromatic bond(s) into discrete single/double bonds"
+        ));
+    }
+
+    (out_scene, diagnostics)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_kekule_matching(
+    arom_adj: &BTreeMap<AtomId, Vec<AtomId>>,
+    pair_pref: &BTreeMap<(AtomId, AtomId), i32>,
+    open: &mut BTreeSet<AtomId>,
+    current: &mut BTreeSet<(AtomId, AtomId)>,
+    score: i32,
+    explore_alternatives: bool,
+    budget: &mut usize,
+    best: &mut Option<(i32, BTreeSet<(AtomId, AtomId)>)>,
+) {
+    if open.is_empty() {
+        if best.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
+            *best = Some((score, current.clone()));
+        }
+        return;
+    }
+    if *budget == 0 || (!explore_alternatives && best.is_some()) {
+        return;
+    }
+    *budget -= 1;
+
+    // Pick the most constrained open atom first; sort candidate neighbors by descending preference.
+    let mut pick: Option<(AtomId, Vec<AtomId>)> = None;
+    for &u in open.iter() {
+        let mut partners: Vec<AtomId> = arom_adj
+            .get(&u)
+            .map(|ns| ns.iter().copied().filter(|n| open.contains(n)).collect())
+            .unwrap_or_default();
+        if partners.is_empty() {
+            return;
+        }
+        if pick
+            .as_ref()
+            .is_none_or(|(_, best_p)| partners.len() < best_p.len())
+        {
+            partners.sort_by(|&a, &b| {
+                let sa = pair_pref.get(&canonical_pair(u, a)).copied().unwrap_or(0);
+                let sb = pair_pref.get(&canonical_pair(u, b)).copied().unwrap_or(0);
+                sb.cmp(&sa).then_with(|| a.cmp(&b))
+            });
+            pick = Some((u, partners));
+            if pick.as_ref().is_some_and(|(_, p)| p.len() == 1) {
+                break;
+            }
+        }
+    }
+    let Some((u, partners)) = pick else {
+        return;
+    };
+
+    open.remove(&u);
+    for v in partners {
+        let pair = canonical_pair(u, v);
+        let delta = pair_pref.get(&pair).copied().unwrap_or(0);
+        open.remove(&v);
+        current.insert(pair);
+        search_kekule_matching(
+            arom_adj,
+            pair_pref,
+            open,
+            current,
+            score + delta,
+            explore_alternatives,
+            budget,
+            best,
+        );
+        current.remove(&pair);
+        open.insert(v);
+        if !explore_alternatives && best.is_some() {
+            break;
+        }
+    }
+    open.insert(u);
+}
+
+/// Clears stale `SolidWedge` / `HashedWedge` stereobonds and tetrahedral `(R)/(S)` CIP labels on
+/// atoms that have planarized into $sp^2$ or $sp$ centers (alkene/alkyne/imine/carbonyl endpoints,
+/// sextet carbocations, and 3-coordinate carbon radicals).
+fn clear_planarized_wedge_stereo(
+    scene: &mut SceneGraph,
+    final_bo: &BTreeMap<AtomId, u32>,
+    attached_h: &BTreeMap<AtomId, u32>,
+    diagnostics: &mut Vec<String>,
+) {
+    let mut has_multiple_bond: BTreeSet<AtomId> = BTreeSet::new();
+    let mut heavy_degree: BTreeMap<AtomId, usize> = BTreeMap::new();
+    for b in &scene.bonds {
+        *heavy_degree.entry(b.begin).or_insert(0) += 1;
+        *heavy_degree.entry(b.end).or_insert(0) += 1;
+        if matches!(
+            b.order,
+            BondOrder::Double | BondOrder::Triple | BondOrder::Quadruple | BondOrder::Aromatic
+        ) {
+            has_multiple_bond.insert(b.begin);
+            has_multiple_bond.insert(b.end);
+        }
+    }
+
+    let mut planar_centers: BTreeSet<AtomId> = has_multiple_bond;
+    for atom in &mut scene.atoms {
+        let elem = atom.element.trim();
+        let bo = final_bo.get(&atom.id).copied().unwrap_or(0);
+        let h_cnt = attached_h.get(&atom.id).copied().unwrap_or(0);
+        let b_total = bo + h_cnt;
+        let is_sextet_carbocation =
+            matches!(elem, "C" | "B") && atom.formal_charge > 0 && atom.radical_electrons == 0 && b_total <= 3;
+        let is_planar_radical =
+            elem == "C" && atom.formal_charge == 0 && atom.radical_electrons >= 1 && b_total <= 3;
+        if is_sextet_carbocation || is_planar_radical {
+            planar_centers.insert(atom.id);
+        }
+        if planar_centers.contains(&atom.id)
+            && matches!(atom.cip.as_deref(), Some("R" | "S" | "r" | "s"))
+        {
+            atom.cip = None;
+        }
+    }
+
+    for bond in &mut scene.bonds {
+        if !matches!(bond.stereo, BondStereo::SolidWedge | BondStereo::HashedWedge) {
+            continue;
+        }
+        let begin_planar = planar_centers.contains(&bond.begin);
+        let end_planar_from_terminal = planar_centers.contains(&bond.end)
+            && heavy_degree.get(&bond.begin).copied().unwrap_or(0) <= 1;
+        if bond.order != BondOrder::Single || begin_planar || end_planar_from_terminal {
+            bond.stereo = BondStereo::None;
+            diagnostics.push(format!(
+                "Cleared stale wedge stereochemistry on planarized center ({}–{})",
+                bond.begin, bond.end
+            ));
+        }
     }
 }

@@ -20,9 +20,10 @@ use crate::state::{
 use crate::v04_dto::OVERLAY_TRACE_PALETTE;
 
 /// Commands `client.ts` never sends inside the iOS host: native dialogs, the updater, the MCP hub,
-/// Finder launches, desktop-only v0.5 commands (2D NMR, mzML, ETKDG RDKit, autosave, and
-/// desktop-only editors), and desktop-only v1.1 commands (DFT-GIAO, Adductomics, 3D forward NMR,
-/// and 25-Gate CASE). Everything else it can invoke must be served by this plugin.
+/// Finder launches, desktop-only ETKDG RDKit/autosave/batch/editor helpers, and desktop-only v1.1
+/// commands (DFT-GIAO, Adductomics, 3D forward NMR, and 25-Gate CASE). Everything else (including
+/// all v0.5–v1.2 pure-Rust 2D NMR, qNMR, pseudo-2D, `.mzML`, SI PDF, DOCX patching, and Overleaf
+/// `.sty` commands) is served directly by this plugin and `bondsmith-wasm`.
 const DESKTOP_ONLY: &[&str] = &[
     "ai_rank_regioisomers_case",
     "ai_verify_structure_25_gates",
@@ -32,14 +33,10 @@ const DESKTOP_ONLY: &[&str] = &[
     "app_open_guide_book",
     "app_open_releases_page",
     "check_autosave_recovery",
-    "chem_check_mechanism_step",
-    "chem_compile_si_pdf",
     "chem_export_format_dialog",
     "chem_export_xyz_dialog",
     "chem_generate_etkdg_ensemble",
     "chem_import_nmredata",
-    "chem_measure_3d_geometry",
-    "chem_render_tlc_svg",
     "discard_autosave_recovery",
     "export_pick_save_path_dialog",
     "export_structure_dialog",
@@ -48,26 +45,15 @@ const DESKTOP_ONLY: &[&str] = &[
     "mcp_install_client_config",
     "mcp_toggle_live_bridge",
     "ms_build_covalent_adduct",
-    "ms_extract_eic",
-    "ms_load_mzml",
-    "ms_match_hrms_envelope",
     "ms_screen_mzml_adducts",
     "nmr_add_manual_peak",
-    "nmr_auto_assign_2d",
     "nmr_batch_process_folder",
-    "nmr_compute_qnmr",
     "nmr_delete_manual_peak",
     "nmr_edit_multiplet",
-    "nmr_export_2d_figure",
-    "nmr_fit_pseudo2d",
     "nmr_generate_dft_deck",
-    "nmr_load_2d_spectrum",
     "nmr_merge_multiplets",
     "nmr_parse_dft_boltzmann",
-    "nmr_pick_2d_peaks",
     "nmr_predict_3d_forward",
-    "nmr_process_2d_spectrum",
-    "nmr_render_2d_frame_nmr2",
     "nmr_save_dft_deck_file",
     "nmr_score_dp4_plus",
     "nmr_split_multiplet",
@@ -171,15 +157,18 @@ fn command_list_handler_permissions_and_frontend_agree() {
             })
             .collect()
     };
-    let invoked_studio = extract_invokes("studioInvoke");
+    let invoked_studio: BTreeSet<&str> = extract_invokes("studioInvoke")
+        .union(&extract_invokes("pureRustInvoke"))
+        .copied()
+        .collect();
     let invoked_desktop_only = extract_invokes("desktopOnlyInvoke");
     assert!(
-        invoked_studio.len() > 80,
-        "client.ts studioInvoke parse found {}",
+        invoked_studio.len() > 95,
+        "client.ts studioInvoke+pureRustInvoke parse found {}",
         invoked_studio.len()
     );
     assert!(
-        invoked_desktop_only.len() >= 30,
+        invoked_desktop_only.len() >= 25,
         "client.ts desktopOnlyInvoke parse found {}",
         invoked_desktop_only.len()
     );
@@ -427,6 +416,8 @@ fn vector_copy_fills_every_pasteboard_type_the_host_reads() {
         assert_eq!(
             BTreeSet::from_iter(keys),
             BTreeSet::from([
+                "cdxBase64",
+                "cdxmlString",
                 "customDataBase64",
                 "customUti",
                 "pdfBase64",
@@ -435,6 +426,8 @@ fn vector_copy_fills_every_pasteboard_type_the_host_reads() {
             ])
         );
         let decode = |key: &str| BASE64.decode(payload[key].as_str().unwrap()).unwrap();
+        assert!(decode("cdxBase64").starts_with(b"VjCD0100"));
+        assert!(payload["cdxmlString"].as_str().unwrap().contains("<CDXML"));
         assert!(decode("pdfBase64").starts_with(b"%PDF-1.4"));
         assert!(decode("pngBase64").starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(payload["svgString"].as_str().unwrap().contains("<svg"));
@@ -1471,8 +1464,8 @@ fn document_save_refuses_vault_root_bare_directories_and_non_study_extensions() 
 #[test]
 fn v05_pure_enforces_si_docx_bounds_nmredata_flags_and_filters_rdkit_placeholders() {
     use crate::v05_pure::{
-        DocxCompoundInput, DocxCompoundInputDto, ExportNmreDataRequest, ExportSiDocxRequest,
-        MAX_SI_COMPOUNDS, run_export_nmredata, run_export_si_docx,
+        DocxCompoundInputDto, ExportNmreDataRequest, ExportSiDocxRequest, MAX_SI_COMPOUNDS,
+        run_export_nmredata, run_export_si_docx,
     };
 
     let mut engine = EngineCore::new();
@@ -1491,7 +1484,7 @@ fn v05_pure_enforces_si_docx_bounds_nmredata_flags_and_filters_rdkit_placeholder
     .unwrap_err();
     assert!(empty_err.contains("at least one compound"), "{empty_err}");
 
-    let sample_entry = DocxCompoundInput::from(DocxCompoundInputDto {
+    let sample_entry = DocxCompoundInputDto {
         label: "1a".to_owned(),
         name: "Aspirin".to_owned(),
         formula: Some("C9H8O4".to_owned()),
@@ -1507,7 +1500,7 @@ fn v05_pure_enforces_si_docx_bounds_nmredata_flags_and_filters_rdkit_placeholder
         nmr_31p: None,
         nmr_2d_summary: None,
         hrms: None,
-    });
+    };
     let over_limit_err = run_export_si_docx(
         &engine,
         &ExportSiDocxRequest {

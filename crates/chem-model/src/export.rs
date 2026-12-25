@@ -17,17 +17,21 @@ use std::fmt::Write as _;
 use thiserror::Error;
 
 use crate::chem_ext::{
-    BracketKind, ChemExtOverlay, CoordinationBond, EnhancedStereoGroup, PolymerBracket,
-    PolymerConnectivity, RepeatPattern, ZeroOrderStyle, format_v3000_enhanced_stereo,
-    format_v3000_sgroup_block,
+    BracketKind, ChemExtOverlay, CoordinationBond, EnhancedStereoGroup, EnhancedStereoKind,
+    PolymerBracket, PolymerConnectivity, RepeatPattern, ZeroOrderStyle, enhanced_stereo_map,
+    format_v3000_enhanced_stereo, format_v3000_sgroup_block, is_coordination_metal,
 };
+pub use crate::cdx::{CdxCompatReport, CdxCompatWarning, CdxReactionStepSummary};
 use crate::ids::{AtomId, BondId, TextBoxId};
 use crate::import::DEFAULT_IMPORT_BOND_LENGTH_PT;
 use crate::scene::{
     BondOrder, BondStereo, DoubleBondOffset, Point2D, SceneAtom, SceneBond, SceneError, SceneGraph,
     SuperatomGroup,
 };
-use crate::scheme::{ArrowKind, RichText, RingFill, SchemeArrow, TextAlign, TextBox, TextScript};
+use crate::scheme::{
+    ArrowKind, RichText, RingCrossingBond, RingFill, SchemeArrow, TextAlign, TextBox, TextScript,
+};
+use crate::study::Study;
 
 /// `style_overrides.extra` key storing [`PolymerBracket`] annotations on a [`SceneGraph`].
 pub const EXTRA_POLYMER_BRACKETS_KEY: &str = "polymer_brackets";
@@ -37,6 +41,58 @@ pub const EXTRA_COORDINATION_BONDS_KEY: &str = "coordination_bonds";
 
 /// `style_overrides.extra` key storing [`EnhancedStereoGroup`] annotations on a [`SceneGraph`].
 pub const EXTRA_ENHANCED_STEREO_KEY: &str = "enhanced_stereo";
+
+/// `style_overrides.extra` key storing preserved [`MultiAttachmentLinker`] subgraphs on a [`SceneGraph`].
+pub const EXTRA_MULTI_ATTACHMENT_LINKERS_KEY: &str = "multi_attachment_linkers";
+
+/// Preserved multi-attachment linker subgraph (e.g. `-OCH2-`, `-CONH-`, peptide residues) attached
+/// to a `*` placeholder atom in a [`SceneGraph`] so `.cdx` import -> export round-trips the full
+/// internal chemical structure, external connection points, and `BondOrdering` / `ConnectionOrder`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MultiAttachmentLinker {
+    /// Placeholder `*` atom ID in the parent [`SceneGraph`].
+    pub placeholder_atom: AtomId,
+    /// Display label on the collapsed linker node (e.g., `"OCH2"`, `"CONH"`).
+    pub label: String,
+    /// Anchor-relative internal atoms of the linker subgraph.
+    pub atoms: Vec<SceneAtom>,
+    /// Internal covalent bonds within the linker subgraph.
+    pub bonds: Vec<SceneBond>,
+    /// Ordered internal attachment atom IDs corresponding to each external connection point.
+    pub attachment_atoms: Vec<AtomId>,
+    /// Optional ordered parent [`BondId`]s matching `attachment_atoms` (`PROP_BOND_ORDERING`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outer_bonds: Vec<BondId>,
+}
+
+/// Reads preserved [`MultiAttachmentLinker`] entries from `scene.style_overrides.extra`.
+#[must_use]
+pub fn scene_multi_attachment_linkers(scene: &SceneGraph) -> Vec<MultiAttachmentLinker> {
+    scene
+        .style_overrides
+        .extra
+        .get(EXTRA_MULTI_ATTACHMENT_LINKERS_KEY)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Stores [`MultiAttachmentLinker`] entries in `scene.style_overrides.extra`.
+pub fn set_scene_multi_attachment_linkers(
+    scene: &mut SceneGraph,
+    linkers: &[MultiAttachmentLinker],
+) {
+    if linkers.is_empty() {
+        scene
+            .style_overrides
+            .extra
+            .remove(EXTRA_MULTI_ATTACHMENT_LINKERS_KEY);
+    } else if let Ok(val) = serde_json::to_value(linkers) {
+        scene
+            .style_overrides
+            .extra
+            .insert(EXTRA_MULTI_ATTACHMENT_LINKERS_KEY.to_owned(), val);
+    }
+}
 
 /// Reads [`PolymerBracket`] annotations attached to `scene.style_overrides.extra` (accepting
 /// either `"polymer_brackets"` or a nested `"chem_ext"` [`ChemExtOverlay`]).
@@ -135,6 +191,19 @@ pub fn set_scene_enhanced_stereo(scene: &mut SceneGraph, groups: &[EnhancedStere
             .extra
             .insert(EXTRA_ENHANCED_STEREO_KEY.to_owned(), val);
     }
+}
+
+/// Maps each stereocenter [`AtomId`] in `scene_enhanced_stereo(scene)` to its [`EnhancedStereoKind`].
+pub(crate) fn enhanced_stereo_by_atom(
+    scene: &SceneGraph,
+) -> BTreeMap<AtomId, EnhancedStereoKind> {
+    let mut by_atom = BTreeMap::new();
+    for (kind, atoms) in enhanced_stereo_map(&scene_enhanced_stereo(scene)) {
+        for aid in atoms {
+            by_atom.insert(aid, kind);
+        }
+    }
+    by_atom
 }
 
 /// A scene bond annotated with optional coordination/dative or zero-order metadata for export.
@@ -419,8 +488,13 @@ pub(crate) struct Component {
     pub bonds: Vec<usize>,
 }
 
-/// Splits a graph into connected components, ordered by their first atom.
-pub(crate) fn connected_components(atoms: &[SceneAtom], bonds: &[SceneBond]) -> Vec<Component> {
+/// Splits a graph into connected components, also uniting atoms linked by [`RingCrossingBond`]s so
+/// Markush variable-attachment and η-organometallic substituents reside in the same CDX/CDXML fragment.
+pub(crate) fn connected_components_with_ring_crossings(
+    atoms: &[SceneAtom],
+    bonds: &[SceneBond],
+    ring_crossings: &[RingCrossingBond],
+) -> Vec<(Component, Vec<usize>)> {
     fn find(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];
@@ -437,26 +511,71 @@ pub(crate) fn connected_components(atoms: &[SceneAtom], bonds: &[SceneBond]) -> 
             parent[ra.max(rb)] = ra.min(rb);
         }
     }
+    for rcb in ring_crossings {
+        if let Some(&ext) = index.get(&rcb.external_atom) {
+            for &raid in &rcb.ring_atom_ids {
+                if let Some(&ri) = index.get(&raid) {
+                    let (ra, rb) = (find(&mut parent, ext), find(&mut parent, ri));
+                    parent[ra.max(rb)] = ra.min(rb);
+                }
+            }
+        }
+    }
 
     let mut slot_of_root: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut components: Vec<Component> = Vec::new();
+    let mut components: Vec<(Component, Vec<usize>)> = Vec::new();
     for i in 0..atoms.len() {
         let root = find(&mut parent, i);
         let slot = *slot_of_root.entry(root).or_insert_with(|| {
-            components.push(Component::default());
+            components.push((Component::default(), Vec::new()));
             components.len() - 1
         });
-        components[slot].atoms.push(i);
+        components[slot].0.atoms.push(i);
     }
     for (i, bond) in bonds.iter().enumerate() {
         if let Some(&a) = index.get(&bond.begin) {
             let root = find(&mut parent, a);
             if let Some(&slot) = slot_of_root.get(&root) {
-                components[slot].bonds.push(i);
+                components[slot].0.bonds.push(i);
+            }
+        }
+    }
+    for (rc_idx, rcb) in ring_crossings.iter().enumerate() {
+        if let Some(&ext) = index.get(&rcb.external_atom) {
+            let root = find(&mut parent, ext);
+            if let Some(&slot) = slot_of_root.get(&root) {
+                components[slot].1.push(rc_idx);
             }
         }
     }
     components
+}
+
+/// Computes the 2D geometric centroid of `ring_atom_ids` in scene coordinates.
+pub(crate) fn ring_crossing_centroid(scene: &SceneGraph, rcb: &RingCrossingBond) -> Point2D {
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut n = 0usize;
+    for &aid in &rcb.ring_atom_ids {
+        if let Some(a) = scene.atom(aid) {
+            sx += a.position.x;
+            sy += a.position.y;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        Point2D::default()
+    } else {
+        Point2D::new(sx / (n as f64), sy / (n as f64))
+    }
+}
+
+/// Returns `true` when `rcb.external_atom` is a transition/lanthanide/actinide coordination metal
+/// (representing an η-haptic organometallic bond rather than a Markush variable substituent).
+pub(crate) fn is_haptic_ring_crossing(scene: &SceneGraph, rcb: &RingCrossingBond) -> bool {
+    scene
+        .atom(rcb.external_atom)
+        .is_some_and(|a| is_coordination_metal(a.element.trim()))
 }
 
 /// First superatom attached to each atom.
@@ -747,12 +866,26 @@ pub(crate) fn label_anchor(node: Point2D) -> Point2D {
 }
 
 /// Rejects chemistry that would otherwise be dropped or altered without notice.
+///
+/// Markush variable-attachment and η-organometallic [`RingCrossingBond`]s are exported gracefully
+/// via CDX/CDXML `MultiAttachment` external-connection / dative representations; only contradictory
+/// ring-crossing bonds that duplicate an existing covalent bond from a non-metal atom to the same
+/// ring are rejected.
 pub(crate) fn check_exportable(scene: &SceneGraph) -> Result<(), ExportError> {
     scene.validate()?;
-    if !scene.ring_crossing_bonds.is_empty() {
-        return Err(ExportError::UnsupportedFeature(
-            "ring-crossing (variable attachment) bonds",
-        ));
+    for rcb in &scene.ring_crossing_bonds {
+        if !is_haptic_ring_crossing(scene, rcb) {
+            let ring_set: BTreeSet<AtomId> = rcb.ring_atom_ids.iter().copied().collect();
+            let duplicates_covalent = scene.bonds.iter().any(|b| {
+                (b.begin == rcb.external_atom && ring_set.contains(&b.end))
+                    || (b.end == rcb.external_atom && ring_set.contains(&b.begin))
+            });
+            if duplicates_covalent {
+                return Err(ExportError::UnsupportedFeature(
+                    "ring-crossing bond duplicating an explicit covalent bond to the same ring",
+                ));
+            }
+        }
     }
     let internal = scene.superatoms.iter().flat_map(|s| &s.internal_subgraph.atoms);
     for atom in scene.atoms.iter().chain(internal) {
@@ -849,6 +982,7 @@ impl CdxmlWriter {
         position: Point2D,
         bonded: bool,
         superatom: Option<(&SuperatomGroup, &[OuterBond])>,
+        enhanced_stereo: Option<EnhancedStereoKind>,
     ) -> u32 {
         let id = self.id();
         let spec = describe_node(atom, superatom.map(|(sup, _)| sup), bonded);
@@ -886,6 +1020,19 @@ impl CdxmlWriter {
         }
         if let Some(cip @ ("R" | "S" | "r" | "s")) = atom.cip.as_deref() {
             self.attr("AS", cip);
+        }
+        if let Some(est) = enhanced_stereo {
+            match est {
+                EnhancedStereoKind::Abs => self.attr("EnhancedStereoType", "Absolute"),
+                EnhancedStereoKind::Or { group_id } => {
+                    self.attr("EnhancedStereoType", "Or");
+                    self.attr("EnhancedStereoGroupNum", &group_id.max(1).to_string());
+                }
+                EnhancedStereoKind::And { group_id } => {
+                    self.attr("EnhancedStereoType", "And");
+                    self.attr("EnhancedStereoGroupNum", &group_id.max(1).to_string());
+                }
+            }
         }
         self.color(atom.color.as_deref());
         if let Some((_, outer)) = superatom.filter(|(_, outer)| outer.len() > 1) {
@@ -941,7 +1088,7 @@ impl CdxmlWriter {
         let mut ids = BTreeMap::new();
         for atom in &sub.atoms {
             let position = internal_position(sup, anchor, atom);
-            let id = self.node(atom, position, bonded.contains(&atom.id), None);
+            let id = self.node(atom, position, bonded.contains(&atom.id), None, None);
             ids.insert(atom.id, id);
         }
         for bond in &sub.bonds {
@@ -1345,19 +1492,32 @@ pub fn export_cdxml(scene: &SceneGraph) -> Result<String, ExportError> {
     let export_bonds = effective_scene_bonds(scene);
     let plain_bonds: Vec<SceneBond> = export_bonds.iter().map(|eb| eb.bond.clone()).collect();
     let superatoms = superatoms_by_atom(scene);
+    let enhanced_map = enhanced_stereo_by_atom(scene);
     let first_bond = w.reserve_ids(export_bonds.len());
     let outer = outer_bonds_by_atom(&plain_bonds, first_bond);
     let mut all_atom_ids: BTreeMap<AtomId, u32> = BTreeMap::new();
     let mut all_bond_ids: BTreeMap<BondId, u32> = BTreeMap::new();
-    for component in connected_components(&scene.atoms, &plain_bonds) {
+    for (component, rc_indices) in
+        connected_components_with_ring_crossings(&scene.atoms, &plain_bonds, &scene.ring_crossing_bonds)
+    {
         let id = w.id();
         let _ = writeln!(w.out, "<fragment id=\"{id}\">");
         let mut ids = BTreeMap::new();
         for &i in &component.atoms {
             let atom = &scene.atoms[i];
             let bonds = outer.get(&atom.id).map_or(&[][..], Vec::as_slice);
+            let has_rc = scene
+                .ring_crossing_bonds
+                .iter()
+                .any(|rcb| rcb.external_atom == atom.id);
             let sup = superatoms.get(&atom.id).map(|&sup| (sup, bonds));
-            let xml_id = w.node(atom, atom.position, !bonds.is_empty(), sup);
+            let xml_id = w.node(
+                atom,
+                atom.position,
+                !bonds.is_empty() || has_rc,
+                sup,
+                enhanced_map.get(&atom.id).copied(),
+            );
             ids.insert(atom.id, xml_id);
             all_atom_ids.insert(atom.id, xml_id);
         }
@@ -1366,6 +1526,39 @@ pub fn export_cdxml(scene: &SceneGraph) -> Result<String, ExportError> {
             let bond_xml_id = first_bond + i as u32;
             w.bond_ext(eb, bond_xml_id, ids[&eb.bond.begin], ids[&eb.bond.end]);
             all_bond_ids.insert(eb.bond.id, bond_xml_id);
+        }
+        for rc_idx in rc_indices {
+            let rcb = &scene.ring_crossing_bonds[rc_idx];
+            let Some(&ext_xml_id) = ids.get(&rcb.external_atom) else {
+                continue;
+            };
+            let ring_xml_ids: Vec<u32> = rcb
+                .ring_atom_ids
+                .iter()
+                .filter_map(|aid| ids.get(aid).copied())
+                .collect();
+            if ring_xml_ids.len() < 3 {
+                continue;
+            }
+            let multi_id = w.id();
+            let centroid = w.frame.to_page(ring_crossing_centroid(scene, rcb));
+            let _ = write!(
+                w.out,
+                "<n id=\"{multi_id}\" p=\"{}\" NodeType=\"MultiAttachment\"",
+                xy(centroid)
+            );
+            w.id_list("Attachments", ring_xml_ids.into_iter());
+            w.out.push_str("/>\n");
+            let rc_bond_xml_id = w.id();
+            let mut syn_bond = SceneBond::new(rcb.id, AtomId(0), AtomId(0), rcb.order);
+            syn_bond.color.clone_from(&rcb.color);
+            let eb = ExportBond {
+                bond: syn_bond,
+                dative: is_haptic_ring_crossing(scene, rcb),
+                zero_order: None,
+            };
+            w.bond_ext(&eb, rc_bond_xml_id, multi_id, ext_xml_id);
+            all_bond_ids.insert(rcb.id, rc_bond_xml_id);
         }
         w.out.push_str("</fragment>\n");
     }
@@ -1425,6 +1618,7 @@ pub(crate) fn effective_stereo(bond: &SceneBond) -> BondStereo {
 /// A bond as seen from one of its atoms.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OuterBond {
+    pub bond_id: BondId,
     pub order: BondOrder,
     /// Id of the bond object in the exported file.
     pub object_id: u32,
@@ -1438,6 +1632,7 @@ pub(crate) fn outer_bonds_by_atom(
     let mut map: BTreeMap<AtomId, Vec<OuterBond>> = BTreeMap::new();
     for (bond, object_id) in bonds.iter().zip(first_id..) {
         let outer = OuterBond {
+            bond_id: bond.id,
             order: bond.order,
             object_id,
         };
@@ -1592,6 +1787,11 @@ struct Ctab {
 impl Ctab {
     fn build(scene: &SceneGraph) -> Result<Self, ExportError> {
         check_exportable(scene)?;
+        if !scene.ring_crossing_bonds.is_empty() {
+            return Err(ExportError::UnsupportedFeature(
+                "ring-crossing (variable attachment) bonds in CTfile",
+            ));
+        }
         let superatoms = superatoms_by_atom(scene);
         let export_bonds = effective_scene_bonds(scene);
         let plain_bonds: Vec<SceneBond> = export_bonds.iter().map(|eb| eb.bond.clone()).collect();
@@ -2136,6 +2336,60 @@ pub fn export_sdf(records: &[SdfRecord<'_>]) -> Result<String, ExportError> {
         out.push_str("$$$$\n");
     }
     Ok(out)
+}
+
+/// Exports `(scene, name, properties_map)` records (preserving all `BTreeMap<String, String>`
+/// SAR / assay `> <TAG>` fields) as a multi-record SDF.
+pub fn export_sdf_with_properties<'a>(
+    records: &[(&'a SceneGraph, &'a str, &'a BTreeMap<String, String>)],
+) -> Result<String, ExportError> {
+    if records.is_empty() {
+        return Err(ExportError::NoRecords);
+    }
+    let vec_props: Vec<Vec<(String, String)>> = records
+        .iter()
+        .map(|(_, _, map)| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .collect();
+    let borrowed: Vec<SdfRecord<'_>> = records
+        .iter()
+        .zip(&vec_props)
+        .map(|(&(scene, name, _), props)| (scene, name, props.as_slice()))
+        .collect();
+    export_sdf(&borrowed)
+}
+
+/// Exports all compounds in `study` (ordered by `study.manifest.compound_order`, followed by any
+/// remaining compounds) as a multi-record SAR `.sdf`, emitting every compound's
+/// `compound.meta.properties` (`IC50`, `Batch_ID`, `ELN_ID`, `Purity`, etc.) as `> <TAG>` data blocks.
+pub fn export_study_sdf(study: &Study) -> Result<String, ExportError> {
+    if study.compounds.is_empty() {
+        return Err(ExportError::NoRecords);
+    }
+    let mut visited = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(study.compounds.len());
+    for cid in &study.manifest.compound_order {
+        if visited.insert(cid.as_str())
+            && let Some(cmpd) = study.compounds.get(cid)
+        {
+            let title = cmpd
+                .meta
+                .name
+                .as_deref()
+                .unwrap_or(cmpd.meta.display_label.as_str());
+            ordered.push((&cmpd.structure, title, &cmpd.meta.properties));
+        }
+    }
+    for (cid, cmpd) in &study.compounds {
+        if visited.insert(cid.as_str()) {
+            let title = cmpd
+                .meta
+                .name
+                .as_deref()
+                .unwrap_or(cmpd.meta.display_label.as_str());
+            ordered.push((&cmpd.structure, title, &cmpd.meta.properties));
+        }
+    }
+    export_sdf_with_properties(&ordered)
 }
 
 fn write_sdf_property(out: &mut String, key: &str, value: &str) -> Result<(), ExportError> {

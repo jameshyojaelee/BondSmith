@@ -57,8 +57,10 @@ fn strict_offline_blocks_cloud_apis_clis_and_remote_ollama() {
         ProviderKind::CodexCli,
         ProviderKind::GeminiCli,
     ] {
-        let mut settings = AiSettings::default();
-        settings.active_provider = kind;
+        let settings = AiSettings {
+            active_provider: kind,
+            ..Default::default()
+        };
         let mut ctx = ToolContext::new().with_privacy_tier(PrivacyTier::StrictOffline);
         let err = client
             .chat(&settings, &msgs, &mut ctx)
