@@ -2929,10 +2929,15 @@ mod tests {
         let ok = validate_path_syntax("/tmp/bondsmith/test.svg").expect("clean path");
         assert_eq!(ok, PathBuf::from("/tmp/bondsmith/test.svg"));
 
-        assert!(validate_output_file_path("/tmp/out.exe", &["svg", "pdf"], "svg").is_err());
-        let defaulted = validate_output_file_path("/tmp/figure_2d", &["svg", "pdf"], "svg")
-            .expect("default ext");
-        assert_eq!(defaulted, PathBuf::from("/tmp/figure_2d.svg"));
+        let bad_ext = std::env::temp_dir().join("out.exe");
+        assert!(
+            validate_output_file_path(&bad_ext.to_string_lossy(), &["svg", "pdf"], "svg").is_err()
+        );
+        let fig_base = std::env::temp_dir().join("figure_2d");
+        let defaulted =
+            validate_output_file_path(&fig_base.to_string_lossy(), &["svg", "pdf"], "svg")
+                .expect("default ext");
+        assert_eq!(defaulted, fig_base.with_extension("svg"));
     }
 
     #[test]
