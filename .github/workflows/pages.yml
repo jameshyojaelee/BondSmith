@@ -13,9 +13,10 @@ on:
       - 'apps/desktop/index.html'
       - 'apps/desktop/tsconfig.json'
       - 'apps/desktop/vite.config.ts'
-      # bondsmith-wasm compiles these two source trees by path.
+      # bondsmith-wasm compiles these workspace crates.
       - 'apps/desktop/src-tauri/src/**'
       - 'crates/tauri-plugin-bondsmith/src/**'
+      - 'crates/bondsmith-engine/**'
       - 'crates/bondsmith-wasm/**'
       - 'crates/bondsmith-memfs/**'
       - 'crates/chem-*/**'

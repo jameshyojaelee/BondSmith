@@ -510,43 +510,28 @@ test("every command the client sends exists in the engine or belongs to the nati
   // Reached only when no Open Science Infra host is present, or replaced for the browser.
   const replaced = ["clipboard_copy", "document_open", "document_save", "export_structure_with_options", "spectra_pick_bruker_folder"];
   // Exact set of desktop-only commands invoked via `desktopOnlyInvoke(...)` in `client.ts`
-  // (CASE referee, 2D NMR, mzML, ETKDG RDKit, autosave, desktop dialogs, desktop-only editors, and
+  // (CASE referee, ETKDG RDKit, autosave, desktop dialogs, desktop-only editors, and
   // the v1.1 DFT-GIAO, Adductomics, 3D forward NMR, and 25-Gate CASE commands),
   // kept in sync with `DESKTOP_ONLY` in `crates/tauri-plugin-bondsmith/src/tests.rs`.
   const desktopOnly = new Set([
     "ai_rank_regioisomers_case",
     "ai_verify_structure_25_gates",
     "check_autosave_recovery",
-    "chem_check_mechanism_step",
-    "chem_compile_si_pdf",
     "chem_generate_etkdg_ensemble",
     "chem_import_nmredata",
-    "chem_measure_3d_geometry",
-    "chem_render_tlc_svg",
     "discard_autosave_recovery",
     "export_pick_save_path_dialog",
     "list_compound_spectra",
     "ms_build_covalent_adduct",
-    "ms_extract_eic",
-    "ms_load_mzml",
-    "ms_match_hrms_envelope",
     "ms_screen_mzml_adducts",
     "nmr_add_manual_peak",
-    "nmr_auto_assign_2d",
     "nmr_batch_process_folder",
-    "nmr_compute_qnmr",
     "nmr_delete_manual_peak",
     "nmr_edit_multiplet",
-    "nmr_export_2d_figure",
-    "nmr_fit_pseudo2d",
     "nmr_generate_dft_deck",
-    "nmr_load_2d_spectrum",
     "nmr_merge_multiplets",
     "nmr_parse_dft_boltzmann",
-    "nmr_pick_2d_peaks",
     "nmr_predict_3d_forward",
-    "nmr_process_2d_spectrum",
-    "nmr_render_2d_frame_nmr2",
     "nmr_save_dft_deck_file",
     "nmr_score_dp4_plus",
     "nmr_split_multiplet",
@@ -561,7 +546,7 @@ test("every command the client sends exists in the engine or belongs to the nati
   ]);
   const source = fs.readFileSync(path.join(desktopDir, "src/ipc/client.ts"), "utf8");
   const sent = new Set(
-    [...source.matchAll(/\b(?:studioInvoke|desktopOnlyInvoke)(?:<[^(]*>)?\(\s*"(\w+)"/g)].map((m) => m[1]),
+    [...source.matchAll(/\b(?:studioInvoke|pureRustInvoke|desktopOnlyInvoke)(?:<[^(]*>)?\(\s*"(\w+)"/g)].map((m) => m[1]),
   );
   const desktopOnlySent = new Set(
     [...source.matchAll(/\bdesktopOnlyInvoke(?:<[^(]*>)?\(\s*"(\w+)"/g)].map((m) => m[1]),
