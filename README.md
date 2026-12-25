@@ -69,6 +69,10 @@ SVG, PDF, and PNG figures carry an embedded copy of the drawing, so BondSmith ca
 
 All 6,589 PubChem test molecules pass the structure checks and lay out with no overlapping ink. For NMR, 45 public Bruker 1D datasets from BMRB match `nmrglue` and the TopSpin-processed spectra. A separate set of 500 difficult synthetic FIDs has one failure.
 
+<p align="center">
+  <img src="assets/verification-benchmarks.png" alt="BondSmith validation benchmarks: 6,589 PubChem structure checks, 45 BMRB Bruker 1D NMR datasets, and layout/DSP latency" width="100%" />
+</p>
+
 ## AI and automation
 
 AI is optional. The app has a chat drawer for Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio, and it includes an MCP server with 28 tools. The tools run locally and can only read and write inside the folder you set. If you connect a cloud model, it receives the results of the tools it calls.
