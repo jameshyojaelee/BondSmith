@@ -3336,7 +3336,7 @@ pub fn patch_docx_in_place(
             .map_err(|e| DocxPatchError::InvalidZip(e.to_string()))?;
         let name = file
             .enclosed_name()
-            .and_then(|p| p.to_str().map(str::to_owned))
+            .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
             .ok_or_else(|| {
                 DocxPatchError::InvalidZip(format!("unsafe or non-UTF8 ZIP entry at index {idx}"))
             })?;
@@ -3743,7 +3743,7 @@ pub fn read_docx_archive_parts(docx: &[u8]) -> Result<BTreeMap<String, Vec<u8>>,
             .map_err(|e| DocxPatchError::InvalidZip(e.to_string()))?;
         let name = f
             .enclosed_name()
-            .and_then(|p| p.to_str().map(str::to_owned))
+            .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
             .ok_or_else(|| {
                 DocxPatchError::InvalidZip(format!("unsafe or non-UTF8 ZIP entry at index {idx}"))
             })?;
