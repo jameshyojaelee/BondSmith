@@ -4854,12 +4854,12 @@ mod unix_pgid {
                 "kill"
             };
             let pgid_arg = format!("-{pid}");
-            // Always pass `--` before the negative PGID: procps 3.3.17 and 4.0.2-4.0.4
-            // misparse `-9 -<pgid>` without `--` as `kill(0, SIGKILL)` or `kill(-1, SIGKILL)`
-            // (procps issue #354). `-9 -- -<pgid>` is safe on macOS/BSD, util-linux, and procps,
-            // including small container PIDs (<= 93).
+            // Use POSIX `-s KILL -- -<pgid>` with NO fallback to `-9 -<pgid>`:
+            // - Ubuntu 22.04 procps 3.3.17 rejects `-9 -- -<pgid>`, whereas `-s KILL -- -<pgid>`
+            //   succeeds cleanly on macOS/BSD, Ubuntu 22.04 procps, and util-linux.
+            // - Omitting any `-9 -<pgid>` fallback avoids procps issue #354 (`kill(0)`/`kill(-1)`).
             let _ = Command::new(kill_bin)
-                .args(["-9", "--", &pgid_arg])
+                .args(["-s", "KILL", "--", &pgid_arg])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
