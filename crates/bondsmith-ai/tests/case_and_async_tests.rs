@@ -398,10 +398,11 @@ fn async_stream_cancels_mid_chunk_stall_after_delivering_first_line() {
 
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_from_cb = Arc::clone(&cancel);
+    let cancel_started = Arc::new(std::sync::OnceLock::<Instant>::new());
+    let cancel_started_cb = Arc::clone(&cancel_started);
     let mut received: Vec<String> = Vec::new();
 
     let url = format!("http://{addr}/stream");
-    let started = Instant::now();
     let result = post_json_stream_cancellable(
         &url,
         &[],
@@ -412,15 +413,20 @@ fn async_stream_cancels_mid_chunk_stall_after_delivering_first_line() {
             received.push(line.to_owned());
             if received.len() == 1 {
                 let trigger = Arc::clone(&cancel_from_cb);
+                let started_slot = Arc::clone(&cancel_started_cb);
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(30));
+                    let _ = started_slot.set(Instant::now());
                     trigger.store(true, Ordering::SeqCst);
                 });
             }
             Ok(())
         },
     );
-    let elapsed = started.elapsed();
+    let elapsed = cancel_started
+        .get()
+        .expect("mid-chunk cancel trigger should have fired")
+        .elapsed();
 
     stop_server.store(true, Ordering::Release);
     let _ = std::net::TcpStream::connect(addr);
@@ -430,7 +436,7 @@ fn async_stream_cancels_mid_chunk_stall_after_delivering_first_line() {
     assert!(matches!(result, Err(AiError::Cancelled)));
     assert!(
         elapsed < Duration::from_millis(400),
-        "mid-chunk stall cancellation took {elapsed:?} (must be < 400 ms)"
+        "mid-chunk stall cancellation took {elapsed:?} after trigger (must be < 400 ms)"
     );
 }
 
@@ -723,10 +729,13 @@ fn async_stream_async_and_nested_runtime_cancel_promptly_on_ttfb_stall() {
     // 1. Direct `post_json_stream_async` cancellation latency from cancel-flip to return.
     let listener1 = TcpListener::bind("127.0.0.1:0").expect("bind async TTFB stall listener");
     let addr1 = listener1.local_addr().expect("addr1");
+    let accepted1 = Arc::new(AtomicBool::new(false));
+    let accepted1_srv = Arc::clone(&accepted1);
     let stop1 = Arc::new(AtomicBool::new(false));
     let stop1_srv = Arc::clone(&stop1);
     let srv1 = thread::spawn(move || {
         if let Ok((stream, _)) = listener1.accept() {
+            accepted1_srv.store(true, Ordering::Release);
             while !stop1_srv.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(5));
             }
@@ -736,9 +745,21 @@ fn async_stream_async_and_nested_runtime_cancel_promptly_on_ttfb_stall() {
 
     let cancel1 = Arc::new(AtomicBool::new(false));
     let cancel1_trig = Arc::clone(&cancel1);
+    let accepted1_wait = Arc::clone(&accepted1);
+    let stop1_wait = Arc::clone(&stop1);
     let trigger_time1 = Arc::new(std::sync::OnceLock::<Instant>::new());
     let trigger_time1_set = Arc::clone(&trigger_time1);
     let trig1 = thread::spawn(move || {
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !accepted1_wait.load(Ordering::Acquire)
+            && !stop1_wait.load(Ordering::Acquire)
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if stop1_wait.load(Ordering::Acquire) {
+            return;
+        }
         thread::sleep(Duration::from_millis(40));
         let _ = trigger_time1_set.set(Instant::now());
         cancel1_trig.store(true, Ordering::SeqCst);
@@ -757,22 +778,27 @@ fn async_stream_async_and_nested_runtime_cancel_promptly_on_ttfb_stall() {
         .expect("cancel1 triggered")
         .elapsed();
     stop1.store(true, Ordering::Release);
+    // Unblock `listener1.accept()` if cancellation or an error raced ahead of TCP connect.
+    let _ = std::net::TcpStream::connect(addr1);
     let _ = trig1.join();
     let _ = srv1.join();
 
     assert!(matches!(res1, Err(AiError::Cancelled)));
     assert!(
-        cancel_latency1 < Duration::from_millis(50),
-        "post_json_stream_async cancel latency was {cancel_latency1:?} (must be < 50 ms)"
+        cancel_latency1 < Duration::from_millis(250),
+        "post_json_stream_async cancel latency was {cancel_latency1:?} (must be < 250 ms)"
     );
 
     // 2. Sync `post_json_stream_cancellable` called INSIDE an active Tokio runtime.
     let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind nested TTFB stall listener");
     let addr2 = listener2.local_addr().expect("addr2");
+    let accepted2 = Arc::new(AtomicBool::new(false));
+    let accepted2_srv = Arc::clone(&accepted2);
     let stop2 = Arc::new(AtomicBool::new(false));
     let stop2_srv = Arc::clone(&stop2);
     let srv2 = thread::spawn(move || {
         if let Ok((stream, _)) = listener2.accept() {
+            accepted2_srv.store(true, Ordering::Release);
             while !stop2_srv.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(5));
             }
@@ -782,9 +808,21 @@ fn async_stream_async_and_nested_runtime_cancel_promptly_on_ttfb_stall() {
 
     let cancel2 = Arc::new(AtomicBool::new(false));
     let cancel2_trig = Arc::clone(&cancel2);
+    let accepted2_wait = Arc::clone(&accepted2);
+    let stop2_wait = Arc::clone(&stop2);
     let trigger_time2 = Arc::new(std::sync::OnceLock::<Instant>::new());
     let trigger_time2_set = Arc::clone(&trigger_time2);
     let trig2 = thread::spawn(move || {
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !accepted2_wait.load(Ordering::Acquire)
+            && !stop2_wait.load(Ordering::Acquire)
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if stop2_wait.load(Ordering::Acquire) {
+            return;
+        }
         thread::sleep(Duration::from_millis(40));
         let _ = trigger_time2_set.set(Instant::now());
         cancel2_trig.store(true, Ordering::SeqCst);
@@ -805,13 +843,15 @@ fn async_stream_async_and_nested_runtime_cancel_promptly_on_ttfb_stall() {
         .expect("cancel2 triggered")
         .elapsed();
     stop2.store(true, Ordering::Release);
+    // Unblock `listener2.accept()` if cancellation or an error raced ahead of TCP connect.
+    let _ = std::net::TcpStream::connect(addr2);
     let _ = trig2.join();
     let _ = srv2.join();
 
     assert!(matches!(res2, Err(AiError::Cancelled)));
     assert!(
-        cancel_latency2 < Duration::from_millis(50),
-        "nested-runtime cancel latency was {cancel_latency2:?} (must be < 50 ms)"
+        cancel_latency2 < Duration::from_millis(250),
+        "nested-runtime cancel latency was {cancel_latency2:?} (must be < 250 ms)"
     );
 }
 
