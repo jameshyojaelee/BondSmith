@@ -806,9 +806,8 @@ struct BoundedFile {
 
 impl BoundedFile {
     fn open(path: &Path) -> Result<Self, SpectraIoError> {
-        let io_error = |source| SpectraIoError::Io { path: path.to_path_buf(), source };
-        let file = fs::File::open(path).map_err(io_error)?;
-        let len = file.metadata().map_err(io_error)?.len();
+        let (file, meta) = crate::bruker::open_regular_file_nofollow(path)?;
+        let len = meta.len();
         if len > MAX_BRUKER_2D_BYTES as u64 {
             return Err(SpectraIoError::TooLarge {
                 path: path.to_path_buf(),

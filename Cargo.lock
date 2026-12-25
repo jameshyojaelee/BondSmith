@@ -110,6 +110,7 @@ dependencies = [
  "chem-model",
  "chem-rdkit-bridge",
  "chem-render",
+ "libc",
  "nmr-dsp",
  "reqwest",
  "serde",
@@ -233,6 +234,7 @@ name = "chem-model"
 version = "1.1.0"
 dependencies = [
  "bondsmith-memfs",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -2069,6 +2071,7 @@ dependencies = [
  "base64 0.22.1",
  "bondsmith-memfs",
  "flate2",
+ "libc",
  "num-complex",
  "serde",
  "serde_json",

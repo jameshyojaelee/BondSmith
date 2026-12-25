@@ -7,16 +7,14 @@
 //! directly.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use num_complex::Complex64;
 use serde::Serialize;
 
 use crate::bruker::{
-    AcquisitionParams, Bruker1D, ByteOrder, RawDigests, SampleType, find_file_case_insensitive,
-    read_file_bounded, sha256_hex,
+    AcquisitionParams, Bruker1D, ByteOrder, RawDigests, SampleType,
+    find_entry_for_open_case_insensitive, read_file_bounded, reject_dir_symlink, sha256_hex,
 };
 use crate::error::SpectraIoError;
 
@@ -515,7 +513,8 @@ impl Varian1D {
     /// unsupported data types, odd `np`, or truncated/corrupted `fid` binary files.
     pub fn read(dir: impl AsRef<Path>) -> Result<Self, SpectraIoError> {
         let dir = dir.as_ref().to_path_buf();
-        let procpar_path = find_file_case_insensitive(&dir, "procpar")
+        reject_dir_symlink(&dir)?;
+        let procpar_path = find_entry_for_open_case_insensitive(&dir, "procpar")
             .unwrap_or_else(|| dir.join("procpar"));
         let procpar_bytes = read_file_bounded(&procpar_path, MAX_PROCPAR_BYTES)?;
         let procpar_sha256 = sha256_hex(&procpar_bytes);
@@ -523,7 +522,7 @@ impl Varian1D {
         let params = parse_procpar(&procpar_text)?;
 
         let fid_path =
-            find_file_case_insensitive(&dir, "fid").unwrap_or_else(|| dir.join("fid"));
+            find_entry_for_open_case_insensitive(&dir, "fid").unwrap_or_else(|| dir.join("fid"));
         let fid_bytes = read_file_bounded(&fid_path, MAX_VARIAN_FID_BYTES)?;
         let sha256 = sha256_hex(&fid_bytes);
 
@@ -707,44 +706,33 @@ impl Varian1D {
     /// convert from Varian's high-ppm-at-negative-frequency sign convention into Bruker's
     /// orientation (matching [`crate::varian2d::Varian2D::bruker_sign_data`]).
     ///
+    /// Convert this Varian 1D dataset into an in-memory [`Bruker1D`] directly (zero `/tmp`
+    /// filesystem writes) with sanitized JCAMP metadata fields.
+    ///
     /// # Errors
-    /// Returns [`SpectraIoError`] if temporary bridge serialization fails.
+    /// Returns [`SpectraIoError`] if synthesized acquisition parameters fail validation.
     pub fn to_bruker_compat(&self) -> Result<Bruker1D, SpectraIoError> {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
+        use crate::bruker::sanitize_jcamp_string;
+        use crate::jcamp::ParamSet;
 
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let acq = self.to_acquisition_params();
+        let mut acq = self.to_acquisition_params();
+        acq.nuc1 = sanitize_jcamp_string(&acq.nuc1, 128);
+        acq.solvent = sanitize_jcamp_string(&acq.solvent, 128);
+        acq.pulprog = sanitize_jcamp_string(&acq.pulprog, 128);
 
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(id);
-        hasher.write_u32(std::process::id());
-        hasher.write_u128(nanos);
-        let rand_token = hasher.finish();
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "bondsmith_varian_compat_{}_{}_{}_{:016x}",
-            std::process::id(),
-            nanos,
-            id,
-            rand_token
-        ));
-        fs::create_dir(&tmp_dir).map_err(|source| SpectraIoError::Io {
-            path: tmp_dir.clone(),
-            source,
-        })?;
-        struct TempDirGuard(PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
+        if !acq.sw_ppm.is_finite()
+            || acq.sw_ppm <= 0.0
+            || !acq.sw_hz.is_finite()
+            || acq.sw_hz <= 0.0
+            || !acq.sfo1.is_finite()
+            || acq.sfo1 <= 0.0
+            || !acq.bf1.is_finite()
+            || acq.bf1 <= 0.0
+            || !acq.o1.is_finite()
+            || !acq.o1p.is_finite()
+        {
+            return Err(SpectraIoError::missing("procpar", "SW/SW_h/SFO1/BF1"));
         }
-        let _guard = TempDirGuard(tmp_dir.clone());
 
         let acqus_text = format!(
             "##TITLE= Varian compat acqus\n\
@@ -775,34 +763,32 @@ impl Varian1D {
             acq.solvent,
             acq.pulprog,
         );
-        let acqus_path = tmp_dir.join("acqus");
-        fs::write(&acqus_path, acqus_text.as_bytes()).map_err(|source| SpectraIoError::Io {
-            path: acqus_path,
-            source,
-        })?;
-        // Write a tiny 16-byte placeholder FID so `Bruker1D::read` initializes cleanly, then
-        // swap in the full in-memory FID without copying the FID to disk.
-        let fid_path = tmp_dir.join("fid");
-        fs::write(&fid_path, [0u8; 16]).map_err(|source| SpectraIoError::Io {
-            path: fid_path,
-            source,
-        })?;
+        let acqus_raw = ParamSet::parse(&acqus_text);
+        let _ = AcquisitionParams::from_params(&acqus_raw)?;
 
-        let mut bruker = Bruker1D::read(&tmp_dir)?;
-        bruker.dir = self.dir.clone();
-        bruker.acqus = acq;
-        bruker.fid = self.fid.clone();
+        let mut fid = self.fid.clone();
+        for z in &fid {
+            if !z.re.is_finite() || !z.im.is_finite() {
+                return Err(SpectraIoError::missing("fid", "non-finite sample"));
+            }
+        }
         if !self.is_spectrum {
             // Varian raw FIDs store high ppm at negative frequency (opposite to Bruker);
             // conjugate imaginary components to match Bruker's fftshift(ifft(fid)) orientation.
-            crate::varian2d::apply_varian_quadrature_sign(&mut bruker.fid, true);
+            crate::varian2d::apply_varian_quadrature_sign(&mut fid, true);
         }
         let combined = format!("{}{}", self.sha256, self.procpar_sha256);
-        bruker.digests = RawDigests {
+        let digests = RawDigests {
             fid_sha256: self.sha256.clone(),
             acqus_sha256: self.procpar_sha256.clone(),
             fid_acqus_sha256: sha256_hex(combined.as_bytes()),
         };
-        Ok(bruker)
+        Ok(Bruker1D::from_in_memory(
+            self.dir.clone(),
+            acq,
+            acqus_raw,
+            fid,
+            digests,
+        ))
     }
 }

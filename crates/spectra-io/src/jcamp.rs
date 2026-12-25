@@ -28,6 +28,12 @@ pub const MAX_JCAMP_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of spectral points accepted in a single 1D JCAMP-DX spectrum (`2,097,152`).
 pub const MAX_SPECTRUM_POINTS: usize = 2_097_152;
 
+/// Maximum number of LDR parameter entries parsed into a [`ParamSet`].
+const MAX_PARAM_COUNT: usize = 16_384;
+
+/// Maximum number of tokens retained inside a single [`ParamValue::Array`].
+const MAX_PARAM_ARRAY_ITEMS: usize = 262_144;
+
 /// One parameter value, kept as text so no precision is lost before typed access.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum ParamValue {
@@ -57,6 +63,9 @@ fn strip_brackets(s: &str) -> String {
 fn tokenize(text: &str, out: &mut Vec<String>) {
     let mut chars = text.chars().peekable();
     while let Some(&c) = chars.peek() {
+        if out.len() >= MAX_PARAM_ARRAY_ITEMS {
+            break;
+        }
         if c.is_whitespace() {
             chars.next();
         } else if c == '<' {
@@ -66,7 +75,9 @@ fn tokenize(text: &str, out: &mut Vec<String>) {
                 if ch == '>' {
                     break;
                 }
-                s.push(ch);
+                if ch != '\0' {
+                    s.push(ch);
+                }
             }
             out.push(s);
         } else {
@@ -75,7 +86,9 @@ fn tokenize(text: &str, out: &mut Vec<String>) {
                 if ch.is_whitespace() {
                     break;
                 }
-                s.push(ch);
+                if ch != '\0' {
+                    s.push(ch);
+                }
                 chars.next();
             }
             out.push(s);
@@ -97,29 +110,45 @@ impl ParamSet {
         for raw_line in text.lines() {
             let line = raw_line.trim_end_matches('\r');
             if let Some(rest) = line.strip_prefix("##") {
-                if let Some((k, v)) = current.take() {
+                if let Some((k, v)) = current.take()
+                    && (params.len() < MAX_PARAM_COUNT || params.contains_key(&k))
+                {
                     params.insert(k, v);
                 }
                 let Some(eq) = rest.find('=') else { continue };
-                let key = rest[..eq].trim().trim_start_matches('$').to_string();
-                if key == "END" {
+                let key = rest[..eq]
+                    .trim()
+                    .trim_start_matches('$')
+                    .chars()
+                    .filter(|&c| c != '\0')
+                    .take(256)
+                    .collect::<String>();
+                if key.is_empty() || key == "END" {
                     continue;
                 }
                 let value = rest[eq + 1..].trim();
                 if is_array_decl(value) {
                     current = Some((key, ParamValue::Array(Vec::new())));
                 } else {
-                    current = Some((key, ParamValue::Scalar(strip_brackets(value))));
+                    let cleaned = strip_brackets(value)
+                        .chars()
+                        .filter(|&c| c != '\0')
+                        .collect::<String>();
+                    current = Some((key, ParamValue::Scalar(cleaned)));
                 }
             } else if line.starts_with("$$") {
-                if let Some((k, v)) = current.take() {
+                if let Some((k, v)) = current.take()
+                    && (params.len() < MAX_PARAM_COUNT || params.contains_key(&k))
+                {
                     params.insert(k, v);
                 }
             } else if let Some((_, ParamValue::Array(items))) = current.as_mut() {
                 tokenize(line, items);
             }
         }
-        if let Some((k, v)) = current.take() {
+        if let Some((k, v)) = current.take()
+            && (params.len() < MAX_PARAM_COUNT || params.contains_key(&k))
+        {
             params.insert(k, v);
         }
         Self { params }
@@ -964,6 +993,11 @@ fn build_uniform_axis(
         return Err(jcamp_err("non-finite LASTX"));
     }
     let step = (end - start) / ((n - 1) as f64);
+    if !step.is_finite() || step == 0.0 {
+        return Err(jcamp_err(
+            "degenerate zero-span X axis (FIRSTX equals LASTX for multi-point spectrum)",
+        ));
+    }
     let mut axis = Vec::with_capacity(n);
     for i in 0..n {
         let v = start + (i as f64) * step;
@@ -1342,16 +1376,27 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                     blk.delta_x = Some(parse_finite_f64(val_raw, "DELTAX")?);
                 }
                 "XFACTOR" => {
-                    blk.x_factor = parse_finite_f64(val_raw, "XFACTOR")?;
+                    let xf = parse_finite_f64(val_raw, "XFACTOR")?;
+                    if xf == 0.0 {
+                        return Err(jcamp_err("XFACTOR must be non-zero"));
+                    }
+                    blk.x_factor = xf;
                 }
                 "YFACTOR" => {
-                    blk.y_factor = parse_finite_f64(val_raw, "YFACTOR")?;
+                    let yf = parse_finite_f64(val_raw, "YFACTOR")?;
+                    if yf == 0.0 {
+                        return Err(jcamp_err("YFACTOR must be non-zero"));
+                    }
+                    blk.y_factor = yf;
                 }
                 "NPOINTS" => {
                     let n = val_raw
                         .trim()
                         .parse::<usize>()
                         .map_err(|_| jcamp_err(format!("invalid NPOINTS: {val_raw:?}")))?;
+                    if n == 0 {
+                        return Err(jcamp_err("NPOINTS must be >= 1"));
+                    }
                     if n > MAX_SPECTRUM_POINTS {
                         return Err(jcamp_err(format!(
                             "NPOINTS {n} exceeds maximum allowed points ({MAX_SPECTRUM_POINTS})"

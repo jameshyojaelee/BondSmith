@@ -391,9 +391,21 @@ fn pipeline_all_zero_and_nan_fids_never_panic_or_shift_axis() {
     fid[10] = Complex64::new(f64::NAN, f64::INFINITY);
     let dir = scratch_dir("nan");
     write_exp(&dir, n * 2, "8000.0", "400.13", &fid, "");
-    let exp = Bruker1D::read(&dir).expect("read");
-    assert_processed_sane("nan-fid", &exp, &DspRecipe1D::default());
+    // P1-BS-1: On-disk NaN/Inf FID is rejected cleanly by `Bruker1D::read`
+    assert!(
+        Bruker1D::read(&dir).is_err(),
+        "Bruker1D::read must reject non-finite F64 FID samples"
+    );
     let _ = std::fs::remove_dir_all(&dir);
+
+    // And an in-memory mutated `Bruker1D` carrying NaN/Inf FID samples is rejected cleanly by `Pipeline1D::process_bruker`
+    let mut mem_nan_exp = exp;
+    mem_nan_exp.fid = fid;
+    assert!(
+        pipe.process_bruker(&mem_nan_exp, &DspRecipe1D::default())
+            .is_err(),
+        "Pipeline1D::process_bruker must reject non-finite FID samples"
+    );
 }
 
 /// Non-finite or non-positive `SW_h`/`BF1` values (`NaN`/`inf`/negative) in a corrupted

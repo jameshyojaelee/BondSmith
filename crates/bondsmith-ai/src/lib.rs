@@ -24,7 +24,7 @@ pub use config::{
 pub use error::AiError;
 pub use mcp_configs::{
     McpClientKind, McpClientSnippet, generate_all_client_snippets,
-    merge_mcp_server_into_json_file,
+    merge_mcp_server_into_json_file, merge_mcp_server_into_json_file_returning_backup,
 };
 pub use mcp_server::{MAX_MCP_LINE_BYTES, McpServer, SUPPORTED_PROTOCOL_VERSIONS};
 pub use nmr_assist::{

@@ -162,6 +162,9 @@ pub struct ProcessedNmrSummary {
     /// DSS/TMS reference and solvent/HOD residual peaks excluded from analyte multiplets.
     #[serde(default)]
     pub excluded_peaks: Vec<SolventPeakMatch>,
+    /// Quantitative multiplet region-overlap, valley-saddle, and local baseline-roll QC diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplet_qc: Option<nmr_dsp::MultipletQcReport>,
     /// Origin of processed data (`"bruker_disk"` or `"live_window"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -211,7 +214,7 @@ pub fn process_bruker_1d_with_pipeline(
         .iter()
         .map(|v| v.abs())
         .fold(0.0_f64, f64::max);
-    let snr = max_abs / sigma;
+    let snr = (max_abs / sigma).min(nmr_dsp::MAX_FINITE_SNR);
 
     let n = proc.real.len();
     let ppm_axis: Vec<f64> = (0..n)
@@ -229,6 +232,24 @@ pub fn process_bruker_1d_with_pipeline(
         is_dept,
         max_peaks.clamp(5, 200),
     );
+    let dsp_mult_cfg =
+        nmr_dsp::MultipletConfig::for_experiment(&exp.acqus.nuc1, &exp.acqus.pulprog);
+    let dsp_mults = nmr_dsp::analyze_multiplets(
+        &proc.real,
+        proc.offset_ppm,
+        proc.sw_hz,
+        proc.sf_mhz,
+        &exp.acqus.solvent,
+        &dsp_mult_cfg,
+    );
+    let multiplet_qc = Some(nmr_dsp::audit_multiplet_qc(
+        &proc.real,
+        proc.offset_ppm,
+        proc.sw_hz,
+        proc.sf_mhz,
+        &dsp_mults,
+        is_dept,
+    ));
 
     let auto_phase_method = match proc.auto_phase.map(|a| a.method) {
         Some(AutoPhaseMethod::WingSymmetry) => "wing_symmetry",
@@ -267,6 +288,7 @@ pub fn process_bruker_1d_with_pipeline(
         peaks,
         multiplets,
         excluded_peaks,
+        multiplet_qc,
         source: Some("bruker_disk".to_owned()),
     })
 }
@@ -299,7 +321,7 @@ pub fn process_live_nmr_snapshot(
         .iter()
         .map(|v| v.abs())
         .fold(0.0_f64, f64::max);
-    let snr = max_abs / sigma;
+    let snr = (max_abs / sigma).min(nmr_dsp::MAX_FINITE_SNR);
 
     let ppm_min = ppm_axis
         .iter()
@@ -322,6 +344,35 @@ pub fn process_live_nmr_snapshot(
         snap.is_dept_or_phase_edited,
         max_peaks.clamp(5, 200),
     );
+    let sw_hz = sw_ppm * snap.spectrometer_mhz;
+    let offset_ppm_first = ppm_axis.first().copied().unwrap_or(ppm_max);
+    let multiplet_qc = if sw_hz.is_finite() && sw_hz > 0.0 {
+        let mut dsp_mult_cfg = nmr_dsp::MultipletConfig::for_experiment(
+            &snap.nucleus,
+            if snap.is_dept_or_phase_edited { "dept135" } else { "zg30" },
+        );
+        if snap.is_dept_or_phase_edited {
+            dsp_mult_cfg.pulprog = Some("dept135".to_owned());
+        }
+        let dsp_mults = nmr_dsp::analyze_multiplets(
+            &snap.intensity,
+            offset_ppm_first,
+            sw_hz,
+            snap.spectrometer_mhz,
+            &snap.solvent,
+            &dsp_mult_cfg,
+        );
+        Some(nmr_dsp::audit_multiplet_qc(
+            &snap.intensity,
+            offset_ppm_first,
+            sw_hz,
+            snap.spectrometer_mhz,
+            &dsp_mults,
+            snap.is_dept_or_phase_edited,
+        ))
+    } else {
+        None
+    };
 
     Ok(ProcessedNmrSummary {
         folder: snap
@@ -351,6 +402,7 @@ pub fn process_live_nmr_snapshot(
         peaks,
         multiplets,
         excluded_peaks,
+        multiplet_qc,
         source: Some("live_window".to_owned()),
     })
 }

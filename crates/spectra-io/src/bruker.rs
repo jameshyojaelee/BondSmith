@@ -119,8 +119,27 @@ pub fn decode_samples(
             width: w,
         });
     }
-    let out = bytes.chunks_exact(w).map(|c| decode_one_sample(c, ty, order)).collect();
+    let mut out = Vec::with_capacity(bytes.len() / w);
+    for c in bytes.chunks_exact(w) {
+        let v = decode_one_sample(c, ty, order);
+        if !v.is_finite() {
+            return Err(SpectraIoError::missing("pdata", "non-finite sample"));
+        }
+        out.push(v);
+    }
     Ok(out)
+}
+
+/// Sanitize an untrusted metadata string before embedding in JCAMP-DX `<...>` scalar fields
+/// or storing in typed acquisition headers (strips control bytes and `<`/`>` angle brackets,
+/// capping length to `max_len` characters).
+pub(crate) fn sanitize_jcamp_string(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != '<' && c != '>')
+        .take(max_len)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Typed acquisition parameters from `acqus`.
@@ -227,13 +246,17 @@ impl AcquisitionParams {
             o1p,
             dspfvs: p.get_i64("DSPFVS").unwrap_or(0),
             decim: p.get_i64("DECIM").unwrap_or(0),
-            grpdly: p.get_f64("GRPDLY").filter(|v| v.is_finite()),
+            grpdly: p
+                .get_f64("GRPDLY")
+                .filter(|&v| v.is_finite() && (0.0..=(MAX_BRUKER_SPECTRUM_POINTS as f64)).contains(&v)),
             digmod: p.get_i64("DIGMOD").unwrap_or(0),
             aq_mod: p.get_i64("AQ_mod").unwrap_or(0),
-            nuc1: p.get_str("NUC1").unwrap_or("").to_string(),
-            solvent: p.get_str("SOLVENT").unwrap_or("").to_string(),
-            pulprog: p.get_str("PULPROG").unwrap_or("").to_string(),
-            te_kelvin: p.get_f64("TE").filter(|v| v.is_finite()),
+            nuc1: sanitize_jcamp_string(p.get_str("NUC1").unwrap_or(""), 128),
+            solvent: sanitize_jcamp_string(p.get_str("SOLVENT").unwrap_or(""), 128),
+            pulprog: sanitize_jcamp_string(p.get_str("PULPROG").unwrap_or(""), 128),
+            te_kelvin: p
+                .get_f64("TE")
+                .filter(|&v| v.is_finite() && v > 0.0 && v <= 10_000.0),
         })
     }
 
@@ -372,7 +395,7 @@ impl ProcessingParams {
         let si = p
             .get_i64("SI")
             .and_then(|v| usize::try_from(v).ok())
-            .filter(|&v| v <= MAX_BRUKER_SPECTRUM_POINTS)
+            .filter(|&v| (1..=MAX_BRUKER_SPECTRUM_POINTS).contains(&v))
             .ok_or_else(|| SpectraIoError::missing("procs", "SI"))?;
         Ok(Self {
             si,
@@ -572,15 +595,131 @@ impl PartialEq for Bruker1D {
     }
 }
 
+/// Open a regular file without following symlinks or blocking on FIFOs (`O_NOFOLLOW | O_NONBLOCK`
+/// on Unix), verifying `metadata().is_file()` on the opened descriptor to eliminate TOCTOU.
+pub(crate) fn open_regular_file_nofollow(
+    path: &Path,
+) -> Result<(fs::File, fs::Metadata), SpectraIoError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let sym = fs::symlink_metadata(path)
+            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+        if sym.file_type().is_symlink() {
+            return Err(SpectraIoError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to follow symbolic link",
+                ),
+            });
+        }
+        if !sym.is_file() {
+            return Err(SpectraIoError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to open non-regular file (FIFO/device/directory)",
+                ),
+            });
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+        let meta = file
+            .metadata()
+            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+        if !meta.is_file() {
+            return Err(SpectraIoError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "opened descriptor is not a regular file",
+                ),
+            });
+        }
+        Ok((file, meta))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = fs::File::open(path)
+            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+        let meta = file
+            .metadata()
+            .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
+        if !meta.is_file() {
+            return Err(SpectraIoError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "opened descriptor is not a regular file",
+                ),
+            });
+        }
+        Ok((file, meta))
+    }
+}
+
+pub(crate) fn reject_dir_symlink(dir: &Path) -> Result<(), SpectraIoError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(sym) = fs::symlink_metadata(dir)
+            && sym.file_type().is_symlink()
+        {
+            return Err(SpectraIoError::Io {
+                path: dir.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to read symlinked experiment directory",
+                ),
+            });
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Like [`find_file_case_insensitive`], but on native OS targets also returns matching symlinks or
+/// FIFOs so [`open_regular_file_nofollow`] fails closed instead of silently skipping them.
+pub(crate) fn find_entry_for_open_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let direct = dir.join(name);
+        if let Ok(sym) = fs::symlink_metadata(&direct)
+            && !sym.is_dir()
+        {
+            return Some(direct);
+        }
+        let entries = fs::read_dir(dir).ok()?;
+        let mut matches: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+            .map(|e| e.path())
+            .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
+            .collect();
+        matches.sort();
+        matches.into_iter().next()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        find_file_case_insensitive(dir, name)
+    }
+}
+
 pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SpectraIoError> {
     use std::io::Read;
 
-    let file = fs::File::open(path)
-        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
-    let meta_len = file
-        .metadata()
-        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?
-        .len();
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    let meta_len = meta.len();
     if meta_len > max_bytes as u64 {
         return Err(SpectraIoError::TooLarge {
             path: path.to_path_buf(),
@@ -747,8 +886,11 @@ fn scale_samples_checked(
     let max_mag = f64::from(f32::MAX);
     let mut out = Vec::with_capacity(unscaled.len());
     for &v in unscaled {
+        if !v.is_finite() {
+            return Err(SpectraIoError::missing(file, key));
+        }
         let s = v * scale;
-        if v.is_finite() && (!s.is_finite() || s.abs() > max_mag) {
+        if !s.is_finite() || s.abs() > max_mag {
             return Err(SpectraIoError::missing(file, key));
         }
         out.push(s);
@@ -765,12 +907,8 @@ fn read_decode_hash_fid(
 ) -> Result<(Vec<Complex64>, Sha256), SpectraIoError> {
     use std::io::Read;
 
-    let file = fs::File::open(path)
-        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?;
-    let meta_len = file
-        .metadata()
-        .map_err(|source| SpectraIoError::Io { path: path.to_path_buf(), source })?
-        .len();
+    let (file, meta) = open_regular_file_nofollow(path)?;
+    let meta_len = meta.len();
     if meta_len > MAX_BRUKER_FID_BYTES as u64 {
         return Err(SpectraIoError::TooLarge {
             path: path.to_path_buf(),
@@ -821,6 +959,9 @@ fn read_decode_hash_fid(
             carry[carry_len..pair_w].copy_from_slice(&chunk[..need]);
             let re = decode_one_sample(&carry[..w], ty, order);
             let im = decode_one_sample(&carry[w..pair_w], ty, order);
+            if !re.is_finite() || !im.is_finite() {
+                return Err(SpectraIoError::missing("fid", "non-finite sample"));
+            }
             fid.push(Complex64::new(re, im));
             carry_len = 0;
             offset = need;
@@ -832,6 +973,9 @@ fn read_decode_hash_fid(
         for c in pairs_iter {
             let re = decode_one_sample(&c[..w], ty, order);
             let im = decode_one_sample(&c[w..pair_w], ty, order);
+            if !re.is_finite() || !im.is_finite() {
+                return Err(SpectraIoError::missing("fid", "non-finite sample"));
+            }
             fid.push(Complex64::new(re, im));
         }
         if !tail.is_empty() {
@@ -855,6 +999,29 @@ fn read_decode_hash_fid(
 }
 
 impl Bruker1D {
+    /// Construct an in-memory [`Bruker1D`] directly without temporary disk I/O (used by
+    /// `Varian1D::to_bruker_compat` and synthetic tests).
+    #[must_use]
+    pub fn from_in_memory(
+        dir: PathBuf,
+        acqus: AcquisitionParams,
+        acqus_raw: ParamSet,
+        fid: Vec<Complex64>,
+        digests: RawDigests,
+    ) -> Self {
+        Self {
+            dir,
+            acqus,
+            acqus_raw,
+            fid,
+            processed: None,
+            digests,
+            lazy_pdata_dir: None,
+            procs_meta: None,
+            procs_sha256: None,
+        }
+    }
+
     /// Read a Bruker 1D experiment folder using processing number `1` (eagerly decoding `pdata`
     /// when present for full backwards compatibility).
     ///
@@ -902,7 +1069,8 @@ impl Bruker1D {
         opts: BrukerReadOptions,
     ) -> Result<Self, SpectraIoError> {
         let dir = dir.as_ref().to_path_buf();
-        let acqus_path = find_file_case_insensitive(&dir, "acqus")
+        reject_dir_symlink(&dir)?;
+        let acqus_path = find_entry_for_open_case_insensitive(&dir, "acqus")
             .unwrap_or_else(|| dir.join("acqus"));
         let (acqus_text, acqus_bytes) = read_text(&acqus_path)?;
         let acqus_raw = ParamSet::parse(&acqus_text);
@@ -911,7 +1079,7 @@ impl Bruker1D {
         let pdata_dir = resolve_pdata_dir(&dir, Some(opts.procno)).map(|(_, p)| p);
 
         let (fid, fid_hasher, processed, lazy_pdata_dir, procs_meta, procs_sha256) =
-            if let Some(fid_path) = find_file_case_insensitive(&dir, "fid") {
+            if let Some(fid_path) = find_entry_for_open_case_insensitive(&dir, "fid") {
                 let (fid, fid_hasher) =
                     read_decode_hash_fid(&fid_path, acqus.dtypa, acqus.bytorda)?;
                 if opts.load_pdata || fid.is_empty() || acqus.td_complex() == 0 {
@@ -985,14 +1153,15 @@ impl Bruker1D {
     }
 
     fn read_pdata_with_hash(pdir: &Path) -> Result<(ProcessedSpectrum, String), SpectraIoError> {
-        let procs_path = find_file_case_insensitive(pdir, "procs")
+        reject_dir_symlink(pdir)?;
+        let procs_path = find_entry_for_open_case_insensitive(pdir, "procs")
             .unwrap_or_else(|| pdir.join("procs"));
         let (text, procs_bytes) = read_text(&procs_path)?;
         let procs_sha = sha256_hex(&procs_bytes);
         let procs_raw = ParamSet::parse(&text);
         let procs = ProcessingParams::from_params(&procs_raw)?;
         let scale = pow2(procs.nc_proc);
-        let r_path = find_file_case_insensitive(pdir, "1r")
+        let r_path = find_entry_for_open_case_insensitive(pdir, "1r")
             .unwrap_or_else(|| pdir.join("1r"));
         let r_bytes = read_file_bounded(&r_path, MAX_BRUKER_FID_BYTES)?;
         let mut real_unscaled = decode_samples(&r_bytes, procs.dtypp, procs.bytordp, "1r")?;
@@ -1000,7 +1169,7 @@ impl Bruker1D {
             real_unscaled.truncate(procs.si);
         }
         let real = scale_samples_checked(&real_unscaled, scale, "procs", "NC_proc")?;
-        let imag = if let Some(i_path) = find_file_case_insensitive(pdir, "1i") {
+        let imag = if let Some(i_path) = find_entry_for_open_case_insensitive(pdir, "1i") {
             let i_bytes = read_file_bounded(&i_path, MAX_BRUKER_FID_BYTES)?;
             let mut raw = decode_samples(&i_bytes, procs.dtypp, procs.bytordp, "1i")?;
             if procs.si > 0 && raw.len() > procs.si {

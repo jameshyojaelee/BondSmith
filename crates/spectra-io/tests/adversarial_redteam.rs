@@ -61,16 +61,25 @@ fn empty_truncated_and_odd_fids() {
 
 #[test]
 fn float_and_unsupported_sample_types() {
-    let mut f32_bytes = Vec::new();
-    for v in [1.5f32, -2.25, f32::NAN, f32::INFINITY] {
-        f32_bytes.extend_from_slice(&v.to_le_bytes());
+    let mut valid_f32_bytes = Vec::new();
+    for v in [1.5f32, -2.25, 0.75, -0.5] {
+        valid_f32_bytes.extend_from_slice(&v.to_le_bytes());
     }
-    let e = exp("f32", &acqus("4", "1", ""), &f32_bytes).expect("DTYPA=1");
+    let e = exp("f32", &acqus("4", "1", ""), &valid_f32_bytes).expect("finite DTYPA=1");
     assert_eq!(e.fid.len(), 2);
     assert_eq!(e.fid[0].re, 1.5);
-    assert!(e.fid[1].re.is_nan() && e.fid[1].im.is_infinite());
     // f32 data is never 2^NC-scaled.
     assert_eq!(e.fid_scale(), 1.0);
+
+    // P1-BS-1: Non-finite F32 samples (NaN / Inf) MUST be rejected rather than poisoning FFT.
+    let mut nan_f32_bytes = Vec::new();
+    for v in [1.5f32, -2.25, f32::NAN, f32::INFINITY] {
+        nan_f32_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    assert!(
+        exp("f32-nan", &acqus("4", "1", ""), &nan_f32_bytes).is_err(),
+        "DTYPA=1 FID with NaN/Inf must be rejected"
+    );
     for bad in ["3", "-1", "99999999999"] {
         assert!(
             exp("badtype", &acqus("4", bad, ""), &[0u8; 16]).is_err(),

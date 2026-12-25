@@ -3463,6 +3463,66 @@ fn validate_closed_tool_args(
     })
 }
 
+fn build_unknown_argument_error(
+    tool_name: &str,
+    unknown_arguments: Vec<String>,
+    did_you_mean: BTreeMap<String, String>,
+) -> AiError {
+    let err_msg = format!("unexpected argument key(s): {}", unknown_arguments.join(", "));
+    let payload = json!({
+        "code": "UNKNOWN_ARGUMENT",
+        "error": err_msg,
+        "tool": tool_name,
+        "executed": false,
+        "unknown_arguments": unknown_arguments,
+        "did_you_mean": did_you_mean,
+    });
+    AiError::InvalidArgs {
+        tool: tool_name.to_owned(),
+        message: payload.to_string(),
+    }
+}
+
+fn suggest_closest_schema_key<'a>(bad_key: &str, valid_keys: &BTreeSet<&'a str>) -> Option<&'a str> {
+    let bad_lower = bad_key.to_ascii_lowercase();
+    let mut best: Option<(usize, &'a str)> = None;
+    for &valid in valid_keys {
+        let dist = damerau_levenshtein(&bad_lower, &valid.to_ascii_lowercase());
+        if dist <= 3 {
+            match best {
+                None => best = Some((dist, valid)),
+                Some((best_dist, best_key))
+                    if dist < best_dist || (dist == best_dist && valid < best_key) =>
+                {
+                    best = Some((dist, valid));
+                }
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+fn collect_allowed_object_properties<'a>(
+    schema_obj: &'a serde_json::Map<String, Value>,
+    out_props: &mut BTreeMap<&'a str, &'a Value>,
+) {
+    if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+        for (k, v) in props {
+            out_props.entry(k.as_str()).or_insert(v);
+        }
+    }
+    for kw in ["allOf", "anyOf", "oneOf"] {
+        if let Some(branches) = schema_obj.get(kw).and_then(Value::as_array) {
+            for br in branches {
+                if let Some(br_obj) = br.as_object() {
+                    collect_allowed_object_properties(br_obj, out_props);
+                }
+            }
+        }
+    }
+}
+
 fn validate_nested_additional_properties(
     tool_name: &str,
     path: &str,
@@ -3474,39 +3534,88 @@ fn validate_nested_additional_properties(
     };
     match value {
         Value::Object(map) => {
-            let props = schema_obj.get("properties").and_then(Value::as_object);
-            if schema_obj
-                .get("additionalProperties")
-                .and_then(Value::as_bool)
-                == Some(false)
-                && let Some(props_map) = props
-            {
-                let mut extra: Vec<&str> = map
-                    .keys()
-                    .filter(|k| !props_map.contains_key(k.as_str()))
-                    .map(String::as_str)
-                    .collect();
-                if !extra.is_empty() {
-                    extra.sort_unstable();
-                    return Err(AiError::InvalidArgs {
-                        tool: tool_name.to_owned(),
-                        message: format!(
-                            "unexpected argument key(s) at `{path}`: {}",
-                            extra.join(", ")
-                        ),
-                    });
+            // If `anyOf` or `oneOf` has object alternatives and no top-level `properties`,
+            // accept if at least one branch validates cleanly.
+            for union_kw in ["oneOf", "anyOf"] {
+                if schema_obj.get("properties").is_none()
+                    && let Some(branches) = schema_obj.get(union_kw).and_then(Value::as_array)
+                    && !branches.is_empty()
+                {
+                    let mut first_err: Option<AiError> = None;
+                    for br in branches {
+                        match validate_nested_additional_properties(tool_name, path, br, value) {
+                            Ok(()) => return Ok(()),
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
                 }
             }
-            if let Some(props_map) = props {
+
+            let mut merged_props: BTreeMap<&str, &Value> = BTreeMap::new();
+            collect_allowed_object_properties(schema_obj, &mut merged_props);
+            let valid_set: BTreeSet<&str> = merged_props.keys().copied().collect();
+
+            let closed = schema_obj
+                .get("additionalProperties")
+                .and_then(Value::as_bool)
+                == Some(false);
+            if closed {
+                let mut unknown_arguments: Vec<String> = Vec::new();
+                let mut did_you_mean: BTreeMap<String, String> = BTreeMap::new();
+                for k in map.keys() {
+                    if !valid_set.contains(k.as_str()) {
+                        let full_key = if path == "$" {
+                            k.clone()
+                        } else {
+                            format!("{}.{k}", path.trim_start_matches("$."))
+                        };
+                        if let Some(sugg) = suggest_closest_schema_key(k, &valid_set) {
+                            did_you_mean.insert(full_key.clone(), sugg.to_owned());
+                        }
+                        unknown_arguments.push(full_key);
+                    }
+                }
+                if !unknown_arguments.is_empty() {
+                    unknown_arguments.sort();
+                    return Err(build_unknown_argument_error(
+                        tool_name,
+                        unknown_arguments,
+                        did_you_mean,
+                    ));
+                }
+            }
+
+            if let Some(addl_schema) = schema_obj
+                .get("additionalProperties")
+                .filter(|v| v.is_object())
+            {
                 for (k, child_val) in map {
-                    if let Some(child_schema) = props_map.get(k) {
+                    if !merged_props.contains_key(k.as_str()) {
                         validate_nested_additional_properties(
                             tool_name,
                             &format!("{path}.{k}"),
-                            child_schema,
+                            addl_schema,
                             child_val,
                         )?;
                     }
+                }
+            }
+
+            for (k, child_val) in map {
+                if let Some(&child_schema) = merged_props.get(k.as_str()) {
+                    validate_nested_additional_properties(
+                        tool_name,
+                        &format!("{path}.{k}"),
+                        child_schema,
+                        child_val,
+                    )?;
                 }
             }
         }
@@ -7213,6 +7322,15 @@ fn exec_auto_assign_nmr(
         unmatched_warnings.len()
     );
 
+    let multiplet_qc = nmr_dsp::audit_multiplet_qc(
+        &[],
+        0.0,
+        0.0,
+        0.0,
+        &exp_multiplets,
+        is_dept135,
+    );
+
     Ok(ToolExecutionOutput {
         result: json!({
             "method": "hungarian_optimal_matching",
@@ -7228,6 +7346,7 @@ fn exec_auto_assign_nmr(
             "unmatched_multiplet_indices": unmatched_multiplet_indices,
             "unmatched_atom_ids": unmatched_atom_ids,
             "unmatched_warnings": unmatched_warnings,
+            "multiplet_qc": multiplet_qc,
         }),
         mutated_scene: None,
         summary,

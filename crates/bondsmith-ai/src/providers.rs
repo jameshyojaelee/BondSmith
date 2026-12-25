@@ -3842,8 +3842,11 @@ pub(crate) fn run_command_with_timeout(
     });
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         thread::spawn(move || {
+            const MAX_CLI_STDERR_BYTES: u64 = 256 * 1024;
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
+            let _ = (&mut pipe).take(MAX_CLI_STDERR_BYTES).read_to_end(&mut buf);
+            // Drain any excess stderr to sink so the child process never blocks on a full pipe.
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
             buf
         })
     });
@@ -5260,8 +5263,11 @@ where
     });
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         thread::spawn(move || {
+            const MAX_CLI_STDERR_BYTES: u64 = 256 * 1024;
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
+            let _ = (&mut pipe).take(MAX_CLI_STDERR_BYTES).read_to_end(&mut buf);
+            // Drain any excess stderr to sink so the child process never blocks on a full pipe.
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
             buf
         })
     });

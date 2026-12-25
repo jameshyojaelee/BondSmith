@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::phase::is_phase_edited_pulprog;
 use crate::reference::{Solvent, parse_solvent, stride4_mad_sigma};
 
+/// Deterministic finite upper bound applied to signal-to-noise ratios (`snr`) when the
+/// estimated baseline noise `sigma` vanishes on noiseless synthetic or quantized spectra,
+/// guaranteeing JSON-serializable finite floats (`serde_json` never emits `null`).
+pub const MAX_FINITE_SNR: f64 = 1.0e9;
+
 /// A picked 1D NMR peak with full-precision sub-bin frequency in both `ppm` and unrounded `Hz`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Peak1D {
@@ -153,8 +158,7 @@ fn is_phase_edited_peak_picking(pulprog: Option<&str>) -> bool {
     let Some(raw) = pulprog else {
         return false;
     };
-    let p = raw.trim().trim_matches(['<', '>']).to_ascii_lowercase();
-    is_phase_edited_pulprog(&p) || p.contains("dept") || p.contains("apt") || p.contains("jmod")
+    is_phase_edited_pulprog(raw)
 }
 
 /// Target journal formatting convention for experimental NMR text.
@@ -481,7 +485,18 @@ pub fn pick_peaks_1d(
         if mag > max_analyte {
             max_analyte = mag;
         }
-        let snr = if sigma > 0.0 { mag / sigma } else { f64::INFINITY };
+        let snr = if sigma > 0.0 {
+            let ratio = mag / sigma;
+            if ratio.is_finite() {
+                ratio.min(MAX_FINITE_SNR)
+            } else {
+                MAX_FINITE_SNR
+            }
+        } else if mag > 0.0 {
+            MAX_FINITE_SNR
+        } else {
+            0.0
+        };
         raw_peaks.push(Peak1D {
             index: k,
             ppm,
@@ -1155,6 +1170,450 @@ pub fn analyze_multiplets(
     }
 
     out
+}
+
+/// Severity level for 1D NMR multiplet & integration metrology diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultipletQcSeverity {
+    /// Quantitative warning (e.g., overlapping Lorentzian wings or moderate baseline roll).
+    Warning,
+    /// Hard quantitative defect (e.g., negative/non-finite integral in absorption mode or severe overlap).
+    Error,
+}
+
+/// Machine-readable diagnostic code for 1D NMR multiplet & integral QC checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultipletQcCode {
+    /// Two integration windows overlap in ppm/bin space or meet at an elevated unresolved valley saddle.
+    RegionOverlap,
+    /// Severe local baseline offset or linear tilt/roll beneath an integrated region.
+    BaselineRoll,
+    /// Non-finite, zero, or negative integral ratio in a positive-absorption 1D spectrum.
+    InvalidIntegralRatio,
+}
+
+/// A single multiplet / integration QC diagnostic finding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultipletQcIssue {
+    /// Diagnostic code (`region_overlap`, `baseline_roll`, `invalid_integral_ratio`).
+    pub code: MultipletQcCode,
+    /// Severity (`warning` or `error`).
+    pub severity: MultipletQcSeverity,
+    /// Multiplet or region IDs involved (e.g. `["M1", "M2"]` or `["M1"]`).
+    pub region_ids: Vec<String>,
+    /// Chemical shift bounds `[ppm_high, ppm_low]` spanned by the issue.
+    pub ppm_range: [f64; 2],
+    /// Finite quantitative metric (overlap width in ppm / saddle ratio, baseline tilt ratio, or integral value).
+    pub metric: f64,
+    /// Human-readable scientific explanation and remediation guidance.
+    pub message: String,
+}
+
+/// Aggregated QC report over a set of 1D NMR multiplets or integration windows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultipletQcReport {
+    /// Overall status: `"pass"`, `"warn"`, or `"fail"`.
+    pub status: String,
+    /// Number of overlapping multiplet / integration window pairs detected.
+    pub overlapping_pairs: usize,
+    /// Number of regions exhibiting severe local baseline roll or tilt.
+    pub baseline_roll_regions: usize,
+    /// Number of regions with non-finite, zero, or negative integral ratios.
+    pub invalid_integral_regions: usize,
+    /// Worst observed local baseline tilt / offset relative to peak amplitude (`0.0` when clean).
+    pub max_baseline_tilt_ratio: f64,
+    /// Worst observed inter-multiplet saddle / overlap ratio (`0.0` when well-separated).
+    pub max_saddle_overlap_ratio: f64,
+    /// Ordered list of QC issues.
+    pub issues: Vec<MultipletQcIssue>,
+}
+
+#[derive(Debug, Clone)]
+struct QcWindowEntry {
+    id: String,
+    k_start: usize,
+    k_end: usize,
+    has_explicit_bins: bool,
+    ppm_high: f64,
+    ppm_low: f64,
+    raw_area: f64,
+    normalized_h: Option<f64>,
+}
+
+fn ppm_to_clamped_bin(ppm: f64, offset_ppm: f64, sw_ppm: f64, n: usize) -> usize {
+    if n <= 1 || !ppm.is_finite() || !offset_ppm.is_finite() || !(sw_ppm.is_finite() && sw_ppm > 0.0) {
+        return 0;
+    }
+    let frac = ((offset_ppm - ppm) / sw_ppm) * (n as f64);
+    if !frac.is_finite() || frac <= 0.0 {
+        0
+    } else if frac >= (n - 1) as f64 {
+        n - 1
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let idx = frac.round() as usize;
+        idx.min(n - 1)
+    }
+}
+
+fn run_qc_on_windows(
+    spec: &[f64],
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    entries: &[QcWindowEntry],
+    phase_edited: bool,
+) -> MultipletQcReport {
+    let n = spec.len();
+    let sw_ppm = if sf_mhz.is_finite() && sf_mhz > 0.0 && sw_hz.is_finite() && sw_hz > 0.0 {
+        sw_hz / sf_mhz
+    } else {
+        0.0
+    };
+    let sigma = if n >= 8 {
+        let s = stride4_mad_sigma(spec);
+        if s.is_finite() && s >= 0.0 { s } else { 0.0 }
+    } else {
+        0.0
+    };
+
+    let mut issues: Vec<MultipletQcIssue> = Vec::new();
+    let mut overlapping_pairs = 0usize;
+    let mut baseline_roll_regions = 0usize;
+    let mut invalid_integral_regions = 0usize;
+    let mut max_baseline_tilt_ratio = 0.0_f64;
+    let mut max_saddle_overlap_ratio = 0.0_f64;
+
+    // Resolve effective bin bounds for every entry so ppm-only windows still inspect `spec` baseline/saddles.
+    let resolved_bins: Vec<(usize, usize)> = entries
+        .iter()
+        .map(|e| {
+            if n == 0 {
+                (0, 0)
+            } else if e.has_explicit_bins && e.k_end < n && e.k_start <= e.k_end && (e.k_start > 0 || e.k_end > 0) {
+                (e.k_start, e.k_end)
+            } else if sw_ppm > 0.0 {
+                let hi = e.ppm_high.max(e.ppm_low);
+                let lo = e.ppm_high.min(e.ppm_low);
+                let a = ppm_to_clamped_bin(hi, offset_ppm, sw_ppm, n);
+                let b = ppm_to_clamped_bin(lo, offset_ppm, sw_ppm, n);
+                (a.min(b), a.max(b))
+            } else {
+                (0, 0)
+            }
+        })
+        .collect();
+
+    // 1. Per-region integral validity & local baseline-roll / tilt inspection
+    for (idx, entry) in entries.iter().enumerate() {
+        let hi_ppm = if entry.ppm_high.is_finite() && entry.ppm_low.is_finite() {
+            entry.ppm_high.max(entry.ppm_low)
+        } else {
+            0.0
+        };
+        let lo_ppm = if entry.ppm_high.is_finite() && entry.ppm_low.is_finite() {
+            entry.ppm_high.min(entry.ppm_low)
+        } else {
+            0.0
+        };
+
+        let non_finite_area = !entry.raw_area.is_finite();
+        let bad_norm_h = entry
+            .normalized_h
+            .is_some_and(|h| !h.is_finite() || (!phase_edited && h <= 0.0));
+        let non_positive_absorption = !phase_edited && entry.raw_area <= 0.0;
+
+        if non_finite_area || bad_norm_h || non_positive_absorption {
+            invalid_integral_regions += 1;
+            let metric = if entry.raw_area.is_finite() {
+                entry.raw_area
+            } else {
+                0.0
+            };
+            issues.push(MultipletQcIssue {
+                code: MultipletQcCode::InvalidIntegralRatio,
+                severity: MultipletQcSeverity::Error,
+                region_ids: vec![entry.id.clone()],
+                ppm_range: [hi_ppm, lo_ppm],
+                metric,
+                message: format!(
+                    "Region {} ({:.3}..{:.3} ppm) has non-positive or non-finite integral (raw_area={:?}, normalized_h={:?}); verify phase/baseline correction before stoichiometric integration.",
+                    entry.id, hi_ppm, lo_ppm, entry.raw_area, entry.normalized_h
+                ),
+            });
+        }
+
+        if n >= 4 && sw_ppm > 0.0 {
+            let (lo_k, hi_k) = resolved_bins[idx];
+            if hi_k > lo_k && hi_k < n {
+                let y_lo = if spec[lo_k].is_finite() { spec[lo_k] } else { 0.0 };
+                let y_hi = if spec[hi_k].is_finite() { spec[hi_k] } else { 0.0 };
+                let peak_amp = spec[lo_k..=hi_k]
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .map(f64::abs)
+                    .fold(0.0_f64, f64::max);
+                if peak_amp > 1e-30 {
+                    let edge_tilt = (y_hi - y_lo).abs();
+                    let edge_offset = 0.5 * (y_lo + y_hi).abs();
+                    let worst_edge = edge_tilt.max(edge_offset);
+                    let tilt_ratio = (worst_edge / peak_amp).min(1.0e6);
+                    if tilt_ratio > max_baseline_tilt_ratio {
+                        max_baseline_tilt_ratio = tilt_ratio;
+                    }
+
+                    let uncorr = integrate_region(spec, offset_ppm, sw_hz, sf_mhz, lo_k, hi_k, false).raw_area;
+                    let corr = integrate_region(spec, offset_ppm, sw_hz, sf_mhz, lo_k, hi_k, true).raw_area;
+                    let area_denom = corr.abs().max(uncorr.abs()).max(1e-30);
+                    let area_bias_frac = ((uncorr - corr).abs() / area_denom).min(1.0e6);
+
+                    let noise_guard = (6.0 * sigma).max(1e-12);
+                    let severe_edge = worst_edge > noise_guard && tilt_ratio >= 0.15;
+                    let severe_area_bias =
+                        worst_edge > (4.0 * sigma).max(1e-12) && area_bias_frac >= 0.25 && tilt_ratio >= 0.08;
+
+                    if severe_edge || severe_area_bias {
+                        baseline_roll_regions += 1;
+                        let severity = if tilt_ratio >= 0.35 || area_bias_frac >= 0.50 {
+                            MultipletQcSeverity::Error
+                        } else {
+                            MultipletQcSeverity::Warning
+                        };
+                        issues.push(MultipletQcIssue {
+                            code: MultipletQcCode::BaselineRoll,
+                            severity,
+                            region_ids: vec![entry.id.clone()],
+                            ppm_range: [hi_ppm, lo_ppm],
+                            metric: tilt_ratio.max(area_bias_frac),
+                            message: format!(
+                                "Region {} ({:.3}..{:.3} ppm) exhibits local baseline roll/tilt (edge/peak={:.1}%, edge-tilt integral bias={:.1}%); re-phase or apply arPLS/Whittaker baseline correction.",
+                                entry.id,
+                                hi_ppm,
+                                lo_ppm,
+                                tilt_ratio * 100.0,
+                                area_bias_frac * 100.0
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pairwise window overlap & unresolved elevated valley-saddle detection
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        let hi_a = entries[a].ppm_high.max(entries[a].ppm_low);
+        let hi_b = entries[b].ppm_high.max(entries[b].ppm_low);
+        hi_b.total_cmp(&hi_a)
+    });
+
+    let ppm_bin_tol = if n > 0 && sw_ppm > 0.0 {
+        (1.25 * sw_ppm / n as f64).max(1e-6)
+    } else {
+        1e-5
+    };
+
+    for i_ord in 0..order.len() {
+        let i = order[i_ord];
+        let a = &entries[i];
+        let hi_a = a.ppm_high.max(a.ppm_low);
+        let lo_a = a.ppm_high.min(a.ppm_low);
+        let (ka_lo, ka_hi) = resolved_bins[i];
+
+        for &j in &order[(i_ord + 1)..] {
+            let b = &entries[j];
+            let hi_b = b.ppm_high.max(b.ppm_low);
+            let lo_b = b.ppm_high.min(b.ppm_low);
+            let (kb_lo, kb_hi) = resolved_bins[j];
+
+            let overlap_ppm = hi_a.min(hi_b) - lo_a.max(lo_b);
+            let interior_bin_overlap = ka_hi > ka_lo
+                && kb_hi > kb_lo
+                && ka_hi.min(kb_hi) > ka_lo.max(kb_lo);
+
+            if overlap_ppm > ppm_bin_tol || interior_bin_overlap {
+                overlapping_pairs += 1;
+                let width_a = (hi_a - lo_a).max(1e-9);
+                let width_b = (hi_b - lo_b).max(1e-9);
+                let overlap_frac = (overlap_ppm.max(0.0) / width_a.min(width_b)).clamp(0.0, 1.0);
+                if overlap_frac > max_saddle_overlap_ratio {
+                    max_saddle_overlap_ratio = overlap_frac;
+                }
+                let severity = if overlap_frac >= 0.25 {
+                    MultipletQcSeverity::Error
+                } else {
+                    MultipletQcSeverity::Warning
+                };
+                issues.push(MultipletQcIssue {
+                    code: MultipletQcCode::RegionOverlap,
+                    severity,
+                    region_ids: vec![a.id.clone(), b.id.clone()],
+                    ppm_range: [hi_a.min(hi_b), lo_a.max(lo_b)],
+                    metric: overlap_ppm.max(overlap_frac),
+                    message: format!(
+                        "Integration windows {} ({:.3}..{:.3} ppm) and {} ({:.3}..{:.3} ppm) overlap by {:.4} ppm ({:.1}% of narrower window), double-counting shared spectral density.",
+                        a.id,
+                        hi_a,
+                        lo_a,
+                        b.id,
+                        hi_b,
+                        lo_b,
+                        overlap_ppm.max(0.0),
+                        overlap_frac * 100.0
+                    ),
+                });
+                continue;
+            }
+
+            // Check shared/adjacent valley boundary for unresolved multiplet saddle overlap
+            if n >= 4 && ka_hi > ka_lo && kb_hi > kb_lo {
+                let (left_hi, right_lo) = if ka_lo <= kb_lo {
+                    (ka_hi, kb_lo)
+                } else {
+                    (kb_hi, ka_lo)
+                };
+                if right_lo <= left_hi.saturating_add(2) && right_lo < n && left_hi < n {
+                    let saddle_lo = left_hi.min(right_lo);
+                    let saddle_hi = left_hi.max(right_lo);
+                    let saddle_amp = spec[saddle_lo..=saddle_hi]
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .map(f64::abs)
+                        .fold(f64::INFINITY, f64::min);
+                    let peak_a = spec[ka_lo..=ka_hi.min(n - 1)]
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .map(f64::abs)
+                        .fold(0.0_f64, f64::max);
+                    let peak_b = spec[kb_lo..=kb_hi.min(n - 1)]
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .map(f64::abs)
+                        .fold(0.0_f64, f64::max);
+                    let min_peak = peak_a.min(peak_b);
+                    if saddle_amp.is_finite()
+                        && min_peak > 1e-30
+                        && saddle_amp > (5.0 * sigma).max(1e-12)
+                    {
+                        let saddle_ratio = (saddle_amp / min_peak).min(1.0e6);
+                        if saddle_ratio >= 0.18 {
+                            overlapping_pairs += 1;
+                            if saddle_ratio > max_saddle_overlap_ratio {
+                                max_saddle_overlap_ratio = saddle_ratio;
+                            }
+                            let saddle_ppm = if sw_ppm > 0.0 && offset_ppm.is_finite() {
+                                offset_ppm - (saddle_lo as f64 / n as f64) * sw_ppm
+                            } else {
+                                0.5 * (lo_a + hi_b)
+                            };
+                            let severity = if saddle_ratio >= 0.45 {
+                                MultipletQcSeverity::Error
+                            } else {
+                                MultipletQcSeverity::Warning
+                            };
+                            issues.push(MultipletQcIssue {
+                                code: MultipletQcCode::RegionOverlap,
+                                severity,
+                                region_ids: vec![a.id.clone(), b.id.clone()],
+                                ppm_range: [hi_a.max(hi_b), lo_a.min(lo_b)],
+                                metric: saddle_ratio,
+                                message: format!(
+                                    "Adjacent multiplets {} and {} share an unresolved valley saddle at {:.3} ppm ({:.1}% of smaller multiplet height); use Lorentzian/Voigt deconvolution for accurate individual integrals.",
+                                    a.id,
+                                    b.id,
+                                    saddle_ppm,
+                                    saddle_ratio * 100.0
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let has_error = issues
+        .iter()
+        .any(|iss| iss.severity == MultipletQcSeverity::Error);
+    let status = if has_error {
+        "fail".to_string()
+    } else if !issues.is_empty() {
+        "warn".to_string()
+    } else {
+        "pass".to_string()
+    };
+
+    MultipletQcReport {
+        status,
+        overlapping_pairs,
+        baseline_roll_regions,
+        invalid_integral_regions,
+        max_baseline_tilt_ratio,
+        max_saddle_overlap_ratio,
+        issues,
+    }
+}
+
+/// Run quantitative metrology QC diagnostics over 1D [`Multiplet1D`] entries, detecting
+/// overlapping integration windows / unresolved valley saddles, severe local baseline roll/tilt,
+/// and non-finite or non-positive integral ratios.
+#[must_use]
+pub fn audit_multiplet_qc(
+    spec: &[f64],
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    multiplets: &[Multiplet1D],
+    phase_edited: bool,
+) -> MultipletQcReport {
+    let entries: Vec<QcWindowEntry> = multiplets
+        .iter()
+        .map(|m| QcWindowEntry {
+            id: m.id.clone(),
+            k_start: m.k_start,
+            k_end: m.k_end,
+            has_explicit_bins: m.k_end > m.k_start,
+            ppm_high: m.ppm_high,
+            ppm_low: m.ppm_low,
+            raw_area: m.raw_area,
+            normalized_h: m.normalized_h,
+        })
+        .collect();
+    run_qc_on_windows(spec, offset_ppm, sw_hz, sf_mhz, &entries, phase_edited)
+}
+
+/// Run quantitative metrology QC diagnostics over explicit [`IntegralRegion1D`] windows.
+#[must_use]
+pub fn audit_integral_regions_qc(
+    spec: &[f64],
+    offset_ppm: f64,
+    sw_hz: f64,
+    sf_mhz: f64,
+    regions: &[IntegralRegion1D],
+    phase_edited: bool,
+) -> MultipletQcReport {
+    let entries: Vec<QcWindowEntry> = regions
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| QcWindowEntry {
+            id: format!("R{}", idx + 1),
+            k_start: r.k_start,
+            k_end: r.k_end,
+            has_explicit_bins: r.k_end > r.k_start,
+            ppm_high: r.ppm_high,
+            ppm_low: r.ppm_low,
+            raw_area: r.raw_area,
+            normalized_h: r.normalized_h,
+        })
+        .collect();
+    run_qc_on_windows(spec, offset_ppm, sw_hz, sf_mhz, &entries, phase_edited)
 }
 
 fn format_c13_multiplicity_note(raw: &str) -> Option<String> {

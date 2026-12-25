@@ -24,8 +24,8 @@ use bondsmith_ai::{
     McpClientSnippet, ModelInfo, MultimodalChatMessage, ProviderKind, SecretString, StreamEvent,
     ToolContext, default_live_bridge_path, default_settings_path, detect_available_providers,
     format_atom_topology_table, generate_all_client_snippets, is_cli_default_model_sentinel,
-    list_models, load_settings, merge_mcp_server_into_json_file, save_settings, test_connection,
-    validate_model_name as validate_ai_model_name,
+    list_models, load_settings, merge_mcp_server_into_json_file_returning_backup, save_settings,
+    test_connection, validate_model_name as validate_ai_model_name,
 };
 use chem_model::SceneGraph;
 use serde::{Deserialize, Serialize};
@@ -985,33 +985,15 @@ pub fn install_into_config_with_args(
     binary_path: &str,
     args: &[String],
 ) -> Result<McpInstallResult, String> {
-    let target_path: PathBuf = if path.exists() {
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    } else if path.symlink_metadata().is_ok() {
-        match fs::read_link(path) {
-            Ok(link_target) if link_target.is_absolute() => link_target,
-            Ok(link_target) => path
-                .parent()
-                .map(|p| p.join(&link_target))
-                .unwrap_or(link_target),
-            Err(_) => path.to_path_buf(),
-        }
-    } else {
-        path.to_path_buf()
-    };
-    let existed = target_path.exists();
-    merge_mcp_server_into_json_file(path, "bondsmith", binary_path, args, &BTreeMap::new())
-        .map_err(|e| e.to_string())?;
-    let backup_path = existed.then(|| {
-        let name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("mcp_config.json");
-        target_path
-            .with_file_name(format!("{name}.bak"))
-            .to_string_lossy()
-            .into_owned()
-    });
+    let backup_path = merge_mcp_server_into_json_file_returning_backup(
+        path,
+        "bondsmith",
+        binary_path,
+        args,
+        &BTreeMap::new(),
+    )
+    .map_err(|e| e.to_string())?
+    .map(|p| p.to_string_lossy().into_owned());
     Ok(McpInstallResult {
         path: path.to_string_lossy().into_owned(),
         backup_path,
@@ -2225,8 +2207,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn r3_install_into_config_symlink_backup_uses_resolved_target() {
-        use std::os::unix::fs::symlink;
+    fn r3_install_into_config_symlink_refusal_and_non_clobbering_0600_backups() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let dir = std::env::temp_dir().join(format!(
             "bondsmith-mcp-symlink-backup-{}",
@@ -2240,21 +2222,39 @@ mod tests {
 
         let real_cfg = real_dir.join("real_mcp.json");
         fs::write(&real_cfg, r#"{"mcpServers":{}}"#).unwrap();
+        fs::set_permissions(&real_cfg, fs::Permissions::from_mode(0o644)).unwrap();
         let link_cfg = link_dir.join("claude_desktop_config.json");
         symlink(&real_cfg, &link_cfg).unwrap();
 
-        let res = install_into_config_with_args(
-            &link_cfg,
-            "/opt/bondsmith",
+        // P0-BS-1: Symlinked config path MUST be refused without modifying target
+        assert!(
+            install_into_config_with_args(&link_cfg, "/opt/bondsmith", &["--mcp".to_owned()])
+                .is_err(),
+            "install_into_config_with_args must refuse symlinked config path"
+        );
+        assert_eq!(fs::read_to_string(&real_cfg).unwrap(), r#"{"mcpServers":{}}"#);
+
+        // Regular config path tightens to 0600 and rotates `.bak` -> `.1.bak` without clobbering
+        let res1 = install_into_config_with_args(
+            &real_cfg,
+            "/opt/bondsmith-v1",
             &["--mcp".to_owned()],
         )
-        .expect("install through symlink");
-        let backup = res.backup_path.expect("backup path present");
-        let expected_bak = fs::canonicalize(&real_cfg)
-            .unwrap()
-            .with_file_name("real_mcp.json.bak");
-        assert_eq!(PathBuf::from(&backup), expected_bak);
-        assert!(expected_bak.exists(), "backup created next to resolved target");
+        .expect("install 1");
+        let bak1 = PathBuf::from(res1.backup_path.expect("backup 1"));
+        assert_eq!(bak1, real_dir.join("real_mcp.json.bak"));
+        assert_eq!(fs::metadata(&real_cfg).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&bak1).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let res2 = install_into_config_with_args(
+            &real_cfg,
+            "/opt/bondsmith-v2",
+            &["--mcp".to_owned()],
+        )
+        .expect("install 2");
+        let bak2 = PathBuf::from(res2.backup_path.expect("backup 2"));
+        assert_eq!(bak2, real_dir.join("real_mcp.json.1.bak"));
+        assert_eq!(fs::read_to_string(&bak1).unwrap(), r#"{"mcpServers":{}}"#);
 
         let _ = fs::remove_dir_all(&dir);
     }

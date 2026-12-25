@@ -430,9 +430,20 @@ pub fn is_phase_edited_pulprog(pulprog: &str) -> bool {
         || p.contains("deptq"))
         && !p.contains("dept45")
         && !p.contains("dept90");
+    // Match `apt` / `crapt` without false-matching unrelated pulse programs such as
+    // `zg_adapt`, `adapt_1h`, or `capt`.
+    let has_apt_token = !p.contains("adapt")
+        && (p == "apt"
+            || p.contains("crapt")
+            || p.starts_with("apt")
+            || p.ends_with("_apt")
+            || p.ends_with("-apt")
+            || p.contains("_apt_")
+            || p.contains("-apt-")
+            || p == "c13apt"
+            || p.starts_with("c13apt"));
     is_dept_edited
-        || p.contains("apt")
-        || p.contains("crapt")
+        || has_apt_token
         || p.contains("pend")
         || p.contains("jmod")
         || p.contains("hsqced")

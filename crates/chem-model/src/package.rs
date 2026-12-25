@@ -459,9 +459,7 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
             }
             let text = String::from_utf8(bytes.clone())
                 .map_err(|_| PackageError::InvalidPreviewSvg)?;
-            if !text.contains("<svg") {
-                return Err(PackageError::InvalidPreviewSvg);
-            }
+            validate_preview_svg_safe(&text)?;
             Some(text)
         }
         None => None,
@@ -678,10 +676,110 @@ pub fn save_chem_dir(study: &Study, dest_dir: &Path) -> Result<(), PackageError>
 
 /// Loads a [`Study`] from a `.chem/` directory package.
 pub fn load_chem_dir(src_dir: &Path) -> Result<Study, PackageError> {
+    reject_symlinks(src_dir)?;
+    let meta = fs::symlink_metadata(src_dir).map_err(|source| PackageError::Io {
+        path: src_dir.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_dir() {
+        return Err(PackageError::Validation(format!(
+            "`{}` is not a directory",
+            src_dir.display()
+        )));
+    }
     let mut files = BTreeMap::new();
     let mut total_bytes = 0u64;
     collect_dir_files(src_dir, src_dir, &mut files, &mut total_bytes)?;
     reconstruct_study(&files)
+}
+
+fn open_package_file_nofollow(path: &Path) -> Result<File, PackageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|source| PackageError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let md = file.metadata().map_err(|source| PackageError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !md.is_file() {
+            return Err(PackageError::Validation(format!(
+                "package entry `{}` is not a regular file",
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|source| PackageError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+fn validate_preview_svg_safe(svg: &str) -> Result<(), PackageError> {
+    let lower = svg.to_ascii_lowercase();
+    if !lower.contains("<svg") || lower.contains('\0') {
+        return Err(PackageError::InvalidPreviewSvg);
+    }
+    // Reject active content, foreignObject, external network URIs, and inline event handlers.
+    const FORBIDDEN_SNIPPETS: &[&str] = &[
+        "<script",
+        ":script",
+        "<foreignobject",
+        ":foreignobject",
+        "<iframe",
+        ":iframe",
+        "<object",
+        ":object",
+        "<embed",
+        ":embed",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "href=\"http://",
+        "href=\"https://",
+        "href='http://",
+        "href='https://",
+    ];
+    if FORBIDDEN_SNIPPETS.iter().any(|pat| lower.contains(pat)) {
+        return Err(PackageError::InvalidPreviewSvg);
+    }
+    // Scan for `on[a-z]+\s*=` event handler attributes preceded by ASCII whitespace/quote/delimiter.
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        let prev_is_delim = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b'"' | b'\'' | b'/');
+        if prev_is_delim
+            && bytes[i] == b'o'
+            && bytes[i + 1] == b'n'
+            && bytes[i + 2].is_ascii_lowercase()
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_lowercase() {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                return Err(PackageError::InvalidPreviewSvg);
+            }
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn collect_dir_files(
@@ -730,10 +828,7 @@ fn collect_dir_files(
             if !is_safe_archive_path(&rel_str) {
                 return Err(PackageError::UnsafeArchiveEntry(rel_str));
             }
-            let mut file = File::open(&path).map_err(|source| PackageError::Io {
-                path: path.clone(),
-                source,
-            })?;
+            let mut file = open_package_file_nofollow(&path)?;
             let mut bytes = Vec::new();
             (&mut file)
                 .take(MAX_CHEMZ_ENTRY_BYTES + 1)

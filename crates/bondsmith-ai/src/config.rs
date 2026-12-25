@@ -639,7 +639,7 @@ pub fn discover_live_bridge(
     let path = discovery_file
         .map(Path::to_path_buf)
         .unwrap_or_else(default_live_bridge_path);
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = read_private_live_bridge_file(&path)?;
     let mut info = serde_json::from_str::<LiveBridgeInfo>(&raw).ok()?;
     let validated = validate_loopback_bridge_url(&info.url).ok()?;
     info.url = validated.as_str().trim_end_matches('/').to_owned();
@@ -650,36 +650,60 @@ pub fn discover_live_bridge(
     Some(info)
 }
 
-fn random_uuid_v4() -> String {
-    let mut bytes = [0u8; 16];
-    let mut filled = false;
+const MAX_LIVE_BRIDGE_BYTES: u64 = 64 * 1024;
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is an async-signal-safe POSIX syscall taking no arguments.
+    unsafe { libc::geteuid() }
+}
+
+fn read_private_live_bridge_file(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    crate::mcp_configs::reject_config_symlinks(path).ok()?;
+    let sym = fs::symlink_metadata(path).ok()?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return None;
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new().read(true).open(path).ok()?;
+
+    let md = file.metadata().ok()?;
+    if !md.is_file() || md.len() > MAX_LIVE_BRIDGE_BYTES {
+        return None;
+    }
     #[cfg(unix)]
     {
-        use std::io::Read as _;
-        if let Ok(mut f) = fs::File::open("/dev/urandom")
-            && f.read_exact(&mut bytes).is_ok()
-        {
-            filled = true;
+        use std::os::unix::fs::MetadataExt as _;
+        if md.uid() != current_euid() || (md.mode() & 0o077) != 0 {
+            return None;
         }
     }
-    if !filled {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher as _, Hasher as _};
-        let h1 = RandomState::new().build_hasher().finish();
-        let h2 = RandomState::new().build_hasher().finish();
-        bytes[..8].copy_from_slice(&h1.to_le_bytes());
-        bytes[8..].copy_from_slice(&h2.to_le_bytes());
+
+    let mut buf = Vec::new();
+    file.take(MAX_LIVE_BRIDGE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_LIVE_BRIDGE_BYTES {
+        return None;
     }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
+    String::from_utf8(buf).ok()
+}
+
+fn random_uuid_v4() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AiError> {

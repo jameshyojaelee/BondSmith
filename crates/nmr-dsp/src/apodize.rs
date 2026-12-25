@@ -90,8 +90,12 @@ pub fn remove_dc_offset(fid: &mut [Complex64], guarded: bool) -> DcOffsetReport 
 }
 
 /// Multiply the first point `fid[0]` by `fcor` (Bruker default `0.5` removes the discrete
-/// cosine transform constant DC pedestal).
+/// cosine transform constant DC pedestal). Non-finite `fcor` values are ignored so `fid[0]`
+/// cannot be poisoned to `NaN`/`Inf`.
 pub fn apply_first_point_scale(fid: &mut [Complex64], fcor: f64) {
+    if !fcor.is_finite() {
+        return;
+    }
     if let Some(first) = fid.first_mut() {
         *first *= fcor;
     }
@@ -133,7 +137,7 @@ pub fn apply_apodization(fid: &mut [Complex64], sw_hz: f64, window: Apodization)
             }
         }
         Apodization::Gm { lb_hz, gb } => {
-            if !lb_hz.is_finite() || lb_hz == 0.0 || !gb.is_finite() {
+            if !lb_hz.is_finite() || lb_hz == 0.0 || !gb.is_finite() || !aq.is_finite() || aq <= 0.0 {
                 return;
             }
             let gb_clamped = gb.clamp(1e-6, 1.0);
@@ -141,9 +145,20 @@ pub fn apply_apodization(fid: &mut [Complex64], sw_hz: f64, window: Apodization)
             // lb_hz to -lb_hz.abs() so b > 0 and the Gaussian term decays instead of exploding.
             let a = PI * lb_hz.abs();
             let b = a / (2.0 * gb_clamped * aq);
+            if !a.is_finite() || !b.is_finite() {
+                return;
+            }
             for (i, z) in fid.iter_mut().enumerate() {
                 let t = i as f64 * dt;
-                *z *= (a * t - b * t * t).min(700.0).exp();
+                let exponent = a * t - b * t * t;
+                // Guard `!exponent.is_finite()` BEFORE `.clamp()` because in Rust
+                // `f64::NAN.min(700.0)` returns `700.0` (`exp(700) ≈ 1.01e304` overflow!).
+                let w = if !exponent.is_finite() {
+                    0.0
+                } else {
+                    exponent.clamp(-700.0, 700.0).exp()
+                };
+                *z *= w;
             }
         }
         Apodization::Sine { ssb } => {
@@ -168,11 +183,19 @@ pub fn apply_apodization(fid: &mut [Complex64], sw_hz: f64, window: Apodization)
                 return;
             }
             let rate = -PI * lb_hz.abs();
+            if !rate.is_finite() {
+                return;
+            }
             for (i, z) in fid.iter_mut().enumerate() {
                 let t = i as f64 * dt;
-                let e = (rate * t).exp();
-                let e_rev = (rate * (aq - t)).exp();
-                let w = (e * e) / (e * e * e + e_rev * e_rev * e_rev).max(1e-300);
+                let e = (rate * t).clamp(-700.0, 0.0).exp();
+                let e_rev = (rate * (aq - t)).clamp(-700.0, 0.0).exp();
+                let denom_traf = e * e * e + e_rev * e_rev * e_rev;
+                let w = if denom_traf > 1e-300 {
+                    ((e * e) / denom_traf).clamp(0.0, 1.0e6)
+                } else {
+                    0.0
+                };
                 *z *= w;
             }
         }

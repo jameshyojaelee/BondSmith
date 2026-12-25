@@ -1984,6 +1984,11 @@ fn dynamic_live_bridge_rediscovery_and_pid_check() {
         .to_string(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&bridge_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let call1 = server
         .handle_line(
@@ -2011,6 +2016,11 @@ fn dynamic_live_bridge_rediscovery_and_pid_check() {
         .to_string(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&bridge_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let call2 = server
         .handle_line(
@@ -2081,31 +2091,40 @@ fn mcp_configs_quoting_windsurf_symlinks_and_perms() {
         "existing .bak must not be overwritten when JSON validation fails"
     );
 
-    // Symlink preservation + 0600 permissions on Unix
+    // Symlink refusal (P0-BS-1) + unconditional 0600 permissions on Unix
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
         let real_target = dir.join("real_mcp.json");
         let link_path = dir.join("link_mcp.json");
         fs::write(&real_target, "{}").unwrap();
-        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o644)).unwrap();
         symlink(&real_target, &link_path).unwrap();
 
+        assert!(
+            merge_mcp_server_into_json_file(
+                &link_path,
+                "bondsmith",
+                "/opt/bondsmith-mcp",
+                &[],
+                &BTreeMap::new(),
+            )
+            .is_err(),
+            "merge MUST refuse symlinked config path (P0-BS-1)"
+        );
+        assert_eq!(fs::read_to_string(&real_target).unwrap(), "{}");
+
+        // Direct regular-file merge tightens 0644 -> 0600
         merge_mcp_server_into_json_file(
-            &link_path,
+            &real_target,
             "bondsmith",
             "/opt/bondsmith-mcp",
             &[],
             &BTreeMap::new(),
         )
-        .expect("merge through symlink");
-
-        assert!(
-            fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink(),
-            "merge must preserve symlink instead of replacing it with a regular file"
-        );
+        .expect("merge into regular config file");
         let mode = fs::metadata(&real_target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "merge must preserve 0600 permissions");
+        assert_eq!(mode, 0o600, "merge must enforce 0600 permissions");
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -2392,6 +2411,11 @@ fn mcp_cached_live_bridge_with_dead_pid_is_never_sent_the_token() {
             .to_string(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&bridge_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let ctx = ToolContext::new()
         .with_live_bridge(LiveBridgeInfo {

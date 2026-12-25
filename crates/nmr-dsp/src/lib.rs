@@ -40,9 +40,11 @@ pub use digital_filter::{
 pub use error::NmrDspError;
 pub use fft::{FftCache, fftshift, ifftshift, zero_fill_to};
 pub use multiplet::{
-    ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D, Multiplet1D, MultipletConfig,
-    Peak1D, analyze_multiplets, calibrate_integrals, format_experimental_1d, integrate_region,
-    pick_peaks_1d, solvent_exclusion_windows, solvent_exclusion_windows_for_nucleus,
+    ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D, MAX_FINITE_SNR, Multiplet1D,
+    MultipletConfig, MultipletQcCode, MultipletQcIssue, MultipletQcReport, MultipletQcSeverity,
+    Peak1D, analyze_multiplets, audit_integral_regions_qc, audit_multiplet_qc,
+    calibrate_integrals, format_experimental_1d, integrate_region, pick_peaks_1d,
+    solvent_exclusion_windows, solvent_exclusion_windows_for_nucleus,
 };
 pub use phase::{
     AutoPhaseConfig, AutoPhaseMethod, AutoPhaseResult, NMR1_FLAG_AUTO_PHASED,

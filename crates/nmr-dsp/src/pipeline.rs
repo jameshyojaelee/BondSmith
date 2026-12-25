@@ -778,7 +778,69 @@ impl Pipeline1D {
         }
     }
 
-    /// Clear all memoized time-domain and frequency-domain stages.
+fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
+    if let Some(fcor) = recipe.fcor
+        && (!fcor.is_finite() || !(0.0..=2.0).contains(&fcor))
+    {
+        return Err(NmrDspError::InvalidParameter {
+            param: "fcor",
+            reason: format!("must be finite and in 0.0..=2.0 (got {fcor})"),
+        });
+    }
+    if !recipe.manual_shift_delta_ppm.is_finite() {
+        return Err(NmrDspError::InvalidParameter {
+            param: "manual_shift_delta_ppm",
+            reason: format!("must be finite (got {})", recipe.manual_shift_delta_ppm),
+        });
+    }
+    if let Some(p) = recipe.manual_phase {
+        if !p.ph0_deg.is_finite()
+            || !p.ph1_deg.is_finite()
+            || !p.pivot_frac.is_finite()
+            || !(0.0..=1.0).contains(&p.pivot_frac)
+        {
+            return Err(NmrDspError::InvalidParameter {
+                param: "manual_phase",
+                reason: format!(
+                    "ph0_deg/ph1_deg must be finite and pivot_frac in 0.0..=1.0 (got ph0={}, ph1={}, pivot={})",
+                    p.ph0_deg, p.ph1_deg, p.pivot_frac
+                ),
+            });
+        }
+    }
+    match recipe.apodization {
+        Apodization::None => {}
+        Apodization::Em { lb_hz } | Apodization::Traf { lb_hz } => {
+            if !lb_hz.is_finite() {
+                return Err(NmrDspError::InvalidParameter {
+                    param: "apodization.lb_hz",
+                    reason: format!("must be finite (got {lb_hz})"),
+                });
+            }
+        }
+        Apodization::Gm { lb_hz, gb } => {
+            if !lb_hz.is_finite() || !gb.is_finite() || !(0.0..=1.0).contains(&gb) {
+                return Err(NmrDspError::InvalidParameter {
+                    param: "apodization.gm",
+                    reason: format!(
+                        "lb_hz must be finite and gb in 0.0..=1.0 (got lb_hz={lb_hz}, gb={gb})"
+                    ),
+                });
+            }
+        }
+        Apodization::Sine { ssb } | Apodization::Qsine { ssb } => {
+            if !ssb.is_finite() {
+                return Err(NmrDspError::InvalidParameter {
+                    param: "apodization.ssb",
+                    reason: format!("must be finite (got {ssb})"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Clear all memoized time-domain and frequency-domain stages.
     pub fn clear_caches(&mut self) {
         self.td_cache.clear();
         self.freq_cache.clear();
@@ -820,6 +882,7 @@ impl Pipeline1D {
         exp: &Bruker1D,
         recipe: &DspRecipe1D,
     ) -> Result<Processed1D, NmrDspError> {
+        Self::validate_recipe_1d(recipe)?;
         let fid_slice = if recipe.truncate_to_td { exp.fid_td() } else { &exp.fid };
         let positive_finite = |v: f64| v.is_finite() && v > 0.0;
         let acq = &exp.acqus;
@@ -828,6 +891,17 @@ impl Pipeline1D {
             let Some(proc_spec) = exp.processed.as_ref().filter(|p| !p.real.is_empty()) else {
                 return Err(NmrDspError::EmptyInput { what: "fid" });
             };
+            if !proc_spec.real.iter().all(|v| v.is_finite())
+                || proc_spec
+                    .imag
+                    .as_ref()
+                    .is_some_and(|im| !im.iter().all(|v| v.is_finite()))
+            {
+                return Err(NmrDspError::InvalidParameter {
+                    param: "pdata_1r",
+                    reason: "processed spectrum contains NaN or Inf sample(s)".to_string(),
+                });
+            }
             let pr = &proc_spec.procs;
             let sw_hz = pr.sw_p_hz;
             let sf_mhz = pr.sf;
@@ -962,6 +1036,13 @@ impl Pipeline1D {
                 nmr1_flags: flags,
                 cache_hits: 0,
                 warnings: Vec::new(),
+            });
+        }
+
+        if !fid_slice.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+            return Err(NmrDspError::InvalidParameter {
+                param: "fid",
+                reason: "time-domain FID contains NaN or Inf sample(s)".to_string(),
             });
         }
 
