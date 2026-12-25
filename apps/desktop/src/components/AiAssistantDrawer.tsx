@@ -37,6 +37,7 @@ import {
   resolvePickerChoice,
 } from "../data/aiModels";
 import { MarkdownChem } from "./MarkdownChem";
+import { DEFAULT_PANE_LAYOUT, ResizeHandle } from "./ResizeHandle";
 
 type DrawerTab = "assistant" | "providers" | "mcp";
 
@@ -72,6 +73,7 @@ interface ChatEntry {
   readonly toolCalls?: readonly AiToolCall[];
   readonly runningTools?: readonly RunningToolBadge[];
   readonly streaming?: boolean;
+  readonly statusPhase?: string;
   readonly sceneChanged?: boolean;
   readonly meta?: string;
 }
@@ -99,6 +101,9 @@ export interface AiAssistantDrawerProps {
   readonly onConsumeInjectedMessage?: (id: number) => void;
   readonly studyKey?: string;
   readonly studyResetSeq?: number;
+  readonly widthPx?: number;
+  readonly onResizeWidth?: (nextPx: number) => void;
+  readonly resizable?: boolean;
 }
 
 interface ProviderCard {
@@ -440,6 +445,9 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   onConsumeInjectedMessage,
   studyKey,
   studyResetSeq = 0,
+  widthPx,
+  onResizeWidth,
+  resizable = true,
 }) => {
   const [tab, setTab] = useState<DrawerTab>("assistant");
   const [providers, setProviders] = useState<AiProvidersInfo | null>(null);
@@ -473,6 +481,8 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<readonly AiImageAttachment[]>([]);
   const [busy, setBusy] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const streamStartedAtRef = useRef<number | null>(null);
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [selectedKind, setSelectedKind] = useState<AiProviderKind | null>(null);
@@ -591,7 +601,15 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       const evKind = ev.kind ?? (ev as { type?: AiStreamEvent["kind"] }).type;
       if (evKind === "delta" && ev.text) {
         setMessages((prev) =>
-          prev.map((m) => (m.id === entryId ? { ...m, content: m.content + ev.text } : m)),
+          prev.map((m) =>
+            m.id === entryId
+              ? { ...m, content: m.content + ev.text, statusPhase: "Responding…" }
+              : m,
+          ),
+        );
+      } else if (evKind === "status" && ev.phase) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === entryId ? { ...m, statusPhase: ev.phase } : m)),
         );
       } else if (evKind === "tool_start" && ev.name) {
         setMessages((prev) =>
@@ -599,6 +617,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
             m.id === entryId
               ? {
                   ...m,
+                  statusPhase: `Running ${ev.name}…`,
                   runningTools: [
                     ...(m.runningTools ?? []),
                     { name: ev.name!, done: false },
@@ -613,6 +632,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
             m.id === entryId
               ? {
                   ...m,
+                  statusPhase: "Analyzing tool output…",
                   runningTools: (m.runningTools ?? []).map((rt) =>
                     rt.name === ev.name && !rt.done
                       ? { ...rt, done: true, summary: ev.summary }
@@ -678,6 +698,21 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
   }, [messages, busy]);
+
+  useEffect(() => {
+    if (!busy) {
+      streamStartedAtRef.current = null;
+      setElapsedSec(0);
+      return;
+    }
+    const started = streamStartedAtRef.current ?? Date.now();
+    streamStartedAtRef.current = started;
+    setElapsedSec(0);
+    const id = window.setInterval(() => {
+      setElapsedSec((Date.now() - started) / 1000);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [busy]);
 
   // Reload per-study persisted chat history when `studyKey` or `studyResetSeq` changes.
   // - Only migrate the current in-memory transcript & keep an active stream alive when
@@ -918,6 +953,8 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       const requestId = `req_${Date.now()}_${assistantId}`;
 
       activeReqRef.current = { requestId, entryId: assistantId };
+      streamStartedAtRef.current = Date.now();
+      setElapsedSec(0);
       setActiveRequestId(requestId);
       setMessages((prev) => [
         ...prev,
@@ -933,6 +970,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
           content: "",
           runningTools: [],
           streaming: true,
+          statusPhase: activeDisplayModel ? `Thinking (${activeDisplayModel})…` : "Thinking…",
         },
       ]);
       setPrompt("");
@@ -1184,13 +1222,45 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
 
   if (!open) return null;
 
+  const drawerMaxWidth =
+    typeof window !== "undefined" ? Math.max(360, Math.min(860, window.innerWidth - 120)) : 860;
+  const effectiveDrawerWidth = widthPx ?? DEFAULT_PANE_LAYOUT.aiDrawerWidth;
+
   return (
-    <aside className="ai-drawer" role="dialog" aria-label="AI Assistant & MCP Hub">
+    <aside
+      className="ai-drawer"
+      role="dialog"
+      aria-label="AI Assistant & MCP Hub"
+      style={widthPx ? { width: `${widthPx}px` } : undefined}
+    >
+      {resizable && onResizeWidth && (
+        <ResizeHandle
+          label="Resize AI Assistant drawer"
+          direction={-1}
+          value={effectiveDrawerWidth}
+          min={320}
+          max={drawerMaxWidth}
+          defaultValue={DEFAULT_PANE_LAYOUT.aiDrawerWidth}
+          onChange={onResizeWidth}
+          className="bs-resize-handle-drawer"
+        />
+      )}
       <header className="ai-drawer-head">
         <div className="ai-drawer-title">
-          <span className="brand-dot" />
+          <span className={`brand-dot${busy ? " is-pulsing" : ""}`} />
           <strong>AI &amp; MCP</strong>
-          <span className="ai-drawer-shortcut">⇧⌘I</span>
+          {busy ? (
+            <span className="ai-head-working-pill" role="status" aria-live="polite">
+              <span className="ai-thinking-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span>Working · {elapsedSec.toFixed(1)}s</span>
+            </span>
+          ) : (
+            <span className="ai-drawer-shortcut">⇧⌘I</span>
+          )}
         </div>
         <button type="button" className="chrome-icon-btn" onClick={onClose} aria-label="Close AI drawer" title="Close (Esc)">
           ×
@@ -1313,7 +1383,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
               </p>
             )}
             {messages.map((m) => (
-              <div key={m.id} className={`ai-msg ai-msg-${m.role}`}>
+              <div key={m.id} className={`ai-msg ai-msg-${m.role}${m.streaming ? " is-streaming" : ""}`}>
                 {m.images && m.images.length > 0 && (
                   <div className="ai-msg-thumbs">
                     {m.images.map((img, i) => (
@@ -1329,20 +1399,31 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 {m.role === "assistant" ? (
                   <div className="ai-msg-body" style={{ whiteSpace: "normal" }}>
                     {m.content ? (
-                      <MarkdownChem
-                        compact
-                        content={preprocessChemCitations(m.content)}
-                        onFocusAtom={onJumpToAtom}
-                        onFocusPpm={onJumpToPpm}
-                        onFocusCorrelation={onJumpToCorrelation}
-                        onCopyCode={(_code, lang) =>
-                          onToast("ok", lang ? `Copied ${lang} block` : "Copied code block")
-                        }
-                      />
-                    ) : m.streaming ? (
-                      "Thinking…"
+                      <>
+                        <MarkdownChem
+                          compact
+                          content={preprocessChemCitations(m.content)}
+                          onFocusAtom={onJumpToAtom}
+                          onFocusPpm={onJumpToPpm}
+                          onFocusCorrelation={onJumpToCorrelation}
+                          onCopyCode={(_code, lang) =>
+                            onToast("ok", lang ? `Copied ${lang} block` : "Copied code block")
+                          }
+                        />
+                        {m.streaming && <span className="ai-stream-cursor" aria-hidden="true" />}
+                      </>
                     ) : null}
-                    {m.streaming && <span className="ai-stream-cursor" aria-hidden="true" />}
+                    {m.streaming && (
+                      <div className="ai-thinking-bar" role="status" aria-live="polite">
+                        <span className="ai-thinking-dots" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                        <span className="ai-thinking-label">{m.statusPhase || "Thinking…"}</span>
+                        <span className="ai-thinking-timer">{elapsedSec.toFixed(1)}s</span>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="ai-msg-body">
@@ -1363,18 +1444,19 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                   <div className="ai-tool-pills">
                     {m.toolCalls.map((t, i) => {
                       const key = `${m.id}:${i}`;
+                      const isOpen = expanded[key] ?? !t.ok;
                       return (
                         <button
                           key={key}
                           type="button"
-                          className={`ai-tool-pill ${t.ok ? "is-ok" : "is-fail"} ${expanded[key] ? "is-open" : ""}`}
-                          onClick={() => setExpanded((prev) => ({ ...prev, [key]: !prev[key] }))}
+                          className={`ai-tool-pill ${t.ok ? "is-ok" : "is-fail"} ${isOpen ? "is-open" : ""}`}
+                          onClick={() => setExpanded((prev) => ({ ...prev, [key]: !isOpen }))}
                           title={t.summary}
                         >
                           <span>
                             {t.ok ? "✓" : "✕"} {t.name}
                           </span>
-                          {expanded[key] && <span className="ai-tool-summary">{t.summary}</span>}
+                          {isOpen && t.summary && <span className="ai-tool-summary">{t.summary}</span>}
                         </button>
                       );
                     })}

@@ -307,6 +307,7 @@ impl From<&ChatMessage> for MultimodalChatMessage {
 #[allow(clippy::large_enum_variant)]
 pub enum StreamEvent {
     Delta { text: String },
+    Status { phase: String },
     ToolStart { name: String },
     ToolFinish { name: String, summary: String },
     Done { response: ChatResponse },
@@ -1646,6 +1647,18 @@ impl AiClient {
         raw_text: &str,
         ctx: &mut ToolContext,
     ) -> CliToolBlockOutcome {
+        self.execute_cli_tool_blocks_with_events(raw_text, ctx, |_| {})
+    }
+
+    fn execute_cli_tool_blocks_with_events<E>(
+        &self,
+        raw_text: &str,
+        ctx: &mut ToolContext,
+        mut on_event: E,
+    ) -> CliToolBlockOutcome
+    where
+        E: FnMut(StreamEvent),
+    {
         let mut kept_lines: Vec<&str> = Vec::new();
         let mut traces: Vec<ToolCallTrace> = Vec::new();
         let mut outputs: Vec<(String, String, bool)> = Vec::new();
@@ -1673,6 +1686,7 @@ impl AiClient {
                     &mut traces,
                     &mut outputs,
                     &mut last_scene,
+                    &mut on_event,
                 );
                 block_buf.clear();
             } else {
@@ -1691,6 +1705,7 @@ impl AiClient {
                 &mut traces,
                 &mut outputs,
                 &mut last_scene,
+                &mut on_event,
             );
         }
 
@@ -1735,14 +1750,17 @@ impl AiClient {
         }
     }
 
-    fn dispatch_cli_tool_payload(
+    fn dispatch_cli_tool_payload<E>(
         &self,
         payload_str: &str,
         ctx: &mut ToolContext,
         traces: &mut Vec<ToolCallTrace>,
         outputs: &mut Vec<(String, String, bool)>,
         last_scene: &mut Option<SceneGraph>,
-    ) {
+        on_event: &mut E,
+    ) where
+        E: FnMut(StreamEvent),
+    {
         if payload_str.is_empty() {
             return;
         }
@@ -1779,8 +1797,20 @@ impl AiClient {
                 .or_else(|| item.get("input"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            on_event(StreamEvent::ToolStart {
+                name: name.to_owned(),
+            });
+            let before_len = traces.len();
             let (result_json, is_error) =
                 self.run_tool_and_record(name, args, ctx, traces, last_scene);
+            let summary = traces
+                .get(before_len)
+                .map(|t| t.summary.clone())
+                .unwrap_or_default();
+            on_event(StreamEvent::ToolFinish {
+                name: name.to_owned(),
+                summary,
+            });
             outputs.push((name.to_owned(), result_json, is_error));
         }
     }
@@ -1909,6 +1939,7 @@ impl AiClient {
                         prompt,
                         effective_model.as_deref(),
                         &temp_mcp_guard,
+                        false,
                     );
                     let mut output =
                         run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "claude_cli")?;
@@ -1925,6 +1956,7 @@ impl AiClient {
                                 prompt,
                                 Some("sonnet"),
                                 &temp_mcp_guard,
+                                false,
                             );
                             output = run_command_with_timeout(
                                 retry_cmd,
@@ -3069,16 +3101,8 @@ impl AiClient {
                 Err(err) => return Err(map_async_stream_error("ollama", err)),
             }
 
-            let outcome = self.execute_cli_tool_blocks_with_results(&raw_text, ctx);
-            for t in &outcome.traces {
-                on_event(StreamEvent::ToolStart {
-                    name: t.name.clone(),
-                });
-                on_event(StreamEvent::ToolFinish {
-                    name: t.name.clone(),
-                    summary: t.summary.clone(),
-                });
-            }
+            let outcome =
+                self.execute_cli_tool_blocks_with_events(&raw_text, ctx, &mut *on_event);
             if outcome.mutated_scene.is_some() {
                 last_scene = outcome.mutated_scene;
             }
@@ -3152,19 +3176,18 @@ impl AiClient {
             if cancel.load(Ordering::Relaxed) {
                 return Err(AiError::Cancelled);
             }
+            on_event(StreamEvent::Status {
+                phase: if round == 1 {
+                    format!("Thinking ({model_label})…")
+                } else {
+                    format!("Working with tool results (step {round})…")
+                },
+            });
             let prompt = self.build_cli_prompt_with_context(&convo, ctx);
             let raw_text = invoke_once(&prompt, on_event)?;
 
-            let outcome = self.execute_cli_tool_blocks_with_results(&raw_text, ctx);
-            for t in &outcome.traces {
-                on_event(StreamEvent::ToolStart {
-                    name: t.name.clone(),
-                });
-                on_event(StreamEvent::ToolFinish {
-                    name: t.name.clone(),
-                    summary: t.summary.clone(),
-                });
-            }
+            let outcome =
+                self.execute_cli_tool_blocks_with_events(&raw_text, ctx, &mut *on_event);
             if outcome.mutated_scene.is_some() {
                 last_scene = outcome.mutated_scene;
             }
@@ -3255,45 +3278,110 @@ impl AiClient {
                 cancel,
                 on_event,
                 |prompt, emit| {
-                    // Buffer stdout until the process finishes (since `--output-format json` emits a
-                    // single JSON document anyway) so pretty-printed multi-line JSON or raw
-                    // ```bondsmith_tool blocks never leak into `StreamEvent::Delta`, while still
-                    // honoring immediate cancellation via `run_command_streaming_with_cancel`.
-                    let cmd = build_claude_cli_command(
-                        &bin,
-                        &path_env,
-                        &work_dir,
-                        prompt,
-                        effective_model.as_deref(),
-                        &temp_mcp_guard,
-                    );
-                    let mut output = run_command_streaming_with_cancel(
-                        cmd,
-                        None,
-                        CLI_SUBPROCESS_TIMEOUT,
-                        "claude_cli",
-                        cancel,
-                        |_| {},
-                    )?;
-                    if let Some((err_msg, is_model_404)) = parse_claude_cli_error(&output) {
+                    // Stream NDJSON chunks via `--output-format stream-json --verbose
+                    // --include-partial-messages` while suppressing ```bondsmith_tool blocks so
+                    // prose streams live without leaking tool JSON. Also stays 100% compatible
+                    // with single-JSON `--output-format json` responses (e.g. mock CLIs).
+                    let run_once = |model_arg: Option<&str>,
+                                    emit: &mut F|
+                     -> Result<(Output, Option<Value>, String, bool), AiError> {
+                        let cmd = build_claude_cli_command(
+                            &bin,
+                            &path_env,
+                            &work_dir,
+                            prompt,
+                            model_arg,
+                            &temp_mcp_guard,
+                            true,
+                        );
+                        let mut filter = ToolFenceStreamFilter::new();
+                        let mut streamed_raw = String::new();
+                        let mut streamed_any_delta = false;
+                        let mut result_event: Option<Value> = None;
+                        let mut announced_thinking = false;
+
+                        let output = run_command_streaming_with_cancel(
+                            cmd,
+                            None,
+                            CLI_SUBPROCESS_TIMEOUT,
+                            "claude_cli",
+                            cancel,
+                            |line| {
+                                let trimmed = line.trim();
+                                if !trimmed.starts_with('{') {
+                                    return;
+                                }
+                                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                                    return;
+                                };
+                                match v.get("type").and_then(Value::as_str) {
+                                    Some("stream_event") => {
+                                        if let Some(ev) = v.get("event")
+                                            && ev.get("type").and_then(Value::as_str)
+                                                == Some("content_block_delta")
+                                            && let Some(delta) = ev.get("delta")
+                                        {
+                                            match delta.get("type").and_then(Value::as_str) {
+                                                Some("text_delta") => {
+                                                    if let Some(t) =
+                                                        delta.get("text").and_then(Value::as_str)
+                                                        && !t.is_empty()
+                                                    {
+                                                        streamed_raw.push_str(t);
+                                                        for clean in filter.push(t) {
+                                                            if !clean.is_empty() {
+                                                                streamed_any_delta = true;
+                                                                emit(StreamEvent::Delta {
+                                                                    text: clean,
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Some("thinking_delta") if !announced_thinking => {
+                                                    announced_thinking = true;
+                                                    emit(StreamEvent::Status {
+                                                        phase: "Reasoning…".to_owned(),
+                                                    });
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Some("result") => {
+                                        result_event = Some(v);
+                                    }
+                                    _ => {}
+                                }
+                            },
+                        )?;
+                        if let Some(tail) = filter.finish()
+                            && !tail.is_empty()
+                        {
+                            streamed_any_delta = true;
+                            emit(StreamEvent::Delta { text: tail });
+                        }
+                        Ok((output, result_event, streamed_raw, streamed_any_delta))
+                    };
+
+                    let (mut output, mut result_event, mut streamed_raw, mut streamed_any_delta) =
+                        run_once(effective_model.as_deref(), emit)?;
+
+                    if let Some((err_msg, is_model_404)) =
+                        parse_claude_cli_error_with_result(&output, result_event.as_ref())
+                    {
                         if is_model_404 && effective_model.is_none() {
-                            let retry_cmd = build_claude_cli_command(
-                                &bin,
-                                &path_env,
-                                &work_dir,
-                                prompt,
-                                Some("sonnet"),
-                                &temp_mcp_guard,
-                            );
-                            output = run_command_streaming_with_cancel(
-                                retry_cmd,
-                                None,
-                                CLI_SUBPROCESS_TIMEOUT,
-                                "claude_cli",
-                                cancel,
-                                |_| {},
-                            )?;
-                            if let Some((retry_err, _)) = parse_claude_cli_error(&output) {
+                            emit(StreamEvent::Status {
+                                phase: "Retrying with Claude Sonnet…".to_owned(),
+                            });
+                            let retry = run_once(Some("sonnet"), emit)?;
+                            output = retry.0;
+                            result_event = retry.1;
+                            streamed_raw = retry.2;
+                            streamed_any_delta = retry.3;
+                            if let Some((retry_err, _)) =
+                                parse_claude_cli_error_with_result(&output, result_event.as_ref())
+                            {
                                 return Err(AiError::Provider {
                                     provider: "claude_cli".to_owned(),
                                     message: retry_err,
@@ -3307,10 +3395,24 @@ impl AiClient {
                             });
                         }
                     }
-                    let raw_text = extract_claude_cli_result(&output.stdout);
-                    let visible = strip_bondsmith_tool_blocks(&raw_text);
-                    if !visible.is_empty() {
-                        emit(StreamEvent::Delta { text: visible });
+
+                    let raw_text = result_event
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("result")
+                                .or_else(|| v.get("text"))
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!streamed_raw.is_empty()).then_some(streamed_raw))
+                        .unwrap_or_else(|| extract_claude_cli_result(&output.stdout));
+
+                    if !streamed_any_delta {
+                        let visible = strip_bondsmith_tool_blocks(&raw_text);
+                        if !visible.is_empty() {
+                            emit(StreamEvent::Delta { text: visible });
+                        }
                     }
                     Ok(raw_text)
                 },
@@ -3750,6 +3852,93 @@ fn strip_bondsmith_tool_blocks(raw_text: &str) -> String {
     cleaned.trim().to_owned()
 }
 
+/// Incremental filter that streams prose deltas in real time while suppressing fenced
+/// ```` ```bondsmith_tool ```` blocks (even when fence markers span chunk boundaries).
+#[cfg(not(target_os = "ios"))]
+struct ToolFenceStreamFilter {
+    in_tool_block: bool,
+    pending_line: String,
+    at_line_start: bool,
+}
+
+#[cfg(not(target_os = "ios"))]
+impl ToolFenceStreamFilter {
+    fn new() -> Self {
+        Self {
+            in_tool_block: false,
+            pending_line: String::new(),
+            at_line_start: true,
+        }
+    }
+
+    fn is_tool_fence_open(line: &str) -> bool {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix("```")
+            .is_some_and(|rest| rest.trim().eq_ignore_ascii_case("bondsmith_tool"))
+    }
+
+    fn could_still_be_tool_fence_open(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if "```bondsmith_tool".starts_with(&lower) {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("```") {
+            let after_ws = rest.trim_start();
+            return after_ws.is_empty() || "bondsmith_tool".starts_with(after_ws);
+        }
+        false
+    }
+
+    fn push(&mut self, chunk: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for ch in chunk.chars() {
+            if ch == '\n' {
+                if self.in_tool_block {
+                    if self.pending_line.trim() == "```" {
+                        self.in_tool_block = false;
+                    }
+                    self.pending_line.clear();
+                } else if self.at_line_start && Self::is_tool_fence_open(&self.pending_line) {
+                    self.in_tool_block = true;
+                    self.pending_line.clear();
+                } else {
+                    self.pending_line.push('\n');
+                    out.push(std::mem::take(&mut self.pending_line));
+                }
+                self.at_line_start = true;
+            } else {
+                self.pending_line.push(ch);
+                if !self.in_tool_block
+                    && (!self.at_line_start || !Self::could_still_be_tool_fence_open(&self.pending_line))
+                {
+                    out.push(std::mem::take(&mut self.pending_line));
+                    self.at_line_start = false;
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.in_tool_block {
+            self.pending_line.clear();
+            return None;
+        }
+        if self.pending_line.is_empty()
+            || (self.at_line_start && Self::is_tool_fence_open(&self.pending_line))
+        {
+            self.pending_line.clear();
+            return None;
+        }
+        Some(std::mem::take(&mut self.pending_line))
+    }
+}
+
 #[cfg(not(target_os = "ios"))]
 fn build_claude_cli_command(
     bin: &Path,
@@ -3758,17 +3947,21 @@ fn build_claude_cli_command(
     prompt: &str,
     model_override: Option<&str>,
     temp_mcp_guard: &TempMcpConfigFile,
+    stream_json: bool,
 ) -> Command {
     let mut cmd = Command::new(bin);
     cmd.current_dir(work_dir).env("PATH", path_env).args([
         "-p",
         prompt,
         "--output-format",
-        "json",
+        if stream_json { "stream-json" } else { "json" },
         "--no-session-persistence",
         "--tools",
         "",
     ]);
+    if stream_json {
+        cmd.args(["--verbose", "--include-partial-messages"]);
+    }
     if let Some(model) = model_override {
         cmd.arg("--model").arg(model);
     }
@@ -3778,12 +3971,28 @@ fn build_claude_cli_command(
     cmd
 }
 
-/// Parses a `claude --output-format json` result and detects both non-zero exit codes
-/// and JSON-level `"is_error": true` responses (returning `(clean_message, is_model_404)`).
+/// Parses a `claude --output-format json` or `stream-json` result and detects both non-zero exit
+/// codes and JSON-level `"is_error": true` responses (returning `(clean_message, is_model_404)`).
 #[cfg(not(target_os = "ios"))]
 fn parse_claude_cli_error(output: &Output) -> Option<(String, bool)> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+    parse_claude_cli_error_with_result(output, None)
+}
+
+#[cfg(not(target_os = "ios"))]
+fn parse_claude_cli_error_with_result(
+    output: &Output,
+    result_event: Option<&Value>,
+) -> Option<(String, bool)> {
+    let parsed_stdout;
+    let json_val = match result_event {
+        Some(v) => Some(v),
+        None => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parsed_stdout = serde_json::from_str::<Value>(stdout.trim()).ok();
+            parsed_stdout.as_ref()
+        }
+    };
+    if let Some(v) = json_val {
         let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         if is_err || !output.status.success() {
             let api_status = v.get("api_error_status").and_then(Value::as_u64);

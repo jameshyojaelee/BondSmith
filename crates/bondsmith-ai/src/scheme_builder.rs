@@ -1,7 +1,7 @@
 //! Declarative reaction-scheme builder, RDKit CoordGen molecule placement, and
 //! scene styling/annotation mutators producing validated `v0.2` [`SceneGraph`]s.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chem_model::{
     ArrowId, ArrowKind, AtomBadge, AtomId, BondId, BondOrder, BondStereo, ChemStamp, ChemStampKind,
@@ -9,10 +9,313 @@ use chem_model::{
     SceneGraph, SchemeArrow, SchemeShape, SchemeShapeKind, ShapeId, StampId, TextAlign, TextBox,
     TextBoxId,
 };
-use chem_rdkit_bridge::{BondKind, Molecule2D, WedgeKind};
+use chem_rdkit_bridge::mass::element_symbol;
+use chem_rdkit_bridge::{
+    Atom2D, Bond2D, BondKind, BondStereo as BridgeBondStereo, ChiralTag, CipLabel, Layout,
+    Molecule2D, StereoElement, StereoKind, StereoSpecified, WedgeKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AiError;
+
+fn atomic_number_for_symbol(raw: &str) -> u8 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "R" {
+        return 0;
+    }
+    if trimmed == "D" || trimmed == "T" {
+        return 1;
+    }
+    for z in 1u8..=118u8 {
+        if let Some(sym) = element_symbol(z)
+            && sym.eq_ignore_ascii_case(trimmed)
+        {
+            return z;
+        }
+    }
+    0
+}
+
+fn scene_median_bond_len(scene: &SceneGraph) -> f64 {
+    let by_id: BTreeMap<AtomId, Point2D> =
+        scene.atoms.iter().map(|a| (a.id, a.position)).collect();
+    let mut lens: Vec<f64> = scene
+        .bonds
+        .iter()
+        .filter_map(|b| {
+            let p1 = by_id.get(&b.begin)?;
+            let p2 = by_id.get(&b.end)?;
+            let d = (p2.x - p1.x).hypot(p2.y - p1.y);
+            (d.is_finite() && d > 1e-4).then_some(d)
+        })
+        .collect();
+    if lens.is_empty() {
+        return 14.4;
+    }
+    lens.sort_by(f64::total_cmp);
+    lens[lens.len() / 2]
+}
+
+fn count_connected_fragments(n_atoms: usize, bonds: &[(usize, usize)]) -> u32 {
+    if n_atoms == 0 {
+        return 0;
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_atoms];
+    for &(a, b) in bonds {
+        if a < n_atoms && b < n_atoms {
+            adj[a].push(b);
+            adj[b].push(a);
+        }
+    }
+    let mut visited = vec![false; n_atoms];
+    let mut comps = 0u32;
+    let mut q = VecDeque::new();
+    for start in 0..n_atoms {
+        if visited[start] {
+            continue;
+        }
+        comps += 1;
+        visited[start] = true;
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+    comps
+}
+
+/// Converts a pure-Rust [`SceneGraph`] into a [`Molecule2D`] compatible with all downstream
+/// chemistry, mass/HRMS, NMR, medchem, and scheme-builder tools when native RDKit is absent.
+#[must_use]
+pub fn scene_to_molecule2d_fallback(scene: &SceneGraph, smiles_hint: Option<&str>) -> Molecule2D {
+    let scale = 1.0 / scene_median_bond_len(scene);
+    let mut id_to_idx: BTreeMap<AtomId, usize> = BTreeMap::new();
+    for (i, a) in scene.atoms.iter().enumerate() {
+        id_to_idx.insert(a.id, i);
+    }
+
+    let mut aromatic_atoms = vec![false; scene.atoms.len()];
+    let mut bond_pairs: Vec<(usize, usize)> = Vec::with_capacity(scene.bonds.len());
+    for b in &scene.bonds {
+        if let (Some(&ia), Some(&ib)) = (id_to_idx.get(&b.begin), id_to_idx.get(&b.end)) {
+            bond_pairs.push((ia, ib));
+            if b.order == BondOrder::Aromatic {
+                aromatic_atoms[ia] = true;
+                aromatic_atoms[ib] = true;
+            }
+        }
+    }
+
+    let canonical_smiles = chem_model::naming::scene_to_smiles(scene)
+        .or_else(|| smiles_hint.map(|s| s.trim().to_owned()))
+        .unwrap_or_default();
+
+    let (atom_cips, bond_cips) = if !canonical_smiles.is_empty() {
+        chem_model::naming::smiles_cip_labels(&canonical_smiles)
+            .or_else(|| smiles_hint.and_then(chem_model::naming::smiles_cip_labels))
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let atom_cip_map: BTreeMap<usize, CipLabel> = atom_cips
+        .into_iter()
+        .map(|(i, c)| (i, CipLabel::from(c.to_string())))
+        .collect();
+    let bond_cip_map: BTreeMap<usize, CipLabel> = bond_cips
+        .into_iter()
+        .map(|(i, c)| (i, CipLabel::from(c.to_string())))
+        .collect();
+
+    let mut atoms = Vec::with_capacity(scene.atoms.len());
+    let mut stereo = Vec::new();
+    let mut net_charge = 0i32;
+
+    for (i, a) in scene.atoms.iter().enumerate() {
+        let mut z = atomic_number_for_symbol(&a.element);
+        let mut iso = a.isotope.unwrap_or(0);
+        if a.element.trim() == "D" && iso == 0 {
+            iso = 2;
+        } else if a.element.trim() == "T" && iso == 0 {
+            iso = 3;
+        }
+        let symbol = if z == 0 {
+            a.element.clone()
+        } else {
+            element_symbol(z).unwrap_or(&a.element).to_owned()
+        };
+        if symbol == "*" {
+            z = 0;
+        }
+        let cip = a
+            .cip
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| CipLabel::from(s.to_owned()))
+            .or_else(|| atom_cip_map.get(&i).cloned());
+        if let Some(ref lbl) = cip {
+            stereo.push(StereoElement {
+                kind: StereoKind::Atom,
+                index: i as u32,
+                specified: StereoSpecified::Specified,
+                cip: Some(lbl.clone()),
+            });
+        }
+        let fc = i32::from(a.formal_charge);
+        net_charge += fc;
+        atoms.push(Atom2D {
+            idx: i as u32,
+            symbol,
+            atomic_num: z,
+            isotope: iso,
+            formal_charge: fc,
+            num_hs: u32::from(a.implicit_h),
+            num_radical_electrons: u32::from(a.radical_electrons),
+            aromatic: aromatic_atoms[i],
+            x: a.position.x * scale,
+            y: a.position.y * scale,
+            cip,
+            chiral_tag: ChiralTag::None,
+        });
+    }
+
+    let mut bonds = Vec::with_capacity(scene.bonds.len());
+    for (i, b) in scene.bonds.iter().enumerate() {
+        let (Some(&ia), Some(&ib)) = (id_to_idx.get(&b.begin), id_to_idx.get(&b.end)) else {
+            continue;
+        };
+        let kind = match b.order {
+            BondOrder::Single => BondKind::Single,
+            BondOrder::Double => BondKind::Double,
+            BondOrder::Triple => BondKind::Triple,
+            BondOrder::Quadruple => BondKind::Quadruple,
+            BondOrder::Aromatic => BondKind::Aromatic,
+        };
+        let wedge = match b.stereo {
+            BondStereo::SolidWedge => WedgeKind::Wedge,
+            BondStereo::HashedWedge => WedgeKind::Hash,
+            BondStereo::Wavy => WedgeKind::Wavy,
+            BondStereo::None
+            | BondStereo::Bold
+            | BondStereo::Dashed
+            | BondStereo::FrontUndercut => WedgeKind::None,
+        };
+        let cip = b
+            .cip
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| CipLabel::from(s.to_owned()))
+            .or_else(|| bond_cip_map.get(&i).cloned());
+        let bond_stereo = match cip.as_ref() {
+            Some(CipLabel::E) => BridgeBondStereo::E,
+            Some(CipLabel::Z) => BridgeBondStereo::Z,
+            _ => BridgeBondStereo::None,
+        };
+        if let Some(ref lbl) = cip {
+            stereo.push(StereoElement {
+                kind: StereoKind::Bond,
+                index: i as u32,
+                specified: StereoSpecified::Specified,
+                cip: Some(lbl.clone()),
+            });
+        }
+        bonds.push(Bond2D {
+            idx: i as u32,
+            begin: ia as u32,
+            end: ib as u32,
+            kind,
+            aromatic: b.order == BondOrder::Aromatic,
+            wedge,
+            cip,
+            stereo: bond_stereo,
+            crossed: b.order == BondOrder::Double && b.stereo == BondStereo::Wavy,
+        });
+    }
+
+    let num_fragments = count_connected_fragments(atoms.len(), &bond_pairs);
+    let mut mol = Molecule2D {
+        abi: 1,
+        layout: Layout::Input,
+        canonical_smiles,
+        inchi: None,
+        inchikey: None,
+        inchi_return_code: -1,
+        inchi_message: Some("Pure-Rust engine (optional RDKit bridge not installed)".to_owned()),
+        rdkit_formula: String::new(),
+        rdkit_avg_mw: 0.0,
+        rdkit_exact_mw: 0.0,
+        net_charge,
+        num_fragments,
+        stereo,
+        atoms,
+        bonds,
+        molblock_v3000: String::new(),
+    };
+    let comp = mol.composition();
+    mol.rdkit_formula = comp.hill_formula();
+    mol.rdkit_avg_mw = comp.average_mass().unwrap_or(0.0);
+    mol.rdkit_exact_mw = comp.monoisotopic_mass().unwrap_or(0.0);
+    mol
+}
+
+/// Parses a SMILES string into a 2D [`Molecule2D`], using native RDKit + CoordGen when available
+/// and seamlessly falling back to BondSmith's pure-Rust depictor (`chem_model::naming::scene_from_smiles`)
+/// when the optional native RDKit library is not installed.
+///
+/// When RDKit *is* loaded, RDKit's sanitization/parse error is returned directly (never bypassed).
+pub fn smiles_to_molecule2d_with_bridge(
+    smiles: &str,
+    bridge: Option<&chem_rdkit_bridge::RdkitBridge>,
+) -> Result<Molecule2D, AiError> {
+    let trimmed = smiles.trim();
+    if trimmed.is_empty() {
+        return Err(AiError::Chemistry("SMILES string must not be empty".to_owned()));
+    }
+    if let Some(rd) = bridge {
+        return rd
+            .from_smiles(trimmed)
+            .map_err(|e| AiError::Chemistry(format!("RDKit SMILES parse failed: {e}")));
+    }
+    let dep = chem_model::naming::scene_from_smiles(trimmed, "acs_journal_14_4pt", 14.4)
+        .ok_or_else(|| {
+            AiError::Chemistry(format!(
+                "invalid SMILES `{trimmed}`: could not parse or depict in pure-Rust engine"
+            ))
+        })?;
+    if dep.scene.atoms.is_empty() {
+        return Err(AiError::Chemistry(format!(
+            "SMILES `{trimmed}` produced an empty structure"
+        )));
+    }
+    Ok(scene_to_molecule2d_fallback(&dep.scene, Some(trimmed)))
+}
+
+/// Convenience wrapper for [`smiles_to_molecule2d_with_bridge`] that probes the global RDKit
+/// bridge once and falls back to the pure-Rust SMILES depictor when RDKit is unavailable.
+pub fn smiles_to_molecule2d(smiles: &str) -> Result<Molecule2D, AiError> {
+    let bridge = chem_rdkit_bridge::bridge().ok();
+    smiles_to_molecule2d_with_bridge(smiles, bridge)
+}
+
+/// Parses a V2000/V3000 molblock into a [`Molecule2D`], using native RDKit when available and
+/// falling back to `chem_model::import::import_mol` when RDKit is unavailable.
+pub fn molblock_to_molecule2d(molblock: &str) -> Result<Molecule2D, AiError> {
+    if let Ok(rd) = chem_rdkit_bridge::bridge() {
+        return rd
+            .properties_from_molblock(molblock)
+            .map_err(|e| AiError::Chemistry(format!("RDKit molblock parse failed: {e}")));
+    }
+    let scene = chem_model::import::import_mol(molblock)
+        .map_err(|e| AiError::Chemistry(format!("molblock parse failed: {e}")))?;
+    if scene.atoms.is_empty() {
+        return Err(AiError::Chemistry("molblock contains no atoms".to_owned()));
+    }
+    Ok(scene_to_molecule2d_fallback(&scene, None))
+}
 
 /// Converts an RDKit [`Molecule2D`] (Y-up, ~1.0 bond length) into `(atoms, bonds)` scaled to
 /// `style.geometry.fixed_bond_length_pt` and centered at `(0, 0)`.
@@ -537,12 +840,13 @@ impl PreparedItem {
 }
 
 /// Compiles a declarative [`ReactionSchemeSpec`] into an auto-spaced, zero-overlap `v0.2`
-/// [`SceneGraph`] using `chem-rdkit-bridge` CoordGen layouts.
+/// [`SceneGraph`] using `chem-rdkit-bridge` CoordGen layouts when available, or BondSmith's
+/// pure-Rust SMILES depictor when RDKit is not installed.
 pub fn build_reaction_scheme(
     spec: &ReactionSchemeSpec,
     style: &JournalStyle,
 ) -> Result<(SceneGraph, BuiltSchemeSummary), AiError> {
-    let bridge = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
+    let bridge = chem_rdkit_bridge::bridge().ok();
 
     let panels: Vec<SchemePanelSpec> = if !spec.panels.is_empty() {
         spec.panels.clone()
@@ -862,7 +1166,7 @@ pub fn build_reaction_scheme(
 
 fn prepare_item(
     item: &SchemeItemSpec,
-    bridge: &chem_rdkit_bridge::RdkitBridge,
+    bridge: Option<&chem_rdkit_bridge::RdkitBridge>,
     style: &JournalStyle,
     ids: &mut NextIds,
 ) -> Result<PreparedItem, AiError> {
@@ -881,9 +1185,7 @@ fn prepare_item(
             radicals,
             ring_fills,
         } => {
-            let mol = bridge
-                .from_smiles(smiles.trim())
-                .map_err(|e| AiError::Chemistry(format!("invalid SMILES `{smiles}`: {e}")))?;
+            let mol = smiles_to_molecule2d_with_bridge(smiles.trim(), bridge)?;
             let (mut atoms, mut bonds, (min, max)) = molecule_to_fragment(
                 &mol,
                 style,

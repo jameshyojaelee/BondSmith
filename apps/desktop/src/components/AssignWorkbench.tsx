@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { DrawCanvas, EMPTY_DRAW_SELECTION } from "../canvas/DrawCanvas";
+import { DEFAULT_PANE_LAYOUT, ResizeHandle } from "./ResizeHandle";
 import {
   SpectraCanvas,
   type PredictedShiftMarker,
@@ -71,6 +72,8 @@ export interface AssignWorkbenchProps {
   readonly onAcceptAutoAssignAll?: () => void | Promise<void>;
   readonly onAcceptAutoAssignOne?: (atomId: string, multipletId: string) => void | Promise<void>;
   readonly autoAssignBusy?: boolean;
+  readonly splitPct?: number;
+  readonly onResizeSplitPct?: (nextPct: number) => void;
 }
 
 type ConfidenceTier = "high" | "good" | "check";
@@ -437,7 +440,10 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
   onAcceptAutoAssignAll,
   onAcceptAutoAssignOne,
   autoAssignBusy = false,
+  splitPct = DEFAULT_PANE_LAYOUT.assignSplitPct,
+  onResizeSplitPct,
 }) => {
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const [armedMultipletId, setArmedMultipletId] = useState<string | null>(null);
   const [hoveredAtomId, setHoveredAtomId] = useState<string | null>(null);
   const [hoveredMultipletId, setHoveredMultipletId] = useState<string | null>(null);
@@ -922,7 +928,15 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
         </section>
       )}
 
-      <div className="assign-split-panes">
+      <div
+        ref={splitContainerRef}
+        className={`assign-split-panes${onResizeSplitPct ? " has-resizer" : ""}`}
+        style={
+          onResizeSplitPct
+            ? { gridTemplateColumns: `${splitPct}% 6px minmax(0, 1fr)` }
+            : undefined
+        }
+      >
         <div className="assign-pane assign-pane-left">
           <div className="assign-pane-label">
             <span>Structure · Click atom to link{armedLabel ? ` to ${armedLabel}` : ""}</span>
@@ -993,6 +1007,21 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
             highlightedPredictedAtomId={hoveredAtomId}
           />
         </div>
+
+        {onResizeSplitPct && (
+          <ResizeHandle
+            label="Resize Structure and 1D NMR split"
+            direction={1}
+            value={splitPct}
+            min={25}
+            max={75}
+            defaultValue={DEFAULT_PANE_LAYOUT.assignSplitPct}
+            unit="pct"
+            containerRef={splitContainerRef}
+            onChange={onResizeSplitPct}
+            className="bs-resize-handle-split"
+          />
+        )}
 
         <div className="assign-pane assign-pane-right">
           <div className="assign-pane-label">

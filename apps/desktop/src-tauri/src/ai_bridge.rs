@@ -656,6 +656,12 @@ pub async fn ai_chat_stream(
                         json!({ "request_id": id_emit, "kind": "delta", "text": text }),
                     );
                 }
+                StreamEvent::Status { phase } => {
+                    let _ = app_emit.emit(
+                        AI_STREAM_EVENT,
+                        json!({ "request_id": id_emit, "kind": "status", "phase": phase }),
+                    );
+                }
                 StreamEvent::ToolStart { name } => {
                     let _ = app_emit.emit(
                         AI_STREAM_EVENT,

@@ -122,7 +122,7 @@ use crate::rdkit_gates::{
 use crate::reagents::lookup_reagent;
 use crate::scheme_builder::{
     ReactionSchemeSpec, StyleAnnotateSpec, add_molecule_to_scene, build_reaction_scheme,
-    molecule_to_fragment, style_and_annotate_scene,
+    molblock_to_molecule2d, molecule_to_fragment, smiles_to_molecule2d, style_and_annotate_scene,
 };
 
 /// Maximum inline SVG size returned directly in JSON tool outputs (512 KiB).
@@ -4132,24 +4132,19 @@ fn exec_lookup_reagent(args: Value) -> Result<ToolExecutionOutput, AiError> {
 }
 
 fn exec_analyze_molecule(args: Value) -> Result<ToolExecutionOutput, AiError> {
-    let bridge = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
     let mol = if let Some(smiles) = args
         .get("smiles")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        bridge
-            .from_smiles(smiles)
-            .map_err(|e| AiError::Chemistry(format!("RDKit SMILES parse failed: {e}")))?
+        smiles_to_molecule2d(smiles)?
     } else if let Some(mb) = args
         .get("molblock")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        bridge
-            .properties_from_molblock(mb)
-            .map_err(|e| AiError::Chemistry(format!("RDKit molblock parse failed: {e}")))?
+        molblock_to_molecule2d(mb)?
     } else {
         return Err(AiError::InvalidArgs {
             tool: "analyze_molecule".to_owned(),
@@ -4226,10 +4221,7 @@ fn exec_add_molecule(args: Value, ctx: &mut ToolContext) -> Result<ToolExecution
         })?;
     let style_id = args.get("style_id").and_then(Value::as_str);
     let style = ctx.resolve_style(style_id)?;
-    let bridge = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
-    let mol = bridge
-        .from_smiles(smiles)
-        .map_err(|e| AiError::Chemistry(e.to_string()))?;
+    let mol = smiles_to_molecule2d(smiles)?;
 
     let mut scene = if let Some(bridge) = resolve_live_bridge_info(ctx)
         && let Some(live_scene) = fetch_live_scene(&bridge)
@@ -4899,10 +4891,7 @@ fn exec_check_consistency(
             message: "`smiles` is required".to_owned(),
         })?;
 
-    let bridge = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
-    let mol = bridge
-        .from_smiles(smiles)
-        .map_err(|e| AiError::Chemistry(e.to_string()))?;
+    let mol = smiles_to_molecule2d(smiles)?;
 
     let (peaks, inferred_nuc, inferred_solvent, temp_k, pre_excluded) = match args.get("bruker_path") {
         Some(v) if !v.is_null() => {
@@ -5088,10 +5077,7 @@ fn exec_draft_experimental(
             tool: "draft_experimental_section".to_owned(),
             message: e.to_string(),
         })?;
-    let bridge = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
-    let mol = bridge
-        .from_smiles(req.smiles.trim())
-        .map_err(|e| AiError::Chemistry(e.to_string()))?;
+    let mol = smiles_to_molecule2d(req.smiles.trim())?;
     let draft = draft_experimental_section(&req, &mol)?;
     let summary = format!(
         "Drafted {:?} Experimental Section for {} ({})",
@@ -5614,8 +5600,7 @@ fn exec_validate_structure(
     };
 
     let (warnings, atom_count, bond_count) = if let Some(smiles) = smiles_opt {
-        let rd = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
-        match rd.from_smiles(smiles) {
+        match smiles_to_molecule2d(smiles) {
             Ok(mol) => {
                 let style = ctx.resolve_style(None)?;
                 let mut next_atom_id = 1u64;
@@ -6762,10 +6747,7 @@ fn resolve_predict_molecule(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let rd = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
-        let mol = rd
-            .from_smiles(smiles)
-            .map_err(|e| AiError::Chemistry(format!("RDKit SMILES parse failed: {e}")))?;
+        let mol = smiles_to_molecule2d(smiles)?;
         let canonical = mol.canonical_smiles.clone();
         return Ok((
             molecule2d_to_predict_molecule(&mol),
@@ -7578,10 +7560,7 @@ fn exec_compute_medchem_descriptors(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let rd = chem_rdkit_bridge::bridge().map_err(|e| AiError::Chemistry(e.to_string()))?;
-        let mol = rd
-            .from_smiles(smiles)
-            .map_err(|e| AiError::Chemistry(format!("RDKit SMILES parse failed: {e}")))?;
+        let mol = smiles_to_molecule2d(smiles)?;
         let desc = compute_descriptors(&mol);
         let comp = mol.composition();
         (desc, comp, "smiles", Some(mol.canonical_smiles))

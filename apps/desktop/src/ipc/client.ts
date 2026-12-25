@@ -2649,9 +2649,10 @@ export interface AiStreamMessage {
 
 export interface AiStreamEvent {
   readonly request_id: string;
-  readonly kind?: "delta" | "tool_start" | "tool_finish" | "done" | "error";
-  readonly type?: "delta" | "tool_start" | "tool_finish" | "done" | "error";
+  readonly kind?: "delta" | "status" | "tool_start" | "tool_finish" | "done" | "error";
+  readonly type?: "delta" | "status" | "tool_start" | "tool_finish" | "done" | "error";
   readonly text?: string;
+  readonly phase?: string;
   readonly name?: string;
   readonly summary?: string;
   readonly message?: string;

@@ -79,6 +79,13 @@ import {
 import type { SpectraOverlayItem } from "./components/SpectraStackBar";
 import { StatusBar } from "./components/StatusBar";
 import {
+  DEFAULT_PANE_LAYOUT,
+  ResizeHandle,
+  readPaneLayoutPrefs,
+  writePaneLayoutPrefs,
+  type PaneLayoutPrefs,
+} from "./components/ResizeHandle";
+import {
   StudyTree,
   type CompoundSpectrumBadge,
   type SampleStructure,
@@ -1479,6 +1486,15 @@ export const App: React.FC = () => {
   const setRecoveryChecked = useMemo(() => makeStudySetter("recoveryChecked"), [makeStudySetter]);
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [paneLayout, setPaneLayout] = useState<PaneLayoutPrefs>(readPaneLayoutPrefs);
+  const assign2DSplitRef = useRef<HTMLDivElement | null>(null);
+  const updatePaneLayout = useCallback((patch: Partial<PaneLayoutPrefs>) => {
+    setPaneLayout((prev) => {
+      const next = { ...prev, ...patch };
+      writePaneLayoutPrefs(next);
+      return next;
+    });
+  }, []);
   const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null);
   const [leaveBusy, setLeaveBusy] = useState<boolean>(false);
   const [pendingAiPrompt, setPendingAiPrompt] = useState<PendingAiPrompt | null>(null);
@@ -7771,7 +7787,10 @@ export const App: React.FC = () => {
     } else {
       setActiveMode("draw");
       drawRef.current?.clearSelection();
-      void syncAfterChange().then(() => toast("info", "Canvas updated by MCP client · Undo with ⌘Z"));
+      void syncAfterChange().then(() => {
+        window.requestAnimationFrame(() => drawRef.current?.fitCamera());
+        toast("info", "Canvas updated by MCP client · Undo with ⌘Z");
+      });
     }
   };
 
@@ -8247,9 +8266,17 @@ export const App: React.FC = () => {
   const effectiveShowInspector = isCompactMobile ? mobileInspectorOpen : showInspector;
   const mobileScrimVisible = isCompactMobile && (mobileToolsOpen || mobileInspectorOpen);
 
+  const shellLayoutStyle = !isCompactMobile
+    ? ({
+        "--tree-w": `${paneLayout.treeWidth}px`,
+        "--inspector-w": `${paneLayout.inspectorWidth}px`,
+      } as React.CSSProperties)
+    : undefined;
+
   return (
     <div
       className={`app-shell${mobileHost ? " is-osi-mobile" : ""}${isCompactMobile ? " is-osi-compact" : ""}${isPhoneMobile ? " is-osi-phone" : ""}`}
+      style={shellLayoutStyle}
     >
       {mobileHost ? (
         <MobileHostBar
@@ -8474,6 +8501,18 @@ export const App: React.FC = () => {
               />
             </div>
           </div>
+        )}
+
+        {!isCompactMobile && effectiveShowStudyTree && (
+          <ResizeHandle
+            label="Resize Study sidebar"
+            direction={1}
+            value={paneLayout.treeWidth}
+            min={160}
+            max={460}
+            defaultValue={DEFAULT_PANE_LAYOUT.treeWidth}
+            onChange={(treeWidth) => updatePaneLayout({ treeWidth })}
+          />
         )}
 
         {effectiveShowToolRailInline && (
@@ -8843,7 +8882,15 @@ export const App: React.FC = () => {
                     {joint2DReport ? ` · score ${joint2DReport.overall_score.toFixed(1)}` : ""}
                   </span>
                 </div>
-                <div className="assign-split-panes">
+                <div
+                  ref={assign2DSplitRef}
+                  className={`assign-split-panes${!isCompactMobile ? " has-resizer" : ""}`}
+                  style={
+                    !isCompactMobile
+                      ? { gridTemplateColumns: `${paneLayout.assignSplitPct}% 6px minmax(0, 1fr)` }
+                      : undefined
+                  }
+                >
                   <div className="assign-pane assign-pane-left">
                     <div className="assign-pane-label">
                       <span>Structure · 2D Correlation Arcs ({correlationArcs.length})</span>
@@ -8876,6 +8923,20 @@ export const App: React.FC = () => {
                       showAtomNumbers={showAtomNumbers}
                     />
                   </div>
+                  {!isCompactMobile && (
+                    <ResizeHandle
+                      label="Resize Structure and 2D NMR split"
+                      direction={1}
+                      value={paneLayout.assignSplitPct}
+                      min={25}
+                      max={75}
+                      defaultValue={DEFAULT_PANE_LAYOUT.assignSplitPct}
+                      unit="pct"
+                      containerRef={assign2DSplitRef}
+                      onChange={(assignSplitPct) => updatePaneLayout({ assignSplitPct })}
+                      className="bs-resize-handle-split"
+                    />
+                  )}
                   <div className="assign-pane assign-pane-right">
                     <div className="assign-pane-label">
                       <span>
@@ -9019,11 +9080,29 @@ export const App: React.FC = () => {
                   onAcceptAutoAssignAll={handleAcceptAutoAssignAll}
                   onAcceptAutoAssignOne={handleAcceptAutoAssignOne}
                   autoAssignBusy={autoAssignBusy}
+                  splitPct={paneLayout.assignSplitPct}
+                  onResizeSplitPct={
+                    !isCompactMobile
+                      ? (assignSplitPct) => updatePaneLayout({ assignSplitPct })
+                      : undefined
+                  }
                 />
               </>
             )
           )}
         </section>
+
+        {!isCompactMobile && effectiveShowInspector && (activeMode === "draw" || activeMode === "spectra") && (
+          <ResizeHandle
+            label="Resize Inspector sidebar"
+            direction={-1}
+            value={paneLayout.inspectorWidth}
+            min={240}
+            max={580}
+            defaultValue={DEFAULT_PANE_LAYOUT.inspectorWidth}
+            onChange={(inspectorWidth) => updatePaneLayout({ inspectorWidth })}
+          />
+        )}
 
         {effectiveShowInspector && activeMode === "draw" && (
           <div className={isCompactMobile ? "osi-mobile-drawer osi-drawer-right" : "osi-panel-pass"}>
@@ -9679,10 +9758,14 @@ export const App: React.FC = () => {
               setActiveMode("draw");
               drawRef.current?.clearSelection();
               await syncAfterChange();
+              window.requestAnimationFrame(() => drawRef.current?.fitCamera());
             }}
             onUndoAiEdit={() => runAction("history.undo", undefined, "Undid AI edit")}
             onOpenUpdates={openUpdates}
             onToast={toast}
+            widthPx={!isCompactMobile ? paneLayout.aiDrawerWidth : undefined}
+            onResizeWidth={(aiDrawerWidth) => updatePaneLayout({ aiDrawerWidth })}
+            resizable={!isCompactMobile}
             pendingAiPrompt={pendingAiPrompt}
             onConsumePendingAiPrompt={(id) =>
               setPendingAiPrompt((cur) => (cur && cur.id === id ? null : cur))
