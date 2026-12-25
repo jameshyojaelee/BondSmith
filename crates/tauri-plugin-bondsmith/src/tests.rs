@@ -20,10 +20,12 @@ use crate::state::{
 use crate::v04_dto::OVERLAY_TRACE_PALETTE;
 
 /// Commands `client.ts` never sends inside the iOS host: native dialogs, the updater, the MCP hub,
-/// Finder launches, and desktop-only v0.5 commands (2D NMR, mzML, ETKDG RDKit, autosave, and
-/// desktop-only editors). Everything else it can invoke must be served by this plugin.
+/// Finder launches, desktop-only v0.5 commands (2D NMR, mzML, ETKDG RDKit, autosave, and
+/// desktop-only editors), and desktop-only v1.1 commands (DFT-GIAO, Adductomics, 3D forward NMR,
+/// and 25-Gate CASE). Everything else it can invoke must be served by this plugin.
 const DESKTOP_ONLY: &[&str] = &[
     "ai_rank_regioisomers_case",
+    "ai_verify_structure_25_gates",
     "app_check_update",
     "app_consume_pending_open_paths",
     "app_download_and_open_update",
@@ -45,9 +47,11 @@ const DESKTOP_ONLY: &[&str] = &[
     "mcp_get_hub_info",
     "mcp_install_client_config",
     "mcp_toggle_live_bridge",
+    "ms_build_covalent_adduct",
     "ms_extract_eic",
     "ms_load_mzml",
     "ms_match_hrms_envelope",
+    "ms_screen_mzml_adducts",
     "nmr_add_manual_peak",
     "nmr_auto_assign_2d",
     "nmr_batch_process_folder",
@@ -56,11 +60,16 @@ const DESKTOP_ONLY: &[&str] = &[
     "nmr_edit_multiplet",
     "nmr_export_2d_figure",
     "nmr_fit_pseudo2d",
+    "nmr_generate_dft_deck",
     "nmr_load_2d_spectrum",
     "nmr_merge_multiplets",
+    "nmr_parse_dft_boltzmann",
     "nmr_pick_2d_peaks",
+    "nmr_predict_3d_forward",
     "nmr_process_2d_spectrum",
     "nmr_render_2d_frame_nmr2",
+    "nmr_save_dft_deck_file",
+    "nmr_score_dp4_plus",
     "nmr_split_multiplet",
     "nmr_update_processing_params",
     "reorder_compounds",

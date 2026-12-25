@@ -431,9 +431,9 @@ fn full_mcp_stdio_round_trip_covering_all_tools_resources_prompts_and_live_bridg
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "bondsmith-mcp");
 
-    // 3. tools/list -> all 23 tools (including v0.4.0–v1.0 offline chemistry & NMR engines)
+    // 3. tools/list -> all 28 tools (including v0.4.0-v1.1 offline chemistry & NMR engines)
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 28);
     assert!(tools.iter().any(|t| t["name"] == "validate_structure"));
     assert!(tools.iter().any(|t| t["name"] == "resolve_name_or_cas"));
     assert!(tools.iter().any(|t| t["name"] == "predict_nmr_shifts"));
@@ -793,7 +793,7 @@ fn compiled_bondsmith_mcp_binary_speaks_stdio_jsonrpc() {
         .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 28);
 }
 
 #[test]
@@ -4313,14 +4313,14 @@ fn r3_reagent_chemistry_dtt_ir_photocatalyst_and_hydrate_salt_splits() {
 fn validate_structure_tool_mcp_smiles_scene_json_and_live_bridge_warnings() {
     use chem_model::{StructureWarning, WarningCategory, WarningSeverity};
 
-    // 1. `tools/list` exposes 23 tools including `validate_structure` with expected schema.
+    // 1. `tools/list` exposes 28 tools including `validate_structure` with expected schema.
     let mut server = McpServer::new(ToolContext::new());
     let list_raw = server
         .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
         .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 28);
     let val_spec = tools
         .iter()
         .find(|t| t["name"] == "validate_structure")
@@ -5282,13 +5282,13 @@ fn build_reaction_scene_for_stoich() -> SceneGraph {
 fn v040_all_16_mcp_tools_registered_and_five_new_offline_engines_work_end_to_end() {
     let mut server = McpServer::new(ToolContext::new().with_scene(build_ethanol_scene()));
 
-    // 1. Verify exact 23-tool registry via MCP `tools/list`
+    // 1. Verify exact 28-tool registry via MCP `tools/list`
     let list_raw = server
         .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
         .unwrap();
     let list_val: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23, "BondSmith v1.0 must expose exactly 23 MCP tools");
+    assert_eq!(tools.len(), 28, "BondSmith v1.1 must expose exactly 28 MCP tools");
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().unwrap())
@@ -6606,7 +6606,7 @@ fn p0_bs_4_closed_schema_rejects_unknown_args_with_did_you_mean_and_annotations_
         .expect("tools/list reply");
     let list_val: Value = serde_json::from_str(&list_line).unwrap();
     let tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 28);
 
     let read_only_names = [
         "analyze_molecule",
@@ -6626,6 +6626,10 @@ fn p0_bs_4_closed_schema_rejects_unknown_args_with_did_you_mean_and_annotations_
         "deconvolve_nmr_region",
         "detect_nmr_impurities",
         "compute_qnmr_purity",
+        "analyze_dft_giao_nmr",
+        "predict_nmr_3d_forward",
+        "build_or_screen_adductome",
+        "verify_structure_25_gates",
     ];
     let mutating_names = [
         "add_molecule_to_canvas",
@@ -6634,6 +6638,7 @@ fn p0_bs_4_closed_schema_rejects_unknown_args_with_did_you_mean_and_annotations_
         "export_publication_figure",
         "compile_supporting_info",
         "build_biopolymer_helm",
+        "generate_dft_giao_deck",
     ];
 
     for t in tools {
@@ -7706,7 +7711,7 @@ fn v10_all_23_mcp_tools_closed_schemas_and_seven_new_offline_engines() {
         init_val["result"]["instructions"]
             .as_str()
             .unwrap()
-            .contains("23 deterministic offline tools")
+            .contains("28 deterministic offline tools")
     );
 
     let list_line = server
@@ -7714,7 +7719,7 @@ fn v10_all_23_mcp_tools_closed_schemas_and_seven_new_offline_engines() {
         .unwrap();
     let list_val: Value = serde_json::from_str(&list_line).unwrap();
     let tools = list_val["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 28);
 
     let new_seven = [
         "process_2d_nmr",
@@ -9235,7 +9240,7 @@ fn w4_fix6_red14_p1_non_streaming_ssrf_and_no_raw_url_secret_leak() {
 fn w4_fix6_red14_p1_all_23_mcp_tools_closed_schemas_and_nested_additional_properties() {
     let engine = ToolEngine::new();
     let specs = engine.tool_specs();
-    assert_eq!(specs.len(), 23);
+    assert_eq!(specs.len(), 28);
 
     // 1. Every single one of the 23 MCP tools must advertise `"additionalProperties": false`
     //    at its top-level `inputSchema`.
@@ -9468,13 +9473,37 @@ fn w4_fix6_red14_p1_summary_only_redacts_2d_warnings_and_space_and_double_slash_
             json!({ "bruker_path": double_slash }),
             &mut ctx_no_root,
         )
-        .expect_err("broken //-prefixed path must error");
+        .expect_err("broken //-prefixed or /C:\\-prefixed path must error");
     let msg_dslash = err_dslash.to_string();
     assert!(
         !msg_dslash.contains("w4-fix6-secret-host-91")
             && !msg_dslash.contains("My Secret Lab Drive"),
-        "SummaryOnly leaked //-prefixed host path: {msg_dslash}"
+        "SummaryOnly leaked //-prefixed or /C:\\-prefixed host path: {msg_dslash}"
     );
+
+    // Explicitly verify POSIX `//`, Windows `/C:\`, and Windows `\\?\` prefix paths redact
+    // cleanly on both Unix and Windows with zero host-path leakage.
+    for synthetic_path in [
+        "//Users/w4-fix6-secret-host-91/My Secret Lab Drive/missing_b1d",
+        r"/C:\Users\RUNNER~1\w4-fix6-secret-host-91\My Secret Lab Drive\missing_b1d",
+        r"\\?\C:\Users\RUNNER~1\w4-fix6-secret-host-91\My Secret Lab Drive\missing_b1d",
+        r"C:\Users\RUNNER~1\w4-fix6-secret-host-91\My Secret Lab Drive\missing_b1d",
+    ] {
+        let err_syn = engine
+            .execute(
+                "process_bruker_1d_nmr",
+                json!({ "bruker_path": synthetic_path }),
+                &mut ctx_no_root,
+            )
+            .expect_err("non-existent synthetic path must error");
+        let msg_syn = err_syn.to_string();
+        assert!(
+            !msg_syn.contains("w4-fix6-secret-host-91")
+                && !msg_syn.contains("My Secret Lab Drive")
+                && !msg_syn.contains("RUNNER~1"),
+            "SummaryOnly leaked host path for `{synthetic_path}`: {msg_syn}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -10059,3 +10088,1179 @@ fn w5_clean2_vfy06_p1_1_full_seven_field_nmr_peak_chaining_across_all_four_tools
             .expect("chain process_bruker_1d_nmr -> detect_nmr_impurities");
     }
 }
+
+
+#[test]
+fn v11_all_28_mcp_tools_closed_schemas_and_five_new_offline_engines() {
+    use bondsmith_ai::case_referee::compute_candidate_hrms_mh;
+    use spectra_io::adductome::{
+        AdductBuildRequest, EsiChargeState, NucleophileSite, build_covalent_adduct,
+    };
+
+    fn encode_b64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+            let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn encode_f64_le_b64(vals: &[f64]) -> String {
+        let mut raw = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        encode_b64(&raw)
+    }
+
+    fn assert_recursive_closed_schema(tool_name: &str, path: &str, schema: &Value) {
+        let Some(obj) = schema.as_object() else {
+            return;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("object")
+            && obj.get("properties").and_then(Value::as_object).is_some()
+        {
+            assert_eq!(
+                obj.get("additionalProperties").and_then(Value::as_bool),
+                Some(false),
+                "tool `{tool_name}` object schema at `{path}` must set additionalProperties: false"
+            );
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (k, child) in props {
+                assert_recursive_closed_schema(tool_name, &format!("{path}.{k}"), child);
+            }
+        }
+        if let Some(items) = obj.get("items") {
+            assert_recursive_closed_schema(tool_name, &format!("{path}[]"), items);
+        }
+    }
+
+    let ws_root = temp_dir("v11-tools-28");
+    let mut server = McpServer::new(
+        ToolContext::new()
+            .with_workspace_root(ws_root.clone())
+            .with_allowed_export_dir(ws_root.clone())
+            .with_scene(build_ethanol_scene()),
+    );
+
+    // 1. Verify exact 28-tool registry, instructions, zero em dashes, and recursive closed schemas.
+    let init_line = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let init_val: Value = serde_json::from_str(&init_line).unwrap();
+    let instructions = init_val["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("28 deterministic offline tools"));
+    assert!(!instructions.contains('\u{2014}'));
+
+    let list_line = server
+        .handle_line(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string())
+        .unwrap();
+    let list_val: Value = serde_json::from_str(&list_line).unwrap();
+    let tools = list_val["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 28);
+
+    let new_five = [
+        "generate_dft_giao_deck",
+        "analyze_dft_giao_nmr",
+        "predict_nmr_3d_forward",
+        "build_or_screen_adductome",
+        "verify_structure_25_gates",
+    ];
+    for name in new_five {
+        let spec = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing v1.1 tool `{name}`"));
+        assert!(
+            !spec["description"].as_str().unwrap().contains('\u{2014}'),
+            "tool `{name}` description must not contain em dashes"
+        );
+        assert_recursive_closed_schema(name, "$", &spec["inputSchema"]);
+    }
+
+    // Closed nested schema rejection on all 5 new tools
+    for (idx, (name, bad_args)) in [
+        (
+            "generate_dft_giao_deck",
+            json!({ "engine": "orca", "atoms": [{ "element": "C", "x": 0.0, "y": 0.0, "z": 0.0, "sneaky": 1 }] }),
+        ),
+        (
+            "analyze_dft_giao_nmr",
+            json!({ "dp4_tms": { "h_ppm": 31.8, "c_ppm": 182.0, "sneaky": true } }),
+        ),
+        (
+            "predict_nmr_3d_forward",
+            json!({ "smiles": "CCO", "unknown_param": 123 }),
+        ),
+        (
+            "build_or_screen_adductome",
+            json!({ "mode": "build", "mechanism": { "kind": "michael_addition", "sneaky": "x" } }),
+        ),
+        (
+            "verify_structure_25_gates",
+            json!({ "candidates": [{ "smiles": "CCO", "bogus_key": 42 }] }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": bad_args }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let val: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            val["result"]["isError"], true,
+            "tool `{name}` must reject unknown argument keys"
+        );
+    }
+
+    // 2. Tool #24: `generate_dft_giao_deck` (ORCA from SMILES + workspace write + overwrite/traversal guards + Gaussian from XYZ)
+    let deck_out_path = ws_root.join("ethanol_orca.inp");
+    let dft_gen_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 240,
+                "method": "tools/call",
+                "params": {
+                    "name": "generate_dft_giao_deck",
+                    "arguments": {
+                        "engine": "orca",
+                        "smiles": "CCO",
+                        "title": "Ethanol",
+                        "preset": "mpw1pw91_6311g2dp_chcl3",
+                        "max_conformers": 1,
+                        "output_path": deck_out_path.to_string_lossy()
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let dft_gen_val: Value = serde_json::from_str(&dft_gen_reply).unwrap();
+    assert_eq!(dft_gen_val["result"]["isError"], false, "{dft_gen_val}");
+    let dft_gen = mcp_tool_json(&dft_gen_val);
+    assert_eq!(dft_gen["conformer_count"], 1);
+    assert!(dft_gen["deck"].as_str().unwrap().contains("TightSCF NMR"));
+    assert!(dft_gen["deck"].as_str().unwrap().contains("%eprnmr"));
+    assert_eq!(dft_gen["atom_map"].as_array().unwrap().len(), 9);
+    assert!(deck_out_path.is_file(), "deck file should have been written");
+    assert!(dft_gen["raw_sha256"].as_str().is_some());
+
+    // Refuses overwrite without `overwrite: true` and refuses path traversal outside workspace.
+    let dft_ow_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 241,
+                "method": "tools/call",
+                "params": {
+                    "name": "generate_dft_giao_deck",
+                    "arguments": {
+                        "engine": "orca",
+                        "smiles": "CCO",
+                        "output_path": deck_out_path.to_string_lossy()
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&dft_ow_reply).unwrap()["result"]["isError"], true);
+
+    let dft_trav_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 242,
+                "method": "tools/call",
+                "params": {
+                    "name": "generate_dft_giao_deck",
+                    "arguments": {
+                        "engine": "orca",
+                        "smiles": "CCO",
+                        "output_path": "../escape.inp"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&dft_trav_reply).unwrap()["result"]["isError"], true);
+
+    // Gaussian 16 from explicit 3D XYZ atoms
+    let g16_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 243,
+                "method": "tools/call",
+                "params": {
+                    "name": "generate_dft_giao_deck",
+                    "arguments": {
+                        "engine": "gaussian16",
+                        "title": "Methane",
+                        "atoms": [
+                            { "element": "C", "x": 0.0, "y": 0.0, "z": 0.0 },
+                            { "element": "H", "x": 0.629, "y": 0.629, "z": 0.629 },
+                            { "element": "H", "x": -0.629, "y": -0.629, "z": 0.629 },
+                            { "element": "H", "x": -0.629, "y": 0.629, "z": -0.629 },
+                            { "element": "H", "x": 0.629, "y": -0.629, "z": -0.629 }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let g16_val: Value = serde_json::from_str(&g16_reply).unwrap();
+    assert_eq!(g16_val["result"]["isError"], false, "{g16_val}");
+    let g16 = mcp_tool_json(&g16_val);
+    assert!(g16["deck"].as_str().unwrap().contains("NMR=GIAO"));
+
+    // 3. Tool #25: `analyze_dft_giao_nmr` (ORCA workspace file + Boltzmann CHESHIRE + DP4+ scoring + traversal guard)
+    let orca_out_text = "\
+                         Program Version 6.1.0  -  RELEASE   -\n\
+FINAL SINGLE POINT ENERGY      -115.724500000000\n\
+--------------------------------\n\
+CHEMICAL SHIELDING SUMMARY (ppm)\n\
+--------------------------------\n\n\n\
+  Nucleus  Element    Isotropic     Anisotropy\n\
+  -------  -------  ------------   ------------\n\
+      0       C          137.400       -144.729 \n\
+      1       O          320.100        -10.000 \n\
+      2       H           28.300         -5.000 \n\
+      3       H           28.320         -5.000 \n\
+      4       H           28.280         -5.000 \n\n\
+NMR shielding tensor and spin rotation calculation done in   0.2 sec \n\
+                             ****ORCA TERMINATED NORMALLY****\n";
+    let orca_file = ws_root.join("methanol_conf1.out");
+    fs::write(&orca_file, orca_out_text).unwrap();
+
+    let dft_ana_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 250,
+                "method": "tools/call",
+                "params": {
+                    "name": "analyze_dft_giao_nmr",
+                    "arguments": {
+                        "engine": "auto",
+                        "output_paths": [orca_file.to_string_lossy()],
+                        "preset": "mpw1pw91_6311g2dp_chcl3",
+                        "temp_k": 298.15,
+                        "symmetry_groups": [[3, 4, 5]],
+                        "dp4_candidates": [
+                            {
+                                "label": "Isomer_A",
+                                "observations": [
+                                    { "nucleus": "13C", "hybridization": "sp3", "experimental_ppm": 50.4, "unscaled_shift_ppm": 50.8 },
+                                    { "nucleus": "13C", "hybridization": "sp2", "experimental_ppm": 128.5, "unscaled_shift_ppm": 128.9 },
+                                    { "nucleus": "13C", "hybridization": "sp3", "experimental_ppm": 22.1, "unscaled_shift_ppm": 22.4 },
+                                    { "nucleus": "1H", "hybridization": "sp3", "experimental_ppm": 3.49, "unscaled_shift_ppm": 3.52 },
+                                    { "nucleus": "1H", "hybridization": "sp2", "experimental_ppm": 7.31, "unscaled_shift_ppm": 7.35 },
+                                    { "nucleus": "1H", "hybridization": "sp3", "experimental_ppm": 1.22, "unscaled_shift_ppm": 1.24 }
+                                ]
+                            },
+                            {
+                                "label": "Isomer_B",
+                                "observations": [
+                                    { "nucleus": "13C", "hybridization": "sp3", "experimental_ppm": 50.4, "unscaled_shift_ppm": 58.2 },
+                                    { "nucleus": "13C", "hybridization": "sp2", "experimental_ppm": 128.5, "unscaled_shift_ppm": 135.4 },
+                                    { "nucleus": "13C", "hybridization": "sp3", "experimental_ppm": 22.1, "unscaled_shift_ppm": 15.0 },
+                                    { "nucleus": "1H", "hybridization": "sp3", "experimental_ppm": 3.49, "unscaled_shift_ppm": 4.25 },
+                                    { "nucleus": "1H", "hybridization": "sp2", "experimental_ppm": 7.31, "unscaled_shift_ppm": 6.60 },
+                                    { "nucleus": "1H", "hybridization": "sp3", "experimental_ppm": 1.22, "unscaled_shift_ppm": 1.95 }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let dft_ana_val: Value = serde_json::from_str(&dft_ana_reply).unwrap();
+    assert_eq!(dft_ana_val["result"]["isError"], false, "{dft_ana_val}");
+    let dft_ana = mcp_tool_json(&dft_ana_val);
+    assert_eq!(dft_ana["parsed_conformer_count"], 1);
+    assert!(dft_ana["boltzmann_report"]["shifts"].as_array().unwrap().len() >= 4);
+    assert_eq!(dft_ana["dp4_report"]["best_label"], "Isomer_A");
+    let prob_sum: f64 = dft_ana["dp4_report"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["dp4_plus"]["all_pct"].as_f64().unwrap())
+        .sum();
+    assert!((prob_sum - 100.0).abs() < 1e-4, "DP4+ probabilities must sum to 100, got {prob_sum}");
+
+    // Path traversal blocked on `output_paths`
+    let dft_read_trav = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 251,
+                "method": "tools/call",
+                "params": {
+                    "name": "analyze_dft_giao_nmr",
+                    "arguments": { "output_paths": ["../secret.out"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&dft_read_trav).unwrap()["result"]["isError"], true);
+
+    // 4. Tool #26: `predict_nmr_3d_forward` (ETKDGv3/MMFF94s 3D conformers + ring-current/Karplus 3J)
+    let f3d_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 260,
+                "method": "tools/call",
+                "params": {
+                    "name": "predict_nmr_3d_forward",
+                    "arguments": {
+                        "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                        "max_conformers": 6,
+                        "solvent": "CDCl3",
+                        "nuclei": ["1H", "13C"],
+                        "include_couplings": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let f3d_val: Value = serde_json::from_str(&f3d_reply).unwrap();
+    assert_eq!(f3d_val["result"]["isError"], false, "{f3d_val}");
+    let f3d = mcp_tool_json(&f3d_val);
+    assert!(f3d["conformer_count"].as_u64().unwrap() >= 1);
+    let shifts_3d = f3d["shifts"].as_array().unwrap();
+    assert!(shifts_3d.iter().any(|s| s["nucleus"] == "1H"));
+    assert!(shifts_3d.iter().any(|s| s["nucleus"] == "13C"));
+    assert!(shifts_3d[0].get("ring_current_delta_ppm").is_some());
+    assert!(shifts_3d[0].get("anisotropy_delta_ppm").is_some());
+    assert!(shifts_3d[0].get("gamma_gauche_delta_ppm").is_some());
+    assert!(!f3d["couplings"].as_array().unwrap().is_empty());
+    assert_eq!(f3d["aromatic_rings"].as_array().unwrap().len(), 1);
+
+    // 5. Tool #27: `build_or_screen_adductome` (list_presets, build dG_N2+acrolein, screen real .mzML)
+    let add_list_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 270,
+                "method": "tools/call",
+                "params": {
+                    "name": "build_or_screen_adductome",
+                    "arguments": { "mode": "list_presets" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let add_list_val: Value = serde_json::from_str(&add_list_reply).unwrap();
+    assert_eq!(add_list_val["result"]["isError"], false);
+    let add_list = mcp_tool_json(&add_list_val);
+    assert!(add_list["nucleophiles"].as_array().unwrap().len() >= 10);
+    assert!(add_list["electrophiles"].as_array().unwrap().len() >= 10);
+
+    let add_build_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 271,
+                "method": "tools/call",
+                "params": {
+                    "name": "build_or_screen_adductome",
+                    "arguments": {
+                        "mode": "build",
+                        "nucleophile": "dG_N2",
+                        "electrophile": "acrolein"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let add_build_val: Value = serde_json::from_str(&add_build_reply).unwrap();
+    assert_eq!(add_build_val["result"]["isError"], false, "{add_build_val}");
+    let add_build = mcp_tool_json(&add_build_val);
+    assert_eq!(add_build["adduct"]["adduct_formula_hill"], "C13H17N5O5");
+    assert!((add_build["adduct"]["delta_mass_da"].as_f64().unwrap() - 56.0262).abs() < 0.01);
+    assert!(!add_build["adduct"]["diagnostic_rules"].as_array().unwrap().is_empty());
+
+    // Build a real synthetic .mzML inside ws_root containing dG_N2 + acrolein MS1 isotope envelope + MS2 -dR neutral loss.
+    let dg_acro_spec =
+        build_covalent_adduct(&AdductBuildRequest::new(NucleophileSite::DgN2, "acrolein"))
+            .expect("dG_N2+acrolein");
+    let mh_env = dg_acro_spec
+        .envelope_for(EsiChargeState::Protonated(1))
+        .expect("[M+H]+ envelope");
+    let ms1_mzs: Vec<f64> = mh_env.isotope_envelope.iter().map(|p| p.mz).collect();
+    let ms1_ints: Vec<f64> = mh_env
+        .isotope_envelope
+        .iter()
+        .map(|p| p.relative_intensity * 1000.0)
+        .collect();
+    let prec_mz = mh_env.exact_mz;
+    // Hallmark -116.047344 Da 2'-deoxyribose neutral loss fragment
+    let frag_mz = vec![prec_mz - 116.047_344, 152.056_69];
+    let frag_int = vec![50_000.0, 20_000.0];
+    let mzml_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
+  <run id="adduct_screen_run">
+    <spectrumList count="2">
+      <spectrum index="0" id="scan=1" defaultArrayLength="{n1}">
+        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/>
+        <cvParam cvRef="MS" accession="MS:1000130" name="positive scan"/>
+        <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum"/>
+        <scanList count="1"><scan>
+          <cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="5.20" unitCvRef="UO" unitAccession="UO:0000031" unitName="minute"/>
+        </scan></scanList>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/>
+            <cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/>
+            <cvParam cvRef="MS" accession="MS:1000576" name="no compression"/>
+            <binary>{ms1_mz_b64}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/>
+            <cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/>
+            <cvParam cvRef="MS" accession="MS:1000576" name="no compression"/>
+            <binary>{ms1_int_b64}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </spectrum>
+      <spectrum index="1" id="scan=2" defaultArrayLength="2">
+        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>
+        <cvParam cvRef="MS" accession="MS:1000130" name="positive scan"/>
+        <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum"/>
+        <scanList count="1"><scan>
+          <cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="5.22" unitCvRef="UO" unitAccession="UO:0000031" unitName="minute"/>
+        </scan></scanList>
+        <precursorList count="1"><precursor><selectedIonList count="1"><selectedIon>
+          <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{prec_mz:.6}"/>
+        </selectedIon></selectedIonList></precursor></precursorList>
+        <binaryDataArrayList count="2">
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/>
+            <cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/>
+            <cvParam cvRef="MS" accession="MS:1000576" name="no compression"/>
+            <binary>{ms2_mz_b64}</binary>
+          </binaryDataArray>
+          <binaryDataArray>
+            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/>
+            <cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/>
+            <cvParam cvRef="MS" accession="MS:1000576" name="no compression"/>
+            <binary>{ms2_int_b64}</binary>
+          </binaryDataArray>
+        </binaryDataArrayList>
+      </spectrum>
+    </spectrumList>
+  </run>
+</mzML>"#,
+        n1 = ms1_mzs.len(),
+        ms1_mz_b64 = encode_f64_le_b64(&ms1_mzs),
+        ms1_int_b64 = encode_f64_le_b64(&ms1_ints),
+        ms2_mz_b64 = encode_f64_le_b64(&frag_mz),
+        ms2_int_b64 = encode_f64_le_b64(&frag_int),
+    );
+    let mzml_path = ws_root.join("dg_acrolein.mzML");
+    fs::write(&mzml_path, mzml_xml).unwrap();
+
+    let screen_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 272,
+                "method": "tools/call",
+                "params": {
+                    "name": "build_or_screen_adductome",
+                    "arguments": {
+                        "mode": "screen",
+                        "mzml_path": mzml_path.to_string_lossy(),
+                        "panel": "dna_adductome",
+                        "polarity": "positive"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let screen_val: Value = serde_json::from_str(&screen_reply).unwrap();
+    assert_eq!(screen_val["result"]["isError"], false, "{screen_val}");
+    let screen = mcp_tool_json(&screen_val);
+    assert!(
+        screen["screen_report"]["tier1_confirmed_count"].as_u64().unwrap() >= 1,
+        "expected Tier 1 confirmed dG_N2+acrolein hit: {screen}"
+    );
+    assert_eq!(
+        screen["screen_report"]["hits"][0]["adduct_id"],
+        "dG_N2+acrolein"
+    );
+
+    // Path traversal blocked on `mzml_path`
+    let mzml_trav = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 273,
+                "method": "tools/call",
+                "params": {
+                    "name": "build_or_screen_adductome",
+                    "arguments": {
+                        "mode": "screen",
+                        "mzml_path": "../outside.mzML",
+                        "panel": "dna_adductome"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&mzml_trav).unwrap()["result"]["isError"], true);
+
+    // 6. Tool #28: `verify_structure_25_gates` (Aspirin + defective isomer + 3D forward NMR + SSRF guard)
+    let (asp_formula, asp_mass, asp_mh) =
+        compute_candidate_hrms_mh("CC(=O)Oc1ccccc1C(=O)O").expect("aspirin mass");
+    let v25_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 280,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_structure_25_gates",
+                    "arguments": {
+                        "candidates": [
+                            { "id": "asp", "label": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O" },
+                            { "id": "bad_ket", "label": "Acetophenone", "smiles": "CC(=O)c1ccccc1" }
+                        ],
+                        "target_formula": asp_formula,
+                        "target_exact_mass_da": asp_mass,
+                        "observed_hrms_mh": asp_mh,
+                        "solvent": "CDCl3",
+                        "observed_1h_ppm": [11.4, 8.12, 7.62, 7.36, 7.14, 2.35],
+                        "observed_13c_ppm": [169.8, 169.4, 151.1, 134.8, 132.4, 126.1, 123.9, 122.2, 21.0, 77.16],
+                        "observed_1h_integral_total": 7.0,
+                        "observed_3j_hz": [7.8, 7.5],
+                        "observed_carbon_multiplicities": { "ch": 4, "ch2": 0, "ch3": 1, "cq": 4 },
+                        "use_forward_nmr_3d": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let v25_val: Value = serde_json::from_str(&v25_reply).unwrap();
+    assert_eq!(v25_val["result"]["isError"], false, "{v25_val}");
+    let v25 = mcp_tool_json(&v25_val);
+    assert_eq!(v25["top_candidate_id"], "asp");
+    assert_eq!(v25["zero_failure_count"], 1);
+    let top_cand = &v25["ranked_candidates"][0];
+    assert_eq!(top_cand["gate_report"]["passed_count"], 25);
+    assert_eq!(top_cand["gate_report"]["failed_count"], 0);
+    assert!(
+        top_cand["forward_3d"]["score"].as_f64().is_some(),
+        "verify_structure_25_gates with use_forward_nmr_3d=true must populate forward_3d"
+    );
+    assert!(!v25["defects"].as_array().unwrap().is_empty());
+    assert!(!v25["directives"].as_array().unwrap().is_empty());
+    let md = v25["markdown_summary"].as_str().unwrap();
+    assert!(md.contains("Aspirin") && !md.contains('\u{2014}'));
+
+    // SSRF sidecar URL rejected cleanly
+    let ssrf_reply = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 281,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_structure_25_gates",
+                    "arguments": {
+                        "candidates": [{ "smiles": "CCO" }],
+                        "use_forward_nmr_3d": true,
+                        "sidecar_url": "http://169.254.169.254:80/latest/meta-data"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&ssrf_reply).unwrap()["result"]["isError"], true);
+
+    let _ = fs::remove_dir_all(&ws_root);
+}
+
+#[test]
+fn analyze_dft_giao_nmr_shielding_level_declares_the_level_of_dp4_shieldings() {
+    use bondsmith_ai::AiError;
+
+    const TOOL: &str = "analyze_dft_giao_nmr";
+    const NOT_STATED: &str = "level of the shieldings was not stated";
+    const MISMATCH: &str = "shieldings were computed at";
+    const ORCA_OUTPUT: &str = "\
+                         Program Version 6.1.0  -  RELEASE   -\n\
+FINAL SINGLE POINT ENERGY      -115.724500000000\n\
+--------------------------------\n\
+CHEMICAL SHIELDING SUMMARY (ppm)\n\
+--------------------------------\n\n\n\
+  Nucleus  Element    Isotropic     Anisotropy\n\
+  -------  -------  ------------   ------------\n\
+      0       C          137.400       -144.729 \n\
+      1       O          320.100        -10.000 \n\
+      2       H           28.300         -5.000 \n\n\
+NMR shielding tensor and spin rotation calculation done in   0.2 sec \n\
+                             ****ORCA TERMINATED NORMALLY****\n";
+
+    let engine = ToolEngine::new();
+    let spec = engine
+        .tool_specs()
+        .into_iter()
+        .find(|s| s.name == TOOL)
+        .expect("tool spec");
+    let props = &spec.input_schema["properties"];
+    assert_eq!(props["shielding_level"]["type"], "string");
+    assert_eq!(props["shielding_level"]["enum"], props["dp4_level"]["enum"]);
+    assert_eq!(
+        props["shielding_level"]["enum"].as_array().unwrap().len(),
+        8
+    );
+    assert_eq!(spec.input_schema["additionalProperties"], false);
+    assert!(
+        spec.input_schema.get("required").is_none(),
+        "`shielding_level` must stay optional"
+    );
+
+    let run = |extra: Value| {
+        let mut args = json!({
+            "dp4_candidates": [
+                {
+                    "label": "Isomer_A",
+                    "observations": [
+                        { "nucleus": "13C", "hybridization": "sp3", "experimental_ppm": 50.4, "unscaled_shift_ppm": 50.8 },
+                        { "nucleus": "13C", "hybridization": "sp2", "experimental_ppm": 128.5, "unscaled_shift_ppm": 128.9 },
+                        { "nucleus": "13C", "hybridization": "sp3", "experimental_ppm": 22.1, "unscaled_shift_ppm": 22.4 }
+                    ]
+                },
+                {
+                    "label": "Isomer_B",
+                    "observations": [
+                        { "nucleus": "13C", "hybridization": "sp3", "experimental_ppm": 50.4, "unscaled_shift_ppm": 58.2 },
+                        { "nucleus": "13C", "hybridization": "sp2", "experimental_ppm": 128.5, "unscaled_shift_ppm": 135.4 },
+                        { "nucleus": "13C", "hybridization": "sp3", "experimental_ppm": 22.1, "unscaled_shift_ppm": 15.0 }
+                    ]
+                }
+            ]
+        });
+        let map = args.as_object_mut().unwrap();
+        map.extend(extra.as_object().unwrap().clone());
+        engine.execute(TOOL, args, &mut ToolContext::new())
+    };
+    // Whether the tool warnings and the DP4+ report (which must agree) contain `needle`.
+    let warns = |extra: Value, needle: &str| {
+        let result = run(extra).expect("DP4+ scoring").result;
+        let has = |list: &Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains(needle))
+        };
+        let top = has(&result["warnings"]);
+        assert_eq!(top, has(&result["dp4_report"]["warnings"]), "{result}");
+        top
+    };
+
+    // Omitted or null: the level is unknown, so the warning stays.
+    assert!(warns(json!({}), NOT_STATED));
+    assert!(warns(json!({ "shielding_level": null }), NOT_STATED));
+
+    // Every level clears the warnings when it matches `dp4_level`, and the default level matches
+    // an omitted `dp4_level`.
+    let levels = props["dp4_level"]["enum"].as_array().unwrap();
+    for level in levels {
+        let args = json!({ "dp4_level": level, "shielding_level": level });
+        assert!(!warns(args.clone(), NOT_STATED), "{level}");
+        assert!(!warns(args, MISMATCH), "{level}");
+    }
+    assert!(!warns(
+        json!({ "shielding_level": "mpw1pw91631_pcm" }),
+        NOT_STATED
+    ));
+    assert!(!warns(
+        json!({ "shielding_level": "mpw1pw91631_pcm" }),
+        MISMATCH
+    ));
+
+    // A declared level that differs is named instead of being reported as unknown.
+    let different = json!({ "dp4_level": "mpw1pw91631_pcm", "shielding_level": "b3lyp631_gas" });
+    assert!(!warns(different.clone(), NOT_STATED));
+    assert!(warns(
+        different,
+        "shieldings were computed at B3LYP/6-31+G(d,p), gas phase"
+    ));
+
+    // With parsed outputs a built-in `preset` states the level; only `custom` defers to the field.
+    let with_output = |preset: &str| {
+        json!({
+            "output_texts": [ORCA_OUTPUT],
+            "preset": preset,
+            "scaling_overrides": [
+                { "nucleus": "1H", "slope": -1.0, "intercept": 31.8 },
+                { "nucleus": "13C", "slope": -1.0, "intercept": 186.0 }
+            ],
+            "nuclei": ["1H", "13C"],
+            "shielding_level": "mpw1pw91631_pcm"
+        })
+    };
+    assert!(warns(with_output("mpw1pw91_6311g2dp_chcl3"), MISMATCH));
+    assert!(!warns(with_output("custom"), MISMATCH));
+    assert!(!warns(with_output("custom"), NOT_STATED));
+
+    // Invalid values are rejected by name, never treated as "not stated".
+    for (bad, expected) in [
+        (
+            json!("b3lyp_sto3g"),
+            "unsupported `shielding_level` `b3lyp_sto3g`",
+        ),
+        (json!(""), "unsupported `shielding_level` ``"),
+        (json!(5), "`shielding_level` must be a string"),
+        (
+            json!(["mpw1pw91631_pcm"]),
+            "`shielding_level` must be a string",
+        ),
+    ] {
+        match run(json!({ "shielding_level": bad })) {
+            Err(AiError::InvalidArgs { tool, message }) => {
+                assert_eq!(tool, TOOL);
+                assert!(message.contains(expected), "{message}");
+            }
+            other => panic!("expected InvalidArgs for {bad}, got {other:?}"),
+        }
+    }
+    // The shared parser still names `dp4_level` for its own errors.
+    match run(json!({ "dp4_level": "b3lyp_sto3g" })) {
+        Err(AiError::InvalidArgs { message, .. }) => {
+            assert!(
+                message.contains("unsupported `dp4_level` `b3lyp_sto3g`"),
+                "{message}"
+            );
+        }
+        other => panic!("expected InvalidArgs, got {other:?}"),
+    }
+}
+
+#[test]
+fn v11_vfy_05_r_all_p1_security_and_dos_regressions() {
+    use bondsmith_ai::AiError;
+    use bondsmith_ai::rdkit_gates::MAX_SMILES_BYTES;
+    use bondsmith_ai::tools::{
+        PrivacyTier, validate_path_within_workspace, validate_path_within_workspace_with_privacy,
+    };
+    use spectra_io::adductome::MAX_SCREEN_CANDIDATES;
+
+    let base = temp_dir("v11-vfy-05-r");
+    let ws = base.join("ws_vfy05");
+    fs::create_dir_all(&ws).unwrap();
+
+    let engine = ToolEngine::new();
+    let mut ctx = ToolContext::new()
+        .with_workspace_root(ws.clone())
+        .with_allowed_export_dir(ws.clone())
+        .with_privacy_tier(PrivacyTier::SummaryOnly);
+
+    let minimal_atoms = json!([
+        { "element": "H", "x": 0.0, "y": 0.0, "z": 0.0 },
+        { "element": "H", "x": 0.0, "y": 0.0, "z": 0.74 }
+    ]);
+
+    // -------------------------------------------------------------------------
+    // P1-1: generate_dft_giao_deck engine extension allowlist + dir/root reject
+    // -------------------------------------------------------------------------
+    for (eng, bad_ext) in [
+        ("orca", "evil.sh"),
+        ("orca", "wrong.gjf"),
+        ("orca", "wrong.xyz"),
+        ("orca", "wrong.txt"),
+        ("gaussian16", "wrong.inp"),
+        ("gaussian16", "wrong.xyz"),
+        ("gaussian16", "evil.sh"),
+        ("xtb_crest", "wrong.inp"),
+        ("xtb_crest", "wrong.gjf"),
+        ("xtb_crest", "evil.sh"),
+    ] {
+        let err = engine
+            .execute(
+                "generate_dft_giao_deck",
+                json!({
+                    "engine": eng,
+                    "atoms": minimal_atoms,
+                    "output_path": bad_ext
+                }),
+                &mut ctx,
+            )
+            .expect_err(&format!("engine `{eng}` must reject extension `{bad_ext}`"));
+        assert!(
+            matches!(err, AiError::InvalidArgs { ref message, .. } if message.contains("must end with one of:")),
+            "expected extension allowlist rejection for `{eng}` / `{bad_ext}`, got: {err}"
+        );
+    }
+    // Engine-matching extensions succeed (.inp, .gjf, .com, .xyz).
+    for (eng, ok_file) in [
+        ("orca", "ok_orca.inp"),
+        ("gaussian16", "ok_g16.gjf"),
+        ("gaussian16", "ok_g16.com"),
+        ("xtb_crest", "ok_xtb.xyz"),
+    ] {
+        let out = engine
+            .execute(
+                "generate_dft_giao_deck",
+                json!({
+                    "engine": eng,
+                    "atoms": minimal_atoms,
+                    "output_path": ok_file
+                }),
+                &mut ctx,
+            )
+            .unwrap_or_else(|e| panic!("engine `{eng}` should accept `{ok_file}`: {e}"));
+        assert!(ws.join(ok_file).is_file(), "{out:?}");
+    }
+
+    // Existing directory target rejected BEFORE creating any sibling temp file.
+    let existing_dir_inp = ws.join("dir_target.inp");
+    fs::create_dir_all(&existing_dir_inp).unwrap();
+    for overwrite in [false, true] {
+        let err = engine
+            .execute(
+                "generate_dft_giao_deck",
+                json!({
+                    "engine": "orca",
+                    "atoms": minimal_atoms,
+                    "output_path": "dir_target.inp",
+                    "overwrite": overwrite
+                }),
+                &mut ctx,
+            )
+            .expect_err("existing directory must be rejected as export target");
+        assert!(matches!(err, AiError::InvalidArgs { .. }), "{err}");
+    }
+    // No temp files leaked in `ws` or `base` (parent of `ws`).
+    for dir in [&ws, &base] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains("bondsmith-tmp"),
+                "leaked sibling temp file `{name}` in {}",
+                dir.display()
+            );
+        }
+    }
+
+    // Write target equal to workspace root (`"."` or `ws` itself) rejected by validate_path_within_workspace(..., false).
+    for root_target in [Path::new("."), ws.as_path(), Path::new("sub/..")] {
+        let err = validate_path_within_workspace(&ws, root_target, false)
+            .expect_err(&format!("write target `{}` == root must be rejected", root_target.display()));
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "{err}");
+    }
+
+    // -------------------------------------------------------------------------
+    // P1-2: NTFS ADS `:`, `.osi` ADS, trailing dot/space, control chars
+    // -------------------------------------------------------------------------
+    for osi_ads in [
+        ".osi:$DATA",
+        ".osi.:$DATA",
+        "sub/.OSI:$DATA/secret.txt",
+        "sub/.osi:stream/secret.txt",
+    ] {
+        let err = validate_path_within_workspace(&ws, Path::new(osi_ads), false)
+            .expect_err(&format!("must reject .osi ADS `{osi_ads}`"));
+        let msg = err.to_string();
+        assert!(msg.contains("PATH_TRAVERSAL") && msg.contains(".osi"), "{osi_ads}: {msg}");
+    }
+    for bad_seg in [
+        "deck.inp:$DATA",
+        "sub/foo:bar.inp",
+        "foo:$DATA/../clean.inp",
+        "sub/file.inp.",
+        "sub/file.inp ",
+        "sub/dir./file.inp",
+        "sub/dir /file.inp",
+        "sub/bad\x07.inp",
+        "sub/bad\n.inp",
+        "sub/bad\t.inp",
+    ] {
+        let err = validate_path_within_workspace(&ws, Path::new(bad_seg), false)
+            .expect_err(&format!("must reject invalid segment `{bad_seg:?}`"));
+        assert!(err.to_string().contains("PATH_TRAVERSAL"), "{bad_seg:?}: {err}");
+    }
+
+    // -------------------------------------------------------------------------
+    // P1-3: analyze_dft_giao_nmr batch cap, 64 MiB byte cap, 1024 conformer cap, .env allowlist
+    // -------------------------------------------------------------------------
+    let too_many_texts: Vec<String> = (0..65).map(|_| "1\n0.0\nH 0 0 0\n".to_owned()).collect();
+    let err_batch = engine
+        .execute(
+            "analyze_dft_giao_nmr",
+            json!({ "output_texts": too_many_texts }),
+            &mut ctx,
+        )
+        .expect_err("65 output_texts must fail batch cap");
+    assert!(matches!(err_batch, AiError::InvalidArgs { .. }), "{err_batch}");
+
+    // Cumulative 64 MiB byte budget across 3 texts (22 MiB * 3 = 66 MiB > 64 MiB).
+    let chunk_22mb = " ".repeat(22 * 1024 * 1024);
+    let err_bytes = engine
+        .execute(
+            "analyze_dft_giao_nmr",
+            json!({ "output_texts": [chunk_22mb, chunk_22mb, chunk_22mb] }),
+            &mut ctx,
+        )
+        .expect_err("66 MiB cumulative output_texts must fail byte budget");
+    assert!(matches!(err_bytes, AiError::InvalidArgs { .. }), "{err_bytes}");
+
+    // xTB fanout > MAX_QM_CONFORMERS (600 + 600 = 1200 > 1024) rejected inside loop.
+    let single_xtb_frame = "1\n-1.0\nH 0.0 0.0 0.0\n";
+    let xtb_600 = single_xtb_frame.repeat(600);
+    let err_fanout = engine
+        .execute(
+            "analyze_dft_giao_nmr",
+            json!({
+                "engine": "xtb_crest",
+                "output_texts": [xtb_600, xtb_600]
+            }),
+            &mut ctx,
+        )
+        .expect_err("1200 cumulative xTB conformers must fail MAX_QM_CONFORMERS cap");
+    assert!(matches!(err_fanout, AiError::InvalidArgs { .. }), "{err_fanout}");
+
+    // .env file inside workspace rejected by extension allowlist WITHOUT reading or leaking content.
+    let dot_env = ws.join(".env");
+    fs::write(&dot_env, "API_SECRET=ULTRA_SECRET_TOKEN_999\n").unwrap();
+    let err_env = engine
+        .execute(
+            "analyze_dft_giao_nmr",
+            json!({ "output_paths": [".env"] }),
+            &mut ctx,
+        )
+        .expect_err(".env must be rejected by QM output extension allowlist");
+    let err_env_msg = err_env.to_string();
+    assert!(matches!(err_env, AiError::InvalidArgs { .. }), "{err_env_msg}");
+    assert!(
+        !err_env_msg.contains("ULTRA_SECRET_TOKEN_999") && !err_env_msg.contains("API_SECRET"),
+        "extension-rejected .env leaked file contents: {err_env_msg}"
+    );
+
+    // Directory with allowed extension rejected by is_file() before opening.
+    let dir_out = ws.join("subdir.out");
+    fs::create_dir_all(&dir_out).unwrap();
+    let err_dir_out = engine
+        .execute(
+            "analyze_dft_giao_nmr",
+            json!({ "output_paths": ["subdir.out"] }),
+            &mut ctx,
+        )
+        .expect_err("directory with .out extension must be rejected");
+    assert!(matches!(err_dir_out, AiError::InvalidArgs { .. }), "{err_dir_out}");
+
+    // -------------------------------------------------------------------------
+    // P1-4: generate_dft_giao_deck MAX_SMILES_BYTES & conformers/coords caps
+    // -------------------------------------------------------------------------
+    let giant_smiles = "C".repeat(MAX_SMILES_BYTES + 1);
+    let err_smi = engine
+        .execute(
+            "generate_dft_giao_deck",
+            json!({ "engine": "orca", "smiles": giant_smiles }),
+            &mut ctx,
+        )
+        .expect_err("oversized SMILES must be rejected before RDKit");
+    assert!(matches!(err_smi, AiError::InvalidArgs { .. }), "{err_smi}");
+
+    let err_empty_confs = engine
+        .execute(
+            "generate_dft_giao_deck",
+            json!({ "engine": "orca", "atoms": minimal_atoms, "conformers": [] }),
+            &mut ctx,
+        )
+        .expect_err("empty conformers array must be rejected");
+    assert!(matches!(err_empty_confs, AiError::InvalidArgs { .. }), "{err_empty_confs}");
+
+    let too_many_confs: Vec<Value> = (0..65)
+        .map(|i| json!({ "label": format!("c{i}"), "coordinates_angstrom": [[0.0, 0.0, 0.0], [0.0, 0.0, 1.09]] }))
+        .collect();
+    let err_65_confs = engine
+        .execute(
+            "generate_dft_giao_deck",
+            json!({ "engine": "orca", "atoms": minimal_atoms, "conformers": too_many_confs }),
+            &mut ctx,
+        )
+        .expect_err("65 conformers must fail 1..=64 cap");
+    assert!(matches!(err_65_confs, AiError::InvalidArgs { .. }), "{err_65_confs}");
+
+    let err_coord_mismatch = engine
+        .execute(
+            "generate_dft_giao_deck",
+            json!({
+                "engine": "orca",
+                "atoms": minimal_atoms,
+                "conformers": [{ "label": "bad", "coordinates_angstrom": [[0.0, 0.0, 0.0]] }]
+            }),
+            &mut ctx,
+        )
+        .expect_err("mismatched coordinates_angstrom length must be rejected");
+    assert!(
+        matches!(err_coord_mismatch, AiError::InvalidArgs { .. }),
+        "{err_coord_mismatch}"
+    );
+
+    // -------------------------------------------------------------------------
+    // P1-5: build_or_screen_adductome pre-cap DoS & .mzml extension / is_file
+    // -------------------------------------------------------------------------
+    let err_non_mzml = engine
+        .execute(
+            "build_or_screen_adductome",
+            json!({
+                "mode": "screen",
+                "mzml_path": ".env",
+                "panel": "dna_adductome"
+            }),
+            &mut ctx,
+        )
+        .expect_err("non-.mzML file must be rejected before MzmlRun::read");
+    assert!(matches!(err_non_mzml, AiError::InvalidArgs { .. }), "{err_non_mzml}");
+
+    let dir_mzml = ws.join("dir_run.mzML");
+    fs::create_dir_all(&dir_mzml).unwrap();
+    let err_dir_mzml = engine
+        .execute(
+            "build_or_screen_adductome",
+            json!({
+                "mode": "screen",
+                "mzml_path": "dir_run.mzML",
+                "panel": "dna_adductome"
+            }),
+            &mut ctx,
+        )
+        .expect_err("directory ending in .mzML must be rejected");
+    assert!(matches!(err_dir_mzml, AiError::InvalidArgs { .. }), "{err_dir_mzml}");
+
+    // Valid empty file with .mzML extension + > MAX_SCREEN_CANDIDATES dummy adducts fails
+    // BEFORE iterating `adducts` (dummy `{}` objects would otherwise error on missing fields!).
+    let stub_mzml = ws.join("stub.mzML");
+    fs::write(&stub_mzml, b"<mzML/>").unwrap();
+    let oversized_adducts = vec![json!({}); MAX_SCREEN_CANDIDATES + 1];
+    let err_precap = engine
+        .execute(
+            "build_or_screen_adductome",
+            json!({
+                "mode": "screen",
+                "mzml_path": "stub.mzML",
+                "adducts": oversized_adducts
+            }),
+            &mut ctx,
+        )
+        .expect_err("oversized adducts array must fail pre-cap before iterating");
+    let precap_msg = err_precap.to_string();
+    assert!(
+        precap_msg.contains("exceeds maximum allowed"),
+        "expected pre-cap error before parsing dummy adducts, got: {precap_msg}"
+    );
+
+    // -------------------------------------------------------------------------
+    // P1-6: PrivacyTier::SummaryOnly redaction for /\\?\C:\... & traversal leaf
+    // -------------------------------------------------------------------------
+    let mut ctx_no_root = ToolContext::new().with_privacy_tier(PrivacyTier::SummaryOnly);
+    for tricky_win_path in [
+        r"/\\?\C:\Users\RUNNER~1\secret-lab-05\My Secret Drive\missing_b1d",
+        r"/\\evil-host-05\secret-share-05\missing_b1d",
+    ] {
+        let err = engine
+            .execute(
+                "process_bruker_1d_nmr",
+                json!({ "bruker_path": tricky_win_path }),
+                &mut ctx_no_root,
+            )
+            .expect_err("synthetic Windows path must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("RUNNER~1")
+                && !msg.contains("secret-lab-05")
+                && !msg.contains("My Secret Drive")
+                && !msg.contains("evil-host-05")
+                && !msg.contains("secret-share-05"),
+            "SummaryOnly leaked host segments for `{tricky_win_path}`: {msg}"
+        );
+    }
+
+    for (win_trav, forbidden_tokens, expected_leaf) in [
+        (
+            r"\\evil-server-05\secret-share-05\leak.chemz",
+            &["evil-server-05", "secret-share-05"][..],
+            "leak.chemz",
+        ),
+        (
+            r"\\?\C:\Users\SecretUser05\Documents\cmd.exe",
+            &["SecretUser05", "Documents", r"\\?\"][..],
+            "cmd.exe",
+        ),
+    ] {
+        let err = validate_path_within_workspace_with_privacy(
+            &ws,
+            Path::new(win_trav),
+            false,
+            PrivacyTier::SummaryOnly,
+        )
+        .expect_err("UNC/verbatim Windows path must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("PATH_TRAVERSAL"), "{msg}");
+        assert!(msg.contains(expected_leaf), "expected leaf `{expected_leaf}` in: {msg}");
+        for tok in forbidden_tokens {
+            assert!(
+                !msg.contains(tok),
+                "SummaryOnly traversal error leaked `{tok}` for `{win_trav}`: {msg}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+

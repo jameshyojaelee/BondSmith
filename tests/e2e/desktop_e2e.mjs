@@ -2415,7 +2415,7 @@ try {
     await settle(180);
     const guideClosed = !(await page.eval(`!!document.querySelector('.guide-dialog')`));
     R.record('v0.3 Guide', '? opens offline Guide Book modal (/guide/index.html) & Esc closes when iframe focused',
-      guideOpen === '/guide/index.html' && iframeFocused && guideClosed,
+      (guideOpen === './guide/index.html' || guideOpen === '/guide/index.html') && iframeFocused && guideClosed,
       `src="${guideOpen}" iframeFocused=${iframeFocused} closed=${guideClosed}`);
 
     // 10. R4-UI visual/layout assertions: Mini-toolbar vs rotation knob, 960×640 bounds, Context Menu clamp, Assign auto-fit
@@ -4519,6 +4519,512 @@ try {
           aiCountAfterSave === aiCountBeforeSave &&
           aiBadgeOpacity === '1',
         `studyA=${aiCountStudyA} studyB=${aiCountStudyB} storageKeys=${aiStorageKeysAfterOpen} save=${aiCountBeforeSave}->${aiCountAfterSave} badgeOpacity=${aiBadgeOpacity}`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 6g. BondSmith v1.1 Workflows: DFT-GIAO Boltzmann + DP4+, LC-HRMS/MS
+    //     Adductomics (.mzML) & 25-Gate RDKit CASE Verification (zero skips)
+    // -------------------------------------------------------------------------
+    {
+      const G = 'v1.1 Workbenches';
+      page = await freshPage();
+      page.phase = 'v1.1-dft-giao';
+      await parkMouse();
+      await blur();
+
+      // 1. DftGiaoModal: open via Spectra toolbar trigger, generate ORCA 6 deck,
+      //    save deck file, parse Boltzmann shifts, run DP4+ scoring & close cleanly
+      await page.key('2', { modifiers: Meta });
+      await settle(260);
+      const hasDftBtn = await page.eval(`!!document.querySelector('[data-testid="open-dft-giao-btn"]')`);
+      await page.clickSelector('[data-testid="open-dft-giao-btn"]');
+      await settle(220);
+      const dftOpen = await page.eval(`!!document.querySelector('.bs-giao-dialog')`);
+
+      // Generate ORCA 6 input deck
+      const nDeck = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog button')).find(b => /Generate Deck from Active Structure/.test(b.textContent || ''))?.click(), true`);
+      await settle(260);
+      const deckLog = await ipcSince(nDeck);
+      const deckText = await page.eval(`document.querySelector('.bs-giao-deck-pre')?.textContent || ''`);
+
+      // Save generated deck file via native save path dialog + nmr_save_dft_deck_file
+      const nSaveDeck = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog button')).find(b => /^Save Deck/.test(b.textContent?.trim() || ''))?.click(), true`);
+      await settle(240);
+      const saveDeckLog = await ipcSince(nSaveDeck);
+
+      // Switch to Tab 2: Parse & Boltzmann Overlay (with realistic ORCA 6 output + shortcut isolation check)
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog [role="tab"]')).find(t => /Parse & Boltzmann/.test(t.textContent || ''))?.click(), true`);
+      await settle(180);
+      const realisticOrcaOut = [
+        '                                 *****************',
+        '                                 * O   R   C   A *',
+        '                                 *****************',
+        'Program Version 6.0.0',
+        '',
+        'FINAL SINGLE POINT ENERGY      -656.812450123456',
+        'Final Gibbs free energy         ...   -656.76210012 Eh',
+        '',
+        'CHEMICAL SHIELDING SUMMARY (ppm)',
+        '',
+        '  Nucleus  Element    Isotropic     Anisotropy',
+        '  -------  -------  ------------   ------------',
+        '      0       C           12.640         98.200',
+        '      1       C           45.820         72.100',
+        '      2       H           24.480          4.100',
+        '      3       H           28.050          3.500',
+        '',
+        '                             ****ORCA TERMINATED NORMALLY****',
+      ].join('\n');
+      await page.eval(`(() => {
+        const ta = document.querySelector('.bs-giao-textarea');
+        if (!ta) return false;
+        ta.focus();
+        const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+        set.call(ta, ${JSON.stringify(realisticOrcaOut)});
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(140);
+      // Verify typing Delete / c / n inside modal textarea does NOT leak canvas shortcuts
+      const nKeyIsoDft = await ipcLen();
+      await page.key('c');
+      await page.key('n');
+      await page.key('Delete');
+      await settle(120);
+      const keyIsoDftLog = await ipcSince(nKeyIsoDft);
+      const dftShortcutIsolated = !keyIsoDftLog.some(
+        (e) => e.cmd === 'draw_apply_action' || e.cmd === 'draw_apply_edit',
+      );
+      // Re-apply clean realistic ORCA text after keystroke isolation probe
+      await page.eval(`(() => {
+        const ta = document.querySelector('.bs-giao-textarea');
+        if (!ta) return false;
+        const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+        set.call(ta, ${JSON.stringify(realisticOrcaOut)});
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(100);
+      const nParse = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog button')).find(b => /Parse & Boltzmann Average/.test(b.textContent || ''))?.click(), true`);
+      await settle(280);
+      const parseLog = await ipcSince(nParse);
+      const boltzState = await page.eval(`({
+        weights: document.querySelectorAll('.bs-giao-weight-row').length,
+        shiftRows: document.querySelectorAll('.bs-giao-table tbody tr').length,
+      })`);
+
+      // Switch to Tab 3: DP4+ Diastereomer Referee, import raw shieldings, fill candidate 2 & score
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog [role="tab"]')).find(t => /DP4\\+/.test(t.textContent || ''))?.click(), true`);
+      await settle(180);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog button')).find(b => /Import Raw Shieldings/.test(b.textContent || ''))?.click(), true`);
+      await settle(140);
+      await page.eval(`(() => {
+        const inputs = Array.from(document.querySelectorAll('.bs-giao-dialog .bs-giao-conf-item input.mono'));
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        if (inputs.length >= 4) {
+          set.call(inputs[2], '24.9200, 24.9800, 28.4500, 29.8100');
+          inputs[2].dispatchEvent(new Event('input', { bubbles: true }));
+          set.call(inputs[3], '16.5000, 49.4000, 145.1000');
+          inputs[3].dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      })()`);
+      await settle(140);
+      const nDp4 = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog button')).find(b => /Run DP4\\+ Probability Analysis/.test(b.textContent || ''))?.click(), true`);
+      await settle(280);
+      const dp4Log = await ipcSince(nDp4);
+      const dp4State = await page.eval(`({
+        winnerText: (document.querySelector('.bs-giao-dp4-winner')?.textContent || '').trim(),
+        cards: document.querySelectorAll('.bs-giao-dp4-card').length,
+        hasPct: /\\d+\\.\\d+%/.test(document.querySelector('.bs-giao-dp4-winner')?.textContent || ''),
+      })`);
+
+      // Switch back to Tab 2: verify 13C-on-1H mismatch is blocked (P1-2 guard), then switch to 1H & overlay cleanly
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog [role="tab"]')).find(t => /Parse & Boltzmann/.test(t.textContent || ''))?.click(), true`);
+      await settle(160);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog button')).find(b => /Overlay Simulated 1D Spectrum/.test(b.textContent || ''))?.click(), true`);
+      await settle(180);
+      const mismatchBlocked = await page.eval(`!!document.querySelector('.bs-giao-dialog')`);
+      await page.eval(`(() => {
+        const sel = document.querySelector('.bs-giao-dialog select[aria-label="Nucleus for simulated 1D overlay"]');
+        if (!sel) return false;
+        const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        set.call(sel, '1H');
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(120);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-giao-dialog button')).find(b => /Overlay Simulated 1D Spectrum/.test(b.textContent || ''))?.click(), true`);
+      await settle(260);
+      const dftOverlayState = await page.eval(`({
+        closed: !document.querySelector('.bs-giao-dialog'),
+        hasEmptyCard: !!document.querySelector('.spectra-empty-card'),
+        statusText: (document.querySelector('.statusbar-msg')?.textContent || document.querySelector('.status-bar')?.textContent || ''),
+      })`);
+      if (!dftOverlayState.closed) {
+        await page.key('Escape');
+        await settle(160);
+      }
+
+      R.record(
+        G,
+        'DftGiaoModal generates ORCA 6 deck, saves file, parses Boltzmann shifts, runs DP4+, guards 13C/1H mismatch, overlays 1D spectrum & isolates shortcuts',
+        hasDftBtn &&
+          dftOpen &&
+          dftShortcutIsolated &&
+          deckLog.some((e) => e.cmd === 'nmr_generate_dft_deck') &&
+          /mPW1PW91/.test(deckText) &&
+          /%eprnmr/.test(deckText) &&
+          saveDeckLog.some((e) => e.cmd === 'export_pick_save_path_dialog') &&
+          saveDeckLog.some((e) => e.cmd === 'nmr_save_dft_deck_file') &&
+          parseLog.some((e) => e.cmd === 'nmr_parse_dft_boltzmann') &&
+          boltzState.weights >= 1 &&
+          boltzState.shiftRows >= 4 &&
+          dp4Log.some((e) => e.cmd === 'nmr_score_dp4_plus') &&
+          dp4State.cards >= 2 &&
+          dp4State.hasPct &&
+          mismatchBlocked &&
+          dftOverlayState.closed &&
+          !dftOverlayState.hasEmptyCard &&
+          /DFT-GIAO/.test(dftOverlayState.statusText),
+        `deckLen=${deckText.length} weights=${boltzState.weights} shifts=${boltzState.shiftRows} dp4="${dp4State.winnerText.slice(0, 48)}" mismatchBlocked=${mismatchBlocked} overlayClosed=${dftOverlayState.closed} emptyCard=${dftOverlayState.hasEmptyCard} iso=${dftShortcutIsolated}`,
+      );
+
+      // 2. AdductomicsModal: load .mzML, select dG-N7 + Cisplatin (verify C10H17N7O4Pt & 495.106),
+      //    Insert on Canvas callback, screen .mzML panel & Plot EIC into rendered chromatogram panel
+      page.phase = 'v1.1-adductomics';
+      const nMzml = await ipcLen();
+      await page.eval(`window.__mockEmit('bondsmith://open-files', ['/tmp/mock-hrms/cisplatin_dg_adducts.mzML'])`);
+      await settle(260);
+      const mzmlLog = await ipcSince(nMzml);
+
+      const hasLoadMzmlBtn = await page.eval(`!!document.querySelector('[data-testid="load-mzml-btn"]')`);
+      const hasAddBtn = await page.eval(`!!document.querySelector('[data-testid="open-adductomics-btn"]')`);
+      await page.clickSelector('[data-testid="open-adductomics-btn"]');
+      await settle(240);
+      const addOpen = await page.eval(`!!document.querySelector('.bs-add-dialog')`);
+
+      const nBuild = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-add-dialog [aria-label="DNA and RNA nucleophiles"] button')).find(b => b.textContent?.trim() === 'dG-N7')?.click(), true`);
+      await settle(120);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-add-dialog [aria-label="Probe and crosslinker electrophiles"] button')).find(b => /Cisplatin/.test(b.textContent || ''))?.click(), true`);
+      await settle(280);
+      const buildLog = await ipcSince(nBuild);
+      const cisState = await page.eval(`(() => {
+        const raw = document.querySelector('.bs-add-dialog')?.textContent || '';
+        const norm = raw.replace(/[₀-₉]/g, (ch) => String(ch.charCodeAt(0) - 0x2080));
+        return {
+          hasFormula: /C10H17N7O4Pt/.test(norm),
+          hasMz: /495\\.106/.test(norm),
+        };
+      })()`);
+
+      // Test Insert on Canvas callback from Tab 1
+      const nInsertAdduct = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-add-dialog button')).find(b => b.textContent?.trim() === 'Insert on Canvas')?.click(), true`);
+      await settle(260);
+      const insertAdductLog = await ipcSince(nInsertAdduct);
+      const insertAdductClosed = !(await page.eval(`!!document.querySelector('.bs-add-dialog')`));
+
+      // Return to Spectra mode, reopen AdductomicsModal, screen .mzML & click Plot EIC
+      await page.key('2', { modifiers: Meta });
+      await settle(240);
+      await page.clickSelector('[data-testid="open-adductomics-btn"]');
+      await settle(220);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-add-dialog [role="tab"]')).find(t => /Screen \\.mzML/.test(t.textContent || ''))?.click(), true`);
+      await settle(180);
+      const mzmlLoadedBadge = await page.eval(`/\\.mzML Loaded/.test(document.querySelector('.bs-add-mzml-bar')?.textContent || '')`);
+      const nScreen = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-add-dialog button')).find(b => b.textContent?.trim() === 'Screen Active .mzML')?.click(), true`);
+      await settle(300);
+      const screenLog = await ipcSince(nScreen);
+      const screenState = await page.eval(`({
+        hitRows: document.querySelectorAll('.bs-add-dialog .bs-add-table tbody tr').length,
+        hasTier1: /Tier 1 Confirmed/.test(document.querySelector('.bs-add-dialog .bs-add-table')?.textContent || ''),
+      })`);
+
+      const nEic = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-add-dialog .bs-add-table button')).find(b => b.textContent?.trim() === 'Plot EIC')?.click(), true`);
+      await settle(280);
+      const eicLog = await ipcSince(nEic);
+      const eicPanelState = await page.eval(`(() => {
+        const panel = document.querySelector('[data-testid="eic-chromatogram-panel"]');
+        const poly = panel?.querySelector('polyline.bs-eic-trace');
+        const txt = panel?.textContent || '';
+        return {
+          closed: !document.querySelector('.bs-add-dialog'),
+          hasPanel: !!panel,
+          hasTracePoints: Boolean(poly && (poly.getAttribute('points') || '').trim().split(/\\s+/).length >= 5),
+          hasApexAndArea: /Apex RT/.test(txt) && /Area/.test(txt),
+        };
+      })()`);
+      await page.eval(`document.querySelector('[data-testid="eic-chromatogram-panel"] button[aria-label="Close EIC chromatogram"]')?.click(), true`);
+      await settle(140);
+      const eicClosed = !(await page.eval(`!!document.querySelector('[data-testid="eic-chromatogram-panel"]')`));
+
+      R.record(
+        G,
+        'AdductomicsModal computes Cisplatin + dG-N7, inserts on canvas, screens .mzML & plots EIC chromatogram panel',
+        mzmlLog.some((e) => e.cmd === 'ms_load_mzml') &&
+          hasLoadMzmlBtn &&
+          hasAddBtn &&
+          addOpen &&
+          buildLog.some((e) => e.cmd === 'ms_build_covalent_adduct') &&
+          cisState.hasFormula &&
+          cisState.hasMz &&
+          insertAdductLog.some((e) => e.cmd === 'draw_apply_edit') &&
+          insertAdductClosed &&
+          mzmlLoadedBadge &&
+          screenLog.some((e) => e.cmd === 'ms_screen_mzml_adducts') &&
+          screenState.hitRows >= 2 &&
+          screenState.hasTier1 &&
+          eicLog.some((e) => e.cmd === 'ms_extract_eic') &&
+          eicPanelState.closed &&
+          eicPanelState.hasPanel &&
+          eicPanelState.hasTracePoints &&
+          eicPanelState.hasApexAndArea &&
+          eicClosed,
+        `formula=${cisState.hasFormula} insert=${insertAdductClosed} hits=${screenState.hitRows} eicPanel=${eicPanelState.hasPanel} trace=${eicPanelState.hasTracePoints} eicClosed=${eicClosed}`,
+      );
+
+      // 3. CaseVerificationModal: verify shortcut isolation, no canvas esi_m_plus_h injection,
+      //    Cmd+S save persistence, Go to ppm, Highlight atom & Load onto Canvas callbacks
+      page.phase = 'v1.1-case-25-gates';
+      const hasCaseBtn = await page.eval(`!!document.querySelector('[data-testid="open-case-verify-btn"]')`);
+      await page.clickSelector('[data-testid="open-case-verify-btn"]');
+      await settle(240);
+      const caseOpen = await page.eval(`!!document.querySelector('.bs-cv-dialog')`);
+
+      await page.eval(`Array.from(document.querySelectorAll('.bs-cv-dialog button')).find(b => b.textContent?.trim() === 'Add candidate')?.click(), true`);
+      await settle(140);
+      // Verify typing c / n / Delete inside candidate name input does not fire canvas edits
+      await page.eval(`document.querySelector('.bs-cv-dialog input[aria-label="Name of candidate 2"]')?.focus(), true`);
+      const nKeyIsoCase = await ipcLen();
+      await page.key('c');
+      await page.key('n');
+      await page.key('Delete');
+      await settle(120);
+      const keyIsoCaseLog = await ipcSince(nKeyIsoCase);
+      const caseShortcutIsolated = !keyIsoCaseLog.some(
+        (e) => e.cmd === 'draw_apply_action' || e.cmd === 'draw_apply_edit',
+      );
+
+      await page.eval(`(() => {
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        const nameInp = document.querySelector('.bs-cv-dialog input[aria-label="Name of candidate 2"]');
+        const smiInp = document.querySelector('.bs-cv-dialog input[aria-label="SMILES of candidate 2"]');
+        if (nameInp) {
+          set.call(nameInp, 'Meta-Acetoxy Isomer');
+          nameInp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (smiInp) {
+          set.call(smiInp, 'CC(=O)Oc1cccc(c1)C(=O)O');
+          smiInp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      })()`);
+      await settle(140);
+
+      const nVerify = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-cv-dialog button')).find(b => /Run 25-Gate Verification/.test(b.textContent || ''))?.click(), true`);
+      await settle(320);
+      const verifyLog = await ipcSince(nVerify);
+      const verifyEntry = verifyLog.find((e) => e.cmd === 'ai_verify_structure_25_gates');
+      const noInjectedCanvasHrms = verifyEntry?.args?.req?.observed?.observed_hrms_mh === null;
+      const cvRanked = await page.eval(`(() => {
+        const cards = document.querySelectorAll('.bs-cv-dialog .bs-cv-card');
+        const gates = document.querySelectorAll('.bs-cv-dialog .bs-cv-matrix .bs-cv-gate');
+        const scoreCells = Array.from(document.querySelectorAll('.bs-cv-dialog .bs-cv-card .bs-cv-scores > div')).map(d => ({
+          dt: d.querySelector('dt')?.textContent?.trim() || '',
+          dd: d.querySelector('dd')?.textContent?.trim() || '',
+        }));
+        const hrmsCell = scoreCells.find(c => c.dt === 'HRMS');
+        return {
+          cardCount: cards.length,
+          gateCount: gates.length,
+          hasPassText: /25\\/25 gates passed/.test(cards[0]?.textContent || ''),
+          hrmsDd: hrmsCell?.dd || '',
+          hrmsScored: Boolean(hrmsCell && /^\\d+\\.\\d{2}/.test(hrmsCell.dd) && /ppm/i.test(hrmsCell.dd)),
+        };
+      })()`);
+
+      // Verify Cmd+S Save preserves CaseVerificationModal candidates & results
+      await page.key('Escape');
+      await settle(160);
+      await page.key('s', { modifiers: Meta });
+      await settle(280);
+      await page.clickSelector('[data-testid="open-case-verify-btn"]');
+      await settle(220);
+      const preservedAfterSave = await page.eval(`document.querySelectorAll('.bs-cv-dialog .bs-cv-card').length`);
+
+      // Switch to Evidence & Audit tab, verify citations & test Go to ppm callback
+      await page.eval(`Array.from(document.querySelectorAll('.bs-cv-dialog [role="tab"]')).find(t => /Evidence & Audit/.test(t.textContent || ''))?.click(), true`);
+      await settle(180);
+      const cvEvidence = await page.eval(`({
+        citations: document.querySelectorAll('.bs-cv-dialog .bs-cv-citation').length,
+        hasHrmsCit: /HRMS/.test(document.querySelector('.bs-cv-dialog .bs-cv-panel')?.textContent || ''),
+      })`);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-cv-dialog .bs-cv-jump')).find(b => /^Go to 7\\.22 ppm$/.test(b.textContent?.trim() || ''))?.click(), true`);
+      await settle(200);
+      const goToPpmClosed = !(await page.eval(`!!document.querySelector('.bs-cv-dialog')`));
+
+      // Reopen CaseVerificationModal -> Evidence tab -> Highlight a_1 on active candidate
+      await page.clickSelector('[data-testid="open-case-verify-btn"]');
+      await settle(200);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-cv-dialog [role="tab"]')).find(t => /Evidence & Audit/.test(t.textContent || ''))?.click(), true`);
+      await settle(160);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-cv-dialog .bs-cv-jump')).find(b => b.textContent?.trim() === 'Highlight a_1')?.click(), true`);
+      await settle(220);
+      const highlightAtomClosed = !(await page.eval(`!!document.querySelector('.bs-cv-dialog')`));
+
+      // Reopen CaseVerificationModal via Spectra/Assign -> Ranked Candidates -> Load onto Canvas on candidate 2
+      await page.key('2', { modifiers: Meta });
+      await settle(220);
+      await page.clickSelector('[data-testid="open-case-verify-btn"]');
+      await settle(200);
+      await page.eval(`Array.from(document.querySelectorAll('.bs-cv-dialog [role="tab"]')).find(t => /Ranked Candidates/.test(t.textContent || ''))?.click(), true`);
+      await settle(160);
+      const nLoadCand = await ipcLen();
+      await page.eval(`Array.from(document.querySelectorAll('.bs-cv-dialog button')).filter(b => b.textContent?.trim() === 'Load onto Canvas')[1]?.click(), true`);
+      await settle(260);
+      const loadCandLog = await ipcSince(nLoadCand);
+      const loadCandClosed = !(await page.eval(`!!document.querySelector('.bs-cv-dialog')`));
+
+      R.record(
+        G,
+        'CaseVerificationModal avoids HRMS injection, persists across Cmd+S, supports Go to ppm, Highlight atom, Load onto Canvas & isolates shortcuts',
+        hasCaseBtn &&
+          caseOpen &&
+          caseShortcutIsolated &&
+          noInjectedCanvasHrms &&
+          cvRanked.cardCount >= 2 &&
+          cvRanked.gateCount === 25 &&
+          cvRanked.hasPassText &&
+          cvRanked.hrmsScored &&
+          preservedAfterSave >= 2 &&
+          cvEvidence.citations >= 2 &&
+          cvEvidence.hasHrmsCit &&
+          goToPpmClosed &&
+          highlightAtomClosed &&
+          loadCandLog.some((e) => e.cmd === 'draw_load_smiles') &&
+          loadCandClosed,
+        `cards=${cvRanked.cardCount} gates=${cvRanked.gateCount} noInject=${noInjectedCanvasHrms} afterSave=${preservedAfterSave} ppm=${goToPpmClosed} atom=${highlightAtomClosed} load=${loadCandClosed} iso=${caseShortcutIsolated}`,
+      );
+
+      // 4. 1D Assign Mode: verify .bs-v11-assign-bar stacks strictly ABOVE .assign-workbench
+      //    with zero horizontal crushing and zero floating .tool-options click interception even when 2D spectrum is loaded
+      page.phase = 'v1.1-assign-bar-layout';
+      await page.key('3', { modifiers: Meta });
+      await settle(280);
+      const assignGeom = await page.eval(`(() => {
+        const bar = document.querySelector('.bs-v11-assign-bar')?.getBoundingClientRect();
+        const wb = document.querySelector('.assign-workbench')?.getBoundingClientRect();
+        const floating = document.querySelector('.viewport-column > .tool-options');
+        return {
+          hasBar: !!bar,
+          hasWb: !!wb,
+          barW: bar ? Math.round(bar.width) : 0,
+          barH: bar ? Math.round(bar.height) : 0,
+          barBottom: bar ? Math.round(bar.bottom) : 0,
+          wbTop: wb ? Math.round(wb.top) : 0,
+          wbW: wb ? Math.round(wb.width) : 0,
+          hasFloating: !!floating,
+        };
+      })()`);
+
+      // Load a 2D spectrum in Spectra mode, then return to 1D Assign mode and confirm merged 1D/2D bar with zero overlap
+      await page.key('2', { modifiers: Meta });
+      await settle(220);
+      await page.eval(`Array.from(document.querySelectorAll('.tool-options .tool-option')).find(b => b.textContent?.trim() === 'Load 2D NMR')?.click(), true`);
+      await settle(280);
+      await page.key('3', { modifiers: Meta });
+      await settle(240);
+      await page.eval(`Array.from(document.querySelectorAll('.tool-options .tool-option')).find(b => b.textContent?.trim() === '1D Assign')?.click(), true`);
+      await settle(240);
+      const assignWith2D = await page.eval(`(() => {
+        const bar = document.querySelector('.bs-v11-assign-bar')?.getBoundingClientRect();
+        const wb = document.querySelector('.assign-workbench')?.getBoundingClientRect();
+        const floating = document.querySelector('.viewport-column > .tool-options');
+        const hasMerged2D = Array.from(document.querySelectorAll('.bs-v11-assign-bar button')).some(b => /2D Assign/.test(b.textContent || ''));
+        return {
+          barW: bar ? Math.round(bar.width) : 0,
+          barH: bar ? Math.round(bar.height) : 0,
+          barBottom: bar ? Math.round(bar.bottom) : 0,
+          wbTop: wb ? Math.round(wb.top) : 0,
+          hasFloating: !!floating,
+          hasMerged2D,
+        };
+      })()`);
+      // Real pointer click on 25-Gate CASE inside .bs-v11-assign-bar proves zero toolbar click interception
+      await page.clickSelector('.bs-v11-assign-bar [data-testid="open-case-verify-btn"]');
+      await settle(220);
+      const openedFromAssignBar = await page.eval(`!!document.querySelector('.bs-cv-dialog')`);
+      if (openedFromAssignBar) {
+        await page.key('Escape');
+        await settle(160);
+      }
+
+      R.record(
+        G,
+        '1D Assign mode .bs-v11-assign-bar stacks horizontally above AssignWorkbench with zero crushing or toolbar interception',
+        assignGeom.hasBar &&
+          assignGeom.hasWb &&
+          assignGeom.barW > 500 &&
+          assignGeom.barH >= 24 &&
+          assignGeom.barH < 80 &&
+          assignGeom.barBottom <= assignGeom.wbTop + 2 &&
+          assignGeom.wbW > 500 &&
+          !assignGeom.hasFloating &&
+          assignWith2D.barW > 500 &&
+          assignWith2D.barH < 80 &&
+          assignWith2D.barBottom <= assignWith2D.wbTop + 2 &&
+          !assignWith2D.hasFloating &&
+          assignWith2D.hasMerged2D &&
+          openedFromAssignBar,
+        `bar=${assignGeom.barW}x${assignGeom.barH} bottom=${assignGeom.barBottom}<=top=${assignGeom.wbTop} wbW=${assignGeom.wbW} with2D=${assignWith2D.barW}x${assignWith2D.barH} merged2D=${assignWith2D.hasMerged2D} float=${assignWith2D.hasFloating} clickOpen=${openedFromAssignBar}`,
+      );
+
+      // 5. CommandPalette discovers & launches all 3 new v1.1 modals cleanly
+      page.phase = 'v1.1-palette';
+      const openFromPalette = async (query, modalSel) => {
+        await parkMouse();
+        await blur();
+        await page.key('k', { modifiers: Meta });
+        await settle(150);
+        await page.eval(`(() => {
+          const inp = document.querySelector('.palette-input');
+          if (!inp) return;
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(inp, ${JSON.stringify(query)});
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await settle(140);
+        const topText = await page.eval(`document.querySelector('.palette-row')?.textContent?.trim() || ''`);
+        await page.key('Enter');
+        await settle(220);
+        const opened = await page.eval(`!!document.querySelector(${JSON.stringify(modalSel)})`);
+        if (opened) {
+          await page.key('Escape');
+          await settle(160);
+        }
+        return { topText, opened };
+      };
+      const palDft = await openFromPalette('DFT-GIAO', '.bs-giao-dialog');
+      const palAdd = await openFromPalette('Adductomics', '.bs-add-dialog');
+      const palCase = await openFromPalette('25-Gate RDKit CASE', '.bs-cv-dialog');
+      R.record(
+        G,
+        'CommandPalette discovers & opens DFT-GIAO, Adductomics, and 25-Gate CASE modals cleanly',
+        palDft.opened &&
+          /DFT-GIAO Boltzmann NMR & DP4\+/.test(palDft.topText) &&
+          palAdd.opened &&
+          /LC-HRMS\/MS Adductomics/.test(palAdd.topText) &&
+          palCase.opened &&
+          /25-Gate RDKit CASE Verification/.test(palCase.topText),
+        `dft=${palDft.opened} add=${palAdd.opened} case=${palCase.opened}`,
       );
     }
   }

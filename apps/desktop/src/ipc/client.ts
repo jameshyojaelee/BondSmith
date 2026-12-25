@@ -6,7 +6,7 @@ import {
   osiPlatform,
   type MultiUtiClipboardPayload,
 } from "./osiBridge";
-import { NO_SPECTRUM_LOADED, invokeWasmEngine } from "./wasmEngine";
+import { NO_SPECTRUM_LOADED, invokeWasmEngine, registerDroppedFiles } from "./wasmEngine";
 import {
   BSDS_HEADER_BYTES,
   BSDS_MAGIC,
@@ -93,43 +93,217 @@ import type {
   FulmerImpurityHit,
 } from "../components/BatchNmrModal";
 import type { SiJournalStyleId } from "../components/SupportingInfoModal";
+import type {
+  AtomBoltzmannShiftDto,
+  BoltzmannCouplingDto,
+  ConformerPopulationDto,
+  CustomDftLevelDto,
+  DftDeckOutputDto,
+  DftGiaoBoltzmannResult,
+  DftGiaoConformerInput,
+  DftGiaoDeckRequest,
+  DftGiaoDeckResponse,
+  DftGiaoDp4PlusRequest,
+  DftGiaoDp4PlusResult,
+  DftGiaoOverlayRequest,
+  DftGiaoParseRequest,
+  DftGiaoSaveDeckRequest,
+  DftGiaoSaveReceipt,
+  DftGiaoTabId,
+  DftNucleus,
+  DftPresetId,
+  DftPresetOption,
+  DftSpectrumOptionsDto,
+  Dp4CandidateInputDto,
+  Dp4CandidateResultDto,
+  Dp4ComputedDto,
+  Dp4ComputedKind,
+  Dp4HybridizationId,
+  Dp4LevelId,
+  Dp4LinearFitDto,
+  Dp4ObservationDto,
+  Dp4OptionsDto,
+  Dp4ProbabilityDto,
+  Dp4ReportDto,
+  EnergySourceId,
+  ExperimentalShiftDto,
+  LinearScalingParamsDto,
+  NucleusErrorStatsDto,
+  QmAtomDto,
+  QmAtomMappingDto,
+  QmCommandDto,
+  QmConformerGeometryDto,
+  QmEngineId,
+  ScalingProvenanceId,
+  SolventModelId,
+  TmsShieldingDto,
+} from "../components/DftGiaoModal";
+import type {
+  AdductBuildRequest,
+  AdductBuildResult,
+  AdductCanvasInsertPayload,
+  AdductConfidenceTier,
+  AdductDiagnosticFragmentDto,
+  AdductEicPlotRequest,
+  AdductEsiIonDto,
+  AdductIsotopePeakDto,
+  AdductMechanismId,
+  AdductomicsTabId,
+  AdductPanelId,
+  AdductPanelTargetDto,
+  AdductPolarity,
+  AdductScreenHitDto,
+  AdductScreenRequest,
+  AdductScreenResult,
+  ElectrophileCategory,
+  EsiChargeStateId,
+  MatchedMs2DiagnosticDto,
+  NucleophileCategory,
+  NucleophileSiteId,
+} from "../components/AdductomicsModal";
+import type {
+  CarbonMultiplicityCountsDto,
+  CaseCandidateProposalDto,
+  CaseObservedEvidenceDto,
+  CaseVerificationLoopReportDto,
+  CaseVerificationRequestDto,
+  CaseVerificationSeedCompound,
+  CriticDefectDto,
+  EvidenceCitationDto,
+  EvidenceKindDto,
+  EvidenceSupportDto,
+  EvidenceTrailDto,
+  Forward3dScoreDto,
+  Gate25ReportDto,
+  GateFamily,
+  GateId,
+  GateOutcomeDto,
+  GateStatus,
+  LoopRoundRecordDto,
+  RepairDirectiveDto,
+  RoundEvidenceDigestDto,
+  VerifiedCandidateScoreDto,
+} from "../components/CaseVerificationModal";
 
 export { decodeNmr2Buffer };
 
 export type {
+  AdductBuildRequest,
+  AdductBuildResult,
+  AdductCanvasInsertPayload,
+  AdductConfidenceTier,
+  AdductDiagnosticFragmentDto,
+  AdductEicPlotRequest,
+  AdductEsiIonDto,
+  AdductIsotopePeakDto,
+  AdductMechanismId,
+  AdductomicsTabId,
+  AdductPanelId,
+  AdductPanelTargetDto,
+  AdductPolarity,
+  AdductScreenHitDto,
+  AdductScreenRequest,
+  AdductScreenResult,
   Atom3DDto,
+  AtomBoltzmannShiftDto,
   AutoAssignSuggestion,
   BatchExperimentKind,
   BatchNmrExperiment,
   BatchNmrSampleGroup,
+  BoltzmannCouplingDto,
   Bond3DDto,
+  CarbonMultiplicityCountsDto,
+  CaseCandidateProposalDto,
+  CaseObservedEvidenceDto,
+  CaseVerificationLoopReportDto,
+  CaseVerificationRequestDto,
+  CaseVerificationSeedCompound,
   ChemicalCopyFormat,
   ChemicalExportFormat,
   ChemTemplateDto,
   ConcentrationUnit,
   Conformer3DDto,
+  ConformerPopulationDto,
   ConformerRenderStyle,
   Contour2DFrame,
   Contour2DLevel,
+  CriticDefectDto,
   CrossPeak2DItem,
+  CustomDftLevelDto,
+  DftDeckOutputDto,
+  DftGiaoBoltzmannResult,
+  DftGiaoConformerInput,
+  DftGiaoDeckRequest,
+  DftGiaoDeckResponse,
+  DftGiaoDp4PlusRequest,
+  DftGiaoDp4PlusResult,
+  DftGiaoOverlayRequest,
+  DftGiaoParseRequest,
+  DftGiaoSaveDeckRequest,
+  DftGiaoSaveReceipt,
+  DftGiaoTabId,
+  DftNucleus,
+  DftPresetId,
+  DftPresetOption,
+  DftSpectrumOptionsDto,
+  Dp4CandidateInputDto,
+  Dp4CandidateResultDto,
+  Dp4ComputedDto,
+  Dp4ComputedKind,
+  Dp4HybridizationId,
+  Dp4LevelId,
+  Dp4LinearFitDto,
+  Dp4ObservationDto,
+  Dp4OptionsDto,
+  Dp4ProbabilityDto,
+  Dp4ReportDto,
+  ElectrophileCategory,
+  EnergySourceId,
   EsiAdduct,
+  EsiChargeStateId,
+  EvidenceCitationDto,
+  EvidenceKindDto,
+  EvidenceSupportDto,
+  EvidenceTrailDto,
+  ExperimentalShiftDto,
+  Forward3dScoreDto,
   FulmerImpurityHit,
+  Gate25ReportDto,
+  GateFamily,
+  GateId,
+  GateOutcomeDto,
+  GateStatus,
   IsotopeEnvelopePointDto,
   IsotopePatternDto,
   IsotopePeakDto,
   LabExampleDescriptor,
   LabExampleId,
+  LinearScalingParamsDto,
+  LoopRoundRecordDto,
+  MatchedMs2DiagnosticDto,
   Nmr2DExperiment,
+  NucleophileCategory,
+  NucleophileSiteId,
+  NucleusErrorStatsDto,
   PhyschemDescriptorsDto,
   PkaEstimateDto,
   PkaKind,
   PredictedShiftItem,
   PredictedShiftMarker,
   Projection1DTrack,
+  QmAtomDto,
+  QmAtomMappingDto,
+  QmCommandDto,
+  QmConformerGeometryDto,
+  QmEngineId,
   QuickInsertCategory,
   QuickInsertHit,
   QuickInsertMode,
+  RepairDirectiveDto,
+  RoundEvidenceDigestDto,
+  ScalingProvenanceId,
   SiJournalStyleId,
+  SolventModelId,
   Spectra2DView,
   SpectraOverlayTrace,
   SpectraStackMode,
@@ -141,6 +315,8 @@ export type {
   StructuralAlertDto,
   StructuralAlertSeverity,
   TemplateCategory,
+  TmsShieldingDto,
+  VerifiedCandidateScoreDto,
 };
 
 export interface RuntimeStatus {
@@ -796,6 +972,153 @@ async function writeOsiClipboard(payload: MultiUtiClipboardPayload): Promise<voi
   if (reply?.ok === false) throw new Error("This browser did not allow copying to the clipboard");
 }
 
+function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(base64.trim());
+  const bytes = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function triggerBrowserDownload(
+  data: Uint8Array | string,
+  fileName: string,
+  mime: string,
+): void {
+  if (typeof document === "undefined" || typeof URL === "undefined" || typeof Blob === "undefined") {
+    throw new Error("Browser download API is unavailable in this environment");
+  }
+  const part: BlobPart =
+    typeof data === "string"
+      ? data
+      : new Uint8Array(
+          data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer,
+        );
+  const blob = new Blob([part], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    document.body.removeChild(anchor);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+function pickBrowserFiles(options: {
+  readonly accept: string;
+  readonly multiple?: boolean;
+}): Promise<File[]> {
+  if (typeof document === "undefined") {
+    return Promise.resolve([]);
+  }
+  return new Promise<File[]>((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = options.accept;
+    input.multiple = Boolean(options.multiple);
+    input.style.position = "fixed";
+    input.style.left = "-9999px";
+    input.style.top = "-9999px";
+    input.style.opacity = "0";
+
+    let settled = false;
+    let focusTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = (): void => {
+      if (focusTimer !== null) {
+        clearTimeout(focusTimer);
+        focusTimer = null;
+      }
+      input.removeEventListener("change", onChange);
+      input.removeEventListener("cancel", onCancel);
+      window.removeEventListener("focus", onWindowFocus);
+      if (input.parentNode) {
+        input.parentNode.removeChild(input);
+      }
+    };
+
+    const finish = (files: File[]): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(files);
+    };
+
+    const onChange = (): void => {
+      finish(Array.from(input.files ?? []));
+    };
+
+    const onCancel = (): void => {
+      finish([]);
+    };
+
+    const onWindowFocus = (): void => {
+      if (focusTimer !== null) clearTimeout(focusTimer);
+      focusTimer = setTimeout(() => {
+        finish(Array.from(input.files ?? []));
+      }, 350);
+    };
+
+    input.addEventListener("change", onChange);
+    input.addEventListener("cancel", onCancel);
+    window.addEventListener("focus", onWindowFocus);
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
+async function writeBrowserClipboard(payload: MultiUtiClipboardPayload): Promise<{
+  readonly ok: boolean;
+  readonly message: string;
+}> {
+  if (typeof navigator === "undefined" || !navigator.clipboard) {
+    return { ok: false, message: "Clipboard API is unavailable in this browser" };
+  }
+  try {
+    if (payload.plainText) {
+      if (typeof navigator.clipboard.writeText !== "function") {
+        return { ok: false, message: "Clipboard text write is unavailable in this browser" };
+      }
+      await navigator.clipboard.writeText(payload.plainText);
+      return { ok: true, message: "Copied text to clipboard" };
+    }
+    const canWriteItems =
+      typeof ClipboardItem !== "undefined" &&
+      typeof navigator.clipboard.write === "function";
+    if (canWriteItems && (payload.pngBase64 || payload.svgString)) {
+      const items: Record<string, Blob> = {};
+      if (payload.pngBase64) {
+        items["image/png"] = new Blob([base64ToUint8Array(payload.pngBase64)], {
+          type: "image/png",
+        });
+      }
+      if (payload.svgString) {
+        items["text/plain"] = new Blob([payload.svgString], { type: "text/plain" });
+      }
+      try {
+        await navigator.clipboard.write([new ClipboardItem(items)]);
+        return { ok: true, message: "Copied image and SVG to clipboard" };
+      } catch {
+        // Some browsers restrict multi-MIME ClipboardItem writes; fall back to plain text below.
+      }
+    }
+    if (payload.svgString && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(payload.svgString);
+      return { ok: true, message: "Copied SVG markup to clipboard" };
+    }
+    return { ok: false, message: "This browser did not allow copying to the clipboard" };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { ok: false, message: `Clipboard copy blocked: ${reason}` };
+  }
+}
+
 /**
  * Whether the file left the app. The web app answers a cancelled share sheet exactly like a plain
  * download (`shared: false` with a path). Where the file can be shared, that nearly always means
@@ -1038,6 +1361,20 @@ export async function copyToClipboard(profile: CopyProfileId): Promise<ActionRec
     return {
       ok: true,
       message: `Copied (${profile.replace(/_/g, " ")}) to iOS clipboard`,
+      elapsed_ms: performance.now() - t0,
+    };
+  }
+  if (isWasmRuntime()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<MultiUtiClipboardPayload>("clipboard_serialize_ios", {
+      profile,
+    });
+    const written = await writeBrowserClipboard(payload);
+    return {
+      ok: written.ok,
+      message: written.ok
+        ? `Copied (${profile.replace(/_/g, " ")}) to clipboard`
+        : written.message,
       elapsed_ms: performance.now() - t0,
     };
   }
@@ -1539,6 +1876,19 @@ export async function saveStudyDialog(saveAs: boolean): Promise<DialogOutcome<St
       message: saved.path ? `Saved ${suggestedName}` : `Shared ${suggestedName}`,
     };
   }
+  if (isWasmRuntime()) {
+    const payload = await studioInvoke<ExportPayloadBytesDto>("study_export_bytes", { saveAs });
+    const suggestedName = payload.suggested_name || "Untitled Study.chemz";
+    const mimeType = payload.mime_type || "application/zip";
+    triggerBrowserDownload(base64ToUint8Array(payload.bytes_base64), suggestedName, mimeType);
+    await documentMarkClean();
+    const study = payload.study ?? (await getStudyState());
+    return {
+      cancelled: false,
+      result: study,
+      message: `Downloaded ${suggestedName}`,
+    };
+  }
   if (!isDesktopNativeRuntime()) throw new Error(`Saving ${DESKTOP_ONLY}`);
   return studioInvoke<DialogOutcome<StudyState>>("study_save_dialog", { saveAs });
 }
@@ -1555,6 +1905,26 @@ export async function openStudyDialog(): Promise<DialogOutcome<StudyState>> {
     const file = picked[0]!;
     const study = await studioInvoke<StudyState>("study_open_path", { path: file.path });
     void osiPlatform.triggerHaptic("success");
+    return {
+      cancelled: false,
+      result: study,
+      message: study.message || `Opened ${file.name}`,
+    };
+  }
+  if (isWasmRuntime()) {
+    const files = await pickBrowserFiles({
+      accept: ".chemz,.chem,.cdx,.cdxml,.mol,.sdf,.smi",
+      multiple: false,
+    });
+    if (files.length === 0) {
+      return { cancelled: true, result: null, message: "Open cancelled" };
+    }
+    const file = files[0]!;
+    const [registeredPath] = await registerDroppedFiles([file]);
+    if (!registeredPath) {
+      return { cancelled: true, result: null, message: "Open cancelled" };
+    }
+    const study = await studioInvoke<StudyState>("study_open_path", { path: registeredPath });
     return {
       cancelled: false,
       result: study,
@@ -1587,6 +1957,25 @@ export async function exportStructureDialog(format: ExportFormat): Promise<Dialo
     const receipt: ActionReceipt = {
       ok: true,
       message: `Shared ${suggestedName}`,
+      elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
+    };
+    return { cancelled: false, result: receipt, message: receipt.message };
+  }
+  if (isWasmRuntime()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+      kind: "structure",
+      format,
+      transparentBg: true,
+      outlineText: format !== "svg",
+      dpi: 600,
+    });
+    const suggestedName = payload.suggested_name || `bondsmith-structure.${format}`;
+    const mimeType = payload.mime_type || defaultMimeForExport(format);
+    triggerBrowserDownload(base64ToUint8Array(payload.bytes_base64), suggestedName, mimeType);
+    const receipt: ActionReceipt = {
+      ok: true,
+      message: `Downloaded ${suggestedName}`,
       elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
     };
     return { cancelled: false, result: receipt, message: receipt.message };
@@ -1639,6 +2028,32 @@ export async function pickBrukerDialog(folder: boolean): Promise<DialogOutcome<B
       path: pickedFiles[0]!.path,
     });
     void osiPlatform.triggerHaptic("success");
+    return {
+      cancelled: false,
+      result: imported,
+      message: `Imported ${imported.name}`,
+    };
+  }
+  if (isWasmRuntime()) {
+    if (folder) {
+      throw new Error(
+        "A browser cannot open a Bruker folder directly. Compress it to a .zip in Finder or Files, then import the .zip.",
+      );
+    }
+    const files = await pickBrowserFiles({
+      accept: ".zip,.jdx,.dx,.jcamp,.jdf,.csv,.tsv,.txt,.fid",
+      multiple: false,
+    });
+    if (files.length === 0) {
+      return { cancelled: true, result: null, message: "NMR file import cancelled" };
+    }
+    const [registeredPath] = await registerDroppedFiles([files[0]!]);
+    if (!registeredPath) {
+      return { cancelled: true, result: null, message: "NMR file import cancelled" };
+    }
+    const imported = await studioInvoke<BrukerImport>("spectra_import_path", {
+      path: registeredPath,
+    });
     return {
       cancelled: false,
       result: imported,
@@ -2161,6 +2576,24 @@ export async function exportStructureWithOptions(
       elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
     };
   }
+  if (isWasmRuntime()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+      kind: "structure",
+      format: req.format,
+      transparentBg: req.transparentBg,
+      outlineText: req.outlineText,
+      dpi: req.dpi,
+    });
+    const suggestedName = payload.suggested_name || `bondsmith-structure.${req.format}`;
+    const mimeType = payload.mime_type || defaultMimeForExport(req.format);
+    triggerBrowserDownload(base64ToUint8Array(payload.bytes_base64), suggestedName, mimeType);
+    return {
+      ok: true,
+      message: `Downloaded ${suggestedName}`,
+      elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
+    };
+  }
   if (isDesktopNativeRuntime()) {
     return studioInvoke<ActionReceipt>("export_structure_with_options", {
       format: req.format,
@@ -2200,6 +2633,20 @@ export async function exportOpenInFigsmith(): Promise<ActionReceipt> {
     return {
       ok: true,
       message: `Sent ${label} SVG to FigSmith`,
+      elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
+    };
+  }
+  if (isWasmRuntime()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<ExportPayloadBytesDto>("export_open_in_figsmith", {
+      format: "svg",
+    });
+    const suggestedName = payload.suggested_name || "bondsmith-figsmith.svg";
+    const mimeType = payload.mime_type || "image/svg+xml";
+    triggerBrowserDownload(base64ToUint8Array(payload.bytes_base64), suggestedName, mimeType);
+    return {
+      ok: true,
+      message: `Downloaded FigSmith-compatible SVG (${suggestedName})`,
       elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
     };
   }
@@ -2327,6 +2774,19 @@ export async function spectraDraftExperimental(
     }
     return text;
   }
+  if (isWasmRuntime()) {
+    const text = await studioInvoke<string>("spectra_draft_experimental", {
+      style,
+      copyToClipboard: false,
+    });
+    if (copyToClipboardFlag) {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API unavailable in this browser");
+      }
+      await navigator.clipboard.writeText(text);
+    }
+    return text;
+  }
   if (isTauriRuntime()) {
     return studioInvoke<string>("spectra_draft_experimental", {
       style,
@@ -2370,6 +2830,23 @@ export async function spectraExportFigure(
     return {
       ok: true,
       message: `Shared ${suggestedName}`,
+      elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
+    };
+  }
+  if (isWasmRuntime()) {
+    const t0 = performance.now();
+    const payload = await studioInvoke<ExportPayloadBytesDto>("spectra_export_figure", {
+      format: req.format,
+      transparentBg: req.transparentBg,
+      insetPpmHigh: req.insetPpmHigh ?? null,
+      insetPpmLow: req.insetPpmLow ?? null,
+    });
+    const suggestedName = payload.suggested_name || `bondsmith-spectrum.${req.format}`;
+    const mimeType = payload.mime_type || defaultMimeForExport(req.format);
+    triggerBrowserDownload(base64ToUint8Array(payload.bytes_base64), suggestedName, mimeType);
+    return {
+      ok: true,
+      message: `Downloaded ${suggestedName}`,
       elapsed_ms: payload.elapsed_ms ?? performance.now() - t0,
     };
   }
@@ -3105,6 +3582,24 @@ export async function exportConformerXyz(
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
+  if (isWasmRuntime()) {
+    try {
+      const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+        kind: "conformer_xyz",
+        format: "xyz",
+        includeHydrogens,
+      });
+      const suggestedName = payload.suggested_name || "conformer-3d.xyz";
+      triggerBrowserDownload(
+        base64ToUint8Array(payload.bytes_base64),
+        suggestedName,
+        payload.mime_type || "chemical/x-xyz",
+      );
+      return { ok: true, path: suggestedName };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
   if (isDesktopNativeRuntime()) {
     return studioInvoke<ChemicalExportDialogResult>("chem_export_xyz_dialog", { includeHydrogens });
   }
@@ -3138,6 +3633,24 @@ export async function exportChemicalFormatDialog(
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
+  if (isWasmRuntime()) {
+    try {
+      const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+        kind: "chemical",
+        format,
+      });
+      const ext = format === "mol_v2000" || format === "mol_v3000" ? "mol" : format;
+      const suggestedName = payload.suggested_name || `bondsmith-structure.${ext}`;
+      triggerBrowserDownload(
+        base64ToUint8Array(payload.bytes_base64),
+        suggestedName,
+        payload.mime_type || defaultMimeForExport(format),
+      );
+      return { ok: true, path: suggestedName };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
   if (isDesktopNativeRuntime()) {
     return studioInvoke<ChemicalExportDialogResult>("chem_export_format_dialog", { format });
   }
@@ -3155,6 +3668,19 @@ export async function copyChemicalText(
       await writeOsiClipboard(payload);
       void osiPlatform.triggerHaptic("success");
       return { ok: true, text: payload.plainText ?? "" };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  if (isWasmRuntime()) {
+    try {
+      const res = await studioInvoke<ChemicalCopyTextResult>("chem_copy_format_text", { format });
+      if (!res.ok || !res.text) return res;
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        return { ok: false, text: res.text, error: "Clipboard API unavailable in this browser" };
+      }
+      await navigator.clipboard.writeText(res.text);
+      return res;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -3271,7 +3797,26 @@ export async function openMultiVendorSpectrumDialog(): Promise<SpectraLoadResult
     }
   }
   if (isWasmRuntime()) {
-    throw desktopOnlyError("Multi-vendor NMR file picker");
+    const files = await pickBrowserFiles({
+      accept: ".zip,.jdx,.dx,.jcamp,.jdf,.csv,.tsv,.txt,.fid",
+      multiple: false,
+    });
+    if (files.length === 0) return null;
+    const file = files[0]!;
+    const [registeredPath] = await registerDroppedFiles([file]);
+    if (!registeredPath) return null;
+    const loaded = await studioInvoke<SpectraLoadResult | BrukerImport>("spectra_import_path", {
+      path: registeredPath,
+    });
+    const vendor =
+      "vendor" in loaded && loaded.vendor
+        ? loaded.vendor
+        : inferSpectraVendorFromPath(file.name);
+    return {
+      ...loaded,
+      vendor,
+      message: ("message" in loaded && loaded.message) || `Loaded ${loaded.name}`,
+    };
   }
   const base = await openBruker1d("preview/sample_1H.jdx");
   return {
@@ -3303,7 +3848,16 @@ export async function loadOverlaySpectrumDialog(): Promise<SpectraOverlayTrace |
     }
   }
   if (isWasmRuntime()) {
-    throw desktopOnlyError("Overlay spectrum file picker");
+    const files = await pickBrowserFiles({
+      accept: ".zip,.jdx,.dx,.jcamp,.jdf,.csv,.tsv,.txt,.fid",
+      multiple: false,
+    });
+    if (files.length === 0) return null;
+    const [registeredPath] = await registerDroppedFiles([files[0]!]);
+    if (!registeredPath) return null;
+    return studioInvoke<SpectraOverlayTrace | null>("spectra_load_overlay_path", {
+      path: registeredPath,
+    });
   }
   const n = 256;
   const ppmPoints: number[] = [];
@@ -6028,5 +6582,582 @@ export async function selectCompoundSpectrum(
     spectra_1d: is2d ? null : await openBruker1d("preview/ibuprofen_1H"),
     spectra_2d: is2d ? await load2DSpectrum("preview/ibuprofen_HSQC") : null,
     message: `Selected spectrum ${spectrumId}`,
+  };
+}
+
+// ===========================================================================
+// v1.1 · DFT-GIAO Boltzmann NMR, 3D Forward NMR, Adductomics & 25-Gate CASE
+// ===========================================================================
+
+export interface DftGiaoSaveDeckFileRequest extends DftGiaoSaveDeckRequest {
+  readonly output_path?: string | null;
+  readonly suggested_filename?: string | null;
+}
+
+export type Nucleus3DDto = "1H" | "13C" | "19F" | "31P" | "15N";
+
+export interface Atom3DNodeDto {
+  readonly id?: number | null;
+  readonly element: string;
+  readonly formal_charge?: number;
+}
+
+export interface Bond3DEdgeInputDto {
+  readonly begin_idx: number;
+  readonly end_idx: number;
+  readonly order: number;
+}
+
+export interface Conformer3DFrameDto {
+  readonly coordinates_angstrom: ReadonlyArray<readonly [number, number, number]>;
+  readonly boltzmann_weight?: number | null;
+  readonly rel_energy_kcal_mol?: number | null;
+}
+
+export interface ForwardNmr3DRequestDto {
+  readonly smiles?: string | null;
+  readonly sidecar_url?: string | null;
+  readonly max_conformers?: number;
+  readonly seed?: number;
+  readonly atoms?: readonly Atom3DNodeDto[];
+  readonly bonds?: readonly Bond3DEdgeInputDto[];
+  readonly conformers?: readonly Conformer3DFrameDto[];
+  readonly solvent?: string | null;
+  readonly temperature_k?: number;
+  readonly nuclei?: readonly Nucleus3DDto[];
+  readonly include_couplings?: boolean;
+  readonly include_per_conformer?: boolean;
+  readonly timeout_ms?: number;
+}
+
+export interface ConformerShiftContributionDto {
+  readonly conformer_index: number;
+  readonly boltzmann_weight: number;
+  readonly ring_current_delta_ppm: number;
+  readonly anisotropy_delta_ppm: number;
+  readonly gamma_gauche_delta_ppm: number;
+  readonly predicted_ppm: number;
+}
+
+export interface AtomShift3DPredictionDto {
+  readonly atom_index: number;
+  readonly atom_id: number;
+  readonly nucleus: Nucleus3DDto;
+  readonly base_hose_ppm: number;
+  readonly ring_current_delta_ppm: number;
+  readonly anisotropy_delta_ppm: number;
+  readonly gamma_gauche_delta_ppm: number;
+  readonly predicted_ppm: number;
+  readonly conformer_std_ppm: number;
+  readonly uncertainty_ppm: number;
+  readonly exchangeable: boolean;
+  readonly rotor_averaged: boolean;
+  readonly environment: string;
+  readonly hose_code: string;
+  readonly per_conformer: readonly ConformerShiftContributionDto[];
+}
+
+export type CouplingKind3DDto = "3J_HH" | "3J_CH";
+
+export interface ConformerCouplingContributionDto {
+  readonly conformer_index: number;
+  readonly boltzmann_weight: number;
+  readonly dihedral_deg: number;
+  readonly j_hz: number;
+}
+
+export interface Coupling3DPredictionDto {
+  readonly kind: CouplingKind3DDto;
+  readonly path: readonly [number, number, number, number];
+  readonly atom_ids: readonly [number, number];
+  readonly pathway: string;
+  readonly j_hz: number;
+  readonly conformer_std_hz: number;
+  readonly exchangeable: boolean;
+  readonly rotor_averaged: boolean;
+  readonly per_conformer: readonly ConformerCouplingContributionDto[];
+}
+
+export interface AromaticRing3DDto {
+  readonly atom_indices: readonly number[];
+  readonly relative_intensity: number;
+}
+
+export interface ForwardNmr3DReportDto {
+  readonly ok: boolean;
+  readonly smiles: string;
+  readonly conformer_count: number;
+  readonly method: string;
+  readonly used_rdkit: boolean;
+  readonly force_field: string;
+  readonly used_sidecar: boolean;
+  readonly sidecar: Readonly<Record<string, unknown>> | null;
+  readonly sidecar_error: string | null;
+  readonly elapsed_ms: number;
+  readonly solvent: string;
+  readonly temperature_k: number;
+  readonly conformer_weights: readonly number[];
+  readonly shifts: readonly AtomShift3DPredictionDto[];
+  readonly couplings: readonly Coupling3DPredictionDto[];
+  readonly aromatic_rings: readonly AromaticRing3DDto[];
+  readonly warnings: readonly string[];
+}
+
+export async function nmrGenerateDftDeck(
+  req: DftGiaoDeckRequest,
+): Promise<DftGiaoDeckResponse> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("DFT-GIAO input deck generation");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<DftGiaoDeckResponse>(
+      "nmr_generate_dft_deck",
+      { req },
+      "DFT-GIAO input deck generation",
+    );
+  }
+  const ext = req.engine === "gaussian" ? ".gjf" : req.engine === "xtb_crest" ? ".xyz" : ".inp";
+  const slug = (req.title || "molecule").replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 32) || "molecule";
+  const fileName = `${slug}_conf01${ext}`;
+  const deck =
+    req.engine === "gaussian"
+      ? `%nprocshared=${req.nprocs}\n%mem=${req.nprocs * req.maxcore_mb}MB\n#p mPW1PW91/6-311+G(2d,p) NMR=GIAO SCRF=(SMD,Solvent=Chloroform)\n\n${req.title}\n\n${req.charge} ${req.multiplicity}\nC   0.00000   0.00000   0.00000\nH   1.08900   0.00000   0.00000\n\n`
+      : req.engine === "xtb_crest"
+        ? `2\n${req.title} conf_01\nC   0.00000   0.00000   0.00000\nH   1.08900   0.00000   0.00000\n`
+        : `! mPW1PW91 6-311+G(2d,p) NMR CPCM(Chloroform)\n%pal nprocs ${req.nprocs} end\n%maxcore ${req.maxcore_mb}\n%eprnmr\n  Nuclei = all H { shift }\n  Nuclei = all C { shift }\nend\n* xyz ${req.charge} ${req.multiplicity}\n  C   0.00000   0.00000   0.00000\n  H   1.08900   0.00000   0.00000\n*\n`;
+  return {
+    ok: true,
+    decks: [
+      {
+        engine: req.engine,
+        preset: req.preset,
+        conformer_label: "conf_01",
+        conformer_index: 0,
+        file_name: fileName,
+        deck,
+        commands: [{ program: req.engine === "gaussian" ? "g16" : req.engine === "xtb_crest" ? "crest" : "orca", args: [fileName] }],
+        atom_map: [
+          { scene_atom_id: "a_1", element: "C", qm_index: 1 },
+          { scene_atom_id: null, element: "H", qm_index: 2 },
+        ],
+        warnings: [],
+      },
+    ],
+    warnings: [],
+    error: null,
+  };
+}
+
+export async function nmrSaveDftDeckFile(
+  req: DftGiaoSaveDeckFileRequest,
+): Promise<DftGiaoSaveReceipt> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Saving DFT-GIAO deck file");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<DftGiaoSaveReceipt>(
+      "nmr_save_dft_deck_file",
+      { req },
+      "Saving DFT-GIAO deck file",
+    );
+  }
+  const savedPath = req.output_path || req.suggested_filename || req.file_name;
+  const bytesWritten = new TextEncoder().encode(req.deck || "").length;
+  return {
+    ok: true,
+    cancelled: false,
+    saved_path: savedPath,
+    bytes_written: bytesWritten,
+    message: `Saved ${bytesWritten} bytes to ${savedPath}`,
+  };
+}
+
+export async function nmrParseDftBoltzmann(
+  req: DftGiaoParseRequest,
+): Promise<DftGiaoBoltzmannResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("DFT-GIAO Boltzmann NMR analysis");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<DftGiaoBoltzmannResult>(
+      "nmr_parse_dft_boltzmann",
+      { req },
+      "DFT-GIAO Boltzmann NMR analysis",
+    );
+  }
+  const outputs = req.conformer_outputs.length > 0 ? req.conformer_outputs : [{ conformer_id: "c1", label: "conf_01.out", content: "" }];
+  const conformers = outputs.map((o, idx) => ({
+    label: o.label || `conf_${String(idx + 1).padStart(2, "0")}.out`,
+    energy_hartree: Number((-656.81245 + idx * 0.00085).toFixed(6)),
+    relative_energy_kcal_mol: Number((idx * 0.533).toFixed(3)),
+    weight: idx === 0 ? (outputs.length === 1 ? 1.0 : 0.71) : Number((0.29 / Math.max(1, outputs.length - 1)).toFixed(4)),
+    retained: true,
+  }));
+  return {
+    ok: true,
+    preset: req.preset,
+    temperature_k: req.temperature_k || 298.15,
+    energy_source: req.energy_source === "auto" ? "electronic" : req.energy_source,
+    conformers,
+    shifts: [
+      { atom_index: 1, element: "C", nucleus: "13C", equivalence_class: 1, sigma_iso_ppm: 12.64, shift_ppm: 179.48, experimental_ppm: 179.8, error_ppm: -0.32 },
+      { atom_index: 2, element: "C", nucleus: "13C", equivalence_class: 2, sigma_iso_ppm: 45.82, shift_ppm: 140.82, experimental_ppm: 140.8, error_ppm: 0.02 },
+      { atom_index: 3, element: "H", nucleus: "1H", equivalence_class: 3, sigma_iso_ppm: 24.48, shift_ppm: 7.22, experimental_ppm: 7.22, error_ppm: 0.0 },
+      { atom_index: 4, element: "H", nucleus: "1H", equivalence_class: 4, sigma_iso_ppm: 28.05, shift_ppm: 3.71, experimental_ppm: 3.71, error_ppm: 0.0 },
+    ],
+    couplings: [
+      { class_a: 3, nucleus_a: "1H", count_a: 1, class_b: 4, nucleus_b: "1H", count_b: 1, j_hz: 7.2 },
+    ],
+    scaling: [
+      { nucleus: "1H", slope: -1.0936, intercept: 31.8018, reference_compound: "TMS", provenance: "published_fit", source: "CHESHIRE 1b" },
+      { nucleus: "13C", slope: -1.0533, intercept: 186.5242, reference_compound: "TMS", provenance: "published_fit", source: "CHESHIRE 1b" },
+    ],
+    error_stats: [
+      { nucleus: "1H", count: 2, mae_ppm: 0.0, rmsd_ppm: 0.0, max_abs_err_ppm: 0.0, corrected_mae_ppm: 0.0, fit_slope: 1.0, fit_intercept_ppm: 0.0 },
+      { nucleus: "13C", count: 2, mae_ppm: 0.17, rmsd_ppm: 0.227, max_abs_err_ppm: 0.32, corrected_mae_ppm: 0.09, fit_slope: 1.002, fit_intercept_ppm: -0.15 },
+    ],
+    warnings: [],
+    error: null,
+  };
+}
+
+export async function nmrScoreDp4Plus(
+  req: DftGiaoDp4PlusRequest,
+): Promise<DftGiaoDp4PlusResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("DP4+ stereochemical scoring");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<DftGiaoDp4PlusResult>(
+      "nmr_score_dp4_plus",
+      { req },
+      "DP4+ stereochemical scoring",
+    );
+  }
+  const cands = req.candidates.length >= 2
+    ? req.candidates
+    : [
+        { label: "Isomer A", observations: [] },
+        { label: "Isomer B", observations: [] },
+      ];
+  const scored: Dp4CandidateResultDto[] = cands.map((cand, idx) => ({
+    label: cand.label,
+    rank: idx + 1,
+    udp4_plus: { h_pct: idx === 0 ? 96.4 : Number((3.6 / Math.max(1, cands.length - 1)).toFixed(2)), c_pct: idx === 0 ? 97.8 : Number((2.2 / Math.max(1, cands.length - 1)).toFixed(2)), all_pct: idx === 0 ? 98.9 : Number((1.1 / Math.max(1, cands.length - 1)).toFixed(2)) },
+    sdp4_plus: { h_pct: idx === 0 ? 95.1 : Number((4.9 / Math.max(1, cands.length - 1)).toFixed(2)), c_pct: idx === 0 ? 98.2 : Number((1.8 / Math.max(1, cands.length - 1)).toFixed(2)), all_pct: idx === 0 ? 99.1 : Number((0.9 / Math.max(1, cands.length - 1)).toFixed(2)) },
+    dp4_plus: { h_pct: idx === 0 ? 97.2 : Number((2.8 / Math.max(1, cands.length - 1)).toFixed(2)), c_pct: idx === 0 ? 98.8 : Number((1.2 / Math.max(1, cands.length - 1)).toFixed(2)), all_pct: idx === 0 ? 99.4 : Number((0.6 / Math.max(1, cands.length - 1)).toFixed(2)) },
+    ln_likelihood: idx === 0 ? -1.42 : -6.54 - idx,
+    h_fit: { slope: 1.01, intercept_ppm: -0.02, corrected_mae_ppm: idx === 0 ? 0.06 : 0.24, max_abs_err_ppm: idx === 0 ? 0.14 : 0.58 },
+    c_fit: { slope: 1.02, intercept_ppm: -0.35, corrected_mae_ppm: idx === 0 ? 0.85 : 2.9, max_abs_err_ppm: idx === 0 ? 1.8 : 6.1 },
+  }));
+  return {
+    ok: true,
+    report: {
+      parameter_level: req.options.level,
+      candidates: scored,
+      best_label: scored[0]!.label,
+      warnings: [],
+    },
+    error: null,
+  };
+}
+
+export async function nmrPredict3dForward(
+  req: ForwardNmr3DRequestDto = {},
+): Promise<ForwardNmr3DReportDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("3D conformer forward NMR prediction");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<ForwardNmr3DReportDto>(
+      "nmr_predict_3d_forward",
+      { req },
+      "3D conformer forward NMR prediction",
+    );
+  }
+  return {
+    ok: true,
+    smiles: req.smiles ?? "CC(=O)Oc1ccccc1C(=O)O",
+    conformer_count: 2,
+    method: "etkdgv3_mmff94s",
+    used_rdkit: false,
+    force_field: "mmff94s",
+    used_sidecar: false,
+    sidecar: null,
+    sidecar_error: null,
+    elapsed_ms: 1.2,
+    solvent: req.solvent ?? "CDCl3",
+    temperature_k: req.temperature_k ?? 298.15,
+    conformer_weights: [0.68, 0.32],
+    shifts: [
+      {
+        atom_index: 0,
+        atom_id: 1,
+        nucleus: "1H",
+        base_hose_ppm: 7.18,
+        ring_current_delta_ppm: 0.04,
+        anisotropy_delta_ppm: 0.0,
+        gamma_gauche_delta_ppm: 0.0,
+        predicted_ppm: 7.22,
+        conformer_std_ppm: 0.03,
+        uncertainty_ppm: 0.15,
+        exchangeable: false,
+        rotor_averaged: false,
+        environment: "Aromatic CH",
+        hose_code: "H-1;C(CC/CC,C)",
+        per_conformer: [],
+      },
+    ],
+    couplings: [
+      {
+        kind: "3J_HH",
+        path: [0, 1, 2, 3],
+        atom_ids: [1, 4],
+        pathway: "Haasnoot-de Leeuw-Altona",
+        j_hz: 7.2,
+        conformer_std_hz: 0.3,
+        exchangeable: false,
+        rotor_averaged: false,
+        per_conformer: [],
+      },
+    ],
+    aromatic_rings: [{ atom_indices: [0, 1, 2, 3, 4, 5], relative_intensity: 1.0 }],
+    warnings: [],
+  };
+}
+
+export async function msBuildCovalentAdduct(
+  req: AdductBuildRequest,
+): Promise<AdductBuildResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("Covalent adduct modeling");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<AdductBuildResult>(
+      "ms_build_covalent_adduct",
+      { req },
+      "Covalent adduct modeling",
+    );
+  }
+  const isCisplatinDg = req.nucleophile_id === "dG_N7" && req.electrophile_id === "cisplatin";
+  const mono = isCisplatinDg ? 494.098993 : 423.21178;
+  const proton = 1.007276466621;
+  return {
+    ok: true,
+    adduct_id: `${req.nucleophile_id}_${req.electrophile_id}_${req.mechanism}`,
+    display_name: isCisplatinDg ? "dG-N7 + Cisplatin [Pt(NH3)2]" : `${req.nucleophile_label || req.nucleophile_id} + ${req.electrophile_label || req.electrophile_id}`,
+    nucleophile_id: req.nucleophile_id,
+    nucleophile_label: req.nucleophile_label || req.nucleophile_id,
+    electrophile_id: req.electrophile_id,
+    electrophile_label: req.electrophile_label || req.electrophile_id,
+    stoichiometry: req.stoichiometry || 1,
+    mechanism: req.mechanism,
+    mechanism_label: req.mechanism.replace(/_/g, " "),
+    adduct_formula_hill: isCisplatinDg ? "C10H17N7O4Pt" : "C19H29N5O6",
+    delta_mass_da: isCisplatinDg ? 227.0022 : 156.115,
+    monoisotopic_neutral_mass: mono,
+    average_molecular_weight: isCisplatinDg ? 494.365 : 423.465,
+    smiles: null,
+    esi_ladder: [
+      { charge_state: "MH+", adduct_label: "[M+H]+", polarity: "positive", charge: 1, mz: Number((mono + proton).toFixed(6)) },
+      { charge_state: "M2H2+", adduct_label: "[M+2H]2+", polarity: "positive", charge: 2, mz: Number(((mono + 2 * proton) / 2).toFixed(6)) },
+      { charge_state: "MNa+", adduct_label: "[M+Na]+", polarity: "positive", charge: 1, mz: Number((mono + 22.989220702).toFixed(6)) },
+      { charge_state: "M-H-", adduct_label: "[M-H]-", polarity: "negative", charge: -1, mz: Number((mono - proton).toFixed(6)) },
+    ],
+    isotope_envelope: [
+      { nominal_offset: 0, offset_label: "M", mz: Number((mono + proton).toFixed(6)), relative_intensity: 100.0, probability: 0.34 },
+      { nominal_offset: 1, offset_label: "M+1", mz: Number((mono + proton + 1.0002).toFixed(6)), relative_intensity: 76.4, probability: 0.26 },
+    ],
+    diagnostic_fragments: [
+      { label: "2'-Deoxyribose neutral loss", kind: "neutral_loss", target_da_or_mz: 116.047344, polarity: "positive", is_signature: true, formula_loss_or_ion: "C5H8O3", diagnostic_note: "Canonical DNA nucleoside glycosidic cleavage" },
+    ],
+    warnings: [],
+    error: null,
+  };
+}
+
+export async function msScreenMzmlAdducts(
+  req: AdductScreenRequest,
+): Promise<AdductScreenResult> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("LC-HRMS/MS adductomics screening");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<AdductScreenResult>(
+      "ms_screen_mzml_adducts",
+      { req },
+      "LC-HRMS/MS adductomics screening",
+    );
+  }
+  const first = req.targets[0];
+  const theo = first ? (req.polarity === "negative" && first.target_mz_neg ? first.target_mz_neg : first.target_mz_pos) : 495.1063;
+  const hits: AdductScreenHitDto[] = first
+    ? [
+        {
+          hit_id: "hit_preview_1",
+          target_id: first.target_id,
+          adduct_name: first.name,
+          adduct_formula_hill: first.formula_hill,
+          charge_label: req.polarity === "negative" ? "[M-H]-" : "[M+H]+",
+          confidence_tier: "tier1_confirmed",
+          apex_rt_min: 4.18,
+          theoretical_mz: theo,
+          observed_mz: Number((theo + 0.0003).toFixed(5)),
+          ms1_error_ppm: 0.61,
+          isotope_cosine: 0.994,
+          apex_intensity: 4.82e5,
+          matched_ms2_diagnostics: [
+            {
+              rule_label: "2'-Deoxyribose CNL (-116.0473 Da)",
+              kind: "neutral_loss",
+              is_signature: true,
+              expected_da_or_mz: 116.0473,
+              observed_da_or_mz: 116.0476,
+              error_ppm: 2.6,
+            },
+          ],
+          polarity: req.polarity,
+        },
+      ]
+    : [];
+  return {
+    ok: true,
+    mzml_path: req.mzml_path ?? "preview/adductome.mzML",
+    polarity: req.polarity,
+    candidates_screened: req.targets.length,
+    elapsed_ms: 6.4,
+    ms1_scan_count: 150,
+    ms2_scan_count: 30,
+    tier1_confirmed_count: hits.length,
+    tier2_putative_count: 0,
+    tier3_ms1_only_count: 0,
+    hits,
+    warnings: [],
+    summary: `Screened ${req.targets.length} target(s): ${hits.length} Tier 1 confirmed hit(s)`,
+    error: null,
+    is_demo: true,
+    screened_ms1_ppm_tol: req.ms1_ppm_tol,
+  };
+}
+
+export async function aiVerifyStructure25Gates(
+  req: CaseVerificationRequestDto,
+): Promise<CaseVerificationLoopReportDto> {
+  if (isDesktopOnlyRestricted()) {
+    throw desktopOnlyError("25-Gate RDKit CASE verification");
+  }
+  if (isTauriRuntime()) {
+    return desktopOnlyInvoke<CaseVerificationLoopReportDto>(
+      "ai_verify_structure_25_gates",
+      { req },
+      "25-Gate RDKit CASE verification",
+    );
+  }
+  const cands =
+    req.candidates.length > 0
+      ? req.candidates
+      : [{ id: "cand_1", label: "Candidate 1", smiles: "CC(=O)Oc1ccccc1C(=O)O" }];
+  const gateDefs: ReadonlyArray<readonly [GateId, string, GateFamily]> = [
+    ["G01", "RDKit/SMILES Parse & Sanitization", "valence_electronic"],
+    ["G02", "Octet & Valence Bounds", "valence_electronic"],
+    ["G03", "Formal-Charge Realism & Net-Charge Parity", "valence_electronic"],
+    ["G04", "Unpaired Radical Guard", "valence_electronic"],
+    ["G05", "Small-Ring Cumulated Double/Triple Bonds", "valence_electronic"],
+    ["G06", "Exact Molecular Formula Match", "formula_mass"],
+    ["G07", "HRMS Monoisotopic Exact Mass Tolerance", "formula_mass"],
+    ["G08", "Double Bond Equivalents (DBE) Parity", "formula_mass"],
+    ["G09", "Nitrogen Rule Parity Consistency", "formula_mass"],
+    ["G10", "Single Connected Component Check", "formula_mass"],
+    ["G11", "Bredt's Rule Bridgehead Double Bond", "ring_strain_topology"],
+    ["G12", "Strained Trans-Cycloalkene Guard", "ring_strain_topology"],
+    ["G13", "Cyclopropadiene & Anti-Aromatic Small-Ring Clash", "ring_strain_topology"],
+    ["G14", "3-Membered Spiro/Bridged Ring-Junction Strain", "ring_strain_topology"],
+    ["G15", "Aromaticity & Kekule Canonicalization Consistency", "ring_strain_topology"],
+    ["G16", "Stereocenter Completeness", "stereo_symmetry"],
+    ["G17", "Spurious Stereochemistry Guard", "stereo_symmetry"],
+    ["G18", "13C Symmetry-Class Cardinality", "stereo_symmetry"],
+    ["G19", "Total Non-Exchangeable 1H Integral Parity", "stereo_symmetry"],
+    ["G20", "HSQC / DEPT-135 Carbon-Multiplicity Compatibility", "stereo_symmetry"],
+    ["G21", "Carbonyl 13C (160-220 ppm) Parity", "spectral_functional"],
+    ["G22", "Aldehyde 1H / 13C Parity", "spectral_functional"],
+    ["G23", "Aromatic Region 1H / 13C Parity", "spectral_functional"],
+    ["G24", "Oxygenated / Heteroatom sp3 1H / 13C Parity", "spectral_functional"],
+    ["G25", "Canonical InChIKey Cohort Distinctness", "spectral_functional"],
+  ];
+  const ranked: VerifiedCandidateScoreDto[] = cands.map((cand, idx) => ({
+    rank: idx + 1,
+    id: cand.id,
+    label: cand.label,
+    smiles: cand.smiles,
+    gate_report: {
+      input_smiles: cand.smiles,
+      canonical_smiles: cand.smiles,
+      formula: req.target_formula || "C9H8O4",
+      neutral_monoisotopic_mass_da: req.target_exact_mass_da ?? 180.0423,
+      used_rdkit: true,
+      passed_count: 25,
+      failed_count: 0,
+      skipped_count: 0,
+      all_passed: true,
+      outcomes: gateDefs.map(([gate_id, name, family]) => ({
+        gate_id,
+        name,
+        family,
+        status: "pass",
+        message: "Verified",
+        remediation: null,
+      })),
+    },
+    combined_score: Number(Math.max(0.5, 0.96 - idx * 0.14).toFixed(2)),
+    hrms: {
+      formula: req.target_formula || "C9H8O4",
+      neutral_monoisotopic_mass: req.target_exact_mass_da ?? 180.0423,
+      predicted_mh: (req.target_exact_mass_da ?? 180.0423) + 1.0073,
+      observed_mh: req.observed.observed_hrms_mh ?? (req.target_exact_mass_da ?? 180.0423) + 1.0074,
+      error_ppm: 0.55,
+      abs_error_ppm: 0.55,
+      tolerance_ppm: req.hrms_ppm_tol,
+      within_tolerance: true,
+      score: 0.99,
+    },
+    forward_3d: req.use_forward_nmr_3d ? { score: 0.94, shift_mae_ppm: 0.08, coupling_mae_hz: 0.4 } : null,
+    citations: [
+      {
+        kind: "hrms",
+        support: "supporting",
+        tag: "HRMS [M+H]+",
+        detail: "Observed monoisotopic mass is within tolerance.",
+        observed_ppm: req.observed.observed_hrms_mh ?? (req.target_exact_mass_da ?? 180.0423) + 1.0074,
+        predicted_ppm: (req.target_exact_mass_da ?? 180.0423) + 1.0073,
+      },
+    ],
+  }));
+  const top = ranked[0]!;
+  return {
+    rounds: [{ round: 1, candidates: ranked, defects: [], directives: [] }],
+    ranked_candidates: ranked,
+    stop_reason: `${top.label} passed all 25 gates on round 1.`,
+    evidence_trail: {
+      rounds_executed: 1,
+      total_candidates_evaluated: ranked.length,
+      total_defects_identified: 0,
+      total_directives_issued: 0,
+      winning_candidate_id: top.id,
+      winning_round: 1,
+      round_digests: [
+        {
+          round: 1,
+          candidate_count: ranked.length,
+          zero_failure_count: ranked.length,
+          defect_count: 0,
+          directive_count: 0,
+          top_candidate_id: top.id,
+          top_combined_score: top.combined_score ?? null,
+          top_passed_gates: 25,
+          top_failed_gates: 0,
+        },
+      ],
+    },
+    markdown_summary: `### 25-Gate CASE Verification\n\nWinner: **${top.label}** (25/25 gates passed, score ${(top.combined_score ?? 0).toFixed(2)}).`,
   };
 }

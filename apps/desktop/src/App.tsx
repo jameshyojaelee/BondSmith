@@ -30,6 +30,9 @@ import {
   type Spectra2DView,
 } from "./canvas/Spectra2DCanvas";
 import {
+  AdductomicsModal,
+} from "./components/AdductomicsModal";
+import {
   AiAssistantDrawer,
   buildStructureReviewPrompt,
   type InjectedAiMessage,
@@ -43,6 +46,7 @@ import {
   type BatchNmrSampleGroup,
   type BatchStudyCompoundOption,
 } from "./components/BatchNmrModal";
+import { CaseVerificationModal } from "./components/CaseVerificationModal";
 import { CommandPalette } from "./components/CommandPalette";
 import {
   Conformer3DModal,
@@ -52,6 +56,7 @@ import {
   type ConformerEnsembleDto as ModalConformerEnsembleDto,
   type ConformerEnsembleItemDto,
 } from "./components/Conformer3DModal";
+import { DftGiaoModal } from "./components/DftGiaoModal";
 import { DrawInspector } from "./components/DrawInspector";
 import { DrawToolRail, ToolOptionsBar, type ToolSelection } from "./components/DrawToolRail";
 import { ExamplesGalleryModal, LAB_EXAMPLES } from "./components/ExamplesGalleryModal";
@@ -101,6 +106,7 @@ import type { StyleSheetId } from "./data/styles";
 import {
   addManualPeak,
   aiUpdateSelection,
+  aiVerifyStructure25Gates,
   appCheckUpdate,
   appConsumePendingOpenPaths,
   applyDrawAction,
@@ -142,6 +148,7 @@ import {
   exportSiDocx,
   exportStructureDialog,
   exportStructureWithOptions,
+  extractEic,
   fetchDisplaySceneBinary,
   fetchSceneJson,
   formulaHydrogenCount,
@@ -159,11 +166,18 @@ import {
   listCompoundSpectra,
   listDevBmrbFixtures,
   load2DSpectrum,
+  loadMzml,
   loadOverlaySpectrumDialog,
   loadSmiles,
   mergeMultiplets,
+  msBuildCovalentAdduct,
+  msScreenMzmlAdducts,
   multipletDisplayLabel,
   newCompound,
+  nmrGenerateDftDeck,
+  nmrParseDftBoltzmann,
+  nmrSaveDftDeckFile,
+  nmrScoreDp4Plus,
   normalizeAssignmentLink,
   openBruker1d,
   openLabExample,
@@ -209,6 +223,9 @@ import {
   wasDelivered,
   writeAutosaveSnapshot,
   SCHEME_TEMPLATES,
+  type AdductCanvasInsertPayload,
+  type AdductEicPlotRequest,
+  type AdductPolarity,
   type AlignMode,
   type ArrowKind,
   type AssignmentLinkDto,
@@ -217,6 +234,11 @@ import {
   type BondPreset,
   type BrukerExperiment,
   type BrukerImport,
+  type CaseCandidateProposalDto,
+  type CaseObservedEvidenceDto,
+  type CaseVerificationLoopReportDto,
+  type CaseVerificationRequestDto,
+  type CaseVerificationSeedCompound,
   type ChemTemplateDto,
   type ChemicalCopyFormat,
   type ChemicalExportFormat,
@@ -228,18 +250,25 @@ import {
   type CopyProfileId,
   type DeconvResultDto as ClientDeconvResultDto,
   type DevBmrbFixture,
+  type DftGiaoDeckRequest,
+  type DftGiaoOverlayRequest,
+  type DftGiaoSaveDeckRequest,
+  type DftGiaoSaveReceipt,
   type DrawOp,
   type EditReceipt,
   type EsiAdduct,
+  type EvidenceCitationDto,
   type ExperimentalStyle,
   type ExportFormat,
   type ExportOptionsRequest,
+  type ExtractEicResultDto,
   type IsotopePatternDto,
   type JointAssignmentReportDto,
   type LabExampleId,
   type ManualPeakDto,
   type MechanismArrowDto,
   type MultipletDto,
+  type MzmlRunSummaryDto,
   type NmrPredictionReportDto,
   type PhyschemDescriptorsDto,
   type PredictedShiftItem,
@@ -850,6 +879,7 @@ function resolveSceneAtomId(token: string, sceneJson: SceneJson | null): string 
   const clean = token.trim();
   if (!clean) return null;
   const atoms = sceneJson?.atoms ?? [];
+  if (atoms.length === 0) return null;
   if (atoms.some((a) => a.id === clean)) return clean;
   const numMatch = /(\d+)/.exec(clean);
   if (numMatch) {
@@ -857,9 +887,8 @@ function resolveSceneAtomId(token: string, sceneJson: SceneJson | null): string 
     const prefixed = `a_${n}`;
     if (atoms.some((a) => a.id === prefixed)) return prefixed;
     if (n >= 1 && n <= atoms.length) return atoms[n - 1]!.id;
-    return prefixed;
   }
-  return clean.startsWith("a_") ? clean : null;
+  return null;
 }
 
 function buildMechanismArrowsFromScene(sceneJson: SceneJson | null): MechanismArrowDto[] {
@@ -991,8 +1020,174 @@ async function downloadOrShareBase64File(
   return true;
 }
 
+interface ActiveEicPlotState {
+  readonly adductName: string;
+  readonly chargeLabel: string;
+  readonly polarity: AdductPolarity;
+  readonly mzmlPath: string | null;
+  readonly targetMz: number;
+  readonly observedMz: number;
+  readonly tolPpm: number;
+  readonly result: ExtractEicResultDto;
+}
+
+const EicChromatogramPanel: React.FC<{
+  readonly plot: ActiveEicPlotState;
+  readonly onOpenAdductomics: () => void;
+  readonly onClose: () => void;
+}> = ({ plot, onOpenAdductomics, onClose }) => {
+  const { trace, main_peak } = plot.result;
+  const n = Math.min(trace.rt_min.length, trace.intensities.length);
+  const svgW = 760;
+  const svgH = 148;
+  const padL = 56;
+  const padR = 16;
+  const padT = 14;
+  const padB = 28;
+  const plotW = svgW - padL - padR;
+  const plotH = svgH - padT - padB;
+
+  const rtMin = n > 0 ? Math.min(...trace.rt_min.slice(0, n)) : 0;
+  const rtMaxRaw = n > 0 ? Math.max(...trace.rt_min.slice(0, n)) : 10;
+  const rtSpan = Math.max(0.05, rtMaxRaw - rtMin);
+  const maxIntRaw = n > 0 ? Math.max(...trace.intensities.slice(0, n), 1) : 1;
+  const maxInt = maxIntRaw > 0 ? maxIntRaw * 1.08 : 1;
+
+  const xOf = (rt: number): number => padL + ((rt - rtMin) / rtSpan) * plotW;
+  const yOf = (val: number): number => padT + plotH - (Math.max(0, val) / maxInt) * plotH;
+
+  const polylinePoints =
+    n > 0
+      ? Array.from({ length: n }, (_, i) => `${xOf(trace.rt_min[i]!).toFixed(1)},${yOf(trace.intensities[i]!).toFixed(1)}`).join(" ")
+      : "";
+
+  let peakPolygon = "";
+  if (main_peak && n > 1) {
+    const inside: string[] = [];
+    for (let i = 0; i < n; i++) {
+      const rt = trace.rt_min[i]!;
+      if (rt >= main_peak.rt_start_min && rt <= main_peak.rt_end_min) {
+        inside.push(`${xOf(rt).toFixed(1)},${yOf(trace.intensities[i]!).toFixed(1)}`);
+      }
+    }
+    if (inside.length >= 2) {
+      const startX = xOf(Math.max(rtMin, main_peak.rt_start_min)).toFixed(1);
+      const endX = xOf(Math.min(rtMaxRaw, main_peak.rt_end_min)).toFixed(1);
+      const baseY = (padT + plotH).toFixed(1);
+      peakPolygon = `${startX},${baseY} ${inside.join(" ")} ${endX},${baseY}`;
+    }
+  }
+
+  const apexRt = main_peak?.apex_rt_min ?? trace.apex_rt_min;
+  const apexX = apexRt !== null && Number.isFinite(apexRt) ? xOf(apexRt) : null;
+  const peakArea = main_peak?.area ?? trace.total_area;
+  const rtTicks = Array.from({ length: 6 }, (_, i) => rtMin + (i / 5) * rtSpan);
+
+  return (
+    <section
+      className="bs-eic-panel"
+      data-testid="eic-chromatogram-panel"
+      aria-label={`LC-HRMS EIC chromatogram for ${plot.adductName}`}
+    >
+      <div className="bs-eic-header">
+        <div className="bs-eic-title-group">
+          <span className="bs-eic-badge">LC-HRMS EIC</span>
+          <span className="bs-eic-title">
+            {plot.adductName} {plot.chargeLabel}
+          </span>
+          <div className="bs-eic-metrics">
+            <span>m/z {plot.targetMz.toFixed(4)} (+/- {plot.tolPpm} ppm)</span>
+            {apexRt !== null && Number.isFinite(apexRt) && (
+              <span>Apex RT {apexRt.toFixed(2)} min</span>
+            )}
+            <span>Area {peakArea.toExponential(2)}</span>
+            {main_peak?.fwhm_min !== null && main_peak?.fwhm_min !== undefined && (
+              <span>FWHM {main_peak.fwhm_min.toFixed(2)} min</span>
+            )}
+            {plot.mzmlPath && <span>{fileNameOf(plot.mzmlPath)}</span>}
+          </div>
+        </div>
+        <div className="bs-eic-actions">
+          <button type="button" className="tool-option" onClick={onOpenAdductomics}>
+            Adductomics
+          </button>
+          <button
+            type="button"
+            className="tool-option"
+            aria-label="Close EIC chromatogram"
+            onClick={onClose}
+          >
+            Close EIC
+          </button>
+        </div>
+      </div>
+
+      <div className="bs-eic-plot-wrap">
+        <svg
+          className="bs-eic-svg"
+          viewBox={`0 0 ${svgW} ${svgH}`}
+          preserveAspectRatio="none"
+          role="img"
+          aria-label={`Extracted ion chromatogram at m/z ${plot.targetMz.toFixed(4)}`}
+        >
+          {[0.25, 0.5, 0.75].map((frac) => {
+            const y = padT + plotH * frac;
+            return (
+              <line
+                key={frac}
+                className="bs-eic-grid"
+                x1={padL}
+                y1={y}
+                x2={svgW - padR}
+                y2={y}
+              />
+            );
+          })}
+          {peakPolygon && <polygon className="bs-eic-peak-fill" points={peakPolygon} />}
+          {apexX !== null && (
+            <line
+              className="bs-eic-apex-line"
+              x1={apexX}
+              y1={padT}
+              x2={apexX}
+              y2={padT + plotH}
+            />
+          )}
+          {polylinePoints && <polyline className="bs-eic-trace" points={polylinePoints} />}
+          <line className="bs-eic-axis" x1={padL} y1={padT} x2={padL} y2={padT + plotH} />
+          <line
+            className="bs-eic-axis"
+            x1={padL}
+            y1={padT + plotH}
+            x2={svgW - padR}
+            y2={padT + plotH}
+          />
+          <text className="bs-eic-axis-text" x={padL - 6} y={padT + 8} textAnchor="end">
+            {maxIntRaw.toExponential(1)}
+          </text>
+          <text className="bs-eic-axis-text" x={padL - 6} y={padT + plotH} textAnchor="end">
+            0
+          </text>
+          {rtTicks.map((rt, idx) => (
+            <text
+              key={idx}
+              className="bs-eic-axis-text"
+              x={xOf(rt)}
+              y={svgH - 8}
+              textAnchor="middle"
+            >
+              {rt.toFixed(1)} min
+            </text>
+          ))}
+        </svg>
+      </div>
+    </section>
+  );
+};
+
 export const App: React.FC = () => {
   const mobileHost = useMemo(() => isOsiMobileHost(), []);
+  const desktopRestricted = useMemo(() => isDesktopOnlyRestricted(), []);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
@@ -1056,6 +1251,16 @@ export const App: React.FC = () => {
   const [siOpen, setSiOpen] = useState<boolean>(false);
   const [batchNmrOpen, setBatchNmrOpen] = useState<boolean>(false);
   const [helmOpen, setHelmOpen] = useState<boolean>(false);
+
+  // v1.1 modals & LC-HRMS/MS state
+  const [dftGiaoOpen, setDftGiaoOpen] = useState<boolean>(false);
+  const [adductomicsOpen, setAdductomicsOpen] = useState<boolean>(false);
+  const [caseVerifyOpen, setCaseVerifyOpen] = useState<boolean>(false);
+  const [activeMzmlPath, setActiveMzmlPath] = useState<string | null>(null);
+  const [activeEicPlot, setActiveEicPlot] = useState<ActiveEicPlotState | null>(null);
+  const loadedMzmlPathRef = useRef<string | null>(null);
+  const dftOverlaySeqRef = useRef<number>(0);
+  const conformerEnsembleSmilesRef = useRef<string | null>(null);
 
   const [spectrum2D, setSpectrum2D] = useState<Spectrum2DLoadedDto | null>(null);
   const [nmr2Frame, setNmr2Frame] = useState<Contour2DFrame | null>(null);
@@ -1188,7 +1393,10 @@ export const App: React.FC = () => {
       tlcOpen ||
       siOpen ||
       batchNmrOpen ||
-      helmOpen,
+      helmOpen ||
+      dftGiaoOpen ||
+      adductomicsOpen ||
+      caseVerifyOpen,
   );
   const anyBlockingModalOpen = otherBlockingModalOpen || quickInsertOpen;
   const otherBlockingModalOpenRef = useRef<boolean>(false);
@@ -1444,6 +1652,13 @@ export const App: React.FC = () => {
     setDeconvBusy(false);
     setQnmrResult(null);
     setActiveSpectrumId(undefined);
+    setDftGiaoOpen(false);
+    setAdductomicsOpen(false);
+    setCaseVerifyOpen(false);
+    setActiveMzmlPath(null);
+    setActiveEicPlot(null);
+    loadedMzmlPathRef.current = null;
+    conformerEnsembleSmilesRef.current = null;
     last2DViewportRef.current = null;
     if (!showPredictedShiftsRef.current) {
       setPredictedShifts([]);
@@ -1552,6 +1767,10 @@ export const App: React.FC = () => {
       const activeEntry = list.find((s) => s.active);
       if (activeEntry) {
         setActiveSpectrumId((cur) => cur ?? activeEntry.id);
+      }
+      const lcmsEntry = list.find((s) => s.dimension === "lcms" && s.source_path);
+      if (lcmsEntry?.source_path) {
+        setActiveMzmlPath((cur) => cur ?? lcmsEntry.source_path ?? null);
       }
     } catch {
       // Non-fatal in minimal hosts
@@ -1825,6 +2044,13 @@ export const App: React.FC = () => {
       setProperties(receipt.properties);
       setAtomCount(receipt.atoms);
       setStatusMessage(receipt.message);
+      if (
+        conformerEnsembleSmilesRef.current !== null &&
+        receipt.properties.smiles !== conformerEnsembleSmilesRef.current
+      ) {
+        setConformerEnsemble(null);
+        conformerEnsembleSmilesRef.current = null;
+      }
       invalidateAutoAssign();
       await syncAfterChange();
     },
@@ -2215,6 +2441,39 @@ export const App: React.FC = () => {
         setStatusMessage(outcome.message);
         return;
       }
+      const isMzmlImport = /^Loaded LC-MS\/HRMS\b/i.test(outcome.message);
+      if (isMzmlImport) {
+        if (outcome.result) {
+          applyStudy(outcome.result, false);
+        }
+        const cid =
+          outcome.result?.active_id ?? study?.active_id ?? propertiesRef.current.compound_id;
+        if (cid) {
+          try {
+            const list = await listCompoundSpectra(cid);
+            const badges: CompoundSpectrumBadge[] = list.map((s) => ({
+              id: s.id,
+              kind: s.experiment ?? s.nucleus,
+              label: s.experiment ?? s.nucleus,
+              title: s.name,
+              solvent: s.solvent ?? undefined,
+              frequencyMhz: Number.isFinite(s.spectrometer_mhz)
+                ? Math.round(s.spectrometer_mhz)
+                : undefined,
+            }));
+            setSpectraByCompound((prev) => ({ ...prev, [cid]: badges }));
+            const lcmsEntry = list.find((s) => s.dimension === "lcms" && s.source_path);
+            if (lcmsEntry?.source_path) {
+              setActiveMzmlPath(lcmsEntry.source_path);
+              loadedMzmlPathRef.current = lcmsEntry.source_path;
+            }
+          } catch {
+            // Non-fatal in minimal hosts
+          }
+        }
+        toast("ok", outcome.message);
+        return;
+      }
       resetTransientWorkspaceForNewStudy();
       if (outcome.result) {
         applyStudy(outcome.result, true);
@@ -2231,7 +2490,14 @@ export const App: React.FC = () => {
     } catch (err) {
       toast("error", `Open failed: ${errorText(err)}`);
     }
-  }, [applyStudy, refreshScene, resetTransientWorkspaceForNewStudy, scheduleRdkitRefresh, toast]);
+  }, [
+    applyStudy,
+    refreshScene,
+    resetTransientWorkspaceForNewStudy,
+    scheduleRdkitRefresh,
+    study?.active_id,
+    toast,
+  ]);
 
   const openStudyFromPath = useCallback(
     async (path: string) => {
@@ -2608,6 +2874,7 @@ export const App: React.FC = () => {
     (next: boolean) => {
       setConformerIncludeH(next);
       setConformerEnsemble(null);
+      conformerEnsembleSmilesRef.current = null;
       setActiveConformerIndex(0);
       void loadConformer3d(next);
     },
@@ -2618,7 +2885,6 @@ export const App: React.FC = () => {
     conformerSeqRef.current += 1;
     setConformer3dOpen(false);
     setConformer3d(null);
-    setConformerEnsemble(null);
     setActiveConformerIndex(0);
     setConformerBusy(false);
   }, []);
@@ -2749,7 +3015,7 @@ export const App: React.FC = () => {
   );
 
   const handleOpenInFigsmith = useCallback(async () => {
-    if (hasNativeBondSmithPlugin()) await sendToFigsmith();
+    if (hasNativeBondSmithPlugin() || !isOsiMobileHost()) await sendToFigsmith();
     else await requestOpen({ kind: "figsmith" });
   }, [requestOpen, sendToFigsmith]);
 
@@ -2758,7 +3024,10 @@ export const App: React.FC = () => {
       setActiveCopyProfile(profile);
       try {
         const receipt = await copyToClipboard(profile);
-        toast("ok", `${receipt.message} (${receipt.elapsed_ms.toFixed(1)} ms)`);
+        toast(
+          receipt.ok ? "ok" : "error",
+          receipt.ok ? `${receipt.message} (${receipt.elapsed_ms.toFixed(1)} ms)` : receipt.message,
+        );
       } catch (err) {
         toast("error", `Copy failed: ${errorText(err)}`);
       }
@@ -2772,6 +3041,7 @@ export const App: React.FC = () => {
       spectraLoadSeqRef.current += 1;
       processingSeqRef.current += 1;
       invalidateAutoAssign();
+      setPrimaryVisible(true);
       setManualPeaks(Array.isArray(loaded.manual_peaks) ? [...loaded.manual_peaks] : []);
       const nextKnots = Array.isArray(loaded.manual_baseline_knots_ppm)
         ? [...loaded.manual_baseline_knots_ppm]
@@ -3225,7 +3495,18 @@ export const App: React.FC = () => {
 
   const handleRemoveOverlay = useCallback((id: string) => {
     if (id === "__primary__") return;
-    setOverlayTraces((prev) => prev.filter((t) => t.id !== id));
+    setOverlayTraces((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      if (next.length === 0 && spectraRef.current.loadedFolder?.startsWith("dft-giao://")) {
+        setSpectra((cur) => ({
+          ...INITIAL_SPECTRA_STATE,
+          recipeVersion: cur.recipeVersion + 1,
+        }));
+        setPrimaryVisible(true);
+        setStackMode("single");
+      }
+      return next;
+    });
   }, []);
 
   // Clear stale compound-scoped overlays when switching compounds
@@ -3236,6 +3517,7 @@ export const App: React.FC = () => {
       setCorrelationArcs([]);
       setSelectedCrossPeak2DId(null);
       setConformerEnsemble(null);
+      conformerEnsembleSmilesRef.current = null;
       setActiveConformerIndex(0);
       setDeconvResult(null);
       setDeconvOverlay(undefined);
@@ -4498,6 +4780,12 @@ export const App: React.FC = () => {
           setIs2DView(false);
           applyLoaded(res.spectra_1d, false);
           toast("ok", res.message || `Loaded ${res.spectra_1d.name}`);
+        } else if (res.dimension === "lcms" && res.source_path) {
+          const run = await loadMzml(res.source_path);
+          const resolvedPath = run.loaded_path || res.source_path;
+          setActiveMzmlPath(resolvedPath);
+          loadedMzmlPathRef.current = resolvedPath;
+          toast("ok", `Loaded LC-HRMS/MS run ${run.name} (${run.spectrum_count} scans)`);
         }
       } catch (err) {
         toast("error", `Spectrum switch failed: ${errorText(err)}`);
@@ -4530,6 +4818,7 @@ export const App: React.FC = () => {
         });
         const adapted = adaptConformerEnsembleForModal(raw);
         setConformerEnsemble(adapted);
+        conformerEnsembleSmilesRef.current = propertiesRef.current.smiles || null;
         setActiveConformerIndex(0);
         if (adapted.conformers[0]?.conformer) {
           setConformer3d(adapted.conformers[0].conformer);
@@ -5196,6 +5485,528 @@ export const App: React.FC = () => {
     }
   }, [crossPeaks2D, handleFocusAtoms, study?.compounds, toast]);
 
+  // ------------------------------------------------------------------ v1.1 DFT-GIAO, Adductomics & 25-Gate CASE
+  const handleLoadMzmlPath = useCallback(
+    async (mzmlPath: string): Promise<MzmlRunSummaryDto | null> => {
+      if (isDesktopOnlyRestricted()) {
+        toast("info", "LC-HRMS/MS .mzML import is available in BondSmith Desktop.");
+        return null;
+      }
+      try {
+        const run = await loadMzml(mzmlPath);
+        const resolvedPath = run.loaded_path || mzmlPath;
+        setActiveMzmlPath(resolvedPath);
+        loadedMzmlPathRef.current = resolvedPath;
+        toast("ok", `Loaded .mzML run ${run.name} (${run.spectrum_count} scans, ${run.polarity})`);
+        setStatusMessage(`Active .mzML: ${run.name} (${run.ms1_count} MS1 / ${run.ms2_count} MS2)`);
+        return run;
+      } catch (err) {
+        toast("error", `Failed to load .mzML: ${errorText(err)}`);
+        return null;
+      }
+    },
+    [toast],
+  );
+
+  const handleOpenMzmlPicker = useCallback(async () => {
+    if (isDesktopOnlyRestricted()) {
+      toast("info", "LC-HRMS/MS .mzML import is available in BondSmith Desktop.");
+      return;
+    }
+    await openStudyFromDialog();
+  }, [openStudyFromDialog, toast]);
+
+  const handleGenerateDftDeck = useCallback(
+    async (req: DftGiaoDeckRequest) => {
+      const baseAtoms = conformerEnsemble?.conformers[0]?.conformer.atoms ?? [];
+      const enrichedReq: DftGiaoDeckRequest =
+        (!req.atoms || req.atoms.length === 0) &&
+        conformerEnsemble &&
+        conformerEnsemble.conformers.length > 0 &&
+        baseAtoms.length > 0
+          ? {
+              ...req,
+              atoms: baseAtoms.map((a) => ({
+                element: a.element,
+                scene_atom_id: a.is_implicit_h ? null : a.id,
+              })),
+              conformers: conformerEnsemble.conformers.map((c, idx) => ({
+                label: `conf_${String(idx + 1).padStart(2, "0")}`,
+                coordinates_angstrom: c.conformer.atoms.map((a) => [a.x, a.y, a.z] as const),
+              })),
+            }
+          : req;
+      return nmrGenerateDftDeck(enrichedReq);
+    },
+    [conformerEnsemble],
+  );
+
+  const handleSaveDftDeckFile = useCallback(
+    async (req: DftGiaoSaveDeckRequest): Promise<DftGiaoSaveReceipt> => {
+      const ext = req.file_extension.replace(/^\./, "") || "inp";
+      const filterLabel =
+        req.engine === "gaussian"
+          ? "Gaussian 16 Input Deck"
+          : req.engine === "xtb_crest"
+            ? "XYZ Coordinates"
+            : "ORCA 6 Input Deck";
+      if (isDesktopNativeRuntime()) {
+        const outputPath = await pickSavePathDialog(req.file_name, filterLabel, [ext]);
+        if (!outputPath) {
+          return { ok: false, cancelled: true, saved_path: null, message: null };
+        }
+        const receipt = await nmrSaveDftDeckFile({
+          ...req,
+          output_path: outputPath,
+          suggested_filename: req.file_name,
+        });
+        if (receipt.ok) {
+          toast("ok", receipt.message || `Saved DFT-GIAO deck to ${receipt.saved_path || outputPath}`);
+        }
+        return receipt;
+      }
+      const delivered = await downloadOrShareTextFile(
+        req.file_name,
+        req.deck,
+        "text/plain;charset=utf-8",
+      );
+      if (!delivered) {
+        return { ok: false, cancelled: true, saved_path: null, message: null };
+      }
+      toast("ok", `Exported DFT-GIAO deck ${req.file_name}`);
+      return {
+        ok: true,
+        cancelled: false,
+        saved_path: req.file_name,
+        message: `Exported ${req.file_name}`,
+      };
+    },
+    [toast],
+  );
+
+  const handleCopyPlainText = useCallback(
+    async (text: string, label: string): Promise<void> => {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        toast("ok", `Copied ${label} to clipboard`);
+        return;
+      }
+      throw new Error("Clipboard API is unavailable in this environment.");
+    },
+    [toast],
+  );
+
+  const handleOverlayDftSimulatedSpectrum = useCallback(
+    (payload: DftGiaoOverlayRequest): boolean => {
+      const matching = payload.report.shifts.filter((s) => s.nucleus === payload.options.nucleus);
+      if (matching.length === 0) {
+        toast("error", `No calculated ${payload.options.nucleus} shifts available to overlay`);
+        return false;
+      }
+      const curSpectra = spectraRef.current;
+      const isReal1DLoaded = Boolean(
+        curSpectra.loadedFolder && !curSpectra.loadedFolder.startsWith("dft-giao://"),
+      );
+      if (isReal1DLoaded) {
+        const activeIsProton = isProtonSpectrum(curSpectra.nucleus);
+        const simIsProton = isProtonSpectrum(payload.options.nucleus);
+        if (activeIsProton !== simIsProton) {
+          toast(
+            "error",
+            `Nucleus mismatch: active 1D spectrum is ${curSpectra.nucleus}, but the simulated DFT trace is ${payload.options.nucleus}. Switch the simulated nucleus or open a matching ${payload.options.nucleus} spectrum.`,
+          );
+          return false;
+        }
+      }
+
+      const nPoints = Math.min(2048, Math.max(256, payload.options.n_points || 1024));
+      const ppmMax = payload.options.ppm_max;
+      const ppmMin = payload.options.ppm_min;
+      const span = Math.max(0.1, ppmMax - ppmMin);
+      const halfWidthPpm = Math.max(
+        0.005,
+        (payload.options.linewidth_hz || 1.0) / Math.max(1, payload.options.bf_mhz || 500),
+      );
+      const ppmPoints: number[] = new Array(nPoints);
+      const intensities: number[] = new Array(nPoints);
+      let maxVal = 0;
+      for (let i = 0; i < nPoints; i++) {
+        const ppm = ppmMax - (i / (nPoints - 1)) * span;
+        ppmPoints[i] = Number(ppm.toFixed(4));
+        let y = 0;
+        for (const s of matching) {
+          const d = (ppm - s.shift_ppm) / halfWidthPpm;
+          y += 1 / (1 + d * d);
+        }
+        intensities[i] = y;
+        if (y > maxVal) maxVal = y;
+      }
+      if (maxVal > 0) {
+        for (let i = 0; i < nPoints; i++) {
+          intensities[i] = Number((intensities[i]! / maxVal).toFixed(5));
+        }
+      }
+
+      if (!isReal1DLoaded) {
+        setPrimaryVisible(false);
+        setSpectra((prev) => ({
+          ...prev,
+          loadedFolder: `dft-giao://${payload.compound_name}/${payload.options.nucleus}`,
+          nucleus: payload.options.nucleus,
+          spectrometerMhz:
+            payload.options.bf_mhz || (payload.options.nucleus === "13C" ? 125.77 : 500.13),
+          solventName: prev.solventName || "CDCl3",
+          solventRefMatched: false,
+          solventRefPpm: null,
+          ppmLeft: ppmMax,
+          ppmRight: ppmMin,
+          fullPpmLeft: ppmMax,
+          fullPpmRight: ppmMin,
+          recipeVersion: prev.recipeVersion + 1,
+        }));
+      }
+
+      dftOverlaySeqRef.current += 1;
+      const overlaySeq = dftOverlaySeqRef.current;
+      setOverlayTraces((prev) => {
+        const color = OVERLAY_TRACE_PALETTE[prev.length % OVERLAY_TRACE_PALETTE.length]!;
+        const id = `dft_giao_${payload.options.nucleus}_${overlaySeq}`;
+        return [
+          ...prev,
+          {
+            id,
+            label: `${payload.compound_name} (DFT-GIAO ${payload.options.nucleus})`,
+            color,
+            visible: true,
+            ppmPoints,
+            intensities,
+          },
+        ];
+      });
+      setStackMode((prev) => (prev === "single" ? "overlay" : prev));
+      setActiveMode("spectra");
+      setIs2DView(false);
+      setDftGiaoOpen(false);
+      toast(
+        "ok",
+        `Overlaid DFT-GIAO ${payload.options.nucleus} simulated spectrum (${matching.length} shift${matching.length === 1 ? "" : "s"})`,
+      );
+      setStatusMessage(
+        `DFT-GIAO ${payload.options.nucleus} Boltzmann overlay added (${matching.length} shifts)`,
+      );
+      return true;
+    },
+    [toast],
+  );
+
+  const handlePlotAdductEic = useCallback(
+    async (payload: AdductEicPlotRequest): Promise<boolean> => {
+      try {
+        const mzmlPath = payload.mzml_path?.trim() || activeMzmlPath;
+        if (mzmlPath && loadedMzmlPathRef.current !== mzmlPath) {
+          const run = await loadMzml(mzmlPath);
+          const resolvedPath = run.loaded_path || mzmlPath;
+          loadedMzmlPathRef.current = resolvedPath;
+          setActiveMzmlPath(resolvedPath);
+        }
+        const res = await extractEic({
+          target_mz: payload.target_mz,
+          tolerance_ppm: payload.tol_ppm,
+        });
+        setActiveEicPlot({
+          adductName: payload.adduct_name,
+          chargeLabel: payload.charge_label,
+          polarity: payload.polarity,
+          mzmlPath: mzmlPath ?? null,
+          targetMz: payload.target_mz,
+          observedMz: payload.observed_mz,
+          tolPpm: payload.tol_ppm,
+          result: res,
+        });
+        setActiveMode("spectra");
+        setIs2DView(false);
+        setAdductomicsOpen(false);
+        const apexRt = res.main_peak?.apex_rt_min ?? res.trace.apex_rt_min ?? payload.apex_rt_min;
+        const area = res.main_peak?.area ?? res.trace.total_area;
+        const msg = `Plotted EIC for ${payload.adduct_name} ${payload.charge_label}: m/z ${payload.target_mz.toFixed(4)} (+/- ${payload.tol_ppm} ppm, apex RT ${apexRt.toFixed(2)} min, area ${area.toExponential(2)})`;
+        setStatusMessage(msg);
+        toast("ok", msg);
+        return true;
+      } catch (err) {
+        toast("error", `EIC extraction failed: ${errorText(err)}`);
+        return false;
+      }
+    },
+    [activeMzmlPath, toast],
+  );
+
+  const handleInsertAdductOnCanvas = useCallback(
+    async (payload: AdductCanvasInsertPayload): Promise<boolean> => {
+      try {
+        if (payload.smiles?.trim()) {
+          const pt = getEphemeralSnapshot().cursorWorldPt;
+          const receipt = await drawInsertSmiles(payload.smiles.trim(), pt?.x ?? null, pt?.y ?? null);
+          if (!receipt.ok) {
+            toast("error", receipt.message || `Insert adduct failed for ${payload.display_name}`);
+            return false;
+          }
+          await afterEdit(receipt);
+          setActiveMode("draw");
+          setAdductomicsOpen(false);
+          window.requestAnimationFrame(() => drawRef.current?.fitCamera());
+          toast("ok", `Inserted ${payload.display_name} (${payload.formula_hill}) onto canvas`);
+          return true;
+        }
+        const caption = `${payload.display_name} (${payload.formula_hill}, M = ${payload.monoisotopic_neutral_mass.toFixed(4)} Da)`;
+        const landed = await runEdit({
+          op: "add_text_box",
+          x: 0,
+          y: 48,
+          markup: caption,
+          font_size_pt: 9,
+        });
+        if (!landed) {
+          return false;
+        }
+        setActiveMode("draw");
+        setAdductomicsOpen(false);
+        window.requestAnimationFrame(() => drawRef.current?.fitCamera());
+        toast("ok", `Added adduct annotation ${payload.display_name} (${payload.formula_hill}) onto canvas`);
+        return true;
+      } catch (err) {
+        toast("error", `Insert adduct failed: ${errorText(err)}`);
+        return false;
+      }
+    },
+    [afterEdit, runEdit, toast],
+  );
+
+  const caseStudyCompounds = useMemo<readonly CaseVerificationSeedCompound[]>(() => {
+    const list = study?.compounds ?? [];
+    if (list.length === 0) {
+      if (properties.smiles?.trim()) {
+        return [
+          {
+            id: properties.compound_id || "cmpd_001",
+            label: properties.label || "Active Structure",
+            smiles: properties.smiles,
+          },
+        ];
+      }
+      return [];
+    }
+    return list.map((c) => ({
+      id: c.id,
+      label: c.active ? properties.label || c.label : c.label,
+      smiles: c.active ? properties.smiles || c.smiles || null : c.smiles || null,
+    }));
+  }, [properties.compound_id, properties.label, properties.smiles, study?.compounds]);
+
+  const caseObservedEvidence = useMemo<CaseObservedEvidenceDto>(() => {
+    const proton = isProtonSpectrum(spectra.nucleus);
+    const h1Centers = proton ? multiplets.map((m) => m.ppm_center) : [];
+    const c13Centers = !proton ? multiplets.map((m) => m.ppm_center) : [];
+    const h1IntegralSum = proton
+      ? multiplets.reduce(
+          (acc, m) =>
+            typeof m.normalized_h === "number" && Number.isFinite(m.normalized_h) && m.normalized_h > 0
+              ? acc + m.normalized_h
+              : acc,
+          0,
+        )
+      : 0;
+    return {
+      solvent: spectra.solventName || null,
+      observed_1h_ppm: h1Centers,
+      observed_13c_ppm: c13Centers,
+      observed_1h_integral_total: h1IntegralSum > 0 ? Number(h1IntegralSum.toFixed(2)) : null,
+      observed_hsqc:
+        spectrum2D?.experiment === "HSQC"
+          ? crossPeaks2D.map((cp) => [cp.f2Ppm, cp.f1Ppm, cp.isPositive === false] as const)
+          : [],
+      observed_hmbc:
+        spectrum2D?.experiment === "HMBC"
+          ? crossPeaks2D.map((cp) => [cp.f2Ppm, cp.f1Ppm] as const)
+          : [],
+      observed_noesy:
+        spectrum2D?.experiment === "NOESY" || spectrum2D?.experiment === "ROESY"
+          ? crossPeaks2D.map((cp) => [cp.f2Ppm, cp.f1Ppm, "medium"] as const)
+          : [],
+      observed_hrms_mh: null,
+    };
+  }, [
+    crossPeaks2D,
+    multiplets,
+    spectra.nucleus,
+    spectra.solventName,
+    spectrum2D?.experiment,
+  ]);
+
+  const handleRunCaseVerification = useCallback(
+    async (
+      req: CaseVerificationRequestDto,
+      onProgress: (pct: number, stage: string) => void,
+    ): Promise<CaseVerificationLoopReportDto> => {
+      onProgress(20, `Evaluating ${req.candidates.length} candidate(s) across 25 RDKit gates...`);
+      const report = await aiVerifyStructure25Gates(req);
+      onProgress(100, "25-Gate CASE verification complete");
+      const top = report.ranked_candidates[0];
+      if (top) {
+        setStatusMessage(`25-Gate CASE winner: ${top.label}`);
+      }
+      return report;
+    },
+    [],
+  );
+
+  const handleCaseFocusPpm = useCallback(
+    (ppm: number, citation: EvidenceCitationDto) => {
+      if (citation.kind === "hsqc" || citation.kind === "hmbc" || citation.kind === "noesy") {
+        const active2D = spectrum2DRef.current;
+        if (!active2D) {
+          toast(
+            "info",
+            `Load a 2D ${citation.kind.toUpperCase()} NMR spectrum in Spectra mode before jumping to this cross-peak.`,
+          );
+          return;
+        }
+        const secondary = citation.observed_secondary_ppm;
+        if (typeof secondary !== "number" || !Number.isFinite(secondary)) {
+          toast("info", `2D ${citation.kind.toUpperCase()} citation does not carry a secondary ppm coordinate.`);
+          return;
+        }
+        let f2: number;
+        let f1: number;
+        let f2Half: number;
+        let f1Half: number;
+        if (citation.kind === "noesy") {
+          // Homonuclear 1H-1H NOESY: preserve (F2, F1) orientation with symmetric 1H zoom window.
+          f2 = ppm;
+          f1 = secondary;
+          f2Half = 0.6;
+          f1Half = 0.6;
+        } else {
+          const f2IsProton = isProtonSpectrum(active2D.f2_nucleus);
+          const f1IsProton = isProtonSpectrum(active2D.f1_nucleus);
+          const protonShift = Math.min(ppm, secondary);
+          const heteroShift = Math.max(ppm, secondary);
+          if (!f2IsProton && f1IsProton) {
+            f2 = heteroShift;
+            f1 = protonShift;
+            f2Half = 10;
+            f1Half = 0.6;
+          } else {
+            f2 = protonShift;
+            f1 = heteroShift;
+            f2Half = 0.6;
+            f1Half = 10;
+          }
+        }
+        setActiveMode("spectra");
+        setIs2DView(true);
+        setRequested2DView({
+          f2High: f2 + f2Half,
+          f2Low: f2 - f2Half,
+          f1High: f1 + f1Half,
+          f1Low: f1 - f1Half,
+        });
+        setCaseVerifyOpen(false);
+        setStatusMessage(
+          `Focused 2D ${citation.kind.toUpperCase()} at ${f2.toFixed(2)} / ${f1.toFixed(citation.kind === "noesy" ? 2 : 1)} ppm`,
+        );
+        return;
+      }
+
+      const curSpectra = spectraRef.current;
+      if (!curSpectra.loadedFolder) {
+        toast(
+          "info",
+          `Load a 1D NMR spectrum in Spectra mode before jumping to ${ppm.toFixed(2)} ppm.`,
+        );
+        return;
+      }
+      const kindStr = String(citation.kind);
+      const wants1H = kindStr === "proton_1d" || kindStr === "proton1_d";
+      const wants13C = kindStr === "carbon_1d" || kindStr === "carbon1_d";
+      const activeIs1H = isProtonSpectrum(curSpectra.nucleus);
+      if ((wants1H && !activeIs1H) || (wants13C && activeIs1H)) {
+        const expectedNuc = wants1H ? "1H" : "13C";
+        toast(
+          "info",
+          `Active 1D spectrum is ${curSpectra.nucleus}, but this citation is ${expectedNuc} (${ppm.toFixed(2)} ppm). Open a ${expectedNuc} spectrum first.`,
+        );
+        return;
+      }
+      handleJumpToPpm(ppm);
+      setCaseVerifyOpen(false);
+    },
+    [handleJumpToPpm, toast],
+  );
+
+  const handleCaseHighlightAtom = useCallback(
+    (atomId: string, candidate: CaseCandidateProposalDto) => {
+      const activeSmiles = propertiesRef.current.smiles?.trim() || "";
+      const candSmiles = candidate.smiles?.trim() || "";
+      if (!activeSmiles || (candSmiles && activeSmiles !== candSmiles)) {
+        toast(
+          "info",
+          `Candidate "${candidate.label}" is not currently loaded on the canvas. Click "Load onto Canvas" first to highlight atom ${atomId}.`,
+        );
+        return;
+      }
+      const currentScene = sceneJsonRef.current;
+      const resolved = resolveSceneAtomId(atomId, currentScene);
+      const existsOnCanvas = Boolean(
+        resolved && currentScene?.atoms.some((a) => a.id === resolved),
+      );
+      if (!existsOnCanvas || !resolved) {
+        toast("info", `Atom ${atomId} is not present on the active canvas.`);
+        return;
+      }
+      handleJumpToAtom(resolved);
+      setActiveMode("draw");
+      setCaseVerifyOpen(false);
+      setStatusMessage(`Highlighted ${resolved} (${candidate.label})`);
+    },
+    [handleJumpToAtom, toast],
+  );
+
+  const handleLoadCaseCandidateOnCanvas = useCallback(
+    async (candidate: CaseCandidateProposalDto): Promise<boolean> => {
+      if (!candidate.smiles.trim()) return false;
+      const nextProps = await loadSmiles(candidate.smiles.trim());
+      setDirty(true);
+      setProperties(nextProps);
+      setConformerEnsemble(null);
+      conformerEnsembleSmilesRef.current = null;
+      invalidateAutoAssign();
+      drawRef.current?.clearSelection();
+      setSelection(EMPTY_SELECTION);
+      await syncAfterChange();
+      setActiveMode("draw");
+      setCaseVerifyOpen(false);
+      window.requestAnimationFrame(() => drawRef.current?.fitCamera());
+      toast("ok", `Loaded ${candidate.label} (${nextProps.formula}) onto canvas`);
+      return true;
+    },
+    [invalidateAutoAssign, syncAfterChange, toast],
+  );
+
+  const handleExportCaseAuditJson = useCallback(
+    async (filename: string, json: string): Promise<boolean> => {
+      const delivered = await downloadOrShareTextFile(
+        filename,
+        json,
+        "application/json;charset=utf-8",
+      );
+      if (delivered) {
+        toast("ok", `Exported CASE audit ${filename}`);
+      }
+      return delivered;
+    },
+    [toast],
+  );
+
   const siCompounds = useMemo<readonly SiCompoundEntry[]>(() => {
     const list = study?.compounds ?? [];
     return list.map((c, idx) => {
@@ -5355,6 +6166,27 @@ export const App: React.FC = () => {
           return;
         case "ai.rank_regioisomers_case":
           void handleOpenCaseReferee();
+          return;
+        case "spectra.dft_giao":
+          if (isDesktopOnlyRestricted()) {
+            toast("info", "DFT-GIAO Boltzmann NMR is available in BondSmith Desktop.");
+            return;
+          }
+          setDftGiaoOpen(true);
+          return;
+        case "ms.adductomics":
+          if (isDesktopOnlyRestricted()) {
+            toast("info", "LC-HRMS/MS Adductomics is available in BondSmith Desktop.");
+            return;
+          }
+          setAdductomicsOpen(true);
+          return;
+        case "ai.case_verification_25_gates":
+          if (isDesktopOnlyRestricted()) {
+            toast("info", "25-Gate RDKit CASE Verification is available in BondSmith Desktop.");
+            return;
+          }
+          setCaseVerifyOpen(true);
           return;
         case "ui.export_chemical_formats":
           setExportOpen(true);
@@ -5639,6 +6471,7 @@ export const App: React.FC = () => {
       openUpdates,
       runAction,
       selectTool,
+      toast,
     ],
   );
 
@@ -5922,6 +6755,7 @@ export const App: React.FC = () => {
         void handleCopyProfile("inchikey_text");
         break;
       case "file.new":
+        resetTransientWorkspaceForNewStudy();
         setActiveMode("draw");
         void clearCanvas();
         break;
@@ -6016,6 +6850,12 @@ export const App: React.FC = () => {
     const studyPath = paths.find((p) => STUDY_EXTENSIONS.test(p));
     if (studyPath) {
       void requestOpen({ kind: "open_path", path: studyPath });
+      return;
+    }
+
+    const mzmlPath = paths.find((p) => /\.mzml$/i.test(p));
+    if (mzmlPath) {
+      void handleLoadMzmlPath(mzmlPath);
       return;
     }
 
@@ -6208,6 +7048,7 @@ export const App: React.FC = () => {
     setPrimaryVisible(true);
     setConformer3d(null);
     setConformerEnsemble(null);
+    conformerEnsembleSmilesRef.current = null;
     setActiveConformerIndex(0);
     setNmr2Frame(null);
     setDeconvOverlay(undefined);
@@ -6749,6 +7590,47 @@ export const App: React.FC = () => {
                 >
                   Batch NMR...
                 </button>
+                {!desktopRestricted && (
+                  <>
+                    <span className="tool-option-sep" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="tool-option"
+                      data-testid="load-mzml-btn"
+                      onClick={() => void handleOpenMzmlPicker()}
+                      title="Open an LC-HRMS/MS .mzML run for adductomics screening and EIC extraction"
+                    >
+                      Load .mzML
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-option"
+                      data-testid="open-dft-giao-btn"
+                      onClick={() => setDftGiaoOpen(true)}
+                      title="DFT-GIAO Boltzmann NMR input decks, output parser, and DP4+ stereochemical referee"
+                    >
+                      DFT-GIAO
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-option"
+                      data-testid="open-adductomics-btn"
+                      onClick={() => setAdductomicsOpen(true)}
+                      title="LC-HRMS/MS covalent adductomics builder and .mzML screener"
+                    >
+                      Adductomics
+                    </button>
+                    <button
+                      type="button"
+                      className="tool-option"
+                      data-testid="open-case-verify-btn"
+                      onClick={() => setCaseVerifyOpen(true)}
+                      title="25-Gate RDKit CASE structure verification and closed-loop repair"
+                    >
+                      25-Gate CASE
+                    </button>
+                  </>
+                )}
                 {is2DView && (
                   <>
                     <button
@@ -6853,6 +7735,13 @@ export const App: React.FC = () => {
                   impurityMarkers={showImpurityBadges ? impurityMarkers : undefined}
                 />
               )}
+              {!is2DView && activeEicPlot && (
+                <EicChromatogramPanel
+                  plot={activeEicPlot}
+                  onOpenAdductomics={() => setAdductomicsOpen(true)}
+                  onClose={() => setActiveEicPlot(null)}
+                />
+              )}
             </>
           )}
 
@@ -6895,6 +7784,38 @@ export const App: React.FC = () => {
                   >
                     Joint 1D+2D Auto-Assign
                   </button>
+                  {!desktopRestricted && (
+                    <>
+                      <span className="tool-option-sep" aria-hidden="true" />
+                      <button
+                        type="button"
+                        className="tool-option"
+                        data-testid="open-case-verify-btn"
+                        onClick={() => setCaseVerifyOpen(true)}
+                        title="25-Gate RDKit CASE structure verification and closed-loop repair"
+                      >
+                        25-Gate CASE
+                      </button>
+                      <button
+                        type="button"
+                        className="tool-option"
+                        data-testid="open-dft-giao-btn"
+                        onClick={() => setDftGiaoOpen(true)}
+                        title="DFT-GIAO Boltzmann NMR input decks and DP4+ referee"
+                      >
+                        DFT-GIAO
+                      </button>
+                      <button
+                        type="button"
+                        className="tool-option"
+                        data-testid="open-adductomics-btn"
+                        onClick={() => setAdductomicsOpen(true)}
+                        title="LC-HRMS/MS covalent adductomics builder and .mzML screener"
+                      >
+                        Adductomics
+                      </button>
+                    </>
+                  )}
                   <span className="tool-options-hint">
                     {crossPeaks2D.length} cross-peaks · {correlationArcs.length} correlation arc
                     {correlationArcs.length === 1 ? "" : "s"}
@@ -6978,25 +7899,72 @@ export const App: React.FC = () => {
               </div>
             ) : (
               <>
-                {spectrum2D && (
-                  <div className="tool-options" role="toolbar" aria-label="Assign dimension switch">
-                    <button type="button" className="tool-option is-active" aria-pressed={true}>
-                      1D Assign
-                    </button>
-                    <button
-                      type="button"
-                      className="tool-option"
-                      onClick={() => setIs2DView(true)}
-                    >
-                      2D Assign ({spectrum2D.experiment})
-                    </button>
-                    <button
-                      type="button"
-                      className="tool-option"
-                      onClick={() => void handleJointAutoAssign2D()}
-                    >
-                      Joint 1D+2D Auto-Assign
-                    </button>
+                {(spectrum2D || !desktopRestricted) && (
+                  <div
+                    className="bs-v11-assign-bar"
+                    role="toolbar"
+                    aria-label="Assign dimension, verification, and MS tools"
+                  >
+                    {spectrum2D && (
+                      <>
+                        <button
+                          type="button"
+                          className="tool-option is-active"
+                          aria-pressed={true}
+                        >
+                          1D Assign
+                        </button>
+                        <button
+                          type="button"
+                          className="tool-option"
+                          onClick={() => setIs2DView(true)}
+                        >
+                          2D Assign ({spectrum2D.experiment})
+                        </button>
+                        <button
+                          type="button"
+                          className="tool-option"
+                          onClick={() => void handleJointAutoAssign2D()}
+                        >
+                          Joint 1D+2D Auto-Assign
+                        </button>
+                        {!desktopRestricted && (
+                          <span className="tool-option-sep" aria-hidden="true" />
+                        )}
+                      </>
+                    )}
+                    {!desktopRestricted && (
+                      <>
+                        <span className="bs-v11-assign-bar-label">Verification &amp; QM</span>
+                        <button
+                          type="button"
+                          className="bs-v11-trigger-btn"
+                          data-testid="open-case-verify-btn"
+                          onClick={() => setCaseVerifyOpen(true)}
+                          title="25-Gate RDKit CASE structure verification and closed-loop repair"
+                        >
+                          25-Gate CASE
+                        </button>
+                        <button
+                          type="button"
+                          className="bs-v11-trigger-btn"
+                          data-testid="open-dft-giao-btn"
+                          onClick={() => setDftGiaoOpen(true)}
+                          title="DFT-GIAO Boltzmann NMR input decks, output parser, and DP4+ referee"
+                        >
+                          DFT-GIAO
+                        </button>
+                        <button
+                          type="button"
+                          className="bs-v11-trigger-btn"
+                          data-testid="open-adductomics-btn"
+                          onClick={() => setAdductomicsOpen(true)}
+                          title="LC-HRMS/MS covalent adductomics builder and .mzML screener"
+                        >
+                          Adductomics
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
                 <AssignWorkbench
@@ -7350,8 +8318,8 @@ export const App: React.FC = () => {
           <div className="app-drop-card">
             <strong>Drop to open or import</strong>
             <span>
-              .chemz / .mol / .sdf / .cdx / .cdxml / .json / .svg / .pdf / .png · or Bruker, JCAMP
-              (.jdx/.dx/.jcamp), Varian .fid, .csv/.tsv NMR
+              .chemz / .chem / .mol / .sdf / .cdx / .cdxml / .json / .svg / .pdf / .png · .mzML
+              LC-HRMS/MS · or Bruker, JCAMP (.jdx/.dx/.jcamp), Varian .fid, .csv/.tsv NMR
             </span>
           </div>
         </div>
@@ -7461,6 +8429,52 @@ export const App: React.FC = () => {
         open={helmOpen}
         onClose={() => setHelmOpen(false)}
         onInsert={handleHelmInsert}
+      />
+
+      <DftGiaoModal
+        open={dftGiaoOpen}
+        onClose={() => setDftGiaoOpen(false)}
+        compoundName={activeCompound?.label ?? properties.label}
+        smiles={properties.smiles}
+        hasConformerEnsemble={Boolean(conformerEnsemble && conformerEnsemble.conformers.length > 0)}
+        conformerCount={conformerEnsemble?.conformers.length ?? 0}
+        hasActiveSpectrum={Boolean(
+          spectra.loadedFolder && !spectra.loadedFolder.startsWith("dft-giao://"),
+        )}
+        onGenerateDeck={handleGenerateDftDeck}
+        onSaveDeckFile={handleSaveDftDeckFile}
+        onParseAndAverage={nmrParseDftBoltzmann}
+        onRunDp4Plus={nmrScoreDp4Plus}
+        onOverlaySimulatedSpectrum={handleOverlayDftSimulatedSpectrum}
+        onCopyDeck={(deckText) => handleCopyPlainText(deckText, "QM input deck")}
+      />
+
+      <AdductomicsModal
+        open={adductomicsOpen}
+        onClose={() => setAdductomicsOpen(false)}
+        activeMzmlPath={activeMzmlPath}
+        hasActiveMzml={Boolean(activeMzmlPath)}
+        onBuildAdduct={msBuildCovalentAdduct}
+        onScreenMzml={msScreenMzmlAdducts}
+        onPlotAdductEic={handlePlotAdductEic}
+        onInsertAdductOnCanvas={handleInsertAdductOnCanvas}
+      />
+
+      <CaseVerificationModal
+        open={caseVerifyOpen}
+        onClose={() => setCaseVerifyOpen(false)}
+        studyId={`study-epoch:${studyResetSeq}`}
+        studyCompounds={caseStudyCompounds}
+        defaultTargetFormula={properties.formula || null}
+        defaultTargetExactMassDa={properties.codata_exact_mass > 0 ? properties.codata_exact_mass : null}
+        observedEvidence={caseObservedEvidence}
+        forward3dAvailable={true}
+        onRunVerification={handleRunCaseVerification}
+        onFocusPpm={handleCaseFocusPpm}
+        onHighlightAtom={handleCaseHighlightAtom}
+        onLoadOntoCanvas={handleLoadCaseCandidateOnCanvas}
+        onCopyMarkdown={(md) => handleCopyPlainText(md, "CASE Markdown audit")}
+        onExportJson={handleExportCaseAuditJson}
       />
 
       <GuideBookModal

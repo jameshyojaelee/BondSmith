@@ -1,7 +1,29 @@
 import { useEffect, useRef, type RefObject } from "react";
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE_SELECTOR = [
+  'button:not([disabled]):not([aria-disabled="true"])',
+  '[href]:not([disabled]):not([aria-disabled="true"])',
+  'input:not([disabled]):not([aria-disabled="true"])',
+  'select:not([disabled]):not([aria-disabled="true"])',
+  'textarea:not([disabled]):not([aria-disabled="true"])',
+  '[tabindex]:not([tabindex="-1"]):not([disabled]):not([aria-disabled="true"])',
+].join(", ");
+
+function isVisibleAndEnabled(el: HTMLElement): boolean {
+  if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true") {
+    return false;
+  }
+  if ("disabled" in el && (el as HTMLButtonElement).disabled) {
+    return false;
+  }
+  return el.offsetParent !== null || el.getClientRects().length > 0;
+}
+
+function getFocusableElements(dialog: HTMLElement): HTMLElement[] {
+  return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    isVisibleAndEnabled,
+  );
+}
 
 /**
  * Moves initial focus inside an open `aria-modal="true"` dialog, traps `Tab`/`Shift+Tab`
@@ -20,7 +42,7 @@ export function useModalFocusTrap(
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const dialog = dialogRef.current;
       if (dialog && !dialog.contains(document.activeElement)) {
-        const firstFocusable = dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+        const firstFocusable = getFocusableElements(dialog)[0];
         if (firstFocusable) {
           firstFocusable.focus({ preventScroll: true });
         } else {
@@ -43,11 +65,10 @@ export function useModalFocusTrap(
       if (e.key !== "Tab") return;
       const dialog = dialogRef.current;
       if (!dialog) return;
-      const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        (el) => el.offsetParent !== null || el.getClientRects().length > 0,
-      );
+      const focusables = getFocusableElements(dialog);
       if (focusables.length === 0) {
         e.preventDefault();
+        dialog.focus({ preventScroll: true });
         return;
       }
       const first = focusables[0]!;

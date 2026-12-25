@@ -152,8 +152,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10.0.0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -297,9 +295,9 @@ jobs:
               const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
               const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
               const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm"];
-              if (tools.length !== 23 || required.some((t) => !tools.includes(t))) {
-                throw new Error("Expected 23 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, and HELM additions, got " + tools.length + ": " + tools.join(","));
+              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm", "generate_dft_giao_deck", "analyze_dft_giao_nmr", "predict_nmr_3d_forward", "build_or_screen_adductome", "verify_structure_25_gates"];
+              if (tools.length !== 28 || required.some((t) => !tools.includes(t))) {
+                throw new Error("Expected 28 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, HELM, DFT-GIAO, 3D forward NMR, adductomics, and 25-gate verification additions, got " + tools.length + ": " + tools.join(","));
               }
               const analyze = byId[2]?.result;
               if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -385,9 +383,9 @@ jobs:
             const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
             const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
             const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-            const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm"];
-            if (tools.length !== 23 || required.some((t) => !tools.includes(t))) {
-              throw new Error("Expected 23 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, and HELM additions, got " + tools.length + ": " + tools.join(","));
+            const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm", "generate_dft_giao_deck", "analyze_dft_giao_nmr", "predict_nmr_3d_forward", "build_or_screen_adductome", "verify_structure_25_gates"];
+            if (tools.length !== 28 || required.some((t) => !tools.includes(t))) {
+              throw new Error("Expected 28 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, HELM, DFT-GIAO, 3D forward NMR, adductomics, and 25-gate verification additions, got " + tools.length + ": " + tools.join(","));
             }
             const analyze = byId[2]?.result;
             if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -480,9 +478,9 @@ jobs:
               const lines = raw.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
               const byId = Object.fromEntries(lines.map((r) => [r.id, r]));
               const tools = (byId[1]?.result?.tools || []).map((t) => t.name);
-              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm"];
-              if (tools.length !== 23 || required.some((t) => !tools.includes(t))) {
-                throw new Error("Expected 23 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, and HELM additions, got " + tools.length + ": " + tools.join(","));
+              const required = ["validate_structure", "lookup_reagent", "resolve_name_or_cas", "predict_nmr_shifts", "auto_assign_nmr", "compute_medchem_descriptors", "calculate_stoichiometry", "process_2d_nmr", "rank_regioisomers_case", "deconvolve_nmr_region", "detect_nmr_impurities", "compute_qnmr_purity", "compile_supporting_info", "build_biopolymer_helm", "generate_dft_giao_deck", "analyze_dft_giao_nmr", "predict_nmr_3d_forward", "build_or_screen_adductome", "verify_structure_25_gates"];
+              if (tools.length !== 28 || required.some((t) => !tools.includes(t))) {
+                throw new Error("Expected 28 tools including 2D NMR, CASE, deconvolution, impurity, qNMR, SI, HELM, DFT-GIAO, 3D forward NMR, adductomics, and 25-gate verification additions, got " + tools.length + ": " + tools.join(","));
               }
               const analyze = byId[2]?.result;
               if (!analyze || analyze.isError !== false || !JSON.stringify(analyze).includes("BSYNRYMUTXBXSQ-UHFFFAOYSA-N")) {
@@ -586,7 +584,7 @@ jobs:
           - **Multi-Vendor 1D & 2D NMR + `.mzML` LC-MS/HRMS:** Zero vendor DLLs for Bruker 1D/2D (`fid`/`ser`/`1r`/`2rr`, `DTYPA 0/1/2`, `DSPFVS 10-13`, `baseopt`), Varian / Agilent 1D/2D (`fid` + `procpar`), JEOL `.jdf`, Magritek Spinsolve, NMRPipe 2D (`.ft2`/`.ft1`), JCAMP-DX (`.jdx`/`.dx`), `.csv`/`.tsv`, and HUPO-PSI `.mzML` LC-MS/HRMS. Includes 120fps 2D contour viewports (`HSQC`/`HMBC`/`COSY`/`NOESY`/`ROESY`/`TOCSY`/`DOSY`), 1D Overlay & Vertical Stacking, pseudo-2D (`T1`/`T2`/`DOSY`/kinetics), heteronuclear NMR (`19F`/`31P`/`11B`/`15N`/`29Si`), Voigt/Lorentzian/Gaussian line-shape deconvolution, Fulmer (2010) trace impurities (22 contaminants x 10 solvents), and internal/external-standard qNMR purity.
           - **Offline ¹H/¹³C Shift Prediction, Hungarian Auto-Assign & CASE Regioisomer Referee:** Deterministic offline ¹H and ¹³C shift prediction paired with exact `O(N³)` Hungarian optimal multiplet-to-atom assignment, bidirectional canvas/spectrum highlighting, multimodal offline CASE regioisomer/diastereomer ranking (HRMS + 1D + HSQC + HMBC + 3D NOESY), journal experimental drafting (`ACS`/`Nature`/`RSC`), and lossless `.chemz` persistence.
           - **Med-Chem Scorecard, Isotope Simulator, Live Stoichiometry & 5 Publisher Styles:** Real-time Lipinski/Veber/QED/TPSA/LogP/pKₐ scorecard, high-res ESI adduct isotope pattern simulator, live reaction stoichiometry table (Markdown/CSV/TSV copy), event-driven 3D conformer ensemble viewer (Ball-and-Stick / Stick / Space-Fill + geometry measurement + `.xyz` export), unsaved-changes close protection, and 5 journal styles (`ACS 14.4 pt`, `RSC`, `Wiley`, `Nature`, `Slide HD`).
-          - **Streaming Multimodal BYO AI + 23 Local `bondsmith-mcp` Tools:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 23 deterministic local chemistry, 1D/2D NMR, deconvolution, impurity, qNMR, CASE, SI, and HELM tools, a hardened Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), and SHA-256 verified installers & updates.
+          - **Streaming Multimodal BYO AI + 28 Local `bondsmith-mcp` Tools:** Bring your existing Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio workflows with live streaming & cancellation alongside a bundled stdio `bondsmith-mcp` server exposing 28 deterministic local chemistry, 1D/2D NMR, deconvolution, impurity, qNMR, CASE, SI, HELM, DFT-GIAO, 3D forward NMR, adductomics, and 25-gate verification tools, a hardened Live Canvas Bridge, built-in Guide Book, pre-bundled `libchem_rdkit` (RDKit 2026.03.6 + CoordGen + InChI 1.07), and SHA-256 verified installers & updates.
           EOF
 
           IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"

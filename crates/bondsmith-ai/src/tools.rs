@@ -40,6 +40,7 @@ use chem_model::{
 };
 use chem_rdkit_bridge::{
     BondKind, Composition, Molecule2D,
+    conformer_etkdg::{boltzmann_weights_at_temperature, generate_conformer_ensemble},
     descriptors::{
         DescriptorAtom, DescriptorBond, DescriptorGraph, compute_descriptors,
         compute_descriptors_from_graph,
@@ -53,9 +54,20 @@ use chem_render::{
     si_pdf::{SiCompoundEntry, SiJournalPreset, SupportingInfoDocument, compile_supporting_info_pdf},
 };
 use nmr_dsp::{
-    BaselineMethod, DspRecipe1D, Multiplet1D, Peak1D, Pipeline1D,
+    BaselineMethod, DspRecipe1D, Multiplet1D, Peak1D, Pipeline1D, Solvent,
     contour2d::{CrossPeakConfig2D, pick_cross_peaks_2d},
     deconv::{DeconvConfig, LineShapeModel, deconvolve_region},
+    dft_giao::{
+        BoltzmannNmrOptions, CustomDftLevel, DEFAULT_TEMPERATURE_K as DFT_DEFAULT_TEMP_K,
+        DftDeckRequest, DftFunctionalPreset, Dp4CandidateInput, Dp4Computed, Dp4Hybridization,
+        Dp4Level, Dp4Observation, Dp4Options, EnergySource, ExperimentalShift,
+        HARTREE_TO_KCAL_MOL, LinearScalingParams, MAX_QM_CONFORMERS, MAX_QM_OUTPUT_BYTES,
+        ParsedQmConformer, QmAtom,
+        QmConformerGeometry, QmEngine, QmNucleus, ScalingProvenance, SolventModel, TmsShielding,
+        compute_boltzmann_dft_nmr, generate_ensemble_dft_decks, parse_gaussian_nmr_output,
+        parse_orca_nmr_output, parse_xtb_ensemble_xyz, score_dp4_plus,
+    },
+    forward_nmr_3d::{DEFAULT_TEMPERATURE_K as FORWARD_3D_DEFAULT_TEMP_K, Nucleus3D},
     impurities::{
         DEFAULT_EXCLUSION_MIN_CONFIDENCE, detect_trace_impurities,
         impurity_exclusion_windows_with_options,
@@ -73,8 +85,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spectra_io::{
     Bruker1D,
+    adductome::{
+        AdductBuildRequest, AdductMechanism, AdductPanelKind, AdductScreenConfig,
+        CustomElectrophile, CustomNucleophile, ElectrophileCategory, ElectrophileInput,
+        EsiChargeState, MAX_ADDUCT_STOICHIOMETRY, MAX_ISOTOPE_OFFSET, MAX_SCREEN_CANDIDATES,
+        NucleophileClass, NucleophileInput, build_adduct_panel, build_covalent_adduct,
+        builtin_electrophiles, builtin_nucleophiles, lookup_electrophile, lookup_nucleophile,
+        parse_formula as parse_adduct_formula, screen_mzml_for_adducts,
+    },
     bruker2d::{Bruker2D, Experiment2DType, FnMode2D, classify_experiment_2d, is_2d_experiment_dir},
     find_file_case_insensitive,
+    mzml::{MzmlRun, Polarity},
     nmrpipe2d::NmrPipe2D,
     resolve_group_delay,
     varian2d::{Varian2D, VarianQuadrature},
@@ -94,6 +115,10 @@ use crate::nmr_assist::{
     process_bruker_1d_with_pipeline, process_live_nmr_snapshot,
 };
 use crate::providers::ImageAttachment;
+use crate::rdkit_gates::{
+    CandidateProposal, CarbonMultiplicityCounts, CaseObservedEvidence, CaseVerificationRequest,
+    MAX_COHORT_CANDIDATES, predict_nmr_3d_from_smiles, run_case_verification_request,
+};
 use crate::reagents::lookup_reagent;
 use crate::scheme_builder::{
     ReactionSchemeSpec, StyleAnnotateSpec, add_molecule_to_scene, build_reaction_scheme,
@@ -449,9 +474,24 @@ fn detect_forbidden_unc_or_windows_path(path: &Path) -> Option<&'static str> {
 }
 
 fn is_hidden_osi_segment(seg: &std::ffi::OsStr) -> bool {
-    seg.to_string_lossy()
-        .trim_end_matches(['.', ' '])
+    let lossy = seg.to_string_lossy();
+    let base = lossy.split(':').next().unwrap_or(&lossy);
+    base.trim_end_matches(['.', ' '])
         .eq_ignore_ascii_case(".osi")
+}
+
+fn detect_invalid_normal_segment(seg: &std::ffi::OsStr) -> Option<&'static str> {
+    let raw = seg.to_string_lossy();
+    if raw.contains(':') {
+        return Some("colon or NTFS alternate data stream path segment");
+    }
+    if raw.chars().any(char::is_control) {
+        return Some("control-character path segment");
+    }
+    if raw.ends_with('.') || raw.ends_with(' ') {
+        return Some("trailing dot or space path segment");
+    }
+    None
 }
 
 fn format_path_for_traversal_error(
@@ -477,6 +517,7 @@ fn format_path_for_traversal_error(
     }
     let raw = path.to_string_lossy();
     let looks_host_prefixed = path.is_absolute()
+        || raw.starts_with('/')
         || raw.starts_with(r"\\")
         || raw.starts_with('\\')
         || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':');
@@ -490,9 +531,9 @@ fn format_path_for_traversal_error(
             return s;
         }
     }
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
+    raw.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
         .unwrap_or_else(|| "<redacted>".to_owned())
 }
 
@@ -549,21 +590,30 @@ pub fn validate_path_within_workspace_with_privacy(
     let display_path = format_path_for_traversal_error(path, Some(&canon_root), Some(root), privacy_tier);
     let display_root = format_workspace_root_label(&canon_root, privacy_tier);
 
-    // Reject any hidden `.osi` path segment in the user-supplied path (before resolving `..`).
+    // Reject any hidden `.osi` or invalid NTFS/control path segment in the user-supplied path
+    // (before resolving `..`). Valid `Component::Prefix` is ignored automatically.
     let check_input_segments: &Path = path
         .strip_prefix(&canon_root)
         .or_else(|_| path.strip_prefix(root))
         .unwrap_or(path);
     for comp in check_input_segments.components() {
-        if let Component::Normal(part) = comp
-            && is_hidden_osi_segment(part)
-        {
-            return Err(AiError::InvalidArgs {
-                tool: "workspace_root".to_owned(),
-                message: format!(
-                    "PATH_TRAVERSAL: refusing access to hidden `.osi` path `{display_path}` {WORKSPACE_ROOT_HINT}"
-                ),
-            });
+        if let Component::Normal(part) = comp {
+            if is_hidden_osi_segment(part) {
+                return Err(AiError::InvalidArgs {
+                    tool: "workspace_root".to_owned(),
+                    message: format!(
+                        "PATH_TRAVERSAL: refusing access to hidden `.osi` path `{display_path}` {WORKSPACE_ROOT_HINT}"
+                    ),
+                });
+            }
+            if let Some(reason) = detect_invalid_normal_segment(part) {
+                return Err(AiError::InvalidArgs {
+                    tool: "workspace_root".to_owned(),
+                    message: format!(
+                        "PATH_TRAVERSAL: refusing {reason} in `{display_path}` {WORKSPACE_ROOT_HINT}"
+                    ),
+                });
+            }
         }
     }
 
@@ -587,16 +637,23 @@ pub fn validate_path_within_workspace_with_privacy(
             }
             Component::Normal(part) => {
                 normalized.push(part);
-                if !root.starts_with(&normalized)
-                    && !canon_root.starts_with(&normalized)
-                    && is_hidden_osi_segment(part)
-                {
-                    return Err(AiError::InvalidArgs {
-                        tool: "workspace_root".to_owned(),
-                        message: format!(
-                            "PATH_TRAVERSAL: refusing access to hidden `.osi` path `{display_path}` {WORKSPACE_ROOT_HINT}"
-                        ),
-                    });
+                if !root.starts_with(&normalized) && !canon_root.starts_with(&normalized) {
+                    if is_hidden_osi_segment(part) {
+                        return Err(AiError::InvalidArgs {
+                            tool: "workspace_root".to_owned(),
+                            message: format!(
+                                "PATH_TRAVERSAL: refusing access to hidden `.osi` path `{display_path}` {WORKSPACE_ROOT_HINT}"
+                            ),
+                        });
+                    }
+                    if let Some(reason) = detect_invalid_normal_segment(part) {
+                        return Err(AiError::InvalidArgs {
+                            tool: "workspace_root".to_owned(),
+                            message: format!(
+                                "PATH_TRAVERSAL: refusing {reason} in `{display_path}` {WORKSPACE_ROOT_HINT}"
+                            ),
+                        });
+                    }
                 }
                 if let Ok(meta) = std::fs::symlink_metadata(&normalized)
                     && meta.file_type().is_symlink()
@@ -699,6 +756,20 @@ pub fn validate_path_within_workspace_with_privacy(
             tool: "workspace_root".to_owned(),
             message: format!(
                 "PATH_TRAVERSAL: path `{display_path}` is outside allowed workspace root `{display_root}` {WORKSPACE_ROOT_HINT}"
+            ),
+        });
+    }
+
+    if !must_exist
+        && (resolved == canon_root
+            || !resolved
+                .parent()
+                .is_some_and(|p| p.starts_with(&canon_root)))
+    {
+        return Err(AiError::InvalidArgs {
+            tool: "workspace_root".to_owned(),
+            message: format!(
+                "PATH_TRAVERSAL: write target `{display_path}` must be a file inside allowed workspace root `{display_root}` {WORKSPACE_ROOT_HINT}"
             ),
         });
     }
@@ -988,9 +1059,10 @@ pub(crate) fn redact_path_for_privacy(path: &Path, ctx: &ToolContext) -> String 
             return rel.display().to_string();
         }
     }
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
+    let raw = path.to_string_lossy();
+    raw.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
         .unwrap_or_else(|| "redacted".to_owned())
 }
 
@@ -1007,18 +1079,75 @@ fn is_path_token_stop(c: char) -> bool {
     c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
 }
 
+fn starts_with_windows_drive(s: &str) -> bool {
+    s.len() >= 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/')
+}
+
+fn starts_with_leading_slash_win_path(s: &str) -> bool {
+    if !s.starts_with('/') {
+        return false;
+    }
+    let stripped = s.trim_start_matches('/');
+    if stripped.starts_with(r"\\") {
+        return true;
+    }
+    let stripped_seps = stripped.trim_start_matches(['/', '\\']);
+    starts_with_windows_drive(stripped_seps)
+        || (stripped_seps.len() >= 2
+            && stripped_seps.as_bytes()[0] == b'?'
+            && (stripped_seps.as_bytes()[1] == b'\\' || stripped_seps.as_bytes()[1] == b'/'))
+}
+
 fn looks_like_abs_path_prefix(s: &str) -> bool {
-    s.starts_with('/')
-        || s.starts_with(r"\\")
-        || (s.len() >= 3
-            && s.as_bytes()[0].is_ascii_alphabetic()
-            && s.as_bytes()[1] == b':'
-            && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'))
+    s.starts_with('/') || s.starts_with(r"\\") || starts_with_windows_drive(s)
+}
+
+fn is_prose_stopword(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "because"
+            | "before"
+            | "after"
+            | "but"
+            | "by"
+            | "cannot"
+            | "could"
+            | "does"
+            | "failed"
+            | "for"
+            | "found"
+            | "from"
+            | "in"
+            | "into"
+            | "is"
+            | "missing"
+            | "no"
+            | "not"
+            | "of"
+            | "on"
+            | "or"
+            | "that"
+            | "the"
+            | "to"
+            | "was"
+            | "when"
+            | "while"
+            | "with"
+    )
 }
 
 /// Sweeps any remaining absolute local host filesystem paths (Unix `/a/b...` or `//a/b...`,
-/// Windows `C:\...` or `C:/...`, UNC `\\host\share\...`, including space-containing paths) out of
-/// an error string, preserving only the leaf filename.
+/// Windows `C:\...`, `C:/...`, `/C:\...`, `/C:/...`, UNC `\\host\share\...`, and extended
+/// `\\?\C:\...`, including space-containing paths) out of an error string, preserving only
+/// the leaf filename.
 fn sweep_absolute_local_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -1032,13 +1161,14 @@ fn sweep_absolute_local_paths(text: &str) -> String {
         let is_url_scheme_slash = rest.starts_with('/')
             && (text[..i].ends_with(":/") || text[..i].ends_with(':'));
 
-        let unix_abs_start =
-            !is_url_scheme_slash && rest.starts_with('/') && is_abs_path_boundary(prev_char);
-        let win_drive_start = is_abs_path_boundary(prev_char)
-            && rest.len() >= 3
-            && rest.as_bytes()[0].is_ascii_alphabetic()
-            && rest.as_bytes()[1] == b':'
-            && (rest.as_bytes()[2] == b'\\' || rest.as_bytes()[2] == b'/');
+        let leading_slash_win =
+            !is_url_scheme_slash && is_abs_path_boundary(prev_char) && starts_with_leading_slash_win_path(rest);
+        let unix_abs_start = !is_url_scheme_slash
+            && !leading_slash_win
+            && rest.starts_with('/')
+            && is_abs_path_boundary(prev_char);
+        let win_drive_start =
+            leading_slash_win || (is_abs_path_boundary(prev_char) && starts_with_windows_drive(rest));
         let unc_start = is_abs_path_boundary(prev_char) && rest.starts_with(r"\\");
 
         if unix_abs_start || win_drive_start || unc_start {
@@ -1069,37 +1199,55 @@ fn sweep_absolute_local_paths(text: &str) -> String {
                     }
                     end = i + rel_idx + ch.len_utf8();
                 }
-                // For unquoted space-containing paths (e.g. `/Users/alice/My Drive/exp/fid` or
-                // `C:\Users\Alice Smith\exp\fid`), continue across a single space whenever the
-                // immediately following token is a relative path continuation containing a path
-                // separator (not starting a new absolute path or clause).
+                // For unquoted space-containing paths (e.g. `/Users/alice/My Secret Lab Drive/exp/fid`
+                // or `/C:\Users\RUNNER~1\My Secret Lab Drive\exp\fid`), look ahead across up to 6
+                // space-separated words to absorb multi-word directory names containing a path
+                // separator without swallowing unrelated trailing prose.
                 loop {
-                    let after = &text[end..];
-                    if !after.starts_with(' ') {
-                        break;
-                    }
-                    let next_rest = &after[1..];
-                    if next_rest.is_empty() || looks_like_abs_path_prefix(next_rest) {
-                        break;
-                    }
-                    let mut next_end_rel = 0usize;
-                    for (rel_idx, ch) in next_rest.char_indices() {
-                        if is_path_token_stop(ch) {
+                    let mut scan = end;
+                    let mut found_continuation: Option<usize> = None;
+                    for _ in 0..6 {
+                        let after = &text[scan..];
+                        if !after.starts_with(' ') {
                             break;
                         }
-                        next_end_rel = rel_idx + ch.len_utf8();
+                        let next_rest = &after[1..];
+                        if next_rest.is_empty() || looks_like_abs_path_prefix(next_rest) {
+                            break;
+                        }
+                        let mut next_end_rel = 0usize;
+                        for (rel_idx, ch) in next_rest.char_indices() {
+                            if is_path_token_stop(ch) {
+                                break;
+                            }
+                            next_end_rel = rel_idx + ch.len_utf8();
+                        }
+                        if next_end_rel == 0 {
+                            break;
+                        }
+                        let next_tok = &next_rest[..next_end_rel];
+                        if next_tok.starts_with(['/', '\\']) {
+                            break;
+                        }
+                        let has_internal_sep = if unix_abs_start {
+                            next_tok.contains('/')
+                        } else {
+                            next_tok.contains('\\') || next_tok.contains('/')
+                        };
+                        scan += 1 + next_end_rel;
+                        if has_internal_sep {
+                            found_continuation = Some(scan);
+                            break;
+                        }
+                        // Stop lookahead on sentence punctuation or English clause stopwords
+                        // so prose after an unquoted path is never swallowed.
+                        let ends_clause = next_tok.ends_with([':', '.', '!', '?']);
+                        if ends_clause || is_prose_stopword(next_tok) {
+                            break;
+                        }
                     }
-                    if next_end_rel == 0 {
-                        break;
-                    }
-                    let next_tok = &next_rest[..next_end_rel];
-                    let has_internal_sep = if unix_abs_start {
-                        next_tok.contains('/')
-                    } else {
-                        next_tok.contains('\\') || next_tok.contains('/')
-                    };
-                    if has_internal_sep && !next_tok.starts_with(['/', '\\']) {
-                        end += 1 + next_end_rel;
+                    if let Some(new_end) = found_continuation {
+                        end = new_end;
                     } else {
                         break;
                     }
@@ -1122,7 +1270,7 @@ fn sweep_absolute_local_paths(text: &str) -> String {
             let candidate = &text[i..trimmed_end];
             let qualifies = if unix_abs_start {
                 // Require at least two path segments (`/dir/file` or `//dir/file`) so isolated
-                // `/` or `//` tokens remain untouched while `//Users/...` and `//?/C:/...` redact.
+                // `/` or `//` tokens remain untouched while `//Users/...` redacts cleanly.
                 let stripped = candidate.trim_start_matches('/');
                 candidate.len() >= 3 && stripped.contains('/')
             } else {
@@ -1198,7 +1346,7 @@ fn redact_error_message_for_privacy(msg: &str, ctx: &ToolContext, extra_paths: &
         .into_iter()
         .flatten()
         {
-            if !cand.is_absolute() {
+            if !cand.is_absolute() && !looks_like_abs_path_prefix(&cand.to_string_lossy()) {
                 continue;
             }
             let s = cand.display().to_string();
@@ -1599,7 +1747,7 @@ impl ToolEngine {
         Arc::clone(&self.nmr_pipeline_2d)
     }
 
-    /// Returns the canonical JSON-Schema registry of all 23 BondSmith chemistry & NMR tools.
+    /// Returns the canonical JSON-Schema registry of all 28 BondSmith chemistry & NMR tools.
     #[must_use]
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         vec![
@@ -2660,6 +2808,502 @@ impl ToolEngine {
                 }),
                 annotations: ToolAnnotations::mutating_local(false, true),
             },
+            ToolSpec {
+                name: "generate_dft_giao_deck".to_owned(),
+                description: "Generate local ORCA 5/6, Gaussian 16, or xTB/CREST DFT-GIAO NMR input deck(s) from a SMILES string (via ETKDGv3/MMFF94s 3D conformers) or explicit 3D XYZ atoms, returning deck text, 1-based atom mapping, run commands, and optional workspace-confined file write.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["engine"],
+                    "properties": {
+                        "engine": {
+                            "type": "string",
+                            "enum": ["orca", "orca5", "orca6", "gaussian", "gaussian16", "xtb_crest"],
+                            "description": "Target quantum-chemistry program family"
+                        },
+                        "smiles": { "type": "string", "description": "SMILES used to generate ETKDGv3/MMFF94s 3D conformer geometry when explicit atoms are omitted" },
+                        "atoms": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 512,
+                            "description": "Explicit 3D Cartesian atoms in Angstrom (alternative to smiles)",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["element", "x", "y", "z"],
+                                "properties": {
+                                    "element": { "type": "string" },
+                                    "x": { "type": "number" },
+                                    "y": { "type": "number" },
+                                    "z": { "type": "number" },
+                                    "scene_atom_id": { "type": "string" }
+                                }
+                            }
+                        },
+                        "conformers": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 64,
+                            "description": "Optional multi-conformer 3D coordinate frames matching atoms order",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["coordinates_angstrom"],
+                                "properties": {
+                                    "label": { "type": "string" },
+                                    "coordinates_angstrom": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 512,
+                                        "items": {
+                                            "type": "array",
+                                            "minItems": 3,
+                                            "maxItems": 3,
+                                            "items": { "type": "number" }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "max_conformers": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Maximum ETKDGv3 conformers to embed from smiles (default 1)" },
+                        "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Deterministic ETKDGv3 RNG seed (default 42)" },
+                        "title": { "type": "string", "description": "Job title and suggested file name stem (default \"bondsmith_nmr\")" },
+                        "preset": {
+                            "type": "string",
+                            "enum": [
+                                "mpw1pw91_6311g2dp_chcl3",
+                                "mpw1pw91_6311g2dp_dmso",
+                                "mpw1pw91_6311g2dp_gas",
+                                "wb97xd_def2tzvp_chcl3",
+                                "wb97xd_def2tzvp_dmso",
+                                "b3lyp_6311g2dp_chcl3",
+                                "pbe0_pcsseg2_chcl3",
+                                "custom"
+                            ],
+                            "description": "CHESHIRE DFT functional/basis/solvent preset (default \"mpw1pw91_6311g2dp_chcl3\")"
+                        },
+                        "custom_level": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["functional", "basis"],
+                            "description": "Required when preset is \"custom\"",
+                            "properties": {
+                                "functional": { "type": "string" },
+                                "basis": { "type": "string" },
+                                "solvent": { "type": "string" },
+                                "solvent_model": { "type": "string", "enum": ["smd", "pcm"] }
+                            }
+                        },
+                        "charge": { "type": "integer", "minimum": -16, "maximum": 16, "description": "Total molecular formal charge (inferred from smiles when omitted, otherwise 0)" },
+                        "multiplicity": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Spin multiplicity 2S+1 (default 1)" },
+                        "nprocs": { "type": "integer", "minimum": 1, "maximum": 256, "description": "CPU cores requested in the deck (default 4)" },
+                        "maxcore_mb": { "type": "integer", "minimum": 128, "maximum": 1048576, "description": "Memory per core in MB (default 2000)" },
+                        "compute_j_couplings": { "type": "boolean", "description": "Request DFT spin-spin J couplings alongside GIAO shieldings (default false)" },
+                        "nuclei": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 7,
+                            "items": { "type": "string", "enum": ["1H", "13C", "15N", "19F", "31P", "11B", "29Si"] },
+                            "description": "Nuclei of interest (default [\"1H\", \"13C\"])"
+                        },
+                        "extra_keywords": {
+                            "type": "array",
+                            "maxItems": 16,
+                            "items": { "type": "string" },
+                            "description": "Additional single-token engine keywords"
+                        },
+                        "output_path": { "type": "string", "description": "Optional workspace-confined file path to write the generated single-conformer deck" },
+                        "overwrite": { "type": "boolean", "description": "Allow overwriting an existing file at output_path (default false)" }
+                    }
+                }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "engine": { "type": "string" },
+                        "preset": { "type": "string" },
+                        "title": { "type": "string" },
+                        "conformer_count": { "type": "integer" },
+                        "conformer_method": { "type": ["string", "null"] },
+                        "file_name": { "type": "string" },
+                        "deck": { "type": "string" },
+                        "atom_map": { "type": "array", "items": { "type": "object" } },
+                        "commands": { "type": "array", "items": { "type": "object" } },
+                        "warnings": { "type": "array", "items": { "type": "string" } },
+                        "decks": { "type": "array", "items": { "type": "object" } },
+                        "written_path": { "type": ["string", "null"] },
+                        "raw_sha256": { "type": ["string", "null"] }
+                    }
+                }),
+                annotations: ToolAnnotations::mutating_local(true, false),
+            },
+            ToolSpec {
+                name: "analyze_dft_giao_nmr".to_owned(),
+                description: "Parse ORCA 5/6, Gaussian 16, or xTB/CREST NMR output text or workspace-confined files, compute CHESHIRE Boltzmann-averaged chemical shifts at temp_k (default 298.15 K), and optionally compute DP4+ (uDP4+/sDP4+/DP4+) probabilities across candidate diastereomers.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "engine": {
+                            "type": "string",
+                            "enum": ["auto", "orca", "gaussian", "xtb_crest"],
+                            "description": "QM output format parser (default \"auto\")"
+                        },
+                        "output_texts": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 64,
+                            "items": { "type": "string" },
+                            "description": "Raw ORCA, Gaussian, or xTB/CREST output text strings (one per conformer or multi-frame xTB XYZ)"
+                        },
+                        "output_paths": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 64,
+                            "items": { "type": "string" },
+                            "description": "Workspace-confined file paths to finished ORCA, Gaussian, or xTB/CREST outputs"
+                        },
+                        "preset": {
+                            "type": "string",
+                            "enum": [
+                                "mpw1pw91_6311g2dp_chcl3",
+                                "mpw1pw91_6311g2dp_dmso",
+                                "mpw1pw91_6311g2dp_gas",
+                                "wb97xd_def2tzvp_chcl3",
+                                "wb97xd_def2tzvp_dmso",
+                                "b3lyp_6311g2dp_chcl3",
+                                "pbe0_pcsseg2_chcl3",
+                                "custom"
+                            ],
+                            "description": "CHESHIRE linear scaling preset matching the DFT calculation level (default \"mpw1pw91_6311g2dp_chcl3\")"
+                        },
+                        "temp_k": { "type": "number", "minimum": 50.0, "maximum": 1000.0, "description": "Boltzmann averaging temperature in Kelvin (default 298.15)" },
+                        "max_rel_energy_kcal_mol": { "type": "number", "minimum": 0.0, "description": "Optional relative energy cutoff in kcal/mol for pruning high-energy conformers" },
+                        "energy_source": { "type": "string", "enum": ["auto", "gibbs", "electronic"], "description": "Conformer energy type used for Boltzmann weights (default \"auto\")" },
+                        "symmetry_groups": {
+                            "type": "array",
+                            "maxItems": 256,
+                            "description": "Groups of 1-based atom indices sharing equivalent chemical shifts",
+                            "items": {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": 64,
+                                "items": { "type": "integer", "minimum": 1 }
+                            }
+                        },
+                        "nuclei": {
+                            "type": "array",
+                            "maxItems": 7,
+                            "items": { "type": "string", "enum": ["1H", "13C", "15N", "19F", "31P", "11B", "29Si"] },
+                            "description": "Nuclei to include in the Boltzmann shift report (empty = all available)"
+                        },
+                        "scaling_overrides": {
+                            "type": "array",
+                            "maxItems": 7,
+                            "description": "Optional user-supplied linear scaling overrides (delta = (intercept - sigma) / (-slope))",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["nucleus", "slope", "intercept"],
+                                "properties": {
+                                    "nucleus": { "type": "string", "enum": ["1H", "13C", "15N", "19F", "31P", "11B", "29Si"] },
+                                    "slope": { "type": "number" },
+                                    "intercept": { "type": "number" },
+                                    "reference_compound": { "type": "string" }
+                                }
+                            }
+                        },
+                        "experimental_shifts": {
+                            "type": "array",
+                            "maxItems": 512,
+                            "description": "Optional experimental shift assignments for MAE/RMSD/linear-corrected error stats",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["atom_index", "shift_ppm"],
+                                "properties": {
+                                    "atom_index": { "type": "integer", "minimum": 1 },
+                                    "shift_ppm": { "type": "number" }
+                                }
+                            }
+                        },
+                        "dp4_candidates": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 64,
+                            "description": "Optional candidate diastereomers to rank with DP4+ (Grimblat-Zanardi-Sarotti 2015)",
+                            "items": dp4_candidate_item_schema()
+                        },
+                        "dp4_level": {
+                            "type": "string",
+                            "enum": [
+                                "b3lyp631_gas",
+                                "b3lyp6311_gas",
+                                "b3lyp631_pcm",
+                                "b3lyp6311_pcm",
+                                "mpw1pw91631_gas",
+                                "mpw1pw916311_gas",
+                                "mpw1pw91631_pcm",
+                                "mpw1pw916311_pcm"
+                            ],
+                            "description": "Built-in DP4+ parameter level (default \"mpw1pw91631_pcm\")"
+                        },
+                        "shielding_level": {
+                            "type": "string",
+                            "enum": [
+                                "b3lyp631_gas",
+                                "b3lyp6311_gas",
+                                "b3lyp631_pcm",
+                                "b3lyp6311_pcm",
+                                "mpw1pw91631_gas",
+                                "mpw1pw916311_gas",
+                                "mpw1pw91631_pcm",
+                                "mpw1pw916311_pcm"
+                            ],
+                            "description": "Optional level at which the `dp4_candidates` shieldings were actually computed. Omit it if unknown: DP4+ then warns that the level was not stated, and it also warns if this differs from `dp4_level`. When shieldings are parsed from `output_texts` or `output_paths`, a `preset` other than \"custom\" takes precedence"
+                        },
+                        "dp4_tms": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["h_ppm", "c_ppm"],
+                            "description": "Optional custom TMS isotropic shieldings (ppm) for DP4+",
+                            "properties": {
+                                "h_ppm": { "type": "number" },
+                                "c_ppm": { "type": "number" }
+                            }
+                        }
+                    }
+                }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "parsed_conformer_count": { "type": "integer" },
+                        "boltzmann_report": { "type": ["object", "null"] },
+                        "xtb_populations": { "type": ["array", "null"], "items": { "type": "object" } },
+                        "dp4_report": { "type": ["object", "null"] },
+                        "warnings": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
+            },
+            ToolSpec {
+                name: "predict_nmr_3d_forward".to_owned(),
+                description: "Generate ETKDGv3/MMFF94s 3D conformers for a SMILES structure and run geometry-aware 3D forward NMR shift and vicinal Karplus 3J coupling prediction across 1H, 13C, 19F, 31P, and 15N with ring-current, McConnell anisotropy, and gamma-gauche decomposition.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["smiles"],
+                    "properties": {
+                        "smiles": { "type": "string", "description": "Input SMILES string" },
+                        "max_conformers": { "type": "integer", "minimum": 1, "maximum": 128, "description": "Maximum 3D conformers in the Boltzmann ensemble (default 16)" },
+                        "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Deterministic ETKDGv3 seed (default 42)" },
+                        "solvent": { "type": "string", "description": "NMR solvent for exchangeable-proton baselines (default \"CDCl3\")" },
+                        "temp_k": { "type": "number", "minimum": 50.0, "maximum": 1000.0, "description": "Boltzmann temperature in Kelvin (default 298.15)" },
+                        "nuclei": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 5,
+                            "items": { "type": "string", "enum": ["1H", "13C", "19F", "31P", "15N"] },
+                            "description": "Nuclei to predict (default all five: 1H, 13C, 19F, 31P, 15N)"
+                        },
+                        "include_couplings": { "type": "boolean", "description": "Predict generalized Karplus 3J(H,H) and 3J(C,H) couplings (default true)" },
+                        "include_per_conformer": { "type": "boolean", "description": "Include per-conformer shift/coupling decomposition vectors (default false)" }
+                    }
+                }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "smiles": { "type": "string" },
+                        "conformer_method": { "type": "string" },
+                        "conformer_count": { "type": "integer" },
+                        "solvent": { "type": "string" },
+                        "temperature_k": { "type": "number" },
+                        "conformer_weights": { "type": "array", "items": { "type": "number" } },
+                        "shifts": { "type": "array", "items": { "type": "object" } },
+                        "couplings": { "type": "array", "items": { "type": "object" } },
+                        "aromatic_rings": { "type": "array", "items": { "type": "object" } },
+                        "warnings": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
+            },
+            ToolSpec {
+                name: "build_or_screen_adductome".to_owned(),
+                description: "Build exact covalent biological, xenobiotic, or microplastic adducts (Hill formula, exact delta mass, multi-charge ESI m/z, M+8 isotope envelope, and MS/MS diagnostic neutral-loss/product-ion rules) or batch-screen a workspace-confined .mzML LC-HRMS/MS run against a curated panel or custom adduct list.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["mode"],
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["build", "screen", "list_presets"],
+                            "description": "Operation mode: \"build\" constructs adduct spec(s)/panel, \"screen\" searches an .mzML run, \"list_presets\" lists built-in nucleophiles and electrophiles"
+                        },
+                        "nucleophile": { "type": "string", "description": "Built-in biological nucleophile site slug or alias (e.g. \"dG_N2\", \"dG_N7\", \"Glutathione\", \"CysSh\", \"LysNh2\")" },
+                        "custom_nucleophile": adduct_custom_nucleophile_schema(),
+                        "electrophile": { "type": "string", "description": "Built-in reactive electrophile slug or alias (e.g. \"acrolein\", \"4-hne\", \"styrene-oxide\", \"badge\", \"bpde\")" },
+                        "custom_electrophile": adduct_custom_electrophile_schema(),
+                        "mechanism": adduct_mechanism_schema(),
+                        "stoichiometry": { "type": "integer", "minimum": 1, "maximum": 6, "description": "Electrophile equivalents added (1..=6, default 1)" },
+                        "max_isotope_offset": { "type": "integer", "minimum": 0, "maximum": 8, "description": "Maximum nominal isotopologue offset simulated (0..=8, default 8)" },
+                        "charge_states": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 9,
+                            "items": {
+                                "type": "string",
+                                "enum": ["neutral", "[M+H]+", "[M+2H]2+", "[M+3H]3+", "[M+4H]4+", "[M+5H]5+", "[M+6H]6+", "[M+Na]+", "[M-H]-"]
+                            },
+                            "description": "ESI charge states to compute or screen"
+                        },
+                        "panel": {
+                            "type": "string",
+                            "enum": [
+                                "dna_adductome",
+                                "microplastic_polymer_additives",
+                                "oxidative_lipid_stress",
+                                "protein_cysteine_probes"
+                            ],
+                            "description": "Curated multi-adduct screening panel"
+                        },
+                        "adducts": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 256,
+                            "description": "Custom list of adduct builder entries to construct or screen against .mzML",
+                            "items": adduct_item_schema()
+                        },
+                        "mzml_path": { "type": "string", "description": "Workspace-confined .mzML LC-HRMS/MS run file path (required when mode is \"screen\")" },
+                        "ms1_ppm_tol": { "type": "number", "minimum": 0.1, "maximum": 1000.0, "description": "MS1 exact-mass matching tolerance in ppm (default 5.0)" },
+                        "ms2_ppm_tol": { "type": "number", "minimum": 0.1, "maximum": 1000.0, "description": "MS2 diagnostic fragment/neutral-loss tolerance in ppm (default 10.0)" },
+                        "precursor_isolation_da": { "type": "number", "minimum": 0.05, "maximum": 50.0, "description": "Precursor isolation half-window in Da (default 1.0)" },
+                        "rt_window_min": { "type": "number", "minimum": 0.01, "maximum": 60.0, "description": "Chromatographic RT half-window in minutes for MS2 lookup (default 0.5)" },
+                        "min_ms1_intensity": { "type": "number", "minimum": 0.0, "description": "Minimum MS1 apex intensity (default 100.0)" },
+                        "min_ms2_intensity": { "type": "number", "minimum": 0.0, "description": "Minimum MS2 fragment intensity (default 0.0)" },
+                        "min_isotope_cosine": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Minimum HRMS isotope cosine for Tier 1/2 confirmation (default 0.90)" },
+                        "polarity": { "type": "string", "enum": ["auto", "positive", "negative"], "description": "Scan polarity filter (default \"auto\")" }
+                    }
+                }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string" },
+                        "adduct": { "type": ["object", "null"] },
+                        "adducts": { "type": ["array", "null"], "items": { "type": "object" } },
+                        "screen_report": { "type": ["object", "null"] },
+                        "source_path": { "type": ["string", "null"] },
+                        "nucleophiles": { "type": ["array", "null"], "items": { "type": "object" } },
+                        "electrophiles": { "type": ["array", "null"], "items": { "type": "object" } },
+                        "panels": { "type": ["array", "null"], "items": { "type": "string" } }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
+            },
+            ToolSpec {
+                name: "verify_structure_25_gates".to_owned(),
+                description: "Run all 25 deterministic RDKit chemistry and spectroscopy verification gates (G01-G25) plus the multimodal CASE referee and optional 3D conformer forward NMR Karplus scorer on 1 to 64 candidate structures, returning ranked gate reports, structured CriticDefects, RepairDirectives, and a Markdown evidence trail.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["candidates"],
+                    "properties": {
+                        "candidates": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 64,
+                            "description": "Candidate structures to audit across all 25 deterministic gates",
+                            "items": verify_25_candidate_item_schema()
+                        },
+                        "target_formula": { "type": "string", "description": "Target molecular formula (supports charges and isotopes, e.g. \"C9H8O4\", \"C2H3O2-\", \"C8[13C]H8O4\")" },
+                        "target_exact_mass_da": { "type": "number", "description": "Target neutral (or ionic) monoisotopic exact mass in Da" },
+                        "observed_hrms_mh": { "type": "number", "description": "Observed HRMS [M+H]+ m/z in Da" },
+                        "hrms_ppm_tol": { "type": "number", "minimum": 0.01, "maximum": 1000.0, "description": "HRMS mass tolerance in ppm (default 5.0)" },
+                        "solvent": { "type": "string", "description": "Deuterated NMR solvent for solvent peak exclusion (e.g. \"CDCl3\", \"DMSO-d6\")" },
+                        "observed_1h_ppm": { "type": "array", "maxItems": 512, "items": { "type": "number" } },
+                        "observed_13c_ppm": { "type": "array", "maxItems": 512, "items": { "type": "number" } },
+                        "observed_hsqc": {
+                            "type": "array",
+                            "maxItems": 512,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["h_ppm", "c_ppm"],
+                                "properties": {
+                                    "h_ppm": { "type": "number" },
+                                    "c_ppm": { "type": "number" },
+                                    "is_ch2": { "type": "boolean" }
+                                }
+                            }
+                        },
+                        "observed_hmbc": {
+                            "type": "array",
+                            "maxItems": 512,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["h_ppm", "c_ppm"],
+                                "properties": {
+                                    "h_ppm": { "type": "number" },
+                                    "c_ppm": { "type": "number" }
+                                }
+                            }
+                        },
+                        "observed_noesy": {
+                            "type": "array",
+                            "maxItems": 512,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["h1_ppm", "h2_ppm"],
+                                "properties": {
+                                    "h1_ppm": { "type": "number" },
+                                    "h2_ppm": { "type": "number" },
+                                    "intensity": { "type": "string", "enum": ["strong", "medium", "weak"] }
+                                }
+                            }
+                        },
+                        "observed_carbon_multiplicities": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "Explicit DEPT-135 / HSQC carbon-type signal counts for gate G20",
+                            "properties": {
+                                "ch": { "type": "integer", "minimum": 0 },
+                                "ch2": { "type": "integer", "minimum": 0 },
+                                "ch3": { "type": "integer", "minimum": 0 },
+                                "cq": { "type": "integer", "minimum": 0 },
+                                "ch_or_ch3": { "type": "integer", "minimum": 0 }
+                            }
+                        },
+                        "observed_1h_integral_total": { "type": "number", "minimum": 0.0, "description": "Total non-exchangeable 1H integral in protons for gate G19" },
+                        "h1_integral_tolerance": { "type": "number", "minimum": 0.0, "description": "Allowed 1H integral tolerance in protons for gate G19 (default 1.0)" },
+                        "observed_3j_hz": { "type": "array", "maxItems": 256, "items": { "type": "number" }, "description": "Observed vicinal 3J(H,H) couplings in Hz for 3D Karplus scoring" },
+                        "use_forward_nmr_3d": { "type": "boolean", "description": "Enable ETKDGv3 3D conformer forward NMR ring-current and Karplus scoring (default false)" },
+                        "sidecar_url": { "type": "string", "description": "Optional loopback-only 3D ML sidecar URL (validated strictly against SSRF)" },
+                        "expected_net_charge": { "type": "integer", "minimum": -16, "maximum": 16, "description": "Expected net formal charge for gate G03/G09 (default 0)" },
+                        "allow_radicals": { "type": "boolean", "description": "Permit unpaired radical electrons in gate G04 (default false)" },
+                        "allow_multi_component": { "type": "boolean", "description": "Permit disconnected salt/solvate fragments in gate G10 (default false)" },
+                        "require_defined_stereo": { "type": "boolean", "description": "Require all stereogenic centers and double bonds to be explicitly defined in gate G16 (default false)" },
+                        "target_score": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Composite spectral score threshold for convergence (default 0.85)" },
+                        "min_confidence_margin": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Minimum score margin over runner-up (default 0.0)" },
+                        "max_rounds": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Maximum closed-loop rounds (default 1 for single-turn deterministic MCP audit)" }
+                    }
+                }),
+                output_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "top_candidate_id": { "type": ["string", "null"] },
+                        "zero_failure_count": { "type": "integer" },
+                        "stop_reason": { "type": ["string", "null"] },
+                        "ranked_candidates": { "type": "array", "items": { "type": "object" } },
+                        "defects": { "type": "array", "items": { "type": "object" } },
+                        "directives": { "type": "array", "items": { "type": "object" } },
+                        "rounds": { "type": "array", "items": { "type": "object" } },
+                        "evidence_trail": { "type": "object" },
+                        "markdown_summary": { "type": "string" }
+                    }
+                }),
+                annotations: ToolAnnotations::read_only_local(),
+            },
         ]
     }
 
@@ -2703,6 +3347,11 @@ impl ToolEngine {
             "compute_qnmr_purity" => exec_compute_qnmr_purity(args),
             "compile_supporting_info" => exec_compile_supporting_info(args, ctx),
             "build_biopolymer_helm" => exec_build_biopolymer_helm(args, ctx),
+            "generate_dft_giao_deck" => exec_generate_dft_giao_deck(args, ctx),
+            "analyze_dft_giao_nmr" => exec_analyze_dft_giao_nmr(args, ctx),
+            "predict_nmr_3d_forward" => exec_predict_nmr_3d_forward(args),
+            "build_or_screen_adductome" => exec_build_or_screen_adductome(args, ctx),
+            "verify_structure_25_gates" => exec_verify_structure_25_gates(args),
             other => Err(AiError::UnknownTool(other.to_owned())),
         };
         res.map_err(|e| redact_ai_error_for_privacy(e, ctx, &[]))
@@ -4933,6 +5582,20 @@ fn ensure_path_within_dir(tool: &str, target: &Path, allowed_dir: &Path) -> Resu
             ),
         });
     }
+    if resolved == canon_allowed
+        || !resolved
+            .parent()
+            .is_some_and(|p| p.starts_with(&canon_allowed))
+    {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!(
+                "export path `{}` must be a file inside allowed directory `{}`",
+                target.display(),
+                allowed_dir.display()
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -5039,21 +5702,27 @@ fn write_export_file_safely(
     let canon_parent = std::fs::canonicalize(&parent_dir)?;
     let canon_target = canon_parent.join(file_name);
 
-    if let Ok(meta) = std::fs::symlink_metadata(&canon_target)
-        && meta.file_type().is_symlink()
-    {
-        return Err(AiError::InvalidArgs {
-            tool: tool.to_owned(),
-            message: format!("refusing to export through symlink `{display_out}`"),
-        });
-    }
-    if !overwrite && std::fs::symlink_metadata(&canon_target).is_ok() {
-        return Err(AiError::InvalidArgs {
-            tool: tool.to_owned(),
-            message: format!(
-                "refusing to overwrite existing file `{display_out}` without explicit `overwrite: true`"
-            ),
-        });
+    if let Ok(meta) = std::fs::symlink_metadata(&canon_target) {
+        if meta.file_type().is_symlink() {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("refusing to export through symlink `{display_out}`"),
+            });
+        }
+        if meta.file_type().is_dir() {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("refusing to export onto existing directory `{display_out}`"),
+            });
+        }
+        if !overwrite {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!(
+                    "refusing to overwrite existing file `{display_out}` without explicit `overwrite: true`"
+                ),
+            });
+        }
     }
 
     // Write to a fresh sibling temp file with `create_new(true)` and flush to disk before
@@ -9302,6 +9971,2393 @@ fn exec_build_biopolymer_helm(
             "inserted_to_canvas": insert_to_canvas,
         }),
         mutated_scene,
+        summary,
+    })
+}
+
+
+// ============================================================================
+// v1.1 Deterministic Offline Chemistry, Quantum NMR, 3D NMR, Adductomics &
+// 25-Gate CASE Verification Engines (Tools 24-28)
+// ============================================================================
+
+fn dp4_candidate_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label", "observations"],
+        "properties": {
+            "label": { "type": "string" },
+            "observations": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1024,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["nucleus", "hybridization", "experimental_ppm"],
+                    "properties": {
+                        "nucleus": { "type": "string", "enum": ["1H", "13C"] },
+                        "hybridization": { "type": "string", "enum": ["sp2", "sp3"] },
+                        "experimental_ppm": { "type": "number" },
+                        "shielding_ppm": { "type": "number" },
+                        "unscaled_shift_ppm": { "type": "number" }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn verify_25_candidate_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["smiles"],
+        "properties": {
+            "id": { "type": "string" },
+            "label": { "type": "string" },
+            "smiles": { "type": "string" },
+            "noe_distances_3d": {
+                "type": "array",
+                "maxItems": 256,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["atom_a", "atom_b", "distance_angstrom"],
+                    "properties": {
+                        "atom_a": { "type": "integer", "minimum": 1 },
+                        "atom_b": { "type": "integer", "minimum": 1 },
+                        "distance_angstrom": { "type": "number", "minimum": 0.1 }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn adduct_mechanism_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "description": "Covalent reaction mechanism specification",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": [
+                    "michael_addition",
+                    "epoxide_ring_opening",
+                    "schiff_base_imine",
+                    "acylation_esterification",
+                    "sn2_alkylation",
+                    "crosslink"
+                ]
+            },
+            "leaving_group": { "type": "string", "description": "Leaving-group formula lost per addition (for acylation_esterification or sn2_alkylation, e.g. \"H2O\", \"HCl\", \"HI\")" },
+            "bridging_loss": { "type": "string", "description": "Bridging formula lost (for crosslink, e.g. \"H2O\", \"H2Cl2\")" }
+        }
+    })
+}
+
+fn adduct_custom_nucleophile_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "formula"],
+        "description": "Custom biological or synthetic nucleophile target",
+        "properties": {
+            "name": { "type": "string" },
+            "formula": { "type": "string" },
+            "smiles": { "type": "string" },
+            "class": {
+                "type": "string",
+                "enum": [
+                    "protein_peptide",
+                    "dna_nucleoside",
+                    "dna_depurinated_base",
+                    "rna_nucleoside",
+                    "custom"
+                ]
+            },
+            "diagnostic_neutral_losses_da": { "type": "array", "maxItems": 32, "items": { "type": "number" } },
+            "diagnostic_product_ions_mz": { "type": "array", "maxItems": 32, "items": { "type": "number" } }
+        }
+    })
+}
+
+fn adduct_custom_electrophile_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "formula"],
+        "description": "Custom reactive electrophile or xenobiotic reactant",
+        "properties": {
+            "name": { "type": "string" },
+            "formula": { "type": "string" },
+            "smiles": { "type": "string" },
+            "category": {
+                "type": "string",
+                "enum": [
+                    "oxidative_lipid_peroxidation",
+                    "microplastic_polymer_additive",
+                    "environmental_clinical_probe",
+                    "custom"
+                ]
+            },
+            "default_mechanism": adduct_mechanism_schema()
+        }
+    })
+}
+
+fn adduct_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "nucleophile": { "type": "string" },
+            "custom_nucleophile": adduct_custom_nucleophile_schema(),
+            "electrophile": { "type": "string" },
+            "custom_electrophile": adduct_custom_electrophile_schema(),
+            "mechanism": adduct_mechanism_schema(),
+            "stoichiometry": { "type": "integer", "minimum": 1, "maximum": 6 },
+            "max_isotope_offset": { "type": "integer", "minimum": 0, "maximum": 8 },
+            "charge_states": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 9,
+                "items": {
+                    "type": "string",
+                    "enum": ["neutral", "[M+H]+", "[M+2H]2+", "[M+3H]3+", "[M+4H]4+", "[M+5H]5+", "[M+6H]6+", "[M+Na]+", "[M-H]-"]
+                }
+            }
+        }
+    })
+}
+
+fn parse_dft_preset_str(raw: &str, tool: &str) -> Result<DftFunctionalPreset, AiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mpw1pw91_6311g2dp_chcl3" => Ok(DftFunctionalPreset::Mpw1pw91_6311g2dp_Chcl3),
+        "mpw1pw91_6311g2dp_dmso" => Ok(DftFunctionalPreset::Mpw1pw91_6311g2dp_Dmso),
+        "mpw1pw91_6311g2dp_gas" => Ok(DftFunctionalPreset::Mpw1pw91_6311g2dp_Gas),
+        "wb97xd_def2tzvp_chcl3" => Ok(DftFunctionalPreset::Wb97xd_Def2Tzvp_Chcl3),
+        "wb97xd_def2tzvp_dmso" => Ok(DftFunctionalPreset::Wb97xd_Def2Tzvp_Dmso),
+        "b3lyp_6311g2dp_chcl3" => Ok(DftFunctionalPreset::B3lyp_6311g2dp_Chcl3),
+        "pbe0_pcsseg2_chcl3" => Ok(DftFunctionalPreset::Pbe0_Pcsseg2_Chcl3),
+        "custom" => Ok(DftFunctionalPreset::Custom),
+        other => Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("unsupported DFT preset `{other}`"),
+        }),
+    }
+}
+
+fn parse_qm_nuclei_list(
+    args: &Value,
+    key: &str,
+    tool: &str,
+    default: Vec<QmNucleus>,
+) -> Result<Vec<QmNucleus>, AiError> {
+    let Some(arr) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(default);
+    };
+    let Some(items) = arr.as_array() else {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("`{key}` must be an array of nucleus labels"),
+        });
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("`{key}[{idx}]` must be a string"),
+        })?;
+        let nuc = QmNucleus::parse(s).ok_or_else(|| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("unsupported nucleus `{s}` at `{key}[{idx}]`"),
+        })?;
+        if !out.contains(&nuc) {
+            out.push(nuc);
+        }
+    }
+    Ok(out)
+}
+
+fn exec_generate_dft_giao_deck(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let tool = "generate_dft_giao_deck";
+    let engine_raw = args
+        .get("engine")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "`engine` is required (orca, gaussian, or xtb_crest)".to_owned(),
+        })?
+        .to_ascii_lowercase();
+    let engine = match engine_raw.as_str() {
+        "orca" | "orca5" | "orca6" => QmEngine::Orca,
+        "gaussian" | "gaussian16" => QmEngine::Gaussian,
+        "xtb_crest" => QmEngine::XtbCrest,
+        other => {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!(
+                    "unsupported `engine` `{other}` (expected orca, orca5, orca6, gaussian, gaussian16, or xtb_crest)"
+                ),
+            });
+        }
+    };
+
+    let preset_raw = args
+        .get("preset")
+        .and_then(Value::as_str)
+        .unwrap_or("mpw1pw91_6311g2dp_chcl3");
+    let preset = parse_dft_preset_str(preset_raw, tool)?;
+
+    let custom_level = match args.get("custom_level").filter(|v| !v.is_null()) {
+        None => None,
+        Some(obj) => {
+            let functional = obj
+                .get("functional")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: "`custom_level.functional` is required".to_owned(),
+                })?
+                .to_owned();
+            let basis = obj
+                .get("basis")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: "`custom_level.basis` is required".to_owned(),
+                })?
+                .to_owned();
+            let solvent = obj
+                .get("solvent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let solvent_model = match obj
+                .get("solvent_model")
+                .and_then(Value::as_str)
+                .unwrap_or("smd")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "smd" => SolventModel::Smd,
+                "pcm" => SolventModel::Pcm,
+                other => {
+                    return Err(AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!("unsupported `custom_level.solvent_model` `{other}`"),
+                    });
+                }
+            };
+            Some(CustomDftLevel {
+                functional,
+                basis,
+                solvent,
+                solvent_model,
+            })
+        }
+    };
+
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("bondsmith_nmr")
+        .to_owned();
+
+    let explicit_charge = args
+        .get("charge")
+        .and_then(Value::as_i64)
+        .map(|v| v.clamp(-16, 16) as i32);
+    let multiplicity = args
+        .get("multiplicity")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 16) as u32;
+    let nprocs = args
+        .get("nprocs")
+        .and_then(Value::as_u64)
+        .unwrap_or(4)
+        .clamp(1, 256) as u32;
+    let maxcore_mb = args
+        .get("maxcore_mb")
+        .and_then(Value::as_u64)
+        .unwrap_or(2000)
+        .clamp(128, 1_048_576) as u32;
+    let compute_j_couplings = args
+        .get("compute_j_couplings")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let nuclei = parse_qm_nuclei_list(&args, "nuclei", tool, vec![QmNucleus::H1, QmNucleus::C13])?;
+    let extra_keywords: Vec<String> = args
+        .get("extra_keywords")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut conformer_method: Option<String> = None;
+    let mut inferred_charge = 0i32;
+
+    let (atoms, conformers): (Vec<QmAtom>, Vec<QmConformerGeometry>) =
+        if let Some(atom_arr) = args.get("atoms").and_then(Value::as_array) {
+            if atom_arr.is_empty() || atom_arr.len() > 512 {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: "`atoms` must contain between 1 and 512 atoms".to_owned(),
+                });
+            }
+            let mut qm_atoms = Vec::with_capacity(atom_arr.len());
+            let mut base_coords = Vec::with_capacity(atom_arr.len());
+            for (idx, item) in atom_arr.iter().enumerate() {
+                let element = item
+                    .get("element")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!("`atoms[{idx}].element` is required"),
+                    })?
+                    .to_owned();
+                let x = item
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!("`atoms[{idx}].x` must be finite"),
+                    })?;
+                let y = item
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!("`atoms[{idx}].y` must be finite"),
+                    })?;
+                let z = item
+                    .get("z")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!("`atoms[{idx}].z` must be finite"),
+                    })?;
+                let scene_atom_id = item
+                    .get("scene_atom_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                qm_atoms.push(QmAtom {
+                    element,
+                    scene_atom_id,
+                });
+                base_coords.push([x, y, z]);
+            }
+
+            let confs = if let Some(conf_arr) = args.get("conformers").and_then(Value::as_array) {
+                if conf_arr.is_empty() || conf_arr.len() > 64 {
+                    return Err(AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: "`conformers` count must be in 1..=64".to_owned(),
+                    });
+                }
+                let mut out_confs = Vec::with_capacity(conf_arr.len());
+                for (cidx, citem) in conf_arr.iter().enumerate() {
+                    let label = citem
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("conf_{}", cidx + 1));
+                    let coord_arr = citem
+                        .get("coordinates_angstrom")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!(
+                                "`conformers[{cidx}].coordinates_angstrom` must be an array"
+                            ),
+                        })?;
+                    if coord_arr.len() != atom_arr.len() {
+                        return Err(AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!(
+                                "`conformers[{cidx}].coordinates_angstrom` length ({}) must equal `atoms` length ({})",
+                                coord_arr.len(),
+                                atom_arr.len()
+                            ),
+                        });
+                    }
+                    let mut coords = Vec::with_capacity(coord_arr.len());
+                    for (aidx, triple) in coord_arr.iter().enumerate() {
+                        let t = triple.as_array().ok_or_else(|| AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!(
+                                "`conformers[{cidx}].coordinates_angstrom[{aidx}]` must be [x, y, z]"
+                            ),
+                        })?;
+                        if t.len() != 3 {
+                            return Err(AiError::InvalidArgs {
+                                tool: tool.to_owned(),
+                                message: format!(
+                                    "`conformers[{cidx}].coordinates_angstrom[{aidx}]` must have 3 coordinates"
+                                ),
+                            });
+                        }
+                        let mut xyz = [0.0_f64; 3];
+                        for axis in 0..3 {
+                            xyz[axis] = t[axis]
+                                .as_f64()
+                                .filter(|v| v.is_finite())
+                                .ok_or_else(|| AiError::InvalidArgs {
+                                    tool: tool.to_owned(),
+                                    message: format!(
+                                        "`conformers[{cidx}].coordinates_angstrom[{aidx}][{axis}]` must be finite"
+                                    ),
+                                })?;
+                        }
+                        coords.push(xyz);
+                    }
+                    out_confs.push(QmConformerGeometry {
+                        label,
+                        coordinates_angstrom: coords,
+                    });
+                }
+                out_confs
+            } else {
+                vec![QmConformerGeometry {
+                    label: "conf_1".to_owned(),
+                    coordinates_angstrom: base_coords,
+                }]
+            };
+            (qm_atoms, confs)
+        } else if let Some(smiles) = args
+            .get("smiles")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if smiles.len() > crate::rdkit_gates::MAX_SMILES_BYTES {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "`smiles` length ({} bytes) exceeds maximum allowed ({} bytes)",
+                        smiles.len(),
+                        crate::rdkit_gates::MAX_SMILES_BYTES
+                    ),
+                });
+            }
+            let max_confs = args
+                .get("max_conformers")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 64) as usize;
+            let seed = args
+                .get("seed")
+                .and_then(Value::as_u64)
+                .unwrap_or(42)
+                .min(u64::from(u32::MAX)) as u32;
+            if let Ok(rd) = chem_rdkit_bridge::bridge()
+                && let Ok(mol2d) = rd.from_smiles(smiles)
+            {
+                inferred_charge = mol2d.net_charge;
+            }
+            let ensemble = generate_conformer_ensemble(smiles, max_confs, seed)
+                .map_err(|e| AiError::Chemistry(format!("ETKDGv3 conformer generation failed: {e}")))?;
+            conformer_method = Some(ensemble.method.clone());
+            let first = ensemble
+                .conformers
+                .first()
+                .ok_or_else(|| AiError::Chemistry("conformer ensemble was empty".to_owned()))?;
+            let qm_atoms: Vec<QmAtom> = first
+                .atoms
+                .iter()
+                .map(|a| QmAtom {
+                    element: a.symbol.clone(),
+                    scene_atom_id: Some(format!("a_{}", a.index + 1)),
+                })
+                .collect();
+            let confs: Vec<QmConformerGeometry> = ensemble
+                .conformers
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| QmConformerGeometry {
+                    label: format!("conf_{}", idx + 1),
+                    coordinates_angstrom: c.atoms.iter().map(|a| [a.x, a.y, a.z]).collect(),
+                })
+                .collect();
+            (qm_atoms, confs)
+        } else {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "supply either `smiles` or explicit 3D `atoms`".to_owned(),
+            });
+        };
+
+    let req = DftDeckRequest {
+        title: title.clone(),
+        engine,
+        preset,
+        custom_level,
+        atoms,
+        conformers,
+        charge: explicit_charge.unwrap_or(inferred_charge),
+        multiplicity,
+        nprocs,
+        maxcore_mb,
+        compute_j_couplings,
+        nuclei,
+        extra_keywords,
+    };
+
+    let decks = generate_ensemble_dft_decks(&req)
+        .map_err(|e| AiError::Nmr(format!("DFT-GIAO deck generation failed: {e}")))?;
+
+    let mut written_path: Option<String> = None;
+    let mut raw_sha256: Option<String> = None;
+    if let Some(out_raw) = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if decks.len() > 1 {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "`output_path` supports writing a single conformer deck (`max_conformers: 1`); omit `output_path` to receive multi-conformer decks inline".to_owned(),
+            });
+        }
+        let overwrite = args
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let out_path = Path::new(out_raw);
+        let allowed_exts: &[&str] = match engine {
+            QmEngine::Orca => &["inp"],
+            QmEngine::Gaussian => &["gjf", "com"],
+            QmEngine::XtbCrest => &["xyz"],
+        };
+        let ext_ok = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                allowed_exts
+                    .iter()
+                    .any(|allowed| e.eq_ignore_ascii_case(allowed))
+            });
+        if !ext_ok {
+            let expected = allowed_exts
+                .iter()
+                .map(|e| format!(".{e}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!(
+                    "`output_path` for {:?} must end with one of: {expected}",
+                    engine
+                ),
+            });
+        }
+        let resolved_out = resolve_workspace_path(ctx, out_path, false)?;
+        validate_export_path_no_symlinks(tool, &resolved_out, out_raw)?;
+        if let Some(ref allowed_dir) = ctx.allowed_export_dir {
+            ensure_path_within_dir(tool, &resolved_out, allowed_dir)?;
+        }
+        let bytes = decks[0].deck.as_bytes();
+        let redacted_out = redact_path_for_privacy(&resolved_out, ctx);
+        write_export_file_safely(tool, &resolved_out, &redacted_out, bytes, overwrite)
+            .map_err(|e| redact_ai_error_for_privacy(e, ctx, &[&resolved_out]))?;
+        raw_sha256 = Some(sha256_hex(bytes));
+        written_path = Some(redacted_out);
+    }
+
+    let first_deck = &decks[0];
+    let summary = format!(
+        "Generated {} {:?} DFT-GIAO deck(s) ({}, {} atoms{})",
+        decks.len(),
+        engine,
+        preset.label(),
+        first_deck.atom_map.len(),
+        written_path
+            .as_deref()
+            .map(|p| format!(", written to {p}"))
+            .unwrap_or_default()
+    );
+
+    Ok(ToolExecutionOutput {
+        result: json!({
+            "engine": first_deck.engine,
+            "preset": first_deck.preset,
+            "title": title,
+            "conformer_count": decks.len(),
+            "conformer_method": conformer_method,
+            "file_name": first_deck.file_name,
+            "deck": first_deck.deck,
+            "atom_map": first_deck.atom_map,
+            "commands": first_deck.commands,
+            "warnings": first_deck.warnings,
+            "decks": decks,
+            "written_path": written_path,
+            "raw_sha256": raw_sha256,
+        }),
+        mutated_scene: None,
+        summary,
+    })
+}
+
+fn read_bounded_utf8_file(
+    path: &Path,
+    max_bytes: usize,
+    tool: &str,
+    ctx: &ToolContext,
+) -> Result<String, AiError> {
+    let display = redact_path_for_privacy(path, ctx);
+    let file = std::fs::File::open(path).map_err(|e| {
+        let inner = redact_error_message_for_privacy(&e.to_string(), ctx, &[path]);
+        AiError::Nmr(format!("failed to open `{display}`: {inner}"))
+    })?;
+    let mut buf = Vec::new();
+    let mut handle = file.take((max_bytes as u64).saturating_add(1));
+    handle.read_to_end(&mut buf).map_err(|e| {
+        let inner = redact_error_message_for_privacy(&e.to_string(), ctx, &[path]);
+        AiError::Nmr(format!("failed to read `{display}`: {inner}"))
+    })?;
+    if buf.len() > max_bytes {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!(
+                "file `{display}` exceeds maximum QM output size ({max_bytes} bytes)"
+            ),
+        });
+    }
+    String::from_utf8(buf).map_err(|_| AiError::InvalidArgs {
+        tool: tool.to_owned(),
+        message: format!("file `{display}` is not valid UTF-8 text"),
+    })
+}
+
+fn parse_qm_text_with_engine(
+    text: &str,
+    label: &str,
+    engine_hint: &str,
+) -> Result<Vec<ParsedQmConformer>, AiError> {
+    let parsed: Vec<ParsedQmConformer> = match engine_hint {
+        "orca" => {
+            let mut c = parse_orca_nmr_output(text)
+                .map_err(|e| AiError::Nmr(format!("ORCA NMR output parse failed ({label}): {e}")))?;
+            if c.label.is_empty() {
+                c.label = label.to_owned();
+            }
+            vec![c]
+        }
+        "gaussian" => {
+            let mut c = parse_gaussian_nmr_output(text).map_err(|e| {
+                AiError::Nmr(format!("Gaussian NMR output parse failed ({label}): {e}"))
+            })?;
+            if c.label.is_empty() {
+                c.label = label.to_owned();
+            }
+            vec![c]
+        }
+        "xtb_crest" => parse_xtb_ensemble_xyz(text)
+            .map_err(|e| AiError::Nmr(format!("xTB/CREST ensemble parse failed ({label}): {e}")))?,
+        _ => {
+            // Auto-detect ORCA -> Gaussian -> xTB/CREST XYZ ensemble.
+            if text.contains("CHEMICAL SHIELDING SUMMARY")
+                || text.contains("O   R   C   A")
+                || text.contains("ORCA TERMINATED NORMALLY")
+            {
+                let mut c = parse_orca_nmr_output(text).map_err(|e| {
+                    AiError::Nmr(format!("ORCA NMR output parse failed ({label}): {e}"))
+                })?;
+                if c.label.is_empty() {
+                    c.label = label.to_owned();
+                }
+                vec![c]
+            } else if text.contains("SCF GIAO Magnetic shielding tensor")
+                || text.contains("Entering Gaussian System")
+                || text.contains("Normal termination of Gaussian")
+            {
+                let mut c = parse_gaussian_nmr_output(text).map_err(|e| {
+                    AiError::Nmr(format!("Gaussian NMR output parse failed ({label}): {e}"))
+                })?;
+                if c.label.is_empty() {
+                    c.label = label.to_owned();
+                }
+                vec![c]
+            } else if let Ok(mut c) = parse_orca_nmr_output(text) {
+                if c.label.is_empty() {
+                    c.label = label.to_owned();
+                }
+                vec![c]
+            } else if let Ok(mut c) = parse_gaussian_nmr_output(text) {
+                if c.label.is_empty() {
+                    c.label = label.to_owned();
+                }
+                vec![c]
+            } else {
+                parse_xtb_ensemble_xyz(text).map_err(|e| {
+                    AiError::Nmr(format!(
+                        "could not parse `{label}` as ORCA, Gaussian, or xTB/CREST output: {e}"
+                    ))
+                })?
+            }
+        }
+    };
+    Ok(parsed)
+}
+
+fn parse_dp4_level_str(raw: &str, field: &str, tool: &str) -> Result<Dp4Level, AiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "b3lyp631_gas" => Ok(Dp4Level::B3lyp631Gas),
+        "b3lyp6311_gas" => Ok(Dp4Level::B3lyp6311Gas),
+        "b3lyp631_pcm" => Ok(Dp4Level::B3lyp631Pcm),
+        "b3lyp6311_pcm" => Ok(Dp4Level::B3lyp6311Pcm),
+        "mpw1pw91631_gas" => Ok(Dp4Level::Mpw1pw91631Gas),
+        "mpw1pw916311_gas" => Ok(Dp4Level::Mpw1pw916311Gas),
+        "mpw1pw91631_pcm" => Ok(Dp4Level::Mpw1pw91631Pcm),
+        "mpw1pw916311_pcm" => Ok(Dp4Level::Mpw1pw916311Pcm),
+        other => Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("unsupported `{field}` `{other}`"),
+        }),
+    }
+}
+
+fn exec_analyze_dft_giao_nmr(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let tool = "analyze_dft_giao_nmr";
+    let engine_hint = args
+        .get("engine")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+    let preset = parse_dft_preset_str(
+        args.get("preset")
+            .and_then(Value::as_str)
+            .unwrap_or("mpw1pw91_6311g2dp_chcl3"),
+        tool,
+    )?;
+    let temp_k = args
+        .get("temp_k")
+        .and_then(Value::as_f64)
+        .unwrap_or(DFT_DEFAULT_TEMP_K);
+    if !temp_k.is_finite() || !(50.0..=1000.0).contains(&temp_k) {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "`temp_k` must be finite and within 50.0..=1000.0 K".to_owned(),
+        });
+    }
+    let max_rel_energy_kcal_mol = match args
+        .get("max_rel_energy_kcal_mol")
+        .filter(|v| !v.is_null())
+    {
+        None => None,
+        Some(v) => {
+            let cut = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: "`max_rel_energy_kcal_mol` must be finite and >= 0".to_owned(),
+                })?;
+            Some(cut)
+        }
+    };
+    let energy_source = match args
+        .get("energy_source")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "auto" => EnergySource::Auto,
+        "gibbs" => EnergySource::Gibbs,
+        "electronic" => EnergySource::Electronic,
+        other => {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("unsupported `energy_source` `{other}`"),
+            });
+        }
+    };
+
+    let shielding_level = match args.get("shielding_level").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "`shielding_level` must be a string".to_owned(),
+            })?;
+            Some(parse_dp4_level_str(raw, "shielding_level", tool)?)
+        }
+    };
+
+    const MAX_QM_BATCH_INPUTS: usize = 64;
+    const MAX_QM_TOTAL_INPUT_BYTES: usize = 64 * 1024 * 1024;
+    const ALLOWED_QM_OUTPUT_EXTS: &[&str] = &["out", "log", "xyz", "txt", "orca", "g16", "fchk"];
+
+    let output_texts_arr = args.get("output_texts").and_then(Value::as_array);
+    let output_paths_arr = args.get("output_paths").and_then(Value::as_array);
+    let texts_len = output_texts_arr.map_or(0, Vec::len);
+    let paths_len = output_paths_arr.map_or(0, Vec::len);
+    let total_inputs = texts_len.saturating_add(paths_len);
+    if total_inputs > MAX_QM_BATCH_INPUTS {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!(
+                "total QM output inputs ({total_inputs}) exceeds maximum allowed ({MAX_QM_BATCH_INPUTS})"
+            ),
+        });
+    }
+
+    let mut parsed_conformers: Vec<ParsedQmConformer> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut total_input_bytes: usize = 0;
+
+    if let Some(texts) = output_texts_arr {
+        for (idx, item) in texts.iter().enumerate() {
+            let text = item.as_str().ok_or_else(|| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("`output_texts[{idx}]` must be a string"),
+            })?;
+            total_input_bytes = total_input_bytes.saturating_add(text.len());
+            if total_input_bytes > MAX_QM_TOTAL_INPUT_BYTES {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "cumulative QM input size exceeds maximum allowed ({MAX_QM_TOTAL_INPUT_BYTES} bytes)"
+                    ),
+                });
+            }
+        }
+        for (idx, item) in texts.iter().enumerate() {
+            let text = item.as_str().unwrap_or_default();
+            let label = format!("text_{}", idx + 1);
+            let parsed = parse_qm_text_with_engine(text, &label, &engine_hint)?;
+            if parsed_conformers.len().saturating_add(parsed.len()) > MAX_QM_CONFORMERS {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "total parsed conformers exceeds maximum allowed ({MAX_QM_CONFORMERS})"
+                    ),
+                });
+            }
+            parsed_conformers.extend(parsed);
+        }
+    }
+
+    if let Some(paths) = output_paths_arr {
+        for (idx, item) in paths.iter().enumerate() {
+            let raw_path = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`output_paths[{idx}]` must be a non-empty path string"),
+                })?;
+            let req_path = Path::new(raw_path);
+            let ext_ok = req_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    ALLOWED_QM_OUTPUT_EXTS
+                        .iter()
+                        .any(|allowed| e.eq_ignore_ascii_case(allowed))
+                });
+            if !ext_ok {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "`output_paths[{idx}]` must have a supported QM output extension (.out, .log, .xyz, .txt, .orca, .g16, .fchk)"
+                    ),
+                });
+            }
+            let resolved = resolve_workspace_path(ctx, req_path, true)?;
+            if !resolved.is_file() {
+                let display = redact_path_for_privacy(&resolved, ctx);
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`output_paths[{idx}]` (`{display}`) must be a regular file"),
+                });
+            }
+            let remaining_budget = MAX_QM_TOTAL_INPUT_BYTES.saturating_sub(total_input_bytes);
+            let read_limit = MAX_QM_OUTPUT_BYTES.min(remaining_budget);
+            let text = read_bounded_utf8_file(&resolved, read_limit, tool, ctx)?;
+            total_input_bytes = total_input_bytes.saturating_add(text.len());
+            if total_input_bytes > MAX_QM_TOTAL_INPUT_BYTES {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "cumulative QM input size exceeds maximum allowed ({MAX_QM_TOTAL_INPUT_BYTES} bytes)"
+                    ),
+                });
+            }
+            let label = redact_path_for_privacy(&resolved, ctx);
+            let parsed = parse_qm_text_with_engine(&text, &label, &engine_hint)?;
+            if parsed_conformers.len().saturating_add(parsed.len()) > MAX_QM_CONFORMERS {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "total parsed conformers exceeds maximum allowed ({MAX_QM_CONFORMERS})"
+                    ),
+                });
+            }
+            parsed_conformers.extend(parsed);
+        }
+    }
+
+    let has_dp4 = args
+        .get("dp4_candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+
+    if parsed_conformers.is_empty() && !has_dp4 {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "supply at least one of `output_texts`, `output_paths`, or `dp4_candidates`"
+                .to_owned(),
+        });
+    }
+
+    let mut boltzmann_report = None;
+    let mut xtb_populations: Option<Vec<Value>> = None;
+
+    if !parsed_conformers.is_empty() {
+        let any_shieldings = parsed_conformers.iter().any(|c| !c.shieldings.is_empty());
+        if any_shieldings {
+            let symmetry_groups: Vec<Vec<usize>> = match args
+                .get("symmetry_groups")
+                .and_then(Value::as_array)
+            {
+                None => Vec::new(),
+                Some(groups) => {
+                    let mut out = Vec::with_capacity(groups.len());
+                    for (gidx, g) in groups.iter().enumerate() {
+                        let arr = g.as_array().ok_or_else(|| AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!("`symmetry_groups[{gidx}]` must be an array"),
+                        })?;
+                        let mut grp = Vec::with_capacity(arr.len());
+                        for val in arr {
+                            let idx1 = val.as_u64().filter(|&x| x >= 1).ok_or_else(|| {
+                                AiError::InvalidArgs {
+                                    tool: tool.to_owned(),
+                                    message: format!(
+                                        "`symmetry_groups[{gidx}]` entries must be >= 1"
+                                    ),
+                                }
+                            })? as usize;
+                            grp.push(idx1);
+                        }
+                        out.push(grp);
+                    }
+                    out
+                }
+            };
+            let nuclei = parse_qm_nuclei_list(&args, "nuclei", tool, Vec::new())?;
+            let scaling_overrides: Vec<LinearScalingParams> = match args
+                .get("scaling_overrides")
+                .and_then(Value::as_array)
+            {
+                None => Vec::new(),
+                Some(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        let nuc_str =
+                            item.get("nucleus").and_then(Value::as_str).ok_or_else(|| {
+                                AiError::InvalidArgs {
+                                    tool: tool.to_owned(),
+                                    message: format!("`scaling_overrides[{idx}].nucleus` required"),
+                                }
+                            })?;
+                        let nucleus = QmNucleus::parse(nuc_str).ok_or_else(|| {
+                            AiError::InvalidArgs {
+                                tool: tool.to_owned(),
+                                message: format!("unsupported nucleus `{nuc_str}`"),
+                            }
+                        })?;
+                        let slope = item
+                            .get("slope")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .ok_or_else(|| AiError::InvalidArgs {
+                                tool: tool.to_owned(),
+                                message: format!("`scaling_overrides[{idx}].slope` must be finite"),
+                            })?;
+                        let intercept = item
+                            .get("intercept")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .ok_or_else(|| AiError::InvalidArgs {
+                                tool: tool.to_owned(),
+                                message: format!(
+                                    "`scaling_overrides[{idx}].intercept` must be finite"
+                                ),
+                            })?;
+                        let reference_compound = item
+                            .get("reference_compound")
+                            .and_then(Value::as_str)
+                            .unwrap_or("TMS")
+                            .to_owned();
+                        out.push(LinearScalingParams {
+                            nucleus,
+                            slope,
+                            intercept,
+                            reference_compound,
+                            provenance: ScalingProvenance::UserSupplied,
+                            source: "user-supplied override".to_owned(),
+                        });
+                    }
+                    out
+                }
+            };
+            let experimental_shifts: Vec<ExperimentalShift> = match args
+                .get("experimental_shifts")
+                .and_then(Value::as_array)
+            {
+                None => Vec::new(),
+                Some(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        let atom_index = item
+                            .get("atom_index")
+                            .and_then(Value::as_u64)
+                            .filter(|&x| x >= 1)
+                            .ok_or_else(|| AiError::InvalidArgs {
+                                tool: tool.to_owned(),
+                                message: format!(
+                                    "`experimental_shifts[{idx}].atom_index` must be >= 1"
+                                ),
+                            })? as usize;
+                        let shift_ppm = item
+                            .get("shift_ppm")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .ok_or_else(|| AiError::InvalidArgs {
+                                tool: tool.to_owned(),
+                                message: format!(
+                                    "`experimental_shifts[{idx}].shift_ppm` must be finite"
+                                ),
+                            })?;
+                        out.push(ExperimentalShift {
+                            atom_index,
+                            shift_ppm,
+                        });
+                    }
+                    out
+                }
+            };
+
+            let opts = BoltzmannNmrOptions {
+                preset,
+                temperature_k: temp_k,
+                max_rel_energy_kcal_mol,
+                energy_source,
+                symmetry_groups,
+                nuclei,
+                scaling_overrides,
+                experimental_shifts,
+            };
+            let report = compute_boltzmann_dft_nmr(&parsed_conformers, &opts)
+                .map_err(|e| AiError::Nmr(format!("Boltzmann DFT NMR averaging failed: {e}")))?;
+            warnings.extend(report.warnings.clone());
+            boltzmann_report = Some(report);
+        } else {
+            // xTB/CREST geometry ensemble without GIAO shieldings: report Boltzmann populations.
+            if parsed_conformers.len() > MAX_QM_CONFORMERS {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "total parsed conformers ({}) exceeds maximum allowed ({MAX_QM_CONFORMERS})",
+                        parsed_conformers.len()
+                    ),
+                });
+            }
+            let energies_kcal: Vec<f64> = parsed_conformers
+                .iter()
+                .map(|c| {
+                    c.relative_energy_kcal_mol.unwrap_or_else(|| {
+                        c.electronic_energy_hartree
+                            .map(|h| h * HARTREE_TO_KCAL_MOL)
+                            .unwrap_or(0.0)
+                    })
+                })
+                .collect();
+            let min_e = energies_kcal
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let weights = boltzmann_weights_at_temperature(&energies_kcal, temp_k);
+            let pops: Vec<Value> = parsed_conformers
+                .iter()
+                .zip(energies_kcal)
+                .zip(weights)
+                .map(|((c, e), w)| {
+                    json!({
+                        "label": c.label,
+                        "atom_count": c.elements.len(),
+                        "electronic_energy_hartree": c.electronic_energy_hartree,
+                        "relative_energy_kcal_mol": round4((e - min_e).max(0.0)),
+                        "weight": round4(w),
+                    })
+                })
+                .collect();
+            warnings.push(
+                "xTB/CREST outputs provide conformer geometries and energies without GIAO magnetic shieldings; run ORCA or Gaussian on these conformers for DFT NMR chemical shifts."
+                    .to_owned(),
+            );
+            xtb_populations = Some(pops);
+        }
+    }
+
+    let dp4_report = if let Some(dp4_arr) = args.get("dp4_candidates").and_then(Value::as_array) {
+        let mut dp4_inputs = Vec::with_capacity(dp4_arr.len());
+        for (cidx, citem) in dp4_arr.iter().enumerate() {
+            let label = citem
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`dp4_candidates[{cidx}].label` is required"),
+                })?
+                .to_owned();
+            let obs_arr = citem
+                .get("observations")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`dp4_candidates[{cidx}].observations` must be an array"),
+                })?;
+            let mut observations = Vec::with_capacity(obs_arr.len());
+            for (oidx, oitem) in obs_arr.iter().enumerate() {
+                let nuc_raw = oitem.get("nucleus").and_then(Value::as_str).ok_or_else(|| {
+                    AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!(
+                            "`dp4_candidates[{cidx}].observations[{oidx}].nucleus` required"
+                        ),
+                    }
+                })?;
+                let nucleus = match QmNucleus::parse(nuc_raw) {
+                    Some(n @ (QmNucleus::H1 | QmNucleus::C13)) => n,
+                    _ => {
+                        return Err(AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!(
+                                "`dp4_candidates[{cidx}].observations[{oidx}].nucleus` must be 1H or 13C"
+                            ),
+                        });
+                    }
+                };
+                let hybridization = match oitem
+                    .get("hybridization")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "sp2" => Dp4Hybridization::Sp2,
+                    "sp3" => Dp4Hybridization::Sp3,
+                    other => {
+                        return Err(AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!(
+                                "invalid hybridization `{other}` at `dp4_candidates[{cidx}].observations[{oidx}]` (expected sp2 or sp3)"
+                            ),
+                        });
+                    }
+                };
+                let experimental_ppm = oitem
+                    .get("experimental_ppm")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!(
+                            "`dp4_candidates[{cidx}].observations[{oidx}].experimental_ppm` must be finite"
+                        ),
+                    })?;
+                let shielding = oitem.get("shielding_ppm").and_then(Value::as_f64);
+                let unscaled = oitem.get("unscaled_shift_ppm").and_then(Value::as_f64);
+                let computed = match (shielding, unscaled) {
+                    (Some(s), None) if s.is_finite() => Dp4Computed::Shielding(s),
+                    (None, Some(u)) if u.is_finite() => Dp4Computed::UnscaledShift(u),
+                    _ => {
+                        return Err(AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!(
+                                "`dp4_candidates[{cidx}].observations[{oidx}]` must supply exactly one finite `shielding_ppm` or `unscaled_shift_ppm`"
+                            ),
+                        });
+                    }
+                };
+                observations.push(Dp4Observation {
+                    nucleus,
+                    hybridization,
+                    experimental_ppm,
+                    computed,
+                });
+            }
+            dp4_inputs.push(Dp4CandidateInput {
+                label,
+                observations,
+            });
+        }
+        let level = parse_dp4_level_str(
+            args.get("dp4_level")
+                .and_then(Value::as_str)
+                .unwrap_or("mpw1pw91631_pcm"),
+            "dp4_level",
+            tool,
+        )?;
+        let tms = match args.get("dp4_tms").filter(|v| !v.is_null()) {
+            None => None,
+            Some(obj) => {
+                let h_ppm = obj
+                    .get("h_ppm")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: "`dp4_tms.h_ppm` must be finite".to_owned(),
+                    })?;
+                let c_ppm = obj
+                    .get("c_ppm")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: "`dp4_tms.c_ppm` must be finite".to_owned(),
+                    })?;
+                Some(TmsShielding { h_ppm, c_ppm })
+            }
+        };
+        let dp4_opts = Dp4Options {
+            level,
+            tms,
+            shielding_preset: if boltzmann_report.is_some() {
+                Some(preset)
+            } else {
+                None
+            },
+            shielding_level,
+            ..Dp4Options::default()
+        };
+        let rep = score_dp4_plus(&dp4_inputs, &dp4_opts)
+            .map_err(|e| AiError::Nmr(format!("DP4+ probability scoring failed: {e}")))?;
+        warnings.extend(rep.warnings.clone());
+        Some(rep)
+    } else {
+        None
+    };
+
+    let summary = match (&boltzmann_report, &dp4_report, &xtb_populations) {
+        (Some(b), Some(d), _) => format!(
+            "Analyzed {} QM conformer(s) at {:.2} K ({} Boltzmann shifts) and ranked {} DP4+ candidates (best: {})",
+            parsed_conformers.len(),
+            temp_k,
+            b.shifts.len(),
+            d.candidates.len(),
+            d.best_label
+        ),
+        (Some(b), None, _) => format!(
+            "Analyzed {} QM conformer(s) at {:.2} K: {} Boltzmann-averaged shifts ({})",
+            parsed_conformers.len(),
+            temp_k,
+            b.shifts.len(),
+            b.preset.label()
+        ),
+        (None, Some(d), _) => format!(
+            "Scored {} diastereomer candidates with DP4+ ({}): best = {}",
+            d.candidates.len(),
+            d.parameter_level,
+            d.best_label
+        ),
+        (None, None, Some(pops)) => format!(
+            "Parsed {} xTB/CREST conformer(s) and computed Boltzmann populations at {:.2} K",
+            pops.len(),
+            temp_k
+        ),
+        (None, None, None) => "Analyzed DFT-GIAO NMR inputs".to_owned(),
+    };
+
+    Ok(ToolExecutionOutput {
+        result: json!({
+            "parsed_conformer_count": parsed_conformers.len(),
+            "boltzmann_report": boltzmann_report,
+            "xtb_populations": xtb_populations,
+            "dp4_report": dp4_report,
+            "warnings": warnings,
+        }),
+        mutated_scene: None,
+        summary,
+    })
+}
+
+fn exec_predict_nmr_3d_forward(args: Value) -> Result<ToolExecutionOutput, AiError> {
+    let tool = "predict_nmr_3d_forward";
+    let smiles = args
+        .get("smiles")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "`smiles` is required and must be non-empty".to_owned(),
+        })?;
+    let max_conformers = args
+        .get("max_conformers")
+        .and_then(Value::as_u64)
+        .unwrap_or(16)
+        .clamp(1, 128) as usize;
+    let seed = args
+        .get("seed")
+        .and_then(Value::as_u64)
+        .unwrap_or(42)
+        .min(u64::from(u32::MAX)) as u32;
+    let solvent_raw = args
+        .get("solvent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CDCl3");
+    let solvent = parse_solvent(solvent_raw).unwrap_or(Solvent::CdCl3);
+    let temp_k = args
+        .get("temp_k")
+        .and_then(Value::as_f64)
+        .unwrap_or(FORWARD_3D_DEFAULT_TEMP_K);
+    if !temp_k.is_finite() || !(50.0..=1000.0).contains(&temp_k) {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "`temp_k` must be finite and within 50.0..=1000.0 K".to_owned(),
+        });
+    }
+    let nuclei: Vec<Nucleus3D> = match args.get("nuclei").and_then(Value::as_array) {
+        None => Nucleus3D::ALL.to_vec(),
+        Some(arr) => {
+            if arr.is_empty() {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: "`nuclei` must be non-empty when provided".to_owned(),
+                });
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`nuclei[{idx}]` must be a string"),
+                })?;
+                let nuc = match s.trim().to_ascii_uppercase().as_str() {
+                    "1H" | "H1" | "H" => Nucleus3D::H1,
+                    "13C" | "C13" | "C" => Nucleus3D::C13,
+                    "19F" | "F19" | "F" => Nucleus3D::F19,
+                    "31P" | "P31" | "P" => Nucleus3D::P31,
+                    "15N" | "N15" | "N" => Nucleus3D::N15,
+                    other => {
+                        return Err(AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!(
+                                "unsupported 3D forward NMR nucleus `{other}` (expected 1H, 13C, 19F, 31P, or 15N)"
+                            ),
+                        });
+                    }
+                };
+                if !out.contains(&nuc) {
+                    out.push(nuc);
+                }
+            }
+            out
+        }
+    };
+    let include_couplings = args
+        .get("include_couplings")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let include_per_conformer = args
+        .get("include_per_conformer")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (ensemble, report) = predict_nmr_3d_from_smiles(
+        smiles,
+        max_conformers,
+        seed,
+        solvent,
+        temp_k,
+        nuclei,
+        include_couplings,
+        include_per_conformer,
+    )?;
+
+    let summary = format!(
+        "Predicted 3D forward NMR for `{smiles}` ({}, {} conformer(s) at {:.2} K): {} atomic shifts, {} vicinal Karplus couplings, {} aromatic ring(s)",
+        ensemble.method,
+        ensemble.conformers.len(),
+        report.temperature_k,
+        report.shifts.len(),
+        report.couplings.len(),
+        report.aromatic_rings.len()
+    );
+
+    Ok(ToolExecutionOutput {
+        result: json!({
+            "smiles": smiles,
+            "conformer_method": ensemble.method,
+            "conformer_count": ensemble.conformers.len(),
+            "solvent": format!("{:?}", report.solvent),
+            "temperature_k": report.temperature_k,
+            "conformer_weights": report.conformer_weights,
+            "shifts": report.shifts,
+            "couplings": report.couplings,
+            "aromatic_rings": report.aromatic_rings,
+            "warnings": report.warnings,
+        }),
+        mutated_scene: None,
+        summary,
+    })
+}
+
+fn parse_esi_charge_state_str(raw: &str, tool: &str) -> Result<EsiChargeState, AiError> {
+    match raw.trim() {
+        "neutral" | "Neutral" | "M" => Ok(EsiChargeState::Neutral),
+        "[M+H]+" | "M+H" | "1+" | "+1" => Ok(EsiChargeState::Protonated(1)),
+        "[M+2H]2+" | "2+" | "+2" => Ok(EsiChargeState::Protonated(2)),
+        "[M+3H]3+" | "3+" | "+3" => Ok(EsiChargeState::Protonated(3)),
+        "[M+4H]4+" | "4+" | "+4" => Ok(EsiChargeState::Protonated(4)),
+        "[M+5H]5+" | "5+" | "+5" => Ok(EsiChargeState::Protonated(5)),
+        "[M+6H]6+" | "6+" | "+6" => Ok(EsiChargeState::Protonated(6)),
+        "[M+Na]+" | "M+Na" | "Na+" => Ok(EsiChargeState::Sodiated),
+        "[M-H]-" | "M-H" | "1-" | "-1" => Ok(EsiChargeState::Deprotonated),
+        other => Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("unsupported ESI charge state `{other}`"),
+        }),
+    }
+}
+
+fn parse_adduct_mechanism_obj(obj: &Value, tool: &str) -> Result<AdductMechanism, AiError> {
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "`mechanism.kind` is required".to_owned(),
+        })?
+        .to_ascii_lowercase();
+    let leaving_group = obj
+        .get("leaving_group")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let bridging_loss = obj
+        .get("bridging_loss")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    match kind.as_str() {
+        "michael_addition" => Ok(AdductMechanism::MichaelAddition),
+        "epoxide_ring_opening" => Ok(AdductMechanism::EpoxideRingOpening),
+        "schiff_base_imine" => Ok(AdductMechanism::SchiffBaseImine),
+        "acylation_esterification" => Ok(AdductMechanism::AcylationEsterification { leaving_group }),
+        "sn2_alkylation" => Ok(AdductMechanism::Sn2Alkylation { leaving_group }),
+        "crosslink" => Ok(AdductMechanism::Crosslink { bridging_loss }),
+        other => Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("unsupported `mechanism.kind` `{other}`"),
+        }),
+    }
+}
+
+fn parse_adduct_panel_str(raw: &str, tool: &str) -> Result<AdductPanelKind, AiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dna_adductome" => Ok(AdductPanelKind::DnaAdductome),
+        "microplastic_polymer_additives" => Ok(AdductPanelKind::MicroplasticPolymerAdditives),
+        "oxidative_lipid_stress" => Ok(AdductPanelKind::OxidativeLipidStress),
+        "protein_cysteine_probes" => Ok(AdductPanelKind::ProteinCysteineProbes),
+        other => Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("unsupported adduct `panel` `{other}`"),
+        }),
+    }
+}
+
+fn build_adduct_spec_from_json(
+    obj: &Value,
+    tool: &str,
+) -> Result<spectra_io::adductome::CovalentAdductSpec, AiError> {
+    let nucleophile: NucleophileInput = if let Some(cn) = obj.get("custom_nucleophile").filter(|v| !v.is_null()) {
+        let name = cn
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "`custom_nucleophile.name` is required".to_owned(),
+            })?
+            .to_owned();
+        let formula_raw = cn
+            .get("formula")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "`custom_nucleophile.formula` is required".to_owned(),
+            })?;
+        let formula = parse_adduct_formula(formula_raw)
+            .map_err(|e| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("invalid `custom_nucleophile.formula`: {e}"),
+            })?;
+        let smiles = cn
+            .get("smiles")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let class = match cn
+            .get("class")
+            .and_then(Value::as_str)
+            .unwrap_or("custom")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "protein_peptide" => NucleophileClass::ProteinPeptide,
+            "dna_nucleoside" => NucleophileClass::DnaNucleoside,
+            "dna_depurinated_base" => NucleophileClass::DnaDepurinatedBase,
+            "rna_nucleoside" => NucleophileClass::RnaNucleoside,
+            "custom" => NucleophileClass::Custom,
+            other => {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("unsupported `custom_nucleophile.class` `{other}`"),
+                });
+            }
+        };
+        let diagnostic_neutral_losses_da =
+            parse_finite_f64_vec(cn, "diagnostic_neutral_losses_da", tool, 32)?;
+        let diagnostic_product_ions_mz =
+            parse_finite_f64_vec(cn, "diagnostic_product_ions_mz", tool, 32)?;
+        NucleophileInput::Custom(CustomNucleophile {
+            name,
+            formula,
+            smiles,
+            class,
+            diagnostic_neutral_losses_da,
+            diagnostic_product_ions_mz,
+        })
+    } else if let Some(nuc_str) = obj
+        .get("nucleophile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let preset = lookup_nucleophile(nuc_str).ok_or_else(|| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("unknown built-in `nucleophile` preset `{nuc_str}`"),
+        })?;
+        NucleophileInput::Builtin(preset.site)
+    } else {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "supply `nucleophile` or `custom_nucleophile`".to_owned(),
+        });
+    };
+
+    let electrophile: ElectrophileInput = if let Some(ce) = obj.get("custom_electrophile").filter(|v| !v.is_null()) {
+        let name = ce
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "`custom_electrophile.name` is required".to_owned(),
+            })?
+            .to_owned();
+        let formula_raw = ce
+            .get("formula")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: "`custom_electrophile.formula` is required".to_owned(),
+            })?;
+        let formula = parse_adduct_formula(formula_raw).map_err(|e| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("invalid `custom_electrophile.formula`: {e}"),
+        })?;
+        let smiles = ce
+            .get("smiles")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let category = match ce
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("custom")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "oxidative_lipid_peroxidation" => ElectrophileCategory::OxidativeLipidPeroxidation,
+            "microplastic_polymer_additive" => ElectrophileCategory::MicroplasticPolymerAdditive,
+            "environmental_clinical_probe" => ElectrophileCategory::EnvironmentalClinicalProbe,
+            "custom" => ElectrophileCategory::Custom,
+            other => {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("unsupported `custom_electrophile.category` `{other}`"),
+                });
+            }
+        };
+        let default_mechanism = match ce.get("default_mechanism").filter(|v| !v.is_null()) {
+            Some(m) => parse_adduct_mechanism_obj(m, tool)?,
+            None => AdductMechanism::MichaelAddition,
+        };
+        ElectrophileInput::Custom(CustomElectrophile {
+            name,
+            formula,
+            smiles,
+            category,
+            default_mechanism,
+        })
+    } else if let Some(elec_str) = obj
+        .get("electrophile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if lookup_electrophile(elec_str).is_none() {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("unknown built-in `electrophile` preset `{elec_str}`"),
+            });
+        }
+        ElectrophileInput::Builtin(elec_str.to_owned())
+    } else {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "supply `electrophile` or `custom_electrophile`".to_owned(),
+        });
+    };
+
+    let mechanism = match obj.get("mechanism").filter(|v| !v.is_null()) {
+        Some(m) => Some(parse_adduct_mechanism_obj(m, tool)?),
+        None => None,
+    };
+    let stoichiometry = obj
+        .get("stoichiometry")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if stoichiometry == 0 || stoichiometry > u64::from(MAX_ADDUCT_STOICHIOMETRY) {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("`stoichiometry` must be in 1..={MAX_ADDUCT_STOICHIOMETRY}"),
+        });
+    }
+    let max_isotope_offset = obj
+        .get("max_isotope_offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_ISOTOPE_OFFSET as u64);
+    if max_isotope_offset > MAX_ISOTOPE_OFFSET as u64 {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("`max_isotope_offset` must be in 0..={MAX_ISOTOPE_OFFSET}"),
+        });
+    }
+    let charge_states = match obj.get("charge_states").and_then(Value::as_array) {
+        None => Vec::new(),
+        Some(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`charge_states[{idx}]` must be a string"),
+                })?;
+                out.push(parse_esi_charge_state_str(s, tool)?);
+            }
+            out
+        }
+    };
+
+    let req = AdductBuildRequest {
+        nucleophile,
+        electrophile,
+        mechanism,
+        stoichiometry: stoichiometry as u8,
+        max_isotope_offset: max_isotope_offset as usize,
+        charge_states,
+    };
+    build_covalent_adduct(&req)
+        .map_err(|e| AiError::Chemistry(format!("covalent adduct construction failed: {e}")))
+}
+
+fn exec_build_or_screen_adductome(
+    args: Value,
+    ctx: &mut ToolContext,
+) -> Result<ToolExecutionOutput, AiError> {
+    let tool = "build_or_screen_adductome";
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "`mode` is required (build, screen, or list_presets)".to_owned(),
+        })?
+        .to_ascii_lowercase();
+
+    match mode.as_str() {
+        "list_presets" => {
+            let nucs = builtin_nucleophiles();
+            let elecs = builtin_electrophiles();
+            let summary = format!(
+                "Listed {} built-in biological nucleophile presets, {} electrophile/microplastic presets, and 4 curated screening panels",
+                nucs.len(),
+                elecs.len()
+            );
+            Ok(ToolExecutionOutput {
+                result: json!({
+                    "mode": "list_presets",
+                    "adduct": null,
+                    "adducts": null,
+                    "screen_report": null,
+                    "source_path": null,
+                    "nucleophiles": nucs,
+                    "electrophiles": elecs,
+                    "panels": [
+                        "dna_adductome",
+                        "microplastic_polymer_additives",
+                        "oxidative_lipid_stress",
+                        "protein_cysteine_probes"
+                    ],
+                }),
+                mutated_scene: None,
+                summary,
+            })
+        }
+        "build" => {
+            if let Some(panel_str) = args.get("panel").and_then(Value::as_str) {
+                let kind = parse_adduct_panel_str(panel_str, tool)?;
+                let specs = build_adduct_panel(kind).map_err(|e| {
+                    AiError::Chemistry(format!("failed to build adduct panel: {e}"))
+                })?;
+                let summary = format!(
+                    "Built curated adduct panel `{panel_str}` with {} covalent adduct specifications",
+                    specs.len()
+                );
+                return Ok(ToolExecutionOutput {
+                    result: json!({
+                        "mode": "build",
+                        "adduct": null,
+                        "adducts": specs,
+                        "screen_report": null,
+                        "source_path": null,
+                        "nucleophiles": null,
+                        "electrophiles": null,
+                        "panels": null,
+                    }),
+                    mutated_scene: None,
+                    summary,
+                });
+            }
+            if let Some(adduct_arr) = args.get("adducts").and_then(Value::as_array) {
+                if adduct_arr.is_empty() || adduct_arr.len() > MAX_SCREEN_CANDIDATES {
+                    return Err(AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!(
+                            "`adducts` count must be in 1..={MAX_SCREEN_CANDIDATES}"
+                        ),
+                    });
+                }
+                let mut specs = Vec::with_capacity(adduct_arr.len());
+                for item in adduct_arr {
+                    specs.push(build_adduct_spec_from_json(item, tool)?);
+                }
+                let summary = format!(
+                    "Built {} covalent adduct specification(s)",
+                    specs.len()
+                );
+                return Ok(ToolExecutionOutput {
+                    result: json!({
+                        "mode": "build",
+                        "adduct": null,
+                        "adducts": specs,
+                        "screen_report": null,
+                        "source_path": null,
+                        "nucleophiles": null,
+                        "electrophiles": null,
+                        "panels": null,
+                    }),
+                    mutated_scene: None,
+                    summary,
+                });
+            }
+            let spec = build_adduct_spec_from_json(&args, tool)?;
+            let mh = spec
+                .mz_for(EsiChargeState::Protonated(1))
+                .map(|m| format!(", [M+H]+ {m:.4}"))
+                .unwrap_or_default();
+            let summary = format!(
+                "Built covalent adduct {} ({}, delta {:+.4} Da, mono {:.4} Da{mh}, {} MS2 rule(s))",
+                spec.name,
+                spec.adduct_formula_hill,
+                spec.delta_mass_da,
+                spec.monoisotopic_neutral_mass,
+                spec.diagnostic_rules.len()
+            );
+            Ok(ToolExecutionOutput {
+                result: json!({
+                    "mode": "build",
+                    "adduct": spec,
+                    "adducts": null,
+                    "screen_report": null,
+                    "source_path": null,
+                    "nucleophiles": null,
+                    "electrophiles": null,
+                    "panels": null,
+                }),
+                mutated_scene: None,
+                summary,
+            })
+        }
+        "screen" => {
+            let mzml_raw = args
+                .get("mzml_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: "`mzml_path` is required when `mode` is \"screen\"".to_owned(),
+                })?;
+            let resolved = resolve_workspace_path(ctx, Path::new(mzml_raw), true)?;
+            if !resolved
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mzml"))
+            {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: "`mzml_path` must point to a `.mzML` file".to_owned(),
+                });
+            }
+            if !resolved.is_file() {
+                let display = redact_path_for_privacy(&resolved, ctx);
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`mzml_path` (`{display}`) must be a regular file"),
+                });
+            }
+
+            let mut candidates = Vec::new();
+            if let Some(panel_str) = args.get("panel").and_then(Value::as_str) {
+                let kind = parse_adduct_panel_str(panel_str, tool)?;
+                candidates.extend(build_adduct_panel(kind).map_err(|e| {
+                    AiError::Chemistry(format!("failed to build adduct panel: {e}"))
+                })?);
+            }
+            if let Some(adduct_arr) = args.get("adducts").and_then(Value::as_array) {
+                let total = candidates.len().saturating_add(adduct_arr.len());
+                if total > MAX_SCREEN_CANDIDATES {
+                    return Err(AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!(
+                            "total screening candidates ({total}) exceeds maximum allowed ({MAX_SCREEN_CANDIDATES})"
+                        ),
+                    });
+                }
+                for item in adduct_arr {
+                    candidates.push(build_adduct_spec_from_json(item, tool)?);
+                }
+            }
+            if candidates.is_empty()
+                && (args.get("nucleophile").is_some() || args.get("custom_nucleophile").is_some())
+            {
+                candidates.push(build_adduct_spec_from_json(&args, tool)?);
+            }
+            if candidates.is_empty() {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: "supply `panel`, `adducts`, or a top-level nucleophile+electrophile pair to screen".to_owned(),
+                });
+            }
+            if candidates.len() > MAX_SCREEN_CANDIDATES {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "total screening candidates ({}) exceeds maximum allowed ({MAX_SCREEN_CANDIDATES})",
+                        candidates.len()
+                    ),
+                });
+            }
+
+            let run = MzmlRun::read(&resolved).map_err(|e| {
+                let inner = redact_error_message_for_privacy(&e.to_string(), ctx, &[&resolved]);
+                AiError::Nmr(format!(
+                    "failed to read .mzML run at `{}`: {inner}",
+                    redact_path_for_privacy(&resolved, ctx)
+                ))
+            })?;
+
+            let mut cfg = AdductScreenConfig::default();
+            if let Some(v) = args.get("ms1_ppm_tol").and_then(Value::as_f64) {
+                cfg.ms1_ppm_tol = v;
+            }
+            if let Some(v) = args.get("ms2_ppm_tol").and_then(Value::as_f64) {
+                cfg.ms2_ppm_tol = v;
+            }
+            if let Some(v) = args.get("precursor_isolation_da").and_then(Value::as_f64) {
+                cfg.precursor_isolation_da = v;
+            }
+            if let Some(v) = args.get("rt_window_min").and_then(Value::as_f64) {
+                cfg.rt_window_min = v;
+            }
+            if let Some(v) = args.get("min_ms1_intensity").and_then(Value::as_f64) {
+                cfg.min_ms1_intensity = v;
+            }
+            if let Some(v) = args.get("min_ms2_intensity").and_then(Value::as_f64) {
+                cfg.min_ms2_intensity = v;
+            }
+            if let Some(v) = args.get("min_isotope_cosine").and_then(Value::as_f64) {
+                cfg.min_isotope_cosine = v;
+            }
+            if let Some(cs_arr) = args.get("charge_states").and_then(Value::as_array) {
+                let mut states = Vec::with_capacity(cs_arr.len());
+                for (idx, item) in cs_arr.iter().enumerate() {
+                    let s = item.as_str().ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!("`charge_states[{idx}]` must be a string"),
+                    })?;
+                    states.push(parse_esi_charge_state_str(s, tool)?);
+                }
+                cfg.charge_states = states;
+            }
+            if let Some(pol_str) = args.get("polarity").and_then(Value::as_str) {
+                cfg.polarity = match pol_str.trim().to_ascii_lowercase().as_str() {
+                    "auto" => Polarity::Unknown,
+                    "positive" => Polarity::Positive,
+                    "negative" => Polarity::Negative,
+                    other => {
+                        return Err(AiError::InvalidArgs {
+                            tool: tool.to_owned(),
+                            message: format!("unsupported `polarity` `{other}`"),
+                        });
+                    }
+                };
+            }
+
+            let report = screen_mzml_for_adducts(&run, &candidates, &cfg).map_err(|e| {
+                AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("adductome screening failed: {e}"),
+                }
+            })?;
+            let source_path = redact_path_for_privacy(&resolved, ctx);
+            let summary = format!(
+                "Screened `{source_path}` against {} adduct(s): {} total hit(s) (Tier 1: {}, Tier 2: {}, Tier 3: {})",
+                report.candidates_screened,
+                report.hits.len(),
+                report.tier1_confirmed_count,
+                report.tier2_putative_count,
+                report.tier3_ms1_only_count
+            );
+
+            Ok(ToolExecutionOutput {
+                result: json!({
+                    "mode": "screen",
+                    "adduct": null,
+                    "adducts": null,
+                    "screen_report": report,
+                    "source_path": source_path,
+                    "nucleophiles": null,
+                    "electrophiles": null,
+                    "panels": null,
+                }),
+                mutated_scene: None,
+                summary,
+            })
+        }
+        other => Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!("unsupported `mode` `{other}` (expected build, screen, or list_presets)"),
+        }),
+    }
+}
+
+fn exec_verify_structure_25_gates(args: Value) -> Result<ToolExecutionOutput, AiError> {
+    let tool = "verify_structure_25_gates";
+    let cand_arr = args
+        .get("candidates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: "`candidates` must be a non-empty array".to_owned(),
+        })?;
+    if cand_arr.is_empty() || cand_arr.len() > MAX_COHORT_CANDIDATES {
+        return Err(AiError::InvalidArgs {
+            tool: tool.to_owned(),
+            message: format!(
+                "`candidates` count {} must be in 1..={MAX_COHORT_CANDIDATES}",
+                cand_arr.len()
+            ),
+        });
+    }
+
+    let mut candidates = Vec::with_capacity(cand_arr.len());
+    for (idx, item) in cand_arr.iter().enumerate() {
+        let smiles = item
+            .get("smiles")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .ok_or_else(|| AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("`candidates[{idx}].smiles` must be a string"),
+            })?
+            .to_owned();
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("cand_{}", idx + 1));
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Candidate {}", idx + 1));
+        let mut noe_distances_3d = Vec::new();
+        if let Some(noe_arr) = item.get("noe_distances_3d").and_then(Value::as_array) {
+            if noe_arr.len() > MAX_CASE_NOE_DISTANCES {
+                return Err(AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!(
+                        "`candidates[{idx}].noe_distances_3d` exceeds max ({MAX_CASE_NOE_DISTANCES})"
+                    ),
+                });
+            }
+            for (nidx, nitem) in noe_arr.iter().enumerate() {
+                let a = nitem
+                    .get("atom_a")
+                    .and_then(Value::as_u64)
+                    .filter(|&x| x >= 1)
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!(
+                            "`candidates[{idx}].noe_distances_3d[{nidx}].atom_a` must be >= 1"
+                        ),
+                    })?;
+                let b = nitem
+                    .get("atom_b")
+                    .and_then(Value::as_u64)
+                    .filter(|&x| x >= 1)
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!(
+                            "`candidates[{idx}].noe_distances_3d[{nidx}].atom_b` must be >= 1"
+                        ),
+                    })?;
+                let d = nitem
+                    .get("distance_angstrom")
+                    .and_then(Value::as_f64)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| AiError::InvalidArgs {
+                        tool: tool.to_owned(),
+                        message: format!(
+                            "`candidates[{idx}].noe_distances_3d[{nidx}].distance_angstrom` must be finite and > 0"
+                        ),
+                    })?;
+                noe_distances_3d.push((a, b, d));
+            }
+        }
+        candidates.push(CandidateProposal {
+            id,
+            label,
+            smiles,
+            noe_distances_3d,
+        });
+    }
+
+    let observed_1h_ppm = parse_finite_f64_vec(&args, "observed_1h_ppm", tool, MAX_CASE_OBSERVATIONS)?;
+    let observed_13c_ppm = parse_finite_f64_vec(&args, "observed_13c_ppm", tool, MAX_CASE_OBSERVATIONS)?;
+    let observed_3j_hz = parse_finite_f64_vec(&args, "observed_3j_hz", tool, 256)?;
+
+    let mut observed_hsqc = Vec::new();
+    if let Some(arr) = args.get("observed_hsqc").and_then(Value::as_array) {
+        if arr.len() > MAX_CASE_OBSERVATIONS {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("`observed_hsqc` exceeds max ({MAX_CASE_OBSERVATIONS})"),
+            });
+        }
+        for (idx, item) in arr.iter().enumerate() {
+            let h = item
+                .get("h_ppm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`observed_hsqc[{idx}].h_ppm` must be finite"),
+                })?;
+            let c = item
+                .get("c_ppm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`observed_hsqc[{idx}].c_ppm` must be finite"),
+                })?;
+            let is_ch2 = item
+                .get("is_ch2")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            observed_hsqc.push((h, c, is_ch2));
+        }
+    }
+
+    let mut observed_hmbc = Vec::new();
+    if let Some(arr) = args.get("observed_hmbc").and_then(Value::as_array) {
+        if arr.len() > MAX_CASE_OBSERVATIONS {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("`observed_hmbc` exceeds max ({MAX_CASE_OBSERVATIONS})"),
+            });
+        }
+        for (idx, item) in arr.iter().enumerate() {
+            let h = item
+                .get("h_ppm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`observed_hmbc[{idx}].h_ppm` must be finite"),
+                })?;
+            let c = item
+                .get("c_ppm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`observed_hmbc[{idx}].c_ppm` must be finite"),
+                })?;
+            observed_hmbc.push((h, c));
+        }
+    }
+
+    let mut observed_noesy = Vec::new();
+    if let Some(arr) = args.get("observed_noesy").and_then(Value::as_array) {
+        if arr.len() > MAX_CASE_OBSERVATIONS {
+            return Err(AiError::InvalidArgs {
+                tool: tool.to_owned(),
+                message: format!("`observed_noesy` exceeds max ({MAX_CASE_OBSERVATIONS})"),
+            });
+        }
+        for (idx, item) in arr.iter().enumerate() {
+            let h1 = item
+                .get("h1_ppm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`observed_noesy[{idx}].h1_ppm` must be finite"),
+                })?;
+            let h2 = item
+                .get("h2_ppm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AiError::InvalidArgs {
+                    tool: tool.to_owned(),
+                    message: format!("`observed_noesy[{idx}].h2_ppm` must be finite"),
+                })?;
+            let intensity = item
+                .get("intensity")
+                .and_then(Value::as_str)
+                .unwrap_or("medium")
+                .to_owned();
+            observed_noesy.push((h1, h2, intensity));
+        }
+    }
+
+    let observed_carbon_multiplicities = args
+        .get("observed_carbon_multiplicities")
+        .filter(|v| !v.is_null())
+        .map(|obj| CarbonMultiplicityCounts {
+            ch: obj.get("ch").and_then(Value::as_u64).map(|v| v as usize),
+            ch2: obj.get("ch2").and_then(Value::as_u64).map(|v| v as usize),
+            ch3: obj.get("ch3").and_then(Value::as_u64).map(|v| v as usize),
+            cq: obj.get("cq").and_then(Value::as_u64).map(|v| v as usize),
+            ch_or_ch3: obj
+                .get("ch_or_ch3")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
+        });
+
+    let req = CaseVerificationRequest {
+        candidates,
+        target_formula: args
+            .get("target_formula")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        target_exact_mass_da: args
+            .get("target_exact_mass_da")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0),
+        hrms_ppm_tol: args
+            .get("hrms_ppm_tol")
+            .and_then(Value::as_f64)
+            .unwrap_or(crate::rdkit_gates::DEFAULT_HRMS_PPM_TOL),
+        max_rounds: args
+            .get("max_rounds")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize,
+        target_score: args
+            .get("target_score")
+            .and_then(Value::as_f64)
+            .unwrap_or(crate::rdkit_gates::DEFAULT_TARGET_SCORE),
+        min_confidence_margin: args
+            .get("min_confidence_margin")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        use_forward_nmr_3d: args
+            .get("use_forward_nmr_3d")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        sidecar_url: args
+            .get("sidecar_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        expected_net_charge: args
+            .get("expected_net_charge")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(-16, 16) as i32,
+        allow_radicals: args
+            .get("allow_radicals")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        allow_multi_component: args
+            .get("allow_multi_component")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        require_defined_stereo: args
+            .get("require_defined_stereo")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        h1_integral_tolerance: args
+            .get("h1_integral_tolerance")
+            .and_then(Value::as_f64)
+            .unwrap_or(crate::rdkit_gates::DEFAULT_H1_INTEGRAL_TOL),
+        observed: CaseObservedEvidence {
+            observed_1h_ppm,
+            observed_13c_ppm,
+            observed_hsqc,
+            observed_hmbc,
+            observed_noesy,
+            observed_hrms_mh: args
+                .get("observed_hrms_mh")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0),
+            observed_1h_integral_total: args
+                .get("observed_1h_integral_total")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0),
+            observed_3j_hz,
+            solvent: args
+                .get("solvent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            observed_carbon_multiplicities,
+            ..CaseObservedEvidence::default()
+        },
+    };
+
+    let report = run_case_verification_request(&req, |_, _, _| Vec::new())?;
+    let defects = report
+        .rounds
+        .last()
+        .map(|r| r.defects.clone())
+        .unwrap_or_default();
+    let directives = report
+        .rounds
+        .last()
+        .map(|r| r.directives.clone())
+        .unwrap_or_default();
+    let zero_failure_count = report
+        .ranked_candidates
+        .iter()
+        .filter(|c| c.gate_report.failed_count == 0)
+        .count();
+    let top_candidate_id = report.ranked_candidates.first().map(|c| c.id.clone());
+
+    let summary = if let Some(top) = report.ranked_candidates.first() {
+        format!(
+            "Verified {} candidate(s) across 25 RDKit gates ({zero_failure_count} cleared all hard gates): #1 {} ({}/25 passed, {} failed, {} defect(s))",
+            report.ranked_candidates.len(),
+            top.label,
+            top.gate_report.passed_count,
+            top.gate_report.failed_count,
+            defects.len()
+        )
+    } else {
+        "Verified 0 candidates".to_owned()
+    };
+
+    Ok(ToolExecutionOutput {
+        result: json!({
+            "top_candidate_id": top_candidate_id,
+            "zero_failure_count": zero_failure_count,
+            "stop_reason": report.stop_reason,
+            "ranked_candidates": report.ranked_candidates,
+            "defects": defects,
+            "directives": directives,
+            "rounds": report.rounds,
+            "evidence_trail": report.evidence_trail,
+            "markdown_summary": report.markdown_summary,
+        }),
+        mutated_scene: None,
         summary,
     })
 }

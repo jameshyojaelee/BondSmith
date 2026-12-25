@@ -51,7 +51,7 @@ jobs:
         run: cargo test --workspace --locked -- --test-threads=1
 
       - name: Mobile plugin test suite (tauri-plugin-bondsmith)
-        run: cargo test --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml --locked
+        run: cargo test --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml --locked -- --test-threads=1
 
       - name: WASM engine unit tests (bondsmith-wasm)
         run: cargo test --manifest-path crates/bondsmith-wasm/Cargo.toml --lib --locked

@@ -76,6 +76,96 @@ function openWebApp({ canShare = true, shareAnswer = true } = {}) {
   });
 }
 
+/**
+ * A plain browser tab, as on GitHub Pages at `/BondSmith/app/`: no host page and no Tauri, only
+ * the DOM. Returns what the user would get, i.e. downloads and clipboard contents.
+ */
+function openStandaloneBrowser(t) {
+  const page = { downloads: [], clipboard: [] };
+  const blobs = new Map();
+  const attached = new Set();
+  const element = (tag) => ({
+    tag,
+    style: {},
+    setAttribute(name, value) {
+      this[name] = value;
+    },
+    remove() {
+      attached.delete(this);
+    },
+    click() {
+      const blob = blobs.get(this.href);
+      assert.ok(blob, `clicked a link to ${this.href}, which is not a live object URL`);
+      page.downloads.push({ name: this.download, type: blob.type, blob });
+    },
+  });
+  const container = {
+    appendChild: (node) => (attached.add(node), node),
+    append: (...nodes) => nodes.forEach((node) => attached.add(node)),
+    removeChild: (node) => (attached.delete(node), node),
+  };
+  // The types every browser must accept; the rest are optional and refused here.
+  const writable = ["text/plain", "text/html", "image/png"];
+  class ClipboardItem {
+    constructor(items) {
+      this.items = items;
+      this.types = Object.keys(items);
+    }
+    static supports(type) {
+      return writable.includes(type);
+    }
+  }
+  const clipboard = {
+    writeText: async (text) => void page.clipboard.push({ "text/plain": Buffer.from(text) }),
+    write: async (items) => {
+      const copied = {};
+      for (const { items: contents } of items) {
+        for (const [type, content] of Object.entries(contents)) {
+          if (!writable.includes(type)) throw new Error(`Type ${type} not supported on write`);
+          copied[type] = Buffer.from(await new Blob([await content]).arrayBuffer());
+        }
+      }
+      page.clipboard.push(copied);
+    },
+  };
+  const globals = {
+    document: { createElement: element, body: container, documentElement: container },
+    navigator: { clipboard },
+    ClipboardItem,
+  };
+  const { createObjectURL, revokeObjectURL } = URL;
+  const previous = Object.keys(globals).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  t.after(() => {
+    Object.assign(URL, { createObjectURL, revokeObjectURL });
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  for (const [name, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  }
+  URL.createObjectURL = (blob) => {
+    const url = `blob:test/${blobs.size}`;
+    blobs.set(url, blob);
+    return url;
+  };
+  URL.revokeObjectURL = (url) => void blobs.delete(url);
+  globalThis.window = { ...globals, URL, setTimeout, clearTimeout };
+
+  assert.equal(window.__OSI_HOST__, undefined);
+  assert.equal(window.__TAURI__, undefined);
+  assert.equal(client.isWasmRuntime(), true);
+  return page;
+}
+
+/** The only download so far, with its contents. */
+async function onlyDownload(page) {
+  assert.equal(page.downloads.length, 1, "expected exactly one download");
+  const { name, type, blob } = page.downloads.pop();
+  return { name, type, bytes: Buffer.from(await blob.arrayBuffer()) };
+}
+
 /** `window` with a native engine that records what it is asked. */
 function openNativeApp(osiHost) {
   const calls = [];
@@ -169,10 +259,20 @@ before(async () => {
   // The engine downloads its .wasm; Node's fetch does not read files.
   globalThis.fetch = async (url) =>
     new Response(fs.readFileSync(fileURLToPath(url)), { headers: { "Content-Type": "application/wasm" } });
+  globalThis.FileReader = class {
+    readAsDataURL(file) {
+      void file.arrayBuffer().then((b) => {
+        this.result = `data:;base64,${Buffer.from(b).toString("base64")}`;
+        this.onload();
+      });
+    }
+  };
   process.env.VITE_OSI_MOBILE = "1";
   server = await createServer({
     root: desktopDir,
     configFile: path.join(desktopDir, "vite.config.ts"),
+    // Test files run in parallel; two servers filling one cold cache can hang.
+    cacheDir: path.join(desktopDir, "node_modules/.vite-wasm-engine-test"),
     server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     optimizeDeps: { noDiscovery: true, include: [] },
     appType: "custom",
@@ -268,14 +368,6 @@ test("opens dropped files and files handed over by another studio", async () => 
   await client.loadSmiles("c1ccncc1");
   await client.exportChemicalFormatDialog("mol_v2000");
   const mol = Buffer.from(host.saved[0].bytesBase64, "base64");
-  globalThis.FileReader = class {
-    readAsDataURL(file) {
-      void file.arrayBuffer().then((b) => {
-        this.result = `data:;base64,${Buffer.from(b).toString("base64")}`;
-        this.onload();
-      });
-    }
-  };
   const [dropped] = await engine.registerDroppedFiles([new File([mol], "pyridine.mol")]);
   assert.equal((await client.drawImportFile(dropped, true)).properties.formula, "C5H5N");
   await client.loadSmiles("C");
@@ -418,10 +510,12 @@ test("every command the client sends exists in the engine or belongs to the nati
   // Reached only when no Open Science Infra host is present, or replaced for the browser.
   const replaced = ["clipboard_copy", "document_open", "document_save", "export_structure_with_options", "spectra_pick_bruker_folder"];
   // Exact set of desktop-only commands invoked via `desktopOnlyInvoke(...)` in `client.ts`
-  // (CASE referee, 2D NMR, mzML, ETKDG RDKit, autosave, desktop dialogs, and desktop-only editors),
+  // (CASE referee, 2D NMR, mzML, ETKDG RDKit, autosave, desktop dialogs, desktop-only editors, and
+  // the v1.1 DFT-GIAO, Adductomics, 3D forward NMR, and 25-Gate CASE commands),
   // kept in sync with `DESKTOP_ONLY` in `crates/tauri-plugin-bondsmith/src/tests.rs`.
   const desktopOnly = new Set([
     "ai_rank_regioisomers_case",
+    "ai_verify_structure_25_gates",
     "check_autosave_recovery",
     "chem_check_mechanism_step",
     "chem_compile_si_pdf",
@@ -432,9 +526,11 @@ test("every command the client sends exists in the engine or belongs to the nati
     "discard_autosave_recovery",
     "export_pick_save_path_dialog",
     "list_compound_spectra",
+    "ms_build_covalent_adduct",
     "ms_extract_eic",
     "ms_load_mzml",
     "ms_match_hrms_envelope",
+    "ms_screen_mzml_adducts",
     "nmr_add_manual_peak",
     "nmr_auto_assign_2d",
     "nmr_batch_process_folder",
@@ -443,11 +539,16 @@ test("every command the client sends exists in the engine or belongs to the nati
     "nmr_edit_multiplet",
     "nmr_export_2d_figure",
     "nmr_fit_pseudo2d",
+    "nmr_generate_dft_deck",
     "nmr_load_2d_spectrum",
     "nmr_merge_multiplets",
+    "nmr_parse_dft_boltzmann",
     "nmr_pick_2d_peaks",
+    "nmr_predict_3d_forward",
     "nmr_process_2d_spectrum",
     "nmr_render_2d_frame_nmr2",
+    "nmr_save_dft_deck_file",
+    "nmr_score_dp4_plus",
     "nmr_split_multiplet",
     "nmr_update_processing_params",
     "reorder_compounds",
@@ -480,6 +581,72 @@ test("AI, MCP and updates stay native", async () => {
   await assert.rejects(client.mcpGetHubInfo(), /Desktop only/);
   assert.equal((await client.appCheckUpdate("0.4.0")).status, "offline_or_private");
   assert.deepEqual(await client.aiListModels(), []);
+});
+
+test("standalone browser: saving a study downloads it and marks it clean", async (t) => {
+  const page = openStandaloneBrowser(t);
+  await client.loadSmiles("c1ccncc1");
+  assert.equal(await client.documentIsDirty(), true);
+  const saved = await client.saveStudyDialog(false);
+  assert.equal(saved.cancelled, false);
+  assert.equal(saved.result.properties.formula, "C5H5N");
+  assert.equal(await client.documentIsDirty(), false);
+  const { name, bytes } = await onlyDownload(page);
+  assert.match(name, /\.chemz$/);
+  // The download is a study that opens again.
+  await client.loadSmiles("C");
+  const [dropped] = await engine.registerDroppedFiles([new File([bytes], name)]);
+  assert.equal((await client.openStudyDocument(dropped)).formula, "C5H5N");
+});
+
+test("standalone browser: exporting the structure downloads each format", async (t) => {
+  const page = openStandaloneBrowser(t);
+  await client.loadSmiles("c1ccccc1");
+  for (const [format, type, head] of [
+    ["svg", "image/svg+xml", "<svg"],
+    ["pdf", "application/pdf", "%PDF"],
+    ["png", "image/png", "\x89PNG"],
+  ]) {
+    const receipt = await client.exportStructureWithOptions({ format, transparentBg: true, outlineText: false, dpi: 300 });
+    assert.equal(receipt.ok, true, format);
+    const file = await onlyDownload(page);
+    assert.ok(file.name.endsWith(`.${format}`), file.name);
+    assert.ok(file.type.startsWith(type), file.type);
+    assert.ok(file.bytes.toString("latin1").startsWith(head), format);
+  }
+});
+
+test("standalone browser: exports the spectrum and copies its experimental text", async (t) => {
+  const page = openStandaloneBrowser(t);
+  await client.openLabExample("phenylacetaldehyde_nmr");
+  assert.ok((await client.spectraAnalyzeMultiplets(4)).length > 0);
+  for (const [format, head] of [["svg", "<svg"], ["pdf", "%PDF"]]) {
+    assert.equal((await client.spectraExportFigure({ format, transparentBg: true })).ok, true, format);
+    const file = await onlyDownload(page);
+    assert.ok(file.name.endsWith(`.${format}`), file.name);
+    assert.ok(file.bytes.toString("latin1").startsWith(head), format);
+  }
+  const text = await client.spectraDraftExperimental("acs", false);
+  assert.match(text, /^1H NMR/);
+  assert.equal(page.clipboard.length, 0);
+  assert.equal(await client.spectraDraftExperimental("acs", true), text);
+  assert.equal(page.clipboard.length, 1);
+  assert.equal(page.clipboard[0]["text/plain"].toString(), text);
+});
+
+test("standalone browser: copies the drawing as a picture or SVG, and SMILES as text", async (t) => {
+  const page = openStandaloneBrowser(t);
+  await client.loadSmiles("CCO");
+  assert.equal((await client.copyToClipboard("universal_mac_pdf14")).ok, true);
+  assert.equal(page.clipboard.length, 1);
+  const { "image/png": png, "text/plain": plain } = page.clipboard[0];
+  assert.ok(
+    png?.toString("latin1").startsWith("\x89PNG") || plain?.toString().startsWith("<svg"),
+    `copied only ${Object.keys(page.clipboard[0])}`,
+  );
+  assert.equal((await client.copyToClipboard("canonical_smiles")).ok, true);
+  assert.equal(page.clipboard.length, 2);
+  assert.match(page.clipboard[1]["text/plain"].toString(), /^(CCO|OCC)$/);
 });
 
 test("native apps never reach the browser engine", async () => {

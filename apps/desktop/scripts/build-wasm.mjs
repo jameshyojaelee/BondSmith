@@ -21,18 +21,29 @@ const rustflags = [
   .filter(Boolean)
   .join(" ");
 
+const env = {
+  CARGO_BUILD_JOBS: "2",
+  ...process.env,
+  PATH: `${path.join(cargoHome, "bin")}${path.delimiter}${process.env.PATH ?? ""}`,
+  RUSTFLAGS: rustflags,
+};
+
+// wasm-pack reads the crate without `--locked` first, which rewrites a stale Cargo.lock before the
+// locked build sees it. Checked here so that a stale lock file stops the build.
+execFileSync(
+  "cargo",
+  ["metadata", "--locked", "--format-version", "1", "--manifest-path", path.join(crateDir, "Cargo.toml")],
+  { stdio: ["ignore", "ignore", "inherit"], env },
+);
+
 execFileSync(
   "wasm-pack",
-  ["build", crateDir, "--release", "--target", "web", "--out-dir", outDir, "--out-name", "bondsmith_wasm"],
-  {
-    stdio: "inherit",
-    env: {
-      CARGO_BUILD_JOBS: "2",
-      ...process.env,
-      PATH: `${path.join(cargoHome, "bin")}${path.delimiter}${process.env.PATH ?? ""}`,
-      RUSTFLAGS: rustflags,
-    },
-  },
+  [
+    "build", crateDir, "--release", "--target", "web",
+    "--out-dir", outDir, "--out-name", "bondsmith_wasm",
+    "--", "--locked",
+  ],
+  { stdio: "inherit", env },
 );
 
 const wasm = fs.readFileSync(path.join(outDir, "bondsmith_wasm_bg.wasm"));

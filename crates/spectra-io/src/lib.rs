@@ -18,6 +18,7 @@
 #[cfg(target_arch = "wasm32")]
 extern crate bondsmith_memfs as std;
 
+pub mod adductome;
 pub mod bruker;
 pub mod bruker2d;
 pub mod csv_spectrum;
@@ -31,6 +32,22 @@ pub mod nmrpipe2d;
 pub mod varian;
 pub mod varian2d;
 
+pub use adductome::{
+    ADE_PROTONATED_MZ, AdductBuildRequest, AdductConfidenceTier, AdductMechanism, AdductPanelKind,
+    AdductScreenConfig, AdductScreenHit, AdductScreenReport, AdductomeError, CYT_PROTONATED_MZ,
+    ChargeStateEnvelope, CovalentAdductSpec, CustomElectrophile, CustomNucleophile,
+    DEOXYRIBOSE_NEUTRAL_LOSS_DA, DiagnosticMs2Rule, DiagnosticRuleKind, ELECTRON_MASS_DA,
+    ElectrophileCategory, ElectrophileInput, ElectrophilePreset, Element, ElementalFormula,
+    EsiChargeState, FORMIC_ACID_NEUTRAL_LOSS_DA, GSH_GLYCINE_NEUTRAL_LOSS_DA, GSH_PROTONATED_MZ,
+    GSH_PYROGLUTAMATE_NEUTRAL_LOSS_DA, GUA_PROTONATED_MZ, MAX_ADDUCT_STOICHIOMETRY,
+    MAX_ESI_CHARGE, MAX_FORMULA_DEPTH, MAX_FORMULA_LEN, MAX_ISOTOPE_OFFSET, MAX_SCREEN_CANDIDATES,
+    MAX_TOTAL_ATOMS, MatchedMs2Diagnostic, NucleophileClass, NucleophileInput, NucleophilePreset,
+    NucleophileSite, PROTON_MASS_DA, RIBOSE_NEUTRAL_LOSS_DA, SODIUM_ION_MASS_DA, THY_PROTONATED_MZ,
+    TheoreticalIsotopePeak, average_molecular_weight, build_adduct_panel, build_covalent_adduct,
+    builtin_electrophiles, builtin_nucleophiles, exact_monoisotopic_mass, format_formula_hill,
+    isotope_envelope_to_mzml_pairs, lookup_electrophile, lookup_nucleophile, nucleophile_preset,
+    parse_formula, screen_mzml_for_adducts, simulate_isotope_envelope,
+};
 pub use bruker::{
     AcquisitionParams, Bruker1D, BrukerReadOptions, ByteOrder, GroupDelaySource,
     MAX_BRUKER_FID_BYTES, MAX_BRUKER_PARAM_BYTES, NmrglueUnitConversion, ProcessedSpectrum,

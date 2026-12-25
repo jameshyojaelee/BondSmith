@@ -3,18 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D/2D NMR, LC-MS &amp; AI Handbook</title>
+    <title>BondSmith Guide Book - Chemical Drawing, 1D/2D NMR, LC-MS &amp; AI Handbook</title>
     <meta
       name="description"
-      content="Complete offline handbook for BondSmith v0.4.0: hover-key structure drawing, offline Name/CAS &amp; 64 templates, organometallics/polymers, TLC &amp; HELM builders, curved-arrow mechanism checker, ETKDGv3 3D conformers &amp; Boltzmann NOEs, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, CASE regioisomer referee, SI PDF/.docx/NMReData v2.0/chemfig exports, 23 local bondsmith-mcp tools, and a 1-page printable lab cheat sheet."
+      content="Complete offline handbook for BondSmith (main / next release): hover-key structure drawing, offline Name/CAS &amp; 64 templates, organometallics/polymers, TLC &amp; HELM builders, curved-arrow mechanism checker, ETKDGv3 3D conformers &amp; Boltzmann NOEs, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, CASE regioisomer referee, 25-gate structure verification, DFT-GIAO Boltzmann NMR &amp; DP4+, LC-HRMS/MS adductomics, SI PDF/.docx/NMReData v2.0/chemfig exports, 28 local bondsmith-mcp tools, the browser web app, and a 1-page printable lab cheat sheet."
     />
     <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/guide/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="BondSmith" />
-    <meta property="og:title" content="BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D/2D NMR &amp; MCP Handbook" />
+    <meta property="og:title" content="BondSmith Guide Book - Chemical Drawing, 1D/2D NMR &amp; MCP Handbook" />
     <meta
       property="og:description"
-      content="Complete offline handbook for BondSmith v0.4.0: hover-key structure drawing, TLC &amp; HELM builders, mechanism checker, ETKDGv3 3D conformers, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, CASE referee, SI PDF/.docx/NMReData v2.0/chemfig, and 23 local bondsmith-mcp tools."
+      content="Complete offline handbook for BondSmith (main / next release): hover-key structure drawing, TLC &amp; HELM builders, mechanism checker, ETKDGv3 3D conformers, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, CASE referee, 25-gate verification, DFT-GIAO/DP4+, adductomics, SI PDF/.docx/NMReData v2.0/chemfig, and 28 local bondsmith-mcp tools."
     />
     <meta property="og:url" content="https://jameshyojaelee.github.io/BondSmith/guide/" />
     <meta property="og:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
@@ -22,13 +22,13 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="BondSmith v0.4.0 showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
+      content="BondSmith showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="BondSmith v0.4.0 Guide Book - Chemical Drawing, 1D/2D NMR &amp; MCP Handbook" />
+    <meta name="twitter:title" content="BondSmith Guide Book - Chemical Drawing, 1D/2D NMR &amp; MCP Handbook" />
     <meta
       name="twitter:description"
-      content="Complete offline handbook for BondSmith v0.4.0: hover-key drawing, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, ETKDGv3 conformers, TLC/HELM/mechanism tools, SI PDF/.docx/NMReData v2.0/chemfig, CASE referee, and 23 local MCP tools."
+      content="Complete offline handbook for BondSmith (main / next release): hover-key drawing, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, ETKDGv3 conformers, TLC/HELM/mechanism tools, SI PDF/.docx/NMReData v2.0/chemfig, CASE referee, DFT-GIAO/DP4+, adductomics, and 28 local MCP tools."
     />
     <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="./assets/bondsmith-icon.svg" />
@@ -52,7 +52,7 @@
           <a class="bs-brand" href="#top" aria-label="BondSmith Guide Book home">
             <img src="./assets/bondsmith-icon.svg" alt="BondSmith" width="26" height="26" />
             <span>BondSmith</span>
-            <span class="bs-brand-badge">Guide · v0.4.0</span>
+            <span class="bs-brand-badge">Guide · main</span>
           </a>
         </div>
 
@@ -147,7 +147,7 @@
             <li>
               <a class="bs-toc-link" href="#ch-assign">
                 <span class="bs-toc-num">06</span>
-                <span>Shift Prediction, CASE Referee &amp; SI</span>
+                <span>Shift Prediction, CASE, DP4+ &amp; SI</span>
               </a>
             </li>
             <li>
@@ -174,7 +174,8 @@
         </div>
 
         <div class="bs-sidebar-foot">
-          <span>BondSmith v0.4.0 · MIT Open Source</span>
+          <span>BondSmith (main / next release) · MIT Open Source</span>
+          <span>Latest prebuilt installer: v0.4.0</span>
           <span>100% Offline · Zero Telemetry</span>
           <span>
             <a href="https://jameshyojaelee.github.io/BondSmith/download/" target="_blank" rel="noopener noreferrer">Download Portal</a>
@@ -188,20 +189,21 @@
       <main class="bs-main" id="guide-main">
         <!-- Cover Hero -->
         <section class="bs-hero" aria-label="Guide Book overview">
-          <div class="bs-eyebrow">Open Science Infra · Official Reference Handbook · v0.4.0</div>
+          <div class="bs-eyebrow">Open Science Infra · Official Reference Handbook · main / next release</div>
           <h1>BondSmith Guide Book<span style="color: var(--accent)">.</span></h1>
           <p class="bs-hero-lead">
             A concise, bench-ready manual for modern synthetic and analytical chemists. Master hover-key structure drawing,
             offline Name/CAS-to-Structure (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>N</kbd>) &amp; 64 curated templates, organometallics,
             polymers, TLC plates, HELM biopolymers, curved-arrow mechanism checking, ETKDGv3/MMFF94s 3D conformers &amp;
             Boltzmann NOEs, multi-vendor 120&nbsp;fps 1D &amp; 2D NMR + <code>.mzML</code> LC-MS/HRMS, Voigt deconvolution,
-            Fulmer trace impurities, qNMR, heteronuclei, CASE regioisomer ranking, SI PDF/<code>.docx</code>/NMReData v2.0/<code>chemfig</code>
-            exports, and 23 local <code>bondsmith-mcp</code> tools, all offline in one native studio.
+            Fulmer trace impurities, qNMR, heteronuclei, CASE regioisomer ranking, 25-gate structure verification, DFT-GIAO/DP4+
+            scoring, <code>.mzML</code> adductomics, SI PDF/<code>.docx</code>/NMReData v2.0/<code>chemfig</code>
+            exports, and 28 local <code>bondsmith-mcp</code> tools, all offline in one native studio.
           </p>
           <div class="bs-hero-meta">
-            <span class="bs-pill"><strong>v0.4.0</strong> · 8 Chapters</span>
-            <span class="bs-pill"><strong>23</strong> Local MCP Tools</span>
-            <span class="bs-pill"><strong>64</strong> Templates · <strong>1,000+</strong> Compounds</span>
+            <span class="bs-pill"><strong>main</strong> · 8 Chapters</span>
+            <span class="bs-pill"><strong>28</strong> Local MCP Tools</span>
+            <span class="bs-pill"><strong>64</strong> Templates · <strong>1,087</strong> Compounds</span>
             <span class="bs-pill"><strong>1D &amp; 2D NMR</strong> + <strong>.mzML</strong></span>
             <span class="bs-pill"><strong>6,589 / 6,589</strong> PubChem Zero-Overlap</span>
             <span class="bs-pill"><strong>45 / 45</strong> Real CC0 BMRB Bruker 1D</span>
@@ -234,7 +236,8 @@
             </div>
             <h2>Getting Started &amp; Workspace Tour</h2>
             <p class="bs-chapter-lead">
-              Install BondSmith on macOS, Windows, or Linux, understand the open <code>.chemz</code> study package format,
+              Install BondSmith on macOS, Windows, or Linux (or open the <a href="#sec-web-vs-desktop">browser web app</a>),
+              understand the open <code>.chemz</code> study package format,
               and navigate the three synchronized modes: Draw, Spectra, and Assign.
             </p>
           </header>
@@ -242,11 +245,15 @@
           <section class="bs-section" id="sec-install">
             <h3>Installing on macOS, Windows &amp; Linux</h3>
             <p>
-              Every BondSmith v0.4.0 installer is self-contained: it bundles <code>libchem_rdkit</code> (RDKit + CoordGen + InChI 1.07),
-              the <code>bondsmith-mcp</code> server (23 local MCP tools), a pure-Rust offline IUPAC parser + 1,000+ curated compound &amp; CAS
+              Every BondSmith desktop build is self-contained: it bundles <code>libchem_rdkit</code> (RDKit + CoordGen + InChI 1.07),
+              the <code>bondsmith-mcp</code> server, a pure-Rust offline IUPAC parser + 1,087 curated compounds (1,085 in <code>v0.4.0</code>) &amp; CAS
               dictionary, 64 curated templates, five permissive <code>OFL-1.1</code> font families, five publisher stylesheets,
-              four CC0 Bruker 1D NMR sample datasets, pure-Rust 1D/2D NMR &amp; <code>.mzML</code> readers, SI PDF/<code>.docx</code>/NMReData v2.0/LaTeX
-              compilers, and a 1-click Lab Examples Gallery. Zero accounts, zero license servers, and zero telemetry.
+              four CC0 Bruker 1D NMR sample datasets, and a 1-click Lab Examples Gallery. Prebuilt <code>v0.4.0</code> release
+              installers ship the core 1D NMR, CAD, and <strong>16 local MCP tools</strong> baseline; building from <code>main</code>
+              (and the upcoming next release) adds all <strong>28 local MCP tools</strong>, pure-Rust 2D NMR &amp; <code>.mzML</code>
+              LC-MS/HRMS readers, Voigt deconvolution, Fulmer impurities, qNMR, DFT-GIAO/DP4+, adductomics, 25-gate RDKit CASE,
+              TLC/HELM/mechanism tools, and SI PDF/<code>.docx</code>/NMReData v2.0/LaTeX compilers. Zero accounts, zero license
+              servers, and zero telemetry.
             </p>
             <div class="bs-grid-3">
               <div class="bs-card">
@@ -292,6 +299,71 @@ xattr -cr /Applications/BondSmith.app
 
 # Verify any release installer against SHA256SUMS.txt
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-web-vs-desktop">
+            <h3>Browser Web App vs Native Desktop</h3>
+            <p>
+              <strong>New on main (next release).</strong> The <a href="https://jameshyojaelee.github.io/BondSmith/app/" target="_blank" rel="noopener noreferrer">BondSmith Web App</a>
+              runs the Rust engine inside the page as WebAssembly, with nothing to install. Your files are read and processed in
+              the page, not uploaded. Use it for drawing and routine 1D NMR; use the desktop app for anything that needs RDKit,
+              2D NMR, LC-MS, or AI.
+            </p>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Task</th>
+                    <th>Browser (WASM)</th>
+                    <th>Native Desktop</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Drawing &amp; schemes</td>
+                    <td>Structures, schemes, journal styles, 64 templates, Name/CAS lookup, and the HELM builder.</td>
+                    <td>Adds RDKit canonical SMILES, InChIKeys, CIP labels, Clean Up 2D, TLC plates, and the mechanism checker.</td>
+                  </tr>
+                  <tr>
+                    <td>1D NMR</td>
+                    <td>Bruker, Varian/Agilent, JEOL, Magritek, JCAMP-DX, and CSV/TSV, with phasing, multiplets, deconvolution, Fulmer impurities, shift prediction, and auto-assign.</td>
+                    <td>Adds manual peak and multiplet editing, qNMR, pseudo-2D fits, and batch import.</td>
+                  </tr>
+                  <tr>
+                    <td>2D NMR, <code>.mzML</code> &amp; CASE</td>
+                    <td>Desktop only.</td>
+                    <td>Full support.</td>
+                  </tr>
+                  <tr>
+                    <td>3D conformers</td>
+                    <td>One approximate conformer from the pure-Rust fallback.</td>
+                    <td>RDKit ETKDGv3/MMFF94s ensembles, energies, and geometry measurements.</td>
+                  </tr>
+                  <tr>
+                    <td>Export</td>
+                    <td>SVG, PDF, PNG, CDX/CDXML, MOL/SDF, <code>chemfig</code>/TikZ, NMReData, and Experimental <code>.docx</code>.</td>
+                    <td>Adds the multi-page Supporting Information PDF.</td>
+                  </tr>
+                  <tr>
+                    <td>DFT-GIAO/DP4+, adductomics, 3D forward NMR &amp; 25 gates</td>
+                    <td>Desktop only.</td>
+                    <td>Full support.</td>
+                  </tr>
+                  <tr>
+                    <td>AI drawer &amp; MCP</td>
+                    <td>Desktop only.</td>
+                    <td>All 28 local MCP tools.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="bs-callout tip">
+              <div class="bs-callout-title">Two Habits for the Browser</div>
+              <p>
+                Compress Bruker, Varian, and Magritek folders to a <code>.zip</code> before dropping them on the page. Save a
+                <code>.chemz</code> before you close the tab: autosave recovery exists only in the desktop app.
+              </p>
             </div>
           </section>
 
@@ -349,7 +421,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             </div>
 
             <div class="bs-callout tip">
-              <div class="bs-callout-title">1-Click Lab Examples Gallery (Try v0.4.0 in Seconds)</div>
+              <div class="bs-callout-title">1-Click Lab Examples Gallery (Try BondSmith in Seconds)</div>
               <p>
                 Open the <strong>Lab Examples Gallery</strong> from the welcome bar or Command Palette (<kbd>⌘</kbd><kbd>K</kbd>) to
                 load curated end-to-end bench workflows in a single click: <strong>Suzuki–Miyaura Reaction + Stoichiometry</strong>,
@@ -361,11 +433,11 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <figure class="bs-figure">
               <img
                 src="./assets/paclitaxel-studio.png"
-                alt="BondSmith v0.4.0 showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt publication geometry on Obsidian Dark"
+                alt="BondSmith showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt publication geometry on Obsidian Dark"
                 loading="lazy"
               />
               <figcaption>
-                <strong>v0.4.0 Showcase Poster (Single Publication Geometry Engine):</strong> Paclitaxel rendered in canonical ACS <code>14.4 pt</code>
+                <strong>Showcase Poster (Single Publication Geometry Engine):</strong> Paclitaxel rendered in canonical ACS <code>14.4 pt</code>
                 bond geometry at 600&nbsp;DPI parity. The same pure-Rust layout engine drives the interactive canvas, PDF 1.4,
                 SVG, and PNG exports with zero ink overlaps.
               </figcaption>
@@ -1182,7 +1254,8 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
               <strong>JEOL <code>.jdf</code></strong>, <strong>Magritek Spinsolve</strong>, <strong>NMRPipe 2D</strong>,
               <strong>JCAMP-DX</strong>, <strong>CSV / TSV</strong>, and <strong>HUPO-PSI <code>.mzML</code> LC-MS/HRMS</strong>,
               with 120&nbsp;fps 2D contour viewports, manual peak/pivot/spline tools, Voigt deconvolution, Fulmer impurities,
-              qNMR purity, heteronuclear NMR, and verified bit-exact parity across 45 real CC0 BMRB experimental datasets.
+              qNMR purity, heteronuclear NMR, <a href="#sec-adductomics">covalent adduct screening</a>, and verified bit-exact parity
+              across 45 real CC0 BMRB experimental datasets.
             </p>
           </header>
 
@@ -1413,6 +1486,57 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             </div>
           </section>
 
+          <section class="bs-section" id="sec-adductomics">
+            <h3>LC-HRMS/MS Adductomics &amp; <code>.mzML</code> Diagnostic Screener</h3>
+            <p>
+              <strong>New on main (next release).</strong> Build covalent adducts with exact masses, then search an <code>.mzML</code> run for
+              them. Open <em>LC-HRMS/MS Adductomics &amp; .mzML Screener</em> from the Command Palette (<kbd>⌘</kbd><kbd>K</kbd>), or call
+              <code>build_or_screen_adductome</code> from the AI drawer or any connected MCP client (Chapter 07).
+            </p>
+            <ul>
+              <li><strong>Build (<code>mode: "build"</code>):</strong> Combine 18 DNA, RNA, protein, and glutathione sites (e.g., <code>dG_N7</code>, <code>CysSh</code>) with 26 electrophiles (e.g., <code>acrolein</code>, <code>styrene-oxide</code>, <code>bpde</code>), or enter custom formulas for either partner. You get the Hill formula, mass shift, ESI <code>m/z</code> up to <code>[M+6H]6+</code>, isotope envelope (up to M+8), and diagnostic fragments such as the 2'-deoxyribose loss (<code>116.0473 Da</code>).</li>
+              <li><strong>Curated panels (<code>panel</code>):</strong> <code>dna_adductome</code>, <code>microplastic_polymer_additives</code> (BADGE, BPA quinone, PET, phthalate, and styrene/PVC species), <code>oxidative_lipid_stress</code> (4-HNE, acrolein, MDA, glyoxals), and <code>protein_cysteine_probes</code>. For compounds outside these panels, pass up to 256 of your own entries in <code>adducts</code>.</li>
+              <li><strong>Screen (<code>mode: "screen"</code>):</strong> Point <code>mzml_path</code> at a run inside your workspace root. The screener finds each adduct's chromatographic apex, compares its isotope envelope, and checks nearby MS2 scans for diagnostic fragments. By default it looks for <code>[M+H]+</code> and <code>[M+Na]+</code>; set <code>charge_states</code> for others.</li>
+            </ul>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Confidence</th>
+                    <th>Evidence Required (Defaults)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Tier 1</td>
+                    <td>MS1 within <code>5 ppm</code>, isotope cosine of at least <code>0.90</code>, and a diagnostic MS2 match within <code>10 ppm</code>.</td>
+                  </tr>
+                  <tr>
+                    <td>Tier 2</td>
+                    <td>MS1 and isotope match, without diagnostic MS2 evidence.</td>
+                  </tr>
+                  <tr>
+                    <td>Tier 3</td>
+                    <td>MS1 exact mass, but the isotope envelope does not pass. Treat it as a lead, not an identification.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="bs-code-box">
+              <div class="bs-code-head">
+                <span>Screen a Run Against the DNA Panel (<code>build_or_screen_adductome</code>)</span>
+                <button type="button" class="bs-copy-btn">Copy</button>
+              </div>
+              <pre class="bs-code-pre"><code>{
+  "mode": "screen",
+  "panel": "dna_adductome",
+  "mzml_path": "runs/sample.mzML",
+  "ms1_ppm_tol": 5,
+  "ms2_ppm_tol": 10
+}</code></pre>
+            </div>
+          </section>
+
           <section class="bs-section" id="sec-nmr-parity">
             <h3>Verified Parity Against Real CC0 BMRB Experimental Datasets</h3>
             <p>
@@ -1451,7 +1575,8 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
             <p class="bs-chapter-lead">
               Go from raw 1D/2D NMR and HRMS data to publication-ready Supporting Information: predict ¹H/¹³C shifts
               offline, run 1-click optimal Hungarian auto-assign inside <code>⌘3 Assign</code>, rank competing regioisomers
-              or diastereomers with the offline CASE referee, and compile ACS, Nature, Wiley, or RSC experimental text,
+              or diastereomers with the offline CASE referee, audit them with <a href="#sec-25-gates">25 deterministic gates</a>,
+              score stereoisomers with <a href="#sec-dft-giao">DFT-GIAO and DP4+</a>, and compile ACS, Nature, Wiley, or RSC experimental text,
               multi-page SI PDFs, <code>.docx</code> files, and FAIR NMReData v2.0 archives.
             </p>
           </header>
@@ -1459,7 +1584,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
           <section class="bs-section" id="sec-shift-predict-autoassign">
             <h3>Offline ¹H / ¹³C Shift Predictor + 1-Click Hungarian Auto-Assign</h3>
             <p>
-              BondSmith v0.4.0 includes a 100% offline, pure-Rust chemical shift predictor coupled directly to an exact
+              BondSmith includes a 100% offline, pure-Rust chemical shift predictor coupled directly to an exact
               combinatorial assignment solver (no cloud server or external license required):
             </p>
             <div class="bs-grid-2">
@@ -1531,6 +1656,158 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                 </div>
               </li>
             </ol>
+          </section>
+
+          <section class="bs-section" id="sec-25-gates">
+            <h3>25-Gate RDKit CASE Verification &amp; 3D Forward NMR</h3>
+            <p>
+              <strong>New on main (next release).</strong> Before you trust a proposed structure, open <em>25-Gate RDKit CASE Verification</em> from
+              the Command Palette (<kbd>⌘</kbd><kbd>K</kbd>), or call <code>verify_structure_25_gates</code> from the AI drawer or any
+              connected MCP client. It checks up to 64 candidate SMILES against 25 deterministic gates, scores them with the CASE
+              referee, and returns a ranked list with an evidence trail.
+            </p>
+            <div class="bs-table-wrap">
+              <table class="bs-table">
+                <thead>
+                  <tr>
+                    <th>Gates</th>
+                    <th>What They Check</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>G01-G05</code></td>
+                    <td><strong>Valence &amp; electronics:</strong> RDKit sanitization, octet and valence limits, formal charge, radicals, and cumulated bonds in small rings.</td>
+                  </tr>
+                  <tr>
+                    <td><code>G06-G10</code></td>
+                    <td><strong>Formula &amp; mass:</strong> molecular formula, HRMS exact mass, double-bond equivalents, nitrogen rule, and a single connected component.</td>
+                  </tr>
+                  <tr>
+                    <td><code>G11-G15</code></td>
+                    <td><strong>Ring strain &amp; topology:</strong> Bredt's rule, strained <em>trans</em>-cycloalkenes, anti-aromatic small rings, three-membered ring junctions, and aromaticity.</td>
+                  </tr>
+                  <tr>
+                    <td><code>G16-G20</code></td>
+                    <td><strong>Stereochemistry &amp; symmetry:</strong> undefined or spurious stereocenters, <code>¹³C</code> signal count, total <code>¹H</code> integral, and HSQC/DEPT-135 carbon types.</td>
+                  </tr>
+                  <tr>
+                    <td><code>G21-G25</code></td>
+                    <td><strong>Functional groups &amp; duplicates:</strong> carbonyl, aldehyde, aromatic, and heteroatom-bound sp³ shifts, plus repeated InChIKeys among candidates.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <ul>
+              <li><strong>Read skipped gates:</strong> A gate without the data it needs reports <code>skipped</code>, not <code>pass</code>. Supply <code>¹H</code>, <code>¹³C</code>, HSQC, and integral data to activate <code>G18</code>-<code>G24</code>.</li>
+              <li><strong>Closed-loop repair:</strong> Each failed gate or contradicting peak returns a defect and a repair directive. One MCP call runs one audit; you or your AI client revise the SMILES and submit again.</li>
+              <li><strong>3D forward NMR (<code>predict_nmr_3d_forward</code>):</strong> Builds ETKDGv3/MMFF94s conformers and predicts <code>¹H</code>, <code>¹³C</code>, <code>¹⁹F</code>, <code>³¹P</code>, and <code>¹⁵N</code> shifts. Ring-current and McConnell terms (<code>¹H</code>) and gamma-gauche terms (<code>¹³C</code>) are added to an empirical baseline, then Boltzmann-averaged with Karplus <code>³J</code> couplings. Each shift carries an <code>uncertainty_ppm</code>. Set <code>use_forward_nmr_3d</code> to include this scoring in the 25-gate run.</li>
+              <li><strong>Local sidecar option:</strong> <code>sidecar_url</code> is reserved for a 3D model server on your own machine. Only <code>http://</code> addresses on <code>127.0.0.1</code>, <code>localhost</code>, or <code>[::1]</code> are accepted. This release validates the address, and the built-in predictor does the scoring.</li>
+            </ul>
+            <div class="bs-code-box">
+              <div class="bs-code-head">
+                <span>Compare Two Acetoxybenzoic Acid Isomers (<code>verify_structure_25_gates</code>)</span>
+                <button type="button" class="bs-copy-btn">Copy</button>
+              </div>
+              <pre class="bs-code-pre"><code>{
+  "candidates": [
+    { "label": "2-Acetoxybenzoic acid", "smiles": "CC(=O)Oc1ccccc1C(=O)O" },
+    { "label": "4-Acetoxybenzoic acid", "smiles": "CC(=O)Oc1ccc(cc1)C(=O)O" }
+  ],
+  "target_formula": "C9H8O4",
+  "observed_hrms_mh": 181.0495,
+  "observed_1h_ppm": [8.10, 7.60, 7.34, 7.13, 2.35],
+  "solvent": "CDCl3",
+  "use_forward_nmr_3d": true
+}</code></pre>
+            </div>
+          </section>
+
+          <section class="bs-section" id="sec-dft-giao">
+            <h3>DFT-GIAO Boltzmann NMR &amp; DP4+ Workbench</h3>
+            <p>
+              <strong>New on main (next release).</strong> When empirical shifts cannot separate two diastereomers, compare them with
+              quantum-chemical shieldings. Open <em>DFT-GIAO Boltzmann NMR &amp; DP4+</em> from the Command Palette
+              (<kbd>⌘</kbd><kbd>K</kbd>), or use the two MCP tools named below. BondSmith writes the input decks and analyzes the finished
+              outputs; you run ORCA, Gaussian, xTB, or CREST yourself on a workstation or cluster.
+            </p>
+            <ol class="bs-steps">
+              <li class="bs-step">
+                <span class="bs-step-num">1</span>
+                <div>
+                  <div class="bs-step-title">Write the Decks (<code>generate_dft_giao_deck</code>)</div>
+                  <div class="bs-step-body">
+                    Start from a SMILES (up to 64 ETKDGv3/MMFF94s conformers) or your own XYZ coordinates. Set
+                    <code>engine</code> to <code>orca6</code> or <code>gaussian16</code> for GIAO shieldings, or to
+                    <code>xtb_crest</code> for a conformer search. xTB and CREST return geometries and energies, not shieldings.
+                  </div>
+                </div>
+              </li>
+              <li class="bs-step">
+                <span class="bs-step-num">2</span>
+                <div>
+                  <div class="bs-step-title">Optimize, Then Run the NMR Job</div>
+                  <div class="bs-step-body">
+                    Each ORCA or Gaussian deck is a single-point NMR calculation. Optimize the geometries first, at the level named in the deck's
+                    <code>warnings</code>, because the scaling factors were fitted to that geometry. Then pass the optimized
+                    coordinates back through <code>atoms</code> (plus <code>conformers</code> for an ensemble) to write the final
+                    NMR decks.
+                  </div>
+                </div>
+              </li>
+              <li class="bs-step">
+                <span class="bs-step-num">3</span>
+                <div>
+                  <div class="bs-step-title">Average &amp; Scale (<code>analyze_dft_giao_nmr</code>)</div>
+                  <div class="bs-step-body">
+                    List one finished output per conformer in <code>output_paths</code>. BondSmith weights them at
+                    <code>298.15 K</code> (change with <code>temp_k</code>) and applies CHESHIRE linear scaling for the chosen
+                    <code>preset</code>. Add <code>experimental_shifts</code> to get MAE and RMSD.
+                  </div>
+                </div>
+              </li>
+              <li class="bs-step">
+                <span class="bs-step-num">4</span>
+                <div>
+                  <div class="bs-step-title">Score Stereoisomers with DP4+</div>
+                  <div class="bs-step-body">
+                    Pass 2 to 64 <code>dp4_candidates</code> assigned to the same experimental signals, each marked
+                    <code>sp2</code> or <code>sp3</code>. Use the averaged shielding (<code>sigma_iso_ppm</code> in the step 3
+                    report) as <code>shielding_ppm</code>, not the scaled shift. The report gives uDP4+, sDP4+, and combined DP4+
+                    probabilities.
+                  </div>
+                </div>
+              </li>
+            </ol>
+            <div class="bs-callout warn">
+              <div class="bs-callout-title">Match the DP4+ Level of Theory</div>
+              <p>
+                The deck presets are tuned for scaled shifts, and none matches a DP4+ parameter set. For DP4+, make separate decks
+                with <code>preset: "custom"</code> at B3LYP or mPW1PW91 with <code>6-31+G(d,p)</code> or
+                <code>6-311+G(d,p)</code> (gas phase or PCM chloroform), on <code>B3LYP/6-31G(d)</code> geometries, then set
+                both <code>dp4_level</code> and <code>shielding_level</code> to that level. A mismatch can reverse the ranking. When you average custom-level outputs, supply
+                your own <code>scaling_overrides</code> for each nucleus. DP4+ only ranks the candidates you submit, so a high probability does not
+                rule out an isomer you left out.
+              </p>
+            </div>
+            <div class="bs-code-box">
+              <div class="bs-code-head">
+                <span>Gaussian 16 Decks at the Default DP4+ Level (<code>generate_dft_giao_deck</code>)</span>
+                <button type="button" class="bs-copy-btn">Copy</button>
+              </div>
+              <pre class="bs-code-pre"><code>{
+  "engine": "gaussian16",
+  "smiles": "C[C@H](O)[C@@H](C)c1ccccc1",
+  "max_conformers": 10,
+  "preset": "custom",
+  "custom_level": {
+    "functional": "mPW1PW91",
+    "basis": "6-31+G(d,p)",
+    "solvent": "chloroform",
+    "solvent_model": "pcm"
+  }
+}</code></pre>
+            </div>
           </section>
 
           <section class="bs-section" id="sec-peaks-integrals">
@@ -1615,7 +1892,8 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
                 empirical additive increment models paired with Fulmer (2010) residual solvent tables and graph/3D NOE checks to
                 accelerate assignment and surface contradictions. They are <strong>not</strong> quantum-chemical DFT shift
                 calculations: always confirm stereochemistry, diastereotopic pairs, and closely spaced regioisomers with 2D NMR
-                (COSY/HSQC/HMBC/NOESY) or authentic standards.
+                (COSY/HSQC/HMBC/NOESY) or authentic standards. For quantum-chemical shifts, use the
+                <a href="#sec-dft-giao">DFT-GIAO workflow</a>.
               </p>
             </div>
           </section>
@@ -1795,12 +2073,12 @@ args = []</code></pre>
           </section>
 
           <section class="bs-section" id="sec-live-bridge">
-            <h3>Live Canvas Sync &amp; Complete MCP Tool Reference (23 Local MCP Tools)</h3>
+            <h3>Live Canvas Sync &amp; Complete MCP Tool Reference (28 Local MCP Tools)</h3>
             <p>
               Enable <strong>Live Canvas Sync</strong> in the MCP Hub (<kbd>⇧</kbd><kbd>⌘</kbd><kbd>I</kbd> → MCP). BondSmith
               opens a strictly loopback-only HTTP bridge with a per-session bearer token and live-PID verification
               (<code>live-bridge.json</code>), so when Claude Desktop, Codex, or Cursor calls <code>add_molecule_to_canvas</code>
-              or <code>build_reaction_scheme</code>, the reaction appears live in your open BondSmith window. All 23 local MCP tools:
+              or <code>build_reaction_scheme</code>, the reaction appears live in your open BondSmith window. All 28 local MCP tools:
             </p>
             <div class="bs-table-wrap">
               <table class="bs-table">
@@ -1902,6 +2180,26 @@ args = []</code></pre>
                   <tr>
                     <td><code>build_biopolymer_helm</code></td>
                     <td>Builds peptides, DNA, RNA, modified oligonucleotides (<code>2'-OMe</code>, <code>2'-F</code>, <code>LNA</code>, phosphorothioate <code>*</code>), or HELM 1.0 biopolymers offline, returning Hill formula, exact/average MW, multi-charge ESI <code>m/z</code> envelopes, canonical SMILES, monomer beads, and optional 2D canvas insertion.</td>
+                  </tr>
+                  <tr>
+                    <td><code>generate_dft_giao_deck</code></td>
+                    <td>Writes ORCA 5/6 or Gaussian 16 GIAO NMR input decks, or xTB/CREST conformer-search inputs, from <code>smiles</code> (up to 64 ETKDGv3/MMFF94s conformers) or explicit <code>atoms</code>. Takes a required <code>engine</code> plus optional <code>preset</code>, <code>custom_level</code>, <code>nuclei</code>, and <code>compute_j_couplings</code>, and returns deck text, run commands, and a 1-based atom map. <code>output_path</code> saves a single-conformer deck. The quantum-chemistry program runs separately.</td>
+                  </tr>
+                  <tr>
+                    <td><code>analyze_dft_giao_nmr</code></td>
+                    <td>Parses finished ORCA, Gaussian, or xTB/CREST outputs (<code>output_paths</code> or <code>output_texts</code>), Boltzmann-averages shieldings at <code>temp_k</code>, applies CHESHIRE linear scaling, and reports MAE/RMSD against <code>experimental_shifts</code>. Optional <code>dp4_candidates</code>, <code>dp4_level</code>, and <code>shielding_level</code> add uDP4+, sDP4+, and DP4+ probabilities for 2 to 64 stereoisomers.</td>
+                  </tr>
+                  <tr>
+                    <td><code>predict_nmr_3d_forward</code></td>
+                    <td>Predicts conformer-averaged <code>1H</code>, <code>13C</code>, <code>19F</code>, <code>31P</code>, and <code>15N</code> shifts and Karplus <code>3J</code> couplings from a <code>smiles</code>, itemizing ring-current, McConnell anisotropy, and gamma-gauche terms. Options include <code>max_conformers</code> (default 16), <code>solvent</code>, <code>temp_k</code>, and <code>nuclei</code>.</td>
+                  </tr>
+                  <tr>
+                    <td><code>build_or_screen_adductome</code></td>
+                    <td>With <code>mode</code> set to <code>build</code>, <code>screen</code>, or <code>list_presets</code>: builds covalent DNA, RNA, protein, and glutathione adducts (formula, mass shift, ESI <code>m/z</code>, isotope envelope, diagnostic fragments), or screens an <code>mzml_path</code> run against a curated <code>panel</code> or custom <code>adducts</code> with Tier 1-3 confidence.</td>
+                  </tr>
+                  <tr>
+                    <td><code>verify_structure_25_gates</code></td>
+                    <td>Audits 1 to 64 <code>candidates</code> against gates <code>G01</code>-<code>G25</code> and the CASE referee, using any supplied <code>target_formula</code>, <code>observed_hrms_mh</code>, 1D shifts, HSQC, HMBC, NOESY, and <code>observed_3j_hz</code>. Returns ranked gate reports, defects, repair directives, and a Markdown evidence trail. <code>use_forward_nmr_3d</code> adds 3D scoring.</td>
                   </tr>
                 </tbody>
               </table>
@@ -2117,7 +2415,7 @@ args = []</code></pre>
                 <div class="bs-cheatsheet-title">
                   <img src="./assets/bondsmith-icon.svg" alt="BondSmith" width="24" height="24" />
                   <div>
-                    <h4>BondSmith v0.4.0 Lab Cheat Sheet</h4>
+                    <h4>BondSmith Lab Cheat Sheet</h4>
                     <div class="bs-cheatsheet-sub">Mod = ⌘ (macOS) / Ctrl (Win·Linux) · MIT Open Source · Offline Studio</div>
                   </div>
                 </div>
@@ -2192,7 +2490,7 @@ args = []</code></pre>
                     <li><span>Copy InChIKey / Text</span><span><kbd>⇧⌘C</kbd></span></li>
                     <li><span>Smart Paste (CDXML/MOL/SMILES)</span><span><kbd>⌘V</kbd></span></li>
                     <li><span>Export CDX/SI PDF/DOCX/chemfig</span><span><kbd>⇧⌘E</kbd></span></li>
-                    <li><span>AI &amp; 23 MCP Tools / Guide Book</span><span><kbd>⇧⌘I</kbd> / <kbd>?</kbd></span></li>
+                    <li><span>AI &amp; 28 MCP Tools / Guide Book</span><span><kbd>⇧⌘I</kbd> / <kbd>?</kbd></span></li>
                     <li><span>Atomic Undo / Redo</span><span><kbd>⌘Z</kbd> / <kbd>⇧⌘Z</kbd></span></li>
                   </ul>
                 </div>
@@ -2302,7 +2600,7 @@ args = []</code></pre>
     </div>
 
     <footer class="bs-footer">
-      <span>BondSmith v0.4.0 Guide Book · MIT Open Source · Works 100% Offline</span>
+      <span>BondSmith Guide Book (main / next release) · MIT Open Source · Works 100% Offline</span>
       <span>
         <a href="https://jameshyojaelee.github.io/BondSmith/download/" target="_blank" rel="noopener noreferrer">Download Portal</a> ·
         <a href="https://github.com/jameshyojaelee/BondSmith" target="_blank" rel="noopener noreferrer">GitHub</a> ·

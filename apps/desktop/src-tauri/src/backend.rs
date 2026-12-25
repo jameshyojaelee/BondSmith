@@ -9686,6 +9686,7 @@ fn create_private_staging_dir(canon_parent: &Path) -> Result<PathBuf, String> {
         std::process::id(),
         Uuid::now_v7()
     ));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

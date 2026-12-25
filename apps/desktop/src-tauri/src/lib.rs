@@ -17,6 +17,8 @@ pub mod updater;
 pub mod v04_dto;
 pub mod v05_commands;
 pub mod v05_dto;
+pub mod v11_commands;
+pub mod v11_dto;
 #[cfg(test)]
 mod scheme_tests;
 #[cfg(test)]
@@ -424,6 +426,15 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::reorder_compounds,
             commands::list_compound_spectra,
             commands::select_compound_spectrum,
+            // v1.1 engines (8 commands: DFT-GIAO, 3D forward NMR, Adductomics, 25-gate CASE)
+            v11_commands::nmr_generate_dft_deck,
+            v11_commands::nmr_save_dft_deck_file,
+            v11_commands::nmr_parse_dft_boltzmann,
+            v11_commands::nmr_score_dp4_plus,
+            v11_commands::nmr_predict_3d_forward,
+            v11_commands::ms_build_covalent_adduct,
+            v11_commands::ms_screen_mzml_adducts,
+            v11_commands::ai_verify_structure_25_gates,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BondSmith Tauri application")

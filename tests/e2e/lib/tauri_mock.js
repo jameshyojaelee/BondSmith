@@ -3892,6 +3892,9 @@
     },
     ms_extract_eic: (a) => {
       const r = a.req || a || {};
+      if (!mock.mzml) {
+        throw new Error('no active .mzML LC-HRMS/MS run is loaded; load an .mzML file first');
+      }
       const targetMz = Number(r.target_mz ?? 207.138);
       const isEtOAc = Math.abs(targetMz - 89.06) < 0.5;
       const apexRt = isEtOAc ? 1.65 : Math.abs(targetMz - 207.14) < 30 || Math.abs(targetMz - 181.05) < 30 ? 4.28 : 3.42;
@@ -4840,6 +4843,977 @@
         spectra_1d: currentSpectraDto(),
         spectra_2d: null,
         message: `Selected 1D spectrum ${s1d.name}`,
+      };
+    },
+
+    // ---- 5. BondSmith v1.1: DFT-GIAO, 3D Forward NMR, Adductomics & 25-Gate CASE ----
+    nmr_generate_dft_deck: (a) => {
+      const r = a.req || a || {};
+      const engine = String(r.engine || 'orca');
+      const preset = String(r.preset || 'mpw1pw91_6311g2dp_chcl3');
+      const title = String(r.title || activeCompound().label || 'BondSmith_Molecule').trim() || 'BondSmith_Molecule';
+      const charge = Number.isFinite(Number(r.charge)) ? Number(r.charge) : 0;
+      const mult = Number.isFinite(Number(r.multiplicity)) ? Number(r.multiplicity) : 1;
+      const nprocs = Number.isFinite(Number(r.nprocs)) ? Number(r.nprocs) : 4;
+      const maxcore = Number.isFinite(Number(r.maxcore_mb)) ? Number(r.maxcore_mb) : 2000;
+      const nuclei = Array.isArray(r.nuclei) && r.nuclei.length > 0 ? r.nuclei : ['1H', '13C'];
+      const jFlag = Boolean(r.compute_j_couplings);
+      const ext = engine === 'gaussian' ? '.gjf' : engine === 'xtb_crest' ? '.xyz' : '.inp';
+      const slug = title.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32) || 'molecule';
+      const fileName = `${slug}_conf01${ext}`;
+      const coordLines = [
+        '  C    0.00000    1.39100    0.01200',
+        '  C    1.20500    0.69500   -0.01400',
+        '  C    1.20500   -0.69600   -0.01100',
+        '  C    0.00000   -1.39100    0.01500',
+        '  O    2.48200   -1.34100   -0.04200',
+        '  H   -0.00100    2.47800    0.02100',
+        '  H    2.14700    1.23900   -0.03200',
+      ];
+      let deck;
+      let commands;
+      if (engine === 'gaussian') {
+        const jOpt = jFlag ? ',SpinSpin,Mixed' : '';
+        deck = [
+          `%nprocshared=${nprocs}`,
+          `%mem=${nprocs * maxcore}MB`,
+          `#p mPW1PW91/6-311+G(2d,p) NMR=(GIAO${jOpt}) SCRF=(SMD,Solvent=Chloroform)`,
+          '',
+          `${title} (${preset})`,
+          '',
+          `${charge} ${mult}`,
+          ...coordLines.map((l) => l.trim()),
+          '',
+        ].join('\n');
+        commands = [{ program: 'g16', args: [fileName] }];
+      } else if (engine === 'xtb_crest') {
+        deck = [
+          String(coordLines.length),
+          `${title} conf_01 (${preset})`,
+          ...coordLines.map((l) => l.trim()),
+          '',
+        ].join('\n');
+        commands = [{ program: 'crest', args: [fileName, '--gfn2', '--alpb', 'chcl3', '-T', String(nprocs)] }];
+      } else {
+        const eprLines = [];
+        if (nuclei.includes('1H')) eprLines.push(`  Nuclei = all H { shift${jFlag ? ', ssall' : ''} }`);
+        if (nuclei.includes('13C')) eprLines.push(`  Nuclei = all C { shift${jFlag ? ', ssall' : ''} }`);
+        if (nuclei.includes('19F')) eprLines.push('  Nuclei = all F { shift }');
+        if (nuclei.includes('31P')) eprLines.push('  Nuclei = all P { shift }');
+        if (nuclei.includes('15N')) eprLines.push('  Nuclei = all N { shift }');
+        if (eprLines.length === 0) eprLines.push('  Nuclei = all H { shift }');
+        deck = [
+          `# BondSmith DFT-GIAO ORCA 6 input (${preset})`,
+          '! mPW1PW91 6-311+G(2d,p) NMR SMD(Chloroform) TightSCF',
+          `%pal nprocs ${nprocs} end`,
+          `%maxcore ${maxcore}`,
+          '%eprnmr',
+          ...eprLines,
+          'end',
+          `* xyz ${charge} ${mult}`,
+          ...coordLines,
+          '*',
+          '',
+        ].join('\n');
+        commands = [{ program: 'orca', args: [fileName] }];
+      }
+      return {
+        ok: true,
+        decks: [
+          {
+            engine,
+            preset,
+            conformer_label: 'conf_01',
+            conformer_index: 0,
+            file_name: fileName,
+            deck,
+            commands,
+            atom_map: [
+              { scene_atom_id: 'a_1', element: 'C', qm_index: 1 },
+              { scene_atom_id: 'a_2', element: 'C', qm_index: 2 },
+              { scene_atom_id: 'a_3', element: 'C', qm_index: 3 },
+              { scene_atom_id: 'a_4', element: 'C', qm_index: 4 },
+              { scene_atom_id: 'a_5', element: 'O', qm_index: 5 },
+              { scene_atom_id: null, element: 'H', qm_index: 6 },
+              { scene_atom_id: null, element: 'H', qm_index: 7 },
+            ],
+            warnings: [],
+          },
+        ],
+        warnings: [],
+        error: null,
+      };
+    },
+    nmr_save_dft_deck_file: (a) => {
+      const r = a.req || a || {};
+      const ALLOWED_EXTS = ['inp', 'gjf', 'com', 'xyz', 'txt'];
+      const rawPath = String(r.output_path || r.file_name || '').trim();
+      if (!rawPath) {
+        throw new Error('output_path must not be empty');
+      }
+      if (/[\x00-\x1f\x7f]/.test(rawPath)) {
+        throw new Error('output_path must not contain control characters');
+      }
+      if (rawPath.split(/[\\/]+/).includes('..')) {
+        throw new Error('output_path must not contain parent-directory traversal');
+      }
+      if (r.file_extension) {
+        const reqExt = String(r.file_extension).trim().replace(/^\./, '').toLowerCase();
+        if (!ALLOWED_EXTS.includes(reqExt)) {
+          throw new Error(`unsupported file_extension \`${r.file_extension}\` (expected one of: .inp, .gjf, .com, .xyz, .txt)`);
+        }
+      }
+      const extMatch = /\.([A-Za-z0-9]+)$/.exec(rawPath);
+      const ext = extMatch ? extMatch[1].toLowerCase() : '';
+      if (!ALLOWED_EXTS.includes(ext)) {
+        throw new Error(`output path \`${rawPath}\` does not have an allowed DFT deck extension (.inp, .gjf, .com, .xyz, .txt)`);
+      }
+      const content = String(r.content ?? r.deck ?? '');
+      const bytes_written = new TextEncoder().encode(content).length;
+      mock.lastSavedDftDeck = { path: rawPath, engine: r.engine || 'orca', bytes: bytes_written };
+      return {
+        ok: true,
+        cancelled: false,
+        saved_path: rawPath,
+        bytes_written,
+        message: `Saved ${bytes_written} bytes to ${rawPath}`,
+      };
+    },
+    nmr_parse_dft_boltzmann: (a) => {
+      const r = a.req || a || {};
+      const outputs = Array.isArray(r.conformer_outputs) ? r.conformer_outputs : [];
+      if (outputs.length === 0) {
+        throw new Error('conformer_outputs must contain at least one QM output');
+      }
+      const tempK = Number(r.temperature_k ?? 298.15);
+      if (!Number.isFinite(tempK) || tempK < 1.0 || tempK > 2000.0) {
+        throw new Error(`temperature_k (${tempK}) must be finite and within 1..=2000 K`);
+      }
+      for (const entry of outputs) {
+        const text = String(entry?.content ?? '');
+        const hasOrca =
+          (/\* O\s+R\s+C\s+A \*|CHEMICAL SHIELDING SUMMARY|FINAL SINGLE POINT ENERGY/.test(text) &&
+            /^\s*\d+\s+[A-Z][a-z]?\s+[-+]?\d+(?:\.\d+)?\s+[-+]?\d+(?:\.\d+)?/m.test(text));
+        const hasGaussian =
+          /SCF GIAO Magnetic shielding tensor/i.test(text) && /Isotropic\s*=/i.test(text);
+        const lines = text.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const hasXtbXyz =
+          lines.length >= 3 &&
+          /^\d+$/.test(lines[0]) &&
+          Number(lines[0]) >= 1 &&
+          /^[A-Z][a-z]?\s+[-+]?\d+(?:\.\d+)?\s+[-+]?\d+(?:\.\d+)?\s+[-+]?\d+(?:\.\d+)?/.test(lines[2]);
+        if (!hasOrca && !hasGaussian && !hasXtbXyz) {
+          throw new Error(
+            `Could not parse QM output "${entry?.label || 'conformer'}": expected valid ORCA shielding table (index, element, isotropic, anisotropy), Gaussian GIAO log, or xTB XYZ ensemble.`,
+          );
+        }
+      }
+      const preset = String(r.preset || 'mpw1pw91_6311g2dp_chcl3');
+      const energySource = String(r.energy_source || 'auto');
+      const relKcal = outputs.map((_, idx) => Number((idx * 0.54).toFixed(3)));
+      const R_KCAL = 0.00198720425864;
+      const rawWeights = relKcal.map((de) => Math.exp(-de / (R_KCAL * tempK)));
+      const wSum = rawWeights.reduce((acc, v) => acc + v, 0) || 1;
+      const conformers = outputs.map((o, idx) => ({
+        label: o.label || `conf_${String(idx + 1).padStart(2, '0')}.out`,
+        energy_hartree: Number((-656.81245 + relKcal[idx] / 627.5095).toFixed(6)),
+        relative_energy_kcal_mol: relKcal[idx],
+        weight: Number((rawWeights[idx] / wSum).toFixed(5)),
+        retained: true,
+      }));
+      const expMap = new Map();
+      for (const item of Array.isArray(r.experimental_shifts) ? r.experimental_shifts : []) {
+        if (Number.isInteger(item.atom_index) && Number.isFinite(item.shift_ppm)) {
+          expMap.set(item.atom_index, Number(item.shift_ppm));
+        }
+      }
+      const baseShifts = [
+        { atom_index: 1, element: 'C', nucleus: '13C', equivalence_class: 1, sigma_iso_ppm: 12.64, shift_ppm: 179.48, defExp: 179.8 },
+        { atom_index: 2, element: 'C', nucleus: '13C', equivalence_class: 2, sigma_iso_ppm: 45.82, shift_ppm: 140.82, defExp: 140.8 },
+        { atom_index: 3, element: 'C', nucleus: '13C', equivalence_class: 3, sigma_iso_ppm: 141.15, shift_ppm: 45.05, defExp: 45.1 },
+        { atom_index: 4, element: 'H', nucleus: '1H', equivalence_class: 4, sigma_iso_ppm: 24.48, shift_ppm: 7.22, defExp: 7.22 },
+        { atom_index: 5, element: 'H', nucleus: '1H', equivalence_class: 5, sigma_iso_ppm: 24.61, shift_ppm: 7.10, defExp: 7.11 },
+        { atom_index: 6, element: 'H', nucleus: '1H', equivalence_class: 6, sigma_iso_ppm: 28.05, shift_ppm: 3.71, defExp: 3.71 },
+        { atom_index: 7, element: 'H', nucleus: '1H', equivalence_class: 7, sigma_iso_ppm: 29.32, shift_ppm: 2.45, defExp: 2.45 },
+      ];
+      const shifts = baseShifts.map((row) => {
+        const exp = expMap.has(row.atom_index) ? expMap.get(row.atom_index) : row.defExp;
+        const err = exp !== null ? Number((row.shift_ppm - exp).toFixed(4)) : null;
+        return {
+          atom_index: row.atom_index,
+          element: row.element,
+          nucleus: row.nucleus,
+          equivalence_class: row.equivalence_class,
+          sigma_iso_ppm: row.sigma_iso_ppm,
+          shift_ppm: row.shift_ppm,
+          experimental_ppm: exp,
+          error_ppm: err,
+        };
+      });
+      const statsFor = (nuc) => {
+        const errs = shifts.filter((s) => s.nucleus === nuc && s.error_ppm !== null).map((s) => Math.abs(s.error_ppm));
+        if (errs.length === 0) return null;
+        const mae = errs.reduce((x, y) => x + y, 0) / errs.length;
+        const rmsd = Math.sqrt(errs.reduce((x, y) => x + y * y, 0) / errs.length);
+        return {
+          nucleus: nuc,
+          count: errs.length,
+          mae_ppm: Number(mae.toFixed(4)),
+          rmsd_ppm: Number(rmsd.toFixed(4)),
+          max_abs_err_ppm: Number(Math.max(...errs).toFixed(4)),
+          corrected_mae_ppm: Number((mae * 0.72).toFixed(4)),
+          fit_slope: 1.002,
+          fit_intercept_ppm: -0.02,
+        };
+      };
+      const error_stats = ['1H', '13C'].map(statsFor).filter(Boolean);
+      return {
+        ok: true,
+        preset,
+        temperature_k: tempK,
+        energy_source: energySource === 'auto' ? 'electronic' : energySource,
+        conformers,
+        shifts,
+        couplings: [
+          { class_a: 6, nucleus_a: '1H', count_a: 1, class_b: 7, nucleus_b: '1H', count_b: 2, j_hz: 7.2 },
+        ],
+        scaling: [
+          { nucleus: '1H', slope: -1.0936, intercept: 31.8018, reference_compound: 'TMS', provenance: 'published_fit', source: 'CHESHIRE 1b' },
+          { nucleus: '13C', slope: -1.0533, intercept: 186.5242, reference_compound: 'TMS', provenance: 'published_fit', source: 'CHESHIRE 1b' },
+        ],
+        error_stats,
+        warnings: [],
+        error: null,
+      };
+    },
+    nmr_score_dp4_plus: (a) => {
+      const r = a.req || a || {};
+      const cands = Array.isArray(r.candidates) ? r.candidates : [];
+      if (cands.length < 2) {
+        return { ok: false, report: null, error: 'DP4+ requires at least 2 candidate isomers.' };
+      }
+      const level = String(r.options?.level || 'mpw1pw91631_pcm');
+      const tmsH = Number(r.options?.tms?.h_ppm ?? 31.559992);
+      const tmsC = Number(r.options?.tms?.c_ppm ?? 196.609475);
+      const evalCand = (cand) => {
+        const obs = Array.isArray(cand.observations) ? cand.observations : [];
+        let hErrs = [];
+        let cErrs = [];
+        for (const o of obs) {
+          const calcShift = o.computed?.kind === 'shielding'
+            ? (o.nucleus === '1H' ? tmsH : tmsC) - Number(o.computed.ppm)
+            : Number(o.computed?.ppm ?? 0);
+          const err = Math.abs(calcShift - Number(o.experimental_ppm));
+          if (o.nucleus === '1H') hErrs.push(err);
+          else cErrs.push(err);
+        }
+        const hMae = hErrs.length ? hErrs.reduce((x, y) => x + y, 0) / hErrs.length : 0;
+        const cMae = cErrs.length ? cErrs.reduce((x, y) => x + y, 0) / cErrs.length : 0;
+        const llH = hErrs.length ? -(hErrs.reduce((acc, e) => acc + (e / 0.16) ** 2, 0)) : 0;
+        const llC = cErrs.length ? -(cErrs.reduce((acc, e) => acc + (e / 2.0) ** 2, 0)) : 0;
+        return {
+          label: cand.label,
+          hasH: hErrs.length > 0,
+          hasC: cErrs.length > 0,
+          hMae,
+          cMae,
+          hMax: hErrs.length ? Math.max(...hErrs) : 0,
+          cMax: cErrs.length ? Math.max(...cErrs) : 0,
+          llH,
+          llC,
+          llAll: llH + llC,
+        };
+      };
+      const metrics = cands.map(evalCand);
+      const softmaxPct = (vals) => {
+        const m = Math.max(...vals);
+        const exps = vals.map((v) => Math.exp(Math.max(-60, v - m)));
+        const sum = exps.reduce((x, y) => x + y, 0) || 1;
+        return exps.map((e) => Number(((e / sum) * 100).toFixed(2)));
+      };
+      const hasH = metrics.some((m) => m.hasH);
+      const hasC = metrics.some((m) => m.hasC);
+      const uAll = softmaxPct(metrics.map((m) => m.llAll * 0.9));
+      const sAll = softmaxPct(metrics.map((m) => m.llAll * 1.05));
+      const dp4All = softmaxPct(metrics.map((m) => m.llAll * 1.2));
+      const dp4H = hasH ? softmaxPct(metrics.map((m) => m.llH * 1.15)) : metrics.map(() => null);
+      const dp4C = hasC ? softmaxPct(metrics.map((m) => m.llC * 1.15)) : metrics.map(() => null);
+      const ranked = metrics
+        .map((m, i) => ({
+          label: m.label,
+          rank: 0,
+          udp4_plus: { h_pct: dp4H[i], c_pct: dp4C[i], all_pct: uAll[i] },
+          sdp4_plus: { h_pct: dp4H[i], c_pct: dp4C[i], all_pct: sAll[i] },
+          dp4_plus: { h_pct: dp4H[i], c_pct: dp4C[i], all_pct: dp4All[i] },
+          ln_likelihood: Number(m.llAll.toFixed(3)),
+          h_fit: m.hasH ? { slope: 1.01, intercept_ppm: -0.02, corrected_mae_ppm: Number((m.hMae * 0.8).toFixed(3)), max_abs_err_ppm: Number(m.hMax.toFixed(3)) } : null,
+          c_fit: m.hasC ? { slope: 1.02, intercept_ppm: -0.25, corrected_mae_ppm: Number((m.cMae * 0.8).toFixed(3)), max_abs_err_ppm: Number(m.cMax.toFixed(3)) } : null,
+        }))
+        .sort((x, y) => y.dp4_plus.all_pct - x.dp4_plus.all_pct)
+        .map((item, idx) => ({ ...item, rank: idx + 1 }));
+      return {
+        ok: true,
+        report: {
+          parameter_level: level,
+          candidates: ranked,
+          best_label: ranked[0].label,
+          warnings: [],
+        },
+        error: null,
+      };
+    },
+    nmr_predict_3d_forward: (a) => {
+      const r = a.req || a || {};
+      return {
+        ok: true,
+        smiles: String(r.smiles || activeCompound().smiles || 'CC(=O)Oc1ccccc1C(=O)O'),
+        conformer_count: 2,
+        method: 'etkdgv3_mmff94s',
+        used_rdkit: true,
+        force_field: 'mmff94s',
+        used_sidecar: false,
+        sidecar: null,
+        sidecar_error: null,
+        elapsed_ms: 4.2,
+        solvent: String(r.solvent || 'CDCl3'),
+        temperature_k: Number(r.temperature_k ?? 298.15),
+        conformer_weights: [0.68, 0.32],
+        shifts: [
+          {
+            atom_index: 0,
+            atom_id: 1,
+            nucleus: '1H',
+            base_hose_ppm: 7.18,
+            ring_current_delta_ppm: 0.04,
+            anisotropy_delta_ppm: 0.0,
+            gamma_gauche_delta_ppm: 0.0,
+            predicted_ppm: 7.22,
+            conformer_std_ppm: 0.03,
+            uncertainty_ppm: 0.14,
+            exchangeable: false,
+            rotor_averaged: false,
+            environment: 'Aromatic CH',
+            hose_code: 'H-1;C(CC/CC,C)',
+            per_conformer: [],
+          },
+          {
+            atom_index: 1,
+            atom_id: 2,
+            nucleus: '13C',
+            base_hose_ppm: 141.1,
+            ring_current_delta_ppm: 0.0,
+            anisotropy_delta_ppm: 0.0,
+            gamma_gauche_delta_ppm: -0.3,
+            predicted_ppm: 140.8,
+            conformer_std_ppm: 0.18,
+            uncertainty_ppm: 1.4,
+            exchangeable: false,
+            rotor_averaged: false,
+            environment: 'Aromatic Cq',
+            hose_code: 'C-3;CC(C/C)',
+            per_conformer: [],
+          },
+        ],
+        couplings: [
+          {
+            kind: '3J_HH',
+            path: [0, 1, 2, 3],
+            atom_ids: [1, 4],
+            pathway: 'Haasnoot-de Leeuw-Altona',
+            j_hz: 7.2,
+            conformer_std_hz: 0.3,
+            exchangeable: false,
+            rotor_averaged: false,
+            per_conformer: [],
+          },
+        ],
+        aromatic_rings: [{ atom_indices: [0, 1, 2, 3, 4, 5], relative_intensity: 1.0 }],
+        warnings: [],
+      };
+    },
+    ms_build_covalent_adduct: (a) => {
+      const r = a.req || a || {};
+      const PROTON = 1.007276466621;
+      const SODIUM = 22.989220702;
+      const MONO = {
+        C: 12.0, H: 1.00782503223, N: 14.00307400443, O: 15.99491461957,
+        S: 31.9720711744, P: 30.97376199842, F: 18.99840316273, Cl: 34.968852682,
+        Br: 78.9183376, I: 126.9044719, Si: 27.97692653465, B: 11.00930536,
+        Na: 22.989769282, K: 38.9637064864, Pt: 194.9647911, Se: 79.9165218,
+      };
+      const AVG = {
+        C: 12.0107, H: 1.00794, N: 14.0067, O: 15.9994, S: 32.065, P: 30.973762,
+        F: 18.998403, Cl: 35.453, Br: 79.904, I: 126.90447, Si: 28.0855, B: 10.811,
+        Na: 22.989769, K: 39.0983, Pt: 195.084, Se: 78.971,
+      };
+      const NUC = {
+        CysSh: { label: 'Cys-SH', formula: 'C3H7NO2S' },
+        Glutathione: { label: 'Glutathione (GSH)', formula: 'C10H17N3O6S', gsh: true },
+        LysNh2: { label: 'Lys-ε-NH2', formula: 'C6H14N2O2' },
+        HisN: { label: 'His-N', formula: 'C6H9N3O2' },
+        ArgGuanidino: { label: 'Arg', formula: 'C6H14N4O2' },
+        NTermNh2: { label: 'N-term (Hb-Val)', formula: 'C5H11NO2' },
+        TyrOh: { label: 'Tyr-OH', formula: 'C9H11NO3' },
+        SerOh: { label: 'Ser-OH', formula: 'C3H7NO3' },
+        dG_N2: { label: 'dG-N2', formula: 'C10H13N5O4', sugar: 'deoxyribose', baseMz: 152.0567, baseLabel: '[Gua+H]+' },
+        dG_N7: { label: 'dG-N7', formula: 'C10H13N5O4', sugar: 'deoxyribose', baseMz: 152.0567, baseLabel: '[Gua+H]+' },
+        dG_N7_depurinated: { label: 'Gua-N7 (depurinated)', formula: 'C5H5N5O', baseMz: 152.0567, baseLabel: '[Gua+H]+' },
+        dG_O6: { label: 'dG-O6', formula: 'C10H13N5O4', sugar: 'deoxyribose', baseMz: 152.0567, baseLabel: '[Gua+H]+' },
+        dA_N6: { label: 'dA-N6', formula: 'C10H13N5O3', sugar: 'deoxyribose', baseMz: 136.0618, baseLabel: '[Ade+H]+' },
+        dC_N4: { label: 'dC-N4', formula: 'C9H13N3O4', sugar: 'deoxyribose', baseMz: 112.0505, baseLabel: '[Cyt+H]+' },
+        dT_O4: { label: 'dT-O4', formula: 'C10H14N2O5', sugar: 'deoxyribose', baseMz: 127.0502, baseLabel: '[Thy+H]+' },
+        rG_N7: { label: 'rG-N7', formula: 'C10H13N5O5', sugar: 'ribose', baseMz: 152.0567, baseLabel: '[Gua+H]+' },
+        rA_N6: { label: 'rA-N6', formula: 'C10H13N5O4', sugar: 'ribose', baseMz: 136.0618, baseLabel: '[Ade+H]+' },
+        rC_N4: { label: 'rC-N4', formula: 'C9H13N3O5', sugar: 'ribose', baseMz: 112.0505, baseLabel: '[Cyt+H]+' },
+      };
+      const ELEC = {
+        acrolein: { label: 'Acrolein', formula: 'C3H4O' },
+        '4-hne': { label: '4-HNE', formula: 'C9H16O2' },
+        mda: { label: 'MDA', formula: 'C3H4O2' },
+        glyoxal: { label: 'Glyoxal', formula: 'C2H2O2' },
+        methylglyoxal: { label: 'Methylglyoxal', formula: 'C3H4O2' },
+        formaldehyde: { label: 'Formaldehyde', formula: 'CH2O' },
+        acetaldehyde: { label: 'Acetaldehyde', formula: 'C2H4O' },
+        crotonaldehyde: { label: 'Crotonaldehyde', formula: 'C4H6O' },
+        'styrene-oxide': { label: 'Styrene oxide', formula: 'C8H8O' },
+        badge: { label: 'BADGE', formula: 'C21H24O4' },
+        'bpa-o-quinone': { label: 'BPA-o-quinone', formula: 'C15H14O3' },
+        bhet: { label: 'BHET (PET)', formula: 'C12H14O6' },
+        'terephthalic-acid': { label: 'Terephthalic acid', formula: 'C8H6O4' },
+        mehp: { label: 'MEHP', formula: 'C16H22O4' },
+        dbp: { label: 'DBP', formula: 'C16H22O4' },
+        'epsilon-caprolactam': { label: 'Epsilon-caprolactam', formula: 'C6H11NO' },
+        acrylamide: { label: 'Acrylamide', formula: 'C3H5NO' },
+        'vinyl-chloride-epoxide': { label: 'Vinyl chloride epoxide', formula: 'C2H3ClO' },
+        'ethylene-oxide': { label: 'Ethylene oxide', formula: 'C2H4O' },
+        'propylene-oxide': { label: 'Propylene oxide', formula: 'C3H6O' },
+        bpde: { label: 'BPDE', formula: 'C20H14O3' },
+        nem: { label: 'NEM', formula: 'C6H7NO2' },
+        iam: { label: 'IAM', formula: 'C2H4INO' },
+        '4-vinylpyridine': { label: '4-Vinylpyridine', formula: 'C7H7N' },
+        cisplatin: { label: 'Cisplatin [Pt(NH3)2]', formula: 'H6N2Pt' },
+        chlorambucil: { label: 'Chlorambucil', formula: 'C14H19Cl2NO2' },
+      };
+      const MECH_LABELS = {
+        michael_addition: 'Michael Addition',
+        epoxide_ring_opening: 'Epoxide Ring Opening',
+        schiff_base: 'Schiff Base (-H2O)',
+        acylation: 'Acylation',
+        sn2_alkylation: 'SN2 Alkylation',
+        crosslink: 'Crosslink',
+      };
+      const parseF = (str) => {
+        const counts = {};
+        const re = /(Cl|Br|Si|Na|Pt|Se|[CHNOPSFIBK])(\d*)/g;
+        let m;
+        while ((m = re.exec(String(str || ''))) !== null) {
+          counts[m[1]] = (counts[m[1]] || 0) + (m[2] ? Number(m[2]) : 1);
+        }
+        return counts;
+      };
+      const formatHill = (counts) => {
+        const keys = Object.keys(counts).filter((k) => counts[k] > 0);
+        const hasC = counts.C > 0;
+        const ordered = [];
+        if (hasC) ordered.push('C');
+        if (hasC && counts.H > 0) ordered.push('H');
+        for (const k of keys.sort()) {
+          if (hasC && (k === 'C' || k === 'H')) continue;
+          ordered.push(k);
+        }
+        return ordered.map((k) => `${k}${counts[k] > 1 ? counts[k] : ''}`).join('');
+      };
+      const massOf = (counts, tbl) =>
+        Object.entries(counts).reduce((acc, [el, n]) => acc + (tbl[el] || 0) * n, 0);
+
+      const nucId = String(r.nucleophile_id || 'dG_N2');
+      const elecId = String(r.electrophile_id || '4-hne');
+      const mech = String(r.mechanism || 'michael_addition');
+      const stoich = Math.max(1, Math.min(6, Number(r.stoichiometry ?? 1)));
+      const nucMeta = nucId === 'custom'
+        ? { label: r.nucleophile_label || 'Custom Nu', formula: r.custom_nucleophile_formula || 'C10H13N5O4' }
+        : (NUC[nucId] || NUC.dG_N2);
+      const elecMeta = elecId === 'custom'
+        ? { label: r.electrophile_label || 'Custom E', formula: r.custom_electrophile_formula || 'C8H8O' }
+        : (ELEC[elecId] || ELEC['4-hne']);
+
+      const cNu = parseF(nucMeta.formula);
+      const cEl = parseF(elecMeta.formula);
+      const leaveStr = r.leaving_group !== undefined && r.leaving_group !== null
+        ? String(r.leaving_group)
+        : (mech === 'schiff_base' ? 'H2O' : (elecId === 'cisplatin' && mech === 'crosslink' ? 'H2' : ''));
+      const cLv = parseF(leaveStr);
+      const total = { ...cNu };
+      for (const [el, n] of Object.entries(cEl)) total[el] = (total[el] || 0) + n * stoich;
+      for (const [el, n] of Object.entries(cLv)) {
+        const next = (total[el] || 0) - n * stoich;
+        if (next < 0) {
+          return {
+            ok: false,
+            adduct_id: `${nucId}_${elecId}_${mech}`,
+            display_name: `${nucMeta.label} + ${elecMeta.label}`,
+            nucleophile_id: nucId,
+            nucleophile_label: nucMeta.label,
+            electrophile_id: elecId,
+            electrophile_label: elecMeta.label,
+            stoichiometry: stoich,
+            mechanism: mech,
+            mechanism_label: MECH_LABELS[mech] || mech,
+            adduct_formula_hill: '',
+            delta_mass_da: 0,
+            monoisotopic_neutral_mass: 0,
+            average_molecular_weight: 0,
+            smiles: null,
+            esi_ladder: [],
+            isotope_envelope: [],
+            diagnostic_fragments: [],
+            warnings: [],
+            error: `Impossible formula subtraction for ${el}: leaving group ${leaveStr} exceeds available atoms.`,
+          };
+        }
+        if (next === 0) delete total[el];
+        else total[el] = next;
+      }
+      const nuMass = massOf(cNu, MONO);
+      const monoMass = massOf(total, MONO);
+      const avgMass = massOf(total, AVG);
+      const deltaMass = monoMass - nuMass;
+      const hill = formatHill(total);
+      const mh = monoMass + PROTON;
+      const esi_ladder = [
+        { charge_state: 'MH+', adduct_label: '[M+H]+', polarity: 'positive', charge: 1, mz: Number(mh.toFixed(6)) },
+        { charge_state: 'M2H2+', adduct_label: '[M+2H]2+', polarity: 'positive', charge: 2, mz: Number(((monoMass + 2 * PROTON) / 2).toFixed(6)) },
+        { charge_state: 'M3H3+', adduct_label: '[M+3H]3+', polarity: 'positive', charge: 3, mz: Number(((monoMass + 3 * PROTON) / 3).toFixed(6)) },
+        { charge_state: 'M4H4+', adduct_label: '[M+4H]4+', polarity: 'positive', charge: 4, mz: Number(((monoMass + 4 * PROTON) / 4).toFixed(6)) },
+        { charge_state: 'M5H5+', adduct_label: '[M+5H]5+', polarity: 'positive', charge: 5, mz: Number(((monoMass + 5 * PROTON) / 5).toFixed(6)) },
+        { charge_state: 'M6H6+', adduct_label: '[M+6H]6+', polarity: 'positive', charge: 6, mz: Number(((monoMass + 6 * PROTON) / 6).toFixed(6)) },
+        { charge_state: 'MNa+', adduct_label: '[M+Na]+', polarity: 'positive', charge: 1, mz: Number((monoMass + SODIUM).toFixed(6)) },
+        { charge_state: 'M-H-', adduct_label: '[M-H]-', polarity: 'negative', charge: -1, mz: Number((monoMass - PROTON).toFixed(6)) },
+      ];
+      const isotope_envelope = total.Pt > 0
+        ? [
+            { nominal_offset: -1, offset_label: 'M-1', mz: Number((mh - 1.00211).toFixed(6)), relative_intensity: 93.8, probability: 0.281 },
+            { nominal_offset: 0, offset_label: 'M', mz: Number(mh.toFixed(6)), relative_intensity: 100.0, probability: 0.300 },
+            { nominal_offset: 1, offset_label: 'M+1', mz: Number((mh + 1.00016).toFixed(6)), relative_intensity: 80.5, probability: 0.241 },
+            { nominal_offset: 2, offset_label: 'M+2', mz: Number((mh + 2.00351).toFixed(6)), relative_intensity: 12.6, probability: 0.038 },
+            { nominal_offset: 3, offset_label: 'M+3', mz: Number((mh + 3.00310).toFixed(6)), relative_intensity: 22.8, probability: 0.068 },
+          ]
+        : [
+            { nominal_offset: 0, offset_label: 'M', mz: Number(mh.toFixed(6)), relative_intensity: 100.0, probability: 0.78 },
+            { nominal_offset: 1, offset_label: 'M+1', mz: Number((mh + 1.00335).toFixed(6)), relative_intensity: Number(Math.min(95, (total.C || 10) * 1.1).toFixed(1)), probability: 0.17 },
+            { nominal_offset: 2, offset_label: 'M+2', mz: Number((mh + 2.00671).toFixed(6)), relative_intensity: Number(Math.min(60, ((total.C || 10) * 0.12) + (total.S || 0) * 4.2 + (total.Cl || 0) * 32.0).toFixed(1)), probability: 0.05 },
+          ];
+      const diagnostic_fragments = [];
+      if (nucMeta.sugar === 'deoxyribose') {
+        diagnostic_fragments.push({
+          label: "2'-Deoxyribose neutral loss",
+          kind: 'neutral_loss',
+          target_da_or_mz: 116.047344,
+          polarity: 'positive',
+          is_signature: true,
+          formula_loss_or_ion: 'C5H8O3',
+          diagnostic_note: 'Canonical 2-deoxyribonucleoside CNL (-116.0473 Da)',
+        });
+      } else if (nucMeta.sugar === 'ribose') {
+        diagnostic_fragments.push({
+          label: 'Ribose neutral loss',
+          kind: 'neutral_loss',
+          target_da_or_mz: 132.042259,
+          polarity: 'positive',
+          is_signature: true,
+          formula_loss_or_ion: 'C5H8O4',
+          diagnostic_note: 'Canonical RNA nucleoside CNL (-132.0423 Da)',
+        });
+      }
+      if (nucMeta.baseMz) {
+        diagnostic_fragments.push({
+          label: `Nucleobase product ion ${nucMeta.baseLabel}`,
+          kind: 'product_ion',
+          target_da_or_mz: nucMeta.baseMz,
+          polarity: 'positive',
+          is_signature: true,
+          formula_loss_or_ion: nucMeta.baseLabel,
+          diagnostic_note: 'Protonated nucleobase fragment ion in MS/MS',
+        });
+      }
+      if (nucMeta.gsh) {
+        diagnostic_fragments.push({
+          label: 'Pyroglutamate neutral loss (GSH)',
+          kind: 'neutral_loss',
+          target_da_or_mz: 129.042593,
+          polarity: 'positive',
+          is_signature: true,
+          formula_loss_or_ion: 'C5H7NO3',
+          diagnostic_note: 'Diagnostic glutathione CNL (-129.0426 Da)',
+        });
+      }
+      if (diagnostic_fragments.length === 0) {
+        diagnostic_fragments.push({
+          label: 'Formic acid neutral loss',
+          kind: 'neutral_loss',
+          target_da_or_mz: 46.005479,
+          polarity: 'positive',
+          is_signature: false,
+          formula_loss_or_ion: 'CH2O2',
+          diagnostic_note: 'Alpha-amino-acid immonium cleavage (-46.0055 Da)',
+        });
+      }
+      return {
+        ok: true,
+        adduct_id: `${nucId}_${elecId}_${mech}`,
+        display_name: `${nucMeta.label} + ${elecMeta.label}`,
+        nucleophile_id: nucId,
+        nucleophile_label: nucMeta.label,
+        electrophile_id: elecId,
+        electrophile_label: elecMeta.label,
+        stoichiometry: stoich,
+        mechanism: mech,
+        mechanism_label: MECH_LABELS[mech] || mech,
+        adduct_formula_hill: hill,
+        delta_mass_da: Number(deltaMass.toFixed(6)),
+        monoisotopic_neutral_mass: Number(monoMass.toFixed(6)),
+        average_molecular_weight: Number(avgMass.toFixed(4)),
+        smiles: null,
+        esi_ladder,
+        isotope_envelope,
+        diagnostic_fragments,
+        warnings: [],
+        error: null,
+      };
+    },
+    ms_screen_mzml_adducts: (a) => {
+      const r = a.req || a || {};
+      const explicitPath = typeof r.mzml_path === 'string' ? r.mzml_path.trim() : '';
+      if (explicitPath) {
+        if (/[\x00-\x1f\x7f]/.test(explicitPath)) {
+          throw new Error('mzml_path must not contain control characters');
+        }
+        if (!/\.mzml$/i.test(explicitPath)) {
+          throw new Error(`mzml_path must have a .mzML extension (got \`${explicitPath}\`)`);
+        }
+      }
+      const resolvedMzmlPath = explicitPath || mock.mzml?.loaded_path || '';
+      if (!resolvedMzmlPath) {
+        throw new Error(
+          'no active .mzML LC-HRMS/MS run is loaded; load an .mzML file or provide `mzml_path`',
+        );
+      }
+      const polarity = String(r.polarity || 'positive');
+      const targets = Array.isArray(r.targets) ? r.targets : [];
+      const ms1TolPpm = Number.isFinite(Number(r.ms1_ppm_tol)) ? Number(r.ms1_ppm_tol) : 5.0;
+      const chargeLabel = polarity === 'negative' ? '[M-H]-' : '[M+H]+';
+      const preferred = [];
+      const cisHit = targets.find((t) => /cisplatin/i.test(`${t.electrophile_id} ${t.name}`));
+      if (cisHit) preferred.push(cisHit);
+      for (const t of targets) {
+        if (preferred.length >= 3) break;
+        if (!preferred.some((p) => p.target_id === t.target_id)) preferred.push(t);
+      }
+      const tiers = ['tier1_confirmed', 'tier2_putative', 'tier3_ms1_only'];
+      const rts = [3.84, 5.12, 6.45];
+      const errPpms = [0.64, -1.42, 2.35];
+      const cosines = [0.994, 0.962, 0.928];
+      const intensities = [6.42e5, 2.85e5, 9.14e4];
+      const hits = preferred.map((t, idx) => {
+        const theo = polarity === 'negative' && Number.isFinite(t.target_mz_neg)
+          ? Number(t.target_mz_neg)
+          : Number(t.target_mz_pos || 495.1063);
+        const errPpm = errPpms[idx] ?? 1.2;
+        const obs = Number((theo * (1 + errPpm * 1e-6)).toFixed(5));
+        const tier = tiers[idx] ?? 'tier3_ms1_only';
+        const diags = [];
+        if (tier === 'tier1_confirmed') {
+          diags.push({
+            rule_label: "2'-Deoxyribose CNL (-116.0473 Da)",
+            kind: 'neutral_loss',
+            is_signature: true,
+            expected_da_or_mz: 116.0473,
+            observed_da_or_mz: 116.0476,
+            error_ppm: 2.58,
+          });
+          diags.push({
+            rule_label: '[Gua+H]+ (152.0567)',
+            kind: 'product_ion',
+            is_signature: true,
+            expected_da_or_mz: 152.0567,
+            observed_da_or_mz: 152.0569,
+            error_ppm: 1.31,
+          });
+        } else if (tier === 'tier2_putative') {
+          diags.push({
+            rule_label: "2'-Deoxyribose CNL (-116.0473 Da)",
+            kind: 'neutral_loss',
+            is_signature: true,
+            expected_da_or_mz: 116.0473,
+            observed_da_or_mz: 116.0479,
+            error_ppm: 5.17,
+          });
+        }
+        return {
+          hit_id: `adduct_hit_${idx + 1}`,
+          target_id: t.target_id,
+          adduct_name: t.name,
+          adduct_formula_hill: t.formula_hill,
+          charge_label: chargeLabel,
+          confidence_tier: tier,
+          apex_rt_min: rts[idx] ?? 4.5,
+          theoretical_mz: Number(theo.toFixed(5)),
+          observed_mz: obs,
+          ms1_error_ppm: errPpm,
+          isotope_cosine: cosines[idx] ?? 0.94,
+          apex_intensity: intensities[idx] ?? 1.0e5,
+          matched_ms2_diagnostics: diags,
+          polarity,
+        };
+      });
+      const tier1Count = hits.filter((h) => h.confidence_tier === 'tier1_confirmed').length;
+      const tier2Count = hits.filter((h) => h.confidence_tier === 'tier2_putative').length;
+      const tier3Count = hits.filter((h) => h.confidence_tier === 'tier3_ms1_only').length;
+      return {
+        ok: true,
+        mzml_path: resolvedMzmlPath,
+        polarity,
+        candidates_screened: targets.length,
+        elapsed_ms: 8.6,
+        ms1_scan_count: mock.mzml?.ms1_count ?? 150,
+        ms2_scan_count: mock.mzml?.ms2_count ?? 30,
+        tier1_confirmed_count: tier1Count,
+        tier2_putative_count: tier2Count,
+        tier3_ms1_only_count: tier3Count,
+        hits,
+        warnings: [],
+        summary: `Screened ${targets.length} target(s): ${tier1Count} Tier 1, ${tier2Count} Tier 2, ${tier3Count} Tier 3 hit(s)`,
+        error: null,
+        is_demo: false,
+        screened_ms1_ppm_tol: ms1TolPpm,
+      };
+    },
+    ai_verify_structure_25_gates: (a) => {
+      const r = a.req || a || {};
+      const cands = Array.isArray(r.candidates) && r.candidates.length > 0
+        ? r.candidates
+        : [{ id: 'cand_1', label: activeCompound().label || 'Aspirin', smiles: activeCompound().smiles || 'CC(=O)Oc1ccccc1C(=O)O' }];
+      const formula = String(r.target_formula || activeCompound().formula || 'C9H8O4');
+      const exactMass = Number.isFinite(Number(r.target_exact_mass_da))
+        ? Number(r.target_exact_mass_da)
+        : Number(activeCompound().codata_exact_mass || 180.04226);
+      const tolPpm = Number.isFinite(Number(r.hrms_ppm_tol)) ? Number(r.hrms_ppm_tol) : 5.0;
+      const obsMh = Number.isFinite(Number(r.observed?.observed_hrms_mh))
+        ? Number(r.observed.observed_hrms_mh)
+        : Number((exactMass + 1.00728 + 0.00012).toFixed(5));
+      const predMh = Number((exactMass + 1.00728).toFixed(5));
+      const errPpm = Number((((obsMh - predMh) / predMh) * 1e6).toFixed(2));
+      const gateCatalog = [
+        ['G01', 'RDKit/SMILES Parse & Sanitization', 'valence_electronic'],
+        ['G02', 'Octet & Valence Bounds', 'valence_electronic'],
+        ['G03', 'Formal-Charge Realism & Net-Charge Parity', 'valence_electronic'],
+        ['G04', 'Unpaired Radical Guard', 'valence_electronic'],
+        ['G05', 'Small-Ring Cumulated Double/Triple Bonds', 'valence_electronic'],
+        ['G06', 'Exact Molecular Formula Match', 'formula_mass'],
+        ['G07', 'HRMS Monoisotopic Exact Mass Tolerance', 'formula_mass'],
+        ['G08', 'Double Bond Equivalents (DBE) Parity', 'formula_mass'],
+        ['G09', 'Nitrogen Rule Parity Consistency', 'formula_mass'],
+        ['G10', 'Single Connected Component Check', 'formula_mass'],
+        ['G11', "Bredt's Rule Bridgehead Double Bond", 'ring_strain_topology'],
+        ['G12', 'Strained Trans-Cycloalkene Guard', 'ring_strain_topology'],
+        ['G13', 'Cyclopropadiene & Anti-Aromatic Small-Ring Clash', 'ring_strain_topology'],
+        ['G14', '3-Membered Spiro/Bridged Ring-Junction Strain', 'ring_strain_topology'],
+        ['G15', 'Aromaticity & Kekule Canonicalization Consistency', 'ring_strain_topology'],
+        ['G16', 'Stereocenter Completeness', 'stereo_symmetry'],
+        ['G17', 'Spurious Stereochemistry Guard', 'stereo_symmetry'],
+        ['G18', '13C Symmetry-Class Cardinality', 'stereo_symmetry'],
+        ['G19', 'Total Non-Exchangeable 1H Integral Parity', 'stereo_symmetry'],
+        ['G20', 'HSQC / DEPT-135 Carbon-Multiplicity Compatibility', 'stereo_symmetry'],
+        ['G21', 'Carbonyl 13C (160-220 ppm) Parity', 'spectral_functional'],
+        ['G22', 'Aldehyde 1H / 13C Parity', 'spectral_functional'],
+        ['G23', 'Aromatic Region 1H / 13C Parity', 'spectral_functional'],
+        ['G24', 'Oxygenated / Heteroatom sp3 1H / 13C Parity', 'spectral_functional'],
+        ['G25', 'Canonical InChIKey Cohort Distinctness', 'spectral_functional'],
+      ];
+      const ranked = cands.map((cand, idx) => {
+        const isTop = idx === 0;
+        const outcomes = gateCatalog.map(([gate_id, name, family]) => {
+          if (!isTop && gate_id === 'G18') {
+            return {
+              gate_id,
+              name,
+              family,
+              status: 'fail',
+              message: 'Topological 13C symmetry class count does not match observed spectrum.',
+              remediation: 'Adjust ring substitution pattern to match the observed aromatic symmetry.',
+            };
+          }
+          return {
+            gate_id,
+            name,
+            family,
+            status: 'pass',
+            message: `${name} verified deterministically.`,
+            remediation: null,
+          };
+        });
+        const passed_count = outcomes.filter((o) => o.status === 'pass').length;
+        const failed_count = outcomes.filter((o) => o.status === 'fail').length;
+        return {
+          rank: idx + 1,
+          id: cand.id,
+          label: cand.label,
+          smiles: cand.smiles,
+          gate_report: {
+            input_smiles: cand.smiles,
+            canonical_smiles: cand.smiles,
+            inchikey: isTop ? 'BSYNRYMUTXBXSQ-UHFFFAOYSA-N' : `MOCKKEY${idx + 1}UHFFFAOYSA-N`,
+            formula,
+            neutral_monoisotopic_mass_da: exactMass,
+            used_rdkit: true,
+            passed_count,
+            failed_count,
+            skipped_count: 0,
+            all_passed: failed_count === 0,
+            outcomes,
+          },
+          combined_score: Number(Math.max(0.45, 0.96 - idx * 0.22).toFixed(2)),
+          hrms: {
+            formula,
+            neutral_monoisotopic_mass: exactMass,
+            predicted_mh: predMh,
+            observed_mh: obsMh,
+            error_ppm: errPpm,
+            abs_error_ppm: Math.abs(errPpm),
+            tolerance_ppm: tolPpm,
+            within_tolerance: Math.abs(errPpm) <= tolPpm,
+            score: 0.99,
+          },
+          proton_1d: {
+            observed_count: 5,
+            predicted_signal_count: 5,
+            matched_count: isTop ? 5 : 3,
+            excess_observed_count: 0,
+            missing_predicted_count: isTop ? 0 : 2,
+            mae_ppm: isTop ? 0.05 : 0.31,
+            rmsd_ppm: isTop ? 0.07 : 0.39,
+            max_abs_error_ppm: isTop ? 0.12 : 0.65,
+            score: isTop ? 0.95 : 0.66,
+          },
+          carbon_13c: {
+            observed_count: 9,
+            predicted_signal_count: 9,
+            matched_count: isTop ? 9 : 7,
+            excess_observed_count: 0,
+            missing_predicted_count: isTop ? 0 : 2,
+            mae_ppm: isTop ? 0.7 : 3.4,
+            rmsd_ppm: isTop ? 0.9 : 4.2,
+            max_abs_error_ppm: isTop ? 1.5 : 7.1,
+            score: isTop ? 0.94 : 0.64,
+          },
+          hsqc: {
+            total_peaks: 5,
+            satisfied_count: isTop ? 5 : 3,
+            ch2_phase_mismatches: 0,
+            contradictions: isTop ? 0 : 1,
+            mean_shift_distance: isTop ? 0.06 : 0.29,
+            score: isTop ? 0.96 : 0.69,
+          },
+          hmbc: {
+            total_peaks: 4,
+            satisfied_2_3_bond: isTop ? 4 : 2,
+            weak_4_bond: 0,
+            contradictions_gt_4_bond: isTop ? 0 : 1,
+            score: isTop ? 0.95 : 0.61,
+          },
+          noesy: null,
+          forward_3d: r.use_forward_nmr_3d
+            ? { score: isTop ? 0.94 : 0.71, shift_mae_ppm: isTop ? 0.08 : 0.29, coupling_mae_hz: isTop ? 0.4 : 1.5 }
+            : null,
+          citations: [
+            {
+              kind: 'hrms',
+              support: 'supporting',
+              tag: `HRMS [M+H]+ (${formula})`,
+              detail: `Observed m/z ${obsMh.toFixed(4)} matches calculated ${predMh.toFixed(4)} (${errPpm >= 0 ? '+' : ''}${errPpm.toFixed(2)} ppm).`,
+              atom_ids: [],
+              observed_ppm: obsMh,
+              predicted_ppm: predMh,
+            },
+            {
+              kind: 'proton_1d',
+              support: isTop ? 'supporting' : 'contradicting',
+              tag: '1H Aromatic Multiplet (7.22 ppm)',
+              detail: isTop
+                ? 'Aromatic proton chemical shift and splitting agree with the 3D conformer model.'
+                : 'Aromatic proton symmetry contradicts the observed multiplet pattern.',
+              atom_ids: ['a_1'],
+              observed_ppm: 7.22,
+              predicted_ppm: isTop ? 7.24 : 7.62,
+            },
+            {
+              kind: 'hsqc',
+              support: isTop ? 'supporting' : 'contradicting',
+              tag: 'HSQC 3.71 / 45.1 ppm',
+              detail: isTop
+                ? 'Edited-HSQC cross-peak matches CH phase and predicted carbon shift.'
+                : 'Cross-peak carbon shift deviates by >3 ppm.',
+              atom_ids: ['a_2'],
+              observed_ppm: 3.71,
+              observed_secondary_ppm: 45.1,
+              predicted_ppm: 3.72,
+              bond_distance: 1,
+            },
+          ],
+        };
+      });
+      const defects = ranked
+        .filter((c) => c.gate_report.failed_count > 0)
+        .map((c) => ({
+          candidate_id: c.id,
+          gate_id: 'G18',
+          summary: `${c.label} failed G18 (13C Symmetry-Class Cardinality).`,
+        }));
+      const directives = defects.map((d) => ({
+        candidate_id: d.candidate_id,
+        gate_id: d.gate_id,
+        instruction: 'Re-position aromatic substituent to satisfy observed 13C symmetry count.',
+      }));
+      const winner = ranked[0];
+      return {
+        rounds: [
+          {
+            round: 1,
+            candidates: ranked,
+            defects,
+            directives,
+          },
+        ],
+        ranked_candidates: ranked,
+        stop_reason: `${winner.label} passed all 25 gates with composite score ${winner.combined_score.toFixed(2)}.`,
+        evidence_trail: {
+          rounds_executed: 1,
+          total_candidates_evaluated: ranked.length,
+          total_defects_identified: defects.length,
+          total_directives_issued: directives.length,
+          winning_candidate_id: winner.id,
+          winning_round: 1,
+          round_digests: [
+            {
+              round: 1,
+              candidate_count: ranked.length,
+              zero_failure_count: ranked.filter((c) => c.gate_report.failed_count === 0).length,
+              defect_count: defects.length,
+              directive_count: directives.length,
+              top_candidate_id: winner.id,
+              top_combined_score: winner.combined_score,
+              top_passed_gates: winner.gate_report.passed_count,
+              top_failed_gates: winner.gate_report.failed_count,
+            },
+          ],
+        },
+        markdown_summary: [
+          '### 25-Gate RDKit CASE Verification Audit',
+          '',
+          `- Winner: **${winner.label}** (\`${winner.smiles}\`)`,
+          `- Gates: **${winner.gate_report.passed_count}/25 passed** (${winner.gate_report.failed_count} failed)`,
+          `- HRMS: \`${formula}\` (${errPpm >= 0 ? '+' : ''}${errPpm.toFixed(2)} ppm)`,
+        ].join('\n'),
       };
     },
     'plugin:event|listen': (a) => {

@@ -3,18 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BondSmith v0.4.0 - Open Software for Modern Chemistry</title>
+    <title>BondSmith - Open Software for Modern Chemistry</title>
     <meta
       name="description"
-      content="BondSmith v0.4.0: local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, SI PDF/.docx/NMReData v2.0/chemfig exports, CASE referee, and 23 local MCP tools."
+      content="BondSmith (main / next release): local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120fps 1D &amp; 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, SI PDF/.docx/NMReData v2.0/chemfig exports, CASE referee, DFT-GIAO Boltzmann NMR &amp; DP4+, LC-HRMS/MS adductomics, 25-gate structure verification, 28 local MCP tools, and a zero-install browser WASM app."
     />
     <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="BondSmith" />
-    <meta property="og:title" content="BondSmith v0.4.0 - Open Software for Modern Chemistry" />
+    <meta property="og:title" content="BondSmith - Open Software for Modern Chemistry" />
     <meta
       property="og:description"
-      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, SI PDF/.docx/NMReData v2.0/chemfig exports, CASE referee, and 23 local MCP tools."
+      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, bidirectional CDX/CDXML/MOL/SDF interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, SI PDF/.docx/NMReData v2.0/chemfig exports, CASE referee, DFT-GIAO NMR and DP4+, LC-HRMS/MS adductomics, 25-gate structure verification, 28 local MCP tools, and a zero-install browser WASM app."
     />
     <meta property="og:url" content="https://jameshyojaelee.github.io/BondSmith/" />
     <meta property="og:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
@@ -22,13 +22,13 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="BondSmith v0.4.0 showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
+      content="BondSmith showcase poster featuring Paclitaxel rendered in canonical ACS 14.4 pt geometry on Obsidian Dark"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="BondSmith v0.4.0 - Open Software for Modern Chemistry" />
+    <meta name="twitter:title" content="BondSmith - Open Software for Modern Chemistry" />
     <meta
       name="twitter:description"
-      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, qNMR, ETKDGv3 3D conformers, SI PDF/.docx/NMReData v2.0/chemfig, CASE referee, and 23 local MCP tools."
+      content="Local-first, MIT-licensed native studio uniting publication chemical drawing, multi-vendor 120fps 1D and 2D NMR + .mzML LC-MS/HRMS, Voigt deconvolution, qNMR, ETKDGv3 3D conformers, SI PDF/.docx/NMReData v2.0/chemfig, CASE referee, DFT-GIAO/DP4+, adductomics, 28 local MCP tools, and a browser WASM app."
     />
     <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="./bondsmith-icon.svg" />
@@ -283,23 +283,27 @@
   <body>
     <main class="card">
       <img class="mark" src="./bondsmith-icon.svg" alt="BondSmith" />
-      <div class="eyebrow">v0.4.0 · Open Science Infra · MIT Open Source</div>
+      <div class="eyebrow">Open Science Infra · MIT Open Source · Latest Prebuilt Installer: v0.4.0</div>
       <h1>BondSmith<span style="color: var(--accent)">.</span></h1>
       <p class="lead">
-        One local-first native studio from bench to manuscript. Publication chemical drawing, bidirectional
-        <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code> interop, ETKDGv3 3D conformers,
-        TLC/HELM/mechanism tools, multi-vendor 120&nbsp;fps 1D &amp; 2D NMR + <code>.mzML</code> LC-MS/HRMS, Voigt
-        deconvolution, Fulmer impurities, qNMR, heteronuclei, SI PDF/<code>.docx</code>/NMReData v2.0/<code>chemfig</code>,
-        CASE regioisomer ranking, and 23 local <code>bondsmith-mcp</code> tools.
+        One local-first native studio from bench to manuscript. On <code>main</code> (coming in the next release):
+        publication chemical drawing, bidirectional <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code>
+        interop, ETKDGv3 3D conformers, TLC/HELM/mechanism tools, multi-vendor 120&nbsp;fps 1D &amp; 2D NMR +
+        <code>.mzML</code> LC-MS/HRMS, Voigt deconvolution, Fulmer impurities, qNMR, heteronuclei, SI
+        PDF/<code>.docx</code>/NMReData v2.0/<code>chemfig</code>, CASE regioisomer ranking, DFT-GIAO Boltzmann NMR &amp;
+        DP4+, <code>.mzML</code> adductomics, 25-gate structure verification, and 28 local <code>bondsmith-mcp</code>
+        tools (prebuilt <code>v0.4.0</code> installers ship the core 1D NMR, CAD &amp; 16-tool MCP baseline). The Rust
+        drawing and 1D NMR engine also runs in your browser as a zero-install WebAssembly app.
       </p>
       <div class="actions">
-        <a class="btn-primary" href="./download/">Download v0.4.0 →</a>
+        <a class="btn-primary" href="./download/">Download Installer (v0.4.0) →</a>
+        <a class="btn-secondary" href="./app/">Launch Web App</a>
         <a class="btn-secondary" href="./guide/">Guide Book</a>
         <a class="btn-secondary" href="https://github.com/jameshyojaelee/BondSmith">GitHub Repository</a>
       </div>
 
-      <div class="highlights-title">Capabilities in BondSmith v0.4.0</div>
-      <section class="feature-grid" aria-label="BondSmith v0.4.0 capabilities">
+      <div class="highlights-title">Capabilities in BondSmith (main / next release)</div>
+      <section class="feature-grid" aria-label="BondSmith main and next release capabilities">
         <article class="feature">
           <div class="feature-head">
             <h2>1D &amp; 2D NMR + .mzML LC-MS/HRMS</h2>
@@ -309,7 +313,9 @@
             Zero-DLL readers for Bruker 1D/2D (<code>fid</code>/<code>ser</code>/<code>2rr</code>), Varian 1D/2D,
             JEOL <code>.jdf</code>, Magritek Spinsolve, NMRPipe 2D, JCAMP-DX, CSV/TSV, and <code>.mzML</code>
             LC-MS/HRMS, with 2D <code>HSQC</code>/<code>HMBC</code>/<code>COSY</code>/<code>NOESY</code>/<code>ROESY</code>/<code>TOCSY</code>/<code>DOSY</code>
-            contours and 1D Overlay/Stacked modes.
+            contours and 1D Overlay/Stacked modes. <strong>New on main:</strong> covalent adduct builder (DNA, RNA, protein,
+            and GSH sites; formula, isotopes, ESI <code>m/z</code>) and a tiered <code>.mzML</code> MS1 + MS2 diagnostic
+            fragment screener with polymer-additive and lipid-stress panels.
           </p>
         </article>
         <article class="feature">
@@ -320,7 +326,9 @@
           <p>
             Pseudo-Voigt/Lorentzian/Gaussian peak deconvolution, Fulmer (2010) trace impurity detection (22 contaminants
             across 10 solvents), internal/external-standard qNMR purity, pseudo-2D <code>T1</code>/<code>T2</code>/<code>DOSY</code>
-            fits, and IUPAC <code>Ξ</code> heteronuclear NMR.
+            fits, and IUPAC <code>Ξ</code> heteronuclear NMR. <strong>New on main:</strong> DFT-GIAO input decks for ORCA 6 and
+            Gaussian 16, xTB/CREST conformer searches, output parsing, Boltzmann averaging, CHESHIRE linear scaling, and
+            Grimblat/Sarotti DP4+ stereochemical scoring.
           </p>
         </article>
         <article class="feature">
@@ -331,7 +339,9 @@
           <p>
             Predict ¹H and ¹³C shifts offline, run 1-click optimal <code>O(N³)</code> Hungarian matching against
             experimental multiplets &amp; DEPT-135, and deterministically rank regioisomers/diastereomers via the
-            multimodal offline CASE referee (HRMS + 1D + HSQC + HMBC + 3D NOESY).
+            multimodal offline CASE referee (HRMS + 1D + HSQC + HMBC + 3D NOESY). <strong>New on main:</strong> 25-gate
+            RDKit verifier (<code>G01</code>-<code>G25</code>) with closed-loop repair directives, and a 3D conformer forward
+            NMR predictor (ring-current, McConnell, gamma-gauche, Karplus <code>³J</code>).
           </p>
         </article>
         <article class="feature">
@@ -358,25 +368,26 @@
         </article>
         <article class="feature">
           <div class="feature-head">
-            <h2>ETKDGv3 3D, Med-Chem &amp; 23 Local MCP Tools</h2>
+            <h2>ETKDGv3 3D, Med-Chem &amp; 28 Local MCP Tools</h2>
             <span class="feature-tag">Zero Cloud Lock-In</span>
           </div>
           <p>
             ETKDGv3/MMFF94s 3D conformer ensembles with geometry measurement, Boltzmann <code>r⁻⁶</code> NOE distances,
-            and <code>.xyz</code> export; live Med-Chem/ESI/stoichiometry analytics; and 23 deterministic local
+            and <code>.xyz</code> export; live Med-Chem/ESI/stoichiometry analytics; and 28 deterministic local
             <code>bondsmith-mcp</code> tools with Live Canvas Sync.
           </p>
         </article>
       </section>
 
-      <nav class="os-strip" aria-label="Platform downloads">
+      <nav class="os-strip" aria-label="Platform downloads and web app">
         <a href="./download/#macos">macOS (Apple Silicon &amp; Intel)</a>
         <a href="./download/#windows">Windows x64</a>
         <a href="./download/#linux">Linux (.deb / .AppImage)</a>
+        <a href="./app/">Browser (WebAssembly)</a>
       </nav>
     </main>
     <footer>
-      BondSmith v0.4.0 · MIT License · Zero app telemetry · <a href="https://openscienceinfra.com">Open Science Infra</a>
+      BondSmith · Latest prebuilt installer: v0.4.0 · MIT License · Zero app telemetry · <a href="https://openscienceinfra.com">Open Science Infra</a>
     </footer>
   </body>
 </html>

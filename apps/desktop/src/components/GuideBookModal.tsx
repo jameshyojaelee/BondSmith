@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef } from "react";
-import { appOpenGuideBook, GUIDE_BOOK_URL } from "../ipc/client";
+import { appOpenGuideBook, GUIDE_BOOK_URL, isWasmRuntime } from "../ipc/client";
 import type { ResolvedTheme } from "../theme";
 
 export interface GuideBookModalProps {
@@ -11,8 +11,9 @@ export interface GuideBookModalProps {
 
 const GUIDE_THEME_STORAGE_KEY = "bondsmith:guide-theme";
 
-/** Offline BondSmith Guide Book viewer embedding `/guide/index.html`. */
+/** Offline BondSmith Guide Book viewer embedding the local guide bundle. */
 export const GuideBookModal: React.FC<GuideBookModalProps> = ({ open, theme, onClose, onToast }) => {
+  const guideSrc = isWasmRuntime() ? "../guide/index.html" : "./guide/index.html";
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const iframeKeyCleanupRef = useRef<(() => void) | null>(null);
   const onCloseRef = useRef(onClose);
@@ -148,7 +149,7 @@ export const GuideBookModal: React.FC<GuideBookModalProps> = ({ open, theme, onC
           ref={iframeRef}
           className="guide-iframe"
           style={{ background: theme === "dark" ? "#0d1017" : "#ffffff" }}
-          src="/guide/index.html"
+          src={guideSrc}
           title="BondSmith Offline Guide Book"
           onLoad={() => {
             syncIframeTheme(theme);

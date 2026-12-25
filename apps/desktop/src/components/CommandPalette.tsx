@@ -175,10 +175,35 @@ const V05_PALETTE_BINDINGS: readonly KeyBinding[] = [
   },
 ];
 
+const V11_PALETTE_BINDINGS: readonly KeyBinding[] = [
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "spectra.dft_giao",
+    description: "DFT-GIAO Boltzmann NMR & DP4+...",
+    keywords: "dft giao orca gaussian xtb crest dp4 dp4+ boltzmann cheshire nmr spectra",
+  },
+  {
+    scope: "Spectra",
+    chord: "Menu",
+    action: "ms.adductomics",
+    description: "LC-HRMS/MS Adductomics & .mzML Screener...",
+    keywords: "adduct adductomics dna rna protein gsh microplastic polymer cisplatin mzml hrms exposomics ms",
+  },
+  {
+    scope: "Global",
+    chord: "Menu",
+    action: "ai.case_verification_25_gates",
+    description: "25-Gate RDKit CASE Verification...",
+    keywords: "case 25-gate gates verify elucidation isomer regioisomer rdkit 3d forward ai verification",
+  },
+];
+
 const PALETTE_ITEMS: readonly KeyBinding[] = [
   ...ALL_PALETTE_BINDINGS,
   ...V04_PALETTE_BINDINGS,
   ...V05_PALETTE_BINDINGS,
+  ...V11_PALETTE_BINDINGS,
 ];
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({

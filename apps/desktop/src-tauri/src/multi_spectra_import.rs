@@ -2199,6 +2199,7 @@ pub fn load_multi_vendor_1d(path: &Path) -> Result<ImportedSpectrum1D, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3167,19 +3168,29 @@ Sample = \"Spinsolve Benchtop 1H\"\n";
     fn w4_red02_p1_2_zip_search_miss_cleans_up_temp_dir_all_5_loaders() {
         let root = scratch_dir("w4_zip_leak");
 
-        let count_extracted_temp_dirs = || -> usize {
+        // Parallel sibling tests create and delete their own `bondsmith-bruker-*` dirs in the shared
+        // temp dir, so only look at dirs that hold this test's unique archive root.
+        let marker = format!("w4-leak-{}", Uuid::now_v7());
+        let extracted_temp_dirs = || -> HashSet<PathBuf> {
             fs::read_dir(std::env::temp_dir())
-                .ok()
-                .map(|rd| {
-                    rd.filter_map(Result::ok)
-                        .filter(|e| {
-                            e.file_name()
-                                .to_str()
-                                .is_some_and(|n| n.starts_with("bondsmith-bruker-"))
-                        })
-                        .count()
+                .expect("read temp dir")
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("bondsmith-bruker-"))
+                        && path_is_dir(&p.join(&marker))
                 })
-                .unwrap_or(0)
+                .collect()
+        };
+        let assert_no_new_dirs = |before: &HashSet<PathBuf>, loader: &str| {
+            let after = extracted_temp_dirs();
+            assert!(
+                after.difference(before).next().is_none(),
+                "{loader} leaked temp dir: {:?}",
+                after.difference(before).collect::<Vec<_>>()
+            );
         };
 
         let make_deep_zip = |zip_name: &str, inner_path: &str| -> PathBuf {
@@ -3194,23 +3205,35 @@ Sample = \"Spinsolve Benchtop 1H\"\n";
         };
 
         // Deep paths beyond MAX_SCAN_DEPTH=4 force a search miss after extract_zip!
-        let deep_jeol = make_deep_zip("miss_jeol.zip", "a/b/c/d/e/f/sample.jdf");
-        let deep_mag = make_deep_zip("miss_mag.zip", "a/b/c/d/e/f/acqu.par");
-        let deep_b2d = make_deep_zip("miss_b2d.zip", "a/b/c/d/e/f/acqu2s");
-        let deep_pipe = make_deep_zip("miss_pipe.zip", "a/b/c/d/e/f/spec.ft2");
-        let deep_mzml = make_deep_zip("miss_mzml.zip", "a/b/c/d/e/f/run.mzML");
+        let deep_jeol = make_deep_zip("miss_jeol.zip", &format!("{marker}/b/c/d/e/f/sample.jdf"));
+        let deep_mag = make_deep_zip("miss_mag.zip", &format!("{marker}/b/c/d/e/f/acqu.par"));
+        let deep_b2d = make_deep_zip("miss_b2d.zip", &format!("{marker}/b/c/d/e/f/acqu2s"));
+        let deep_pipe = make_deep_zip("miss_pipe.zip", &format!("{marker}/b/c/d/e/f/spec.ft2"));
+        let deep_mzml = make_deep_zip("miss_mzml.zip", &format!("{marker}/b/c/d/e/f/run.mzML"));
 
-        let before = count_extracted_temp_dirs();
+        // Control: an extracted dir that is still on disk must be visible to the check below.
+        let control = bruker_import::extract_zip(&deep_jeol).expect("extract control zip");
+        assert!(
+            extracted_temp_dirs().contains(&control),
+            "leak check cannot see extracted dirs"
+        );
+        fs::remove_dir_all(&control).expect("remove control dir");
+
+        let before = extracted_temp_dirs();
         assert!(load_jeol_jdf_1d(&deep_jeol).is_err());
-        assert_eq!(count_extracted_temp_dirs(), before, "load_jeol_jdf_1d leaked temp dir");
+        assert_no_new_dirs(&before, "load_jeol_jdf_1d");
+        let before = extracted_temp_dirs();
         assert!(load_magritek_1d(&deep_mag).is_err());
-        assert_eq!(count_extracted_temp_dirs(), before, "load_magritek_1d leaked temp dir");
+        assert_no_new_dirs(&before, "load_magritek_1d");
+        let before = extracted_temp_dirs();
         assert!(load_bruker_2d(&deep_b2d).is_err());
-        assert_eq!(count_extracted_temp_dirs(), before, "load_bruker_2d leaked temp dir");
+        assert_no_new_dirs(&before, "load_bruker_2d");
+        let before = extracted_temp_dirs();
         assert!(load_nmrpipe_2d(&deep_pipe).is_err());
-        assert_eq!(count_extracted_temp_dirs(), before, "load_nmrpipe_2d leaked temp dir");
+        assert_no_new_dirs(&before, "load_nmrpipe_2d");
+        let before = extracted_temp_dirs();
         assert!(load_multi_vendor_mzml(&deep_mzml).is_err());
-        assert_eq!(count_extracted_temp_dirs(), before, "load_multi_vendor_mzml leaked temp dir");
+        assert_no_new_dirs(&before, "load_multi_vendor_mzml");
 
         let _ = fs::remove_dir_all(&root);
     }

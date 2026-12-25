@@ -4854,12 +4854,23 @@ mod unix_pgid {
                 "kill"
             };
             let pgid_arg = format!("-{pid}");
-            let _ = Command::new(kill_bin)
-                .args(["-9", "--", &pgid_arg])
+            // Use POSIX `-s KILL -- -<pgid>` first (supported on macOS/BSD and util-linux);
+            // fall back to `-9 -<pgid>` for Ubuntu 22.04 `procps-ng 3.3.17`, which rejects `--`.
+            let ok = Command::new(kill_bin)
+                .args(["-s", "KILL", "--", &pgid_arg])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                let _ = Command::new(kill_bin)
+                    .args(["-9", &pgid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
         let _ = child.kill();
         let _ = child.wait();

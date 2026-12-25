@@ -6,6 +6,28 @@ on:
       - main
     paths:
       - 'docs/site/**'
+      - 'apps/desktop/src/**'
+      - 'apps/desktop/scripts/**'
+      - 'apps/desktop/tests/**'
+      - 'apps/desktop/package.json'
+      - 'apps/desktop/index.html'
+      - 'apps/desktop/tsconfig.json'
+      - 'apps/desktop/vite.config.ts'
+      # bondsmith-wasm compiles these two source trees by path.
+      - 'apps/desktop/src-tauri/src/**'
+      - 'crates/tauri-plugin-bondsmith/src/**'
+      - 'crates/bondsmith-wasm/**'
+      - 'crates/bondsmith-memfs/**'
+      - 'crates/chem-*/**'
+      - 'crates/nmr-dsp/**'
+      - 'crates/spectra-io/**'
+      - 'styles/**'
+      - 'assets/fonts/**'
+      # Sample spectra embedded in the engine.
+      - 'tests/oracle/fixtures/bmrb/**'
+      - 'Cargo.toml'
+      - 'package.json'
+      - 'pnpm-workspace.yaml'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -18,21 +40,67 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+env:
+  CARGO_INCREMENTAL: '0'
+
 jobs:
   build:
+    name: Build Portal & Browser WASM App
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify static portal assets
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/bondsmith-wasm
+
+      # Keep wasm-bindgen equal to the version in crates/bondsmith-wasm/Cargo.lock, or wasm-pack
+      # downloads its own copy.
+      - name: Install wasm-pack & wasm-bindgen
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.15.2,wasm-bindgen-cli@0.2.130
+
+      - name: Install JS dependencies, build & test browser WASM app
         run: |
-          test -f docs/site/index.html
-          test -f docs/site/download/index.html
-          test -f docs/site/guide/index.html
-          test -f docs/site/bondsmith-icon.svg
-          test -f docs/site/og-card.png
-          touch docs/site/.nojekyll
+          pnpm install --no-frozen-lockfile
+          pnpm --filter @bondsmith/desktop build:ios-module
+          pnpm --filter @bondsmith/desktop test:wasm
+
+      - name: Assemble & verify site (portal at /, web app at /app/)
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site/app
+          cp -R docs/site/. _site/
+          cp -R apps/desktop/dist-ios/. _site/app/
+          for file in index.html download/index.html guide/index.html bondsmith-icon.svg og-card.png app/index.html; do
+            if [ ! -s "_site/$file" ]; then
+              echo "::error::Missing or empty _site/$file"
+              exit 1
+            fi
+          done
+          if [ -z "$(find _site/app -type f -name '*.wasm' -size +0)" ]; then
+            echo "::error::No .wasm engine found under _site/app/"
+            exit 1
+          fi
+          touch _site/.nojekyll
 
       - name: Inject Cloudflare Web Analytics (GitHub Pages only)
         if: ${{ vars.CF_WEB_ANALYTICS_TOKEN != '' }}
@@ -46,7 +114,7 @@ jobs:
             throw new Error("CF_WEB_ANALYTICS_TOKEN must be a 16-64 character hex token");
           }
           const beacon = `    <script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "${token}"}'></script>\n  </head>`;
-          for (const file of ["docs/site/index.html", "docs/site/download/index.html"]) {
+          for (const file of ["_site/index.html", "_site/download/index.html"]) {
             if (!fs.existsSync(file)) continue;
             const html = fs.readFileSync(file, "utf8");
             if (html.includes("static.cloudflareinsights.com/beacon.min.js")) continue;
@@ -64,7 +132,7 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: docs/site
+          path: _site
 
   deploy:
     environment:

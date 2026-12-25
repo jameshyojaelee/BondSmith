@@ -10,6 +10,7 @@ pub mod mcp_configs;
 pub mod mcp_server;
 pub mod nmr_assist;
 pub mod providers;
+pub mod rdkit_gates;
 pub mod reagents;
 pub mod scheme_builder;
 pub mod tools;
