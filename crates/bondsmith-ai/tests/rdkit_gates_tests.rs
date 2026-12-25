@@ -1129,11 +1129,17 @@ fn red05_p0_4_g25_cross_round_dedup_duplicate_ids_and_no_regression_overwrite() 
     assert_eq!(top.id, "c1");
     assert_eq!(top.smiles, "O=CCc1ccccc1");
     assert_eq!(top.gate_report.failed_count, 0);
-    let acetophenone_entries = rep
-        .ranked_candidates
-        .iter()
-        .filter(|c| c.gate_report.inchikey == r2_dup.gate_report.inchikey)
-        .count();
+    let acetophenone_entries = if r2_dup.gate_report.inchikey.is_some() {
+        rep.ranked_candidates
+            .iter()
+            .filter(|c| c.gate_report.inchikey == r2_dup.gate_report.inchikey)
+            .count()
+    } else {
+        rep.ranked_candidates
+            .iter()
+            .filter(|c| c.id.starts_with("c_ket"))
+            .count()
+    };
     assert_eq!(
         acetophenone_entries, 1,
         "final ranked_candidates must deduplicate identical canonical InChIKeys"

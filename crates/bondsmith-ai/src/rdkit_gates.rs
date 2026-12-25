@@ -1666,8 +1666,371 @@ impl AnalyzedMolecule {
             used_rdkit: true,
         }
     }
+}
 
-    fn from_scene(scene: &SceneGraph, smiles: &str) -> Self {
+fn rdkit_bridge_for_gates() -> Option<&'static chem_rdkit_bridge::RdkitBridge> {
+    if std::env::var("BONDSMITH_DISABLE_RDKIT")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    chem_rdkit_bridge::bridge().ok()
+}
+
+/// Pure-Rust fallback structural deduplication key (tautomer-aware 6-round Weisfeiler-Lehman
+/// graph hash) used by `G25` when native RDKit is unavailable so Kekule duplicates, atom-order
+/// variants, and classic mobile-H tautomers (e.g. 2-hydroxypyridine vs 2-pyridone) deduplicate
+/// identically without fabricating a fake IUPAC Standard InChIKey.
+fn pure_rust_structural_key(mol: &AnalyzedMolecule) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mix = |mut h: u64, v: u64| -> u64 {
+        for b in v.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h
+    };
+
+    let heavy_indices: Vec<usize> = mol
+        .atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| (a.atomic_num != 1 || a.isotope != 0).then_some(i))
+        .collect();
+    let mut heavy_pos: BTreeMap<usize, usize> = BTreeMap::new();
+    for (pos, &idx) in heavy_indices.iter().enumerate() {
+        heavy_pos.insert(idx, pos);
+    }
+    let m = heavy_indices.len();
+    let mut colors: Vec<u64> = Vec::with_capacity(m);
+    let mut hadj: Vec<Vec<(usize, u8)>> = vec![Vec::new(); m];
+    for (pos, &idx) in heavy_indices.iter().enumerate() {
+        let a = &mol.atoms[idx];
+        let mut h = FNV_OFFSET;
+        h = mix(h, u64::from(a.atomic_num));
+        h = mix(h, u64::from(a.isotope));
+        h = mix(h, a.formal_charge as u64);
+        // Ignore mobile H on N/O/S so lactim-lactam / 2-hydroxypyridine <-> 2-pyridone tautomers
+        // share the same heavy-atom canonical key.
+        let hs = if matches!(a.atomic_num, 7 | 8 | 16) {
+            0
+        } else {
+            mol.total_attached_hs(idx)
+        };
+        h = mix(h, u64::from(hs));
+        let mut hdeg = 0u64;
+        for &(nb, bi) in &mol.adj[idx] {
+            if let Some(&nb_pos) = heavy_pos.get(&nb) {
+                hdeg += 1;
+                let b = &mol.bonds[bi];
+                let b_atom = &mol.atoms[nb];
+                // Normalize Single/Double/Aromatic on aromatic or N/O/S-tautomeric edges while
+                // preserving Triple/Quadruple and isolated aliphatic C=C vs C-C distinction.
+                let is_taut_or_arom = b.aromatic
+                    || a.aromatic
+                    || b_atom.aromatic
+                    || matches!(a.atomic_num, 7 | 8 | 16)
+                    || matches!(b_atom.atomic_num, 7 | 8 | 16);
+                let b_code = match b.kind {
+                    BondKind::Triple => 3,
+                    BondKind::Quadruple => 4,
+                    BondKind::Single | BondKind::Double | BondKind::Aromatic if is_taut_or_arom => 5,
+                    BondKind::Single => 1,
+                    BondKind::Double => 2,
+                    BondKind::Aromatic => 5,
+                    _ => 0,
+                };
+                hadj[pos].push((nb_pos, b_code));
+            }
+        }
+        h = mix(h, hdeg);
+        colors.push(h);
+    }
+
+    for _ in 0..6 {
+        let mut next = Vec::with_capacity(m);
+        for pos in 0..m {
+            let mut nbs: Vec<(u8, u64)> = hadj[pos]
+                .iter()
+                .map(|&(nb_pos, b_code)| (b_code, colors[nb_pos]))
+                .collect();
+            nbs.sort_unstable();
+            let mut h = mix(FNV_OFFSET, colors[pos]);
+            for (b_code, c) in nbs {
+                h = mix(h, u64::from(b_code));
+                h = mix(h, c);
+            }
+            next.push(h);
+        }
+        colors = next;
+    }
+
+    colors.sort_unstable();
+    let mut final_h = FNV_OFFSET;
+    for b in mol.hill_formula.as_bytes() {
+        final_h ^= u64::from(*b);
+        final_h = final_h.wrapping_mul(FNV_PRIME);
+    }
+    final_h = mix(final_h, mol.net_charge as u64);
+    final_h = mix(final_h, u64::from(mol.num_fragments));
+    for c in colors {
+        final_h = mix(final_h, c);
+    }
+    // Fold double-bond (E)/(Z) directional parity and tetrahedral chiral markers from raw SMILES
+    // so diastereomers like (E)-2-butene (`C/C=C/C`) vs (Z)-2-butene (`C/C=C\C`) stay distinct.
+    if let Ok(raw_g) = parse_raw_smiles(mol.canonical_smiles.as_deref().unwrap_or("")) {
+        let mut ez_tags: Vec<(u8, u8, u8)> = Vec::new();
+        for b in &raw_g.bonds {
+            if b.order != RawBondOrder::Double {
+                continue;
+            }
+            let dir_at = |end: usize, other: usize| -> Option<i8> {
+                for &(nb, rbi) in &raw_g.adj[end] {
+                    if nb == other {
+                        continue;
+                    }
+                    let rb = &raw_g.bonds[rbi];
+                    let s = match rb.dir_u_to_v {
+                        Some(StereoDir::Up) => 1i8,
+                        Some(StereoDir::Down) => -1i8,
+                        None => 0i8,
+                    };
+                    if s != 0 {
+                        // Normalize direction pointing away from `end`.
+                        return Some(if rb.u == end { s } else { -s });
+                    }
+                }
+                None
+            };
+            if let (Some(du), Some(dv)) = (dir_at(b.u, b.v), dir_at(b.v, b.u)) {
+                let z1 = raw_g.atoms[b.u].atomic_num.min(raw_g.atoms[b.v].atomic_num);
+                let z2 = raw_g.atoms[b.u].atomic_num.max(raw_g.atoms[b.v].atomic_num);
+                // When both single bonds leave their respective double-bond ends, opposite
+                // normalized signs (`du == -dv`, e.g. `C/C=C/C`: u->nb is -1, v->nb is +1)
+                // correspond to trans (E), while equal signs (`C/C=C\C`) correspond to cis (Z).
+                let is_trans = u8::from(du != dv);
+                ez_tags.push((z1, z2, is_trans));
+            }
+        }
+        ez_tags.sort_unstable();
+        for (z1, z2, t) in ez_tags {
+            final_h = mix(final_h, (u64::from(z1) << 16) | (u64::from(z2) << 8) | u64::from(t));
+        }
+        let chiral_count = raw_g.atoms.iter().filter(|a| a.has_chiral_tag).count() as u64;
+        if chiral_count > 0 {
+            let smi = mol.canonical_smiles.as_deref().unwrap_or("");
+            let cw = smi.matches("@@").count() as u64;
+            let ccw = smi.matches('@').count().saturating_sub(2 * cw as usize) as u64;
+            final_h = mix(final_h, 0x5732_0000 | (cw << 8) | ccw);
+        }
+    }
+
+    format!("WL64:{}:{final_h:016X}", mol.hill_formula)
+}
+
+fn fallback_dedup_key_from_smiles(smiles: &str) -> Option<String> {
+    let trimmed = smiles.trim();
+    let raw = parse_raw_smiles(trimmed).ok()?;
+    let dep = scene_from_smiles(trimmed, DEFAULT_STYLE_ID, DEFAULT_BOND_LEN_PT)?;
+    let mol = AnalyzedMolecule::from_scene(&dep.scene, trimmed, Some(&raw));
+    Some(pure_rust_structural_key(&mol))
+}
+
+/// Marks aromatic atoms and ring bonds on a pure-Rust `AnalyzedMolecule` using both the parsed
+/// SMILES lowercase aromatic flags and Kekule 6-membered conjugated ring perception.
+fn perceive_pure_rust_aromaticity(
+    atoms: &mut [GraphAtom],
+    bonds: &mut [GraphBond],
+    adj: &[Vec<(usize, usize)>],
+    raw: Option<&RawSmilesGraph>,
+) {
+    let n = atoms.len();
+    // 1. Propagate explicit SMILES lowercase aromatic flags from `raw` when heavy atoms align.
+    if let Some(raw_g) = raw {
+        let raw_heavy: Vec<usize> = raw_g
+            .atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a.atomic_num != 1 || a.isotope != 0 || a.formal_charge != 0).then_some(i))
+            .collect();
+        let mol_heavy: Vec<usize> = atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a.atomic_num != 1 || a.isotope != 0 || a.formal_charge != 0).then_some(i))
+            .collect();
+        if raw_heavy.len() == mol_heavy.len()
+            && raw_heavy
+                .iter()
+                .zip(mol_heavy.iter())
+                .all(|(&ri, &mi)| raw_g.atoms[ri].atomic_num == atoms[mi].atomic_num)
+        {
+            for (&ri, &mi) in raw_heavy.iter().zip(mol_heavy.iter()) {
+                if raw_g.atoms[ri].aromatic {
+                    atoms[mi].aromatic = true;
+                }
+            }
+        }
+    }
+
+    // 2. Also perceive Kekulized 6-membered alternating C/N rings (e.g. `C1=CC=CC=C1`).
+    let is_arom_elem = |z: u8| matches!(z, 6 | 7);
+    let mut ring_edge = vec![false; bonds.len()];
+    for s in 0..n {
+        if !is_arom_elem(atoms[s].atomic_num) {
+            continue;
+        }
+        // Check 6-cycles starting at minimum vertex `s` with alternating Single/Double bonds.
+        let mut stack: Vec<(usize, Vec<usize>, Vec<usize>)> = vec![(s, vec![s], Vec::new())];
+        while let Some((cur, path, epath)) = stack.pop() {
+            if path.len() == 6 {
+                for &(nb, bi) in &adj[cur] {
+                    if nb == s && matches!(bonds[bi].kind, BondKind::Single | BondKind::Double | BondKind::Aromatic) {
+                        let mut full_edges = epath.clone();
+                        full_edges.push(bi);
+                        let dbl_count = full_edges
+                            .iter()
+                            .filter(|&&e| bonds[e].kind == BondKind::Double)
+                            .count();
+                        let all_sp2_ring = path.iter().all(|&v| {
+                            adj[v].iter().any(|&(_, e)| {
+                                full_edges.contains(&e)
+                                    && matches!(bonds[e].kind, BondKind::Double | BondKind::Aromatic)
+                            })
+                        });
+                        if dbl_count == 3 && all_sp2_ring {
+                            for &v in &path {
+                                atoms[v].aromatic = true;
+                            }
+                            for &e in &full_edges {
+                                ring_edge[e] = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            for &(nb, bi) in &adj[cur] {
+                if nb <= s || path.contains(&nb) || !is_arom_elem(atoms[nb].atomic_num) {
+                    continue;
+                }
+                if !matches!(bonds[bi].kind, BondKind::Single | BondKind::Double | BondKind::Aromatic) {
+                    continue;
+                }
+                let mut np = path.clone();
+                np.push(nb);
+                let mut ne = epath.clone();
+                ne.push(bi);
+                stack.push((nb, np, ne));
+            }
+        }
+    }
+
+    // 3. Mark ring bonds connecting two aromatic atoms (in a ring of size <= 7) as aromatic.
+    for (bi, b) in bonds.iter_mut().enumerate() {
+        if ring_edge[bi] || b.kind == BondKind::Aromatic {
+            b.aromatic = true;
+            atoms[b.u].aromatic = true;
+            atoms[b.v].aromatic = true;
+        } else if atoms[b.u].aromatic && atoms[b.v].aromatic {
+            // Confirm `b` lies in a small aromatic ring (<= 7 members) rather than a biphenyl C-C bridge.
+            let mut visited = vec![false; n];
+            let mut q = VecDeque::new();
+            visited[b.u] = true;
+            q.push_back((b.u, 0usize));
+            let mut in_arom_ring = false;
+            while let Some((curr, dist)) = q.pop_front() {
+                if dist >= 6 {
+                    continue;
+                }
+                for &(nb, e) in &adj[curr] {
+                    if e == bi || !atoms[nb].aromatic {
+                        continue;
+                    }
+                    if nb == b.v {
+                        in_arom_ring = true;
+                        break;
+                    }
+                    if !visited[nb] {
+                        visited[nb] = true;
+                        q.push_back((nb, dist + 1));
+                    }
+                }
+                if in_arom_ring {
+                    break;
+                }
+            }
+            if in_arom_ring {
+                b.aromatic = true;
+            }
+        }
+    }
+}
+
+/// Infers unpaired radical electrons on bracket-specified atoms in the pure-Rust fallback
+/// (e.g. neutral divalent iodine `C[I]C` or neutral trivalent `[CH3]`) when RDKit is unavailable.
+fn perceive_pure_rust_bracket_radicals(
+    atoms: &mut [GraphAtom],
+    bonds: &[GraphBond],
+    adj: &[Vec<(usize, usize)>],
+    raw: Option<&RawSmilesGraph>,
+) {
+    let Some(raw_g) = raw else { return };
+    let raw_heavy: Vec<usize> = raw_g
+        .atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| (a.atomic_num != 1 || a.isotope != 0 || a.formal_charge != 0).then_some(i))
+        .collect();
+    let mol_heavy: Vec<usize> = atoms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| (a.atomic_num != 1 || a.isotope != 0 || a.formal_charge != 0).then_some(i))
+        .collect();
+    if raw_heavy.len() != mol_heavy.len()
+        || !raw_heavy
+            .iter()
+            .zip(mol_heavy.iter())
+            .all(|(&ri, &mi)| raw_g.atoms[ri].atomic_num == atoms[mi].atomic_num)
+    {
+        return;
+    }
+
+    for (&ri, &mi) in raw_heavy.iter().zip(mol_heavy.iter()) {
+        if raw_g.atoms[ri].bracket_h.is_none() || atoms[mi].num_radical_electrons > 0 {
+            continue;
+        }
+        let a = &atoms[mi];
+        if a.formal_charge != 0 || a.aromatic {
+            continue;
+        }
+        let mut bo_sum = 0u32;
+        for &(_, bi) in &adj[mi] {
+            bo_sum += match bonds[bi].kind {
+                BondKind::Single => 1,
+                BondKind::Double => 2,
+                BondKind::Triple => 3,
+                BondKind::Quadruple => 4,
+                _ => 1,
+            };
+        }
+        let used = bo_sum + a.num_hs;
+        let is_odd_radical = match a.atomic_num {
+            53 => used == 2,                   // neutral divalent iodine radical (e.g. `C[I]C`)
+            6 | 14 => used == 1 || used == 3,  // neutral C/Si radicals
+            7 | 15 => used == 2 || used == 4,  // neutral N/P radicals
+            8 | 16 => used == 1,               // neutral O/S radicals
+            _ => false,
+        };
+        if is_odd_radical {
+            atoms[mi].num_radical_electrons = 1;
+        }
+    }
+}
+
+impl AnalyzedMolecule {
+    fn from_scene(scene: &SceneGraph, smiles: &str, raw: Option<&RawSmilesGraph>) -> Self {
         let mut id_map: BTreeMap<u64, usize> = BTreeMap::new();
         let mut arom_atoms: BTreeSet<u64> = BTreeSet::new();
         for b in &scene.bonds {
@@ -1735,6 +2098,8 @@ impl AnalyzedMolecule {
                 adj[v].push((u, bi));
             }
         }
+        perceive_pure_rust_aromaticity(&mut atoms, &mut bonds, &adj, raw);
+        perceive_pure_rust_bracket_radicals(&mut atoms, &bonds, &adj, raw);
         let num_fragments = count_components(atoms.len(), &adj) as u32;
         let hill_formula = comp.hill_formula();
         let neutral_mass_da = comp.neutral_monoisotopic_mass().ok();
@@ -1752,6 +2117,16 @@ impl AnalyzedMolecule {
             neutral_mass_da,
             used_rdkit: false,
         }
+    }
+
+    fn dedup_key(&self) -> Option<String> {
+        if let Some(ref ik) = self.inchikey {
+            return Some(ik.clone());
+        }
+        if !self.atoms.is_empty() {
+            return Some(pure_rust_structural_key(self));
+        }
+        self.canonical_smiles.clone()
     }
 
     /// Counts attached protium (`1H`) atoms only, excluding deuterium (`[2H]`) and tritium (`[3H]`)
@@ -1958,7 +2333,7 @@ pub fn evaluate_25_chemistry_gates(smiles: &str, ctx: &GateEvalContext) -> Gate2
     let raw_parse = parse_raw_smiles(trimmed);
 
     // Attempt RDKit bridge parsing only when raw SMILES syntax and size/heavy-atom caps pass.
-    let rdkit_bridge = chem_rdkit_bridge::bridge().ok();
+    let rdkit_bridge = rdkit_bridge_for_gates();
     let mut rdkit_err: Option<String> = None;
     let mut rdkit_mol: Option<Molecule2D> = None;
 
@@ -1984,9 +2359,9 @@ pub fn evaluate_25_chemistry_gates(smiles: &str, ctx: &GateEvalContext) -> Gate2
         Some(AnalyzedMolecule::from_rdkit(m))
     } else if rdkit_bridge.is_none() {
         // Pure-Rust fallback when native RDKit dylib is not present.
-        raw_parse.as_ref().ok().and_then(|_| {
+        raw_parse.as_ref().ok().and_then(|raw_g| {
             scene_from_smiles(trimmed, DEFAULT_STYLE_ID, DEFAULT_BOND_LEN_PT)
-                .map(|dep| AnalyzedMolecule::from_scene(&dep.scene, trimmed))
+                .map(|dep| AnalyzedMolecule::from_scene(&dep.scene, trimmed, Some(raw_g)))
         })
     } else {
         None
@@ -2143,7 +2518,7 @@ pub fn evaluate_cohort_25_gates(
     let mut seen: Vec<String> = ctx.seen_inchikeys.clone();
     // Precompute canonical keys for `ctx.cohort_smiles` once to avoid O(N*M) RDKit parses in G25.
     if !ctx.cohort_smiles.is_empty() {
-        let rdkit_bridge = chem_rdkit_bridge::bridge().ok();
+        let rdkit_bridge = rdkit_bridge_for_gates();
         for peer in &ctx.cohort_smiles {
             let peer_trimmed = peer.trim();
             if peer_trimmed.is_empty()
@@ -2157,7 +2532,7 @@ pub fn evaluate_cohort_25_gates(
                     .ok()
                     .and_then(|pm| pm.inchikey.or(Some(pm.canonical_smiles)))
             } else {
-                Some(peer_trimmed.to_owned())
+                fallback_dedup_key_from_smiles(peer_trimmed).or_else(|| Some(peer_trimmed.to_owned()))
             };
             if let Some(k) = peer_key
                 && !seen.iter().any(|existing| existing == &k)
@@ -2173,15 +2548,15 @@ pub fn evaluate_cohort_25_gates(
         local_ctx.cohort_smiles.clear();
         local_ctx.seen_inchikeys = seen.clone();
         let report = evaluate_25_chemistry_gates(&cand.smiles, &local_ctx);
-        if let Some(ref key) = report.inchikey
+        let dedup_k = report
+            .inchikey
+            .clone()
+            .or_else(|| fallback_dedup_key_from_smiles(&cand.smiles))
+            .or_else(|| report.canonical_smiles.clone());
+        if let Some(ref key) = dedup_k
             && !seen.iter().any(|k| k == key)
         {
             seen.push(key.clone());
-        } else if report.inchikey.is_none()
-            && let Some(ref canon) = report.canonical_smiles
-            && !seen.iter().any(|k| k == canon)
-        {
-            seen.push(canon.clone());
         }
         reports.push(report);
     }
@@ -4493,8 +4868,9 @@ fn eval_g15_sanitization_failure(raw: &RawSmilesGraph, rdkit_err: Option<&str>) 
             err_mentions_kekule && !err_mentions_valence
         }
         None => {
-            raw.atoms.iter().any(|a| a.aromatic)
-                || raw.bonds.iter().any(|b| b.order == RawBondOrder::Aromatic)
+            (raw.atoms.iter().any(|a| a.aromatic)
+                || raw.bonds.iter().any(|b| b.order == RawBondOrder::Aromatic))
+                && eval_g02_raw(raw).status != GateStatus::Fail
         }
     };
     if trigger {
@@ -6485,11 +6861,8 @@ fn eval_g25_inchikey_dedup(
     ctx: &GateEvalContext,
     rdkit_bridge: Option<&chem_rdkit_bridge::RdkitBridge>,
 ) -> GateOutcome {
-    let key = mol
-        .inchikey
-        .as_deref()
-        .or(mol.canonical_smiles.as_deref())
-        .unwrap_or("");
+    let key_owned = mol.dedup_key().unwrap_or_default();
+    let key = key_owned.as_str();
     if key.is_empty() {
         return GateOutcome::skipped(
             GateId::G25,
@@ -6521,7 +6894,7 @@ fn eval_g25_inchikey_dedup(
                     .ok()
                     .and_then(|pm| pm.inchikey.or(Some(pm.canonical_smiles)))
             } else {
-                Some(peer_trimmed.to_owned())
+                fallback_dedup_key_from_smiles(peer_trimmed).or_else(|| Some(peer_trimmed.to_owned()))
             };
             if peer_key.as_deref() == Some(key) {
                 return GateOutcome::fail(
@@ -7093,7 +7466,7 @@ where
     // Seed cross-round InChIKey deduplication pool once from `ctx.seen_inchikeys` + `ctx.cohort_smiles`.
     let mut seen_across_rounds: Vec<String> = ctx.seen_inchikeys.clone();
     if !ctx.cohort_smiles.is_empty() {
-        let rdkit_bridge = chem_rdkit_bridge::bridge().ok();
+        let rdkit_bridge = rdkit_bridge_for_gates();
         for peer in &ctx.cohort_smiles {
             let peer_trimmed = peer.trim();
             if peer_trimmed.is_empty()
@@ -7107,7 +7480,7 @@ where
                     .ok()
                     .and_then(|pm| pm.inchikey.or(Some(pm.canonical_smiles)))
             } else {
-                Some(peer_trimmed.to_owned())
+                fallback_dedup_key_from_smiles(peer_trimmed).or_else(|| Some(peer_trimmed.to_owned()))
             };
             if let Some(k) = peer_key
                 && !seen_across_rounds.iter().any(|s| s == &k)
@@ -7147,14 +7520,15 @@ where
         total_candidates_evaluated += current_candidates.len();
 
         for rep in &gate_reports {
-            if let Some(ref key) = rep.inchikey {
-                if !seen_across_rounds.iter().any(|s| s == key) {
-                    seen_across_rounds.push(key.clone());
-                }
-            } else if let Some(ref canon) = rep.canonical_smiles
-                && !seen_across_rounds.iter().any(|s| s == canon)
+            let dedup_k = rep
+                .inchikey
+                .clone()
+                .or_else(|| fallback_dedup_key_from_smiles(&rep.input_smiles))
+                .or_else(|| rep.canonical_smiles.clone());
+            if let Some(ref key) = dedup_k
+                && !seen_across_rounds.iter().any(|s| s == key)
             {
-                seen_across_rounds.push(canon.clone());
+                seen_across_rounds.push(key.clone());
             }
         }
 
@@ -7337,10 +7711,10 @@ fn build_deduplicated_ranked_pool(
         let key_opt = cand
             .gate_report
             .inchikey
-            .as_deref()
-            .or(cand.gate_report.canonical_smiles.as_deref())
-            .filter(|k| !k.is_empty())
-            .map(ToOwned::to_owned);
+            .clone()
+            .or_else(|| fallback_dedup_key_from_smiles(&cand.smiles))
+            .or_else(|| cand.gate_report.canonical_smiles.clone())
+            .filter(|k| !k.is_empty());
         if let Some(key) = key_opt
             && !seen_keys.insert(key)
         {
