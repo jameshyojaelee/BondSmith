@@ -2703,12 +2703,15 @@ fn ez_label(mol: &Mol, bond: usize) -> Option<u8> {
     })
 }
 
+/// Atom CIP `(R/S)` labels and double-bond `(E/Z)` labels indexed by SMILES order.
+pub type SmilesCipLabels = (Vec<(usize, char)>, Vec<(usize, char)>);
+
 /// Computes pure-Rust CIP `(R/S)` atom labels and `(E/Z)` double-bond labels for `smiles`.
 ///
 /// Returns `(atom_cip_labels, bond_ez_labels)` indexed by SMILES atom/bond order, or `None`
 /// if `smiles` fails to parse.
 #[must_use]
-pub fn smiles_cip_labels(smiles: &str) -> Option<(Vec<(usize, char)>, Vec<(usize, char)>)> {
+pub fn smiles_cip_labels(smiles: &str) -> Option<SmilesCipLabels> {
     let mol = parse_smiles(smiles.trim())?;
     let atoms = (0..mol.atoms.len())
         .filter_map(|x| cip_label(&mol, x).map(|c| (x, c as char)))
