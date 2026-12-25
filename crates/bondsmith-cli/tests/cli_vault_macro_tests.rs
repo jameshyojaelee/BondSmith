@@ -494,7 +494,13 @@ fn vault_indexes_500_folders_without_opening_fid_or_ser_and_searches_under_15ms(
     let reloaded = VaultIndex::load_gzip(&index_gz).expect("load vault_index.json.gz");
     assert_eq!(reloaded.entries.len(), 500);
 
-    // 1. Notebook ID query (`JL-3-042`) < 15 ms.
+    let query_budget_us: u64 = if cfg!(debug_assertions) {
+        150_000
+    } else {
+        15_000
+    };
+
+    // 1. Notebook ID query (`JL-3-042`) < 15 ms in release.
     let res_nb = reloaded
         .search(&VaultQuery {
             text: Some("JL-3-042".to_owned()),
@@ -502,13 +508,14 @@ fn vault_indexes_500_folders_without_opening_fid_or_ser_and_searches_under_15ms(
         })
         .expect("notebook query");
     assert!(
-        res_nb.elapsed_us < 15_000,
-        "notebook query took {} us (>= 15 ms)",
-        res_nb.elapsed_us
+        res_nb.elapsed_us < query_budget_us,
+        "notebook query took {} us (>= {} us)",
+        res_nb.elapsed_us,
+        query_budget_us
     );
     assert_eq!(res_nb.total_matches, 3, "expected 1 cdx + 1 19F 1D + 1 HSQC 2D for JL-3-042");
 
-    // 2. Nucleus (`19F`) + solvent (`DMSO`) query < 15 ms.
+    // 2. Nucleus (`19F`) + solvent (`DMSO`) query < 15 ms in release.
     let res_19f = reloaded
         .search(&VaultQuery {
             nucleus: Some("19F".to_owned()),
@@ -516,52 +523,52 @@ fn vault_indexes_500_folders_without_opening_fid_or_ser_and_searches_under_15ms(
             ..Default::default()
         })
         .expect("19F DMSO query");
-    assert!(res_19f.elapsed_us < 15_000);
+    assert!(res_19f.elapsed_us < query_budget_us);
     assert!(res_19f.total_matches >= 1);
     assert!(res_19f
         .hits
         .iter()
         .all(|h| h.nucleus.as_deref() == Some("19F")));
 
-    // 3. 2D experiment (`HSQC`) query < 15 ms.
+    // 3. 2D experiment (`HSQC`) query < 15 ms in release.
     let res_hsqc = reloaded
         .search(&VaultQuery {
             experiment_2d: Some("HSQC".to_owned()),
             ..Default::default()
         })
         .expect("HSQC query");
-    assert!(res_hsqc.elapsed_us < 15_000);
+    assert!(res_hsqc.elapsed_us < query_budget_us);
     assert_eq!(res_hsqc.total_matches, 50);
     assert!(res_hsqc.hits.iter().all(|h| h.kind == VaultEntryKind::Nmr2D));
 
-    // 4. Formula (`C6H5F`) query < 15 ms.
+    // 4. Formula (`C6H5F`) query < 15 ms in release.
     let res_formula = reloaded
         .search(&VaultQuery {
             formula: Some("C6H5F".to_owned()),
             ..Default::default()
         })
         .expect("formula query");
-    assert!(res_formula.elapsed_us < 15_000);
+    assert!(res_formula.elapsed_us < query_budget_us);
     assert_eq!(res_formula.total_matches, 41); // i == 42 plus i % 5 == 0 (40 entries)
 
-    // 5. SMILES substructure query (`c1ccccc1F`) < 15 ms via 128-bit bitset!
+    // 5. SMILES substructure query (`c1ccccc1F`) < 15 ms in release via 128-bit bitset!
     let res_sub = reloaded
         .search(&VaultQuery {
             smiles: Some("c1ccccc1F".to_owned()),
             ..Default::default()
         })
         .expect("SMILES substructure query");
-    assert!(res_sub.elapsed_us < 15_000);
+    assert!(res_sub.elapsed_us < query_budget_us);
     assert_eq!(res_sub.total_matches, 41);
 
-    // 6. 31P and HMBC queries < 15 ms.
+    // 6. 31P and HMBC queries < 15 ms in release.
     let res_31p = reloaded
         .search(&VaultQuery {
             nucleus: Some("31P".to_owned()),
             ..Default::default()
         })
         .expect("31P query");
-    assert!(res_31p.elapsed_us < 15_000);
+    assert!(res_31p.elapsed_us < query_budget_us);
     assert_eq!(res_31p.total_matches, 50);
 
     let res_hmbc = reloaded
@@ -570,7 +577,7 @@ fn vault_indexes_500_folders_without_opening_fid_or_ser_and_searches_under_15ms(
             ..Default::default()
         })
         .expect("HMBC query");
-    assert!(res_hmbc.elapsed_us < 15_000);
+    assert!(res_hmbc.elapsed_us < query_budget_us);
     assert_eq!(res_hmbc.total_matches, 50);
 
     // Direct fingerprint check: benzene (`c1ccccc1`) is a substructure of fluorobenzene, not butanone.

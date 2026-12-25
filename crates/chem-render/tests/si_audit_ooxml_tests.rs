@@ -1323,9 +1323,10 @@ fn e_thirty_compound_full_si_pdf_compiles_under_ten_seconds() {
         "expected substantive multi-page vector PDF (>150 KB), got {} bytes",
         pdf.len()
     );
+    let budget_s = if cfg!(debug_assertions) { 60.0 } else { 10.0 };
     assert!(
-        elapsed < 10.0,
-        "30-compound SI PDF compile took {elapsed:.3} s (exceeded 10.0 s budget!)"
+        elapsed < budget_s,
+        "30-compound SI PDF compile took {elapsed:.3} s (exceeded {budget_s:.1} s budget!)"
     );
 }
 

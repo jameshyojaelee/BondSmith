@@ -55,9 +55,10 @@ fn protected_intermediates_over_60_atoms_name_and_roundtrip_without_cliff() {
             && name1.contains("benzyloxy"),
         "expected protecting-group prefixes in `{name1}`"
     );
+    let naming_budget_s = if cfg!(debug_assertions) { 20.0 } else { 5.0 };
     assert!(
-        t0.elapsed().as_secs_f64() < 5.0,
-        "naming 66-atom intermediate took too long: {:?}",
+        t0.elapsed().as_secs_f64() < naming_budget_s,
+        "naming 66-atom intermediate took too long: {:?} (budget {naming_budget_s:.1}s)",
         t0.elapsed()
     );
 
@@ -122,8 +123,8 @@ fn protected_intermediates_over_60_atoms_name_and_roundtrip_without_cliff() {
         "expected TBDPS and Bpin in `{name4}`"
     );
     assert!(
-        t1.elapsed().as_secs_f64() < 5.0,
-        "naming {n4}-atom intermediate took too long: {:?}",
+        t1.elapsed().as_secs_f64() < naming_budget_s,
+        "naming {n4}-atom intermediate took too long: {:?} (budget {naming_budget_s:.1}s)",
         t1.elapsed()
     );
 }
