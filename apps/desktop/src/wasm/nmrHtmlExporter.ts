@@ -142,7 +142,7 @@ function sanitizeInlineSvg(rawSvg: string | null | undefined): string | null {
 export function generateAirgappedNmrHtml(bundle: AirgappedStudyBundle): string {
   const title = bundle.title.trim() || "BondSmith Collaborator NMR Viewer";
   const generatedAt = bundle.generatedAtIso || new Date().toISOString();
-  const version = bundle.bondsmithVersion || "1.2.0";
+  const version = bundle.bondsmithVersion || "1.2.1";
 
   const sanitizedBundle: AirgappedStudyBundle = {
     ...bundle,

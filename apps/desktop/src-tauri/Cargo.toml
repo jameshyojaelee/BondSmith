@@ -5,7 +5,7 @@
 
 [package]
 name = "bondsmith-desktop"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"

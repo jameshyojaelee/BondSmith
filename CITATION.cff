@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use BondSmith in your research, please cite it using the metadata below."
+type: software
+title: "BondSmith"
+abstract: "BondSmith is an open-source, local-first desktop application for chemical structure drawing and 1D NMR spectrum processing."
+authors:
+  - family-names: Lee
+    given-names: James Hyojae
+    orcid: "https://orcid.org/0000-0003-3079-5484"
+  - name: "BondSmith Contributors"
+repository-code: "https://github.com/jameshyojaelee/BondSmith"
+license: MIT
+keywords:
+  - "chemical drawing"
+  - "cheminformatics"
+  - "NMR spectroscopy"
