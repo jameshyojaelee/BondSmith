@@ -14,11 +14,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   rust-workspace:
     name: Rust Check & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -40,14 +42,14 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/tauri-plugin-bondsmith -> target
+            crates/bondsmith-wasm -> target
+            apps/desktop/src-tauri -> target
 
-      - name: Workspace typecheck
-        run: cargo check --workspace --locked
-
-      - name: Style sheets & keymap collision tests
-        run: cargo test -p chem-model --locked -- --nocapture
-
-      - name: Workspace test suite (includes bondsmith-memfs)
+      - name: Workspace test suite (includes chem-model & bondsmith-memfs)
         run: cargo test --workspace --locked -- --test-threads=1
 
       - name: Mobile plugin test suite (tauri-plugin-bondsmith)
@@ -62,6 +64,7 @@ jobs:
   license-gate:
     name: License, Advisory & Ban Gate (cargo-deny)
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -95,6 +98,7 @@ jobs:
   clean-room-ip-gate:
     name: Clean-Room IP & Font Provenance Gate
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

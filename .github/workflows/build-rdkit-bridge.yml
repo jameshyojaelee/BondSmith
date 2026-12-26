@@ -49,6 +49,7 @@ jobs:
       DEPS_CACHE: ${{ github.workspace }}/native/rdkit-bridge/.deps-cache
       BONDSMITH_REQUIRE_RDKIT: "1"
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -138,6 +139,9 @@ jobs:
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: cargo test -p chem-rdkit-bridge (against the freshly built library)
         env:
