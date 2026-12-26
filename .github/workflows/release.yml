@@ -271,7 +271,9 @@ jobs:
           }
           trap cleanup_macos_build EXIT
 
-          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles app)
+          # Unset APPLE_* for Tauri's own bundle step (empty secret strings break newer @tauri-apps/cli
+          # security import, and we perform explicit deep signing after injecting libchem_rdkit.dylib & bondsmith-mcp).
+          (cd apps/desktop && env -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD -u APPLE_SIGNING_IDENTITY -u APPLE_ID -u APPLE_TEAM_ID -u APPLE_APP_PASSWORD pnpm dlx @tauri-apps/cli@2 build --bundles app)
           APP_PATH="apps/desktop/src-tauri/target/release/bundle/macos/BondSmith.app"
           test -d "$APP_PATH"
           # Verify Tauri merged UTExportedTypeDeclarations from apps/desktop/src-tauri/Info.plist
