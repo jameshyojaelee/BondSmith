@@ -607,6 +607,9 @@ pub async fn ai_chat_stream<R: Runtime>(
                 let (app, id) = (app.clone(), request_id.clone());
                 move |event| {
                     let event = match event {
+                        StreamEvent::Status { phase } => {
+                            json!({ "request_id": id, "kind": "status", "phase": phase })
+                        }
                         StreamEvent::Delta { text } => {
                             json!({ "request_id": id, "kind": "delta", "text": text })
                         }
