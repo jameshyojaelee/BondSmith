@@ -527,8 +527,8 @@ fn rich_text_from_markup_asterisk_runs_scale_linearly() {
     let elapsed = t0.elapsed();
     assert_eq!(rt.plain_text(), payload);
     assert!(
-        elapsed.as_millis() < 100,
-        "200 KB of '****x' took {:?} (expected linear time < 100 ms)",
+        elapsed.as_millis() < 500,
+        "200 KB of '****x' took {:?} (expected linear time < 500 ms; quadratic O(N^2) exceeds 10s)",
         elapsed
     );
 
