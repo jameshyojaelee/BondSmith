@@ -51,3 +51,10 @@ libc = "0.2"
 [dev-dependencies]
 tauri = { version = "2", default-features = false, features = ["test", "dynamic-acl"] }
 toml = "0.8"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2

@@ -39,6 +39,13 @@ serde_json = "1.0"
 uuid = { version = "1.11", features = ["v4", "v7", "serde", "js"] }
 wasm-bindgen = "0.2"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2
+
 # Compact browser size profile (stays well below Cloudflare Pages' 25 MiB / build-ios-module 20 MiB limit).
 # Keep `strip = "debuginfo"` (not `"symbols"`) so `wasm-bindgen` can read `target_features`;
 # `wasm-opt -Oz` strips the `name` section and shrinks the final binary to ~12 MiB.
