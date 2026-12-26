@@ -134,11 +134,10 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Download shared desktop frontend bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: bondsmith-desktop-dist
-          path: apps/desktop/dist
+      - name: Install JS dependencies & build desktop frontend
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm --filter @bondsmith/desktop build
 
       - name: Upload shared frontend dist artifact
         uses: actions/upload-artifact@v4
@@ -290,10 +289,11 @@ jobs:
           done
           ls -la "$RES_ROOT/assets/licenses/"
 
-      - name: Install JS dependencies & build desktop frontend
-        run: |
-          pnpm install --no-frozen-lockfile
-          pnpm --filter @bondsmith/desktop build
+      - name: Download shared desktop frontend bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: bondsmith-desktop-dist
+          path: apps/desktop/dist
 
       - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp wrapper, signing & deterministic DMG
         if: runner.os == 'macOS'
