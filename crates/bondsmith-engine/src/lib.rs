@@ -32,6 +32,7 @@ pub mod v05_dto;
 pub mod v05_engine;
 pub mod v05_pure;
 pub mod v12_ops;
+pub mod v13_ops;
 
 pub use backend::{EngineCore, is_valid_inchikey};
 pub use capabilities::{RuntimeCapabilities, is_zero_egress_enforced};
@@ -44,4 +45,15 @@ pub use v12_ops::{
     PreSubmissionAuditRequestDto, SpectroscopyCliContextDto, SpectroscopyCliResultDto,
     exec_spectroscopy_cli, export_overleaf_compounds_sty_impl, patch_docx_in_place_impl,
     renumber_compounds_atomic_impl, run_pre_submission_audit_impl,
+};
+pub use v13_ops::{
+    CertifiedChiralEeReportDto, ChiralCertifiedRequest, PdaHomogeneityRequest,
+    ms_analyze_chiral_certified_impl, ms_analyze_pda_homogeneity_impl,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use v13_ops::{
+    BlurReactionPreviewRequest, CompoundLookupRequest, LookupStatusDto, NmrRefLookupRequest,
+    OrdDepositRequestDto, ReactionLookupRequest, lookup_blur_reaction_preview_impl,
+    lookup_compound_novelty_impl, lookup_export_verified_ord_impl, lookup_get_status_impl,
+    lookup_reaction_precedents_impl, lookup_reference_nmr_impl,
 };

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-lookup-export-verified-ord"
+description = "Enables the lookup_export_verified_ord command without any pre-configured scope."
+commands.allow = ["lookup_export_verified_ord"]
+
+[[permission]]
+identifier = "deny-lookup-export-verified-ord"
+description = "Denies the lookup_export_verified_ord command without any pre-configured scope."
+commands.deny = ["lookup_export_verified_ord"]

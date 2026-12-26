@@ -97,6 +97,7 @@ import type {
 } from "./components/SupportingInfoModal";
 import { TitleBar, type AppMode } from "./components/TitleBar";
 import type { TlcPlateResult } from "./components/TlcPlateModal";
+import type { OpenLookupInitialContext } from "./components/OpenLookupDrawer";
 
 // Lazy-loaded secondary modals (0 always-mounted hidden modals; split out of main bundle)
 const AdductomicsModal = lazy(() =>
@@ -104,6 +105,9 @@ const AdductomicsModal = lazy(() =>
 );
 const AiAssistantDrawer = lazy(() =>
   import("./components/AiAssistantDrawer").then((m) => ({ default: m.AiAssistantDrawer })),
+);
+const OpenLookupDrawer = lazy(() =>
+  import("./components/OpenLookupDrawer").then((m) => ({ default: m.OpenLookupDrawer })),
 );
 const BatchNmrModal = lazy(() =>
   import("./components/BatchNmrModal").then((m) => ({ default: m.BatchNmrModal })),
@@ -304,6 +308,7 @@ import {
   type ChemTemplateDto,
   type ChemicalCopyFormat,
   type ChemicalExportFormat,
+  type ChiralCertifiedResultDto,
   type CompoundPropertiesDto,
   type CompoundSpectrumSummaryDto,
   type CompoundSummary,
@@ -325,6 +330,7 @@ import {
   type ExportOptionsRequest,
   type ExtractEicResultDto,
   type LabExampleId,
+  type LitNmrOverlaySpecDto,
   type ManualPeakDto,
   type MechanismArrowDto,
   type MultipletDto,
@@ -344,6 +350,7 @@ import {
   type SpectroscopyCliResult,
   type Spectrum2DLoadedDto,
   type StoichRowInputDto,
+  type StoichiometryTransferPayloadDto,
   type StructureWarningDto,
   type StudyState,
   type StylePatch,
@@ -1549,6 +1556,15 @@ export const App: React.FC = () => {
   const [overlayTraces, setOverlayTraces] = useState<readonly SpectraOverlayTrace[]>([]);
   const [showPredictedShifts, setShowPredictedShifts] = useState<boolean>(false);
   const [predictedShifts, setPredictedShifts] = useState<readonly PredictedShiftItem[]>([]);
+  const [litNmrOverlay, setLitNmrOverlay] = useState<LitNmrOverlaySpecDto | null>(null);
+  const [lookupOpen, setLookupOpen] = useState<boolean>(false);
+  const [lookupContext, setLookupContext] = useState<OpenLookupInitialContext | null>(null);
+  const [lookupWidthPx, setLookupWidthPx] = useState<number>(440);
+  const lookupSeqRef = useRef<number>(0);
+  const [activeMzmlMeta, setActiveMzmlMeta] = useState<{
+    readonly name: string;
+    readonly pdaAvailable: boolean;
+  } | null>(null);
   const [autoAssignSuggestions, setAutoAssignSuggestions] = useState<readonly AutoAssignSuggestion[]>([]);
   const [autoAssignBusy, setAutoAssignBusy] = useState<boolean>(false);
   const [highlightedPredictedAtomId, setHighlightedPredictedAtomId] = useState<string | null>(null);
@@ -3053,6 +3069,188 @@ export const App: React.FC = () => {
       }, 160);
     },
     [],
+  );
+
+  const openLookupWithMode = useCallback(
+    (mode: "reactions" | "compound") => {
+      lookupSeqRef.current += 1;
+      const existingRows = stoichTable?.rows ?? [];
+      const reactantSmis = existingRows
+        .filter((r) => r.role === "reactant" && r.smiles)
+        .map((r) => r.smiles!);
+      const productSmis = existingRows
+        .filter((r) => r.role === "product" && r.smiles)
+        .map((r) => r.smiles!);
+      const rxnSmiles =
+        reactantSmis.length > 0 && productSmis.length > 0
+          ? `${reactantSmis.join(".")}>>${productSmis.join(".")}`
+          : properties.smiles && properties.smiles.includes(">>")
+            ? properties.smiles
+            : "";
+      const currentLabel = study?.compounds.find((c) => c.active)?.label ?? properties.label;
+      setLookupContext({
+        seq: lookupSeqRef.current,
+        mode,
+        reactionSmiles: rxnSmiles,
+        reactantSmiles: reactantSmis.join("."),
+        productSmiles: productSmis.join("."),
+        compoundName: currentLabel,
+        smiles: properties.smiles,
+        inchikey: properties.inchi_key,
+        activeNucleus: spectra.nucleus,
+        activeSolvent: spectra.solventName,
+      });
+      setLookupOpen(true);
+    },
+    [
+      properties.inchi_key,
+      properties.label,
+      properties.smiles,
+      spectra.nucleus,
+      spectra.solventName,
+      stoichTable?.rows,
+      study?.compounds,
+    ],
+  );
+
+  const handleSendPrecedentToStoichiometry = useCallback(
+    (payload: StoichiometryTransferPayloadDto) => {
+      const baseRows: StoichRowInputDto[] = (stoichTable?.rows ?? [])
+        .filter((r) => r.role === "reactant" || r.role === "product")
+        .map((r) => ({
+          id: r.id,
+          role: r.role,
+          name: r.name,
+          formula: r.formula,
+          mw: r.mw,
+          equivalents: r.equivalents,
+          density_g_ml: r.density_g_ml,
+          molarity_m: r.molarity_m,
+          concentration_unit: r.concentration_unit,
+          is_limiting: r.is_limiting,
+          purity_pct: r.purity_pct,
+          smiles: r.smiles,
+          source_component_id: r.source_component_id,
+        }));
+      if (baseRows.length === 0 && properties.smiles) {
+        baseRows.push({
+          id: `reactant_${Date.now()}`,
+          role: "reactant",
+          name: study?.compounds.find((c) => c.active)?.label ?? properties.label ?? "Substrate",
+          formula: properties.formula || "C",
+          mw: properties.ciaaw_mw > 0 ? properties.ciaaw_mw : 180.16,
+          equivalents: 1.0,
+          is_limiting: true,
+          purity_pct: 100,
+          smiles: properties.smiles,
+        });
+      }
+      const addItem = (
+        idPrefix: string,
+        role: StoichRowInputDto["role"],
+        name: string,
+        equiv: number | null,
+        smiles: string | null,
+      ): void => {
+        if (!name.trim()) return;
+        baseRows.push({
+          id: `${idPrefix}_${baseRows.length + 1}`,
+          role,
+          name: name.trim(),
+          formula: "",
+          mw: 100.0,
+          equivalents: equiv != null && Number.isFinite(equiv) && equiv > 0 ? equiv : role === "catalyst" ? 0.05 : 1.5,
+          is_limiting: false,
+          purity_pct: 100,
+          smiles,
+        });
+      };
+      if (payload.catalyst) {
+        addItem("cat", "catalyst", payload.catalyst.name, payload.catalyst.equiv, payload.catalyst.smiles);
+      }
+      if (payload.ligand) {
+        addItem("lig", "catalyst", payload.ligand.name, payload.ligand.equiv, payload.ligand.smiles);
+      }
+      if (payload.base) {
+        addItem("base", "reagent", payload.base.name, payload.base.equiv, payload.base.smiles);
+      }
+      for (const reg of payload.reagents) {
+        const mappedRole: StoichRowInputDto["role"] =
+          reg.role === "catalyst" || reg.role === "ligand"
+            ? "catalyst"
+            : reg.role === "solvent"
+              ? "solvent"
+              : "reagent";
+        addItem("reg", mappedRole, reg.name, reg.equiv, reg.smiles);
+      }
+      if (payload.solvent.trim()) {
+        addItem("solv", "solvent", payload.solvent, 10.0, null);
+      }
+      handleStoichChange(baseRows, stoichTable?.scale_mmol ?? 1.0, stoichTable?.isolated_mg ?? null);
+      setStoichModalOpen(true);
+      const condSummary = [
+        payload.solvent,
+        payload.temp_c != null ? `${payload.temp_c} °C` : null,
+        payload.time_hours != null ? `${payload.time_hours} h` : null,
+        payload.atmosphere || null,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      setStatusMessage(
+        `Applied precedent conditions (${condSummary || payload.transformation_class}) · ${payload.citation_doi_or_patent || payload.citation_id}`,
+      );
+    },
+    [
+      handleStoichChange,
+      properties.ciaaw_mw,
+      properties.formula,
+      properties.label,
+      properties.smiles,
+      setStoichModalOpen,
+      stoichTable?.isolated_mg,
+      stoichTable?.rows,
+      stoichTable?.scale_mmol,
+      study?.compounds,
+    ],
+  );
+
+  const handleOverlayLitNmr = useCallback(
+    (spec: LitNmrOverlaySpecDto) => {
+      setLitNmrOverlay(spec);
+      patchStudy({ chromatogramOverlay: null });
+      setIs2DView(false);
+      setActiveMode("spectra");
+      setStatusMessage(
+        `Reference Lit Peak Overlay: ${spec.compound_name} (${spec.nucleus}, ${spec.solvent}, ${spec.frequency_mhz} MHz)`,
+      );
+    },
+    [patchStudy],
+  );
+
+  const handleChiralCertifiedResult = useCallback(
+    (res: ChiralCertifiedResultDto) => {
+      if (!chromatogramOverlay) return;
+      patchStudy({
+        chromatogramOverlay: {
+          ...chromatogramOverlay,
+          mode: "chiral_mirror",
+          chiralEe: {
+            eePct: res.ee_percent,
+            erText: `${res.er_major_percent.toFixed(1)} : ${res.er_minor_percent.toFixed(1)}`,
+            majorEnantiomer: 1,
+            e1RtMin: res.major_retention_min,
+            e2RtMin: res.minor_retention_min,
+            e1Pct: res.er_major_percent,
+            e2Pct: res.er_minor_percent,
+            resolutionRs: res.resolution_rs,
+            certified: res.certified,
+            conventionBadge: res.convention_badge,
+            riderSkimApplied: res.rider_skim_applied,
+          },
+        },
+      });
+    },
+    [chromatogramOverlay, patchStudy],
   );
 
   const loadConformer3d = useCallback(
@@ -6075,6 +6273,10 @@ export const App: React.FC = () => {
         }
 
         toast("ok", `Loaded .mzML run ${run.name} (${run.spectrum_count} scans, ${run.polarity})`);
+        setActiveMzmlMeta({
+          name: run.name,
+          pdaAvailable: Boolean(run.pda_available || (run.uv_dad_traces && run.uv_dad_traces.length > 0)),
+        });
         setStatusMessage(`Active .mzML: ${run.name} (${run.ms1_count} MS1 / ${run.ms2_count} MS2)`);
         return run;
       } catch (err) {
@@ -7462,6 +7664,11 @@ export const App: React.FC = () => {
         e.shiftKey &&
         !e.altKey &&
         (e.code === "KeyN" || e.key.toLowerCase() === "n");
+      const isOpenLookupShortcut =
+        mod &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.code === "KeyF" || e.key.toLowerCase() === "f");
 
       if (leaveBusyRef.current) return;
 
@@ -7476,6 +7683,12 @@ export const App: React.FC = () => {
       if (isQuickInsertShortcut && !inField) {
         e.preventDefault();
         setQuickInsertOpen(true);
+        return;
+      }
+
+      if (isOpenLookupShortcut && !inField) {
+        e.preventDefault();
+        openLookupWithMode("reactions");
         return;
       }
 
@@ -8328,6 +8541,14 @@ export const App: React.FC = () => {
           onOpenQuickInsert={() => setQuickInsertOpen(true)}
           onOpenExamples={() => setExamplesOpen(true)}
           onOpenConformer3D={handleOpenConformer3D}
+          onOpenLookup={() => {
+            if (lookupOpen) {
+              setLookupOpen(false);
+            } else {
+              openLookupWithMode(activeMode === "spectra" ? "compound" : "reactions");
+            }
+          }}
+          lookupOpen={lookupOpen}
           canvasEmpty={canvasEmpty}
         />
       )}
@@ -8594,6 +8815,8 @@ export const App: React.FC = () => {
                 showAtomNumbers={showAtomNumbers}
                 onCommitHoverAbbrev={handleCommitHoverAbbrev}
                 onDrawAction={handleDrawAction}
+                onFindReactionConditions={() => openLookupWithMode("reactions")}
+                onCheckCompoundNovelty={() => openLookupWithMode("compound")}
               />
             </>
           )}
@@ -8793,6 +9016,8 @@ export const App: React.FC = () => {
                   onUpdateZoomInset={handleUpdateZoomInset}
                   onRemoveZoomInset={handleRemoveZoomInset}
                   chromatogramOverlay={chromatogramOverlay}
+                  litNmrOverlay={litNmrOverlay}
+                  onClearLitNmrOverlay={() => setLitNmrOverlay(null)}
                 />
               )}
               {!is2DView && activeEicPlot && (
@@ -9275,6 +9500,9 @@ export const App: React.FC = () => {
               onSelectExternal1D={handleSelectExternal1D}
               f1FoldingWarnings={f1FoldingWarnings}
               nusInfo={nusInfo}
+              activeMzmlName={activeMzmlMeta?.name ?? (activeMzmlPath ? fileNameOf(activeMzmlPath) : null)}
+              pdaAvailable={Boolean(activeMzmlMeta?.pdaAvailable)}
+              onChiralCertifiedResult={handleChiralCertifiedResult}
             />
           </div>
         )}
@@ -9552,6 +9780,7 @@ export const App: React.FC = () => {
             compounds={siCompounds}
             defaultTitle={studyName.replace(/\.(chemz|chem)$/i, "") || "Supporting Information"}
             capabilities={capabilities}
+            stoichTable={stoichTable}
             onUpdateCompoundHrms={handleUpdateCompoundHrms}
             onRunAudit={(items, title) => runPreSubmissionAudit({ study_title: title, compounds: items })}
             onCompileSiPdf={handleCompileSiPdf}
@@ -9743,6 +9972,28 @@ export const App: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {lookupOpen && (
+        <Suspense fallback={null}>
+          <OpenLookupDrawer
+            open={lookupOpen}
+            onClose={() => setLookupOpen(false)}
+            initialContext={lookupContext}
+            capabilities={capabilities}
+            activeCompoundName={activeCompound?.label ?? properties.label}
+            activeSmiles={properties.smiles}
+            activeInchiKey={properties.inchi_key}
+            activeNucleus={spectra.nucleus}
+            activeSolvent={spectra.solventName}
+            onSendToStoichiometry={handleSendPrecedentToStoichiometry}
+            onOverlayLitNmr={handleOverlayLitNmr}
+            onToast={toast}
+            widthPx={!isCompactMobile ? lookupWidthPx : undefined}
+            onResizeWidth={setLookupWidthPx}
+            resizable={!isCompactMobile}
+          />
+        </Suspense>
       )}
 
       {(aiOpen || aiEverOpened) && (

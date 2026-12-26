@@ -89,6 +89,15 @@
     "ms_load_mzml",
     "ms_extract_eic",
     "ms_match_hrms_envelope",
+    "ms_analyze_chiral_certified",
+    "ms_analyze_pda_homogeneity",
+    // v1.3 offline-first open precedent, novelty, reference NMR lookup & verified ORD export
+    "lookup_get_status",
+    "lookup_blur_reaction_preview",
+    "lookup_reaction_precedents",
+    "lookup_compound_novelty",
+    "lookup_reference_nmr",
+    "lookup_export_verified_ord",
     // Naming, templates, med-chem, MS, stoichiometry, 3D, TLC, mechanism
     "chem_search_names",
     "chem_resolve_name",

@@ -21,7 +21,7 @@ extern crate bondsmith_memfs as std;
 pub use bondsmith_engine::{
     RuntimeCapabilities, backend, bruker_import, capabilities, draw_ops, examples, ipc_wire,
     multi_spectra_import, organic_ops, payload, scheme_ops, scheme_templates, snapshots,
-    superatoms, v04_dto, v05_dto, v05_engine, v05_pure, v12_ops,
+    superatoms, v04_dto, v05_dto, v05_engine, v05_pure, v12_ops, v13_ops,
 };
 
 pub mod commands;

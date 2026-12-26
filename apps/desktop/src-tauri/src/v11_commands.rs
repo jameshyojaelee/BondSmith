@@ -3844,9 +3844,13 @@ H 0.0 0.0 0.76
 
         // Screen using active_mzml from V05SessionState with explicit AdductPanelTargetDto.
         let run = Arc::new(MzmlRun::read(&mzml_path).expect("read mzML"));
+        let spectrum_count = run.spectra.len();
         v05.inner.lock().unwrap().active_mzml = Some(LoadedMzmlSession {
             source_path: mzml_path.clone(),
             run,
+            streaming_indexed: false,
+            total_spectrum_count: spectrum_count,
+            pda_available: false,
         });
         let modal_req = AdductScreenRequestDto {
             mzml_path: None,

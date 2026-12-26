@@ -277,6 +277,42 @@ impl IsolatedShardManager {
         self.paths.as_ref()
     }
 
+    /// Returns `(reaction_count, compound_count, nmr_ref_count, byoc_loaded_count)` queried
+    /// read-only across the isolated shard handles.
+    pub fn row_counts(&self) -> Result<(usize, usize, usize, usize), LookupError> {
+        let uspto_rxn: i64 =
+            self.uspto_cc0
+                .query_row("SELECT COUNT(*) FROM reactions", [], |r| r.get(0))?;
+        let ord_rxn: i64 =
+            self.ord_cc_by_sa_4
+                .query_row("SELECT COUNT(*) FROM reactions", [], |r| r.get(0))?;
+        let sc_cmp: i64 = self.surechembl_cc_by_4.query_row(
+            "SELECT COUNT(*) FROM patent_compounds",
+            [],
+            |r| r.get(0),
+        )?;
+        let ch_cmp: i64 = self.chembl_cc_by_sa_3.query_row(
+            "SELECT COUNT(*) FROM chembl_compounds",
+            [],
+            |r| r.get(0),
+        )?;
+        let nmr_cnt: i64 = self.open_nmr_cc0_ccby.query_row(
+            "SELECT COUNT(*) FROM reference_nmr_spectra",
+            [],
+            |r| r.get(0),
+        )?;
+        let byoc_cnt = match &self.byoc {
+            Some(byoc) => byoc.count()?,
+            None => 0,
+        };
+        Ok((
+            usize::try_from(uspto_rxn.saturating_add(ord_rxn)).unwrap_or(0),
+            usize::try_from(sc_cmp.saturating_add(ch_cmp)).unwrap_or(0),
+            usize::try_from(nmr_cnt).unwrap_or(0),
+            byoc_cnt,
+        ))
+    }
+
     /// Verifies that no shard connection has any `ATTACH`ed secondary database (always 1 DB: `main`).
     pub fn verify_zero_attached_databases(&self) -> Result<(), LookupError> {
         let handles = [

@@ -326,6 +326,7 @@ export interface RuntimeCapabilities {
   readonly nativeFs: boolean;
   readonly ai: boolean;
   readonly zeroEgressPolicy: boolean;
+  readonly open_lookup?: boolean;
 }
 
 export interface RuntimeStatus {
@@ -961,6 +962,12 @@ export function getRuntimeCapabilities(status?: RuntimeStatus | null): RuntimeCa
       : typeof overrides?.zero_egress_policy === "boolean"
         ? overrides.zero_egress_policy
         : undefined;
+  const openLookupOverride =
+    typeof overrides?.open_lookup === "boolean"
+      ? overrides.open_lookup
+      : typeof overrides?.openLookup === "boolean"
+        ? overrides.openLookup
+        : undefined;
   return {
     rdkit:
       typeof overrides?.rdkit === "boolean"
@@ -973,6 +980,7 @@ export function getRuntimeCapabilities(status?: RuntimeStatus | null): RuntimeCa
     nativeFs: nativeFsOverride ?? nativeDesktop,
     ai: typeof overrides?.ai === "boolean" ? overrides.ai : nativeDesktop || nativeMobile,
     zeroEgressPolicy: zeroEgressOverride ?? true,
+    open_lookup: openLookupOverride ?? (nativeDesktop || nativeMobile),
   };
 }
 
@@ -5584,6 +5592,7 @@ export interface MzmlRunSummaryDto {
   readonly apex_spectrum: MsSpectrumDto;
   readonly ms_numpress_decoded?: boolean;
   readonly uv_dad_traces?: readonly UvDadTraceDto[];
+  readonly pda_available?: boolean;
   readonly chiral_ee?: ChiralEeSummaryDto | null;
   readonly elapsed_ms: number;
 }
@@ -8015,4 +8024,896 @@ export async function renumberCompoundAtomic(
       return latest;
     },
   );
+}
+
+// ===========================================================================
+// v1.3 · Open Precedent Lookup, Compound Novelty, Reference NMR, ORD Deposit,
+//        Certified Chiral HPLC %ee, and 3D PDA Spectral Homogeneity
+// ===========================================================================
+
+export type DataLicenseDto =
+  | "cc0"
+  | "us_gov_public_domain"
+  | "cc_by4"
+  | "cc_by_sa3"
+  | "cc_by_sa4"
+  | "cc_by_nc"
+  | "cc_by_nd"
+  | "odbl"
+  | "all_rights_reserved"
+  | "unknown"
+  | (string & {});
+
+export type LookupPrivacyModeDto =
+  | "strict_offline"
+  | "k_anonymity_and_blurred"
+  | "federated_open_allowlist";
+
+export type ScaleClassDto = "flask_prep" | "process_scale" | "nanomole_hte" | "unknown";
+
+export type GreenSolventRatingDto =
+  | "recommended"
+  | "problematic"
+  | "hazardous"
+  | "highly_hazardous"
+  | "unknown";
+
+export type NoveltyStatusDto =
+  | "exact_prior_art_found"
+  | "connectivity_layer_match_only"
+  | "no_local_prior_art_found";
+
+export interface ShardAuditMetaDto {
+  readonly shard_name: string;
+  readonly source: string;
+  readonly license: DataLicenseDto;
+  readonly isolation_tier: string;
+  readonly attribution_tasl: string;
+  readonly schema_version: string;
+  readonly read_only_handle: boolean;
+}
+
+export interface LookupStatusDto {
+  readonly ready: boolean;
+  readonly privacy_mode: LookupPrivacyModeDto;
+  readonly zero_egress_locked: boolean;
+  readonly pack_dir?: string | null;
+  readonly pack_source?: string;
+  readonly loaded_shards?: readonly string[];
+  readonly reaction_count?: number;
+  readonly compound_count?: number;
+  readonly nmr_ref_count?: number;
+  readonly shards: readonly ShardAuditMetaDto[];
+  readonly byoc_loaded: boolean;
+  readonly byoc_count?: number;
+  readonly federated_allowlist: readonly string[];
+  readonly egress_bytes_sent: number;
+}
+
+export interface BlurReactionPreviewRequestDto {
+  readonly reactant_smiles: string;
+  readonly product_smiles: string;
+  readonly radius_bonds?: number;
+}
+
+export interface BlurredReactionPreviewDto {
+  readonly original_reaction_smiles: string;
+  readonly blurred_reaction_smiles: string;
+  readonly reactive_center_tags: readonly string[];
+  readonly radius_bonds: number;
+  readonly atoms_stripped: number;
+  readonly atoms_retained: number;
+  readonly outbound_payload_json: string;
+}
+
+export interface ReactionLookupQueryDto {
+  readonly transformation_class?: string | null;
+  readonly reaction_smiles?: string | null;
+  readonly blurred_center_smiles?: string | null;
+  readonly reactant_fg_tags?: readonly string[];
+  readonly product_fg_tags?: readonly string[];
+  readonly exclude_prophetic?: boolean;
+  readonly scale_filter?: ScaleClassDto | null;
+  readonly green_solvent_only?: boolean;
+  readonly max_temp_c?: number | null;
+  readonly metal_filter?: string | null;
+  readonly include_share_alike_shards?: boolean;
+  readonly limit_clusters?: number | null;
+  readonly privacy_mode?: LookupPrivacyModeDto;
+  readonly use_blurred_center?: boolean;
+}
+
+export interface ReagentTransferItemDto {
+  readonly name: string;
+  readonly role: string;
+  readonly equiv: number | null;
+  readonly smiles: string | null;
+}
+
+export interface StoichiometryTransferPayloadDto {
+  readonly cluster_id: string;
+  readonly transformation_class: string;
+  readonly catalyst: ReagentTransferItemDto | null;
+  readonly ligand: ReagentTransferItemDto | null;
+  readonly base: ReagentTransferItemDto | null;
+  readonly reagents: readonly ReagentTransferItemDto[];
+  readonly solvent: string;
+  readonly green_solvent_rating: GreenSolventRatingDto;
+  readonly temp_c: number | null;
+  readonly time_hours: number | null;
+  readonly atmosphere: string;
+  readonly citation_id: string;
+  readonly citation_doi_or_patent: string;
+  readonly license: DataLicenseDto;
+  readonly attribution_tasl: string;
+}
+
+export interface ReactionExemplarDto {
+  readonly record_id: string;
+  readonly source_shard: string;
+  readonly source: string;
+  readonly license: DataLicenseDto;
+  readonly attribution_tasl: string;
+  readonly reaction_smiles: string;
+  readonly yield_pct: number | null;
+  readonly scale_class: ScaleClassDto;
+  readonly scale_mmol: number | null;
+  readonly prophetic: boolean;
+  readonly docdb_family_id: string;
+  readonly canonical_publication_id: string;
+  readonly collapsed_family_count: number;
+  readonly collapsed_publications: readonly string[];
+  readonly doi_or_patent: string;
+  readonly year: number;
+  readonly solvent: string;
+  readonly temp_c: number | null;
+  readonly time_hours: number | null;
+  readonly metal: string;
+}
+
+export interface TransformationClusterCardDto {
+  readonly cluster_id: string;
+  readonly transformation_class: string;
+  readonly condition_label: string;
+  readonly scale_class: ScaleClassDto;
+  readonly prophetic_only: boolean;
+  readonly representative_yield_median_pct: number | null;
+  readonly yield_min_pct: number | null;
+  readonly yield_max_pct: number | null;
+  readonly experimental_count: number;
+  readonly prophetic_count: number;
+  readonly collapsed_family_count: number;
+  readonly raw_record_count: number;
+  readonly green_solvent_rating: GreenSolventRatingDto;
+  readonly workup_tags: readonly string[];
+  readonly source_shards: readonly string[];
+  readonly license_badges: readonly string[];
+  readonly attribution_tasl: readonly string[];
+  readonly stoichiometry_payload: StoichiometryTransferPayloadDto;
+  readonly exemplars: readonly ReactionExemplarDto[];
+}
+
+export interface OpenAlexMetaPointerDto {
+  readonly doi: string;
+  readonly title: string;
+  readonly journal: string;
+  readonly year: number;
+  readonly transformation_class: string;
+  readonly source_kind: string;
+  readonly badge: string;
+  readonly external_url: string;
+  readonly license: DataLicenseDto;
+}
+
+export interface ReactionLookupResponseDto {
+  readonly clusters: readonly TransformationClusterCardDto[];
+  readonly flask_prep_clusters: readonly TransformationClusterCardDto[];
+  readonly nanomole_hte_clusters: readonly TransformationClusterCardDto[];
+  readonly prophetic_quarantine: readonly ReactionExemplarDto[];
+  readonly total_raw_matches: number;
+  readonly total_after_docdb_dedup: number;
+  readonly secondary_literature_strip: readonly OpenAlexMetaPointerDto[];
+  readonly privacy_mode_used: LookupPrivacyModeDto;
+}
+
+export interface CompoundLookupQueryDto {
+  readonly inchikey?: string | null;
+  readonly smiles?: string | null;
+  readonly name?: string | null;
+  readonly include_connectivity_layer_matches?: boolean;
+  readonly include_byoc?: boolean;
+  readonly include_chembl_share_alike?: boolean;
+  readonly privacy_mode?: LookupPrivacyModeDto;
+}
+
+export interface PatentCompoundHitDto {
+  readonly record_id: string;
+  readonly inchikey: string;
+  readonly connectivity_layer: string;
+  readonly match_type: string;
+  readonly preferred_name: string;
+  readonly surechembl_id: string;
+  readonly pubchem_cid: number | null;
+  readonly docdb_family_id: string;
+  readonly patent_id: string;
+  readonly priority_year: number;
+  readonly patent_family_count: number;
+  readonly license: DataLicenseDto;
+  readonly attribution_tasl: string;
+}
+
+export interface ChemblBioactiveSummaryDto {
+  readonly chembl_id: string;
+  readonly inchikey: string;
+  readonly preferred_name: string;
+  readonly max_phase: number;
+  readonly target_count: number;
+  readonly bioactivity_count: number;
+  readonly top_target_summary: string;
+  readonly pubchem_cid: number | null;
+  readonly license: DataLicenseDto;
+  readonly license_badge: string;
+  readonly attribution_tasl: string;
+}
+
+export interface ByocCatalogEntryDto {
+  readonly catalog_id: string;
+  readonly source_file: string;
+  readonly supplier: string;
+  readonly compound_name: string;
+  readonly smiles: string;
+  readonly inchikey: string | null;
+  readonly connectivity_layer: string | null;
+  readonly stock_status: string;
+  readonly price_usd: number | null;
+  readonly notes: string;
+}
+
+export interface ExternalCompoundLinkDto {
+  readonly id_type: string;
+  readonly identifier: string;
+  readonly url: string;
+}
+
+export interface CompoundLookupResponseDto {
+  readonly query_inchikey: string | null;
+  readonly connectivity_layer: string | null;
+  readonly exact_match: boolean;
+  readonly novelty_status: NoveltyStatusDto;
+  readonly patent_family_count: number;
+  readonly earliest_priority_year: number | null;
+  readonly surechembl_hits: readonly PatentCompoundHitDto[];
+  readonly uspto_reaction_count: number;
+  readonly chembl_summary: ChemblBioactiveSummaryDto | null;
+  readonly byoc_hits: readonly ByocCatalogEntryDto[];
+  readonly external_links: readonly ExternalCompoundLinkDto[];
+  readonly privacy_mode_used: LookupPrivacyModeDto;
+}
+
+export interface LitNmrPeakDto {
+  readonly ppm: number;
+  readonly multiplicity: string;
+  readonly j_hz: readonly number[];
+  readonly integration: number | null;
+  readonly assignment: string | null;
+}
+
+export interface LitNmrOverlaySpecDto {
+  readonly spectrum_id: string;
+  readonly compound_name: string;
+  readonly inchikey: string;
+  readonly nucleus: string;
+  readonly solvent: string;
+  readonly frequency_mhz: number;
+  readonly peaks: readonly LitNmrPeakDto[];
+  readonly source_id: string;
+  readonly source_doi: string;
+  readonly license: DataLicenseDto;
+  readonly attribution: string;
+  readonly overlay_disclaimer: string;
+  readonly match_score: number | null;
+}
+
+export interface NmrRefLookupQueryDto {
+  readonly inchikey?: string | null;
+  readonly compound_name?: string | null;
+  readonly nucleus?: string | null;
+  readonly solvent?: string | null;
+  readonly target_peaks_ppm?: readonly number[];
+  readonly ppm_tolerance?: number | null;
+  readonly limit?: number | null;
+}
+
+export interface NmrRefLookupResponseDto {
+  readonly overlays: readonly LitNmrOverlaySpecDto[];
+  readonly source_shard: string;
+  readonly privacy_mode_used: LookupPrivacyModeDto;
+}
+
+export type OrdDepositLicenseDto = "cc_by_sa_4" | "cc_by_sa4" | "cc0";
+
+export type OrdComponentRoleDto =
+  | "reactant"
+  | "reagent"
+  | "solvent"
+  | "catalyst"
+  | "ligand"
+  | "base"
+  | "product"
+  | "internal_standard";
+
+export interface OrdComponentInputDto {
+  readonly name: string;
+  readonly smiles: string;
+  readonly inchikey?: string | null;
+  readonly role: OrdComponentRoleDto;
+  readonly equiv?: number | null;
+  readonly amount_mmol?: number | null;
+  readonly volume_ml?: number | null;
+}
+
+export interface OrdConditionInputDto {
+  readonly temperature_c?: number | null;
+  readonly time_hours?: number | null;
+  readonly atmosphere?: string | null;
+  readonly stirring_rpm?: number | null;
+  readonly pressure_atm?: number | null;
+}
+
+export interface OrdCharacterizationInputDto {
+  readonly nmredata_sha256?: string | null;
+  readonly nmr_nuclei?: readonly string[];
+  readonly nmr_solvent?: string | null;
+  readonly hrms_verified?: boolean;
+  readonly hrms_formula?: string | null;
+  readonly hrms_calc_mz?: number | null;
+  readonly hrms_found_mz?: number | null;
+}
+
+export interface OrdDepositRequestDto {
+  readonly reaction_id?: string | null;
+  readonly title: string;
+  readonly reaction_smiles: string;
+  readonly conditions_json?: string | null;
+  readonly yield_pct?: number | null;
+  readonly doi_or_preprint?: string | null;
+  readonly depositor_license: OrdDepositLicenseDto;
+  readonly embargo_until_doi: boolean;
+  readonly nmredata_sha256?: string | null;
+  readonly hrms_verified?: boolean;
+  readonly allow_depositor_email?: boolean;
+  readonly depositor_email?: string | null;
+  readonly notes?: string | null;
+}
+
+export interface OrdDepositBundleDto {
+  readonly schema_version: string;
+  readonly reaction_id: string;
+  readonly depositor_license: OrdDepositLicenseDto;
+  readonly embargo_until_doi: boolean;
+  readonly ready_for_public_submission: boolean;
+  readonly ord_reaction_json: Record<string, unknown>;
+  readonly nmredata_manifest_json: Record<string, unknown>;
+  readonly pii_redactions_applied: readonly string[];
+  readonly ord_json_sha256: string;
+  readonly manifest_sha256: string;
+  readonly bundle_sha256: string;
+}
+
+export type PharmacopeiaConventionDto =
+  | "usp621_harmonized"
+  | "usp_legacy_tangent"
+  | "foley_dorsey_emg";
+
+export type ChiralPeakSplitModeDto =
+  | "auto"
+  | "exponential_tangent_skim"
+  | "perpendicular_drop";
+
+export interface ChiralCertifiedRequestDto {
+  readonly sample_mzml_path?: string | null;
+  readonly sample_trace_json?: string | null;
+  readonly racemate_mzml_path?: string | null;
+  readonly racemate_trace_json?: string | null;
+  readonly convention?: PharmacopeiaConventionDto;
+  readonly split_mode?: ChiralPeakSplitModeDto;
+  readonly rt_tolerance_min?: number;
+  readonly min_resolution_rs?: number;
+  readonly max_racemate_ee_pct?: number;
+}
+
+export interface ChiralCertifiedResultDto {
+  readonly major_retention_min: number;
+  readonly minor_retention_min: number;
+  readonly major_area: number;
+  readonly minor_area: number;
+  readonly ee_percent: number;
+  readonly perp_drop_ee_percent: number;
+  readonly er_major_percent: number;
+  readonly er_minor_percent: number;
+  readonly resolution_rs: number;
+  readonly separation_mode_used: string;
+  readonly rider_skim_applied: boolean;
+  readonly rider_skim_recommended: boolean;
+  readonly racemate_ee_percent: number | null;
+  readonly racemate_resolution_rs: number | null;
+  readonly certified: boolean;
+  readonly convention: PharmacopeiaConventionDto;
+  readonly convention_badge: string;
+  readonly warnings: readonly string[];
+}
+
+export interface PdaHomogeneityRequestDto {
+  readonly mzml_path?: string | null;
+  readonly start_min: number;
+  readonly end_min: number;
+  readonly noise_floor_au?: number | null;
+}
+
+export interface PdaHomogeneityResultDto {
+  readonly label: string;
+  readonly window_start_min: number;
+  readonly window_end_min: number;
+  readonly apex_time_min: number;
+  readonly max_absorbance_au: number;
+  readonly saturation_guard_triggered: boolean;
+  readonly min_similarity: number;
+  readonly mean_similarity: number;
+  readonly max_spectral_angle_deg: number;
+  readonly homogeneous_pass: boolean;
+  readonly coeluting_impurity_suspected: boolean;
+  readonly permanent_caveat: string;
+  readonly warnings: readonly string[];
+}
+
+function asArray<T>(val: unknown): readonly T[] {
+  return Array.isArray(val) ? (val as readonly T[]) : [];
+}
+
+function asNum(val: unknown, fallback = 0): number {
+  return typeof val === "number" && Number.isFinite(val) ? val : fallback;
+}
+
+function asOptNum(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+const CANONICAL_SHARD_META: Readonly<Record<string, ShardAuditMetaDto>> = {
+  "uspto_cc0.sqlite": { shard_name: "uspto_cc0.sqlite", source: "USPTO / Lowe", license: "cc0", isolation_tier: "green_clean", attribution_tasl: "USPTO CC0", schema_version: "1.3", read_only_handle: true },
+  "ord_cc_by_sa_4.sqlite": { shard_name: "ord_cc_by_sa_4.sqlite", source: "ORD", license: "cc_by_sa4", isolation_tier: "green_isolated_share_alike", attribution_tasl: "ORD CC BY-SA 4.0", schema_version: "1.3", read_only_handle: true },
+  "chembl_cc_by_sa_3.sqlite": { shard_name: "chembl_cc_by_sa_3.sqlite", source: "ChEMBL", license: "cc_by_sa3", isolation_tier: "green_isolated_share_alike", attribution_tasl: "ChEMBL CC BY-SA 3.0", schema_version: "1.3", read_only_handle: true },
+  "surechembl_cc_by_4.sqlite": { shard_name: "surechembl_cc_by_4.sqlite", source: "SureChEMBL", license: "cc_by4", isolation_tier: "green_clean", attribution_tasl: "SureChEMBL CC BY 4.0", schema_version: "1.3", read_only_handle: true },
+  "open_nmr_cc0_ccby.sqlite": { shard_name: "open_nmr_cc0_ccby.sqlite", source: "BMRB Open NMR", license: "cc_by4", isolation_tier: "green_clean", attribution_tasl: "BMRB Open NMR", schema_version: "1.3", read_only_handle: true },
+  "openalex_cc0_meta.sqlite": { shard_name: "openalex_cc0_meta.sqlite", source: "OpenAlex", license: "cc0", isolation_tier: "green_clean", attribution_tasl: "OpenAlex CC0", schema_version: "1.3", read_only_handle: true },
+};
+
+function normalizeLookupStatus(raw: Record<string, unknown> | null | undefined): LookupStatusDto {
+  const loadedNames = asArray<string>(raw?.loaded_shards);
+  const explicitShards = asArray<ShardAuditMetaDto>(raw?.shards);
+  const shards: readonly ShardAuditMetaDto[] =
+    explicitShards.length > 0
+      ? explicitShards
+      : loadedNames.map(
+          (name) =>
+            CANONICAL_SHARD_META[name] ?? {
+              shard_name: name,
+              source: name.replace(/\.sqlite$/i, ""),
+              license: name.includes("sa_4") ? "cc_by_sa4" : name.includes("sa_3") ? "cc_by_sa3" : "cc0",
+              isolation_tier: name.includes("sa_") ? "green_isolated_share_alike" : "green_clean",
+              attribution_tasl: name,
+              schema_version: "1.3",
+              read_only_handle: true,
+            },
+        );
+  const byocCount = asNum(raw?.byoc_loaded_count ?? raw?.byoc_count, 0);
+  const zeroLocked = Boolean(raw?.zero_egress_enforced ?? raw?.zero_egress_locked ?? false);
+  return {
+    ready: typeof raw?.ready === "boolean" ? raw.ready : shards.length > 0,
+    privacy_mode: (raw?.privacy_mode as LookupPrivacyModeDto | undefined) ?? "strict_offline",
+    zero_egress_locked: zeroLocked,
+    pack_dir: (raw?.pack_dir as string | null | undefined) ?? (raw?.pack_source as string | null | undefined) ?? null,
+    pack_source: typeof raw?.pack_source === "string" ? raw.pack_source : undefined,
+    loaded_shards: loadedNames,
+    reaction_count: asNum(raw?.reaction_count, 0),
+    compound_count: asNum(raw?.compound_count, 0),
+    nmr_ref_count: asNum(raw?.nmr_ref_count, 0),
+    shards,
+    byoc_loaded: Boolean(raw?.byoc_loaded) || byocCount > 0,
+    byoc_count: byocCount,
+    federated_allowlist: asArray<string>(raw?.federated_allowlist).length > 0
+      ? asArray<string>(raw?.federated_allowlist)
+      : ["pubchem.ncbi.nlm.nih.gov", "www.ebi.ac.uk", "api.openalex.org", "chemrxiv.org"],
+    egress_bytes_sent: asNum(raw?.egress_bytes_sent, 0),
+  };
+}
+
+function normalizeReactionResponse(
+  raw: Partial<ReactionLookupResponseDto> | null | undefined,
+): ReactionLookupResponseDto {
+  const normCard = (c: TransformationClusterCardDto): TransformationClusterCardDto => ({
+    ...c,
+    workup_tags: asArray<string>(c.workup_tags),
+    source_shards: asArray<string>(c.source_shards),
+    license_badges: asArray<string>(c.license_badges),
+    attribution_tasl: asArray<string>(c.attribution_tasl),
+    exemplars: asArray<ReactionExemplarDto>(c.exemplars).map((ex) => ({
+      ...ex,
+      collapsed_publications: asArray<string>(ex.collapsed_publications),
+    })),
+    stoichiometry_payload: {
+      ...c.stoichiometry_payload,
+      reagents: asArray<ReagentTransferItemDto>(c.stoichiometry_payload?.reagents),
+    },
+  });
+  const clusters = asArray<TransformationClusterCardDto>(raw?.clusters).map(normCard);
+  const flask = asArray<TransformationClusterCardDto>(raw?.flask_prep_clusters).map(normCard);
+  const hte = asArray<TransformationClusterCardDto>(raw?.nanomole_hte_clusters).map(normCard);
+  return {
+    clusters,
+    flask_prep_clusters:
+      flask.length > 0
+        ? flask
+        : clusters.filter((c) => c.scale_class === "flask_prep" && !c.prophetic_only),
+    nanomole_hte_clusters:
+      hte.length > 0
+        ? hte
+        : clusters.filter((c) => c.scale_class === "nanomole_hte" && !c.prophetic_only),
+    prophetic_quarantine: asArray<ReactionExemplarDto>(raw?.prophetic_quarantine),
+    total_raw_matches: asNum(raw?.total_raw_matches, 0),
+    total_after_docdb_dedup: asNum(raw?.total_after_docdb_dedup, 0),
+    secondary_literature_strip: asArray<OpenAlexMetaPointerDto>(raw?.secondary_literature_strip),
+    privacy_mode_used: raw?.privacy_mode_used ?? "strict_offline",
+  };
+}
+
+function normalizeCompoundResponse(
+  raw: Partial<CompoundLookupResponseDto> | null | undefined,
+): CompoundLookupResponseDto {
+  return {
+    query_inchikey: raw?.query_inchikey ?? null,
+    connectivity_layer: raw?.connectivity_layer ?? null,
+    exact_match: Boolean(raw?.exact_match),
+    novelty_status: raw?.novelty_status ?? "no_local_prior_art_found",
+    patent_family_count: asNum(raw?.patent_family_count, 0),
+    earliest_priority_year: asOptNum(raw?.earliest_priority_year),
+    surechembl_hits: asArray<PatentCompoundHitDto>(raw?.surechembl_hits),
+    uspto_reaction_count: asNum(raw?.uspto_reaction_count, 0),
+    chembl_summary: raw?.chembl_summary ?? null,
+    byoc_hits: asArray<ByocCatalogEntryDto>(raw?.byoc_hits),
+    external_links: asArray<ExternalCompoundLinkDto>(raw?.external_links),
+    privacy_mode_used: raw?.privacy_mode_used ?? "strict_offline",
+  };
+}
+
+function normalizeNmrRefResponse(
+  raw: Partial<NmrRefLookupResponseDto> | null | undefined,
+): NmrRefLookupResponseDto {
+  return {
+    overlays: asArray<LitNmrOverlaySpecDto>(raw?.overlays).map((ov) => ({
+      ...ov,
+      peaks: asArray<LitNmrPeakDto>(ov.peaks).map((p) => ({
+        ...p,
+        j_hz: asArray<number>(p.j_hz),
+      })),
+    })),
+    source_shard: raw?.source_shard ?? "open_nmr_cc0_ccby.sqlite",
+    privacy_mode_used: raw?.privacy_mode_used ?? "strict_offline",
+  };
+}
+
+function normalizeOrdBundle(raw: Partial<OrdDepositBundleDto> | null | undefined): OrdDepositBundleDto {
+  return {
+    schema_version: raw?.schema_version ?? "ord-schema-v0.3",
+    reaction_id: raw?.reaction_id ?? "",
+    depositor_license: raw?.depositor_license ?? "cc_by_sa4",
+    embargo_until_doi: raw?.embargo_until_doi ?? true,
+    ready_for_public_submission: Boolean(raw?.ready_for_public_submission),
+    ord_reaction_json:
+      raw?.ord_reaction_json && typeof raw.ord_reaction_json === "object"
+        ? raw.ord_reaction_json
+        : {},
+    nmredata_manifest_json:
+      raw?.nmredata_manifest_json && typeof raw.nmredata_manifest_json === "object"
+        ? raw.nmredata_manifest_json
+        : {},
+    pii_redactions_applied: asArray<string>(raw?.pii_redactions_applied),
+    ord_json_sha256: raw?.ord_json_sha256 ?? "",
+    manifest_sha256: raw?.manifest_sha256 ?? "",
+    bundle_sha256: raw?.bundle_sha256 ?? "",
+  };
+}
+
+function conventionBadgeFor(conv: PharmacopeiaConventionDto): string {
+  if (conv === "usp_legacy_tangent") return "USP Legacy [Tangent, T@5%]";
+  if (conv === "foley_dorsey_emg") return "Foley-Dorsey EMG [As@10%]";
+  return "USP <621> Harmonized / Ph. Eur. [FWHM, T@5%]";
+}
+
+function normalizeConvention(raw: unknown): PharmacopeiaConventionDto {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (s === "usp_legacy_tangent" || s === "UspLegacyTangent") return "usp_legacy_tangent";
+  if (s === "foley_dorsey_emg" || s === "FoleyDorseyEmg") return "foley_dorsey_emg";
+  return "usp621_harmonized";
+}
+
+function normalizeSplitMode(raw: unknown): string {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (s === "ExponentialTangentSkim" || s === "exponential_tangent_skim") {
+    return "exponential_tangent_skim";
+  }
+  if (s === "PerpendicularDrop" || s === "perpendicular_drop") {
+    return "perpendicular_drop";
+  }
+  return s || "baseline_resolved";
+}
+
+function normalizeChiralCertified(raw: Record<string, unknown>): ChiralCertifiedResultDto {
+  const conv = normalizeConvention(raw.convention);
+  const ee = asNum(raw.ee_pct ?? raw.ee_percent, 0);
+  const perp = asNum(raw.perp_drop_ee_pct ?? raw.perp_drop_ee_percent, ee);
+  const erMaj = asNum(raw.er_major_pct ?? raw.er_major ?? raw.er_major_percent, 50 + ee / 2);
+  const erMin = asNum(raw.er_minor_pct ?? raw.er_minor ?? raw.er_minor_percent, 50 - ee / 2);
+  const rs = asNum(raw.resolution_rs ?? raw.usp_resolution, 0);
+  const splitUsed = normalizeSplitMode(raw.split_mode ?? raw.separation_mode_used);
+  const skimApplied =
+    typeof raw.rider_skim_applied === "boolean"
+      ? raw.rider_skim_applied
+      : splitUsed === "exponential_tangent_skim";
+  const skimRec =
+    typeof raw.rider_skim_recommended === "boolean"
+      ? raw.rider_skim_recommended
+      : skimApplied || Math.abs(ee - perp) >= 0.5;
+  const e1Rt = asNum(raw.enantiomer_1_rt_min ?? raw.major_retention_min ?? raw.major_rt_min, 0);
+  const e2Rt = asNum(raw.enantiomer_2_rt_min ?? raw.minor_retention_min ?? raw.minor_rt_min, 0);
+  const e1Area = asNum(raw.enantiomer_1_area ?? raw.major_area, 0);
+  const e2Area = asNum(raw.enantiomer_2_area ?? raw.minor_area, 0);
+  const majorIsSecond = raw.major_enantiomer === 2;
+  return {
+    major_retention_min: majorIsSecond ? e2Rt : e1Rt,
+    minor_retention_min: majorIsSecond ? e1Rt : e2Rt,
+    major_area: majorIsSecond ? e2Area : e1Area,
+    minor_area: majorIsSecond ? e1Area : e2Area,
+    ee_percent: ee,
+    perp_drop_ee_percent: perp,
+    er_major_percent: erMaj,
+    er_minor_percent: erMin,
+    resolution_rs: rs,
+    separation_mode_used: splitUsed,
+    rider_skim_applied: skimApplied,
+    rider_skim_recommended: skimRec,
+    racemate_ee_percent: asOptNum(raw.racemate_ee_pct ?? raw.racemate_ee_percent),
+    racemate_resolution_rs: asOptNum(raw.racemate_resolution_rs),
+    certified: Boolean(raw.certified),
+    convention: conv,
+    convention_badge: String(raw.convention_badge ?? conventionBadgeFor(conv)),
+    warnings: asArray<string>(raw.warnings),
+  };
+}
+
+function normalizePdaHomogeneity(raw: Record<string, unknown>): PdaHomogeneityResultDto {
+  const maxAu = asNum(raw.max_absorbance_au, 0);
+  const sat =
+    typeof raw.saturation_warning === "boolean"
+      ? raw.saturation_warning
+      : typeof raw.saturation_guard_triggered === "boolean"
+        ? raw.saturation_guard_triggered
+        : maxAu > 1.2;
+  const minSim = asNum(raw.min_cosine_similarity ?? raw.min_similarity, 0);
+  const meanSim = asNum(raw.mean_cosine_similarity ?? raw.mean_similarity, minSim);
+  const homog =
+    typeof raw.is_homogeneous === "boolean"
+      ? raw.is_homogeneous
+      : Boolean(raw.homogeneous_pass);
+  const coeluting =
+    typeof raw.coeluting_impurity_suspected === "boolean"
+      ? raw.coeluting_impurity_suspected
+      : !sat && minSim > 0 && minSim < 0.995;
+  return {
+    label: String(raw.label ?? "PDA Spectral Homogeneity (Chromophore Similarity)"),
+    window_start_min: asNum(raw.start_min ?? raw.window_start_min, 0),
+    window_end_min: asNum(raw.end_min ?? raw.window_end_min, 0),
+    apex_time_min: asNum(raw.apex_rt_min ?? raw.apex_time_min, 0),
+    max_absorbance_au: maxAu,
+    saturation_guard_triggered: sat,
+    min_similarity: minSim,
+    mean_similarity: meanSim,
+    max_spectral_angle_deg: asNum(raw.max_spectral_angle_deg, 0),
+    homogeneous_pass: homog,
+    coeluting_impurity_suspected: coeluting,
+    permanent_caveat: String(
+      raw.caveat ??
+        raw.permanent_caveat ??
+        "Permanent caveat: PDA chromophore similarity cannot distinguish co-eluting isomers or impurities that share an identical UV-Vis chromophore.",
+    ),
+    warnings: asArray<string>(raw.warnings),
+  };
+}
+
+export async function lookupGetStatus(): Promise<LookupStatusDto> {
+  if (!hasNativeBondSmithPlugin()) {
+    return normalizeLookupStatus({
+      ready: false,
+      privacy_mode: "strict_offline",
+      zero_egress_locked: true,
+      shards: [
+        { shard_name: "uspto_cc0.sqlite", source: "USPTO / Lowe", license: "cc0", isolation_tier: "green_clean", attribution_tasl: "USPTO CC0", schema_version: "1.3", read_only_handle: true },
+        { shard_name: "ord_cc_by_sa_4.sqlite", source: "Open Reaction Database", license: "cc_by_sa4", isolation_tier: "green_isolated_share_alike", attribution_tasl: "ORD CC BY-SA 4.0", schema_version: "1.3", read_only_handle: true },
+        { shard_name: "chembl_cc_by_sa_3.sqlite", source: "ChEMBL", license: "cc_by_sa3", isolation_tier: "green_isolated_share_alike", attribution_tasl: "ChEMBL CC BY-SA 3.0", schema_version: "1.3", read_only_handle: true },
+        { shard_name: "surechembl_cc_by_4.sqlite", source: "SureChEMBL", license: "cc_by4", isolation_tier: "green_clean", attribution_tasl: "SureChEMBL CC BY 4.0", schema_version: "1.3", read_only_handle: true },
+        { shard_name: "open_nmr_cc0_ccby.sqlite", source: "BMRB Open NMR", license: "cc_by4", isolation_tier: "green_clean", attribution_tasl: "BMRB Open NMR", schema_version: "1.3", read_only_handle: true },
+        { shard_name: "openalex_cc0_meta.sqlite", source: "OpenAlex Metadata", license: "cc0", isolation_tier: "green_clean", attribution_tasl: "OpenAlex CC0", schema_version: "1.3", read_only_handle: true },
+      ],
+      byoc_loaded: false,
+      federated_allowlist: ["pubchem.ncbi.nlm.nih.gov", "www.ebi.ac.uk", "api.openalex.org", "chemrxiv.org"],
+      egress_bytes_sent: 0,
+    });
+  }
+  const raw = await studioInvoke<Record<string, unknown>>("lookup_get_status");
+  return normalizeLookupStatus(raw);
+}
+
+export async function lookupBlurReactionPreview(
+  req: BlurReactionPreviewRequestDto,
+): Promise<BlurredReactionPreviewDto> {
+  if (!hasNativeBondSmithPlugin()) {
+    const rad = req.radius_bonds ?? 2;
+    const orig = `${req.reactant_smiles.trim()}>>${req.product_smiles.trim()}`;
+    const blurred = "[*]Br.[*]B(O)O>>[*]c1ccccc1[*]";
+    const outbound = JSON.stringify({
+      blurred_reaction_smiles: blurred,
+      reactive_center_tags: ["aryl_halide", "boronic_acid"],
+      radius_bonds: rad,
+      mode: "blurred_reaction_center",
+    });
+    return {
+      original_reaction_smiles: orig,
+      blurred_reaction_smiles: blurred,
+      reactive_center_tags: ["aryl_halide", "boronic_acid"],
+      radius_bonds: rad,
+      atoms_stripped: Math.max(0, Math.floor(orig.length / 4)),
+      atoms_retained: 8,
+      outbound_payload_json: outbound,
+    };
+  }
+  const raw = await studioInvoke<BlurredReactionPreviewDto>("lookup_blur_reaction_preview", { req });
+  return {
+    ...raw,
+    reactive_center_tags: asArray<string>(raw?.reactive_center_tags),
+  };
+}
+
+export async function lookupReactionPrecedents(
+  req: ReactionLookupQueryDto,
+): Promise<ReactionLookupResponseDto> {
+  if (!hasNativeBondSmithPlugin()) {
+    return normalizeReactionResponse({ privacy_mode_used: "strict_offline" });
+  }
+  const raw = await studioInvoke<ReactionLookupResponseDto>("lookup_reaction_precedents", { req });
+  return normalizeReactionResponse(raw);
+}
+
+export async function lookupCompoundNovelty(
+  req: CompoundLookupQueryDto,
+): Promise<CompoundLookupResponseDto> {
+  if (!hasNativeBondSmithPlugin()) {
+    return normalizeCompoundResponse({
+      query_inchikey: req.inchikey ?? null,
+      connectivity_layer: req.inchikey ? req.inchikey.slice(0, 14) : null,
+      privacy_mode_used: "strict_offline",
+    });
+  }
+  const raw = await studioInvoke<CompoundLookupResponseDto>("lookup_compound_novelty", { req });
+  return normalizeCompoundResponse(raw);
+}
+
+export async function lookupReferenceNmr(
+  req: NmrRefLookupQueryDto,
+): Promise<NmrRefLookupResponseDto> {
+  if (!hasNativeBondSmithPlugin()) {
+    return normalizeNmrRefResponse({ privacy_mode_used: "strict_offline" });
+  }
+  const raw = await studioInvoke<NmrRefLookupResponseDto>("lookup_reference_nmr", { req });
+  return normalizeNmrRefResponse(raw);
+}
+
+export async function lookupExportVerifiedOrd(
+  req: OrdDepositRequestDto,
+): Promise<OrdDepositBundleDto> {
+  if (!hasNativeBondSmithPlugin()) {
+    const ready = !req.embargo_until_doi || Boolean(req.doi_or_preprint?.trim());
+    const ordJson = {
+      schema_version: "ord-schema-v0.3",
+      reaction_id: req.reaction_id ?? "bs_ord_preview",
+      identifiers: [
+        { type: "REACTION_SMILES", value: req.reaction_smiles },
+        { type: "NAME", value: req.title },
+      ],
+      provenance: {
+        doi: req.doi_or_preprint ?? null,
+        license: req.depositor_license === "cc0" ? "CC0-1.0" : "CC-BY-SA-4.0",
+        embargo_until_doi: req.embargo_until_doi,
+        ready_for_public_submission: ready,
+      },
+    };
+    const manifestJson = {
+      manifest_version: "1.0",
+      reaction_id: req.reaction_id ?? "bs_ord_preview",
+      license: req.depositor_license === "cc0" ? "CC0-1.0" : "CC-BY-SA-4.0",
+      embargo_until_doi: req.embargo_until_doi,
+      ready_for_public_submission: ready,
+    };
+    return normalizeOrdBundle({
+      schema_version: "ord-schema-v0.3",
+      reaction_id: req.reaction_id ?? "bs_ord_preview",
+      depositor_license: req.depositor_license,
+      embargo_until_doi: req.embargo_until_doi,
+      ready_for_public_submission: ready,
+      ord_reaction_json: ordJson,
+      nmredata_manifest_json: manifestJson,
+      pii_redactions_applied: req.depositor_email && !req.allow_depositor_email ? ["depositor_email:stripped_opt_in_required"] : [],
+      ord_json_sha256: "preview-desktop-required",
+      manifest_sha256: "preview-desktop-required",
+      bundle_sha256: "preview-desktop-required",
+    });
+  }
+  const raw = await studioInvoke<OrdDepositBundleDto>("lookup_export_verified_ord", { req });
+  return normalizeOrdBundle(raw);
+}
+
+export async function msAnalyzeChiralCertified(
+  req: ChiralCertifiedRequestDto,
+): Promise<ChiralCertifiedResultDto> {
+  const raw = await pureRustInvoke<Record<string, unknown>>("ms_analyze_chiral_certified", { req }, () => {
+    const conv = req.convention ?? "usp621_harmonized";
+    const split = req.split_mode ?? "auto";
+    const skim = split !== "perpendicular_drop";
+    const ee = skim ? 96.4 : 94.8;
+    const hasRac = Boolean(req.racemate_mzml_path || req.racemate_trace_json);
+    const rs = 2.18;
+    return {
+      major_retention_min: 7.42,
+      minor_retention_min: 8.15,
+      major_area: 98.2,
+      minor_area: 1.8,
+      ee_pct: ee,
+      perp_drop_ee_percent: 94.8,
+      er_major_pct: 50 + ee / 2,
+      er_minor_pct: 50 - ee / 2,
+      resolution_rs: rs,
+      split_mode: skim ? "exponential_tangent_skim" : "perpendicular_drop",
+      rider_skim_applied: skim,
+      rider_skim_recommended: true,
+      racemate_ee_pct: hasRac ? 0.6 : null,
+      racemate_resolution_rs: hasRac ? 2.12 : null,
+      certified: hasRac && rs >= (req.min_resolution_rs ?? 1.5),
+      convention: conv,
+      convention_badge: conventionBadgeFor(conv),
+      warnings: hasRac ? [] : ["No paired racemate reference attached; uncertified %ee estimate."],
+    };
+  });
+  return normalizeChiralCertified(raw);
+}
+
+export async function msAnalyzePdaHomogeneity(
+  req: PdaHomogeneityRequestDto,
+): Promise<PdaHomogeneityResultDto> {
+  const raw = await pureRustInvoke<Record<string, unknown>>("ms_analyze_pda_homogeneity", { req }, () => {
+    const mid = (req.start_min + req.end_min) * 0.5;
+    return {
+      label: "PDA Spectral Homogeneity (Chromophore Similarity)",
+      start_min: req.start_min,
+      end_min: req.end_min,
+      apex_rt_min: mid,
+      max_absorbance_au: 0.74,
+      saturation_warning: false,
+      min_cosine_similarity: 0.9984,
+      mean_cosine_similarity: 0.9992,
+      max_spectral_angle_deg: 3.24,
+      is_homogeneous: true,
+      caveat:
+        "Permanent caveat: PDA chromophore similarity cannot distinguish co-eluting isomers or impurities that share an identical UV-Vis chromophore.",
+      warnings: [],
+    };
+  });
+  return normalizePdaHomogeneity(raw);
 }

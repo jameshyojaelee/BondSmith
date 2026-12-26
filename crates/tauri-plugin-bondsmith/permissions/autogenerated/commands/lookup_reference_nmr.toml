@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-lookup-reference-nmr"
+description = "Enables the lookup_reference_nmr command without any pre-configured scope."
+commands.allow = ["lookup_reference_nmr"]
+
+[[permission]]
+identifier = "deny-lookup-reference-nmr"
+description = "Denies the lookup_reference_nmr command without any pre-configured scope."
+commands.deny = ["lookup_reference_nmr"]

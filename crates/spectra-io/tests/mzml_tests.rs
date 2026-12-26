@@ -17,7 +17,7 @@ use spectra_io::mzml::{
     encode_numpress_slof, integrate_chromatogram_peaks, match_hrms_isotope_envelope,
     optimal_linear_fixed_point, optimal_slof_fixed_point, usp_resolution_fwhm,
 };
-use spectra_io::{SpectraIoError, sha256_hex};
+use spectra_io::{MsCoreError as SpectraIoError, sha256_hex};
 
 fn encode_f64_raw(values: &[f64]) -> String {
     let mut buf = Vec::with_capacity(values.len() * 8);

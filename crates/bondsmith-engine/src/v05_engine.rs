@@ -179,6 +179,9 @@ pub struct Loaded2DSession {
 pub struct LoadedMzmlSession {
     pub source_path: PathBuf,
     pub run: Arc<MzmlRun>,
+    pub streaming_indexed: bool,
+    pub total_spectrum_count: usize,
+    pub pda_available: bool,
 }
 
 /// Cached 3D conformer ensemble together with its verified conformer heavy-atom index ->
@@ -3445,6 +3448,290 @@ pub fn nmr_batch_process_folder_with_records(
 // LC-MS / HRMS `.mzML` Implementations
 // -----------------------------------------------------------------------------
 
+#[cfg(not(target_arch = "wasm32"))]
+fn sha256_file_streaming(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("cannot open mzML file `{}` for hashing: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading mzML file `{}`: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn build_uv_and_chiral_from_chromatograms(
+    chromatograms: &[spectra_io::mzml::ChromatogramTrace],
+) -> (
+    Vec<crate::v05_dto::UvDadTraceDto>,
+    Option<crate::v05_dto::ChiralEeSummaryDto>,
+) {
+    let peak_cfg = spectra_io::mzml::PeakIntegrationConfig::default();
+    let uv_dad_traces: Vec<crate::v05_dto::UvDadTraceDto> = chromatograms
+        .iter()
+        .filter(|c| {
+            c.kind == spectra_io::mzml::ChromatogramKind::UvAbsorbance
+                || c.wavelength_nm.is_some()
+        })
+        .map(|c| {
+            let peaks = c
+                .integrate_peaks(&peak_cfg)
+                .into_iter()
+                .map(|p| spectra_io::mzml::ChromatogramPeak {
+                    rt_start_min: p.rt_start_min,
+                    rt_end_min: p.rt_end_min,
+                    apex_rt_min: p.apex_rt_min,
+                    apex_intensity: p.raw_apex_intensity,
+                    area: p.area,
+                    fwhm_min: p.fwhm_min,
+                })
+                .collect();
+            crate::v05_dto::UvDadTraceDto {
+                id: c.id.clone(),
+                wavelength_nm: c.wavelength_nm,
+                rt_min: c.rt_min.clone(),
+                absorbance_mau: c.intensities.clone(),
+                peaks,
+            }
+        })
+        .collect();
+
+    // Compute chiral %ee summary automatically when a UV-DAD trace contains two resolved peaks.
+    let chiral_ee = chromatograms
+        .iter()
+        .find(|c| {
+            (c.kind == spectra_io::mzml::ChromatogramKind::UvAbsorbance
+                || c.wavelength_nm.is_some())
+                && c.integrate_peaks(&peak_cfg).len() >= 2
+        })
+        .and_then(|uv| {
+            let trace = spectra_io::mzml::ChiralTrace::from_chromatogram(uv.id.clone(), uv.clone());
+            let cfg = spectra_io::mzml::ChiralAnalysisConfig::default();
+            spectra_io::mzml::analyze_chiral_ee(&trace, &trace, &cfg).ok().map(|res| {
+                let (major, minor) = if res.major_enantiomer == 1 {
+                    (&res.enantiomer_1, &res.enantiomer_2)
+                } else {
+                    (&res.enantiomer_2, &res.enantiomer_1)
+                };
+                crate::v05_dto::ChiralEeSummaryDto {
+                    major_rt_min: major.sample_rt_min.unwrap_or(major.racemate_rt_min),
+                    minor_rt_min: minor.sample_rt_min.unwrap_or(minor.racemate_rt_min),
+                    major_area_pct: res.er_major_pct,
+                    minor_area_pct: res.er_minor_pct,
+                    ee_pct: res.ee_pct,
+                    er_label: res.er_formatted,
+                }
+            })
+        });
+
+    (uv_dad_traces, chiral_ee)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ms_load_mzml_streaming_large(
+    path: &Path,
+    started: Instant,
+    v05: &V05SessionState,
+) -> Result<MzmlSummaryDto, String> {
+    let mut reader = spectra_io::indexed_mzml::IndexedMzmlReader::open(path)
+        .map_err(|e| format!("streaming indexed mzML open failed ({}): {e}", path.display()))?;
+    let sha256 = sha256_file_streaming(path)?;
+    let pda_available = reader
+        .extract_pda_matrix()
+        .map(|m| !m.is_empty())
+        .unwrap_or(false);
+
+    let chrom_ids: Vec<String> = reader
+        .list_chromatogram_ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut chromatograms = Vec::with_capacity(chrom_ids.len());
+    for cid in &chrom_ids {
+        if let Ok(trace) = reader.read_chromatogram_by_id(cid) {
+            chromatograms.push(trace);
+        }
+    }
+
+    let mut ms1_count = 0usize;
+    let mut ms2_count = 0usize;
+    let mut total_ms_spectra = 0usize;
+    let mut mz_min = f64::INFINITY;
+    let mut mz_max = f64::NEG_INFINITY;
+    let mut polarity = Polarity::Unknown;
+    let mut tic_rt = Vec::new();
+    let mut tic_int = Vec::new();
+    let mut bpc_rt = Vec::new();
+    let mut bpc_int = Vec::new();
+    let mut best_tic = f64::NEG_INFINITY;
+    let mut apex_spectrum: Option<MsSpectrum> = None;
+
+    for item in reader.stream_spectra_in_rt_range(-1.0e9, 1.0e9) {
+        let spec = item.map_err(|e| {
+            format!("streaming indexed mzML spectrum decode failed ({}): {e}", path.display())
+        })?;
+        total_ms_spectra += 1;
+        if spec.ms_level == 1 {
+            ms1_count += 1;
+            if spec.retention_time_min.is_finite() {
+                tic_rt.push(spec.retention_time_min);
+                tic_int.push(spec.tic);
+                bpc_rt.push(spec.retention_time_min);
+                bpc_int.push(spec.base_peak_intensity.unwrap_or(0.0));
+            }
+            if spec.tic > best_tic {
+                best_tic = spec.tic;
+                apex_spectrum = Some(spec.clone());
+            }
+        } else if spec.ms_level == 2 {
+            ms2_count += 1;
+        }
+        if polarity == Polarity::Unknown && spec.polarity != Polarity::Unknown {
+            polarity = spec.polarity;
+        }
+        for &m in &spec.mz {
+            if m.is_finite() {
+                if m < mz_min {
+                    mz_min = m;
+                }
+                if m > mz_max {
+                    mz_max = m;
+                }
+            }
+        }
+        if apex_spectrum.is_none() {
+            apex_spectrum = Some(spec);
+        }
+    }
+
+    if !mz_min.is_finite() || !mz_max.is_finite() {
+        mz_min = 0.0;
+        mz_max = 0.0;
+    }
+
+    let existing_tic = chromatograms
+        .iter()
+        .find(|c| c.kind == spectra_io::mzml::ChromatogramKind::Tic)
+        .cloned();
+    let tic_synthesized = existing_tic.is_none();
+    let tic = existing_tic.unwrap_or_else(|| {
+        spectra_io::mzml::ChromatogramTrace::from_points(
+            "TIC".to_owned(),
+            spectra_io::mzml::ChromatogramKind::Tic,
+            tic_rt,
+            tic_int,
+            None,
+        )
+    });
+    let existing_bpc = chromatograms
+        .iter()
+        .find(|c| c.kind == spectra_io::mzml::ChromatogramKind::Bpc)
+        .cloned();
+    let bpc_synthesized = existing_bpc.is_none();
+    let bpc = existing_bpc.unwrap_or_else(|| {
+        spectra_io::mzml::ChromatogramTrace::from_points(
+            "BPC".to_owned(),
+            spectra_io::mzml::ChromatogramKind::Bpc,
+            bpc_rt,
+            bpc_int,
+            None,
+        )
+    });
+
+    let rt_min_start = tic.rt_min.first().copied().unwrap_or(0.0);
+    let rt_min_end = tic.rt_min.last().copied().unwrap_or(0.0);
+    let apex_spectrum = apex_spectrum.unwrap_or_else(|| MsSpectrum {
+        id: "empty".to_owned(),
+        index: 0,
+        ms_level: 1,
+        retention_time_min: 0.0,
+        polarity,
+        representation: SpectrumRepresentation::Unknown,
+        tic: 0.0,
+        base_peak_mz: None,
+        base_peak_intensity: None,
+        precursor_mz: None,
+        mz: Vec::new(),
+        intensities: Vec::new(),
+    });
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lcms.mzML")
+        .to_owned();
+    let run_id = reader.run_id().to_owned();
+    let id = if run_id.trim().is_empty() {
+        format!("mzml_{}", Uuid::now_v7().simple())
+    } else {
+        run_id.clone()
+    };
+
+    let (uv_dad_traces, chiral_ee) = build_uv_and_chiral_from_chromatograms(&chromatograms);
+
+    let run = Arc::new(MzmlRun {
+        run_id,
+        start_time_stamp: reader.start_time_stamp().map(str::to_owned),
+        sha256: sha256.clone(),
+        spectra: vec![apex_spectrum.clone()],
+        chromatograms,
+        tic: tic.clone(),
+        bpc: bpc.clone(),
+        tic_synthesized,
+        bpc_synthesized,
+    });
+
+    let summary = MzmlSummaryDto {
+        id,
+        loaded_path: path.to_string_lossy().into_owned(),
+        name,
+        sha256,
+        spectrum_count: total_ms_spectra,
+        ms1_count,
+        ms2_count,
+        polarity,
+        rt_min_start,
+        rt_min_end,
+        mz_min,
+        mz_max,
+        tic,
+        bpc,
+        apex_spectrum,
+        ms_numpress_decoded: true,
+        streaming_indexed: true,
+        pda_available,
+        uv_dad_traces,
+        chiral_ee,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    };
+
+    let mut guard = v05
+        .inner
+        .lock()
+        .map_err(|_| "v05 session lock poisoned".to_owned())?;
+    guard.active_mzml = Some(LoadedMzmlSession {
+        source_path: path.to_path_buf(),
+        run,
+        streaming_indexed: true,
+        total_spectrum_count: total_ms_spectra,
+        pda_available,
+    });
+    Ok(summary)
+}
+
 pub fn ms_load_mzml_impl(
     raw_path: &str,
     v05: &V05SessionState,
@@ -3457,6 +3744,11 @@ pub fn ms_load_mzml_impl(
     let meta = fs::metadata(&path)
         .map_err(|e| format!("cannot stat mzML file `{}`: {e}", path.display()))?;
     if meta.len() > MAX_MZML_BYTES as u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return ms_load_mzml_streaming_large(&path, started, v05);
+        }
+        #[cfg(target_arch = "wasm32")]
         return Err(format!(
             "mzML file size {} bytes exceeds maximum {} bytes",
             meta.len(),
@@ -3468,6 +3760,28 @@ pub fn ms_load_mzml_impl(
         MzmlRun::read(&path)
             .map_err(|e| format!("mzML parse failed ({}): {e}", path.display()))?,
     );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (streaming_indexed, pda_available) = match spectra_io::indexed_mzml::IndexedMzmlReader::open(&path) {
+        Ok(mut reader) => {
+            let is_idx = reader.is_indexed();
+            let has_pda = reader
+                .extract_pda_matrix()
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+            (is_idx, has_pda)
+        }
+        Err(_) => (false, false),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (streaming_indexed, pda_available) = {
+        let has_pda = fs::read(&path)
+            .ok()
+            .and_then(|bytes| spectra_io::pda::PdaMatrix::parse_mzml_bytes(&bytes).ok())
+            .is_some_and(|m| !m.is_empty());
+        (false, has_pda)
+    };
+
     let ms1_count = run.ms1_spectra().count();
     let ms2_count = run.ms2_spectra().count();
     let rt_min_start = run.tic.rt_min.first().copied().unwrap_or(0.0);
@@ -3529,72 +3843,15 @@ pub fn ms_load_mzml_impl(
         run.run_id.clone()
     };
 
-    let peak_cfg = spectra_io::mzml::PeakIntegrationConfig::default();
-    let uv_dad_traces: Vec<crate::v05_dto::UvDadTraceDto> = run
-        .chromatograms
-        .iter()
-        .filter(|c| {
-            c.kind == spectra_io::mzml::ChromatogramKind::UvAbsorbance
-                || c.wavelength_nm.is_some()
-        })
-        .map(|c| {
-            let peaks = c
-                .integrate_peaks(&peak_cfg)
-                .into_iter()
-                .map(|p| spectra_io::mzml::ChromatogramPeak {
-                    rt_start_min: p.rt_start_min,
-                    rt_end_min: p.rt_end_min,
-                    apex_rt_min: p.apex_rt_min,
-                    apex_intensity: p.raw_apex_intensity,
-                    area: p.area,
-                    fwhm_min: p.fwhm_min,
-                })
-                .collect();
-            crate::v05_dto::UvDadTraceDto {
-                id: c.id.clone(),
-                wavelength_nm: c.wavelength_nm,
-                rt_min: c.rt_min.clone(),
-                absorbance_mau: c.intensities.clone(),
-                peaks,
-            }
-        })
-        .collect();
+    let (uv_dad_traces, chiral_ee) = build_uv_and_chiral_from_chromatograms(&run.chromatograms);
 
-    // Compute chiral %ee summary automatically when a UV-DAD trace contains two resolved peaks.
-    let chiral_ee = run
-        .chromatograms
-        .iter()
-        .find(|c| {
-            (c.kind == spectra_io::mzml::ChromatogramKind::UvAbsorbance
-                || c.wavelength_nm.is_some())
-                && c.integrate_peaks(&peak_cfg).len() >= 2
-        })
-        .and_then(|uv| {
-            let trace = spectra_io::mzml::ChiralTrace::from_chromatogram(uv.id.clone(), uv.clone());
-            let cfg = spectra_io::mzml::ChiralAnalysisConfig::default();
-            spectra_io::mzml::analyze_chiral_ee(&trace, &trace, &cfg).ok().map(|res| {
-                let (major, minor) = if res.major_enantiomer == 1 {
-                    (&res.enantiomer_1, &res.enantiomer_2)
-                } else {
-                    (&res.enantiomer_2, &res.enantiomer_1)
-                };
-                crate::v05_dto::ChiralEeSummaryDto {
-                    major_rt_min: major.sample_rt_min.unwrap_or(major.racemate_rt_min),
-                    minor_rt_min: minor.sample_rt_min.unwrap_or(minor.racemate_rt_min),
-                    major_area_pct: res.er_major_pct,
-                    minor_area_pct: res.er_minor_pct,
-                    ee_pct: res.ee_pct,
-                    er_label: res.er_formatted,
-                }
-            })
-        });
-
+    let spectrum_count = run.spectra.len();
     let summary = MzmlSummaryDto {
         id,
         loaded_path: path.to_string_lossy().into_owned(),
         name,
         sha256: run.sha256.clone(),
-        spectrum_count: run.spectra.len(),
+        spectrum_count,
         ms1_count,
         ms2_count,
         polarity,
@@ -3606,6 +3863,8 @@ pub fn ms_load_mzml_impl(
         bpc: run.bpc.clone(),
         apex_spectrum,
         ms_numpress_decoded: true,
+        streaming_indexed,
+        pda_available,
         uv_dad_traces,
         chiral_ee,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -3618,6 +3877,9 @@ pub fn ms_load_mzml_impl(
     guard.active_mzml = Some(LoadedMzmlSession {
         source_path: path,
         run,
+        streaming_indexed,
+        total_spectrum_count: spectrum_count,
+        pda_available,
     });
     Ok(summary)
 }
@@ -3661,6 +3923,17 @@ pub fn ms_extract_eic_impl(
         .active_mzml
         .as_ref()
         .ok_or_else(|| "no .mzML LC-MS run loaded".to_owned())?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let trace = if loaded.streaming_indexed && loaded.run.spectra.len() < loaded.total_spectrum_count {
+        let mut reader = spectra_io::indexed_mzml::IndexedMzmlReader::open(&loaded.source_path)
+            .map_err(|e| format!("streaming indexed mzML open failed: {e}"))?;
+        reader
+            .extract_eic_with_tolerance(req.target_mz, tol)
+            .map_err(|e| format!("streaming EIC extraction failed: {e}"))?
+    } else {
+        loaded.run.extract_eic(req.target_mz, tol)
+    };
+    #[cfg(target_arch = "wasm32")]
     let trace = loaded.run.extract_eic(req.target_mz, tol);
     let main_peak = trace.main_peak();
     Ok(ExtractEicResultDto {

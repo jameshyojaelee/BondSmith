@@ -19,7 +19,7 @@
 pub use bondsmith_engine::{
     RuntimeCapabilities, backend, bruker_import, capabilities, draw_ops, examples, ipc_wire,
     multi_spectra_import, organic_ops, payload, scheme_ops, scheme_templates, snapshots,
-    superatoms, v04_dto, v05_dto, v05_engine, v12_ops,
+    superatoms, v04_dto, v05_dto, v05_engine, v12_ops, v13_ops,
 };
 
 pub mod ai;
@@ -125,6 +125,14 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::ms_load_mzml,
             commands::ms_extract_eic,
             commands::ms_match_hrms_envelope,
+            commands::ms_analyze_chiral_certified,
+            commands::ms_analyze_pda_homogeneity,
+            commands::lookup_get_status,
+            commands::lookup_blur_reaction_preview,
+            commands::lookup_reaction_precedents,
+            commands::lookup_compound_novelty,
+            commands::lookup_reference_nmr,
+            commands::lookup_export_verified_ord,
             commands::chem_search_names,
             commands::chem_resolve_name,
             commands::chem_structure_to_name,

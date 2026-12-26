@@ -4,6 +4,8 @@ import {
   isProtonSpectrum,
   multipletDisplayLabel,
   multipletNormalizedH,
+  type LitNmrOverlaySpecDto,
+  type LitNmrPeakDto,
   type ManualPeakDto,
   type MultipletDto,
   type SpectraFrameRequest,
@@ -120,6 +122,9 @@ export interface ChiralEeSummary {
   readonly resolutionRs?: number | null;
   readonly columnName?: string;
   readonly mobilePhase?: string;
+  readonly certified?: boolean;
+  readonly conventionBadge?: string;
+  readonly riderSkimApplied?: boolean;
 }
 
 export interface ChromatogramOverlayView {
@@ -248,6 +253,10 @@ export interface SpectraCanvasProps {
   readonly onRemoveZoomInset?: (id: string) => void;
   /** Optional 1D Chromatography (UV-DAD / ELSD) or Chiral HPLC/SFC %ee mirror overlay. */
   readonly chromatogramOverlay?: ChromatogramOverlayView | null;
+  /** Optional open BMRB / CC BY 4.0 literature reference peak stick overlay on active FID. */
+  readonly litNmrOverlay?: LitNmrOverlaySpecDto | null;
+  /** Callback to dismiss the active literature NMR reference overlay. */
+  readonly onClearLitNmrOverlay?: () => void;
 }
 
 const PAD_LEFT = 18;
@@ -895,6 +904,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onUpdateZoomInset,
   onRemoveZoomInset,
   chromatogramOverlay = null,
+  litNmrOverlay = null,
+  onClearLitNmrOverlay,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1024,6 +1035,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   extraInsetsRef.current = extraInsets;
   const chromatogramOverlayRef = useRef<ChromatogramOverlayView | null>(chromatogramOverlay);
   chromatogramOverlayRef.current = chromatogramOverlay;
+  const litNmrOverlayRef = useRef<LitNmrOverlaySpecDto | null>(litNmrOverlay);
+  litNmrOverlayRef.current = litNmrOverlay;
+  const litPeakHitsRef = useRef<Array<{ peak: LitNmrPeakDto; x: number; topY: number; bottomY: number }>>([]);
+  const hoveredLitPeakIdxRef = useRef<number | null>(null);
 
   const envelopeRef = useRef<DecodedNmrEnvelope | null>(null);
   const cursorPxRef = useRef<{ x: number; y: number } | null>(null);
@@ -1264,6 +1279,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     impurityMarkers,
     integralBiases,
     chromatogramOverlay,
+    litNmrOverlay,
   ]);
 
   // Clear stale local integral overrides once host `multiplets` prop updates
@@ -1956,13 +1972,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         // Top-right Chiral %ee summary card OR UV-DAD/ELSD channel legend
         if (isMirror && chroma.chiralEe) {
           const ee = chroma.chiralEe;
-          const line1 = `${ee.eePct.toFixed(1)}% ee · er ${ee.erText}`;
+          const certTag = ee.certified ? " · Certified" : "";
+          const line1 = `${ee.eePct.toFixed(1)}% ee · er ${ee.erText}${certTag}`;
           const line2Parts = [`E1 ${ee.e1Pct.toFixed(1)}% (${ee.e1RtMin.toFixed(2)}m)`, `E2 ${ee.e2Pct.toFixed(1)}% (${ee.e2RtMin.toFixed(2)}m)`];
           if (ee.resolutionRs != null && Number.isFinite(ee.resolutionRs)) {
             line2Parts.push(`Rs ${ee.resolutionRs.toFixed(2)}`);
           }
           const line2 = line2Parts.join(" · ");
-          const line3 = [ee.columnName, ee.mobilePhase].filter(Boolean).join(" · ");
+          const line3 = [ee.conventionBadge, ee.columnName, ee.mobilePhase].filter(Boolean).join(" · ");
           const lines = line3 ? [line1, line2, line3] : [line1, line2];
           const maxLen = Math.max(...lines.map((l) => l.length));
           const cardW = Math.min(Math.floor(plotW * 0.56), Math.max(154, Math.ceil(maxLen * 5.8 + 20)));
@@ -2781,6 +2798,69 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         hoveredImpurityIdxRef.current = null;
       }
 
+      // Open Literature Reference ¹H / ¹³C NMR Stick Overlay (dashed vertical markers)
+      const litHits: Array<{ peak: LitNmrPeakDto; x: number; topY: number; bottomY: number }> = [];
+      const activeLitOverlay = litNmrOverlayRef.current;
+      if (activeLitOverlay && activeLitOverlay.peaks.length > 0) {
+        const isDarkLit = resolvedTheme === "dark";
+        const stickColor = isPrint
+          ? "rgba(0, 0, 0, 0.55)"
+          : isDarkLit
+            ? "rgba(45, 212, 191, 0.85)"
+            : "rgba(13, 148, 136, 0.85)";
+        const topStickY = padTop + (mults.length > 0 && !isPrint ? 34 : 10);
+        const maxInt = activeLitOverlay.peaks.reduce(
+          (acc, p) => Math.max(acc, p.integration && p.integration > 0 ? p.integration : 1),
+          1,
+        );
+        ctx.save();
+        ctx.strokeStyle = stickColor;
+        ctx.fillStyle = stickColor;
+        ctx.lineWidth = isPrint ? 0.9 : 1.3;
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+
+        for (const pk of activeLitOverlay.peaks) {
+          if (!Number.isFinite(pk.ppm)) continue;
+          const x = ppmToX(pk.ppm, cssW, ppmL, ppmR);
+          if (x < PAD_LEFT || x > cssW - PAD_RIGHT) continue;
+          const relH = pk.integration && pk.integration > 0
+            ? Math.max(0.32, Math.min(1.0, pk.integration / maxInt))
+            : 0.72;
+          const stickSpan = Math.max(24, (activeBaselineY - topStickY) * 0.62 * relH);
+          const peakTopY = Math.max(topStickY, activeBaselineY - stickSpan);
+
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x, activeBaselineY);
+          ctx.lineTo(x, peakTopY);
+          ctx.stroke();
+          ctx.restore();
+
+          ctx.beginPath();
+          ctx.moveTo(x, peakTopY - 3);
+          ctx.lineTo(x + 3, peakTopY);
+          ctx.lineTo(x, peakTopY + 3);
+          ctx.lineTo(x - 3, peakTopY);
+          ctx.closePath();
+          ctx.fill();
+
+          if (!isPrint) {
+            const lbl = pk.multiplicity ? `${pk.ppm.toFixed(2)} ${pk.multiplicity}` : pk.ppm.toFixed(2);
+            ctx.fillText(lbl, x, peakTopY - 4);
+          }
+
+          litHits.push({ peak: pk, x, topY: peakTopY - 8, bottomY: activeBaselineY });
+        }
+        ctx.restore();
+      }
+      litPeakHitsRef.current = litHits;
+      if (hoveredLitPeakIdxRef.current !== null && hoveredLitPeakIdxRef.current >= litHits.length) {
+        hoveredLitPeakIdxRef.current = null;
+      }
+
       // Overlay mode: sleek subtle color legend chip in upper-right corner
       if (isOverlay) {
         const legendEntries: Array<{ label: string; color: string }> = [
@@ -3509,6 +3589,36 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           traceRoundedRectPath(ctx, tx, ty, tw, th, 4);
           ctx.fillStyle = pal.pillBg;
           ctx.fill();
+          ctx.fillStyle = pal.pillText;
+          ctx.font = '600 9.2px "JetBrains Mono", monospace';
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(tip, tx + tw * 0.5, ty + th * 0.5);
+          ctx.restore();
+        }
+      }
+
+      // Hovered Open Literature Reference NMR Peak Tooltip (Layer 1)
+      if (!isPrint && hoveredLitPeakIdxRef.current !== null) {
+        const hit = litPeakHitsRef.current[hoveredLitPeakIdxRef.current];
+        const ov = litNmrOverlayRef.current;
+        if (hit && ov) {
+          const pk = hit.peak;
+          const jTxt = pk.j_hz.length > 0 ? ` · J=${pk.j_hz.map((j) => j.toFixed(1)).join(",")} Hz` : "";
+          const intTxt = pk.integration != null ? ` · ${pk.integration.toFixed(1)}H` : "";
+          const asgTxt = pk.assignment ? ` · ${pk.assignment}` : "";
+          const tip = `Ref ${ov.nucleus} δ ${pk.ppm.toFixed(2)} (${pk.multiplicity || "s"})${jTxt}${intTxt}${asgTxt}`;
+          const tw = Math.min(Math.floor(cssW - PAD_LEFT - PAD_RIGHT - 8), Math.ceil(tip.length * 5.6 + 14));
+          const th = 18;
+          const tx = Math.max(PAD_LEFT + 2, Math.min(cssW - PAD_RIGHT - tw - 2, hit.x - tw * 0.5));
+          const ty = Math.max(metrics.padTop + 2, hit.topY - th - 4);
+          ctx.save();
+          traceRoundedRectPath(ctx, tx, ty, tw, th, 4);
+          ctx.fillStyle = pal.pillBg;
+          ctx.fill();
+          ctx.strokeStyle = "rgba(13, 148, 136, 0.7)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
           ctx.fillStyle = pal.pillText;
           ctx.font = '600 9.2px "JetBrains Mono", monospace';
           ctx.textAlign = "center";
@@ -4905,6 +5015,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           hoveredImpurityIdxRef.current = nextImpurityHover;
           hoverChanged = true;
         }
+        let nextLitHover: number | null = null;
+        if (litPeakHitsRef.current.length > 0) {
+          let bestDist = 10;
+          for (let i = 0; i < litPeakHitsRef.current.length; i++) {
+            const h = litPeakHitsRef.current[i]!;
+            if (yCss >= h.topY - 6 && yCss <= h.bottomY + 4) {
+              const d = Math.abs(xCss - h.x);
+              if (d <= bestDist) {
+                bestDist = d;
+                nextLitHover = i;
+              }
+            }
+          }
+        }
+        if (hoveredLitPeakIdxRef.current !== nextLitHover) {
+          hoveredLitPeakIdxRef.current = nextLitHover;
+          hoverChanged = true;
+        }
         updateDynamicCursor();
         if (assignModeRef.current) {
           if (hitStick) {
@@ -5265,6 +5393,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         hoveredImpurityIdxRef.current = null;
         hoverCleared = true;
       }
+      if (hoveredLitPeakIdxRef.current !== null) {
+        hoveredLitPeakIdxRef.current = null;
+        hoverCleared = true;
+      }
       if (hoveredIntegralHandleRef.current !== null) {
         hoveredIntegralHandleRef.current = null;
         hoverCleared = true;
@@ -5370,6 +5502,42 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           )}
           {!state.loadedFolder && !chromatogramOverlay && (
             <span className="spectra-pill-badge subtle">Synthetic preview</span>
+          )}
+          {litNmrOverlay && !chromatogramOverlay && (
+            <span
+              className="spectra-pill-badge"
+              style={{
+                borderColor: "rgba(13, 148, 136, 0.55)",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+              title={litNmrOverlay.overlay_disclaimer || litNmrOverlay.attribution}
+            >
+              <span>
+                Reference Lit Peak Overlay: {litNmrOverlay.compound_name} ({litNmrOverlay.nucleus},{" "}
+                {litNmrOverlay.solvent}, {litNmrOverlay.frequency_mhz} MHz · {litNmrOverlay.source_doi || litNmrOverlay.source_id} ·{" "}
+                {String(litNmrOverlay.license).toUpperCase()})
+              </span>
+              {onClearLitNmrOverlay && (
+                <button
+                  type="button"
+                  onClick={onClearLitNmrOverlay}
+                  aria-label="Remove Reference Lit Peak Overlay"
+                  title="Remove reference literature overlay"
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "inherit",
+                    cursor: "pointer",
+                    fontWeight: 700,
+                    padding: "0 2px",
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </span>
           )}
           <span className="spectra-badge-spacer" />
           {state.loadedFolder && (

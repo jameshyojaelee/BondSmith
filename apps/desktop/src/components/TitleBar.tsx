@@ -44,6 +44,8 @@ export interface TitleBarProps {
   readonly onOpenQuickInsert?: () => void;
   readonly onOpenExamples?: () => void;
   readonly onOpenConformer3D?: () => void;
+  readonly onOpenLookup?: () => void;
+  readonly lookupOpen?: boolean;
   readonly canvasEmpty?: boolean;
 }
 
@@ -146,6 +148,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   onOpenQuickInsert,
   onOpenExamples,
   onOpenConformer3D,
+  onOpenLookup,
+  lookupOpen = false,
   canvasEmpty = false,
 }) => {
   const [openMenu, setOpenMenu] = useState<"none" | "style" | "export">("none");
@@ -286,6 +290,32 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
             aria-label="3D Conformer Viewer"
           >
             3D
+          </button>
+        )}
+        {onOpenLookup && (
+          <button
+            type="button"
+            className={`chrome-pill-btn titlebar-quick-btn is-iconify ${lookupOpen ? "is-accent" : ""}`}
+            onClick={onOpenLookup}
+            title="Open Precedent, Patent Novelty & Reference NMR Lookup (⌘⇧F)"
+            aria-label="Open Lookup"
+          >
+            <svg
+              className="titlebar-quick-icon"
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="7" cy="7" r="4.5" />
+              <line x1="10.4" y1="10.4" x2="14" y2="14" />
+            </svg>
+            <span className="titlebar-quick-label">Lookup</span>
           </button>
         )}
 

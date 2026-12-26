@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "bondsmith-lookup"
 description = "BondSmith v1.3 offline-first open precedent, patent/novelty, reference NMR lookup, and verified SI-to-ORD deposit exporter with strict license firewall and privacy guards"

@@ -346,6 +346,28 @@ fn resolve_inchikey_from_name_or_smiles(
         {
             return Ok(Some(ik));
         }
+
+        let mut stmt_chembl = shards.chembl_cc_by_sa_3.prepare(
+            "SELECT inchikey FROM chembl_compounds WHERE LOWER(preferred_name) LIKE ?1 LIMIT 1",
+        )?;
+        if let Some(ik) = stmt_chembl
+            .query_map(params![pat], |r| r.get::<_, String>(0))?
+            .next()
+            .transpose()?
+        {
+            return Ok(Some(ik));
+        }
+
+        let mut stmt_nmr = shards.open_nmr_cc0_ccby.prepare(
+            "SELECT inchikey FROM reference_nmr_spectra WHERE LOWER(compound_name) LIKE ?1 LIMIT 1",
+        )?;
+        if let Some(ik) = stmt_nmr
+            .query_map(params![pat], |r| r.get::<_, String>(0))?
+            .next()
+            .transpose()?
+        {
+            return Ok(Some(ik));
+        }
     }
 
     Ok(None)

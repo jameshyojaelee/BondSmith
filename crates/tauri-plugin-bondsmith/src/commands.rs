@@ -1624,3 +1624,83 @@ pub fn chem_export_overleaf_compounds_sty(
     }
     state.with_engine(|e| export_overleaf_compounds_sty_impl(e, &req))
 }
+
+// =============================================================================
+// v1.3 Open Chemistry Lookup, Verified ORD Deposit, Certified Chiral & 3D PDA
+// =============================================================================
+
+#[tauri::command(async)]
+pub fn lookup_get_status() -> Result<crate::v13_ops::LookupStatusDto, String> {
+    crate::v13_ops::lookup_get_status_impl()
+}
+
+#[tauri::command]
+pub fn lookup_blur_reaction_preview(
+    req: crate::v13_ops::BlurReactionPreviewRequest,
+) -> Result<crate::v13_ops::BlurredReactionPreview, String> {
+    crate::v13_ops::lookup_blur_reaction_preview_impl(&req)
+}
+
+#[tauri::command(async)]
+pub fn lookup_reaction_precedents(
+    req: crate::v13_ops::ReactionLookupRequest,
+) -> Result<crate::v13_ops::ReactionLookupResponse, String> {
+    crate::v13_ops::lookup_reaction_precedents_impl(&req)
+}
+
+#[tauri::command(async)]
+pub fn lookup_compound_novelty(
+    req: crate::v13_ops::CompoundLookupRequest,
+) -> Result<crate::v13_ops::CompoundLookupResponse, String> {
+    crate::v13_ops::lookup_compound_novelty_impl(&req)
+}
+
+#[tauri::command(async)]
+pub fn lookup_reference_nmr(
+    req: crate::v13_ops::NmrRefLookupRequest,
+) -> Result<crate::v13_ops::NmrRefLookupResponse, String> {
+    crate::v13_ops::lookup_reference_nmr_impl(&req)
+}
+
+#[tauri::command(async)]
+pub fn lookup_export_verified_ord(
+    req: crate::v13_ops::OrdDepositRequestDto,
+) -> Result<crate::v13_ops::OrdDepositBundle, String> {
+    crate::v13_ops::lookup_export_verified_ord_impl(&req)
+}
+
+#[tauri::command(async)]
+pub fn ms_analyze_chiral_certified(
+    mut req: crate::v13_ops::ChiralCertifiedRequest,
+    state: BondSmith<'_>,
+) -> Result<crate::v13_ops::CertifiedChiralEeReportDto, String> {
+    if let Some(ref p) = req.sample_mzml_path
+        && !p.trim().is_empty()
+    {
+        let resolved = state.resolve_document_path(p)?;
+        req.sample_mzml_path = Some(resolved.to_string_lossy().into_owned());
+    }
+    if let Some(ref p) = req.racemate_mzml_path
+        && !p.trim().is_empty()
+    {
+        let resolved = state.resolve_document_path(p)?;
+        req.racemate_mzml_path = Some(resolved.to_string_lossy().into_owned());
+    }
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    crate::v13_ops::ms_analyze_chiral_certified_impl(&req, Some(&v05))
+}
+
+#[tauri::command(async)]
+pub fn ms_analyze_pda_homogeneity(
+    mut req: crate::v13_ops::PdaHomogeneityRequest,
+    state: BondSmith<'_>,
+) -> Result<crate::v13_ops::PdaHomogeneityReport, String> {
+    if let Some(ref p) = req.mzml_path
+        && !p.trim().is_empty()
+    {
+        let resolved = state.resolve_document_path(p)?;
+        req.mzml_path = Some(resolved.to_string_lossy().into_owned());
+    }
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    crate::v13_ops::ms_analyze_pda_homogeneity_impl(&req, Some(&v05))
+}

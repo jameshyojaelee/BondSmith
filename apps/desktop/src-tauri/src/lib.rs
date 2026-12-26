@@ -19,6 +19,7 @@ pub mod v05_commands;
 pub mod v05_dto;
 pub mod v11_commands;
 pub mod v11_dto;
+pub mod v13_commands;
 #[cfg(test)]
 mod scheme_tests;
 #[cfg(test)]
@@ -455,6 +456,15 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::study_renumber_compounds_atomic,
             commands::study_set_characterization,
             commands::spectra_set_view_state,
+            // v1.3 open chemistry lookup, verified ORD deposit, certified chiral %ee & 3D PDA homogeneity
+            v13_commands::lookup_get_status,
+            v13_commands::lookup_blur_reaction_preview,
+            v13_commands::lookup_reaction_precedents,
+            v13_commands::lookup_compound_novelty,
+            v13_commands::lookup_reference_nmr,
+            v13_commands::lookup_export_verified_ord,
+            v13_commands::ms_analyze_chiral_certified,
+            v13_commands::ms_analyze_pda_homogeneity,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BondSmith Tauri application")

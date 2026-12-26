@@ -1,4 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import type { ChiralCertifiedResultDto } from "../ipc/client";
+
+const ChiralPdaPanel = lazy(() =>
+  import("./ChiralPdaPanel").then((m) => ({ default: m.ChiralPdaPanel })),
+);
 import type { SpectraState } from "../canvas/SpectraCanvas";
 import {
   isProtonSpectrum,
@@ -258,6 +263,10 @@ export interface SpectraInspectorProps {
   readonly onSelectExternal1D?: (axis: "f2" | "f1", spectrumId: string | null) => void;
   readonly f1FoldingWarnings?: readonly string[];
   readonly nusInfo?: Nus2DStatusInfo | null;
+  // v1.3 Small-Molecule Chiral HPLC %ee Certification & 3D PDA Homogeneity
+  readonly activeMzmlName?: string | null;
+  readonly pdaAvailable?: boolean;
+  readonly onChiralCertifiedResult?: (result: ChiralCertifiedResultDto) => void;
 }
 
 interface NucleusMeta {
@@ -774,6 +783,9 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onSelectExternal1D,
   f1FoldingWarnings,
   nusInfo,
+  activeMzmlName,
+  pdaAvailable = false,
+  onChiralCertifiedResult,
 }) => {
   const { rustIpcMs, spectraBytes } = useEphemeralIpcTiming();
   const activeNucleus = normalizeNucleusId(state.nucleus, state.pulprog);
@@ -821,6 +833,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
 
   // qNMR purity calculator accordion state
   const [qnmrOpen, setQnmrOpen] = useState<boolean>(false);
+  const [chiralPdaOpen, setChiralPdaOpen] = useState<boolean>(false);
   const [qnmrPresetId, setQnmrPresetId] = useState<string>("tmb");
   const [stdMassMg, setStdMassMg] = useState<string>("10.0");
   const [stdMw, setStdMw] = useState<string>("168.192");
@@ -2626,6 +2639,33 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               </button>
             )}
           </div>
+        )}
+      </section>
+      )}
+
+      {/* Small-Molecule Chiral HPLC %ee & 3D PDA Spectral Homogeneity (1D/LC-MS mode only) */}
+      {!is2DMode && (
+      <section className="inspector-section" aria-label="Chiral HPLC and 3D PDA homogeneity">
+        <button
+          type="button"
+          className="bs-spec-accordion-btn"
+          aria-expanded={chiralPdaOpen}
+          onClick={() => setChiralPdaOpen((prev) => !prev)}
+        >
+          <span className="panel-section-title">
+            Chiral HPLC %ee{pdaAvailable ? " & 3D PDA" : ""}
+          </span>
+          <span className="bs-spec-caret">{chiralPdaOpen ? "▾" : "▸"}</span>
+        </button>
+
+        {chiralPdaOpen && (
+          <Suspense fallback={null}>
+            <ChiralPdaPanel
+              activeMzmlName={activeMzmlName}
+              pdaAvailable={pdaAvailable}
+              onChiralResult={onChiralCertifiedResult}
+            />
+          </Suspense>
         )}
       </section>
       )}
