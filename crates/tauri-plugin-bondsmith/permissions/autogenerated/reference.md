@@ -84,6 +84,14 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-ms-load-mzml`
 - `allow-ms-extract-eic`
 - `allow-ms-match-hrms-envelope`
+- `allow-ms-analyze-chiral-certified`
+- `allow-ms-analyze-pda-homogeneity`
+- `allow-lookup-get-status`
+- `allow-lookup-blur-reaction-preview`
+- `allow-lookup-reaction-precedents`
+- `allow-lookup-compound-novelty`
+- `allow-lookup-reference-nmr`
+- `allow-lookup-export-verified-ord`
 - `allow-chem-search-names`
 - `allow-chem-resolve-name`
 - `allow-chem-structure-to-name`
@@ -112,6 +120,7 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-ai-list-models`
 - `allow-ai-test-connection`
 - `allow-ai-update-selection`
+- `allow-ai-compact-handoff`
 
 ## Permission Table
 
@@ -196,6 +205,32 @@ Enables the ai_chat_stream command without any pre-configured scope.
 <td>
 
 Denies the ai_chat_stream command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-ai-compact-handoff`
+
+</td>
+<td>
+
+Enables the ai_compact_handoff command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-ai-compact-handoff`
+
+</td>
+<td>
+
+Denies the ai_compact_handoff command without any pre-configured scope.
 
 </td>
 </tr>
@@ -1808,6 +1843,214 @@ Enables the list_dev_bmrb_fixtures command without any pre-configured scope.
 <td>
 
 Denies the list_dev_bmrb_fixtures command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-lookup-blur-reaction-preview`
+
+</td>
+<td>
+
+Enables the lookup_blur_reaction_preview command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-lookup-blur-reaction-preview`
+
+</td>
+<td>
+
+Denies the lookup_blur_reaction_preview command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-lookup-compound-novelty`
+
+</td>
+<td>
+
+Enables the lookup_compound_novelty command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-lookup-compound-novelty`
+
+</td>
+<td>
+
+Denies the lookup_compound_novelty command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-lookup-export-verified-ord`
+
+</td>
+<td>
+
+Enables the lookup_export_verified_ord command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-lookup-export-verified-ord`
+
+</td>
+<td>
+
+Denies the lookup_export_verified_ord command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-lookup-get-status`
+
+</td>
+<td>
+
+Enables the lookup_get_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-lookup-get-status`
+
+</td>
+<td>
+
+Denies the lookup_get_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-lookup-reaction-precedents`
+
+</td>
+<td>
+
+Enables the lookup_reaction_precedents command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-lookup-reaction-precedents`
+
+</td>
+<td>
+
+Denies the lookup_reaction_precedents command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-lookup-reference-nmr`
+
+</td>
+<td>
+
+Enables the lookup_reference_nmr command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-lookup-reference-nmr`
+
+</td>
+<td>
+
+Denies the lookup_reference_nmr command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-ms-analyze-chiral-certified`
+
+</td>
+<td>
+
+Enables the ms_analyze_chiral_certified command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-ms-analyze-chiral-certified`
+
+</td>
+<td>
+
+Denies the ms_analyze_chiral_certified command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-ms-analyze-pda-homogeneity`
+
+</td>
+<td>
+
+Enables the ms_analyze_pda_homogeneity command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-ms-analyze-pda-homogeneity`
+
+</td>
+<td>
+
+Denies the ms_analyze_pda_homogeneity command without any pre-configured scope.
 
 </td>
 </tr>

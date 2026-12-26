@@ -25,6 +25,7 @@ use crate::v04_dto::OVERLAY_TRACE_PALETTE;
 /// all v0.5–v1.2 pure-Rust 2D NMR, qNMR, pseudo-2D, `.mzML`, SI PDF, DOCX patching, and Overleaf
 /// `.sty` commands) is served directly by this plugin and `bondsmith-wasm`.
 const DESKTOP_ONLY: &[&str] = &[
+    "ai_launch_cli_login",
     "ai_rank_regioisomers_case",
     "ai_verify_structure_25_gates",
     "app_check_update",

@@ -365,6 +365,8 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             ai_bridge::ai_list_models,
             ai_bridge::ai_test_connection,
             ai_bridge::ai_update_selection,
+            ai_bridge::ai_compact_handoff,
+            ai_bridge::ai_launch_cli_login,
             ai_bridge::mcp_get_hub_info,
             ai_bridge::mcp_install_client_config,
             ai_bridge::mcp_toggle_live_bridge,

@@ -121,4 +121,5 @@ permissions = [
   "allow-ai-list-models",
   "allow-ai-test-connection",
   "allow-ai-update-selection",
+  "allow-ai-compact-handoff",
 ]

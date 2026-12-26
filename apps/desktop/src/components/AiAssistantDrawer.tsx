@@ -3,13 +3,16 @@ import { listen } from "@tauri-apps/api/event";
 import {
   aiChatCancel,
   aiChatStream,
+  aiCompactHandoff,
   aiDetectProviders,
+  aiLaunchCliLogin,
   aiListModels,
   aiSaveSettings,
   aiTestConnection,
   mcpGetHubInfo,
   mcpInstallClientConfig,
   mcpToggleLiveBridge,
+  type AiChatMessage,
   type AiConnectionTestDto,
   type AiImageAttachment,
   type AiModelInfoDto,
@@ -19,6 +22,7 @@ import {
   type AiStreamEvent,
   type AiStreamMessage,
   type AiToolCall,
+  type DetectedProvider,
   type McpClientKind,
   type McpHubInfo,
 } from "../ipc/client";
@@ -69,6 +73,10 @@ interface ChatEntry {
   readonly id: number;
   readonly role: "user" | "assistant" | "error";
   readonly content: string;
+  readonly thinking?: string;
+  readonly thinkingSeconds?: number;
+  readonly handoffBadge?: string;
+  readonly hiddenFromUi?: boolean;
   readonly images?: readonly AiImageAttachment[];
   readonly toolCalls?: readonly AiToolCall[];
   readonly runningTools?: readonly RunningToolBadge[];
@@ -165,6 +173,10 @@ interface PersistedChatEntry {
   readonly id: number;
   readonly role: "user" | "assistant" | "error";
   readonly content: string;
+  readonly thinking?: string;
+  readonly thinkingSeconds?: number;
+  readonly handoffBadge?: string;
+  readonly hiddenFromUi?: boolean;
   readonly toolCalls?: readonly AiToolCall[];
   readonly meta?: string;
 }
@@ -217,6 +229,14 @@ function loadStudyChatHistory(studyKey?: string): readonly ChatEntry[] {
         id,
         role,
         content: obj.content.slice(0, CHAT_STORAGE_MAX_CHARS_PER_MSG),
+        ...(typeof obj.thinking === "string" && obj.thinking.length > 0
+          ? { thinking: obj.thinking.slice(0, 4000) }
+          : {}),
+        ...(typeof obj.thinkingSeconds === "number" && Number.isFinite(obj.thinkingSeconds)
+          ? { thinkingSeconds: obj.thinkingSeconds }
+          : {}),
+        ...(typeof obj.handoffBadge === "string" ? { handoffBadge: obj.handoffBadge } : {}),
+        ...(obj.hiddenFromUi === true ? { hiddenFromUi: true } : {}),
         ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
         ...(typeof obj.meta === "string" ? { meta: obj.meta } : {}),
       });
@@ -242,6 +262,10 @@ function saveStudyChatHistory(studyKey: string | undefined, entries: readonly Ch
           m.content.length > CHAT_STORAGE_MAX_CHARS_PER_MSG
             ? `${m.content.slice(0, CHAT_STORAGE_MAX_CHARS_PER_MSG)}…`
             : m.content,
+        ...(m.thinking ? { thinking: m.thinking.slice(0, 4000) } : {}),
+        ...(typeof m.thinkingSeconds === "number" ? { thinkingSeconds: m.thinkingSeconds } : {}),
+        ...(m.handoffBadge ? { handoffBadge: m.handoffBadge } : {}),
+        ...(m.hiddenFromUi ? { hiddenFromUi: true } : {}),
         ...(m.toolCalls && m.toolCalls.length > 0 ? { toolCalls: m.toolCalls } : {}),
         ...(m.meta ? { meta: m.meta } : {}),
       }));
@@ -370,11 +394,68 @@ function savedBaseUrl(kind: AiProviderKind, s: AiSettingsSummary | null): string
 function isProviderReady(info: AiProvidersInfo): boolean {
   const active = info.settings.active_provider;
   const detected = info.providers.find((p) => p.kind === active);
+  if (detected?.auth_status === "signed_in" || detected?.auth_status === "local_running" || detected?.auth_status === "api_key_configured") {
+    return true;
+  }
+  if (detected?.auth_status === "signed_out" || detected?.auth_status === "not_installed" || detected?.auth_status === "desktop_only") {
+    return false;
+  }
   if (hasApiKey(active)) {
     if (redactedKey(active, info.settings)) return true;
     return Boolean(detected?.available && detected.mode === "local_server");
   }
   return Boolean(detected?.available);
+}
+
+function estimateContextLimitForModel(kind: AiProviderKind, model: string): number {
+  const lower = model.trim().toLowerCase();
+  if (lower.includes("[1m]") || lower.includes("1m")) return 1_000_000;
+  if (kind === "gemini_cli" || kind === "gemini_api") return 1_000_000;
+  if (kind === "claude_cli" || kind === "anthropic_api") return 200_000;
+  if (kind === "codex_cli" || kind === "open_ai_compatible_api") {
+    if (lower.includes("gemini")) return 1_000_000;
+    if (lower.includes("gpt-5") || lower.includes("gpt-6") || lower.includes("o3") || lower.includes("o4") || lower.includes("codex")) {
+      return 272_000;
+    }
+    if (lower.includes("claude")) return 200_000;
+    return 128_000;
+  }
+  return lower.includes("qwen3") || lower.includes("deepseek") ? 65_536 : 32_768;
+}
+
+function isDetectedReady(p: DetectedProvider | undefined, s: AiSettingsSummary | null): boolean {
+  if (!p) return false;
+  if (p.auth_status === "signed_in" || p.auth_status === "local_running" || p.auth_status === "api_key_configured") {
+    return true;
+  }
+  if (p.auth_status === "signed_out" || p.auth_status === "not_installed" || p.auth_status === "desktop_only") {
+    return false;
+  }
+  if (hasApiKey(p.kind)) {
+    return Boolean(redactedKey(p.kind, s) || (p.available && p.mode === "local_server"));
+  }
+  return p.available;
+}
+
+function shortProviderLabel(kind: AiProviderKind): string {
+  switch (kind) {
+    case "claude_cli":
+      return "Claude";
+    case "codex_cli":
+      return "Codex";
+    case "gemini_cli":
+      return "Gemini";
+    case "ollama_local":
+      return "Ollama";
+    case "anthropic_api":
+      return "Anthropic";
+    case "open_ai_compatible_api":
+      return "OpenAI";
+    case "gemini_api":
+      return "Gemini API";
+    default:
+      return kind;
+  }
 }
 
 function errorText(err: unknown): string {
@@ -494,11 +575,24 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   const [mcpClient, setMcpClient] = useState<McpClientKind>("claude_desktop");
   const [bridgeBusy, setBridgeBusy] = useState(false);
   const [connectBanner, setConnectBanner] = useState<string | null>(null);
+  const [thinkingExpanded, setThinkingExpanded] = useState<Readonly<Record<number, boolean>>>({});
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [switcherProvider, setSwitcherProvider] = useState<AiProviderKind | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [signingInKind, setSigningInKind] = useState<AiProviderKind | null>(null);
+  const [signInBanner, setSignInBanner] = useState<{
+    readonly kind: AiProviderKind;
+    readonly message: string;
+    readonly url?: string | null;
+    readonly commandHint?: string;
+  } | null>(null);
 
   const busyRef = useRef(false);
   const handledPendingIdRef = useRef<number | null>(null);
   const handledInjectedIdRef = useRef<number | null>(null);
   const activeReqRef = useRef<{ requestId: string; entryId: number } | null>(null);
+  const thinkingStartedAtRef = useRef<number | null>(null);
+  const signInPollTimerRef = useRef<number | null>(null);
   const cancelledReqIdsRef = useRef<Set<string>>(new Set());
   const listenerReadyRef = useRef<Promise<void>>(Promise.resolve());
   const modelDraftTouchedRef = useRef(false);
@@ -600,10 +694,38 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       const entryId = cur.entryId;
       const evKind = ev.kind ?? (ev as { type?: AiStreamEvent["kind"] }).type;
       if (evKind === "delta" && ev.text) {
+        const startedThink = thinkingStartedAtRef.current;
+        const thinkSecs =
+          startedThink !== null ? Math.max(0.1, (Date.now() - startedThink) / 1000) : undefined;
+        if (startedThink !== null) {
+          thinkingStartedAtRef.current = null;
+        }
         setMessages((prev) =>
           prev.map((m) =>
             m.id === entryId
-              ? { ...m, content: m.content + ev.text, statusPhase: "Responding…" }
+              ? {
+                  ...m,
+                  content: m.content + ev.text,
+                  statusPhase: "Responding…",
+                  ...(thinkSecs !== undefined && m.thinking && m.thinkingSeconds === undefined
+                    ? { thinkingSeconds: thinkSecs }
+                    : {}),
+                }
+              : m,
+          ),
+        );
+      } else if (evKind === "thinking_delta" && ev.text) {
+        if (thinkingStartedAtRef.current === null) {
+          thinkingStartedAtRef.current = Date.now();
+        }
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === entryId
+              ? {
+                  ...m,
+                  thinking: (m.thinking ?? "") + ev.text,
+                  statusPhase: "Reasoning…",
+                }
               : m,
           ),
         );
@@ -928,6 +1050,18 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         if (m.role === "user" && messages[i + 1]?.role === "error") continue;
         cleanEntries.push(m);
       }
+      // Handle `/compact [optional focus note]` slash command right in the chat box.
+      if (/^\/compact(?:\s+([\s\S]*))?$/i.test(trimmed) && attached.length === 0) {
+        const focusNote = trimmed.replace(/^\/compact\s*/i, "").trim() || null;
+        busyRef.current = false;
+        setPrompt("");
+        await runCompactOrHandoff({
+          toProvider: activeKind,
+          toModel: activeSavedModel || activeDisplayModel,
+          note: focusNote,
+        });
+        return;
+      }
       const sliced = cleanEntries.slice(-12);
       while (sliced.length > 0 && sliced[0]!.role !== "user") {
         sliced.shift();
@@ -953,6 +1087,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       const requestId = `req_${Date.now()}_${assistantId}`;
 
       activeReqRef.current = { requestId, entryId: assistantId };
+      thinkingStartedAtRef.current = null;
       streamStartedAtRef.current = Date.now();
       setElapsedSec(0);
       setActiveRequestId(requestId);
@@ -1004,9 +1139,14 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 meta: meta || m.meta,
               };
             }
+            const finalThinkSecs =
+              thinkingStartedAtRef.current !== null
+                ? Math.max(0.1, (Date.now() - thinkingStartedAtRef.current) / 1000)
+                : m.thinkingSeconds;
             return {
               ...m,
               content: res.assistant_text || m.content || "(no text reply)",
+              ...(finalThinkSecs !== undefined && m.thinking ? { thinkingSeconds: finalThinkSecs } : {}),
               toolCalls: Array.isArray(res.tool_calls) ? res.tool_calls : [],
               runningTools: undefined,
               streaming: false,
@@ -1041,6 +1181,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         );
       } finally {
         cancelledReqIdsRef.current.delete(requestId);
+        thinkingStartedAtRef.current = null;
         if (activeReqRef.current?.requestId === requestId) {
           activeReqRef.current = null;
           setActiveRequestId(null);
@@ -1199,9 +1340,219 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
     [onToast],
   );
 
+  const stopSignInPolling = useCallback(() => {
+    if (signInPollTimerRef.current !== null) {
+      window.clearInterval(signInPollTimerRef.current);
+      signInPollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopSignInPolling(), [stopSignInPolling]);
+
+  const handleCliSignIn = useCallback(
+    async (kind: AiProviderKind) => {
+      if (!isCli(kind)) return;
+      stopSignInPolling();
+      setSigningInKind(kind);
+      try {
+        const res = await aiLaunchCliLogin(kind);
+        if (res.already_signed_in || res.auth_status === "signed_in") {
+          const summary = await aiSaveSettings({ provider: kind });
+          const refreshed = await aiDetectProviders().catch(() => null);
+          if (refreshed && Array.isArray(refreshed.providers)) {
+            setProviders({ ...refreshed, settings: summary });
+          } else {
+            setProviders((prev) => (prev ? { ...prev, settings: summary } : prev));
+          }
+          setSignInBanner(null);
+          setSigningInKind(null);
+          onToast("ok", `Connected to ${shortProviderLabel(kind)} (${res.account_hint || "subscription"})`);
+          return;
+        }
+        setSignInBanner({
+          kind,
+          message: res.message,
+          url: res.verification_url ?? null,
+          commandHint: res.command_hint,
+        });
+        if (!res.launched) {
+          setSigningInKind(null);
+          onToast("info", res.message);
+          return;
+        }
+        onToast("info", `Browser sign-in opened for ${shortProviderLabel(kind)}`);
+        let attempts = 0;
+        signInPollTimerRef.current = window.setInterval(() => {
+          attempts += 1;
+          if (attempts > 36) {
+            stopSignInPolling();
+            setSigningInKind(null);
+            return;
+          }
+          void aiDetectProviders()
+            .then(async (info) => {
+              if (!info || !Array.isArray(info.providers)) return;
+              const match = info.providers.find((p) => p.kind === kind);
+              if (match?.auth_status === "signed_in") {
+                stopSignInPolling();
+                const summary = await aiSaveSettings({ provider: kind }).catch(() => info.settings);
+                setProviders({ ...info, settings: summary });
+                setSignInBanner(null);
+                setSigningInKind(null);
+                setConnectBanner(null);
+                onToast(
+                  "ok",
+                  `Signed in to ${shortProviderLabel(kind)} (${match.account_hint || "subscription"})`,
+                );
+              }
+            })
+            .catch(() => undefined);
+        }, 2500);
+      } catch (err) {
+        setSigningInKind(null);
+        onToast("error", `Sign-in launch failed: ${errorText(err)}`);
+      }
+    },
+    [onToast, stopSignInPolling],
+  );
+
+  const runCompactOrHandoff = useCallback(
+    async (opts: {
+      readonly toProvider: AiProviderKind;
+      readonly toModel: string;
+      readonly note?: string | null;
+      readonly switchProvider?: boolean;
+    }) => {
+      if (busyRef.current || compacting) return;
+      const isSwitch =
+        opts.switchProvider === true ||
+        opts.toProvider !== activeKind ||
+        (opts.toModel && opts.toModel !== activeSavedModel);
+      const cleanTranscript: AiChatMessage[] = messages
+        .filter((m) => m.role === "user" || m.role === "assistant")
+        .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
+
+      setCompacting(true);
+      try {
+        if (isSwitch) {
+          const summary = await aiSaveSettings({
+            provider: opts.toProvider,
+            model: opts.toModel || null,
+          });
+          setProviders((prev) => (prev ? { ...prev, settings: summary } : prev));
+          if (selectedKind === opts.toProvider) {
+            setModelChoice(opts.toModel || getDefaultModelForProvider(opts.toProvider));
+            setCustomModelDraft("");
+          }
+        }
+
+        if (cleanTranscript.length > 0 && (opts.toProvider !== activeKind || !isSwitch || opts.note)) {
+          const capsule = await aiCompactHandoff({
+            from_provider: activeKind,
+            from_model: activeDisplayModel || activeKind,
+            to_provider: opts.toProvider,
+            to_model: opts.toModel || getDefaultModelForProvider(opts.toProvider) || opts.toProvider,
+            messages: cleanTranscript,
+            keep_recent_turns: opts.toProvider !== activeKind ? 4 : 2,
+            note: opts.note ?? null,
+          });
+          const rebuilt: ChatEntry[] = capsule.compacted_messages.map((m, idx) => {
+            seqRef.current += 1;
+            const isLeadInUser = idx === 0 && m.role === "user" && m.content.startsWith("[BondSmith Chemistry Handoff Capsule");
+            const isLeadInAck = idx === 1 && m.role === "assistant" && m.content.startsWith("Context handoff received");
+            if (isLeadInUser) {
+              return {
+                id: seqRef.current,
+                role: "user",
+                content: m.content,
+                hiddenFromUi: true,
+              };
+            }
+            if (isLeadInAck) {
+              const badgeText =
+                opts.toProvider !== activeKind
+                  ? `Handoff: ${shortProviderLabel(activeKind)} → ${shortProviderLabel(opts.toProvider)}`
+                  : `Compacted ${capsule.compacted_turn_count} turn${capsule.compacted_turn_count === 1 ? "" : "s"}`;
+              return {
+                id: seqRef.current,
+                role: "assistant",
+                content: capsule.summary_markdown,
+                handoffBadge: badgeText,
+                meta: `${capsule.tokens_before} → ${capsule.tokens_after} est. tokens · ${capsule.pinned_facts.length} pinned lab fact${capsule.pinned_facts.length === 1 ? "" : "s"}`,
+              };
+            }
+            return {
+              id: seqRef.current,
+              role: m.role,
+              content: m.content,
+            };
+          });
+          setMessages(rebuilt);
+          onToast(
+            "ok",
+            opts.toProvider !== activeKind
+              ? `Handed off to ${shortProviderLabel(opts.toProvider)} (${opts.toModel || "default"}) with pinned chemistry context`
+              : `Compacted context (${capsule.tokens_before} → ${capsule.tokens_after} est. tokens)`,
+          );
+        } else if (isSwitch) {
+          onToast(
+            "ok",
+            `Switched to ${shortProviderLabel(opts.toProvider)} · ${opts.toModel || "default"}`,
+          );
+        } else {
+          onToast("info", "Nothing to compact yet");
+        }
+      } catch (err) {
+        onToast("error", `Handoff/compact failed: ${errorText(err)}`);
+      } finally {
+        setCompacting(false);
+        setSwitcherOpen(false);
+      }
+    },
+    [
+      activeDisplayModel,
+      activeKind,
+      activeSavedModel,
+      compacting,
+      messages,
+      onToast,
+      selectedKind,
+      setMessages,
+    ],
+  );
+
+  const contextStats = useMemo(() => {
+    const limit = estimateContextLimitForModel(activeKind, activeDisplayModel);
+    const chars = messages.reduce((acc, m) => acc + m.content.length, 0);
+    const estTokens = 950 + Math.ceil(chars / 3.8) + messages.length * 12;
+    const pct = Math.min(100, Math.max(0, Math.round((estTokens / Math.max(8192, limit)) * 100)));
+    return { estTokens, limit, pct, warn: pct >= 65 || messages.length >= 16 };
+  }, [activeDisplayModel, activeKind, messages]);
+
   const providerStatus = useCallback(
     (kind: AiProviderKind): { label: string; tone: string } => {
       const detected = providers?.providers.find((p) => p.kind === kind);
+      if (detected?.auth_status === "signed_in") {
+        return { label: detected.account_hint ? `Connected · ${detected.account_hint}` : "Connected", tone: "is-ready" };
+      }
+      if (detected?.auth_status === "signed_out") {
+        return { label: "Sign in", tone: "is-signin" };
+      }
+      if (detected?.auth_status === "not_installed") {
+        return { label: "Not installed", tone: "is-missing" };
+      }
+      if (detected?.auth_status === "local_running") {
+        return { label: "Local ready", tone: "is-ready" };
+      }
+      if (detected?.auth_status === "local_stopped") {
+        return { label: "Not running", tone: "is-missing" };
+      }
+      if (detected?.auth_status === "api_key_configured") {
+        return { label: "Key saved", tone: "is-ready" };
+      }
+      if (detected?.auth_status === "api_key_missing") {
+        return { label: "No key", tone: "is-missing" };
+      }
       if (hasApiKey(kind)) {
         if (redactedKey(kind, settings)) return { label: "Key saved", tone: "is-ready" };
         if (detected?.available && detected.mode === "local_server") {
@@ -1375,15 +1726,125 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
             })}
           </div>
 
+          {(() => {
+            const activeDetected = providers?.providers.find((p) => p.kind === activeKind);
+            const activeReady = providers ? isProviderReady(providers) : true;
+            const readyAlt = providers?.providers.find(
+              (p) => p.kind !== activeKind && isDetectedReady(p, settings),
+            );
+            if (!providers || activeReady) return null;
+            return (
+              <div className="ai-signin-card" role="status">
+                <div className="ai-signin-card-text">
+                  <strong>
+                    {activeDetected?.auth_status === "signed_out"
+                      ? `Sign in to ${shortProviderLabel(activeKind)} to start`
+                      : `${shortProviderLabel(activeKind)} isn't connected yet`}
+                  </strong>
+                  <span>
+                    {activeDetected?.auth_status === "signed_out"
+                      ? "Uses your existing subscription in 1 click (opens your browser, zero API keys)."
+                      : readyAlt
+                        ? `You're already signed in to ${shortProviderLabel(readyAlt.kind)}${readyAlt.account_hint ? ` (${readyAlt.account_hint})` : ""}.`
+                        : "Connect Claude, ChatGPT/Codex, Gemini, Ollama, or an API key."}
+                  </span>
+                </div>
+                <div className="ai-signin-card-actions">
+                  {activeDetected?.auth_status === "signed_out" && isCli(activeKind) && (
+                    <button
+                      type="button"
+                      className="chrome-pill-btn is-primary"
+                      disabled={signingInKind !== null}
+                      onClick={() => void handleCliSignIn(activeKind)}
+                    >
+                      {signingInKind === activeKind
+                        ? "Waiting for browser…"
+                        : `Sign in with ${shortProviderLabel(activeKind)}`}
+                    </button>
+                  )}
+                  {readyAlt && (
+                    <button
+                      type="button"
+                      className="chrome-pill-btn is-primary"
+                      disabled={compacting || saving}
+                      onClick={() =>
+                        void runCompactOrHandoff({
+                          toProvider: readyAlt.kind,
+                          toModel: savedModel(readyAlt.kind, settings) || getDefaultModelForProvider(readyAlt.kind),
+                          switchProvider: true,
+                        })
+                      }
+                    >
+                      Use {shortProviderLabel(readyAlt.kind)} (Connected)
+                    </button>
+                  )}
+                  <button type="button" className="chrome-pill-btn" onClick={() => setTab("providers")}>
+                    All Providers
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {signInBanner && (
+            <div className="ai-signin-card is-waiting" role="status">
+              <div className="ai-signin-card-text">
+                <strong>Waiting for {shortProviderLabel(signInBanner.kind)} sign-in…</strong>
+                <span>{signInBanner.message}</span>
+              </div>
+              <div className="ai-signin-card-actions">
+                {signInBanner.url && (
+                  <a
+                    className="chrome-pill-btn is-primary"
+                    href={signInBanner.url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Open Login URL
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className="chrome-pill-btn"
+                  onClick={() => void detect()}
+                >
+                  Check Now
+                </button>
+                <button
+                  type="button"
+                  className="chrome-pill-btn"
+                  onClick={() => {
+                    stopSignInPolling();
+                    setSigningInKind(null);
+                    setSignInBanner(null);
+                  }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="ai-messages" ref={listRef}>
             {messages.length === 0 && (
               <p className="ai-empty">
-                Ask about the active compound, paste a whiteboard photo (⌘V), draft a scheme, or check an NMR
-                spectrum. Masses, InChIKeys and peaks come from BondSmith's own tools.
+                Ask about the active compound, paste a whiteboard photo (⌘V), draft a scheme, check an NMR
+                spectrum, or type <code>/compact</code> to condense context. Masses, InChIKeys and peaks come from BondSmith's own tools.
               </p>
             )}
-            {messages.map((m) => (
-              <div key={m.id} className={`ai-msg ai-msg-${m.role}${m.streaming ? " is-streaming" : ""}`}>
+            {messages
+              .filter((m) => !m.hiddenFromUi)
+              .map((m) => {
+                const hasThinking = Boolean(m.thinking && m.thinking.trim().length > 0);
+                // Show thinking expanded automatically while actively reasoning; collapse cleanly
+                // once final answer text starts streaming (unless the user toggled it explicitly).
+                const defaultThinkOpen = Boolean(m.streaming && !m.content);
+                const isThinkOpen = thinkingExpanded[m.id] ?? defaultThinkOpen;
+                return (
+              <div key={m.id} className={`ai-msg ai-msg-${m.role}${m.streaming ? " is-streaming" : ""}${m.handoffBadge ? " is-handoff" : ""}`}>
+                {m.handoffBadge && (
+                  <div className="ai-handoff-pill">{m.handoffBadge}</div>
+                )}
                 {m.images && m.images.length > 0 && (
                   <div className="ai-msg-thumbs">
                     {m.images.map((img, i) => (
@@ -1398,6 +1859,32 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 )}
                 {m.role === "assistant" ? (
                   <div className="ai-msg-body" style={{ whiteSpace: "normal" }}>
+                    {hasThinking && (
+                      <div className={`ai-thought-box${isThinkOpen ? " is-open" : ""}${m.streaming && !m.content ? " is-live" : ""}`}>
+                        <button
+                          type="button"
+                          className="ai-thought-toggle"
+                          aria-expanded={isThinkOpen}
+                          onClick={() =>
+                            setThinkingExpanded((prev) => ({ ...prev, [m.id]: !isThinkOpen }))
+                          }
+                        >
+                          <span className="ai-thought-caret" aria-hidden="true">
+                            {isThinkOpen ? "▾" : "▸"}
+                          </span>
+                          <span>
+                            {m.streaming && !m.content
+                              ? `Thinking live… (${elapsedSec.toFixed(1)}s)`
+                              : m.thinkingSeconds !== undefined
+                                ? `Thought for ${m.thinkingSeconds.toFixed(1)}s`
+                                : "Thinking trace"}
+                          </span>
+                        </button>
+                        {isThinkOpen && (
+                          <pre className="ai-thought-stream">{m.thinking}</pre>
+                        )}
+                      </div>
+                    )}
                     {m.content ? (
                       <>
                         <MarkdownChem
@@ -1469,7 +1956,137 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 )}
                 {m.meta && <div className="ai-msg-meta">{m.meta}</div>}
               </div>
-            ))}
+                );
+              })}
+          </div>
+
+          {switcherOpen && (
+            <div className="ai-switcher-popover" role="region" aria-label="Switch AI provider or model">
+              <div className="ai-switcher-head">
+                <strong>Switch Model &amp; Hand Off Context</strong>
+                <button
+                  type="button"
+                  className="ai-link-btn"
+                  onClick={() => setSwitcherOpen(false)}
+                >
+                  Close
+                </button>
+              </div>
+              <div className="ai-switcher-providers">
+                {PROVIDER_CARDS.map((card) => {
+                  const det = providers?.providers.find((p) => p.kind === card.kind);
+                  const ready = isDetectedReady(det, settings);
+                  const picked = (switcherProvider ?? activeKind) === card.kind;
+                  return (
+                    <button
+                      key={card.kind}
+                      type="button"
+                      className={`ai-switcher-prov-btn ${picked ? "is-selected" : ""} ${ready ? "is-ready" : ""}`}
+                      onClick={() => setSwitcherProvider(card.kind)}
+                    >
+                      <span className={`ai-switcher-dot ${ready ? "is-ready" : det?.auth_status === "signed_out" ? "is-signin" : ""}`} />
+                      <span>{shortProviderLabel(card.kind)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {(() => {
+                const targetKind = switcherProvider ?? activeKind;
+                const det = providers?.providers.find((p) => p.kind === targetKind);
+                const targetReady = isDetectedReady(det, settings);
+                const opts = buildProviderModelOptions(
+                  targetKind,
+                  targetKind === activeKind ? liveModels : undefined,
+                  det?.models,
+                ).filter((o) => o.value !== CUSTOM_MODEL);
+                return (
+                  <div className="ai-switcher-models">
+                    {!targetReady && det?.auth_status === "signed_out" && isCli(targetKind) && (
+                      <button
+                        type="button"
+                        className="chrome-pill-btn is-primary"
+                        style={{ marginBottom: 6, width: "100%" }}
+                        disabled={signingInKind !== null}
+                        onClick={() => {
+                          setSwitcherOpen(false);
+                          void handleCliSignIn(targetKind);
+                        }}
+                      >
+                        Sign in with {shortProviderLabel(targetKind)} (1-Click Browser OAuth)
+                      </button>
+                    )}
+                    <div className="ai-switcher-model-grid">
+                      {opts.slice(0, 8).map((opt) => {
+                        const isCurrent =
+                          targetKind === activeKind &&
+                          (opt.value === activeSavedModel ||
+                            (!activeSavedModel && opt.value === getDefaultModelForProvider(targetKind)));
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={`ai-switcher-model-btn ${isCurrent ? "is-current" : ""}`}
+                            disabled={compacting || busy}
+                            onClick={() =>
+                              void runCompactOrHandoff({
+                                toProvider: targetKind,
+                                toModel: isCliDefaultValue(opt.value) ? "" : opt.value,
+                                switchProvider: true,
+                              })
+                            }
+                          >
+                            <span>{opt.label}</span>
+                            {targetKind !== activeKind && messages.length > 0 && (
+                              <span className="ai-switcher-handoff-tag">Hand off</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          <div className="ai-composer-bar">
+            <button
+              type="button"
+              className={`ai-model-pill ${switcherOpen ? "is-open" : ""}`}
+              disabled={busy || compacting}
+              onClick={() => {
+                setSwitcherProvider(activeKind);
+                setSwitcherOpen((v) => !v);
+              }}
+              title="Switch model or hand off conversation to another AI agent"
+            >
+              <span className="ai-switcher-dot is-ready" />
+              <span className="ai-model-pill-text">
+                {shortProviderLabel(activeKind)}
+                {activeDisplayModel ? ` · ${activeDisplayModel}` : ""}
+              </span>
+              <span aria-hidden="true">▾</span>
+            </button>
+            <span
+              className={`ai-ctx-pill ${contextStats.warn ? "is-warn" : ""}`}
+              title={`Estimated ${contextStats.estTokens.toLocaleString()} / ${contextStats.limit.toLocaleString()} context tokens`}
+            >
+              {contextStats.pct}% ctx
+            </span>
+            <button
+              type="button"
+              className="ai-compact-btn"
+              disabled={busy || compacting || messages.length < 2}
+              onClick={() =>
+                void runCompactOrHandoff({
+                  toProvider: activeKind,
+                  toModel: activeSavedModel || activeDisplayModel,
+                })
+              }
+              title="Compact chat into a pinned Chemistry Handoff Capsule (or type /compact)"
+            >
+              {compacting ? "Compacting…" : "Compact"}
+            </button>
           </div>
 
           {attachments.length > 0 && (
@@ -1661,6 +2278,36 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                     <span className={`ai-status ${st.tone}`}>{st.label}</span>
                   </button>
                   <div className="ai-provider-card-blurb">{detected?.detail || card.blurb}</div>
+                  {isCli(card.kind) && detected?.auth_status === "signed_out" && (
+                    <div className="ai-provider-quick-auth">
+                      <button
+                        type="button"
+                        className="chrome-pill-btn is-primary"
+                        disabled={signingInKind !== null}
+                        onClick={() => void handleCliSignIn(card.kind)}
+                      >
+                        {signingInKind === card.kind
+                          ? "Waiting for browser sign-in…"
+                          : `Sign in with ${shortProviderLabel(card.kind)}`}
+                      </button>
+                    </div>
+                  )}
+                  {isCli(card.kind) && detected?.auth_status === "not_installed" && detected.install_hint && (
+                    <div className="ai-provider-quick-auth">
+                      <code className="ai-code-inline">{detected.install_hint}</code>
+                      <button
+                        type="button"
+                        className="chrome-pill-btn"
+                        onClick={() =>
+                          void copyText(detected.install_hint!).then((ok) =>
+                            onToast(ok ? "ok" : "error", ok ? "Copied install command" : "Copy failed"),
+                          )
+                        }
+                      >
+                        Copy Install
+                      </button>
+                    </div>
+                  )}
                   {isSelected && (
                     <div className="ai-provider-form">
                       {card.kind === "claude_cli" && (

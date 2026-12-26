@@ -161,6 +161,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             ai::ai_list_models,
             ai::ai_test_connection,
             ai::ai_update_selection,
+            ai::ai_compact_handoff,
         ])
         .setup(|app, _api| {
             app.manage(BondSmithState::new(StudioPaths::resolve(app)?));

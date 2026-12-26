@@ -129,4 +129,5 @@
     "ai_list_models",
     "ai_test_connection",
     "ai_update_selection",
+    "ai_compact_handoff",
 ]

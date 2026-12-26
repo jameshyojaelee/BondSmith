@@ -514,6 +514,7 @@ test("every command the client sends exists in the engine or belongs to the nati
   // the v1.1 DFT-GIAO, Adductomics, 3D forward NMR, and 25-Gate CASE commands),
   // kept in sync with `DESKTOP_ONLY` in `crates/tauri-plugin-bondsmith/src/tests.rs`.
   const desktopOnly = new Set([
+    "ai_launch_cli_login",
     "ai_rank_regioisomers_case",
     "ai_verify_structure_25_gates",
     "check_autosave_recovery",

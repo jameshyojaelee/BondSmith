@@ -2276,6 +2276,16 @@ export interface AiSettingsSummary {
   readonly max_tool_rounds: number;
 }
 
+export type ProviderAuthStatus =
+  | "signed_in"
+  | "signed_out"
+  | "not_installed"
+  | "api_key_configured"
+  | "api_key_missing"
+  | "local_running"
+  | "local_stopped"
+  | "desktop_only";
+
 export interface DetectedProvider {
   readonly kind: AiProviderKind;
   readonly name: string;
@@ -2284,6 +2294,45 @@ export interface DetectedProvider {
   readonly mode: string;
   readonly detail: string;
   readonly models: readonly string[];
+  readonly auth_status?: ProviderAuthStatus;
+  readonly account_hint?: string | null;
+  readonly cli_login_supported?: boolean;
+  readonly install_hint?: string | null;
+}
+
+export interface AiHandoffRequest {
+  readonly from_provider: AiProviderKind;
+  readonly from_model: string;
+  readonly to_provider: AiProviderKind;
+  readonly to_model: string;
+  readonly messages: readonly AiChatMessage[];
+  readonly keep_recent_turns?: number | null;
+  readonly note?: string | null;
+}
+
+export interface AiHandoffCapsuleDto {
+  readonly summary_markdown: string;
+  readonly compacted_messages: readonly AiChatMessage[];
+  readonly compacted_turn_count: number;
+  readonly preserved_recent_count: number;
+  readonly tokens_before: number;
+  readonly tokens_after: number;
+  readonly pinned_facts: readonly string[];
+  readonly from_provider: AiProviderKind;
+  readonly from_model: string;
+  readonly to_provider: AiProviderKind;
+  readonly to_model: string;
+}
+
+export interface AiCliLoginLaunchDto {
+  readonly provider: AiProviderKind;
+  readonly launched: boolean;
+  readonly already_signed_in: boolean;
+  readonly auth_status: ProviderAuthStatus;
+  readonly account_hint?: string | null;
+  readonly verification_url?: string | null;
+  readonly command_hint: string;
+  readonly message: string;
 }
 
 export interface AiProvidersInfo {
@@ -2657,8 +2706,8 @@ export interface AiStreamMessage {
 
 export interface AiStreamEvent {
   readonly request_id: string;
-  readonly kind?: "delta" | "status" | "tool_start" | "tool_finish" | "done" | "error";
-  readonly type?: "delta" | "status" | "tool_start" | "tool_finish" | "done" | "error";
+  readonly kind?: "delta" | "thinking_delta" | "status" | "tool_start" | "tool_finish" | "done" | "error";
+  readonly type?: "delta" | "thinking_delta" | "status" | "tool_start" | "tool_finish" | "done" | "error";
   readonly text?: string;
   readonly phase?: string;
   readonly name?: string;
@@ -3112,6 +3161,50 @@ export async function aiUpdateSelection(selectionIds: readonly string[]): Promis
   } catch {
     // Non-fatal
   }
+}
+
+export async function aiCompactHandoff(req: AiHandoffRequest): Promise<AiHandoffCapsuleDto> {
+  if (hasNativeBondSmithPlugin()) {
+    return studioInvoke<AiHandoffCapsuleDto>("ai_compact_handoff", { req });
+  }
+  const keepRecent = Math.max(0, Math.min(12, req.keep_recent_turns ?? 4));
+  const split = Math.max(0, req.messages.length - keepRecent);
+  const older = req.messages.slice(0, split);
+  const recent = req.messages.slice(split);
+  const summaryLines = [
+    `**Chemistry Handoff Capsule** (\`${req.from_model || req.from_provider}\` → \`${req.to_model || req.to_provider}\`)`,
+    ...(req.note ? [`_Handoff note:_ ${req.note}`] : []),
+    ...older.slice(-8).map((m) => `- ${m.role === "user" ? "User" : "Assistant"}: ${m.content.slice(0, 180)}`),
+  ];
+  const summary_markdown = summaryLines.join("\n");
+  const compacted_messages: AiChatMessage[] = [
+    {
+      role: "user",
+      content: `[BondSmith Chemistry Handoff Capsule]\n\n${summary_markdown}`,
+    },
+    {
+      role: "assistant",
+      content: `Context handoff received (${req.to_model || req.to_provider}). Ready to continue.`,
+    },
+    ...recent,
+  ];
+  return {
+    summary_markdown,
+    compacted_messages,
+    compacted_turn_count: older.length,
+    preserved_recent_count: recent.length,
+    tokens_before: req.messages.reduce((a, m) => a + Math.ceil(m.content.length / 4), 0),
+    tokens_after: compacted_messages.reduce((a, m) => a + Math.ceil(m.content.length / 4), 0),
+    pinned_facts: [],
+    from_provider: req.from_provider,
+    from_model: req.from_model,
+    to_provider: req.to_provider,
+    to_model: req.to_model,
+  };
+}
+
+export async function aiLaunchCliLogin(provider: AiProviderKind): Promise<AiCliLoginLaunchDto> {
+  return desktopOnlyInvoke<AiCliLoginLaunchDto>("ai_launch_cli_login", { provider });
 }
 
 // =============================================================================

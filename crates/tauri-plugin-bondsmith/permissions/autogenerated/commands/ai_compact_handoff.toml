@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-ai-compact-handoff"
+description = "Enables the ai_compact_handoff command without any pre-configured scope."
+commands.allow = ["ai_compact_handoff"]
+
+[[permission]]
+identifier = "deny-ai-compact-handoff"
+description = "Denies the ai_compact_handoff command without any pre-configured scope."
+commands.deny = ["ai_compact_handoff"]

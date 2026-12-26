@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bondsmith_ai::{
     AiClient, AiSettings, AiSettingsSummary, ChatMessage, ChatResponse, ChatRole,
-    ChemRenderExporter, DetectedProvider, ImageAttachment, LiveNmrSnapshot, ModelInfo,
-    MultimodalChatMessage, ProviderKind, SecretString, StreamEvent, ToolContext,
-    detect_available_providers, format_atom_topology_table, format_structure_warnings_summary,
-    list_models, load_settings, save_settings, test_connection,
+    ChemRenderExporter, DetectedProvider, HandoffCapsule, HandoffRequest, ImageAttachment,
+    LiveNmrSnapshot, ModelInfo, MultimodalChatMessage, ProviderKind, SecretString, StreamEvent,
+    ToolContext, build_chemistry_handoff_capsule, detect_available_providers,
+    format_atom_topology_table, format_structure_warnings_summary, list_models, load_settings,
+    save_settings, test_connection,
 };
 use chem_model::{SceneGraph, StructureWarning};
 use serde::{Deserialize, Serialize};
@@ -613,6 +614,9 @@ pub async fn ai_chat_stream<R: Runtime>(
                         StreamEvent::Delta { text } => {
                             json!({ "request_id": id, "kind": "delta", "text": text })
                         }
+                        StreamEvent::ThinkingDelta { text } => {
+                            json!({ "request_id": id, "kind": "thinking_delta", "text": text })
+                        }
                         StreamEvent::ToolStart { name } => {
                             json!({ "request_id": id, "kind": "tool_start", "name": name })
                         }
@@ -665,6 +669,23 @@ pub fn ai_chat_cancel(
         flag.store(true, Ordering::SeqCst);
     }
     Ok(flag.is_some())
+}
+
+/// Builds a deterministic, grounded Chemistry Handoff Capsule for `/compact` or
+/// mid-conversation model/provider switching.
+#[tauri::command]
+pub async fn ai_compact_handoff<R: Runtime>(
+    req: HandoffRequest,
+    app: AppHandle<R>,
+) -> Result<HandoffCapsule, String> {
+    blocking(move || {
+        let state = app.state::<BondSmithState>();
+        let ctx = snapshot_active(&state)
+            .ok()
+            .map(|snap| tool_context(&snap, &state.paths));
+        Ok(build_chemistry_handoff_capsule(&req, ctx.as_ref()))
+    })
+    .await
 }
 
 #[cfg(test)]

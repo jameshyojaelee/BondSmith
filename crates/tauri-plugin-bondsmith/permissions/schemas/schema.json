@@ -331,6 +331,18 @@
           "markdownDescription": "Denies the ai_chat_stream command without any pre-configured scope."
         },
         {
+          "description": "Enables the ai_compact_handoff command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ai-compact-handoff",
+          "markdownDescription": "Enables the ai_compact_handoff command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ai_compact_handoff command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ai-compact-handoff",
+          "markdownDescription": "Denies the ai_compact_handoff command without any pre-configured scope."
+        },
+        {
           "description": "Enables the ai_detect_providers command without any pre-configured scope.",
           "type": "string",
           "const": "allow-ai-detect-providers",
@@ -1075,6 +1087,102 @@
           "markdownDescription": "Denies the list_dev_bmrb_fixtures command without any pre-configured scope."
         },
         {
+          "description": "Enables the lookup_blur_reaction_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-lookup-blur-reaction-preview",
+          "markdownDescription": "Enables the lookup_blur_reaction_preview command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the lookup_blur_reaction_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-lookup-blur-reaction-preview",
+          "markdownDescription": "Denies the lookup_blur_reaction_preview command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the lookup_compound_novelty command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-lookup-compound-novelty",
+          "markdownDescription": "Enables the lookup_compound_novelty command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the lookup_compound_novelty command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-lookup-compound-novelty",
+          "markdownDescription": "Denies the lookup_compound_novelty command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the lookup_export_verified_ord command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-lookup-export-verified-ord",
+          "markdownDescription": "Enables the lookup_export_verified_ord command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the lookup_export_verified_ord command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-lookup-export-verified-ord",
+          "markdownDescription": "Denies the lookup_export_verified_ord command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the lookup_get_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-lookup-get-status",
+          "markdownDescription": "Enables the lookup_get_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the lookup_get_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-lookup-get-status",
+          "markdownDescription": "Denies the lookup_get_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the lookup_reaction_precedents command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-lookup-reaction-precedents",
+          "markdownDescription": "Enables the lookup_reaction_precedents command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the lookup_reaction_precedents command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-lookup-reaction-precedents",
+          "markdownDescription": "Denies the lookup_reaction_precedents command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the lookup_reference_nmr command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-lookup-reference-nmr",
+          "markdownDescription": "Enables the lookup_reference_nmr command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the lookup_reference_nmr command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-lookup-reference-nmr",
+          "markdownDescription": "Denies the lookup_reference_nmr command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ms_analyze_chiral_certified command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ms-analyze-chiral-certified",
+          "markdownDescription": "Enables the ms_analyze_chiral_certified command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ms_analyze_chiral_certified command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ms-analyze-chiral-certified",
+          "markdownDescription": "Denies the ms_analyze_chiral_certified command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ms_analyze_pda_homogeneity command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ms-analyze-pda-homogeneity",
+          "markdownDescription": "Enables the ms_analyze_pda_homogeneity command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ms_analyze_pda_homogeneity command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ms-analyze-pda-homogeneity",
+          "markdownDescription": "Denies the ms_analyze_pda_homogeneity command without any pre-configured scope."
+        },
+        {
           "description": "Enables the ms_extract_eic command without any pre-configured scope.",
           "type": "string",
           "const": "allow-ms-extract-eic",
@@ -1579,10 +1687,10 @@
           "markdownDescription": "Denies the study_state command without any pre-configured scope."
         },
         {
-          "description": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-get-runtime-capabilities`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-draw-flip-chair`\n- `allow-draw-auto-abbreviate`\n- `allow-draw-diff-reaction-step`\n- `allow-scheme-align`\n- `allow-scheme-group`\n- `allow-scheme-ungroup`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-study-run-pre-submission-audit`\n- `allow-study-renumber-compounds-atomic`\n- `allow-study-set-characterization`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-spectra-set-view-state`\n- `allow-nmr-exec-cli`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-nmr-detect-impurities`\n- `allow-nmr-deconvolve-region`\n- `allow-nmr-load-2d-spectrum`\n- `allow-nmr-process-2d-spectrum`\n- `allow-nmr-render-2d-frame-nmr2`\n- `allow-nmr-pick-2d-peaks`\n- `allow-nmr-auto-assign-2d`\n- `allow-nmr-export-2d-figure`\n- `allow-nmr-compute-qnmr`\n- `allow-nmr-fit-pseudo2d`\n- `allow-ms-load-mzml`\n- `allow-ms-extract-eic`\n- `allow-ms-match-hrms-envelope`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-chem-measure-3d-geometry`\n- `allow-chem-check-mechanism-step`\n- `allow-chem-render-tlc-svg`\n- `allow-chem-export-chemfig`\n- `allow-chem-export-nmredata`\n- `allow-chem-export-si-docx`\n- `allow-chem-compile-si-pdf`\n- `allow-chem-patch-docx-in-place`\n- `allow-chem-export-overleaf-compounds-sty`\n- `allow-chem-build-helm-biopolymer`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`",
+          "description": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-get-runtime-capabilities`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-draw-flip-chair`\n- `allow-draw-auto-abbreviate`\n- `allow-draw-diff-reaction-step`\n- `allow-scheme-align`\n- `allow-scheme-group`\n- `allow-scheme-ungroup`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-study-run-pre-submission-audit`\n- `allow-study-renumber-compounds-atomic`\n- `allow-study-set-characterization`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-spectra-set-view-state`\n- `allow-nmr-exec-cli`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-nmr-detect-impurities`\n- `allow-nmr-deconvolve-region`\n- `allow-nmr-load-2d-spectrum`\n- `allow-nmr-process-2d-spectrum`\n- `allow-nmr-render-2d-frame-nmr2`\n- `allow-nmr-pick-2d-peaks`\n- `allow-nmr-auto-assign-2d`\n- `allow-nmr-export-2d-figure`\n- `allow-nmr-compute-qnmr`\n- `allow-nmr-fit-pseudo2d`\n- `allow-ms-load-mzml`\n- `allow-ms-extract-eic`\n- `allow-ms-match-hrms-envelope`\n- `allow-ms-analyze-chiral-certified`\n- `allow-ms-analyze-pda-homogeneity`\n- `allow-lookup-get-status`\n- `allow-lookup-blur-reaction-preview`\n- `allow-lookup-reaction-precedents`\n- `allow-lookup-compound-novelty`\n- `allow-lookup-reference-nmr`\n- `allow-lookup-export-verified-ord`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-chem-measure-3d-geometry`\n- `allow-chem-check-mechanism-step`\n- `allow-chem-render-tlc-svg`\n- `allow-chem-export-chemfig`\n- `allow-chem-export-nmredata`\n- `allow-chem-export-si-docx`\n- `allow-chem-compile-si-pdf`\n- `allow-chem-patch-docx-in-place`\n- `allow-chem-export-overleaf-compounds-sty`\n- `allow-chem-build-helm-biopolymer`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`\n- `allow-ai-compact-handoff`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-get-runtime-capabilities`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-draw-flip-chair`\n- `allow-draw-auto-abbreviate`\n- `allow-draw-diff-reaction-step`\n- `allow-scheme-align`\n- `allow-scheme-group`\n- `allow-scheme-ungroup`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-study-run-pre-submission-audit`\n- `allow-study-renumber-compounds-atomic`\n- `allow-study-set-characterization`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-spectra-set-view-state`\n- `allow-nmr-exec-cli`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-nmr-detect-impurities`\n- `allow-nmr-deconvolve-region`\n- `allow-nmr-load-2d-spectrum`\n- `allow-nmr-process-2d-spectrum`\n- `allow-nmr-render-2d-frame-nmr2`\n- `allow-nmr-pick-2d-peaks`\n- `allow-nmr-auto-assign-2d`\n- `allow-nmr-export-2d-figure`\n- `allow-nmr-compute-qnmr`\n- `allow-nmr-fit-pseudo2d`\n- `allow-ms-load-mzml`\n- `allow-ms-extract-eic`\n- `allow-ms-match-hrms-envelope`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-chem-measure-3d-geometry`\n- `allow-chem-check-mechanism-step`\n- `allow-chem-render-tlc-svg`\n- `allow-chem-export-chemfig`\n- `allow-chem-export-nmredata`\n- `allow-chem-export-si-docx`\n- `allow-chem-compile-si-pdf`\n- `allow-chem-patch-docx-in-place`\n- `allow-chem-export-overleaf-compounds-sty`\n- `allow-chem-build-helm-biopolymer`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`"
+          "markdownDescription": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-get-runtime-capabilities`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-draw-flip-chair`\n- `allow-draw-auto-abbreviate`\n- `allow-draw-diff-reaction-step`\n- `allow-scheme-align`\n- `allow-scheme-group`\n- `allow-scheme-ungroup`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-study-run-pre-submission-audit`\n- `allow-study-renumber-compounds-atomic`\n- `allow-study-set-characterization`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-spectra-set-view-state`\n- `allow-nmr-exec-cli`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-nmr-detect-impurities`\n- `allow-nmr-deconvolve-region`\n- `allow-nmr-load-2d-spectrum`\n- `allow-nmr-process-2d-spectrum`\n- `allow-nmr-render-2d-frame-nmr2`\n- `allow-nmr-pick-2d-peaks`\n- `allow-nmr-auto-assign-2d`\n- `allow-nmr-export-2d-figure`\n- `allow-nmr-compute-qnmr`\n- `allow-nmr-fit-pseudo2d`\n- `allow-ms-load-mzml`\n- `allow-ms-extract-eic`\n- `allow-ms-match-hrms-envelope`\n- `allow-ms-analyze-chiral-certified`\n- `allow-ms-analyze-pda-homogeneity`\n- `allow-lookup-get-status`\n- `allow-lookup-blur-reaction-preview`\n- `allow-lookup-reaction-precedents`\n- `allow-lookup-compound-novelty`\n- `allow-lookup-reference-nmr`\n- `allow-lookup-export-verified-ord`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-chem-measure-3d-geometry`\n- `allow-chem-check-mechanism-step`\n- `allow-chem-render-tlc-svg`\n- `allow-chem-export-chemfig`\n- `allow-chem-export-nmredata`\n- `allow-chem-export-si-docx`\n- `allow-chem-compile-si-pdf`\n- `allow-chem-patch-docx-in-place`\n- `allow-chem-export-overleaf-compounds-sty`\n- `allow-chem-build-helm-biopolymer`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`\n- `allow-ai-compact-handoff`"
         }
       ]
     }

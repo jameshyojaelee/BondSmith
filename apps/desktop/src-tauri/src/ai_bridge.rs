@@ -20,12 +20,14 @@ use std::time::{Duration, Instant};
 
 use bondsmith_ai::{
     AiClient, AiSettings, AiSettingsSummary, ChatMessage, ChatRole, ChemRenderExporter,
-    DetectedProvider, ImageAttachment, LiveBridgeInfo, LiveNmrSnapshot, McpClientKind,
-    McpClientSnippet, ModelInfo, MultimodalChatMessage, ProviderKind, SecretString, StreamEvent,
-    ToolContext, default_live_bridge_path, default_settings_path, detect_available_providers,
-    format_atom_topology_table, generate_all_client_snippets, is_cli_default_model_sentinel,
-    list_models, load_settings, merge_mcp_server_into_json_file_returning_backup, save_settings,
-    test_connection, validate_model_name as validate_ai_model_name,
+    CliLoginLaunchResult, DetectedProvider, HandoffCapsule, HandoffRequest, ImageAttachment,
+    LiveBridgeInfo, LiveNmrSnapshot, McpClientKind, McpClientSnippet, ModelInfo,
+    MultimodalChatMessage, ProviderKind, SecretString, StreamEvent, ToolContext,
+    build_chemistry_handoff_capsule, default_live_bridge_path, default_settings_path,
+    detect_available_providers, format_atom_topology_table, generate_all_client_snippets,
+    is_cli_default_model_sentinel, launch_cli_login, list_models, load_settings,
+    merge_mcp_server_into_json_file_returning_backup, save_settings, test_connection,
+    validate_model_name as validate_ai_model_name,
 };
 use chem_model::SceneGraph;
 use serde::{Deserialize, Serialize};
@@ -656,6 +658,12 @@ pub async fn ai_chat_stream(
                         json!({ "request_id": id_emit, "kind": "delta", "text": text }),
                     );
                 }
+                StreamEvent::ThinkingDelta { text } => {
+                    let _ = app_emit.emit(
+                        AI_STREAM_EVENT,
+                        json!({ "request_id": id_emit, "kind": "thinking_delta", "text": text }),
+                    );
+                }
                 StreamEvent::Status { phase } => {
                     let _ = app_emit.emit(
                         AI_STREAM_EVENT,
@@ -795,6 +803,34 @@ pub fn ai_update_selection(
         .map_err(|_| "live_selection_ids lock poisoned".to_owned())?;
     *guard = selection_ids;
     Ok(())
+}
+
+/// Builds a deterministic, grounded Chemistry Handoff Capsule for `/compact` or
+/// mid-conversation model/provider switching, pinning engine-verified live canvas/NMR facts.
+#[tauri::command]
+pub async fn ai_compact_handoff(
+    req: HandoffRequest,
+    app: AppHandle,
+) -> Result<HandoffCapsule, String> {
+    let snap = snapshot_active(&app).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = snap.as_ref().map(build_grounded_tool_context);
+        build_chemistry_handoff_capsule(&req, ctx.as_ref())
+    })
+    .await
+    .map_err(|e| format!("handoff compaction task failed: {e}"))
+}
+
+/// Launches the official local subscription CLI's browser sign-in flow (`claude auth login`,
+/// `codex login`, or `gemini`) so users can connect their existing subscription in 1 click.
+#[tauri::command]
+pub async fn ai_launch_cli_login(provider: ProviderKind) -> Result<CliLoginLaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (settings, _) = load_settings_or_default();
+        launch_cli_login(provider, &settings).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("cli login launcher task failed: {e}"))?
 }
 
 // =============================================================================

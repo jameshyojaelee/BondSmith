@@ -215,6 +215,29 @@ impl ImageAttachment {
     }
 }
 
+/// Authentication / readiness state for a detected provider or subscription CLI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAuthStatus {
+    /// Subscription CLI is installed and actively authenticated (zero-click ready).
+    SignedIn,
+    /// Subscription CLI is installed on PATH, but the user has not signed in yet.
+    SignedOut,
+    /// Subscription CLI binary was not found on PATH.
+    #[default]
+    NotInstalled,
+    /// Direct HTTPS API provider has an API key saved or in the environment.
+    ApiKeyConfigured,
+    /// Direct HTTPS API provider has no API key configured yet.
+    ApiKeyMissing,
+    /// Local inference server (Ollama / LM Studio) is reachable and serving models.
+    LocalRunning,
+    /// Local inference server is not reachable or has 0 pulled models.
+    LocalStopped,
+    /// Subscription CLIs are unavailable on iOS mobile hosts.
+    DesktopOnly,
+}
+
 /// Discovery record for one BYO AI provider or local subscription CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DetectedProvider {
@@ -226,6 +249,29 @@ pub struct DetectedProvider {
     pub detail: String,
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default)]
+    pub auth_status: ProviderAuthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
+    #[serde(default)]
+    pub cli_login_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+}
+
+/// Outcome of launching an official subscription CLI's browser sign-in flow.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliLoginLaunchResult {
+    pub provider: ProviderKind,
+    pub launched: bool,
+    pub already_signed_in: bool,
+    pub auth_status: ProviderAuthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_url: Option<String>,
+    pub command_hint: String,
+    pub message: String,
 }
 
 /// Chat message role.
@@ -307,6 +353,7 @@ impl From<&ChatMessage> for MultimodalChatMessage {
 #[allow(clippy::large_enum_variant)]
 pub enum StreamEvent {
     Delta { text: String },
+    ThinkingDelta { text: String },
     Status { phase: String },
     ToolStart { name: String },
     ToolFinish { name: String, summary: String },
@@ -354,7 +401,8 @@ pub struct ChatResponse {
     pub mutated_scene: Option<SceneGraph>,
 }
 
-/// Probes installed subscription CLIs (`claude`, `codex`, `gemini`), running local inference
+/// Probes installed subscription CLIs (`claude`, `codex`, `gemini`) including real local
+/// auth state (`SignedIn` vs `SignedOut` vs `NotInstalled`), running local inference
 /// servers (`Ollama` on `11434`, `LM Studio` on `1234` with strict 400ms timeout), and configured
 /// environment API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`).
 #[must_use]
@@ -363,61 +411,126 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
     let cfg = settings.unwrap_or(&default_settings);
     let mut out = Vec::with_capacity(7);
 
-    // 1. Subscription CLIs (desktop-only)
-    for (kind, bin_default, override_path, desc) in [
-        (
-            ProviderKind::ClaudeCli,
-            "claude",
-            cfg.claude_cli_path.as_deref(),
-            "Claude Pro/Max/Teams subscription",
-        ),
-        (
-            ProviderKind::CodexCli,
-            "codex",
-            cfg.codex_cli_path.as_deref(),
-            "ChatGPT Plus/Pro/Teams subscription",
-        ),
-        (
-            ProviderKind::GeminiCli,
-            "gemini",
-            cfg.gemini_cli_path.as_deref(),
-            "Google AI Pro/Ultra subscription",
-        ),
-    ] {
-        #[cfg(not(target_os = "ios"))]
-        let (available, detail) = {
-            let found = find_executable(override_path.unwrap_or(bin_default));
+    // 1. Subscription CLIs (desktop-only) — probed concurrently so total wall-clock stays < 1.5s.
+    #[cfg(not(target_os = "ios"))]
+    let cli_results: Vec<DetectedProvider> = {
+        let path_env = augmented_path_env();
+        let specs = [
             (
-                found.is_some(),
-                match found {
-                    Some(p) => format!("{desc} ({})", p.display()),
-                    None => format!("`{bin_default}` not found on PATH"),
-                },
-            )
-        };
-        #[cfg(target_os = "ios")]
-        let (available, detail) = {
-            let _ = (bin_default, override_path, desc);
+                ProviderKind::ClaudeCli,
+                "claude",
+                cfg.claude_cli_path.as_deref(),
+                "Claude Pro/Max/Teams subscription",
+                "curl -fsSL https://claude.ai/install.sh | bash",
+            ),
             (
-                false,
-                "Subscription CLI providers are desktop-only (unavailable on iOS); use a direct API key or LAN Ollama provider".to_owned(),
-            )
-        };
-        out.push(DetectedProvider {
-            kind,
-            name: kind.display_name().to_owned(),
-            available,
-            mode: "subscription_cli".to_owned(),
-            detail,
-            models: Vec::new(),
-        });
-    }
+                ProviderKind::CodexCli,
+                "codex",
+                cfg.codex_cli_path.as_deref(),
+                "ChatGPT Plus/Pro/Teams subscription",
+                "npm install -g @openai/codex",
+            ),
+            (
+                ProviderKind::GeminiCli,
+                "gemini",
+                cfg.gemini_cli_path.as_deref(),
+                "Google AI Pro/Ultra subscription",
+                "npm install -g @google/gemini-cli",
+            ),
+        ];
+
+        thread::scope(|scope| {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|&(kind, bin_default, override_path, desc, install_cmd)| {
+                    let path_env_ref = &path_env;
+                    scope.spawn(move || {
+                        let found = find_executable(override_path.unwrap_or(bin_default));
+                        match found {
+                            Some(bin_path) => {
+                                let (auth_status, account_hint) =
+                                    probe_cli_auth_status(kind, &bin_path, path_env_ref);
+                                let detail = match (&auth_status, &account_hint) {
+                                    (ProviderAuthStatus::SignedIn, Some(hint)) => {
+                                        format!("Connected via {hint} ({})", bin_path.display())
+                                    }
+                                    (ProviderAuthStatus::SignedIn, None) => {
+                                        format!("Connected · {desc} ({})", bin_path.display())
+                                    }
+                                    (ProviderAuthStatus::SignedOut, _) => {
+                                        format!(
+                                            "Installed ({}) — click Sign in to link your {desc}",
+                                            bin_path.display()
+                                        )
+                                    }
+                                    _ => format!("{desc} ({})", bin_path.display()),
+                                };
+                                DetectedProvider {
+                                    kind,
+                                    name: kind.display_name().to_owned(),
+                                    available: true,
+                                    mode: "subscription_cli".to_owned(),
+                                    detail,
+                                    models: Vec::new(),
+                                    auth_status,
+                                    account_hint,
+                                    cli_login_supported: true,
+                                    install_hint: Some(install_cmd.to_owned()),
+                                }
+                            }
+                            None => DetectedProvider {
+                                kind,
+                                name: kind.display_name().to_owned(),
+                                available: false,
+                                mode: "subscription_cli".to_owned(),
+                                detail: format!("`{bin_default}` not found on PATH"),
+                                models: Vec::new(),
+                                auth_status: ProviderAuthStatus::NotInstalled,
+                                account_hint: None,
+                                cli_login_supported: true,
+                                install_hint: Some(install_cmd.to_owned()),
+                            },
+                        }
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        })
+    };
+
+    #[cfg(target_os = "ios")]
+    let cli_results: Vec<DetectedProvider> = [
+        ProviderKind::ClaudeCli,
+        ProviderKind::CodexCli,
+        ProviderKind::GeminiCli,
+    ]
+    .into_iter()
+    .map(|kind| DetectedProvider {
+        kind,
+        name: kind.display_name().to_owned(),
+        available: false,
+        mode: "subscription_cli".to_owned(),
+        detail: "Subscription CLI providers are desktop-only (unavailable on iOS); use a direct API key or LAN Ollama provider".to_owned(),
+        models: Vec::new(),
+        auth_status: ProviderAuthStatus::DesktopOnly,
+        account_hint: None,
+        cli_login_supported: false,
+        install_hint: None,
+    })
+    .collect();
+
+    out.extend(cli_results);
 
     // 2. Local offline servers (strict 400 ms probe timeout)
     match resolve_ollama_base_url(cfg) {
         Ok(ollama_url) => {
             let ollama_models = probe_ollama_models(&ollama_url, Duration::from_millis(400));
             let ollama_avail = ollama_models.as_ref().is_some_and(|m| !m.is_empty());
+            let model_count = ollama_models.as_ref().map_or(0, Vec::len);
             out.push(DetectedProvider {
                 kind: ProviderKind::OllamaLocal,
                 name: ProviderKind::OllamaLocal.display_name().to_owned(),
@@ -431,6 +544,18 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
                     None => format!("Ollama not reachable at {ollama_url}"),
                 },
                 models: ollama_models.unwrap_or_default(),
+                auth_status: if ollama_avail {
+                    ProviderAuthStatus::LocalRunning
+                } else {
+                    ProviderAuthStatus::LocalStopped
+                },
+                account_hint: if ollama_avail {
+                    Some(format!("Local · {model_count} model(s)"))
+                } else {
+                    None
+                },
+                cli_login_supported: false,
+                install_hint: Some("https://ollama.com/download".to_owned()),
             });
         }
         Err(err) => {
@@ -441,6 +566,10 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
                 mode: "local_server".to_owned(),
                 detail: err.to_string(),
                 models: Vec::new(),
+                auth_status: ProviderAuthStatus::LocalStopped,
+                account_hint: None,
+                cli_login_supported: false,
+                install_hint: Some("https://ollama.com/download".to_owned()),
             });
         }
     }
@@ -460,6 +589,18 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
             "Set Anthropic API key in settings or ANTHROPIC_API_KEY".to_owned()
         },
         models: vec![cfg.anthropic_model.clone()],
+        auth_status: if has_anthropic {
+            ProviderAuthStatus::ApiKeyConfigured
+        } else {
+            ProviderAuthStatus::ApiKeyMissing
+        },
+        account_hint: if has_anthropic {
+            Some("Anthropic API key".to_owned())
+        } else {
+            None
+        },
+        cli_login_supported: false,
+        install_hint: None,
     });
 
     let has_openai = cfg.resolve_openai_key().is_some();
@@ -491,7 +632,23 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
             "local_server".to_owned()
         },
         detail: openai_detail,
-        models: lm_studio_models.unwrap_or_else(|| vec![cfg.openai_model.clone()]),
+        models: lm_studio_models.clone().unwrap_or_else(|| vec![cfg.openai_model.clone()]),
+        auth_status: if has_openai {
+            ProviderAuthStatus::ApiKeyConfigured
+        } else if lm_studio_models.is_some() {
+            ProviderAuthStatus::LocalRunning
+        } else {
+            ProviderAuthStatus::ApiKeyMissing
+        },
+        account_hint: if has_openai {
+            Some("API key".to_owned())
+        } else if lm_studio_models.is_some() {
+            Some("LM Studio local".to_owned())
+        } else {
+            None
+        },
+        cli_login_supported: false,
+        install_hint: None,
     });
 
     let has_gemini = cfg.resolve_gemini_key().is_some();
@@ -506,9 +663,362 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
             "Set Gemini API key in settings or GEMINI_API_KEY".to_owned()
         },
         models: vec![cfg.gemini_model.clone()],
+        auth_status: if has_gemini {
+            ProviderAuthStatus::ApiKeyConfigured
+        } else {
+            ProviderAuthStatus::ApiKeyMissing
+        },
+        account_hint: if has_gemini {
+            Some("Gemini API key".to_owned())
+        } else {
+            None
+        },
+        cli_login_supported: false,
+        install_hint: None,
     });
 
     out
+}
+
+/// Strictly-allowlisted official browser login launcher for local subscription CLIs
+/// (`claude auth login --claudeai`, `codex login`, or `gemini` interactive sign-in).
+///
+/// Never reads or intercepts provider OAuth tokens; simply triggers the user's own
+/// installed official CLI so their system browser handles sign-in cleanly.
+pub fn launch_cli_login(
+    kind: ProviderKind,
+    settings: &AiSettings,
+) -> Result<CliLoginLaunchResult, AiError> {
+    if crate::tools::is_strict_offline(None) {
+        return Err(AiError::Config(
+            "Strict Offline / Air-Gapped mode is enabled (BONDSMITH_ZERO_EGRESS=1); browser OAuth login is disabled.".to_owned(),
+        ));
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = settings;
+        return Err(cli_desktop_only_error(kind.display_name()));
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let (bin_default, override_path, command_hint, install_hint) = match kind {
+            ProviderKind::ClaudeCli => (
+                "claude",
+                settings.claude_cli_path.as_deref(),
+                "claude auth login --claudeai",
+                "curl -fsSL https://claude.ai/install.sh | bash",
+            ),
+            ProviderKind::CodexCli => (
+                "codex",
+                settings.codex_cli_path.as_deref(),
+                "codex login",
+                "npm install -g @openai/codex",
+            ),
+            ProviderKind::GeminiCli => (
+                "gemini",
+                settings.gemini_cli_path.as_deref(),
+                "gemini",
+                "npm install -g @google/gemini-cli",
+            ),
+            _ => {
+                return Err(AiError::Config(format!(
+                    "{} does not use a subscription CLI login flow.",
+                    kind.display_name()
+                )));
+            }
+        };
+
+        let Some(bin_path) = find_executable(override_path.unwrap_or(bin_default)) else {
+            return Ok(CliLoginLaunchResult {
+                provider: kind,
+                launched: false,
+                already_signed_in: false,
+                auth_status: ProviderAuthStatus::NotInstalled,
+                account_hint: None,
+                verification_url: None,
+                command_hint: install_hint.to_owned(),
+                message: format!(
+                    "`{bin_default}` is not installed yet. Install it with `{install_hint}`, then click Sign in."
+                ),
+            });
+        };
+
+        let path_env = augmented_path_env();
+        let (status_now, hint_now) = probe_cli_auth_status(kind, &bin_path, &path_env);
+        if status_now == ProviderAuthStatus::SignedIn {
+            return Ok(CliLoginLaunchResult {
+                provider: kind,
+                launched: false,
+                already_signed_in: true,
+                auth_status: ProviderAuthStatus::SignedIn,
+                account_hint: hint_now.clone(),
+                verification_url: None,
+                command_hint: command_hint.to_owned(),
+                message: format!(
+                    "Already signed in to {}{}.",
+                    kind.display_name(),
+                    hint_now
+                        .as_deref()
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default()
+                ),
+            });
+        }
+
+        let work_dir = ensure_cli_working_dir()?;
+        match kind {
+            ProviderKind::ClaudeCli | ProviderKind::CodexCli => {
+                let mut cmd = Command::new(&bin_path);
+                cmd.current_dir(&work_dir)
+                    .env("PATH", &path_env)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                if kind == ProviderKind::ClaudeCli {
+                    cmd.args(["auth", "login", "--claudeai"]);
+                } else {
+                    cmd.arg("login");
+                }
+                let mut child = cmd.spawn().map_err(|e| AiError::Provider {
+                    provider: kind.display_name().to_owned(),
+                    message: format!("Failed to start `{command_hint}`: {e}"),
+                })?;
+
+                let verification_url = capture_login_url_briefly(&mut child);
+                // Reap the child cleanly on a detached watcher thread so it never becomes a zombie.
+                let _ = thread::Builder::new()
+                    .name("bondsmith-cli-login-reap".to_owned())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+
+                Ok(CliLoginLaunchResult {
+                    provider: kind,
+                    launched: true,
+                    already_signed_in: false,
+                    auth_status: ProviderAuthStatus::SignedOut,
+                    account_hint: None,
+                    verification_url: verification_url.clone(),
+                    command_hint: command_hint.to_owned(),
+                    message: if verification_url.is_some() {
+                        format!(
+                            "Browser sign-in started for {}. Complete login in your browser — BondSmith will detect it automatically.",
+                            kind.display_name()
+                        )
+                    } else {
+                        format!(
+                            "Opened official {} browser sign-in (`{command_hint}`). Complete login in your browser — BondSmith will turn green automatically.",
+                            kind.display_name()
+                        )
+                    },
+                })
+            }
+            ProviderKind::GeminiCli => {
+                // Gemini CLI's OAuth flow runs interactively in a TTY. On macOS open Terminal
+                // cleanly with zero untrusted interpolation (static `"gemini"` command only).
+                #[cfg(target_os = "macos")]
+                let launched = Command::new("osascript")
+                    .args([
+                        "-e",
+                        "tell application \"Terminal\" to do script \"gemini\"",
+                        "-e",
+                        "tell application \"Terminal\" to activate",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok();
+                #[cfg(not(target_os = "macos"))]
+                let launched = false;
+
+                Ok(CliLoginLaunchResult {
+                    provider: kind,
+                    launched,
+                    already_signed_in: false,
+                    auth_status: ProviderAuthStatus::SignedOut,
+                    account_hint: None,
+                    verification_url: None,
+                    command_hint: command_hint.to_owned(),
+                    message: if launched {
+                        "Opened Terminal running `gemini` to complete Google sign-in. BondSmith will detect your account automatically once finished.".to_owned()
+                    } else {
+                        "Run `gemini` once in your terminal to complete Google sign-in, then click Refresh.".to_owned()
+                    },
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn capture_login_url_briefly(child: &mut std::process::Child) -> Option<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = tx.clone();
+        let _ = thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(url) = extract_https_url(&line) {
+                    let _ = tx_out.send(url);
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let _ = thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(url) = extract_https_url(&line) {
+                    let _ = tx.send(url);
+                }
+            }
+        });
+    }
+    rx.recv_timeout(Duration::from_millis(1200)).ok()
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn extract_https_url(line: &str) -> Option<String> {
+    let start = line.find("https://")?;
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim_end_matches(['.', ',', ';']);
+    if candidate.len() > "https://a.b".len() {
+        Some(candidate.to_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn probe_cli_auth_status(
+    kind: ProviderKind,
+    bin_path: &Path,
+    path_env: &OsString,
+) -> (ProviderAuthStatus, Option<String>) {
+    match kind {
+        ProviderKind::ClaudeCli => {
+            let mut cmd = Command::new(bin_path);
+            cmd.env("PATH", path_env).args(["auth", "status"]);
+            match run_command_with_timeout(cmd, None, Duration::from_millis(1200), "claude_auth") {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    parse_claude_auth_status(out.status.success(), &stdout, &stderr)
+                }
+                Err(_) => (ProviderAuthStatus::SignedOut, None),
+            }
+        }
+        ProviderKind::CodexCli => {
+            let mut cmd = Command::new(bin_path);
+            cmd.env("PATH", path_env).args(["login", "status"]);
+            match run_command_with_timeout(cmd, None, Duration::from_millis(1200), "codex_auth") {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    parse_codex_login_status(out.status.success(), &stdout, &stderr)
+                }
+                Err(_) => (ProviderAuthStatus::SignedOut, None),
+            }
+        }
+        ProviderKind::GeminiCli => probe_gemini_cli_auth_local(),
+        _ => (ProviderAuthStatus::NotInstalled, None),
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn parse_claude_auth_status(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> (ProviderAuthStatus, Option<String>) {
+    if let Ok(v) = serde_json::from_str::<Value>(stdout.trim())
+        && let Some(logged_in) = v.get("loggedIn").and_then(Value::as_bool)
+    {
+        if logged_in {
+            let hint = v
+                .get("authMethod")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|| "Claude subscription".to_owned());
+            return (ProviderAuthStatus::SignedIn, Some(hint));
+        }
+        return (ProviderAuthStatus::SignedOut, None);
+    }
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    if success && combined.contains("logged in") && !combined.contains("not logged in") {
+        (
+            ProviderAuthStatus::SignedIn,
+            Some("Claude subscription".to_owned()),
+        )
+    } else {
+        (ProviderAuthStatus::SignedOut, None)
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn parse_codex_login_status(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> (ProviderAuthStatus, Option<String>) {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("not logged in") || lower.contains("logged out") {
+        return (ProviderAuthStatus::SignedOut, None);
+    }
+    if success && lower.contains("logged in") {
+        let hint = if lower.contains("chatgpt") {
+            "ChatGPT subscription"
+        } else if lower.contains("api key") {
+            "OpenAI API key"
+        } else {
+            "Codex account"
+        };
+        return (ProviderAuthStatus::SignedIn, Some(hint.to_owned()));
+    }
+    (ProviderAuthStatus::SignedOut, None)
+}
+
+#[cfg(not(target_os = "ios"))]
+fn probe_gemini_cli_auth_local() -> (ProviderAuthStatus, Option<String>) {
+    if non_empty_env("GEMINI_API_KEY").is_some() || non_empty_env("GOOGLE_API_KEY").is_some() {
+        return (
+            ProviderAuthStatus::SignedIn,
+            Some("Google API key".to_owned()),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let gemini_dir = home.join(".gemini");
+        let oauth_path = gemini_dir.join("oauth_creds.json");
+        if fs::metadata(&oauth_path).is_ok_and(|m| m.is_file() && m.len() > 2) {
+            return (
+                ProviderAuthStatus::SignedIn,
+                Some("Google account".to_owned()),
+            );
+        }
+        let accounts_path = gemini_dir.join("google_accounts.json");
+        if let Ok(raw) = fs::read_to_string(&accounts_path)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && v.get("active")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return (
+                ProviderAuthStatus::SignedIn,
+                Some("Google account".to_owned()),
+            );
+        }
+    }
+    (ProviderAuthStatus::SignedOut, None)
 }
 
 /// Returns `PATH` directories augmented with standard macOS/Linux/user CLI locations
@@ -2238,6 +2748,17 @@ impl AiClient {
                                         text: t.to_owned(),
                                     });
                                 }
+                            } else if kind == "thinking" {
+                                on_event(StreamEvent::Status {
+                                    phase: "Reasoning…".to_owned(),
+                                });
+                                if let Some(t) = cb.get("thinking").and_then(Value::as_str)
+                                    && !t.is_empty()
+                                {
+                                    on_event(StreamEvent::ThinkingDelta {
+                                        text: t.to_owned(),
+                                    });
+                                }
                             } else if kind == "tool_use" {
                                 acc.id = cb
                                     .get("id")
@@ -2271,6 +2792,15 @@ impl AiClient {
                                         entry.text.push_str(t);
                                         text_out.push_str(t);
                                         on_event(StreamEvent::Delta {
+                                            text: t.to_owned(),
+                                        });
+                                    }
+                                }
+                                Some("thinking_delta") => {
+                                    if let Some(t) = delta.get("thinking").and_then(Value::as_str)
+                                        && !t.is_empty()
+                                    {
+                                        on_event(StreamEvent::ThinkingDelta {
                                             text: t.to_owned(),
                                         });
                                     }
@@ -2516,6 +3046,17 @@ impl AiClient {
                     return Ok(());
                 };
 
+                if let Some(r) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                    && !r.is_empty()
+                {
+                    on_event(StreamEvent::ThinkingDelta {
+                        text: r.to_owned(),
+                    });
+                }
+
                 if let Some(t) = delta.get("content").and_then(Value::as_str)
                     && !t.is_empty()
                 {
@@ -2580,6 +3121,16 @@ impl AiClient {
                     .and_then(|c| c.first())
                     .and_then(|c| c.get("message"))
                 {
+                    if let Some(r) = msg
+                        .get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .and_then(Value::as_str)
+                        && !r.is_empty()
+                    {
+                        on_event(StreamEvent::ThinkingDelta {
+                            text: r.to_owned(),
+                        });
+                    }
                     if let Some(t) = msg.get("content").and_then(Value::as_str)
                         && !t.is_empty()
                     {
@@ -2765,13 +3316,20 @@ impl AiClient {
                     .cloned()
                     .unwrap_or_default();
                 for p in parts {
+                    let is_thought = p.get("thought").and_then(Value::as_bool) == Some(true);
                     if let Some(t) = p.get("text").and_then(Value::as_str)
                         && !t.is_empty()
                     {
-                        text_out.push_str(t);
-                        on_event(StreamEvent::Delta {
-                            text: t.to_owned(),
-                        });
+                        if is_thought {
+                            on_event(StreamEvent::ThinkingDelta {
+                                text: t.to_owned(),
+                            });
+                        } else {
+                            text_out.push_str(t);
+                            on_event(StreamEvent::Delta {
+                                text: t.to_owned(),
+                            });
+                        }
                     }
                     if let Some(fc) = p.get("functionCall") {
                         let name = fc
@@ -2934,6 +3492,13 @@ impl AiClient {
                         return Ok(());
                     };
                     if let Some(msg) = chunk.get("message") {
+                        if let Some(th) = msg.get("thinking").and_then(Value::as_str)
+                            && !th.is_empty()
+                        {
+                            on_event(StreamEvent::ThinkingDelta {
+                                text: th.to_owned(),
+                            });
+                        }
                         if let Some(t) = msg.get("content").and_then(Value::as_str)
                             && !t.is_empty()
                         {
@@ -3076,6 +3641,16 @@ impl AiClient {
                         return Ok(());
                     }
                     if let Ok(chunk) = serde_json::from_str::<Value>(trimmed) {
+                        if let Some(th) = chunk
+                            .get("message")
+                            .and_then(|m| m.get("thinking"))
+                            .and_then(Value::as_str)
+                            && !th.is_empty()
+                        {
+                            on_event(StreamEvent::ThinkingDelta {
+                                text: th.to_owned(),
+                            });
+                        }
                         if let Some(t) = chunk
                             .get("message")
                             .and_then(|m| m.get("content"))
@@ -3316,33 +3891,79 @@ impl AiClient {
                                 };
                                 match v.get("type").and_then(Value::as_str) {
                                     Some("stream_event") => {
-                                        if let Some(ev) = v.get("event")
-                                            && ev.get("type").and_then(Value::as_str)
-                                                == Some("content_block_delta")
-                                            && let Some(delta) = ev.get("delta")
-                                        {
-                                            match delta.get("type").and_then(Value::as_str) {
-                                                Some("text_delta") => {
-                                                    if let Some(t) =
-                                                        delta.get("text").and_then(Value::as_str)
-                                                        && !t.is_empty()
+                                        if let Some(ev) = v.get("event") {
+                                            match ev.get("type").and_then(Value::as_str) {
+                                                Some("content_block_start") => {
+                                                    if let Some(cb) = ev.get("content_block")
+                                                        && cb.get("type").and_then(Value::as_str)
+                                                            == Some("thinking")
                                                     {
-                                                        streamed_raw.push_str(t);
-                                                        for clean in filter.push(t) {
-                                                            if !clean.is_empty() {
-                                                                streamed_any_delta = true;
-                                                                emit(StreamEvent::Delta {
-                                                                    text: clean,
-                                                                });
-                                                            }
+                                                        if !announced_thinking {
+                                                            announced_thinking = true;
+                                                            emit(StreamEvent::Status {
+                                                                phase: "Reasoning…".to_owned(),
+                                                            });
+                                                        }
+                                                        if let Some(th) = cb
+                                                            .get("thinking")
+                                                            .and_then(Value::as_str)
+                                                            && !th.is_empty()
+                                                        {
+                                                            emit(StreamEvent::ThinkingDelta {
+                                                                text: th.to_owned(),
+                                                            });
                                                         }
                                                     }
                                                 }
-                                                Some("thinking_delta") if !announced_thinking => {
-                                                    announced_thinking = true;
-                                                    emit(StreamEvent::Status {
-                                                        phase: "Reasoning…".to_owned(),
-                                                    });
+                                                Some("content_block_delta") => {
+                                                    if let Some(delta) = ev.get("delta") {
+                                                        match delta
+                                                            .get("type")
+                                                            .and_then(Value::as_str)
+                                                        {
+                                                            Some("text_delta") => {
+                                                                if let Some(t) = delta
+                                                                    .get("text")
+                                                                    .and_then(Value::as_str)
+                                                                    && !t.is_empty()
+                                                                {
+                                                                    streamed_raw.push_str(t);
+                                                                    for clean in filter.push(t) {
+                                                                        if !clean.is_empty() {
+                                                                            streamed_any_delta =
+                                                                                true;
+                                                                            emit(
+                                                                                StreamEvent::Delta {
+                                                                                    text: clean,
+                                                                                },
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            Some("thinking_delta") => {
+                                                                if !announced_thinking {
+                                                                    announced_thinking = true;
+                                                                    emit(StreamEvent::Status {
+                                                                        phase: "Reasoning…"
+                                                                            .to_owned(),
+                                                                    });
+                                                                }
+                                                                if let Some(th) = delta
+                                                                    .get("thinking")
+                                                                    .and_then(Value::as_str)
+                                                                    && !th.is_empty()
+                                                                {
+                                                                    emit(
+                                                                        StreamEvent::ThinkingDelta {
+                                                                            text: th.to_owned(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
                                                 }
                                                 _ => {}
                                             }
@@ -3474,6 +4095,8 @@ impl AiClient {
                     }
                     cmd.arg("-");
                     let mut last_emitted = String::new();
+                    let mut last_reasoning_emitted = String::new();
+                    let mut announced_reasoning = false;
                     let output = run_command_streaming_with_cancel(
                         cmd,
                         Some(prompt.as_bytes()),
@@ -3481,6 +4104,33 @@ impl AiClient {
                         "codex_cli",
                         cancel,
                         |line| {
+                            if let Some(r) = extract_codex_jsonl_reasoning(line)
+                                && !r.is_empty()
+                            {
+                                if !announced_reasoning {
+                                    announced_reasoning = true;
+                                    emit(StreamEvent::Status {
+                                        phase: "Reasoning…".to_owned(),
+                                    });
+                                }
+                                if let Some(suffix) = r.strip_prefix(last_reasoning_emitted.as_str())
+                                {
+                                    if !suffix.is_empty() {
+                                        emit(StreamEvent::ThinkingDelta {
+                                            text: suffix.to_owned(),
+                                        });
+                                        last_reasoning_emitted = r;
+                                    }
+                                } else if !last_reasoning_emitted.starts_with(r.as_str()) {
+                                    if !last_reasoning_emitted.is_empty() {
+                                        emit(StreamEvent::ThinkingDelta {
+                                            text: "\n".to_owned(),
+                                        });
+                                    }
+                                    emit(StreamEvent::ThinkingDelta { text: r.clone() });
+                                    last_reasoning_emitted = r;
+                                }
+                            }
                             if let Some(t) = extract_codex_jsonl_text(line)
                                 && !t.is_empty()
                             {
@@ -3552,35 +4202,82 @@ impl AiClient {
                 cancel,
                 on_event,
                 |prompt, emit| {
-                    let mut cmd = Command::new(&bin);
-                    cmd.current_dir(&work_dir)
-                        .env("PATH", &path_env)
-                        .args(["--approval-mode", "plan"]);
-                    if let Some(ref model) = configured_model {
-                        cmd.arg("--model").arg(model);
+                    let run_gemini = |use_stream_json: bool,
+                                      emit: &mut dyn FnMut(StreamEvent)|
+                     -> Result<(Output, String, bool), AiError> {
+                        let mut cmd = Command::new(&bin);
+                        cmd.current_dir(&work_dir)
+                            .env("PATH", &path_env)
+                            .args(["--approval-mode", "plan"]);
+                        if use_stream_json {
+                            cmd.args(["--output-format", "stream-json"]);
+                        }
+                        if let Some(ref model) = configured_model {
+                            cmd.arg("--model").arg(model);
+                        }
+                        cmd.args(["-p", prompt]);
+                        let mut assembled = String::new();
+                        let mut saw_json = false;
+                        let mut announced_thinking = false;
+                        let output = run_command_streaming_with_cancel(
+                            cmd,
+                            None,
+                            CLI_SUBPROCESS_TIMEOUT,
+                            "gemini_cli",
+                            cancel,
+                            |line| match parse_gemini_stream_line(line) {
+                                GeminiStreamChunk::Thinking(th) => {
+                                    saw_json = true;
+                                    if !announced_thinking {
+                                        announced_thinking = true;
+                                        emit(StreamEvent::Status {
+                                            phase: "Reasoning…".to_owned(),
+                                        });
+                                    }
+                                    emit(StreamEvent::ThinkingDelta { text: th });
+                                }
+                                GeminiStreamChunk::Text(t) => {
+                                    saw_json = true;
+                                    assembled.push_str(&t);
+                                    emit(StreamEvent::Delta { text: t });
+                                }
+                                GeminiStreamChunk::Plain(p) => {
+                                    assembled.push_str(&p);
+                                    emit(StreamEvent::Delta { text: p });
+                                }
+                                GeminiStreamChunk::Ignore => {
+                                    saw_json = true;
+                                }
+                            },
+                        )?;
+                        Ok((output, assembled, saw_json))
+                    };
+
+                    let (mut output, mut assembled, mut saw_json) = run_gemini(true, emit)?;
+                    if !output.status.success() {
+                        let stderr_l =
+                            String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+                        if stderr_l.contains("output-format")
+                            || stderr_l.contains("unknown argument")
+                            || stderr_l.contains("unknown option")
+                        {
+                            let retry = run_gemini(false, emit)?;
+                            output = retry.0;
+                            assembled = retry.1;
+                            saw_json = retry.2;
+                        }
                     }
-                    cmd.args(["-p", prompt]);
-                    let output = run_command_streaming_with_cancel(
-                        cmd,
-                        None,
-                        CLI_SUBPROCESS_TIMEOUT,
-                        "gemini_cli",
-                        cancel,
-                        |line| {
-                            if !line.is_empty() {
-                                emit(StreamEvent::Delta {
-                                    text: line.to_owned(),
-                                });
-                            }
-                        },
-                    )?;
                     if !output.status.success() {
                         return Err(AiError::Provider {
                             provider: "gemini_cli".to_owned(),
                             message: format_cli_error(&output),
                         });
                     }
-                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                    if saw_json && !assembled.trim().is_empty() {
+                        Ok(assembled.trim().to_owned())
+                    } else {
+                        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                    }
                 },
             )
         }
@@ -5784,6 +6481,128 @@ fn flatten_messages_for_cli_with_ctx(
     parts.join("\n\n")
 }
 
+/// Extracts reasoning / thinking text from a single Codex `--json` JSONL event line.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn extract_codex_jsonl_reasoning(line: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(line.trim()).ok()?;
+    if let Some(item) = v.get("item") {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if item_type == "reasoning" {
+            return extract_text_from_value(item);
+        }
+    }
+    let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    if matches!(
+        top_type,
+        "reasoning"
+            | "reasoning_delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+    ) {
+        return v
+            .get("delta")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("text").and_then(Value::as_str))
+            .map(ToOwned::to_owned);
+    }
+    None
+}
+
+#[cfg(not(target_os = "ios"))]
+enum GeminiStreamChunk {
+    Thinking(String),
+    Text(String),
+    Plain(String),
+    Ignore,
+}
+
+/// Parses one line from `gemini --output-format stream-json`, with automatic plain-text fallback.
+#[cfg(not(target_os = "ios"))]
+fn parse_gemini_stream_line(line: &str) -> GeminiStreamChunk {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return GeminiStreamChunk::Ignore;
+    }
+    if !trimmed.starts_with('{') {
+        return GeminiStreamChunk::Plain(line.to_owned());
+    }
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        return GeminiStreamChunk::Plain(line.to_owned());
+    };
+    let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        "thought" | "thinking" | "reasoning" => {
+            let text = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("delta"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if text.is_empty() {
+                GeminiStreamChunk::Ignore
+            } else {
+                GeminiStreamChunk::Thinking(text.to_owned())
+            }
+        }
+        "message" => {
+            let role = v.get("role").and_then(Value::as_str).unwrap_or("assistant");
+            if role == "user" {
+                return GeminiStreamChunk::Ignore;
+            }
+            if v.get("thought").and_then(Value::as_bool) == Some(true) {
+                let text = v
+                    .get("content")
+                    .or_else(|| v.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    GeminiStreamChunk::Ignore
+                } else {
+                    GeminiStreamChunk::Thinking(text.to_owned())
+                }
+            } else {
+                let text = v
+                    .get("content")
+                    .or_else(|| v.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    GeminiStreamChunk::Ignore
+                } else {
+                    GeminiStreamChunk::Text(text.to_owned())
+                }
+            }
+        }
+        "delta" | "content" | "text" => {
+            let text = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("delta"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if text.is_empty() {
+                GeminiStreamChunk::Ignore
+            } else {
+                GeminiStreamChunk::Text(text.to_owned())
+            }
+        }
+        "init" | "result" | "stats" | "tool_use" | "tool_result" => GeminiStreamChunk::Ignore,
+        _ => {
+            if let Some(th) = v.get("thought").and_then(Value::as_str)
+                && !th.is_empty()
+            {
+                return GeminiStreamChunk::Thinking(th.to_owned());
+            }
+            if let Some(t) = v.get("text").and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                return GeminiStreamChunk::Text(t.to_owned());
+            }
+            GeminiStreamChunk::Ignore
+        }
+    }
+}
+
 /// Parses Codex `--json` JSONL output, preferring `agent_message` items over `reasoning` / `error`.
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn extract_codex_jsonl_text(stdout: &str) -> Option<String> {
@@ -5850,6 +6669,67 @@ fn extract_text_from_value(item: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn cli_auth_status_parsers_detect_signed_in_and_signed_out() {
+        let (st, hint) = parse_claude_auth_status(
+            true,
+            r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#,
+            "",
+        );
+        assert_eq!(st, ProviderAuthStatus::SignedIn);
+        assert_eq!(hint.as_deref(), Some("claude.ai"));
+
+        let (st2, hint2) =
+            parse_claude_auth_status(false, r#"{"loggedIn":false,"authMethod":"none"}"#, "");
+        assert_eq!(st2, ProviderAuthStatus::SignedOut);
+        assert!(hint2.is_none());
+
+        let (cst, chint) = parse_codex_login_status(true, "Logged in using ChatGPT\n", "");
+        assert_eq!(cst, ProviderAuthStatus::SignedIn);
+        assert_eq!(chint.as_deref(), Some("ChatGPT subscription"));
+
+        let (cst2, chint2) = parse_codex_login_status(false, "Not logged in", "");
+        assert_eq!(cst2, ProviderAuthStatus::SignedOut);
+        assert!(chint2.is_none());
+
+        assert_eq!(
+            extract_https_url("Open https://claude.ai/oauth/authorize?code=123 in your browser."),
+            Some("https://claude.ai/oauth/authorize?code=123".to_owned())
+        );
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn codex_and_gemini_stream_parsers_separate_thinking_from_answer() {
+        let codex_reason = r#"{"type":"item.completed","item":{"id":"rs_1","type":"reasoning","text":"Checking 1H NMR shifts for 3a."}}"#;
+        assert_eq!(
+            extract_codex_jsonl_reasoning(codex_reason).as_deref(),
+            Some("Checking 1H NMR shifts for 3a.")
+        );
+        assert!(extract_codex_jsonl_text(codex_reason).is_none());
+
+        let codex_msg = r#"{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"Compound 3a has MW 172.20."}}"#;
+        assert!(extract_codex_jsonl_reasoning(codex_msg).is_none());
+        assert_eq!(
+            extract_codex_jsonl_text(codex_msg).as_deref(),
+            Some("Compound 3a has MW 172.20.")
+        );
+
+        assert!(matches!(
+            parse_gemini_stream_line(r#"{"type":"thought","content":"Verifying valence on C4"}"#),
+            GeminiStreamChunk::Thinking(ref s) if s == "Verifying valence on C4"
+        ));
+        assert!(matches!(
+            parse_gemini_stream_line(r#"{"type":"message","role":"assistant","content":"All valences are valid."}"#),
+            GeminiStreamChunk::Text(ref s) if s == "All valences are valid."
+        ));
+        assert!(matches!(
+            parse_gemini_stream_line("plain text fallback line"),
+            GeminiStreamChunk::Plain(ref s) if s == "plain text fallback line"
+        ));
+    }
 
     #[cfg(unix)]
     #[test]

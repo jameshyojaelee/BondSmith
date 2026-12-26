@@ -147,6 +147,7 @@ exit 0
 
     let mut ctx = ToolContext::new();
     let mut deltas: Vec<String> = Vec::new();
+    let mut thinking_deltas: Vec<String> = Vec::new();
     let mut statuses: Vec<String> = Vec::new();
     let mut tool_events: Vec<String> = Vec::new();
 
@@ -160,6 +161,7 @@ exit 0
         Arc::new(AtomicBool::new(false)),
         |ev| match ev {
             StreamEvent::Delta { text } => deltas.push(text),
+            StreamEvent::ThinkingDelta { text } => thinking_deltas.push(text),
             StreamEvent::Status { phase } => statuses.push(phase),
             StreamEvent::ToolStart { name } => tool_events.push(format!("start:{name}")),
             StreamEvent::ToolFinish { name, .. } => tool_events.push(format!("finish:{name}")),
@@ -167,6 +169,12 @@ exit 0
         },
     )
     .expect("claude stream-json chat_stream must succeed");
+
+    assert_eq!(
+        thinking_deltas,
+        vec!["Choosing cubane...".to_owned()],
+        "expected live ThinkingDelta stream from thinking_delta"
+    );
 
     assert!(
         statuses.iter().any(|s| s.contains("Thinking")),

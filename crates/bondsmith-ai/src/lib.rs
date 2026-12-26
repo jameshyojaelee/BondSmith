@@ -6,6 +6,7 @@ pub mod async_stream;
 pub mod case_referee;
 pub mod config;
 pub mod error;
+pub mod handoff;
 pub mod mcp_configs;
 pub mod mcp_server;
 pub mod nmr_assist;
@@ -22,6 +23,11 @@ pub use config::{
     validate_loopback_bridge_url, validate_model_name,
 };
 pub use error::AiError;
+pub use handoff::{
+    ContextUsageEstimate, DEFAULT_KEEP_RECENT_TURNS, HandoffCapsule, HandoffRequest,
+    MAX_KEEP_RECENT_TURNS, build_chemistry_handoff_capsule, estimate_context_usage,
+    estimate_context_window, estimate_text_tokens,
+};
 pub use mcp_configs::{
     McpClientKind, McpClientSnippet, generate_all_client_snippets,
     merge_mcp_server_into_json_file, merge_mcp_server_into_json_file_returning_backup,
@@ -38,10 +44,11 @@ pub use nmr_assist::{
 };
 pub use providers::{
     ALLOWED_IMAGE_MIME_TYPES, AiClient, CLI_SUBPROCESS_TIMEOUT, ChatMessage, ChatResponse,
-    ChatRole, ConnectionTestResult, DetectedProvider, ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES,
-    MAX_IMAGES_PER_REQUEST, MAX_RAW_BASE64_BYTES, MAX_TOTAL_IMAGE_DECODED_BYTES, ModelInfo,
-    MultimodalChatMessage, SYSTEM_PROMPT, StreamEvent, ToolCallTrace, VISION_SCENE_GUIDANCE,
-    augmented_path_dirs, chat_stream, detect_available_providers, find_executable, list_models,
+    ChatRole, CliLoginLaunchResult, ConnectionTestResult, DetectedProvider, ImageAttachment,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_REQUEST, MAX_RAW_BASE64_BYTES,
+    MAX_TOTAL_IMAGE_DECODED_BYTES, ModelInfo, MultimodalChatMessage, ProviderAuthStatus,
+    SYSTEM_PROMPT, StreamEvent, ToolCallTrace, VISION_SCENE_GUIDANCE, augmented_path_dirs,
+    chat_stream, detect_available_providers, find_executable, launch_cli_login, list_models,
     test_connection,
 };
 pub use reagents::{REAGENTS, ReagentEntry, all_reagents, lookup_reagent};
