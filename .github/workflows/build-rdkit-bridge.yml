@@ -40,7 +40,7 @@ jobs:
       matrix:
         include:
           - { target: darwin-arm64, os: macos-15,     bs_os: blacksmith-12vcpu-macos-26,   osx_arch: arm64 }
-          - { target: darwin-x64,   os: macos-15,     bs_os: blacksmith-12vcpu-macos-26,   osx_arch: x86_64 }
+          - { target: darwin-x64,   os: macos-15,     bs_os: blacksmith-12vcpu-macos-26,   osx_arch: x86_64, rust_target: x86_64-apple-darwin }
           - { target: windows-x64,  os: windows-2022, bs_os: windows-2022,                 build_dir: 'C:/rb' }
           - { target: linux-x64,    os: ubuntu-22.04, bs_os: blacksmith-16vcpu-ubuntu-2204 }   # glibc 2.35 baseline
     env:
@@ -146,11 +146,21 @@ jobs:
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: cargo test -p chem-rdkit-bridge (against the freshly built library)
+        shell: bash
         env:
           BONDSMITH_RDKIT_LIB: ${{ env.BUILD_DIR }}/dist/lib/${{ steps.lib.outputs.name }}
-        run: cargo test -p chem-rdkit-bridge --locked -- --nocapture
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          if [ -n "${RUST_TARGET:-}" ]; then
+            cargo test -p chem-rdkit-bridge --locked --target "$RUST_TARGET" -- --nocapture
+          else
+            cargo test -p chem-rdkit-bridge --locked -- --nocapture
+          fi
 
       - name: Package (tar.gz + SHA-256)
         id: pkg
