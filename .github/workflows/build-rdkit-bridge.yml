@@ -29,7 +29,7 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars.USE_BLACKSMITH == 'true' && matrix.bs_os || matrix.os }}
     timeout-minutes: 120
     permissions:
       contents: read
@@ -39,10 +39,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: darwin-arm64, os: macos-15,       osx_arch: arm64 }
-          - { target: darwin-x64,   os: macos-15-intel, osx_arch: x86_64 }
-          - { target: windows-x64,  os: windows-2022,   build_dir: 'C:/rb' }
-          - { target: linux-x64,    os: ubuntu-22.04 }   # glibc 2.35 baseline
+          - { target: darwin-arm64, os: macos-15,     bs_os: blacksmith-12vcpu-macos-26,   osx_arch: arm64 }
+          - { target: darwin-x64,   os: macos-15,     bs_os: blacksmith-12vcpu-macos-26,   osx_arch: x86_64, rust_target: x86_64-apple-darwin }
+          - { target: windows-x64,  os: windows-2022, bs_os: windows-2022,                 build_dir: 'C:/rb' }
+          - { target: linux-x64,    os: ubuntu-22.04, bs_os: blacksmith-16vcpu-ubuntu-2204 }   # glibc 2.35 baseline
     env:
       # Short build root on Windows (matrix.build_dir): RDKit object paths otherwise exceed MAX_PATH.
       BUILD_DIR: ${{ matrix.build_dir || format('{0}/native/rdkit-bridge/build', github.workspace) }}
@@ -127,6 +127,14 @@ jobs:
           cmake --build $env:BUILD_DIR
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Ensure Rosetta 2 for darwin-x64 smoke tests on Apple Silicon
+        if: matrix.target == 'darwin-x64'
+        shell: bash
+        run: |
+          if [ "$(uname -m)" = "arm64" ]; then
+            /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license || true
+          fi
+
       - name: C smoke test (pure C caller)
         if: steps.dist-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -138,11 +146,13 @@ jobs:
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: cargo test -p chem-rdkit-bridge (against the freshly built library)
         env:
           BONDSMITH_RDKIT_LIB: ${{ env.BUILD_DIR }}/dist/lib/${{ steps.lib.outputs.name }}
-        run: cargo test -p chem-rdkit-bridge --locked -- --nocapture
+        run: cargo test -p chem-rdkit-bridge --locked ${{ matrix.rust_target != '' && format('--target {0}', matrix.rust_target) || '' }} -- --nocapture
 
       - name: Package (tar.gz + SHA-256)
         id: pkg
