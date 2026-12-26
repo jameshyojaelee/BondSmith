@@ -1,0 +1,57 @@
+name: CI Runner Benchmark (Stock GH vs Blacksmith)
+
+on:
+  workflow_dispatch:
+    inputs:
+      compare_blacksmith:
+        description: 'Also run Blacksmith 8-vCPU runner (requires Blacksmith GitHub App installed)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  bench-stock:
+    name: Benchmark Stock GitHub (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev pkg-config clang mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "bench-stock"
+      - name: Timed workspace nextest run
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: /usr/bin/time -p cargo nextest run --workspace --locked
+
+  bench-blacksmith:
+    name: Benchmark Blacksmith (blacksmith-8vcpu-ubuntu-2404)
+    if: ${{ inputs.compare_blacksmith == true || vars.USE_BLACKSMITH == 'true' }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev pkg-config clang mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "bench-blacksmith"
+      - name: Timed workspace nextest run
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: /usr/bin/time -p cargo nextest run --workspace --locked
