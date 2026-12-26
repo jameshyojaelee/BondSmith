@@ -47,26 +47,39 @@ env:
 jobs:
   build:
     name: Build Portal & Browser WASM App
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Cache the built browser WASM bundle strictly on code/asset inputs (excluding docs/site/**).
+      # Pure portal/guide/copy updates restore dist-ios in ~3s and skip Rust, wasm-pack & pnpm entirely.
+      - name: Restore cached browser WASM app bundle (dist-ios)
+        id: wasm-dist-cache
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop/dist-ios
+          key: bondsmith-wasm-dist-${{ hashFiles('apps/desktop/src/**', 'apps/desktop/scripts/**', 'apps/desktop/package.json', 'apps/desktop/index.html', 'apps/desktop/tsconfig.json', 'apps/desktop/vite.config.ts', 'crates/bondsmith-engine/**', 'crates/bondsmith-wasm/**', 'crates/bondsmith-memfs/**', 'crates/chem-*/**', 'crates/nmr-dsp/**', 'crates/spectra-io/**', 'styles/**', 'assets/fonts/**', 'tests/oracle/fixtures/bmrb/**', 'Cargo.toml', 'Cargo.lock', 'crates/bondsmith-wasm/Cargo.lock', 'package.json', 'pnpm-workspace.yaml') }}
+
       - name: Setup pnpm
+        if: steps.wasm-dist-cache.outputs.cache-hit != 'true'
         uses: pnpm/action-setup@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: ${{ steps.wasm-dist-cache.outputs.cache-hit != 'true' && 'pnpm' || '' }}
 
       - name: Setup Rust stable with wasm32 target
+        if: steps.wasm-dist-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo artifacts
+        if: steps.wasm-dist-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/bondsmith-wasm
@@ -74,11 +87,13 @@ jobs:
       # Keep wasm-bindgen equal to the version in crates/bondsmith-wasm/Cargo.lock, or wasm-pack
       # downloads its own copy.
       - name: Install wasm-pack & wasm-bindgen
+        if: steps.wasm-dist-cache.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack@0.15.2,wasm-bindgen-cli@0.2.130
 
       - name: Install JS dependencies, build & test browser WASM app
+        if: steps.wasm-dist-cache.outputs.cache-hit != 'true'
         run: |
           pnpm install --no-frozen-lockfile
           pnpm --filter @bondsmith/desktop build:ios-module
@@ -139,7 +154,7 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build
     steps:
       - name: Deploy to GitHub Pages
