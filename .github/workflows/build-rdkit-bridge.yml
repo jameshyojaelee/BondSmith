@@ -150,17 +150,9 @@ jobs:
           targets: ${{ matrix.rust_target }}
 
       - name: cargo test -p chem-rdkit-bridge (against the freshly built library)
-        shell: bash
         env:
           BONDSMITH_RDKIT_LIB: ${{ env.BUILD_DIR }}/dist/lib/${{ steps.lib.outputs.name }}
-          RUST_TARGET: ${{ matrix.rust_target }}
-        run: |
-          set -euo pipefail
-          if [ -n "${RUST_TARGET:-}" ]; then
-            cargo test -p chem-rdkit-bridge --locked --target "$RUST_TARGET" -- --nocapture
-          else
-            cargo test -p chem-rdkit-bridge --locked -- --nocapture
-          fi
+        run: cargo test -p chem-rdkit-bridge --locked ${{ matrix.rust_target != '' && format('--target {0}', matrix.rust_target) || '' }} -- --nocapture
 
       - name: Package (tar.gz + SHA-256)
         id: pkg
