@@ -51,6 +51,11 @@ use bondsmith_engine::v12_ops::{
     export_overleaf_compounds_sty_impl, patch_docx_in_place_impl, renumber_compounds_atomic_impl,
     run_pre_submission_audit_impl,
 };
+#[cfg(not(feature = "viewer-only"))]
+use bondsmith_engine::v13_ops::{
+    ChiralCertifiedRequest, PdaHomogeneityRequest, ms_analyze_chiral_certified_impl,
+    ms_analyze_pda_homogeneity_impl,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -150,6 +155,10 @@ pub const JSON_COMMANDS: &[&str] = &[
     "ms_extract_eic",
     #[cfg(not(feature = "viewer-only"))]
     "ms_match_hrms_envelope",
+    #[cfg(not(feature = "viewer-only"))]
+    "ms_analyze_chiral_certified",
+    #[cfg(not(feature = "viewer-only"))]
+    "ms_analyze_pda_homogeneity",
     // Naming, templates, med-chem, MS, stoichiometry, 3D, TLC, mechanism
     "chem_search_names",
     "chem_resolve_name",
@@ -365,6 +374,7 @@ pub struct WasmCapabilities {
     pub native_fs: bool,
     pub ai: bool,
     pub zero_egress_policy: bool,
+    pub open_lookup: bool,
 }
 
 impl WasmCapabilities {
@@ -384,6 +394,7 @@ impl WasmCapabilities {
             native_fs: caps.native_fs,
             ai: caps.ai,
             zero_egress_policy: caps.zero_egress_policy,
+            open_lookup: caps.open_lookup,
         }
     }
 }
@@ -813,6 +824,26 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 &v05,
             )?)
         }
+        #[cfg(not(feature = "viewer-only"))]
+        "ms_analyze_chiral_certified" => {
+            let req: ChiralCertifiedRequest = match args.opt("req")? {
+                Some(r) => r,
+                None => serde_json::from_value(Value::Object(args.0.clone()))
+                    .map_err(|e| format!("invalid argument `req`: {e}"))?,
+            };
+            let v05 = e.v05_session();
+            reply(ms_analyze_chiral_certified_impl(&req, Some(&v05))?)
+        }
+        #[cfg(not(feature = "viewer-only"))]
+        "ms_analyze_pda_homogeneity" => {
+            let req: PdaHomogeneityRequest = match args.opt("req")? {
+                Some(r) => r,
+                None => serde_json::from_value(Value::Object(args.0.clone()))
+                    .map_err(|e| format!("invalid argument `req`: {e}"))?,
+            };
+            let v05 = e.v05_session();
+            reply(ms_analyze_pda_homogeneity_impl(&req, Some(&v05))?)
+        }
 
         // Naming, templates, med-chem, MS, stoichiometry, 3D, TLC, mechanism
         "chem_search_names" => {
@@ -957,6 +988,7 @@ mod tests {
             "native_fs": false,
             "ai": false,
             "zero_egress_policy": true,
+            "open_lookup": false,
         });
         assert_eq!(status["capabilities"], expected);
 
@@ -1112,5 +1144,83 @@ mod tests {
         .unwrap();
         assert!(clip["cdxBase64"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(clip["cdxmlString"].as_str().is_some_and(|s| s.contains("<CDXML")));
+
+        // 10. v1.3 pure-Rust certified chiral %ee & 3D PDA homogeneity in WASM
+        #[cfg(not(feature = "viewer-only"))]
+        {
+            let mut rt = Vec::new();
+            let mut rac_y = Vec::new();
+            let mut samp_y = Vec::new();
+            for i in 0..=400 {
+                let t = i as f64 * 0.05;
+                let g1 = (-0.5 * ((t - 6.0) / 0.20).powi(2)).exp();
+                let g2 = (-0.5 * ((t - 9.0) / 0.20).powi(2)).exp();
+                rt.push(t);
+                rac_y.push(100.0 * g1 + 100.0 * g2);
+                samp_y.push(190.0 * g1 + 10.0 * g2);
+            }
+            let chiral_args = json!({
+                "req": {
+                    "sample_trace_json": json!({"rt_min": rt, "intensities": samp_y}).to_string(),
+                    "racemate_trace_json": json!({"rt_min": rt, "intensities": rac_y}).to_string(),
+                    "convention": "usp621_harmonized",
+                    "split_mode": "auto"
+                }
+            })
+            .to_string();
+            let chiral: Value = serde_json::from_str(
+                &run_json(&mut engine, "ms_analyze_chiral_certified", &chiral_args).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(chiral["certified"], true);
+            assert!((chiral["ee_pct"].as_f64().unwrap() - 90.0).abs() < 0.5);
+            assert!((chiral["er_major"].as_f64().unwrap() - 95.0).abs() < 0.5);
+
+            let enc = |vals: &[f64]| {
+                let mut raw = Vec::with_capacity(vals.len() * 8);
+                for &v in vals {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                BASE64.encode(&raw)
+            };
+            let wl_b64 = enc(&[220.0, 254.0, 280.0]);
+            let mut specs = String::new();
+            for idx in 0..7usize {
+                let t = 4.0 + idx as f64 * 0.25;
+                let env = (-(t - 4.75).powi(2) / (2.0 * 0.35_f64.powi(2))).exp();
+                let abs_b64 = enc(&[0.3 * env, 0.7 * env, 0.2 * env]);
+                specs.push_str(&format!(
+                    r#"<spectrum index="{idx}" id="p={idx}" defaultArrayLength="3">
+                    <cvParam accession="MS:1000806"/><scanList count="1"><scan>
+                    <cvParam accession="MS:1000016" value="{t}" unitAccession="UO:0000031"/>
+                    </scan></scanList><binaryDataArrayList count="2">
+                    <binaryDataArray><cvParam accession="MS:1000523"/><cvParam accession="MS:1000576"/><cvParam accession="MS:1000617"/><binary>{wl_b64}</binary></binaryDataArray>
+                    <binaryDataArray><cvParam accession="MS:1000523"/><cvParam accession="MS:1000576"/><cvParam accession="MS:1000618"/><binary>{abs_b64}</binary></binaryDataArray>
+                    </binaryDataArrayList></spectrum>"#
+                ));
+            }
+            let pda_xml = format!(
+                r#"<mzML><run id="wasm_pda"><spectrumList count="7">{specs}</spectrumList></run></mzML>"#
+            );
+            let pda_args = json!({
+                "req": {
+                    "mzml_bytes_b64": BASE64.encode(pda_xml.as_bytes()),
+                    "start_min": 4.2,
+                    "end_min": 5.3,
+                    "noise_floor_au": 0.01
+                }
+            })
+            .to_string();
+            let pda: Value = serde_json::from_str(
+                &run_json(&mut engine, "ms_analyze_pda_homogeneity", &pda_args).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                pda["label"],
+                "PDA Spectral Homogeneity (Chromophore Similarity)"
+            );
+            assert_eq!(pda["saturation_warning"], false);
+            assert_eq!(pda["is_homogeneous"], true);
+        }
     }
 }

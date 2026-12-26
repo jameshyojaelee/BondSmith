@@ -25,6 +25,10 @@ pub struct RuntimeCapabilities {
     pub ai: bool,
     /// Enterprise zero-egress lock (`BONDSMITH_ZERO_EGRESS=1` on native, or always-local WASM).
     pub zero_egress_policy: bool,
+    /// Local offline-first open chemistry lookup SQLite shards (`true` on Desktop/Plugin/CLI,
+    /// `false` on `wasm32`).
+    #[serde(default)]
+    pub open_lookup: bool,
 }
 
 /// Parses an environment variable value for `BONDSMITH_ZERO_EGRESS`.
@@ -87,6 +91,7 @@ impl RuntimeCapabilities {
             native_fs,
             ai: if zero_egress_policy { false } else { ai },
             zero_egress_policy,
+            open_lookup: native_fs && !cfg!(target_arch = "wasm32"),
         }
     }
 
@@ -101,6 +106,7 @@ impl RuntimeCapabilities {
             native_fs: false,
             ai: false,
             zero_egress_policy: true,
+            open_lookup: false,
         }
     }
 
@@ -114,6 +120,7 @@ impl RuntimeCapabilities {
             native_fs: false,
             ai: false,
             zero_egress_policy: true,
+            open_lookup: false,
         }
     }
 }
@@ -143,10 +150,12 @@ mod tests {
         assert!(locked.rdkit);
         assert!(locked.nmr2d);
         assert!(locked.mzml);
+        assert_eq!(locked.open_lookup, !cfg!(target_arch = "wasm32"));
 
         let open = RuntimeCapabilities::from_flags(true, true, true, true, true, false);
         assert!(!open.zero_egress_policy);
         assert!(open.ai);
+        assert_eq!(open.open_lookup, !cfg!(target_arch = "wasm32"));
     }
 
     #[test]
@@ -158,5 +167,6 @@ mod tests {
         assert!(!caps.native_fs);
         assert!(!caps.ai);
         assert!(caps.zero_egress_policy);
+        assert!(!caps.open_lookup);
     }
 }

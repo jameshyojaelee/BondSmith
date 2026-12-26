@@ -176,6 +176,10 @@ export interface DrawCanvasProps {
   readonly onCommitHoverAbbrev?: (atomId: string, abbrev: string) => void;
   /** Optional callback for synthesis draw actions (`structure.insert_chair`, `structure.flip_chair_2d`, `superatom.toggle_expand`, `view.toggle_atom_numbers`, `atom.properties_popover`, `superatom.auto_abbreviate`). */
   readonly onDrawAction?: (actionId: string) => void;
+  /** Open Lookup Surface 1: Right-click reaction arrow -> Find Proven Conditions. */
+  readonly onFindReactionConditions?: (arrowId?: string | null) => void;
+  /** Open Lookup Surface 2: Right-click structure -> Check Novelty, Patents & Reference ¹H/¹³C NMR. */
+  readonly onCheckCompoundNovelty?: (atomOrBondId?: string | null) => void;
 }
 
 interface Camera {
@@ -513,7 +517,7 @@ type FloatEditor =
   | { readonly kind: "arrow"; readonly arrowId: string; readonly sx: number; readonly sy: number };
 
 interface ContextMenuState {
-  readonly kind: "atom" | "bond" | "empty";
+  readonly kind: "atom" | "bond" | "arrow" | "empty";
   readonly targetId: string | null;
   readonly wx: number;
   readonly wy: number;
@@ -1315,6 +1319,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     enableMechanismSnap = true,
     onCommitHoverAbbrev,
     onDrawAction,
+    onFindReactionConditions,
+    onCheckCompoundNovelty,
   },
   ref,
 ) {
@@ -3853,6 +3859,18 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 240))),
           label: "Bond",
         });
+      } else if (hit?.kind === "arrow") {
+        setCtxMenu({
+          kind: "arrow",
+          targetId: hit.id,
+          wx: world.x,
+          wy: world.y,
+          rawX: localX,
+          rawY: localY,
+          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 250))),
+          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 160))),
+          label: "Reaction Arrow",
+        });
       } else {
         setCtxMenu({
           kind: "empty",
@@ -5766,6 +5784,20 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
                 <span>Edit Label…</span>
                 <kbd>↩</kbd>
               </button>
+              {onCheckCompoundNovelty && (
+                <button
+                  type="button"
+                  className="ctx-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    const id = ctxMenu.targetId;
+                    setCtxMenu(null);
+                    onCheckCompoundNovelty(id);
+                  }}
+                >
+                  <span>Check Novelty, Patents &amp; Ref NMR…</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="ctx-menu-item danger"
@@ -5860,6 +5892,20 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
                 ))}
               </div>
               <div className="ctx-divider" />
+              {onCheckCompoundNovelty && (
+                <button
+                  type="button"
+                  className="ctx-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    const id = ctxMenu.targetId;
+                    setCtxMenu(null);
+                    onCheckCompoundNovelty(id);
+                  }}
+                >
+                  <span>Check Novelty, Patents &amp; Ref NMR…</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="ctx-menu-item danger"
@@ -5870,6 +5916,58 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
                 }}
               >
                 <span>Delete Bond</span>
+                <kbd>⌫</kbd>
+              </button>
+            </>
+          )}
+
+          {ctxMenu.kind === "arrow" && ctxMenu.targetId && (
+            <>
+              <div className="ctx-section-label">Reaction Arrow</div>
+              {onFindReactionConditions && (
+                <button
+                  type="button"
+                  className="ctx-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    const id = ctxMenu.targetId;
+                    setCtxMenu(null);
+                    onFindReactionConditions(id);
+                  }}
+                >
+                  <span>Find Proven Conditions…</span>
+                  <kbd>⌘⇧F</kbd>
+                </button>
+              )}
+              {onCheckCompoundNovelty && (
+                <button
+                  type="button"
+                  className="ctx-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    onCheckCompoundNovelty(null);
+                  }}
+                >
+                  <span>Check Novelty, Patents &amp; Ref NMR…</span>
+                </button>
+              )}
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                className="ctx-menu-item danger"
+                role="menuitem"
+                onClick={() => {
+                  onEdit({
+                    op: "delete_selection",
+                    atom_ids: [],
+                    bond_ids: [],
+                    arrow_ids: [ctxMenu.targetId!],
+                  });
+                  setCtxMenu(null);
+                }}
+              >
+                <span>Delete Arrow</span>
                 <kbd>⌫</kbd>
               </button>
             </>
@@ -5940,6 +6038,38 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
                 <span>Fit to Window</span>
                 <kbd>⌘0</kbd>
               </button>
+              {(onFindReactionConditions || onCheckCompoundNovelty) && (
+                <>
+                  <div className="ctx-divider" />
+                  {onFindReactionConditions && (
+                    <button
+                      type="button"
+                      className="ctx-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        onFindReactionConditions(null);
+                      }}
+                    >
+                      <span>Find Proven Conditions…</span>
+                      <kbd>⌘⇧F</kbd>
+                    </button>
+                  )}
+                  {onCheckCompoundNovelty && (
+                    <button
+                      type="button"
+                      className="ctx-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        onCheckCompoundNovelty(null);
+                      }}
+                    >
+                      <span>Check Novelty &amp; Ref NMR…</span>
+                    </button>
+                  )}
+                </>
+              )}
             </>
           )}
         </div>

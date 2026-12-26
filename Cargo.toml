@@ -11,6 +11,7 @@ members = [
     "crates/verify-oracle",
     "crates/bondsmith-ai",
     "crates/bondsmith-memfs",
+    "crates/bondsmith-lookup",
     "crates/bondsmith-engine",
     "crates/bondsmith-cli",
 ]

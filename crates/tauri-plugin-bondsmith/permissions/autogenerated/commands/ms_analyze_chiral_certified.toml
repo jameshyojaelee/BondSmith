@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-ms-analyze-chiral-certified"
+description = "Enables the ms_analyze_chiral_certified command without any pre-configured scope."
+commands.allow = ["ms_analyze_chiral_certified"]
+
+[[permission]]
+identifier = "deny-ms-analyze-chiral-certified"
+description = "Denies the ms_analyze_chiral_certified command without any pre-configured scope."
+commands.deny = ["ms_analyze_chiral_certified"]

@@ -55,3 +55,30 @@ impl SpectraIoError {
         Self::MissingParameter { file, key: key.to_string() }
     }
 }
+
+impl From<osi_ms_core::MsCoreError> for SpectraIoError {
+    fn from(err: osi_ms_core::MsCoreError) -> Self {
+        match err {
+            osi_ms_core::MsCoreError::Io { path, source } => Self::Io { path, source },
+            osi_ms_core::MsCoreError::MissingParameter { file, key } => {
+                Self::MissingParameter { file, key }
+            }
+            osi_ms_core::MsCoreError::Truncated { what, bytes, width } => {
+                Self::Truncated { what, bytes, width }
+            }
+            osi_ms_core::MsCoreError::TooLarge {
+                path,
+                actual_bytes,
+                max_bytes,
+            } => Self::TooLarge {
+                path,
+                actual_bytes,
+                max_bytes,
+            },
+            osi_ms_core::MsCoreError::NotFound { kind, id } => Self::MissingParameter {
+                file: kind,
+                key: format!("{kind} not found: {id}"),
+            },
+        }
+    }
+}

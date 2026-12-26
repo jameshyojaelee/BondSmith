@@ -167,7 +167,7 @@ use spectra_io::mzml::{
     integrate_chromatogram_peaks, match_hrms_isotope_envelope, optimal_linear_fixed_point,
     optimal_slof_fixed_point, usp_resolution_fwhm,
 };
-use spectra_io::{Bruker1D, Complex64, SpectraIoError};
+use spectra_io::{Bruker1D, Complex64};
 
 // =================================================================================================
 // Benchmark Scorecard Schema & Runner Harness
@@ -4234,7 +4234,7 @@ fn run_cat6_lcms_chiral(records: &mut Vec<CaseRecord>) {
             );
             let bomb_rejected = matches!(
                 MzmlRun::parse_bytes(bomb_xml.as_bytes()),
-                Err(SpectraIoError::TooLarge { max_bytes, .. }) if max_bytes == MAX_ARRAY_BYTES
+                Err(spectra_io::MsCoreError::TooLarge { max_bytes, .. }) if max_bytes == MAX_ARRAY_BYTES
             );
 
             let mut rng = DetRng(0xDEAD_BEEF_CAFE_BABE);

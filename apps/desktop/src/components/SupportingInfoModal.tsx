@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   computeHrmsDeltaPpm,
   isExperimentalHrmsVerified,
@@ -7,7 +7,12 @@ import {
   type PreSubmissionAuditCompoundInput,
   type PreSubmissionAuditReportDto,
   type RuntimeCapabilities,
+  type StoichTableDto,
 } from "../ipc/client";
+
+const OrdDepositModal = lazy(() =>
+  import("./OrdDepositModal").then((m) => ({ default: m.OrdDepositModal })),
+);
 import { formatChemTypography } from "./MarkdownChem";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
@@ -130,6 +135,7 @@ export interface SupportingInfoModalProps {
   readonly defaultAuthors?: string;
   readonly defaultJournalStyle?: SiJournalStyleId;
   readonly capabilities?: RuntimeCapabilities;
+  readonly stoichTable?: StoichTableDto | null;
   readonly onUpdateCompoundHrms?: (compoundId: string, foundMz: number | null) => void;
   readonly onRunAudit?: (
     compounds: readonly PreSubmissionAuditCompoundInput[],
@@ -773,6 +779,7 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
   defaultTitle = "Supporting Information",
   defaultAuthors = "",
   defaultJournalStyle = "jacs_acs",
+  stoichTable = null,
   onUpdateCompoundHrms,
   onRunAudit,
   onCompileSiPdf,
@@ -1617,6 +1624,16 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
               )}
             </div>
           </section>
+
+          {/* 4b. Verified SI-to-ORD Deposit Exporter (CC BY-SA 4.0 / CC0-1.0, lazy-loaded) */}
+          <Suspense fallback={null}>
+            <OrdDepositModal
+              compounds={selectedCompounds.length > 0 ? selectedCompounds : compounds}
+              defaultTitle={manuscriptTitle}
+              defaultDoiUrl={doiValidation.valid && doiValidation.normalized ? doiValidation.normalized : ""}
+              stoichTable={stoichTable}
+            />
+          </Suspense>
 
           {/* 5. Progress & Receipt Feedback */}
           {busyKind !== null && (

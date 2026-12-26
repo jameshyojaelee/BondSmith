@@ -18,6 +18,7 @@ name = "bondsmith"
 path = "src/main.rs"
 
 [dependencies]
+bondsmith-engine = { path = "../bondsmith-engine", default-features = false }
 chem-layout = { path = "../chem-layout" }
 chem-model = { path = "../chem-model" }
 chem-render = { path = "../chem-render" }

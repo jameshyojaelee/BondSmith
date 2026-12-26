@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-lookup-blur-reaction-preview"
+description = "Enables the lookup_blur_reaction_preview command without any pre-configured scope."
+commands.allow = ["lookup_blur_reaction_preview"]
+
+[[permission]]
+identifier = "deny-lookup-blur-reaction-preview"
+description = "Denies the lookup_blur_reaction_preview command without any pre-configured scope."
+commands.deny = ["lookup_blur_reaction_preview"]

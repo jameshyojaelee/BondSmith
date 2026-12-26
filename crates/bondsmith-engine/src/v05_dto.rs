@@ -1466,6 +1466,10 @@ pub struct MzmlSummaryDto {
     pub apex_spectrum: MsSpectrum,
     #[serde(default)]
     pub ms_numpress_decoded: bool,
+    #[serde(default)]
+    pub streaming_indexed: bool,
+    #[serde(default)]
+    pub pda_available: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uv_dad_traces: Vec<UvDadTraceDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

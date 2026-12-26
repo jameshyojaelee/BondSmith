@@ -18,7 +18,6 @@
 #[cfg(target_arch = "wasm32")]
 extern crate bondsmith_memfs as std;
 
-pub mod adductome;
 pub mod bruker;
 pub mod bruker2d;
 pub mod csv_spectrum;
@@ -27,10 +26,13 @@ pub mod error;
 pub mod jcamp;
 pub mod jeol_jdf;
 pub mod magritek;
-pub mod mzml;
 pub mod nmrpipe2d;
 pub mod varian;
 pub mod varian2d;
+
+pub use osi_ms_core::{
+    MsCoreError, adductome, chromatography, indexed_mzml, mzml, pda,
+};
 
 pub use adductome::{
     ADE_PROTONATED_MZ, AdductBuildRequest, AdductConfidenceTier, AdductMechanism, AdductPanelKind,
