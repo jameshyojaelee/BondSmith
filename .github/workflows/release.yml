@@ -117,30 +117,63 @@ jobs:
               --notes "Preparing BondSmith ${TAG} cross-platform desktop installers..."
           fi
 
+  build-frontend:
+    name: Build Desktop Frontend Bundle (Shared Once)
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install JS dependencies & build desktop frontend
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm --filter @bondsmith/desktop build
+
+      - name: Upload shared frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bondsmith-desktop-dist
+          path: apps/desktop/dist
+          if-no-files-found: error
+
   build-installers:
     name: Build Installer (${{ matrix.label }})
-    needs: prepare-release
+    needs: [prepare-release, build-frontend]
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: macOS Apple Silicon (arm64)
             os: macos-15
+            rust_target: aarch64-apple-darwin
             bridge_target: darwin-arm64
             arch: arm64
             artifact_name: bondsmith-macos-arm64
-          - label: macOS Intel (x64)
-            os: macos-15-intel
+          - label: macOS Intel (x64 cross-compiled on Apple Silicon)
+            os: macos-15
+            rust_target: x86_64-apple-darwin
             bridge_target: darwin-x64
             arch: x64
             artifact_name: bondsmith-macos-x64
           - label: Windows x64 (NSIS & MSI)
             os: windows-2022
+            rust_target: ''
             bridge_target: windows-x64
             arch: x64
             artifact_name: bondsmith-windows-x64
           - label: Linux x64 (.deb & .AppImage)
             os: ubuntu-22.04
+            rust_target: ''
             bridge_target: linux-x64
             arch: x64
             artifact_name: bondsmith-linux-x64
@@ -153,9 +186,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -163,11 +193,26 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
-      - name: Cache Cargo artifacts
+      - name: Cache Cargo artifacts (root + desktop host)
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri
+          workspaces: |
+            .
+            apps/desktop/src-tauri
+          shared-key: "release-${{ matrix.bridge_target }}"
+          cache-on-failure: true
+
+      - name: Exclude build workspace from Windows Defender & enable lld-link
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if command -v lld-link >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+          fi
+          pwsh -NoProfile -Command 'try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME -ErrorAction SilentlyContinue } catch {}' || true
 
       - name: Install Linux Tauri v2 bundler dependencies
         if: runner.os == 'Linux'
@@ -185,7 +230,9 @@ jobs:
             librsvg2-dev \
             patchelf \
             squashfs-tools \
-            libfuse2
+            libfuse2 \
+            clang \
+            lld
 
       - name: Fetch verified prebuilt libchem_rdkit for ${{ matrix.bridge_target }}
         shell: bash
@@ -242,16 +289,18 @@ jobs:
           done
           ls -la "$RES_ROOT/assets/licenses/"
 
-      - name: Install JS dependencies & build desktop frontend
-        run: |
-          pnpm install --no-frozen-lockfile
-          pnpm --filter @bondsmith/desktop build
+      - name: Download shared desktop frontend bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: bondsmith-desktop-dist
+          path: apps/desktop/dist
 
       - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp wrapper, signing & deterministic DMG
         if: runner.os == 'macOS'
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -273,8 +322,11 @@ jobs:
 
           # Unset APPLE_* for Tauri's own bundle step (empty secret strings break newer @tauri-apps/cli
           # security import, and we perform explicit deep signing after injecting libchem_rdkit.dylib & bondsmith-mcp).
-          (cd apps/desktop && env -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD -u APPLE_SIGNING_IDENTITY -u APPLE_ID -u APPLE_TEAM_ID -u APPLE_APP_PASSWORD pnpm dlx @tauri-apps/cli@2 build --bundles app)
-          APP_PATH="apps/desktop/src-tauri/target/release/bundle/macos/BondSmith.app"
+          if [ "$ARCH" = "x64" ] && [ "$(uname -m)" = "arm64" ]; then
+            /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license || true
+          fi
+          (cd apps/desktop && env -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD -u APPLE_SIGNING_IDENTITY -u APPLE_ID -u APPLE_TEAM_ID -u APPLE_APP_PASSWORD npx --yes @tauri-apps/cli@2 build --bundles app --target "$RUST_TARGET" --config '{"build":{"beforeBuildCommand":""}}')
+          APP_PATH="apps/desktop/src-tauri/target/${RUST_TARGET}/release/bundle/macos/BondSmith.app"
           test -d "$APP_PATH"
           # Verify Tauri merged UTExportedTypeDeclarations from apps/desktop/src-tauri/Info.plist
           plutil -lint "$APP_PATH/Contents/Info.plist"
@@ -445,10 +497,10 @@ jobs:
           resources['release-res/samples'] = 'samples';
           fs.writeFileSync(
             'apps/desktop/src-tauri/tauri.release.win.json',
-            JSON.stringify({ bundle: { resources } }, null, 2)
+            JSON.stringify({ build: { beforeBuildCommand: '' }, bundle: { resources } }, null, 2)
           );
           NODE
-          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles nsis,msi --config src-tauri/tauri.release.win.json)
+          (cd apps/desktop && npx --yes @tauri-apps/cli@2 build --bundles nsis,msi --config src-tauri/tauri.release.win.json)
           # Verify bundled chem_rdkit.dll actually loads via bondsmith-mcp.exe from an isolated /tmp directory
           MCP_SMOKE_DIR="$(mktemp -d)"
           cp apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp.exe "$MCP_SMOKE_DIR/"
@@ -554,6 +606,7 @@ jobs:
           chmod +x apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp
           cat > apps/desktop/src-tauri/tauri.release.linux.json <<'EOF'
           {
+            "build": { "beforeBuildCommand": "" },
             "bundle": {
               "resources": {
                 "release-res/styles": "styles",
@@ -577,7 +630,7 @@ jobs:
             }
           }
           EOF
-          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles deb,appimage --config src-tauri/tauri.release.linux.json)
+          (cd apps/desktop && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-fuse-ld=lld' npx --yes @tauri-apps/cli@2 build --bundles deb,appimage --config src-tauri/tauri.release.linux.json)
           mkdir -p release-artifacts
           DEB=$(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | head -n 1)
           APPIMG=$(find apps/desktop/src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n 1)
