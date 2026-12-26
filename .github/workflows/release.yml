@@ -522,7 +522,7 @@ jobs:
 
       - name: Sign Windows installers with Azure Trusted Signing (when configured)
         if: runner.os == 'Windows' && env.HAS_WINDOWS_CERTIFICATE != 'true' && env.HAS_AZURE_TRUSTED_SIGNING == 'true'
-        uses: azure/trusted-signing-action@v0.5.7
+        uses: azure/trusted-signing-action@v0.5.11
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
