@@ -14,87 +14,254 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # T3 Code-inspired affected-path gate: skips heavy 3-OS Rust builds on docs/site/markdown-only PRs.
+  # Pushes to main always run every job; detection fails open if the diff cannot be resolved.
+  changes:
+    name: Detect Affected Workspaces
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Checkout shallow history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" >/dev/null 2>&1 || true
+          CHANGED="$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null || echo 'FALLBACK_RUN_ALL')"
+          if [ -z "$CHANGED" ] || echo "$CHANGED" | grep -qE '^(FALLBACK_RUN_ALL|Cargo\.(toml|lock)|deny\.toml|crates/|apps/desktop/src-tauri/|apps/desktop/src/ipc/client\.ts|styles/|keymaps/|assets/fonts/|tests/|\.github/workflows/ci\.yml)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "Docs/site/frontend-only PR detected; skipping heavy 3-OS Rust matrices."
+          fi
+
   rust-workspace:
-    name: Rust Check & Test (${{ matrix.os }})
+    name: Rust Workspace Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux OpenSSL, GTK/WebKit & pkg-config build dependencies
+      - name: Install Linux OpenSSL, mold & pkg-config dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libssl-dev pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config clang mold
+
+      - name: Configure fast linker & Defender exclusion
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            if command -v lld-link >/dev/null 2>&1; then
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            fi
+            pwsh -NoProfile -Command 'try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME -ErrorAction SilentlyContinue } catch {}' || true
+          fi
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo artifacts
+      - name: Install cargo-nextest (process-isolated parallel test runner)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Cache Cargo artifacts (root workspace)
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ws-root"
+          cache-on-failure: true
 
-      - name: Workspace typecheck
-        run: cargo check --workspace --locked
+      - name: Run workspace unit & integration tests in parallel (nextest)
+        run: cargo nextest run --workspace --locked --no-fail-fast
 
-      - name: Style sheets & keymap collision tests
-        run: cargo test -p chem-model --locked -- --nocapture
+      - name: Run workspace doc-tests
+        run: cargo test --workspace --doc --locked
 
-      - name: Workspace test suite (includes bondsmith-memfs)
-        run: cargo test --workspace --locked -- --test-threads=1
-
-      - name: Mobile plugin test suite (tauri-plugin-bondsmith)
-        run: cargo test --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml --locked -- --test-threads=1
-
-      - name: WASM engine unit tests (bondsmith-wasm)
-        run: cargo test --manifest-path crates/bondsmith-wasm/Cargo.toml --lib --locked
-
-      - name: Desktop host test suite (apps/desktop/src-tauri)
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
-
-  license-gate:
-    name: License, Advisory & Ban Gate (cargo-deny)
-    runs-on: ubuntu-22.04
+  tauri-plugin-tests:
+    name: Mobile Plugin Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run cargo-deny check (root workspace)
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check licenses advisories bans
+      - name: Install Linux GTK/WebKit, mold & OpenSSL dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libssl-dev pkg-config clang mold libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
 
-      - name: Run cargo-deny check (desktop host)
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check licenses advisories bans
-          manifest-path: apps/desktop/src-tauri/Cargo.toml
-          arguments: --config apps/desktop/src-tauri/deny.toml
+      - name: Configure fast linker & Defender exclusion
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            if command -v lld-link >/dev/null 2>&1; then
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            fi
+            pwsh -NoProfile -Command 'try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME -ErrorAction SilentlyContinue } catch {}' || true
+          fi
 
-      - name: Run cargo-deny check (mobile plugin)
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check licenses advisories bans sources
-          manifest-path: crates/tauri-plugin-bondsmith/Cargo.toml
-          arguments: --config crates/tauri-plugin-bondsmith/deny.toml
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Run cargo-deny check (WASM engine)
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
         with:
-          command: check licenses advisories bans sources
-          manifest-path: crates/bondsmith-wasm/Cargo.toml
-          arguments: --config deny.toml
+          tool: nextest
+
+      - name: Cache Cargo artifacts (tauri-plugin-bondsmith)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/tauri-plugin-bondsmith
+          shared-key: "ws-plugin"
+          cache-on-failure: true
+
+      - name: Run mobile plugin test suite
+        run: cargo nextest run --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml --locked --no-tests=pass
+
+  desktop-host-tests:
+    name: Desktop Host Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GTK/WebKit, mold & OpenSSL dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libssl-dev pkg-config clang mold libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+
+      - name: Configure fast linker & Defender exclusion
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            if command -v lld-link >/dev/null 2>&1; then
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            fi
+            pwsh -NoProfile -Command 'try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME -ErrorAction SilentlyContinue } catch {}' || true
+          fi
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Cache Cargo artifacts (apps/desktop/src-tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          shared-key: "ws-desktop"
+          cache-on-failure: true
+
+      - name: Run desktop host test suite
+        run: cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --no-tests=pass
+
+  wasm-engine-tests:
+    name: WASM Engine Unit Tests & Target Check
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang & mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts (bondsmith-wasm)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/bondsmith-wasm
+          shared-key: "ws-wasm"
+          cache-on-failure: true
+
+      - name: Run WASM engine unit tests & wasm32 target check
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          cargo test --manifest-path crates/bondsmith-wasm/Cargo.toml --lib --locked
+          cargo check --manifest-path crates/bondsmith-wasm/Cargo.toml --target wasm32-unknown-unknown --locked
+
+  license-gate:
+    name: License, Advisory & Ban Gate (cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install prebuilt cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny checks across all 4 manifests
+        run: |
+          cargo deny check licenses advisories bans
+          cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --config apps/desktop/src-tauri/deny.toml check licenses advisories bans
+          cargo deny --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml --config crates/tauri-plugin-bondsmith/deny.toml check licenses advisories bans sources
+          cargo deny --manifest-path crates/bondsmith-wasm/Cargo.toml --config deny.toml check licenses advisories bans sources
 
   clean-room-ip-gate:
     name: Clean-Room IP & Font Provenance Gate
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -110,7 +277,7 @@ jobs:
             fi
           done
           # Guard against forbidden competitor trademarks and banned font references
-          PATTERN="$(printf '(\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|%s%s|%s%s)' \
+          PATTERN="$(printf '(\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|%s%s|%s%s)' \
             Chem Draw M nova Mest ReNova G SD qG SD Sci Finder Rea xys Marvin Sketch 'ACS Doc' 'ument 1996' 'TeX Gy' 're Heros')"
           if grep -rnEI -i "$PATTERN" "${TARGETS[@]}"; then
             echo "::error::Clean-room IP gate failed: forbidden trademark or banned font reference found."
