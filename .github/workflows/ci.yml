@@ -325,7 +325,7 @@ jobs:
           # Guard against forbidden competitor trademarks and banned font references
           PATTERN="$(printf '(\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|%s%s|%s%s)' \
             Chem Draw M nova Mest ReNova G SD qG SD Sci Finder Rea xys Marvin Sketch 'ACS Doc' 'ument 1996' 'TeX Gy' 're Heros')"
-          if grep -rnEI -i "$PATTERN" "${TARGETS[@]}"; then
+          if git grep -nEI -i "$PATTERN" -- "${TARGETS[@]}"; then
             echo "::error::Clean-room IP gate failed: forbidden trademark or banned font reference found."
             exit 1
           fi

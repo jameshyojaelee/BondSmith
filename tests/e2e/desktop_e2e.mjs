@@ -26,6 +26,12 @@ const argv = process.argv.slice(2);
 const DIST = resolve(argv.find((a) => !a.startsWith('--')) || join(ROOT, 'apps/desktop/dist'));
 const HEADED = argv.includes('--headed');
 const QUICK = argv.includes('--quick'); // skips the per-button reload dead-button sweep
+const ONLY_SWEEP = argv.includes('--only-sweep'); // runs only Phase 7 dead-button sweep
+const WORKERS_ARG = argv.find((a) => a.startsWith('--workers='));
+const SWEEP_WORKERS = Math.max(
+  1,
+  Math.min(12, Number(WORKERS_ARG ? WORKERS_ARG.split('=')[1] : process.env.BONDSMITH_E2E_WORKERS || 8) || 8),
+);
 const OUT = join(HERE, 'out');
 mkdirSync(OUT, { recursive: true });
 
@@ -91,26 +97,31 @@ const allUnmocked = new Set();
 const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|draw_validate_structure|scheme_list_templates|drag_phase_frame|ai_detect_providers|ai_list_models|ai_update_selection|mcp_get_hub_info|app_check_update|document_is_dirty|app_consume_pending_open_paths|spectra_get_multiplets|assign_list_links|chem_structure_to_name|chem_compute_descriptors|chem_simulate_isotope|chem_compute_stoichiometry|chem_search_names|chem_resolve_name|chem_list_templates|chem_generate_conformer_3d|nmr_predict_shifts|nmr_auto_assign|plugin:event\|.*)$/;
 let page;
 
+async function createAppPage({ clearStorage = true, extraInit = '', isolated = false, settleMs = 150 } = {}) {
+  const p = isolated ? await chrome.newIsolatedPage() : await chrome.newPage();
+  await p.init({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+  await p.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+  await p.addInitScript(MOCK);
+  if (extraInit) {
+    await p.addInitScript(extraInit);
+  }
+  await p.addInitScript(HELPERS);
+  if (clearStorage) {
+    await p.addInitScript(`try { if (!sessionStorage.getItem('e2e-clean')) { localStorage.clear(); sessionStorage.setItem('e2e-clean', '1'); } } catch {}`);
+  }
+  await p.goto(server.origin + '/');
+  await p.waitFor(`document.querySelector('.titlebar') && window.__ipcLog.some(e => e.cmd === 'draw_get_scene_binary')`, 10000, 20);
+  if (settleMs > 0) await sleep(settleMs);
+  return p;
+}
+
 async function freshPage({ clearStorage = true, extraInit = '' } = {}) {
   if (page) {
     allErrors.push(...page.errors.map((e) => ({ ...e, phase: page.phase })));
     for (const c of await page.eval('window.__ipcUnmocked').catch(() => [])) allUnmocked.add(c);
     await page.close();
   }
-  page = await chrome.newPage();
-  await page.init({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
-  await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
-  await page.addInitScript(MOCK);
-  if (extraInit) {
-    await page.addInitScript(extraInit);
-  }
-  await page.addInitScript(HELPERS);
-  if (clearStorage) {
-    await page.addInitScript(`try { if (!sessionStorage.getItem('e2e-clean')) { localStorage.clear(); sessionStorage.setItem('e2e-clean', '1'); } } catch {}`);
-  }
-  await page.goto(server.origin + '/');
-  await page.waitFor(`document.querySelector('.titlebar') && window.__ipcLog.some(e => e.cmd === 'draw_get_scene_binary')`, 10000);
-  await settle(250);
+  page = await createAppPage({ clearStorage, extraInit, isolated: false, settleMs: 180 });
   return page;
 }
 async function settle(ms = 180) {
@@ -171,6 +182,7 @@ async function hoverBadge(x, y) {
 }
 
 try {
+  if (!ONLY_SWEEP) {
   // =============================================================================
   // 0. Boot
   // =============================================================================
@@ -5029,49 +5041,108 @@ try {
     }
   }
 
+  } // end if (!ONLY_SWEEP)
+
   // =============================================================================
-  // 7. Dead-button sweep (each visible button on a fresh page)
+  // 7. Dead-button sweep (each visible button on a fresh isolated page, parallelized)
   // =============================================================================
   if (!QUICK) {
+    const modeTabMatchers = { draw: 'Draw', spectra: 'Spectra', assign: 'Assign' };
+    const collectButtonMeta = `(() => Array.from(document.querySelectorAll('button')).filter(b => {
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }).map((b, i) => {
+      const label = (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48);
+      const skip = b.matches('.mode-tab.is-active, .rail-btn.is-active, .style-option.is-active, .choice-btn.is-active, [aria-pressed="true"], [aria-checked="true"]') ||
+        (b.closest('.inspector-stack-bar') && b.nextElementSibling?.matches('button[aria-label^="Hide "][aria-pressed="true"]') && !b.parentElement?.querySelector(':scope > button[aria-label^="Remove "]')) ||
+        (b.disabled && b.matches('.study-tree .compound-action.danger'));
+      return { index: i, label, skip: Boolean(skip) };
+    }))()`;
+
+    async function waitForModeAndPark(p, modeKey, modeName) {
+      await p.key(modeKey, { modifiers: Meta });
+      await p.waitFor(`(document.querySelector('.mode-tab.is-active')?.textContent || '').includes(${JSON.stringify(modeName)})`, 5000, 15);
+      await p.eval(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      const tb = await p.eval(`window.__e2e.rect('.study-breadcrumb') || window.__e2e.rect('.titlebar')`);
+      if (tb) await p.mouse('mouseMoved', tb.x + 4, tb.y + tb.h / 2);
+      await sleep(120);
+    }
+
     for (const mode of ['draw', 'spectra', 'assign']) {
+      const modeKey = { draw: '1', spectra: '2', assign: '3' }[mode];
+      const modeName = modeTabMatchers[mode];
       page = await freshPage();
       page.phase = `sweep-${mode}`;
-      const modeKey = { draw: '1', spectra: '2', assign: '3' }[mode];
-      await page.key(modeKey, { modifiers: Meta });
-      await settle(400);
-      const buttons = await page.eval(`Array.from(document.querySelectorAll('button')).filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
-        .map((b, i) => (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48))`);
+      await waitForModeAndPark(page, modeKey, modeName);
+      const buttonMeta = await page.eval(collectButtonMeta);
       const dead = [];
-      const idempotent = []; // already-active selectors (re-selecting is a correct no-op)
-      for (let i = 0; i < buttons.length; i++) {
-        page = await freshPage();
-        page.phase = `sweep-${mode}`;
-        await page.key(modeKey, { modifiers: Meta });
-        await settle(350);
-        await parkMouse();
-        await settle(600);
-        const target = await page.eval(`(() => { const bs = Array.from(document.querySelectorAll('button')).filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
-          const b = bs[${i}]; if (!b) return null;
-          if (b.matches('.mode-tab.is-active, .rail-btn.is-active, .style-option.is-active, .choice-btn.is-active, [aria-pressed="true"], [aria-checked="true"]') ||
-              (b.closest('.inspector-stack-bar') && b.nextElementSibling?.matches('button[aria-label^="Hide "][aria-pressed="true"]') && !b.parentElement?.querySelector(':scope > button[aria-label^="Remove "]')) ||
-              (b.disabled && b.matches('.study-tree .compound-action.danger'))) return { skip: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48) };
-          b.id ||= 'e2e-btn-${i}';
-          window.__mut = 0; new MutationObserver(m => { window.__mut += m.filter(x => !(x.target.closest && x.target.closest('.hz-telemetry'))).length; }).observe(document.body, {subtree: true, childList: true, attributes: true, characterData: true});
-          window.__ipc0 = window.__ipcLog.length; window.__cv0 = window.__e2e.canvasStats()?.hash;
-          return (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48); })()`);
-        if (target === null) continue;
-        if (target.skip) {
-          idempotent.push(target.skip);
-          continue;
-        }
-        const btnId = await page.eval(`(() => { const bs = Array.from(document.querySelectorAll('button')).filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; }); return bs[${i}].id; })()`);
-        await page.clickSelector(`#${btnId}`);
-        await settle(400);
-        const eff = await page.eval(`({ mut: window.__mut, ipc: window.__ipcLog.length - window.__ipc0, canvas: window.__e2e.canvasStats()?.hash !== window.__cv0 })`);
-        const alive = eff.mut > 0 || eff.ipc > 0 || eff.canvas;
-        if (!alive) dead.push(target);
-      }
-      R.record('Dead buttons', `${mode}: ${buttons.length} visible buttons each produce DOM/IPC/canvas effect`, dead.length === 0, (dead.length ? `dead: ${dead.join(' ; ')}` : `${buttons.length - idempotent.length} alive`) + (idempotent.length ? ` · already-active (skipped): ${idempotent.join(' ; ')}` : ''));
+      const idempotent = buttonMeta.filter((b) => b.skip).map((b) => b.label);
+      const queue = buttonMeta.filter((b) => !b.skip);
+      let cursor = 0;
+
+      const workerCount = Math.min(SWEEP_WORKERS, Math.max(1, queue.length));
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          const wp = await chrome.newIsolatedPage();
+          await wp.init({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+          await wp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+          await wp.addInitScript(MOCK);
+          await wp.addInitScript(HELPERS);
+          await wp.addInitScript(`try { localStorage.clear(); sessionStorage.clear(); } catch {}`);
+          wp.phase = `sweep-${mode}`;
+          try {
+            while (true) {
+              const idx = cursor++;
+              if (idx >= queue.length) break;
+              const item = queue[idx];
+              await wp.goto(server.origin + '/');
+              await wp.waitFor(`document.querySelector('.titlebar') && window.__ipcLog.some(e => e.cmd === 'draw_get_scene_binary')`, 10000, 15);
+              await waitForModeAndPark(wp, modeKey, modeName);
+              const target = await wp.eval(`(() => {
+                const bs = Array.from(document.querySelectorAll('button')).filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+                const b = bs[${item.index}];
+                if (!b) return null;
+                if (b.matches('.mode-tab.is-active, .rail-btn.is-active, .style-option.is-active, .choice-btn.is-active, [aria-pressed="true"], [aria-checked="true"]') ||
+                    (b.closest('.inspector-stack-bar') && b.nextElementSibling?.matches('button[aria-label^="Hide "][aria-pressed="true"]') && !b.parentElement?.querySelector(':scope > button[aria-label^="Remove "]')) ||
+                    (b.disabled && b.matches('.study-tree .compound-action.danger'))) {
+                  return { skip: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48) };
+                }
+                b.id ||= 'e2e-btn-${item.index}';
+                window.__mut = 0;
+                new MutationObserver(m => { window.__mut += m.filter(x => !(x.target.closest && x.target.closest('.hz-telemetry'))).length; })
+                  .observe(document.body, {subtree: true, childList: true, attributes: true, characterData: true});
+                window.__ipc0 = window.__ipcLog.length;
+                window.__cv0 = window.__e2e.canvasStats()?.hash;
+                return { label: (b.getAttribute('aria-label') || b.title || b.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 48), btnId: b.id };
+              })()`);
+              if (target === null) continue;
+              if (target.skip) {
+                idempotent.push(target.skip);
+                continue;
+              }
+              await wp.clickSelector(`#${target.btnId}`);
+              // Poll every 20ms up to 400ms so alive buttons finish immediately while dead buttons still get the full 400ms grace window.
+              const alive = await wp.waitFor(
+                `(window.__mut > 0 || (window.__ipcLog.length - window.__ipc0) > 0 || window.__e2e.canvasStats()?.hash !== window.__cv0)`,
+                400,
+                20,
+              );
+              if (!alive) dead.push(target.label);
+              for (const c of await wp.eval('window.__ipcUnmocked').catch(() => [])) allUnmocked.add(c);
+            }
+          } finally {
+            allErrors.push(...wp.errors.map((e) => ({ ...e, phase: wp.phase })));
+            await wp.close();
+          }
+        }),
+      );
+      R.record(
+        'Dead buttons',
+        `${mode}: ${buttonMeta.length} visible buttons each produce DOM/IPC/canvas effect`,
+        dead.length === 0,
+        (dead.length ? `dead: ${dead.join(' ; ')}` : `${buttonMeta.length - idempotent.length} alive`)
+          + (idempotent.length ? ` · already-active (skipped): ${idempotent.join(' ; ')}` : ''),
+      );
     }
   } else {
     R.record('Dead buttons', 'Per-button reload sweep', null, 'skipped (--quick)');

@@ -74,6 +74,15 @@ export async function launchChrome({ headless = true, extraArgs = [] } = {}) {
       const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
       return new Page(browser, sessionId, targetId);
     },
+    async newIsolatedPage() {
+      const { browserContextId } = await browser.send('Target.createBrowserContext', {});
+      const { targetId } = await browser.send('Target.createTarget', {
+        url: 'about:blank',
+        browserContextId,
+      });
+      const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+      return new Page(browser, sessionId, targetId, browserContextId);
+    },
   };
 }
 
@@ -119,19 +128,21 @@ class CdpConnection {
 }
 
 export class Page {
-  constructor(conn, sessionId, targetId) {
+  constructor(conn, sessionId, targetId, browserContextId = null) {
     this.conn = conn;
     this.sessionId = sessionId;
     this.targetId = targetId;
+    this.browserContextId = browserContextId;
     this.handlers = new Map();
     this.errors = []; // {source, text}
     this.network = []; // {url, status, type}
     this.failedRequests = [];
-    conn.listeners.add((msg) => {
+    this._onConnMessage = (msg) => {
       if (msg.sessionId !== this.sessionId) return;
       const hs = this.handlers.get(msg.method);
       if (hs) for (const h of hs) h(msg.params);
-    });
+    };
+    conn.listeners.add(this._onConnMessage);
   }
   send(method, params = {}) {
     return this.conn.send(method, params, this.sessionId);
@@ -315,9 +326,18 @@ export class Page {
   }
 
   async close() {
+    this.conn.listeners.delete(this._onConnMessage);
+    this.handlers.clear();
     try {
       await this.conn.send('Target.closeTarget', { targetId: this.targetId });
     } catch {}
+    if (this.browserContextId) {
+      try {
+        await this.conn.send('Target.disposeBrowserContext', {
+          browserContextId: this.browserContextId,
+        });
+      } catch {}
+    }
   }
 }
 
@@ -335,13 +355,21 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-/** Serves `root` at `/` (SPA fallback to index.html). Logs 404s. */
+/** Serves `root` at `/` (SPA fallback to index.html). Logs 404s. Caches immutable dist assets in memory. */
 export async function serveStatic(root) {
   const misses = [];
+  const cache = new Map();
+  const rootPrefix = normalize(root + sep);
+  const rootNorm = normalize(root);
   const server = createServer((req, res) => {
     const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    const cached = cache.get(urlPath);
+    if (cached) {
+      res.writeHead(200, cached.headers);
+      return res.end(cached.body);
+    }
     let file = normalize(join(root, urlPath));
-    if (!file.startsWith(normalize(root + sep)) && file !== normalize(root)) {
+    if (!file.startsWith(rootPrefix) && file !== rootNorm) {
       res.writeHead(403);
       return res.end();
     }
@@ -353,8 +381,14 @@ export async function serveStatic(root) {
       res.writeHead(404);
       return res.end('not found');
     }
-    res.writeHead(200, { 'Content-Type': MIME[extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-    res.end(readFileSync(file));
+    const body = readFileSync(file);
+    const headers = {
+      'Content-Type': MIME[extname(file)] || 'application/octet-stream',
+      'Cache-Control': 'public, max-age=3600',
+    };
+    cache.set(urlPath, { headers, body });
+    res.writeHead(200, headers);
+    res.end(body);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
