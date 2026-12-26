@@ -65,6 +65,7 @@ export interface BatchNmrImportRequest {
   readonly rootFolder: string;
   readonly samples: readonly BatchNmrSampleGroup[];
   readonly options: BatchNmrProcessOptions;
+  readonly isDemo?: boolean;
 }
 
 export interface BatchNmrImportReceipt {
@@ -798,6 +799,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
   useModalFocusTrap(open, dialogRef);
 
   const [rootFolder, setRootFolder] = useState(initialRootFolder);
+  const [isDemoBatch, setIsDemoBatch] = useState(false);
   const [samples, setSamples] = useState<readonly BatchNmrSampleGroup[]>(
     () => initialSamples ?? [],
   );
@@ -874,6 +876,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
           const found = await onScanFolder(folderPath);
           if (!mountedRef.current || seq !== scanSeqRef.current) return;
           setRootFolder(folderPath);
+          setIsDemoBatch(false);
           setSamples(applyAutoMatches(found));
         } catch (err) {
           if (!mountedRef.current || seq !== scanSeqRef.current) return;
@@ -891,6 +894,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
         }
       } else {
         setRootFolder(folderPath);
+        setIsDemoBatch(true);
         setSamples(applyAutoMatches(SAMPLE_BATCH_NMR_GROUPS));
       }
     },
@@ -932,6 +936,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
       if (!files || files.length === 0) return;
       const grouped = groupDroppedFilesToSamples(files, studyCompounds);
       setRootFolder(grouped.rootFolder);
+      setIsDemoBatch(false);
       setSamples(grouped.samples);
       setReceipt(null);
       setProgressPct(0);
@@ -966,6 +971,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
         }
         const grouped = groupDroppedFilesToSamples(files, studyCompounds);
         setRootFolder(grouped.rootFolder);
+        setIsDemoBatch(false);
         setSamples(grouped.samples);
         setReceipt(null);
         setProgressPct(0);
@@ -1042,10 +1048,11 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
       rootFolder: rootFolder || "NMR_Acquisition_Batch",
       samples: selectedSamples,
       options,
+      isDemo: isDemoBatch,
     };
 
     try {
-      if (onImportBatch && nativeFsAvailable) {
+      if (onImportBatch && (nativeFsAvailable || isDemoBatch)) {
         const res = await onImportBatch(req, (pct, stage, sampleId) => {
           if (!mountedRef.current) return;
           setProgressPct(Math.max(0, Math.min(100, Math.round(pct))));
@@ -1053,9 +1060,9 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
           setActiveSampleId(sampleId ?? null);
         });
         if (!mountedRef.current) return;
-        setProgressPct(100);
+        setProgressPct(res.ok ? 100 : 0);
         setActiveSampleId(null);
-        setProgressStage(res.ok ? "Batch auto-processing complete" : "Completed with warnings");
+        setProgressStage(res.ok ? "Batch auto-processing complete" : "");
         if (res.ok) {
           setSamples((prev) =>
             prev.map((row) =>
@@ -1102,6 +1109,8 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
+      setProgressPct(0);
+      setProgressStage("");
       setReceipt({
         ok: false,
         importedSamples: 0,
@@ -1121,8 +1130,10 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
     processing,
     selectedSamples,
     rootFolder,
+    isDemoBatch,
     options,
     onImportBatch,
+    nativeFsAvailable,
     enabledExperimentCount,
     totalImpurities,
   ]);
@@ -1200,7 +1211,9 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
                 {scanning
                   ? "Scanning acquisition directory..."
                   : rootFolder
-                    ? "Acquisition Root Folder"
+                    ? isDemoBatch
+                      ? "Acquisition Root Folder (Demo Preview — Not on Disk)"
+                      : "Acquisition Root Folder"
                     : "Drop an NMR acquisition root folder here"}
               </span>
               <span className="bs-bnmr-drop-path">
@@ -1215,6 +1228,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
                   disabled={isBusy}
                   onClick={() => {
                     setRootFolder("2026-12-24_Suzuki_Panel");
+                    setIsDemoBatch(true);
                     setSamples(applyAutoMatches(SAMPLE_BATCH_NMR_GROUPS));
                     setReceipt(null);
                   }}

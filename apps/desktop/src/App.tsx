@@ -5980,14 +5980,54 @@ export const App: React.FC = () => {
       onProgress?: (pct: number, stage: string, activeSampleId?: string) => void,
     ): Promise<BatchNmrImportReceipt> => {
       onProgress?.(30, `Processing ${req.samples.length} sample group(s)...`, req.samples[0]?.id);
-      const res = await batchProcessNmrFolder({
-        root_folder: req.rootFolder,
-        auto_phase_and_baseline: req.options.autoPhaseAndBaseline,
-        auto_reference_solvent: req.options.autoReferenceSolvent,
-        screen_fulmer_impurities: req.options.screenFulmerImpurities,
-        auto_link_2d_correlations: req.options.autoLink2DCorrelations,
-        sample_ids: req.samples.map((s) => s.id),
-      });
+      let res: {
+        ok?: boolean;
+        imported_samples?: number;
+        imported_experiments?: number;
+        matched_compounds?: number;
+        impurities_flagged?: number;
+        elapsed_ms?: number;
+        message?: string;
+        samples?: typeof req.samples;
+      };
+      if (req.isDemo) {
+        const t0 = performance.now();
+        for (let i = 0; i < req.samples.length; i++) {
+          const grp = req.samples[i];
+          if (!grp) continue;
+          onProgress?.(
+            30 + Math.round(((i + 1) / Math.max(1, req.samples.length)) * 55),
+            `Simulating auto-phase, arPLS baseline & Fulmer screen for ${grp.sampleCode}...`,
+            grp.id,
+          );
+          await new Promise((resolve) => window.setTimeout(resolve, 110));
+        }
+        const expCount = req.samples.reduce(
+          (sum, g) => sum + g.experiments.filter((e) => e.enabled !== false).length,
+          0,
+        );
+        res = {
+          ok: true,
+          imported_samples: req.samples.length,
+          imported_experiments: expCount,
+          matched_compounds: req.samples.filter((s) => Boolean(s.matchedCompoundId)).length,
+          impurities_flagged: req.options.screenFulmerImpurities
+            ? req.samples.reduce((sum, g) => sum + g.impurities.length, 0)
+            : 0,
+          elapsed_ms: Math.round(performance.now() - t0),
+          message: `Demo preview applied (${expCount} spectra across ${req.samples.length} sample groups). Choose a local acquisition folder to process real FID files.`,
+          samples: req.samples,
+        };
+      } else {
+        res = await batchProcessNmrFolder({
+          root_folder: req.rootFolder,
+          auto_phase_and_baseline: req.options.autoPhaseAndBaseline,
+          auto_reference_solvent: req.options.autoReferenceSolvent,
+          screen_fulmer_impurities: req.options.screenFulmerImpurities,
+          auto_link_2d_correlations: req.options.autoLink2DCorrelations,
+          sample_ids: req.samples.map((s) => s.id),
+        });
+      }
       onProgress?.(90, "Updating study spectra badges...");
       const nextByCompound: Record<string, CompoundSpectrumBadge[]> = {};
       for (const grp of res.samples ?? req.samples) {
