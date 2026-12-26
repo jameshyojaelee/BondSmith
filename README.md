@@ -14,13 +14,13 @@
 
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/bondsmith-commercial-poster.png" />
-    <img src="assets/bondsmith-commercial.webp" alt="BondSmith v1.1.0 demo: drawing a reaction scheme, processing 1D and 2D NMR, ranking candidate structures, and exporting Supporting Information" width="100%" />
+    <img src="assets/bondsmith-commercial.webp" alt="BondSmith v1.2.0 demo: drawing a reaction scheme, processing 1D and 2D NMR, ranking candidate structures, and exporting Supporting Information" width="100%" />
   </picture>
 
   <p>
     <img src="https://img.shields.io/badge/license-MIT-c81e32?style=flat-square&labelColor=111318" alt="License: MIT" />
     <img src="https://img.shields.io/badge/copyleft-0%25%20GPL%2FLGPL%2FODbL-272c36?style=flat-square&labelColor=111318" alt="No GPL, LGPL, or ODbL code" />
-    <img src="https://img.shields.io/badge/v1.1.0-1D%2F2D%20NMR%20%2B%20Interop%20%2B%20SI-c81e32?style=flat-square&labelColor=111318" alt="Version 1.1.0" />
+    <img src="https://img.shields.io/badge/v1.2.0-1D%2F2D%20NMR%20%2B%20Interop%20%2B%20SI-c81e32?style=flat-square&labelColor=111318" alt="Version 1.2.0" />
   </p>
   <p>
     <sub><a href="https://jameshyojaelee.github.io/BondSmith/guide/">Guide book</a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases">All releases</a> · <a href="https://openscienceinfra.com">Open Science Infra</a></sub>

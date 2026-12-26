@@ -20,7 +20,7 @@ thiserror = { workspace = true }
 libc = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-bondsmith-memfs = { path = "../bondsmith-memfs", version = "1.1.0" }
+bondsmith-memfs = { path = "../bondsmith-memfs", version = "1.2.0" }
 
 [dev-dependencies]
 serde_json = { version = "1.0", features = ["float_roundtrip"] }

@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "bondsmith-ai"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chem-layout",
  "chem-model",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "bondsmith-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "bondsmith-ai",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "bondsmith-memfs"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "bumpalo"
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "chem-clipboard"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "chem-layout"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chem-model",
  "chem-rdkit-bridge",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "chem-model"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bondsmith-memfs",
  "libc",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "chem-rdkit-bridge"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "libc",
  "libloading",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "chem-render"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "chem-layout",
@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-dsp"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "num-complex",
@@ -3330,7 +3330,7 @@ dependencies = [
 
 [[package]]
 name = "spectra-io"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "bondsmith-memfs",
@@ -3645,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-bondsmith"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "bondsmith-ai",

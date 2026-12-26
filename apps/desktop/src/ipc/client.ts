@@ -1343,7 +1343,7 @@ export async function getRuntimeStatus(): Promise<RuntimeStatus> {
   }
   return {
     app_name: "BondSmith",
-    version: "1.1.0",
+    version: "1.2.0",
     promotion_status: "non_mac_os",
     low_power_mode: false,
     rdkit_ready: false,

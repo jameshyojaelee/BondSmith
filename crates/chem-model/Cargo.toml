@@ -22,7 +22,7 @@ zip = { version = "9.10", default-features = false, features = ["deflate-flate2-
 libc = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-bondsmith-memfs = { path = "../bondsmith-memfs", version = "1.1.0" }
+bondsmith-memfs = { path = "../bondsmith-memfs", version = "1.2.0" }
 
 [lints]
 workspace = true

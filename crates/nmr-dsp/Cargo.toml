@@ -13,7 +13,7 @@ blake3 = "1.8"
 num-complex = { version = "0.4", features = ["serde"] }
 rustfft = "6.4"
 serde = { workspace = true }
-spectra-io = { path = "../spectra-io", version = "1.1.0" }
+spectra-io = { path = "../spectra-io", version = "1.2.0" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
