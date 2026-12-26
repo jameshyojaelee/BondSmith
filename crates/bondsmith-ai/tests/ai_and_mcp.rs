@@ -6802,7 +6802,9 @@ fn p0_bs_4_mcp_worker_thread_answers_ping_and_handles_cancellation() {
         assert_eq!(ping_val["id"], 102, "ping must answer immediately while worker is blocked");
         assert_eq!(ping_val["result"], json!({}));
 
-        // 3. Cancel in-flight request 101, then release the worker and send a follow-up tool call (id=103).
+        // 3. Cancel in-flight request 101, synchronize via a barrier `ping` (id=1025) so the
+        // reader thread is guaranteed to have registered `notifications/cancelled` before the
+        // blocked worker is released, then send a follow-up tool call (id=103).
         writeln!(
             client_write,
             "{}",
@@ -6816,6 +6818,25 @@ fn p0_bs_4_mcp_worker_thread_answers_ping_and_handles_cancellation() {
         writeln!(
             client_write,
             "{}",
+            json!({ "jsonrpc": "2.0", "id": 1025, "method": "ping" })
+        )
+        .unwrap();
+        client_write.flush().unwrap();
+
+        let mut barrier_line = String::new();
+        client_read
+            .read_line(&mut barrier_line)
+            .expect("read cancellation barrier ping");
+        let barrier_val: Value =
+            serde_json::from_str(barrier_line.trim()).expect("valid barrier JSON-RPC");
+        assert_eq!(
+            barrier_val["id"], 1025,
+            "barrier ping must confirm notifications/cancelled was processed before releasing worker"
+        );
+
+        writeln!(
+            client_write,
+            "{}",
             json!({
                 "jsonrpc": "2.0",
                 "id": 103,
@@ -6826,8 +6847,6 @@ fn p0_bs_4_mcp_worker_thread_answers_ping_and_handles_cancellation() {
         .unwrap();
         client_write.flush().unwrap();
 
-        // Give the main loop a brief moment to register `notifications/cancelled` before worker unblocks.
-        thread::sleep(Duration::from_millis(25));
         let _ = release_tx.send(());
         let _ = client_write.shutdown(std::net::Shutdown::Write);
 
