@@ -294,6 +294,24 @@ test("boots without RDKit and draws the start structure from a BSDS buffer", asy
   assert.ok(scene);
 });
 
+test("editing a styled exponent or index keeps one pair of emphasis markers", () => {
+  for (const [style, marks] of [
+    [{ bold: true }, "**"],
+    [{ italic: true }, "*"],
+    [{ bold: true, italic: true }, "***"],
+  ]) {
+    const runs = [
+      { ...style, text: "10" },
+      { ...style, text: "−3", script: "super" },
+      { ...style, text: " k" },
+      { ...style, text: "1", script: "sub" },
+    ];
+    assert.equal(client.richTextToMarkup({ runs }), `${marks}10^{−3} k_{1}${marks}`);
+  }
+  const runs = [{ text: "**", italic: true, script: "super" }, { text: " note" }];
+  assert.equal(client.richTextToMarkup({ runs }), "*^{**}* note");
+});
+
 test("applies, undoes and saves a drawing edit", async () => {
   const start = (await client.fetchSceneJson()).atoms.length;
   const receipt = await client.applyDrawEdit({ op: "bond_at_point", x: 300, y: 300, preset: "single" });
