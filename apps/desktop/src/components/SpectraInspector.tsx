@@ -1195,6 +1195,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
     baseline: state.arplsEnabled || (effectiveBaselineMode === "spline_knots" && effectiveSplineKnots.length >= 2),
     reference: state.solventRefMatched || Math.abs(state.manualShiftDeltaPpm) > 1e-4,
   };
+  const signedPpm = (v: number): string => `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(3)} ppm`;
   const noSpectrum = !state.loadedFolder && !state.rawSha256;
   const stepToggle = (step: RecipeStep, label: string, on: boolean): React.ReactElement => (
     <label
@@ -3864,10 +3865,11 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             </div>
             <div className="recipe-step-detail mono">
               {state.solventRefMatched && state.solventRefPpm != null
-                ? `${state.solventName} → ${state.solventRefPpm.toFixed(2)} ppm (Fulmer 2010)`
-                : `${state.solventName} · unreferenced`}
-              {Math.abs(state.manualShiftDeltaPpm) > 1e-4 &&
-                ` · Δ ${state.manualShiftDeltaPpm >= 0 ? "+" : ""}${state.manualShiftDeltaPpm.toFixed(3)} ppm`}
+                ? `${state.solventName} signal set to ${state.solventRefPpm.toFixed(2)} ppm`
+                : `${state.solventName} · axis as measured`}
+              {state.solventRefMatched && state.solventRefDeltaPpm != null &&
+                ` · axis moved ${signedPpm(state.solventRefDeltaPpm)}`}
+              {Math.abs(state.manualShiftDeltaPpm) > 1e-4 && ` · by hand ${signedPpm(state.manualShiftDeltaPpm)}`}
             </div>
           </li>
         </ol>

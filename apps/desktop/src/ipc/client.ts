@@ -430,6 +430,7 @@ export interface SpectraLoadedDto {
   readonly arpls_log10_lambda: number;
   readonly solvent_ref_ppm: number | null;
   readonly solvent_ref_matched: boolean;
+  readonly solvent_ref_delta_ppm?: number | null;
   readonly offset_ppm: number;
   readonly sw_ppm: number;
   readonly ppm_left: number;

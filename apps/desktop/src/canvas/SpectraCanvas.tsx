@@ -478,6 +478,8 @@ export interface SpectraState {
   readonly solventName: string;
   readonly solventRefPpm: number | null;
   readonly solventRefMatched: boolean;
+  /** How far the solvent reference moved the axis. */
+  readonly solventRefDeltaPpm?: number | null;
   /** A signal set to a shift by hand, and the axis correction that came from it. */
   readonly handRef?: { readonly ppm: number; readonly delta: number } | null;
   readonly nucleus: string;
@@ -3531,16 +3533,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (refPpm !== null && !isPrint && !chromatogramOverlayRef.current && figure?.opts.reference !== false) {
         const refX = ppmToX(refPpm, cssW, ppmL, ppmR);
         const blue = figure && onePeakColor ? pal.axisLabel : resolvedTheme === "dark" && !figure ? "#60a5fa" : "#2563eb";
-        const halfPpm = 10 / Math.max(1, s.spectrometerMhz);
-        if (refX >= PAD_LEFT && refX <= cssW - PAD_RIGHT) {
-          const half = Math.max(4, Math.abs(ppmToX(refPpm - halfPpm, cssW, ppmL, ppmR) - refX));
-          const from = Math.max(PAD_LEFT, refX - half);
-          ctx.save();
-          ctx.globalAlpha = 0.14;
-          ctx.fillStyle = "#2563eb";
-          ctx.fillRect(from, padTop, Math.min(cssW - PAD_RIGHT, refX + half) - from, expPlotH);
-          ctx.restore();
-        }
+        const halfPpm = 2 / Math.max(1, s.spectrometerMhz);
         // A label that is there already turns blue instead of getting a second one beside it.
         let nearest = -1;
         pendingPeakLabels.forEach((l, i) => {
