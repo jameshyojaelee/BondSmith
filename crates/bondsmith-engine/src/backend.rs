@@ -110,6 +110,9 @@ pub struct SpectraLoadedDto {
     pub arpls_log10_lambda: f64,
     pub solvent_ref_ppm: Option<f64>,
     pub solvent_ref_matched: bool,
+    /// How far the solvent reference moved the axis.
+    #[serde(default)]
+    pub solvent_ref_delta_ppm: Option<f64>,
     pub offset_ppm: f64,
     pub sw_ppm: f64,
     pub ppm_left: f64,
@@ -13033,6 +13036,7 @@ fn build_spectra_dto(
         arpls_log10_lambda,
         solvent_ref_ppm,
         solvent_ref_matched: p.solvent_ref.is_some(),
+        solvent_ref_delta_ppm: p.solvent_ref.as_ref().map(|r| r.delta_ppm),
         offset_ppm: p.offset_ppm,
         sw_ppm: p.sw_ppm,
         ppm_left: p.offset_ppm,

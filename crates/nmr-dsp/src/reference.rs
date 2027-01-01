@@ -490,6 +490,90 @@ fn score_deuterium_multiplet(
     }
 }
 
+/// How far a residual singlet may be moved when it is a single line, much lower than the signals
+/// of the compound around it. A tall one may just as well be the compound itself.
+const MAX_CLEAR_SINGLET_SHIFT_PPM: f64 = 0.08;
+
+/// Does a line look like a residual solvent singlet, or like a line of a multiplet?
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LineLook {
+    Single,
+    /// An equal line lies within a usual coupling.
+    Paired,
+    /// The top itself is split by a small coupling.
+    Split,
+}
+
+/// Width of a line in bins at 60 % of its height.
+fn line_width(spec: &[f64], k: usize) -> usize {
+    let level = 0.6 * spec[k];
+    let side = |step: isize| -> usize {
+        let mut n = 0_usize;
+        let mut at = k.checked_add_signed(step);
+        while let Some(v) = at.and_then(|i| spec.get(i))
+            && *v > level
+            && n < 4096
+        {
+            n += 1;
+            at = at.and_then(|i| i.checked_add_signed(step));
+        }
+        n
+    };
+    side(-1) + side(1) + 1
+}
+
+fn line_look(
+    spec: &[f64],
+    k: usize,
+    maxima: &[(usize, f64)],
+    hz_per_bin: f64,
+    sigma: f64,
+) -> LineLook {
+    let height = spec[k];
+    let width = line_width(spec, k) as f64;
+    let mut look = LineLook::Single;
+    for &(other, h) in maxima {
+        let hz = other.abs_diff(k) as f64 * hz_per_bin;
+        if other == k || hz > 12.0 || h < 0.5 * height || h > 2.0 * height {
+            continue;
+        }
+        let valley = spec[k.min(other)..=k.max(other)].iter().copied().fold(f64::INFINITY, f64::min);
+        let lower = h.min(height);
+        if valley > 0.95 * lower || lower - valley < 4.0 * sigma {
+            continue; // a ripple on one top
+        }
+        if hz <= 3.0 {
+            return LineLook::Split;
+        }
+        let ratio = line_width(spec, other) as f64 / width;
+        if (1.0 / 1.5..=1.5).contains(&ratio) {
+            look = LineLook::Paired;
+        }
+    }
+    look
+}
+
+/// How far HOD is looked for around its expected shift when it stands out by its height.
+const D2O_HOD_REACH_PPM: f64 = 0.20;
+/// How many times higher than every other signal it must be.
+const D2O_HOD_DOMINANCE: f64 = 5.0;
+
+/// The one candidate within [`D2O_HOD_REACH_PPM`] of the target that is far higher than every
+/// other one in the search window.
+fn dominant_candidate(
+    candidates: &[(usize, f64)],
+    ppm_of: impl Fn(usize) -> f64,
+    target_ppm: f64,
+) -> Option<usize> {
+    let &(top, height) = candidates.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let at = ppm_of(top);
+    // Ripples on its own top are not another signal.
+    let alone = candidates
+        .iter()
+        .all(|&(k, h)| h * D2O_HOD_DOMINANCE <= height || (ppm_of(k) - at).abs() < 0.01);
+    ((at - target_ppm).abs() <= D2O_HOD_REACH_PPM && alone).then_some(top)
+}
+
 /// Auto-reference a real 1D spectrum (`k = 0` at `offset_ppm`, decreasing by `sw_ppm / N` per bin)
 /// against the Fulmer (2010) / Gottlieb (1997) solvent residual peak.
 ///
@@ -681,6 +765,18 @@ pub fn auto_reference_solvent_with_window(
     // lets a weak on-target residual peak (down to ~1% of a nearby aromatic analyte) win, while
     // log-amplitude ensures genuine shifted solvent peaks beat tiny (1e-4) sinc truncation
     // ripples on unapodized spectra.
+    let proton_singlet = mult == SolventMultiplet::Singlet && matches!(nuc.as_str(), "1H" | "H1");
+    // Neighbours count also just outside the search window.
+    let maxima: Vec<(usize, f64)> = if proton_singlet {
+        let pad = (15.0 / hz_per_bin) as usize;
+        (k_start.saturating_sub(pad).max(1)..=(k_end + pad).min(n - 2))
+            .filter(|&k| spec[k] >= min_height && spec[k] >= spec[k - 1] && spec[k] > spec[k + 1])
+            .map(|k| (k, spec[k]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let look_of = |k: usize| line_look(spec, k, &maxima, hz_per_bin, sigma);
     let mut best: Option<(f64, usize, f64, bool)> = None;
     for &(k, h) in &candidates {
         let (pat_score, verified) = score_deuterium_multiplet(spec, k, mult, j_bins);
@@ -693,7 +789,13 @@ pub fn auto_reference_solvent_with_window(
         } else {
             let near_bonus = 1.2 / (1.0 + (dist_ppm / 0.025).powi(2));
             let log_amp = amp_norm.max(1.0e-6).log10();
-            1.5 * pat_score + near_bonus + 0.5 * log_amp - 0.5 * dist_frac
+            // A line of a multiplet is no residual solvent, however near it lies.
+            let multiplet_penalty = match if proton_singlet { look_of(k) } else { LineLook::Single } {
+                LineLook::Single => 0.0,
+                LineLook::Paired => 0.8,
+                LineLook::Split => 1.1,
+            };
+            1.5 * pat_score + near_bonus + 0.5 * log_amp - 0.5 * dist_frac - multiplet_penalty
         };
         if !total.is_finite() {
             continue;
@@ -701,6 +803,15 @@ pub fn auto_reference_solvent_with_window(
         if best.is_none_or(|b| total > b.0) {
             best = Some((total, k, pat_score, verified));
         }
+    }
+
+    // HOD moves with temperature, pH and salt, so for D2O a small signal may sit closer to the
+    // expected shift than the water itself. One signal far above all others here is the water.
+    let water = (solvent == Solvent::D2O)
+        .then(|| dominant_candidate(&candidates, |k| ppm_of(k as f64), target_ppm))
+        .flatten();
+    if let Some(k) = water {
+        best = Some((0.0, k, 1.0, true));
     }
 
     let (_, best_k, pattern_score, multiplet_verified) = best?;
@@ -720,7 +831,16 @@ pub fn auto_reference_solvent_with_window(
     // axis unshifted over locking a singlet onto a nearby analyte peak > 0.02 ppm away.
     if mult == SolventMultiplet::Singlet
         && search_half_ppm_override.is_some()
-        && delta_ppm.abs() > MAX_TIGHT_SINGLET_SHIFT_PPM
+        && water.is_none()
+        && delta_ppm.abs()
+            > if proton_singlet
+                && spec[best_k] <= 0.5 * win_max
+                && look_of(best_k) == LineLook::Single
+            {
+                MAX_CLEAR_SINGLET_SHIFT_PPM
+            } else {
+                MAX_TIGHT_SINGLET_SHIFT_PPM
+            }
     {
         return None;
     }
@@ -738,6 +858,64 @@ pub fn auto_reference_solvent_with_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Aromatic region of a real mixture: residual CHCl3 at 7.216 between multiplets, one of them
+    /// right at 7.26.
+    #[test]
+    fn chloroform_is_the_single_line_not_the_multiplet_at_7_26() {
+        let (n, offset, sw_hz, sf) = (131_072_usize, 12.0, 8000.0, 400.0);
+        let aromatic = [
+            (7.3475, 150.0), (7.3285, 190.0), (7.3080, 110.0), (7.3025, 50.0), (7.2815, 78.0),
+            (7.2787, 70.0), (7.2595, 76.0), (7.2570, 72.0), (7.1935, 330.0), (7.1905, 330.0),
+            (7.1745, 450.0), (7.1720, 470.0), (7.1565, 340.0), (7.1030, 430.0), (7.0890, 430.0),
+        ];
+        let spectrum = |lines: &[(f64, f64)]| -> Vec<f64> {
+            (0..n)
+                .map(|i| {
+                    let hz = (offset - i as f64 * (sw_hz / sf) / n as f64) * sf;
+                    let noise = 0.05 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0);
+                    noise + lines.iter().map(|(ppm, h)| h / (1.0 + ((hz - ppm * sf) / 0.45).powi(2))).sum::<f64>()
+                })
+                .collect()
+        };
+        let lock = |lines: &[(f64, f64)], tight: Option<f64>| {
+            auto_reference_solvent_with_window(&spectrum(lines), offset, sw_hz, sf, "1H", "CDCl3", None, tight)
+                .map(|r| r.observed_ppm)
+        };
+        let with = [&aromatic[..], &[(7.2160, 150.0)]].concat();
+        for tight in [None, Some(0.20)] {
+            let found = lock(&with, tight);
+            assert!((found.unwrap() - 7.216).abs() < 1e-3, "{found:?}");
+        }
+        // Without chloroform a calibrated axis is better left alone than moved to an aromatic line.
+        assert!(lock(&aromatic, Some(0.20)).is_none_or(|ppm| (ppm - 7.26).abs() > 0.01));
+    }
+
+    #[test]
+    fn d2o_locks_onto_the_big_water_signal_not_a_small_one_at_the_expected_shift() {
+        let (n, offset, sw_hz, sf) = (32_768_usize, 12.0, 6400.0, 400.0);
+        let spectrum = |lines: &[(f64, f64)]| -> Vec<f64> {
+            (0..n)
+                .map(|i| {
+                    let hz = (offset - i as f64 * (sw_hz / sf) / n as f64) * sf;
+                    let noise = 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0);
+                    noise + lines.iter().map(|(ppm, h)| h / (1.0 + ((hz - ppm * sf) / 0.8).powi(2))).sum::<f64>()
+                })
+                .collect()
+        };
+        let lock = |lines: &[(f64, f64)], tight: Option<f64>| {
+            auto_reference_solvent_with_window(&spectrum(lines), offset, sw_hz, sf, "1H", "D2O", None, tight)
+                .map(|r| r.observed_ppm)
+        };
+        let target = d2o_hod_ppm(298.15);
+        for tight in [None, Some(0.20)] {
+            let found = lock(&[(target - 0.09, 1.0), (target, 0.035), (target + 0.17, 0.08)], tight);
+            assert!((found.unwrap() - (target - 0.09)).abs() < 1e-3, "{found:?}");
+            // Suppressed water beside taller signals: the expected shift still decides.
+            let found = lock(&[(target - 0.12, 0.5), (target, 0.3), (target + 0.17, 0.4)], tight);
+            assert!((found.unwrap() - target).abs() < 1e-3, "{found:?}");
+        }
+    }
 
     #[test]
     fn iupac_xi_ratios_propagate_accurately() {
