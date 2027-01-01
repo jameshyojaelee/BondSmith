@@ -305,6 +305,81 @@ impl RawMatrix2D {
     }
 }
 
+/// Row, phase in degrees and height of every peak, given two spectra a quarter turn apart in F1.
+///
+/// The phase of a line is symmetric about its top, so weighing the points around it by their
+/// height gives the phase there, also when the top is between two points.
+#[allow(clippy::cast_precision_loss)]
+fn phases_at_peaks(a: &Processed2D, b: &Processed2D, top: f64) -> Vec<(f64, f64, f64)> {
+    /// Lowest peak, as a part of the tallest one and of the tallest in its column: t1 noise lies
+    /// in the columns of tall peaks.
+    const LOWEST: f64 = 0.05;
+    const IN_COLUMN: f64 = 0.15;
+    const AROUND: usize = 3;
+    let (rows, cols) = (a.rows_f1, a.cols_f2);
+    let (half, water) = (cols / 2, cols / 40);
+    let point = |i: usize, j: usize| Complex64::new(a.real[i * cols + j], b.real[i * cols + j]);
+    let mut out = Vec::new();
+    for j in (1..cols.saturating_sub(1)).filter(|j| j.abs_diff(half) > water) {
+        let column: Vec<f64> = (0..rows).map(|i| point(i, j).norm()).collect();
+        let tallest = column.iter().fold(0.0_f64, |m, v| m.max(*v));
+        let lowest = (LOWEST * top).max(IN_COLUMN * tallest);
+        for i in AROUND..rows.saturating_sub(AROUND) {
+            let v = column[i];
+            let here = i - AROUND..=i + AROUND;
+            if v < lowest
+                || column[here.clone()].iter().any(|w| *w > v)
+                || point(i, j - 1).norm() > v
+                || point(i, j + 1).norm() > v
+            {
+                continue;
+            }
+            let (mut sum, mut row, mut weight) = (Complex64::new(0.0, 0.0), 0.0, 0.0);
+            for k in here {
+                let w = column[k] * column[k];
+                sum += point(k, j) * w;
+                row += k as f64 * w;
+                weight += w;
+            }
+            out.push((row / weight, sum.arg().to_degrees(), v));
+        }
+    }
+    out
+}
+
+/// Line through phases (degrees, known up to half turns) at places along an axis, weighed by
+/// height: the phase at zero and the slope. The slope is zero unless it is well above its error.
+#[allow(clippy::cast_precision_loss)]
+fn fit_phase_line(peaks: &[(f64, f64, f64)]) -> Option<(f64, f64)> {
+    /// How many times its error a slope has to be, and the steepest one looked for.
+    const SURE: f64 = 4.0;
+    const STEEPEST: i32 = 90;
+    let weight: f64 = peaks.iter().map(|p| p.2).sum();
+    if peaks.is_empty() || weight <= 0.0 {
+        return None;
+    }
+    // Twice the angle is the same for both signs of a peak. The length of the sum tells how well
+    // the phases agree, its direction what they agree on.
+    let agreed = |slope: f64| {
+        let turn = |p: &(f64, f64, f64)| Complex64::from_polar(p.2, (2.0 * (p.1 - slope * p.0)).to_radians());
+        peaks.iter().map(turn).sum::<Complex64>() / weight
+    };
+    let at = |z: Complex64| z.arg().to_degrees() / 2.0;
+    let flat = agreed(0.0);
+    let slope = (-STEEPEST..=STEEPEST)
+        .map(f64::from)
+        .max_by(|x, y| agreed(*x).norm().total_cmp(&agreed(*y).norm()))?;
+    let steep = agreed(slope);
+    let mean = peaks.iter().map(|p| p.0 * p.2).sum::<f64>() / weight;
+    let spread = peaks.iter().map(|p| (p.0 - mean).powi(2) * p.2).sum::<f64>() / weight;
+    let count = weight * weight / peaks.iter().map(|p| p.2 * p.2).sum::<f64>();
+    // For small angles the length of the sum is 1 - 2 s^2.
+    let scatter = ((1.0 - steep.norm()).max(0.0) / 2.0).sqrt().to_degrees().max(1.0);
+    let error = scatter / (spread.max(1e-12) * (count - 2.0).max(1e-3)).sqrt();
+    let sure = slope.abs() > SURE * error;
+    Some(if sure { (at(steep), slope) } else { (at(flat), 0.0) })
+}
+
 /// Derive default indirect-dimension (`F1`) zero- and first-order phase `(ph0_deg, ph1_deg)`
 /// from the initial `t1` dwell increment `in0_s`, `F1` spectral width `sw1_hz`, and half-dwell
 /// initial `t1(0)` delay flag `initial_delay_half_dwell`.
@@ -543,6 +618,17 @@ impl Default for DspRecipe2D {
 }
 
 impl DspRecipe2D {
+    /// The `(ph0_deg, ph1_deg)` that F1 is processed with: what is set here, or what follows from
+    /// the delays of the experiment when nothing is.
+    #[must_use]
+    pub fn effective_f1_phase(&self, sw1_hz: f64) -> (f64, f64) {
+        if !self.f1_phase_explicit && self.f1_ph0_deg == 0.0 && self.f1_ph1_deg == 0.0 {
+            derive_default_f1_phase(self.in0_s, sw1_hz, self.initial_delay_half_dwell)
+        } else {
+            (self.f1_ph0_deg, self.f1_ph1_deg)
+        }
+    }
+
     fn validate(&self) -> Result<(), NmrDspError> {
         self.f2_apod.validate("f2_apod")?;
         self.f1_apod.validate("f1_apod")?;
@@ -781,35 +867,15 @@ impl Pipeline2D {
         raw: &RawMatrix2D,
         recipe: &DspRecipe2D,
     ) -> Result<Option<f64>, NmrDspError> {
-        if recipe.magnitude_mode || raw.quad_f1 == QuadMode2D::MagnitudeQF {
+        let turned = |deg: f64| DspRecipe2D { f2_ph0_deg: recipe.f2_ph0_deg + deg, ..recipe.clone() };
+        let Some((a, b, top)) = self.quarter_turn(raw, turned)? else {
             return Ok(None);
-        }
-        let at = |deg: f64| DspRecipe2D {
-            f2_ph0_deg: recipe.f2_ph0_deg + deg,
-            baseline_f2: false,
-            baseline_f1: false,
-            t1_noise_subtract: false,
-            symmetrize_homonuclear: false,
-            ..recipe.clone()
         };
-        let (a, b) = (self.process(raw, &at(0.0))?, self.process(raw, &at(90.0))?);
         let (half, water) = (a.cols_f2 / 2, a.cols_f2 / 40);
-        let from_carrier = |k: usize| (k % a.cols_f2).abs_diff(half);
-        let (mut top, mut top_at) = (0.0_f64, 0);
-        for (k, (x, y)) in a.real.iter().zip(&b.real).enumerate() {
-            let v = x.hypot(*y);
-            if from_carrier(k) > water && v > top {
-                (top, top_at) = (v, from_carrier(k));
-            }
-        }
-        // Highest right beside the water: that is its tail, and there are no peaks.
-        if top <= 0.0 || top_at <= water + 2 {
-            return Ok(None);
-        }
         // Sums of a^(4-i) b^i, and the same of cubes for the sign.
         let (mut fourth, mut third) = ([0.0_f64; 5], [0.0_f64; 4]);
         for (k, (x, y)) in a.real.iter().zip(&b.real).enumerate() {
-            if from_carrier(k) <= water {
+            if (k % a.cols_f2).abs_diff(half) <= water {
                 continue;
             }
             let (x, y) = (x / top, y / top);
@@ -839,6 +905,77 @@ impl Pipeline2D {
             .unwrap_or(0.0);
         let turn = if mixed(best).1 < 0.0 { 180.0 } else { 0.0 };
         Ok(Some(crate::phase::wrap_deg_180(recipe.f2_ph0_deg + best + turn)))
+    }
+
+    /// Zero- and first-order F1 phase (degrees) at which the peaks are in pure absorption; `None`
+    /// as for [`Self::estimate_f2_phase`]. Phase F2 first.
+    ///
+    /// The phase is read at the top of every peak, and a line is fitted through them. Its slope is
+    /// there when the first `t1` point is late, for which the length of the pulses is enough; it
+    /// is taken as zero unless it is well above its error. Peaks keep their sign, because half a
+    /// turn in F1 is the same as half a turn in F2.
+    ///
+    /// # Errors
+    /// As [`Self::process`].
+    #[allow(clippy::cast_precision_loss)]
+    pub fn estimate_f1_phase(
+        &mut self,
+        raw: &RawMatrix2D,
+        recipe: &DspRecipe2D,
+    ) -> Result<Option<(f64, f64)>, NmrDspError> {
+        let (ph0, ph1) = recipe.effective_f1_phase(raw.f1.sw_hz);
+        let turned = |deg: f64| DspRecipe2D {
+            f1_ph0_deg: ph0 + deg,
+            f1_ph1_deg: ph1,
+            f1_phase_explicit: true,
+            ..recipe.clone()
+        };
+        let Some((a, b, top)) = self.quarter_turn(raw, turned)? else {
+            return Ok(None);
+        };
+        // (place along F1, phase, height) of every peak.
+        let peaks: Vec<(f64, f64, f64)> = phases_at_peaks(&a, &b, top)
+            .into_iter()
+            .map(|(row, deg, height)| (row / a.rows_f1 as f64 - recipe.f1_pivot_frac, deg, height))
+            .collect();
+        let Some((zero, first)) = fit_phase_line(&peaks) else {
+            return Ok(None);
+        };
+        // Turned the short way at the middle of the spectrum, the peaks keep their sign.
+        let middle = zero + first * (0.5 - recipe.f1_pivot_frac);
+        let half_turns = (middle / 180.0).round() * 180.0;
+        Ok(Some((crate::phase::wrap_deg_180(ph0 + zero - half_turns), ph1 + first)))
+    }
+
+    /// The spectra with the phases `turned(0)` and `turned(90)`, and the height of the tallest
+    /// peak in them: together they are every point as a complex number. `None` for magnitude
+    /// spectra and when there are no peaks outside the water at the carrier of F2.
+    fn quarter_turn(
+        &mut self,
+        raw: &RawMatrix2D,
+        turned: impl Fn(f64) -> DspRecipe2D,
+    ) -> Result<Option<(Arc<Processed2D>, Arc<Processed2D>, f64)>, NmrDspError> {
+        let at = |deg: f64| DspRecipe2D {
+            baseline_f2: false,
+            baseline_f1: false,
+            t1_noise_subtract: false,
+            symmetrize_homonuclear: false,
+            ..turned(deg)
+        };
+        if at(0.0).magnitude_mode || raw.quad_f1 == QuadMode2D::MagnitudeQF {
+            return Ok(None);
+        }
+        let (a, b) = (self.process(raw, &at(0.0))?, self.process(raw, &at(90.0))?);
+        let (half, water) = (a.cols_f2 / 2, a.cols_f2 / 40);
+        let (mut top, mut top_at) = (0.0_f64, 0);
+        for (k, (x, y)) in a.real.iter().zip(&b.real).enumerate() {
+            let (v, from) = (x.hypot(*y), (k % a.cols_f2).abs_diff(half));
+            if from > water && v > top {
+                (top, top_at) = (v, from);
+            }
+        }
+        // Highest right beside the water: that is its tail, and there are no peaks.
+        Ok((top > 0.0 && top_at > water + 2).then_some((a, b, top)))
     }
 
     /// Process a parsed [`Bruker2D`] folder from its raw `ser` matrix, automatically propagating
@@ -1091,18 +1228,7 @@ impl Plan2D {
             ),
         };
 
-        let (eff_f1_ph0_deg, eff_f1_ph1_deg) = if !recipe.f1_phase_explicit
-            && recipe.f1_ph0_deg == 0.0
-            && recipe.f1_ph1_deg == 0.0
-        {
-            derive_default_f1_phase(
-                recipe.in0_s,
-                raw.f1.sw_hz,
-                recipe.initial_delay_half_dwell,
-            )
-        } else {
-            (recipe.f1_ph0_deg, recipe.f1_ph1_deg)
-        };
+        let (eff_f1_ph0_deg, eff_f1_ph1_deg) = recipe.effective_f1_phase(raw.f1.sw_hz);
 
         Ok(Self {
             cols_f2,

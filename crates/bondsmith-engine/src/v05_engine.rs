@@ -1270,22 +1270,25 @@ fn load_bruker_2d_into_session(
             rec.magnitude_mode = true;
         }
         // TopSpin has left no phase to go by, and what the receiver added is not written anywhere.
-        if b2d.procs.is_none() {
-            let found = v05
-                .inner
-                .lock()
-                .map_err(|_| "v05 session lock poisoned".to_owned())?
-                .pipeline_2d
-                .estimate_f2_phase(&raw_mat, &rec)
-                .ok()
-                .flatten();
-            // A few degrees are within what can be told from the peaks.
-            if let Some(deg) = found
-                && nmr_dsp::angle_diff_deg(deg, rec.f2_ph0_deg).abs() > 10.0
-            {
-                rec.f2_ph0_deg = deg;
+        // A few degrees are within what can be told from the peaks.
+        let off = |a: f64, b: f64| nmr_dsp::angle_diff_deg(a, b).abs();
+        let mut guard = v05.inner.lock().map_err(|_| "v05 session lock poisoned".to_owned())?;
+        let pipeline = &mut guard.pipeline_2d;
+        if b2d.procs.is_none()
+            && let Ok(Some(deg)) = pipeline.estimate_f2_phase(&raw_mat, &rec)
+            && off(deg, rec.f2_ph0_deg) > 10.0
+        {
+            rec.f2_ph0_deg = deg;
+        }
+        if b2d.proc2s.is_none()
+            && let Ok(Some((ph0, ph1))) = pipeline.estimate_f1_phase(&raw_mat, &rec)
+        {
+            let now = rec.effective_f1_phase(raw_mat.f1.sw_hz);
+            if off(ph0, now.0) > 5.0 || off(ph0 + ph1, now.0 + now.1) > 5.0 {
+                (rec.f1_ph0_deg, rec.f1_ph1_deg, rec.f1_phase_explicit) = (ph0, ph1, true);
             }
         }
+        drop(guard);
         (Some(raw_mat), rec)
     } else {
         let quad = bruker_fn_mode_to_quad(b2d.fn_mode);
