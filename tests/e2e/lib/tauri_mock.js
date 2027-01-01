@@ -242,11 +242,13 @@
   function styleScale(styleId) {
     return styleId === 'slide_16_9_hd'
       ? 1.66
-      : styleId === 'rsc_journal_12_2pt' || styleId === 'nature_research'
+      : styleId === 'rsc_journal_12_2pt'
         ? 0.84
-        : styleId === 'wiley_angewandte'
-          ? 0.92
-          : 1.0;
+        : styleId === 'nature_research'
+          ? 0.75
+          : styleId === 'wiley_angewandte'
+            ? 0.92
+            : 1.0;
   }
 
   function compoundAtomBondCounts(c) {

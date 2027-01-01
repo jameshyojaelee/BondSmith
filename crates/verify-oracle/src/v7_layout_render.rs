@@ -59,7 +59,7 @@ const EXPECTED_STYLES: &[(&str, f64)] = &[
     ("acs_journal_14_4pt", 14.4),
     ("rsc_journal_12_2pt", 12.2),
     ("wiley_angewandte", 14.4),
-    ("nature_research", 12.0),
+    ("nature_research", 10.8),
     ("slide_16_9_hd", 24.0),
 ];
 
