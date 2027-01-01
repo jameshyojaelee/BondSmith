@@ -274,6 +274,8 @@ import {
   deleteCompound,
   deleteManualPeak,
   detectNmrImpurities,
+  excludeImpurities,
+  type ExcludedSignal,
   discardAutosaveRecovery,
   documentIsDirty,
   drawApplyLintFix,
@@ -1028,7 +1030,41 @@ function buildDeconvOverlay(
   };
 }
 
-function adaptImpurityMatches(raw: unknown, defaultExcluded: boolean): TraceImpurityDto[] {
+/** From here on a match is ticked by itself: a full set of signals, or a single one close to its place. */
+const SURE_IMPURITY_CONFIDENCE = 0.6;
+
+/** Signals of the ticked impurities, with the room that their own splitting takes. */
+function impuritySignals(impurities: readonly TraceImpurityDto[]): ExcludedSignal[] {
+  return impurities
+    .filter((imp) => imp.present)
+    .flatMap((imp) =>
+      (imp.matched_peaks ?? []).map((pk) => ({
+        ppm: pk.observed_ppm,
+        half_width_ppm: imp.nucleus === "13C" ? 0.5 : /^(m|sept|br s)$/.test(pk.multiplicity ?? "") ? 0.08 : 0.06,
+      })),
+    );
+}
+
+/** Ticked impurities that lie under a signal which stays integrated. */
+function overlappingImpurities(
+  impurities: readonly TraceImpurityDto[],
+  multiplets: readonly MultipletDto[],
+): string[] {
+  return impurities
+    .filter((imp) => imp.present)
+    .flatMap((imp) =>
+      (imp.matched_peaks ?? [])
+        .filter((pk) =>
+          multiplets.some((m) => {
+            const [lo, hi] = [Math.min(m.ppm_high, m.ppm_low), Math.max(m.ppm_high, m.ppm_low)];
+            return pk.observed_ppm >= lo && pk.observed_ppm <= hi;
+          }),
+        )
+        .map((pk) => `${imp.short_name} ${pk.observed_ppm.toFixed(2)}`),
+    );
+}
+
+function adaptImpurityMatches(raw: unknown): TraceImpurityDto[] {
   const list = Array.isArray(raw)
     ? raw
     : raw && typeof raw === "object" && Array.isArray((raw as { matches?: unknown }).matches)
@@ -1069,7 +1105,7 @@ function adaptImpurityMatches(raw: unknown, defaultExcluded: boolean): TraceImpu
       multi_signal_confirmed: Boolean(o.multi_signal_confirmed ?? o.multiSignalConfirmed ?? matchedPeaks.length > 1),
       shifts_ppm: shifts,
       matched_peaks: matchedPeaks,
-      excluded: defaultExcluded,
+      present: Number(o.confidence ?? 0) >= SURE_IMPURITY_CONFIDENCE,
     });
   }
   return out;
@@ -6519,43 +6555,105 @@ export const App: React.FC = () => {
     [handleUpdateProcessingParams, topspinLocked],
   );
 
+  const impuritiesRef = useRef(impurities);
+  impuritiesRef.current = impurities;
+  /** Takes the ticked impurities out of the integrals, or brings them back. */
+  const applyImpurities = useCallback(
+    async (list: readonly TraceImpurityDto[], exclude: boolean): Promise<readonly MultipletDto[]> => {
+      try {
+        multipletsSeqRef.current += 1;
+        const seq = multipletsSeqRef.current;
+        const before = multipletsRef.current.length;
+        const next = await excludeImpurities(exclude ? impuritySignals(list) : []);
+        const freshLinks = await assignListLinks();
+        if (seq !== multipletsSeqRef.current) return [];
+        setMultiplets(next);
+        setAssignLinks(freshLinks);
+        if (next.length === before) return next;
+        invalidateAutoAssign();
+        setDirty(true);
+        const n = Math.abs(before - next.length);
+        const signals = `${n} signal${n === 1 ? "" : "s"}`;
+        toast("ok", next.length < before ? `${signals} of impurities left out of the integrals` : `${signals} integrated again`);
+        return next;
+      } catch (err) {
+        toast("error", `Impurities could not be left out: ${errorText(err)}`);
+        return [];
+      }
+    },
+    [invalidateAutoAssign, toast],
+  );
+  /** Says once which impurities could not be left out. */
+  const warnOverlaps = useCallback(
+    (list: readonly TraceImpurityDto[], integrated: readonly MultipletDto[]) => {
+      const under = excludeImpuritiesRef.current ? overlappingImpurities(list, integrated) : [];
+      if (under.length > 0) toast("info", `Still integrated, under signals of the compound: ${under.join(", ")}`);
+    },
+    [toast],
+  );
+
+  // The places belong to this spectrum with this axis. On another one they would mark the wrong signals.
+  const impurityAxisKey = `${activeSpectrumId ?? ""}|${spectra.solventRefDeltaPpm ?? ""}|${spectra.manualShiftDeltaPpm}`;
+  const impurityAxisRef = useRef(impurityAxisKey);
+  useEffect(() => {
+    if (impurityAxisRef.current === impurityAxisKey) return;
+    impurityAxisRef.current = impurityAxisKey;
+    setImpurities([]);
+  }, [impurityAxisKey]);
+
   const handleDetectImpurities = useCallback(async () => {
     try {
       const res = await detectNmrImpurities({
         solvent: spectraRef.current.solventName || "CDCl3",
         nucleus: spectraRef.current.nucleus || "1H",
       });
-      const adapted = adaptImpurityMatches(res, excludeImpuritiesRef.current);
+      const adapted = adaptImpurityMatches(res);
       setImpurities(adapted);
       setShowImpurityBadges(true);
       if (adapted.length > 0) {
+        const sure = adapted.filter((i) => i.present).map((i) => i.short_name);
+        const rest = adapted.length - sure.length;
         toast(
-          "ok",
-          `Fulmer screen found ${adapted.length} trace impurit${adapted.length === 1 ? "y" : "ies"}: ${adapted.map((i) => i.short_name).join(", ")}`,
+          sure.length > 0 ? "ok" : "info",
+          `${sure.length > 0 ? `Likely impurities: ${sure.join(", ")}` : "No sure impurity"}${rest > 0 ? ` · ${rest} possible, not ticked` : ""}`,
         );
+        if (excludeImpuritiesRef.current && sure.length > 0) {
+          warnOverlaps(adapted, await applyImpurities(adapted, true));
+        }
       } else {
         toast("info", `No Fulmer trace impurities detected in ${spectraRef.current.solventName || "solvent"}`);
       }
     } catch (err) {
       toast("error", `Impurity detection failed: ${errorText(err)}`);
     }
-  }, [toast]);
+  }, [applyImpurities, toast, warnOverlaps]);
 
-  const handleToggleExcludeImpurities = useCallback((exclude: boolean) => {
-    setExcludeImpuritiesFromIntegration(exclude);
-    setImpurities((prev) => prev.map((imp) => ({ ...imp, excluded: exclude })));
-  }, []);
+  const handleToggleExcludeImpurities = useCallback(
+    (exclude: boolean) => {
+      setExcludeImpuritiesFromIntegration(exclude);
+      excludeImpuritiesRef.current = exclude;
+      void applyImpurities(impuritiesRef.current, exclude).then((left) => warnOverlaps(impuritiesRef.current, left));
+    },
+    [applyImpurities, warnOverlaps],
+  );
 
-  const handleToggleImpurityExclude = useCallback((shortName: string, exclude: boolean) => {
-    setImpurities((prev) =>
-      prev.map((imp) => (imp.short_name === shortName ? { ...imp, excluded: exclude } : imp)),
-    );
-  }, []);
+  const handleToggleImpurityPresent = useCallback(
+    (shortName: string, present: boolean) => {
+      const next = impuritiesRef.current.map((imp) => (imp.short_name === shortName ? { ...imp, present } : imp));
+      setImpurities(next);
+      if (!excludeImpuritiesRef.current) return;
+      void applyImpurities(next, true).then((left) => {
+        if (present) warnOverlaps(next.filter((imp) => imp.short_name === shortName), left);
+      });
+    },
+    [applyImpurities, warnOverlaps],
+  );
 
   const impurityMarkers = useMemo<readonly SpectraImpurityMarker[]>(() => {
     if (!showImpurityBadges || impurities.length === 0) return [];
     const out: SpectraImpurityMarker[] = [];
     for (const imp of impurities) {
+      if (!imp.present) continue;
       if (imp.matched_peaks && imp.matched_peaks.length > 0) {
         for (const pk of imp.matched_peaks) {
           if (Number.isFinite(pk.observed_ppm)) {
@@ -8941,7 +9039,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           rawFidSha256: isCurrent ? spectra.rawSha256 || null : null,
           solvent: isCurrent ? spectra.solventName || null : null,
           spectrometerMhz: isCurrent ? spectra.spectrometerMhz : undefined,
-          undisclosedImpurities: isCurrent ? impurities.map((imp) => imp.short_name) : undefined,
+          undisclosedImpurities: isCurrent ? impurities.filter((imp) => imp.present).map((imp) => imp.short_name) : undefined,
           spectra2DNames: twoD.length > 0 ? twoD : isCurrent && spectrum2D ? [spectrum2D.experiment] : undefined,
         },
         selectedByDefault: true,
@@ -12238,7 +12336,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onDetectImpurities={() => void handleDetectImpurities()}
               excludeImpuritiesFromIntegration={excludeImpuritiesFromIntegration}
               onToggleExcludeImpurities={handleToggleExcludeImpurities}
-              onToggleImpurityExclude={handleToggleImpurityExclude}
+              onToggleImpurityPresent={handleToggleImpurityPresent}
               onRunDeconvolution={handleRunDeconvolution}
               deconvPicking={deconvModel !== null}
               onPickDeconvRegion={(model) => {

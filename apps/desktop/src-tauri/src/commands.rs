@@ -745,6 +745,15 @@ pub fn spectra_update_recipe(
     engine.reprocess_bruker_recipe(req)
 }
 
+/// Leaves the signals of impurities out of the integrated ones of the active spectrum.
+#[tauri::command(async)]
+pub fn spectra_exclude_impurities(
+    signals: Vec<bondsmith_engine::impurity_exclusion::ExcludedSignal>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| e.exclude_impurity_signals(signals))
+}
+
 #[tauri::command(async)]
 pub fn spectra_analyze_multiplets(
     expected_total_h: Option<f64>,

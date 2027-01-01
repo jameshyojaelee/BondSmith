@@ -353,6 +353,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::spectra_update_recipe,
             commands::spectra_auto_phase,
             commands::spectra_analyze_multiplets,
+            commands::spectra_exclude_impurities,
             commands::spectra_get_multiplets,
             commands::spectra_add_integral_region,
             commands::spectra_delete_multiplet,

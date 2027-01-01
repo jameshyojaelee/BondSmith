@@ -3296,6 +3296,17 @@ export async function appConsumePendingOpenPaths(): Promise<readonly string[]> {
   }
 }
 
+/** A place where an impurity was found, and how far its lines may lie from there. */
+export interface ExcludedSignal {
+  readonly ppm: number;
+  readonly half_width_ppm: number;
+}
+
+/** Leaves these signals out of the integrated ones; what is not named any more comes back. */
+export async function excludeImpurities(signals: readonly ExcludedSignal[]): Promise<readonly MultipletDto[]> {
+  return studioInvoke<MultipletDto[]>("spectra_exclude_impurities", { signals: [...signals] });
+}
+
 export async function spectraAnalyzeMultiplets(
   expectedTotalH?: number | null,
 ): Promise<readonly MultipletDto[]> {

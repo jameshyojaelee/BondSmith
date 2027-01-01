@@ -18,6 +18,7 @@ pub mod capabilities;
 pub mod draw_ops;
 pub mod examples;
 pub mod host_fs;
+pub mod impurity_exclusion;
 pub mod ipc_wire;
 pub mod keymap;
 pub mod multi_spectra_import;

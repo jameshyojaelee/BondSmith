@@ -63,6 +63,7 @@
     "spectra_auto_phase",
     "drag_phase_frame",
     "spectra_analyze_multiplets",
+    "spectra_exclude_impurities",
     "spectra_get_multiplets",
     "spectra_add_integral_region",
     "spectra_delete_multiplet",

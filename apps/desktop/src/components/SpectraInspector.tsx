@@ -80,7 +80,8 @@ export interface TraceImpurityDto {
   readonly multi_signal_confirmed?: boolean;
   readonly shifts_ppm?: readonly number[];
   readonly matched_peaks?: readonly ImpurityMatchedPeakDto[];
-  readonly excluded?: boolean;
+  /** The user takes it to be in the sample: it is labelled and, if wanted, not integrated. */
+  readonly present?: boolean;
 }
 
 export interface DeconvComponentDto {
@@ -281,7 +282,7 @@ export interface SpectraInspectorProps {
   readonly onDetectImpurities?: () => void;
   readonly excludeImpuritiesFromIntegration?: boolean;
   readonly onToggleExcludeImpurities?: (exclude: boolean) => void;
-  readonly onToggleImpurityExclude?: (shortName: string, exclude: boolean) => void;
+  readonly onToggleImpurityPresent?: (shortName: string, exclude: boolean) => void;
   // v0.5-v1.0 Line-Shape Deconvolution
   readonly onRunDeconvolution?: (req: DeconvRequest) => void | Promise<void>;
   /** The region to fit is being chosen on the spectrum. */
@@ -934,7 +935,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onDetectImpurities,
   excludeImpuritiesFromIntegration,
   onToggleExcludeImpurities,
-  onToggleImpurityExclude,
+  onToggleImpurityPresent,
   onRunDeconvolution,
   deconvPicking = false,
   onPickDeconvRegion,
@@ -3187,7 +3188,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               </button>
             </div>
 
-            <label className="inspector-checkbox">
+            <label
+              className="inspector-checkbox"
+              title="Signals of the ticked impurities are left out of the integrals. A signal that also holds lines of your compound stays."
+            >
               <input
                 type="checkbox"
                 checked={effectiveExcludeImpurities}
@@ -3196,7 +3200,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                   onToggleExcludeImpurities?.(e.target.checked);
                 }}
               />
-              <span>Exclude from Integration</span>
+              <span>Leave ticked out of integration</span>
             </label>
 
             {impurityList.length === 0 ? (
@@ -3231,13 +3235,13 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                           </span>
                         )}
                       </div>
-                      {onToggleImpurityExclude && (
+                      {onToggleImpurityPresent && (
                         <input
                           type="checkbox"
-                          checked={imp.excluded ?? effectiveExcludeImpurities}
-                          aria-label={`Exclude ${imp.short_name} from integration`}
-                          title="Exclude from integration"
-                          onChange={(e) => onToggleImpurityExclude(imp.short_name, e.target.checked)}
+                          checked={imp.present === true}
+                          aria-label={`${imp.short_name} is in the sample`}
+                          title={imp.present ? "Not in the sample: take its label away" : "It is in the sample: label it"}
+                          onChange={(e) => onToggleImpurityPresent(imp.short_name, e.target.checked)}
                         />
                       )}
                     </div>
