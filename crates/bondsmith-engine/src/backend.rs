@@ -1460,6 +1460,10 @@ pub struct EngineCore {
     /// Unified v0.5–v1.2 session state (2D NMR, `.mzML`, 3D conformers) sharing the same
     /// `Arc<Mutex<V05SessionInner>>` across `EngineCore` and desktop `V05SessionState`.
     pub v05: crate::v05_engine::V05SessionState,
+    /// How 2D spectra were processed and picked, by spectrum id; saved with the study.
+    pub states_2d: BTreeMap<String, crate::v05_engine::State2D>,
+    /// The 2D spectrum now loaded: the id of its data in the session, and its spectrum id.
+    loaded_2d: Option<(String, String)>,
     /// Lock-free-from-engine-mutex read-only viewport snapshot slots (`BSDS`, `NMR1`, `NMR2`).
     pub snapshots: Arc<crate::snapshots::ViewportSnapshots>,
 }
@@ -1829,6 +1833,8 @@ impl EngineCore {
             canvas_clipboard: None,
             last_os_copy_scene_hash: None,
             v05,
+            states_2d: BTreeMap::new(),
+            loaded_2d: None,
             snapshots,
         }
     }
@@ -5517,6 +5523,7 @@ impl EngineCore {
         &mut self,
         spectrum_id: &str,
     ) -> Result<SelectCompoundSpectrumResultDto, String> {
+        self.keep_2d_state();
         let target = spectrum_id.trim();
         let cid = self.active_compound_id().to_owned();
 
@@ -5588,7 +5595,7 @@ impl EngineCore {
                         false,
                         &self.v05,
                     )?;
-                    Some(loaded)
+                    Some(self.restore_2d_state(&id_owned)?.unwrap_or(loaded))
                 } else if let Some(ref live_path) = path_owned
                     && !live_path.trim().is_empty()
                     && Path::new(live_path).exists()
@@ -5598,7 +5605,7 @@ impl EngineCore {
                         false,
                         &self.v05,
                     )?;
-                    Some(loaded)
+                    Some(self.restore_2d_state(&id_owned)?.unwrap_or(loaded))
                 } else {
                     None
                 }
@@ -5606,6 +5613,9 @@ impl EngineCore {
                 None
             };
 
+            if spectra_2d.is_some() {
+                self.set_loaded_2d(&id_owned);
+            }
             return Ok(SelectCompoundSpectrumResultDto {
                 ok: true,
                 spectrum_id: id_owned,
@@ -5733,6 +5743,7 @@ impl EngineCore {
         only_slot_index: Option<usize>,
         include_raw_2d: bool,
     ) -> Study {
+        self.keep_2d_state();
         let style = self.active_style();
         self.refresh_properties(chem_rdkit_bridge::is_loaded());
 
@@ -5858,6 +5869,11 @@ impl EngineCore {
                     if let Some((blob, ext)) = blob_and_ext {
                         let key = make_raw_2d_blob_key(&slot.id, &rec.meta.id, &ext);
                         rec.meta.raw_blob_key = Some(key.clone());
+                        if let Some(state) = self.states_2d.get(&rec.meta.id)
+                            && let Ok(json) = serde_json::to_vec(state)
+                        {
+                            study.raw_2d_blobs.insert(state_2d_blob_key(&key), json);
+                        }
                         study.raw_2d_blobs.insert(key, blob);
                     }
                 }
@@ -5888,6 +5904,42 @@ impl EngineCore {
             message: receipt.message,
             elapsed_ms: receipt.elapsed_ms,
         })
+    }
+
+    /// Remember how the 2D spectrum now loaded is processed and picked, so that it is the same when
+    /// it is selected again or the study is opened again. To be called before another is loaded.
+    pub fn keep_2d_state(&mut self) {
+        let Some((dataset_id, spectrum_id)) = &self.loaded_2d else { return };
+        // Another window may have loaded a spectrum that is not in this study.
+        let state = self.v05.inner.lock().ok().and_then(|inner| {
+            inner.active_2d.as_ref().filter(|s| s.dataset_id == *dataset_id).map(|s| {
+                crate::v05_engine::State2D {
+                    recipe: s.recipe.clone(),
+                    cross_peaks: s.cross_peaks.clone(),
+                }
+            })
+        });
+        if let Some(state) = state {
+            self.states_2d.insert(spectrum_id.clone(), state);
+        }
+    }
+
+    /// Note that the 2D spectrum now loaded is the one with `spectrum_id` in this study.
+    pub(crate) fn set_loaded_2d(&mut self, spectrum_id: &str) {
+        let dataset_id = self.v05.inner.lock().ok().and_then(|inner| {
+            inner.active_2d.as_ref().map(|s| s.dataset_id.clone())
+        });
+        self.loaded_2d = dataset_id.map(|id| (id, spectrum_id.to_owned()));
+    }
+
+    fn restore_2d_state(
+        &self,
+        spectrum_id: &str,
+    ) -> Result<Option<crate::v05_dto::Spectrum2DSummaryDto>, String> {
+        match self.states_2d.get(spectrum_id) {
+            Some(state) => crate::v05_engine::nmr_restore_2d_state(state, &self.v05).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Saves the full study with `include_raw_2d = true`.
@@ -6468,6 +6520,13 @@ impl EngineCore {
                     let raw_2d_ext = raw_blob_key
                         .as_deref()
                         .and_then(infer_ext_from_blob_key);
+                    let state = raw_blob_key
+                        .as_deref()
+                        .and_then(|k| study.raw_2d_blobs.get(&state_2d_blob_key(k)))
+                        .and_then(|json| serde_json::from_slice(json).ok());
+                    if let Some(state) = state {
+                        self.states_2d.insert(extra_spec.meta.id.clone(), state);
+                    }
                     let mut rec =
                         compound_spectrum_record_from_persisted(extra_spec, mults, peaks);
                     rec.raw_blob_key = raw_blob_key;
@@ -11620,6 +11679,7 @@ impl EngineCore {
             };
 
             if exp.dimension == "2d" {
+                self.keep_2d_state();
                 let v05 = self.v05_session();
                 match crate::v05_engine::nmr_load_2d_spectrum_with_options_impl(
                     &target_path.to_string_lossy(),
@@ -14110,6 +14170,12 @@ fn parse_lp_mode(raw: &str) -> Result<LinearPredictionMode, String> {
             "unsupported linear prediction mode `{other}` (expected none, forward, backward, or both)"
         )),
     }
+}
+
+/// Key of the processing and peaks that go with a raw 2D blob. Versions that do not know it leave
+/// it alone.
+fn state_2d_blob_key(raw_blob_key: &str) -> String {
+    format!("{raw_blob_key}.state")
 }
 
 fn make_raw_2d_blob_key(compound_id: &str, spectrum_id: &str, ext: &str) -> String {
@@ -20467,6 +20533,67 @@ mod tests {
             loaded_2d.loaded_path.is_empty(),
             "embedded archive 2D must never leak temp dir path"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn processing_and_peaks_of_2d_spectra_survive_selecting_and_saving() {
+        use crate::v05_dto::Process2DSpectrumRequestDto;
+        use crate::v05_engine as v5;
+        let tmp = std::env::temp_dir().join(format!("bondsmith-2d-state-{}", Uuid::now_v7().simple()));
+        let load = |e: &mut EngineCore, name: &str| {
+            let dir = tmp.join(name);
+            write_synthetic_bruker_2d_dir(&dir, name);
+            e.keep_2d_state();
+            let v05 = e.v05_session();
+            let sum = v5::nmr_load_2d_spectrum_with_options_impl(dir.to_str().unwrap(), false, &v05)
+                .expect("load 2D");
+            v5::attach_2d_summary_to_engine(e, &sum);
+            sum.id
+        };
+        let now = |e: &EngineCore| {
+            let v05 = e.v05_session();
+            let inner = v05.inner.lock().unwrap();
+            let s = inner.active_2d.as_ref().unwrap();
+            (s.recipe.clone(), s.cross_peaks.len())
+        };
+        let turn = |e: &EngineCore, ph0: f64| {
+            let request = Process2DSpectrumRequestDto {
+                f2_ph0_deg: Some(ph0),
+                ..Process2DSpectrumRequestDto::default()
+            };
+            v5::nmr_process_2d_spectrum_impl(&request, &e.v05_session()).expect("set phase");
+        };
+
+        let mut writer = EngineCore::new();
+        let a = load(&mut writer, "A");
+        assert!(now(&writer).1 > 0, "peaks are picked on loading");
+        turn(&writer, 33.0);
+        v5::nmr_clear_2d_peaks_impl(&writer.v05_session()).expect("clear peaks");
+        let state_a = now(&writer);
+        let b = load(&mut writer, "B");
+        turn(&writer, -21.0);
+        let state_b = now(&writer);
+        assert_ne!(state_a, state_b);
+
+        // Selecting one and the other.
+        writer.select_compound_spectrum(&a).expect("select A");
+        assert_eq!(now(&writer), state_a);
+        writer.select_compound_spectrum(&b).expect("select B");
+        assert_eq!(now(&writer), state_b);
+
+        // Saving and opening again, without the original data.
+        let path = tmp.join("study.chemz");
+        writer.save_study(&path).expect("save");
+        std::fs::remove_dir_all(tmp.join("A")).unwrap();
+        std::fs::remove_dir_all(tmp.join("B")).unwrap();
+        let mut reader = EngineCore::new();
+        reader.open_document(&path).expect("open");
+        reader.select_compound_spectrum(&a).expect("select A");
+        assert_eq!(now(&reader), state_a);
+        reader.select_compound_spectrum(&b).expect("select B");
+        assert_eq!(now(&reader), state_b);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
