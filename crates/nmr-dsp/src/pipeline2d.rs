@@ -88,6 +88,16 @@ impl QuadMode2D {
             Self::States | Self::StatesTppi | Self::EchoAntiecho => 2,
         }
     }
+
+    /// Whether Bruker data acquired this way runs backwards in F1.
+    ///
+    /// In `QF` and echo-antiecho data the gradients or phase cycle select the coherence that
+    /// rotates against the direct dimension. Compared with TopSpin's own `2rr` for COSY and HMBC
+    /// (`QF`) and HSQC (echo-antiecho); hypercomplex and TPPI data are not affected.
+    #[must_use]
+    pub fn bruker_f1_reversed(self) -> bool {
+        matches!(self, Self::MagnitudeQF | Self::EchoAntiecho)
+    }
 }
 
 /// Calibration of one frequency axis.
@@ -211,17 +221,19 @@ impl RawMatrix2D {
         } else {
             exp.acqus.pulprog.clone()
         };
+        let mut f1 = AxisParams2D::new(
+            exp.acqu2s.sw_hz,
+            exp.acqu2s.bf1,
+            exp.acqu2s.carrier_ppm(),
+        );
+        f1.reversed = quad_f1.bruker_f1_reversed();
         let raw = Self {
             rows: ser.rows_f1,
             cols: ser.cols_f2,
             data,
             quad_f1,
             f2: AxisParams2D::new(exp.acqus.sw_hz, exp.acqus.bf1, exp.acqus.o1p),
-            f1: AxisParams2D::new(
-                exp.acqu2s.sw_hz,
-                exp.acqu2s.bf1,
-                exp.acqu2s.carrier_ppm(),
-            ),
+            f1,
             pulprog,
         };
 

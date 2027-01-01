@@ -1600,3 +1600,17 @@ fn f1_lp_enabled_config_sharpens_16_increment_2d_spectrum_and_invalidates_hash()
     let (i, j, _) = global_apex(&lp);
     assert_within_one_bin(&lp, &lone, (i, j), "f1_lp_enabled peak");
 }
+
+/// Compared with TopSpin's `2rr`: QF and echo-antiecho data from Bruker run backwards in F1.
+#[test]
+fn bruker_f1_direction_by_acquisition_mode() {
+    for (mode, reversed) in [
+        (QuadMode2D::MagnitudeQF, true),
+        (QuadMode2D::EchoAntiecho, true),
+        (QuadMode2D::States, false),
+        (QuadMode2D::StatesTppi, false),
+        (QuadMode2D::Tppi, false),
+    ] {
+        assert_eq!(mode.bruker_f1_reversed(), reversed, "{mode:?}");
+    }
+}

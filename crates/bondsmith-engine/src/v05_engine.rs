@@ -893,7 +893,7 @@ pub fn package_2d_source_blob(path: &Path) -> Option<(Vec<u8>, String)> {
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     let root_wanted = [
         "ser", "fid", "acqus", "acqu2s", "acqu", "acqu2", "procs", "proc2s", "title", "nuslist",
-        "vclist", "vdlist", "fq1list", "procpar", "text", "log",
+        "vclist", "vdlist", "fq1list", "procpar", "text", "log", "pulseprogram",
     ];
     if let Ok(rd) = fs::read_dir(path) {
         let mut names: Vec<(String, PathBuf)> = rd
@@ -1251,7 +1251,10 @@ fn load_bruker_2d_into_session(
             b2d.acqu2s.o1 / f1_sf
         };
         raw_mat.f2 = AxisParams2D::new(b2d.acqus.sw_hz, f2_sf, f2_carrier_ppm);
-        raw_mat.f1 = AxisParams2D::new(b2d.acqu2s.sw_hz, f1_sf, f1_carrier_ppm);
+        raw_mat.f1 = AxisParams2D {
+            reversed: raw_mat.f1.reversed,
+            ..AxisParams2D::new(b2d.acqu2s.sw_hz, f1_sf, f1_carrier_ppm)
+        };
         if let Some(row0) = b2d.ser.as_ref().and_then(|ser| ser.row(0)) {
             let effective_grpdly = analyze_digital_filter(&b2d.acqus, row0).effective_grpdly;
             if effective_grpdly.is_finite() {

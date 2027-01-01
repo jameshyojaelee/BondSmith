@@ -11630,13 +11630,15 @@ impl EngineCore {
                         if !exp.folder_name.trim().is_empty() {
                             summary.folder_name = Some(exp.folder_name.clone());
                         }
-                        if let Some(ref t) = exp.title
-                            && !t.trim().is_empty()
+                        // Without a title of its own it goes by its folder, never by the
+                        // temporary one an archive was unpacked to.
+                        if let Some(t) = [exp.title.as_deref(), Some(exp.folder_name.as_str())]
+                            .into_iter()
+                            .flatten()
+                            .find(|t| !t.trim().is_empty())
                         {
-                            summary.title = Some(t.clone());
-                            summary.name = t.clone();
-                        } else if !exp.folder_name.trim().is_empty() {
-                            summary.name = exp.folder_name.clone();
+                            summary.title = Some(t.to_owned());
+                            summary.name = t.to_owned();
                         }
                         if is_zip {
                             summary.loaded_path = input_path.to_string_lossy().into_owned();
@@ -11684,6 +11686,8 @@ impl EngineCore {
                                 && !t.trim().is_empty()
                             {
                                 sess.title = Some(t.clone());
+                            } else if !exp.folder_name.trim().is_empty() {
+                                sess.title = Some(exp.folder_name.clone());
                             }
                             if is_zip {
                                 sess.from_archive = true;
