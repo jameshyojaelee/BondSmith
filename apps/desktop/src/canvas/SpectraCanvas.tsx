@@ -3527,7 +3527,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
 
       // The signal the axis was referenced to, in blue (red is for peaks picked by hand)
-      const refPpm = referencePpm(s);
+      const refPpm = hasLoadedSpectrumRef.current ? referencePpm(s) : null;
       if (refPpm !== null && !isPrint && !chromatogramOverlayRef.current && figure?.opts.reference !== false) {
         const refX = ppmToX(refPpm, cssW, ppmL, ppmR);
         const blue = figure && onePeakColor ? pal.axisLabel : resolvedTheme === "dark" && !figure ? "#60a5fa" : "#2563eb";

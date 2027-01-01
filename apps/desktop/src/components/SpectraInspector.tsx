@@ -1195,11 +1195,14 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
     baseline: state.arplsEnabled || (effectiveBaselineMode === "spline_knots" && effectiveSplineKnots.length >= 2),
     reference: state.solventRefMatched || Math.abs(state.manualShiftDeltaPpm) > 1e-4,
   };
+  const noSpectrum = !state.loadedFolder && !state.rawSha256;
   const stepToggle = (step: RecipeStep, label: string, on: boolean): React.ReactElement => (
     <label
       className="recipe-step-toggle"
       title={
-        state.topspinShown
+        noSpectrum
+          ? "Open a spectrum first"
+          : state.topspinShown
           ? "TopSpin's result is shown as it is. Switch to Reprocessed to change the steps."
           : on
             ? "Switch this step off"
@@ -1208,8 +1211,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
     >
       <input
         type="checkbox"
-        checked={on}
-        disabled={!onToggleStep || state.topspinShown === true}
+        checked={on && !noSpectrum}
+        disabled={!onToggleStep || noSpectrum || state.topspinShown === true}
         onChange={(e) => onToggleStep?.(step, e.target.checked)}
       />
       <strong>{label}</strong>
