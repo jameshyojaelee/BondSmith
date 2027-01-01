@@ -438,6 +438,7 @@ export interface SpectraLoadedDto {
   readonly elapsed_ms: number;
   readonly manual_shift_delta_ppm?: number;
   readonly lb_hz?: number;
+  readonly window_fn?: string;
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
   readonly topspin_shown?: boolean;

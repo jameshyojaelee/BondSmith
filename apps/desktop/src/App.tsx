@@ -71,6 +71,7 @@ import type {
   OverlayTraceTransformItem,
   Process2DParams,
   ProcessingParamsPatch,
+  RecipeStep,
   QnmrComputeRequest,
   QnmrResultDto as InspectorQnmrResultDto,
   SpectraAcqMeta,
@@ -787,8 +788,10 @@ function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: ExtendedSpectraS
     arplsEnabled: loaded.arpls_enabled,
     arplsLog10Lambda: loaded.arpls_log10_lambda,
     lbHz: loaded.lb_hz ?? 0.3,
+    windowFn: loaded.window_fn,
     zfFactor: loaded.zf_factor ?? 2,
     manualShiftDeltaPpm: loaded.manual_shift_delta_ppm ?? 0.0,
+    handRef: prev.rawSha256 === loaded.raw_sha256 ? prev.handRef : null,
     topspinShown: loaded.topspin_shown === true,
     topspinAvailable: loaded.topspin_available === true,
     ppmLeft: loaded.ppm_left,
@@ -822,6 +825,7 @@ const CPK_FALLBACK_HEX: Readonly<Record<string, string>> = {
 const APODIZATION_TO_IPC: Readonly<
   Record<ApodizationWindowKind, NonNullable<UpdateNmrProcessingParamsRequest["apodization"]>>
 > = {
+  NONE: "none",
   EM: "exponential",
   GM: "gaussian",
   SINE: "sine_bell",
@@ -4578,7 +4582,7 @@ export const App: React.FC = () => {
   }, [invalidateAutoAssign, refreshMultipletsAndLinks, toast, topspinLocked]);
 
   const handleManualReference = useCallback(
-    async (deltaPpm: number) => {
+    async (deltaPpm: number, targetPpm?: number) => {
       const nextDelta = spectraRef.current.manualShiftDeltaPpm + deltaPpm;
       const updated = await updateSpectraRecipe({ manual_shift_delta_ppm: nextDelta });
       if (updated) {
@@ -4591,6 +4595,10 @@ export const App: React.FC = () => {
           fullPpmLeft: updated.ppm_left,
           fullPpmRight: updated.ppm_right,
           manualShiftDeltaPpm: updated.manual_shift_delta_ppm ?? nextDelta,
+          handRef:
+            targetPpm === undefined
+              ? prev.handRef
+              : { ppm: targetPpm, delta: updated.manual_shift_delta_ppm ?? nextDelta },
           recipeVersion: prev.recipeVersion + 1,
         }));
         void refreshMultipletsAndLinks();
@@ -4764,6 +4772,7 @@ export const App: React.FC = () => {
           integrals: labels.integrals,
           axisLabel: labels.axisLabel,
           insets: labels.insets,
+          reference: labels.reference,
           onePeakColor: labels.onePeakColor,
           transparent: labels.transparent,
         });
@@ -5975,6 +5984,7 @@ export const App: React.FC = () => {
           arplsEnabled: updated.arpls_enabled ?? prev.arplsEnabled,
           arplsLog10Lambda: updated.arpls_log10_lambda ?? prev.arplsLog10Lambda,
           lbHz: updated.lb_hz ?? patch.lbHz ?? prev.lbHz,
+          windowFn: updated.window_fn ?? prev.windowFn,
           zfFactor: updated.zf_factor ?? patch.zfFactor ?? prev.zfFactor,
           recipeVersion: prev.recipeVersion + 1,
         }));
@@ -5986,6 +5996,107 @@ export const App: React.FC = () => {
       }
     },
     [invalidateAutoAssign, refreshMultipletsAndLinks, toast, topspinLocked],
+  );
+
+  // The window shown is the one the engine used: each spectrum keeps its own.
+  useEffect(() => {
+    const used = spectra.windowFn;
+    if (used && used in APODIZATION_TO_IPC) setProcessingWindow(used as ApodizationWindowKind);
+  }, [spectra.windowFn, activeSpectrumId]);
+
+  /** What each step had before it was switched off, by spectrum. */
+  const stepsBeforeRef = useRef(
+    new Map<
+      string,
+      {
+        window?: ProcessingParamsPatch;
+        phase?: readonly [number, number];
+        knots?: readonly number[];
+        reference?: number;
+      }
+    >(),
+  );
+  const handleToggleStep = useCallback(
+    async (step: RecipeStep, on: boolean) => {
+      if (topspinLocked()) return;
+      const s = spectraRef.current;
+      const key = `${activeStudyFileIdRef.current ?? ""}/${activeSpectrumId ?? ""}`;
+      const before = stepsBeforeRef.current.get(key) ?? {};
+      const keep = (patch: typeof before): void => void stepsBeforeRef.current.set(key, { ...before, ...patch });
+      if (step === "apodization") {
+        if (!on) {
+          keep({ window: { window: processingWindow, lbHz: s.lbHz, gb: gbParam, ssb: ssbParam } });
+          await handleUpdateProcessingParams({ window: "NONE" });
+        } else {
+          const { window: kind = "EM", lbHz = 0.3, gb, ssb } = before.window ?? {};
+          await handleUpdateProcessingParams({
+            window: kind,
+            lbHz,
+            ...(kind === "GM" ? { gb } : {}),
+            ...(kind === "SINE" || kind === "QSINE" ? { ssb } : {}),
+          });
+        }
+      } else if (step === "phase") {
+        if (!on) {
+          keep({ phase: [s.ph0Deg, s.ph1Deg] });
+          await handleCommitPhase(0, 0);
+        } else if (before.phase) {
+          await handleCommitPhase(...before.phase);
+        } else {
+          await handleAutoPhase();
+        }
+      } else if (step === "baseline") {
+        const spline = baselineModeRef.current === "spline_knots";
+        if (!on) {
+          keep({ knots: spline ? [...baselineKnotsPpmRef.current] : undefined });
+          await handleToggleBaseline(false);
+          if (spline) setBaselineKnotsPpm([]);
+        } else if (before.knots && before.knots.length >= 2) {
+          await handleUpdateProcessingParams({ baselineMode: "spline_knots", splineKnotsPpm: before.knots });
+        } else {
+          await handleUpdateProcessingParams({ baselineMode: "auto" });
+        }
+      } else {
+        if (!on) keep({ reference: s.manualShiftDeltaPpm });
+        const delta = on ? (before.reference ?? 0) : 0;
+        const updated = await updateSpectraRecipe({ auto_reference: on, manual_shift_delta_ppm: delta });
+        if (!updated) return;
+        setDirty(true);
+        invalidateAutoAssign();
+        // The axis moves as a whole, so the same signals stay on screen.
+        const moved = updated.ppm_left - s.fullPpmLeft;
+        setSpectra((prev) => ({
+          ...prev,
+          solventRefPpm: updated.solvent_ref_ppm,
+          solventRefMatched: updated.solvent_ref_matched,
+          manualShiftDeltaPpm: updated.manual_shift_delta_ppm ?? delta,
+          ppmLeft: prev.ppmLeft + moved,
+          ppmRight: prev.ppmRight + moved,
+          pivotPpm: updated.pivot_ppm ?? prev.pivotPpm,
+          fullPpmLeft: updated.ppm_left,
+          fullPpmRight: updated.ppm_right,
+          recipeVersion: prev.recipeVersion + 1,
+        }));
+        void refreshMultipletsAndLinks();
+        if (on && !updated.solvent_ref_matched && delta === 0) {
+          toast("info", `No solvent signal found for ${updated.solvent || "this solvent"}. Use Edit to set the reference by hand.`);
+        }
+      }
+    },
+    [
+      activeSpectrumId,
+      gbParam,
+      handleAutoPhase,
+      handleCommitPhase,
+      handleToggleBaseline,
+      handleUpdateProcessingParams,
+      invalidateAutoAssign,
+      processingWindow,
+      refreshMultipletsAndLinks,
+      ssbParam,
+      toast,
+      topspinLocked,
+    ],
   );
 
   const handlePivotPpmChange = useCallback(
@@ -11442,7 +11553,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onCommitLambda={(l) => void handleCommitLambda(l)}
                   onAutoPhase={handleAutoPhaseClick}
                   onSolventLockRef={handleSolventLockRefClick}
-                  onManualReference={(delta) => void handleManualReference(delta)}
+                  onManualReference={(delta, target) => void handleManualReference(delta, target)}
                   onAnalyzeMultiplets={handleAutoPickMultiplets}
                   onAddIntegralRegion={handleRegionDragged}
                   onCalibrateIntegral={handleCalibrateIntegralClick}
@@ -12035,7 +12146,6 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               multiplets={multiplets}
               devFixtures={devFixtures}
               onUpdateState={handleUpdateSpectra}
-              onToggleBaseline={handleToggleBaselineClick}
               onAutoPhase={handleAutoPhaseClick}
               onSolventLockRef={handleSolventLockRefClick}
               onAnalyzeMultiplets={handleAnalyzeMultipletsClick}
@@ -12082,6 +12192,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               baselineKnotsHidden={baselineKnotsHidden}
               onHideBaselineKnots={setBaselineKnotsHidden}
               splineKnotsPpm={baselineKnotsPpm}
+              onToggleStep={(step, on) => void handleToggleStep(step, on)}
               onUpdateProcessingParams={(patch) => void handleUpdateProcessingParams(patch)}
               pivotPickMode={pivotPickMode}
               onTogglePivotPickMode={(active) => {

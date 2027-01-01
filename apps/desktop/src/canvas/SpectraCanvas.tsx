@@ -206,6 +206,13 @@ function layoutMonotonicSlots(
   return xs;
 }
 
+/** Where the signal is that the axis was referenced to; `null` when there is none. */
+function referencePpm(s: SpectraState): number | null {
+  const delta = s.manualShiftDeltaPpm;
+  if (s.handRef && Math.abs(s.handRef.delta - delta) < 1e-6) return s.handRef.ppm;
+  return s.solventRefMatched && s.solventRefPpm != null ? s.solventRefPpm + delta : null;
+}
+
 const TRACE_COLOR_SWATCHES: readonly { readonly value: string; readonly label: string }[] = [
   { value: "", label: "Theme default" },
   { value: "#e2e8f0", label: "Slate Light" },
@@ -461,6 +468,8 @@ export interface SpectraState {
   readonly arplsEnabled: boolean;
   readonly arplsLog10Lambda: number;
   readonly lbHz: number;
+  /** Window function the engine used (`NONE`, `EM`, …). */
+  readonly windowFn?: string;
   readonly zfFactor: number;
   readonly manualShiftDeltaPpm: number;
   /** TopSpin's `1r` is on screen instead of the reprocessed FID. */
@@ -469,6 +478,8 @@ export interface SpectraState {
   readonly solventName: string;
   readonly solventRefPpm: number | null;
   readonly solventRefMatched: boolean;
+  /** A signal set to a shift by hand, and the axis correction that came from it. */
+  readonly handRef?: { readonly ppm: number; readonly delta: number } | null;
   readonly nucleus: string;
   readonly spectrometerMhz: number;
   readonly pulprog: string;
@@ -496,7 +507,7 @@ export interface SpectraCanvasProps {
   readonly onCommitLambda: (log10Lambda: number) => void;
   readonly onAutoPhase: () => void;
   readonly onSolventLockRef: () => void;
-  readonly onManualReference: (deltaPpm: number) => void;
+  readonly onManualReference: (deltaPpm: number, targetPpm?: number) => void;
   readonly onAnalyzeMultiplets: () => void;
   readonly onAddIntegralRegion: (ppmHigh: number, ppmLow: number) => void;
   readonly onCalibrateIntegral: (id: string, referenceH: number) => void;
@@ -1163,6 +1174,46 @@ function snapToLocalExtremum(
   return { ppm: bestPpm, yValue: bestYVal, snapped: true };
 }
 
+/** How near the pointer must be to the top of a signal to mean that signal. */
+const REF_PEAK_REACH_PX = 9;
+
+/** The signal under the pointer, if one stands out of the noise there and can be seen. */
+function peakUnderPointer(
+  env: DecodedNmrEnvelope | null,
+  targetPpm: number,
+  plotW: number,
+  pxPerUnit: number,
+): { readonly ppm: number; readonly yValue: number } | null {
+  if (!env || env.numBins < 8) return null;
+  const span = env.ppmLeft - env.ppmRight;
+  if (Math.abs(span) < 1e-6) return null;
+  const n = env.numBins;
+  const perPx = (n - 1) / Math.max(1, plotW);
+  const center = Math.round(((env.ppmLeft - targetPpm) / span) * (n - 1));
+  const reach = Math.max(2, Math.round(REF_PEAK_REACH_PX * perPx));
+  const i0 = Math.max(0, center - reach);
+  const i1 = Math.min(n - 1, center + reach);
+  let best = -1;
+  for (let i = i0; i <= i1; i++) {
+    if (best < 0 || (env.minMaxBins[i * 2 + 1] ?? 0) > (env.minMaxBins[best * 2 + 1] ?? 0)) best = i;
+  }
+  // At the edge of the reach it is the slope of a signal that is farther away.
+  if (best <= i0 || best >= i1) return null;
+  const top = env.minMaxBins[best * 2 + 1] ?? 0;
+  const lowest = (from: number, to: number): number => {
+    let low = Infinity;
+    for (let i = Math.max(0, from); i <= Math.min(n - 1, to); i++) low = Math.min(low, env.minMaxBins[i * 2 + 1] ?? 0);
+    return low;
+  };
+  const rise = top - Math.max(lowest(best - reach, best), lowest(best, best + reach));
+  const steps: number[] = [];
+  for (let i = 1; i < n; i += 3) steps.push(Math.abs((env.minMaxBins[i * 2 + 1] ?? 0) - (env.minMaxBins[i * 2 - 1] ?? 0)));
+  steps.sort((a, b) => a - b);
+  const noise = steps[steps.length >> 1] ?? 0;
+  if (rise * pxPerUnit < 3 || rise < 6 * noise) return null;
+  return { ppm: env.ppmLeft - (best / (n - 1)) * span, yValue: top };
+}
+
 function sortBaselineKnots(knots: readonly number[], reference?: readonly number[]): number[] {
   const clean = knots.filter((v) => Number.isFinite(v));
   const ascending =
@@ -1399,6 +1450,8 @@ export interface ViewFigureOptions {
   readonly integrals: boolean;
   readonly axisLabel: boolean;
   readonly insets: boolean;
+  /** The signal the axis was referenced to, in blue. */
+  readonly reference: boolean;
   /** Hand-picked and automatic peak labels look the same. */
   readonly onePeakColor: boolean;
   readonly transparent: boolean;
@@ -2197,6 +2250,42 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const left = envelopeRef.current?.ppmLeft ?? s.ppmLeft;
       const right = envelopeRef.current?.ppmRight ?? s.ppmRight;
       return left - frac * (left - right);
+    };
+
+    const refPeakAt = (xCss: number, cssW: number): { readonly ppm: number; readonly yValue: number } | null => {
+      const env = envelopeRef.current;
+      const range = plotMetricsRef.current.activeYRange / (env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1);
+      return peakUnderPointer(env, xToPpm(xCss, cssW), Math.max(1, cssW - PAD_LEFT - PAD_RIGHT), range);
+    };
+
+    /** The top of a signal from the data itself, near a place read from the screen. */
+    const exactPeak = async (ppm: number, cssW: number): Promise<number> => {
+      const s = stateRef.current;
+      const perPx = Math.abs(xToPpm(PAD_LEFT, cssW) - xToPpm(cssW - PAD_RIGHT, cssW)) / Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
+      const half = Math.max(0.002, 1.5 * perPx);
+      try {
+        const { envelope } = await fetchSpectraFrameBinary({
+          num_bins: 512,
+          ppm_left: ppm + half,
+          ppm_right: ppm - half,
+          ph0_deg: s.ph0Deg,
+          ph1_deg: s.ph1Deg,
+          pivot_ppm: s.pivotPpm,
+          arpls_enabled: s.arplsEnabled,
+          arpls_log10_lambda: s.arplsLog10Lambda,
+          solvent_ref_ppm: s.solventRefPpm,
+          dragging_phase: false,
+        });
+        const top = (i: number): number => envelope.minMaxBins[i * 2 + 1] ?? 0;
+        let first = 0;
+        for (let i = 1; i < envelope.numBins; i++) if (top(i) > top(first)) first = i;
+        let last = first;
+        while (last + 1 < envelope.numBins && top(last + 1) === top(first)) last++;
+        const at = (first + last) / 2 / Math.max(1, envelope.numBins - 1);
+        return envelope.ppmLeft - at * (envelope.ppmLeft - envelope.ppmRight);
+      } catch {
+        return ppm;
+      }
     };
 
     const ppmToX = (ppm: number, cssW: number, left: number, right: number): number => {
@@ -3172,8 +3261,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         readonly color: string;
         readonly bold: boolean;
         readonly isManual: boolean;
+        readonly isReference?: boolean;
       }
-      const pendingPeakLabels: PendingPeakLabel[] = [];
+      let pendingPeakLabels: PendingPeakLabel[] = [];
       const envMaxAbsForLabels = env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1;
       const yPxPerUnitForLabels = primaryActiveYRange / envMaxAbsForLabels;
 
@@ -3436,6 +3526,36 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
 
+      // The signal the axis was referenced to, in blue (red is for peaks picked by hand)
+      const refPpm = referencePpm(s);
+      if (refPpm !== null && !isPrint && !chromatogramOverlayRef.current && figure?.opts.reference !== false) {
+        const refX = ppmToX(refPpm, cssW, ppmL, ppmR);
+        const blue = figure && onePeakColor ? pal.axisLabel : resolvedTheme === "dark" && !figure ? "#60a5fa" : "#2563eb";
+        const halfPpm = 10 / Math.max(1, s.spectrometerMhz);
+        if (refX >= PAD_LEFT && refX <= cssW - PAD_RIGHT) {
+          const half = Math.max(4, Math.abs(ppmToX(refPpm - halfPpm, cssW, ppmL, ppmR) - refX));
+          const from = Math.max(PAD_LEFT, refX - half);
+          ctx.save();
+          ctx.globalAlpha = 0.14;
+          ctx.fillStyle = "#2563eb";
+          ctx.fillRect(from, padTop, Math.min(cssW - PAD_RIGHT, refX + half) - from, expPlotH);
+          ctx.restore();
+        }
+        // A label that is there already turns blue instead of getting a second one beside it.
+        let nearest = -1;
+        pendingPeakLabels.forEach((l, i) => {
+          const d = Math.abs(l.ppm - refPpm);
+          if (d <= halfPpm && (nearest < 0 || d < Math.abs(pendingPeakLabels[nearest]!.ppm - refPpm))) nearest = i;
+        });
+        if (nearest < 0) {
+          queuePeakLabel("", refPpm, refX, blue, true, true);
+          nearest = pendingPeakLabels.findIndex((l) => l.id === "");
+        }
+        pendingPeakLabels = pendingPeakLabels.map((l, i) =>
+          i === nearest ? { ...l, color: blue, bold: true, isReference: true } : l,
+        );
+      }
+
       // Render all visible peak labels using strictly monotonic non-crossing layout
       if (pendingPeakLabels.length > 0 && figure?.opts.peakLabels !== false) {
         pendingPeakLabels.sort((a, b) => a.peakX - b.peakX);
@@ -3464,6 +3584,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           const prioritized = pendingPeakLabels
             .map((item, idx) => ({ item, idx }))
             .sort((a, b) => {
+              if (a.item.isReference !== b.item.isReference) return a.item.isReference ? -1 : 1;
               if (a.item.isManual !== b.item.isManual) return a.item.isManual ? -1 : 1;
               return b.item.intensity - a.item.intensity;
             })
@@ -3540,7 +3661,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             ctx.fillText(item.text, 0, 0);
             ctx.restore();
 
-            peakHits.push({
+            if (item.id !== "") peakHits.push({
               id: item.id,
               ppm: item.ppm,
               x: item.peakX,
@@ -3597,7 +3718,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             ctx.fillText(item.text, lx, labelY);
 
             const itemW = Math.ceil(ctx.measureText(item.text).width + 6);
-            peakHits.push({
+            if (item.id !== "") peakHits.push({
               id: item.id,
               ppm: item.ppm,
               x: item.peakX,
@@ -5783,9 +5904,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
 
       if (s.crosshairEnabled && cursorPxRef.current && !isPrint) {
-        const { x, y } = cursorPxRef.current;
-        if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= padTop && y <= axisY) {
+        const { x: pointerX, y } = cursorPxRef.current;
+        if (pointerX >= PAD_LEFT && pointerX <= cssW - PAD_RIGHT && y >= padTop && y <= axisY) {
           const isManualRef = !assignModeRef.current && s.manualRefActive;
+          // In Ref mode the line jumps to the signal that a click would take.
+          const refPeak = isManualRef ? refPeakAt(pointerX, cssW) : null;
+          const x = refPeak ? ppmToX(refPeak.ppm, cssW, ppmL, ppmR) : pointerX;
           ctx.save();
           ctx.strokeStyle = isManualRef ? pal.accent : pal.axis;
           ctx.setLineDash([3, 3]);
@@ -5798,7 +5922,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.stroke();
           ctx.setLineDash([]);
           const ppmHere = ppmL - ((x - PAD_LEFT) / plotW) * (ppmL - ppmR);
-          const label = isManualRef ? `Ref δ ${ppmHere.toFixed(3)} ppm` : `δ ${ppmHere.toFixed(3)} ppm`;
+          if (refPeak) {
+            const m = plotMetricsRef.current;
+            const unit = m.activeYRange / (env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1);
+            ctx.beginPath();
+            ctx.arc(x, Math.max(padTop + 4, m.activeBaselineY - refPeak.yValue * unit), 5, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          const label = isManualRef ? `${refPeak ? "Ref peak" : "Ref"} δ ${ppmHere.toFixed(3)} ppm` : `δ ${ppmHere.toFixed(3)} ppm`;
           const pillW = Math.max(92, Math.ceil(label.length * 6.8 + 16));
           const lx = Math.max(PAD_LEFT + 4, Math.min(x + 8, cssW - PAD_RIGHT - pillW - 4));
           ctx.fillStyle = pal.pillBg;
@@ -6718,13 +6849,27 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       // Manual Reference mode: click peak -> open shift input popover
       if (!assignModeRef.current && s.manualRefActive && e.button === 0) {
-        const clickedPpm = xToPpm(xCss, rect.width);
+        // On a signal (or its number) the top of the signal counts, beside one the place itself.
+        const label = peakMarkerHitsRef.current.find(
+          (h) =>
+            Math.abs(xCss - h.labelX) <= h.labelW * 0.5 + 2 && yCss >= h.labelY - 2 && yCss <= h.labelY + (h.labelH ?? 18) + 2,
+        );
+        const near = refPeakAt(label ? ppmToX(label.ppm, rect.width, envelopeRef.current?.ppmLeft ?? s.ppmLeft, envelopeRef.current?.ppmRight ?? s.ppmRight) : xCss, rect.width);
+        const clickedPpm = near?.ppm ?? label?.ppm ?? xToPpm(xCss, rect.width);
         setRefDraft((s.solventRefPpm ?? clickedPpm).toFixed(2));
-        setRefPopover({
+        const next = {
           clickedPpm,
           x: viewOffset.x + Math.max(12, Math.min(xCss, rect.width - 210)),
           y: viewOffset.y + Math.max(40, Math.min(yCss, rect.height - 130)),
-        });
+        };
+        // Not before the mouse press is over: it would take the focus away from the field.
+        window.setTimeout(() => setRefPopover(next), 0);
+        if (near) {
+          // The screen shows less than the data: read the exact top from a narrow piece of the spectrum.
+          void exactPeak(near.ppm, rect.width).then((ppm) =>
+            setRefPopover((open) => (open?.clickedPpm === clickedPpm ? { ...open, clickedPpm: ppm } : open)),
+          );
+        }
         if (touchOrPen) triggerOsiHaptic("selection");
         return;
       }
@@ -7953,7 +8098,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             const target = Number(refDraft);
             if (Number.isFinite(target)) {
               const delta = target - refPopover.clickedPpm;
-              onManualReference(delta);
+              onManualReference(delta, target);
               onUpdateState({ manualRefActive: false });
             }
             setRefPopover(null);
@@ -7967,6 +8112,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             type="number"
             step="0.001"
             className="mono-input"
+            onFocus={(e) => e.currentTarget.select()}
             value={refDraft}
             aria-label="Target chemical shift in ppm"
             onChange={(e) => setRefDraft(e.target.value)}
