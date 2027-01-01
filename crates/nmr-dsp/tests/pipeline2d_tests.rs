@@ -1612,5 +1612,49 @@ fn bruker_f1_direction_by_acquisition_mode() {
         (QuadMode2D::Tppi, false),
     ] {
         assert_eq!(mode.bruker_f1_reversed(), reversed, "{mode:?}");
+        let turned = if mode == QuadMode2D::EchoAntiecho { -90.0 } else { 0.0 };
+        assert_eq!(mode.bruker_f2_ph0_offset(), turned, "{mode:?}");
     }
+}
+
+/// Whatever phase the receiver had, it is found from the peaks, also when they differ in sign.
+#[test]
+fn f2_phase_is_found_from_the_peaks() {
+    for quad in [QuadMode2D::StatesTppi, QuadMode2D::EchoAntiecho] {
+        for delay in [0.0, 70.5] {
+            let peaks = [peak(7.2, 128.0, 1.0), peak(3.5, 52.0, 0.9), peak(1.3, 22.0, -0.6)];
+            let mut raw = acquire(quad, &peaks, 64, 512, F2, F1, delay);
+            Noise(7).add_to(&mut raw, 0.01);
+            let recipe = DspRecipe2D {
+                group_delay_f2: delay,
+                f2_ph0_deg: -180.0 * delay,
+                ..DspRecipe2D::default()
+            };
+            for off in [0.0, 37.0, 90.0, -120.0_f64] {
+                let mut turned = raw.clone();
+                let by = Complex64::from_polar(1.0, off.to_radians());
+                turned.data.iter_mut().for_each(|z| *z *= by);
+                let got = Pipeline2D::new()
+                    .estimate_f2_phase(&turned, &recipe)
+                    .unwrap()
+                    .expect("there are peaks");
+                // Processed with the phase that was found, it is as without the receiver's.
+                let at = |raw: &RawMatrix2D, deg| {
+                    process(raw, &DspRecipe2D { f2_ph0_deg: deg, ..recipe.clone() })
+                };
+                let (want, have) = (at(&raw, recipe.f2_ph0_deg), at(&turned, got));
+                for p in &peaks {
+                    let (w, h) = (apex(&want, p).2, apex(&have, p).2);
+                    assert!((w - h).abs() < 0.03 * w.abs(), "{quad:?} {delay} {off}: {w} {h}");
+                }
+            }
+        }
+    }
+    let raw = acquire(QuadMode2D::MagnitudeQF, &[peak(7.2, 128.0, 1.0)], 32, 256, F2, F1, 0.0);
+    let none = Pipeline2D::new().estimate_f2_phase(&raw, &DspRecipe2D::default());
+    assert_eq!(none.unwrap(), None);
+    // Only water, whose tails say nothing.
+    let raw = acquire(QuadMode2D::States, &[peak(5.0, 80.0, 1.0)], 32, 256, F2, F1, 0.0);
+    let none = Pipeline2D::new().estimate_f2_phase(&raw, &DspRecipe2D::default());
+    assert_eq!(none.unwrap(), None);
 }

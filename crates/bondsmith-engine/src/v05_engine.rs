@@ -1260,16 +1260,31 @@ fn load_bruker_2d_into_session(
             if effective_grpdly.is_finite() {
                 rec.group_delay_f2 = effective_grpdly;
                 if b2d.procs.is_none() {
-                    rec.f2_ph0_deg = if effective_grpdly > 0.0 {
-                        wrap_deg_half_open(-180.0 * effective_grpdly)
-                    } else {
-                        0.0
-                    };
+                    rec.f2_ph0_deg = wrap_deg_half_open(
+                        -180.0 * effective_grpdly.max(0.0) + raw_mat.quad_f1.bruker_f2_ph0_offset(),
+                    );
                 }
             }
         }
         if b2d.experiment_type == Experiment2DType::HMBC {
             rec.magnitude_mode = true;
+        }
+        // TopSpin has left no phase to go by, and what the receiver added is not written anywhere.
+        if b2d.procs.is_none() {
+            let found = v05
+                .inner
+                .lock()
+                .map_err(|_| "v05 session lock poisoned".to_owned())?
+                .pipeline_2d
+                .estimate_f2_phase(&raw_mat, &rec)
+                .ok()
+                .flatten();
+            // A few degrees are within what can be told from the peaks.
+            if let Some(deg) = found
+                && nmr_dsp::angle_diff_deg(deg, rec.f2_ph0_deg).abs() > 10.0
+            {
+                rec.f2_ph0_deg = deg;
+            }
         }
         (Some(raw_mat), rec)
     } else {

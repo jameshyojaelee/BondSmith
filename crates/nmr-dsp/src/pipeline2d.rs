@@ -98,6 +98,15 @@ impl QuadMode2D {
     pub fn bruker_f1_reversed(self) -> bool {
         matches!(self, Self::MagnitudeQF | Self::EchoAntiecho)
     }
+
+    /// What to add to TopSpin's `PHC0` of F2, in degrees, for Bruker data acquired this way.
+    ///
+    /// TopSpin combines echo and antiecho rows a quarter turn away from the combination here. With
+    /// this, signed intensities agree best with TopSpin's own `2rr` of sensitivity-improved HSQC.
+    #[must_use]
+    pub fn bruker_f2_ph0_offset(self) -> f64 {
+        if matches!(self, Self::EchoAntiecho) { -90.0 } else { 0.0 }
+    }
 }
 
 /// Calibration of one frequency axis.
@@ -252,6 +261,7 @@ impl RawMatrix2D {
             None if grpdly > 0.0 => (-180.0 * grpdly, 0.0),
             None => (0.0, 0.0),
         };
+        let f2_ph0_deg = f2_ph0_deg + quad_f1.bruker_f2_ph0_offset();
         let (f1_ph0_deg, f1_ph1_deg, f1_phase_explicit) = match exp.proc2s.as_ref() {
             Some(p) => (p.phc0, p.phc1, true),
             None => (0.0, 0.0, false),
@@ -753,6 +763,82 @@ impl Pipeline2D {
             self.entries.insert(key, entry);
         }
         Ok(spectrum)
+    }
+
+    /// Zero-order F2 phase (degrees) at which the peaks are in pure absorption, whatever their
+    /// signs; `None` for magnitude spectra and when there is nothing to go by.
+    ///
+    /// At any phase the spectrum is `a cos(x) + b sin(x)` of two spectra a quarter turn apart. An
+    /// absorption line is narrower and higher than a dispersion line of the same area, so the sum
+    /// of fourth powers is largest in absorption, also with peaks of both signs as in an edited
+    /// HSQC. Of the two answers half a turn apart, the one with more positive signal is given.
+    /// Points near the carrier do not count, because that is where the water is.
+    ///
+    /// # Errors
+    /// As [`Self::process`].
+    pub fn estimate_f2_phase(
+        &mut self,
+        raw: &RawMatrix2D,
+        recipe: &DspRecipe2D,
+    ) -> Result<Option<f64>, NmrDspError> {
+        if recipe.magnitude_mode || raw.quad_f1 == QuadMode2D::MagnitudeQF {
+            return Ok(None);
+        }
+        let at = |deg: f64| DspRecipe2D {
+            f2_ph0_deg: recipe.f2_ph0_deg + deg,
+            baseline_f2: false,
+            baseline_f1: false,
+            t1_noise_subtract: false,
+            symmetrize_homonuclear: false,
+            ..recipe.clone()
+        };
+        let (a, b) = (self.process(raw, &at(0.0))?, self.process(raw, &at(90.0))?);
+        let (half, water) = (a.cols_f2 / 2, a.cols_f2 / 40);
+        let from_carrier = |k: usize| (k % a.cols_f2).abs_diff(half);
+        let (mut top, mut top_at) = (0.0_f64, 0);
+        for (k, (x, y)) in a.real.iter().zip(&b.real).enumerate() {
+            let v = x.hypot(*y);
+            if from_carrier(k) > water && v > top {
+                (top, top_at) = (v, from_carrier(k));
+            }
+        }
+        // Highest right beside the water: that is its tail, and there are no peaks.
+        if top <= 0.0 || top_at <= water + 2 {
+            return Ok(None);
+        }
+        // Sums of a^(4-i) b^i, and the same of cubes for the sign.
+        let (mut fourth, mut third) = ([0.0_f64; 5], [0.0_f64; 4]);
+        for (k, (x, y)) in a.real.iter().zip(&b.real).enumerate() {
+            if from_carrier(k) <= water {
+                continue;
+            }
+            let (x, y) = (x / top, y / top);
+            for (i, s) in (0_i32..).zip(&mut fourth) {
+                *s += x.powi(4 - i) * y.powi(i);
+            }
+            for (i, s) in (0_i32..).zip(&mut third) {
+                *s += x.powi(3 - i) * y.powi(i);
+            }
+        }
+        let mixed = |deg: f64| {
+            let (sin, cos) = deg.to_radians().sin_cos();
+            let f = fourth[0] * cos.powi(4)
+                + 4.0 * fourth[1] * cos.powi(3) * sin
+                + 6.0 * fourth[2] * (cos * sin).powi(2)
+                + 4.0 * fourth[3] * cos * sin.powi(3)
+                + fourth[4] * sin.powi(4);
+            let t = third[0] * cos.powi(3)
+                + 3.0 * third[1] * cos.powi(2) * sin
+                + 3.0 * third[2] * cos * sin.powi(2)
+                + third[3] * sin.powi(3);
+            (f, t)
+        };
+        let best = (0..360)
+            .map(|half_deg| f64::from(half_deg) * 0.5)
+            .max_by(|x, y| mixed(*x).0.total_cmp(&mixed(*y).0))
+            .unwrap_or(0.0);
+        let turn = if mixed(best).1 < 0.0 { 180.0 } else { 0.0 };
+        Ok(Some(crate::phase::wrap_deg_180(recipe.f2_ph0_deg + best + turn)))
     }
 
     /// Process a parsed [`Bruker2D`] folder from its raw `ser` matrix, automatically propagating
