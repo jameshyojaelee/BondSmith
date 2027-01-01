@@ -8245,7 +8245,7 @@ impl EngineCore {
         cfg.expected_total_h = if let Some(h) = explicit_total_h {
             Some(h)
         } else if is_1h {
-            let inferred = infer_scene_proton_count(&self.scene);
+            let inferred = infer_scene_proton_count(&self.scene, &session.exp.acqus.solvent);
             (inferred > 0).then_some(inferred as f64)
         } else {
             None
@@ -10161,7 +10161,7 @@ impl EngineCore {
                         &session.exp.acqus.pulprog,
                     );
                     if is_1h {
-                        let inferred = infer_scene_proton_count(&self.scene);
+                        let inferred = infer_scene_proton_count(&self.scene, &session.exp.acqus.solvent);
                         if inferred > 0 {
                             cfg.expected_total_h = Some(inferred as f64);
                         }
@@ -11363,7 +11363,19 @@ impl EngineCore {
         let is_dept135 = is_phase_edited_pulprog(&session.exp.acqus.pulprog);
 
         let mol = crate::v04_dto::scene_to_predict_molecule(&self.scene);
-        let report = nmr_dsp::predict::predict_nmr_1d(&mol);
+        let mut report = nmr_dsp::predict::predict_nmr_1d(&mol);
+        if solvent_exchanges_hydrogens(&session.exp.acqus.solvent) {
+            // These give no signal, so none may be assigned to them.
+            let exchanged: std::collections::BTreeSet<u64> = mol
+                .atoms
+                .iter()
+                .filter(|a| holds_exchangeable_hydrogens(&a.element))
+                .map(|a| a.id)
+                .collect();
+            report
+                .grouped_proton_signals
+                .retain(|g| !g.atom_ids.iter().any(|id| exchanged.contains(id)));
+        }
         let mults_1d = records_to_multiplets_1d(&self.multiplets);
         let matches =
             nmr_dsp::predict::auto_assign_multiplets(&report, &mults_1d, &nucleus, is_dept135);
@@ -15663,17 +15675,49 @@ fn is_proton_nucleus(nuc: &str) -> bool {
     u == "H" || u.contains("1H") || u.contains("H1")
 }
 
-/// Counts non-dummy `1H` protons in `scene` (flattening collapsed superatoms first).
-fn infer_scene_proton_count(scene: &SceneGraph) -> u32 {
+/// Whether hydrogens on N, O and S give no signal of their own, as they are exchanged for the
+/// deuterium of the solvent. Not so for `H2O+D2O` or `CD3OH`.
+fn solvent_exchanges_hydrogens(solvent: &str) -> bool {
+    let s: String = solvent
+        .to_ascii_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let deuterated = ["d2o", "cd3od", "meod", "methanold4", "meohd4"]
+        .iter()
+        .any(|name| s.contains(name));
+    deuterated && !s.contains("h2o")
+}
+
+fn holds_exchangeable_hydrogens(element: &str) -> bool {
+    matches!(element.trim(), "N" | "O" | "S")
+}
+
+/// Counts non-dummy `1H` protons in `scene` that are seen in this solvent (flattening collapsed
+/// superatoms first).
+fn infer_scene_proton_count(scene: &SceneGraph, solvent: &str) -> u32 {
     let flat = draw_ops::flatten_superatoms(scene);
+    let exchanged = solvent_exchanges_hydrogens(solvent);
+    let hidden = |id: AtomId| {
+        exchanged
+            && flat
+                .atom(id)
+                .is_some_and(|a| holds_exchangeable_hydrogens(&a.element))
+    };
     let mut total: u32 = 0;
     for a in &flat.atoms {
         let elem = a.element.trim();
         if elem == "*" || elem == "Ar" || draw_ops::element_z(elem).is_none() {
             continue;
         }
+        if hidden(a.id) {
+            continue;
+        }
         if elem == "H" {
-            if a.isotope.is_none_or(|m| m == 1) {
+            let on_hidden = flat.bonds.iter().any(|b| {
+                (b.begin == a.id && hidden(b.end)) || (b.end == a.id && hidden(b.begin))
+            });
+            if !on_hidden && a.isotope.is_none_or(|m| m == 1) {
                 total = total.saturating_add(1);
             }
         } else {
@@ -17236,7 +17280,7 @@ mod tests {
             "failed NaN recipe update must not mutate session"
         );
 
-        // 3. Auto-calibrated 1H analyze_multiplets(None): infers proton count from Aspirin (8H),
+        // 3. Auto-calibrated 1H analyze_multiplets(None): infers proton count from Aspirin (7H in D2O),
         //    and on blank canvas falls back to smallest multiplet = 1.0H (never n_h: None!).
         let auto_ms = e.analyze_multiplets(None).expect("auto-pick 1H");
         assert!(!auto_ms.is_empty());
@@ -17246,8 +17290,9 @@ mod tests {
         );
         let total_h: f64 = auto_ms.iter().filter_map(|m| m.n_h).sum();
         assert!(
-            (total_h - 8.0).abs() < 0.25,
-            "Aspirin 1H total should infer ~8.0H from scene, got {total_h}"
+            (total_h - 7.0).abs() < 0.25,
+            "Aspirin 1H total should infer ~7.0H from scene (the sample is in D2O, which takes \
+             the acid's hydrogen), got {total_h}"
         );
 
         let mut blank = EngineCore::new();
@@ -21185,5 +21230,44 @@ mod tests {
         assert_eq!(e.manual_peaks.len(), 1, "delete_multiplets must keep manual peaks");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exchanged_hydrogens_are_not_counted_or_assigned() {
+        for (solvent, gone) in [
+            ("D2O", true),
+            ("CD3OD_SPE", true),
+            ("MeOD", true),
+            ("H2O+D2O", false),
+            ("CDCl3", false),
+            ("DMSO", false),
+        ] {
+            assert_eq!(solvent_exchanges_hydrogens(solvent), gone, "{solvent}");
+        }
+        let Some(dir) = EngineCore::discover_bmrb_samples_dir() else {
+            return;
+        };
+        // 1,3-Diaminopropane in D2O: 4 H at 3.11 and 2 H at 2.08 ppm.
+        let mut e = EngineCore::new();
+        e.new_empty_study();
+        e.open_detected_nmr(&dir.join("bmse000001_1H").to_string_lossy(), None, true)
+            .unwrap();
+        e.load_smiles("NCCCN").unwrap();
+        e.analyze_multiplets(None).unwrap();
+        let found: Vec<(f64, f64)> = e
+            .get_multiplets()
+            .iter()
+            .filter(|m| m.ppm_center > 1.0)
+            .map(|m| (m.ppm_center, m.n_h.unwrap_or(0.0)))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!((found[0].1 - 4.0).abs() < 0.2, "{found:?}");
+        assert!((found[1].1 - 2.0).abs() < 0.2, "{found:?}");
+        let middle = e
+            .auto_assign_nmr()
+            .into_iter()
+            .find(|s| (s.experimental_ppm - 2.08).abs() < 0.05)
+            .unwrap();
+        assert_eq!(middle.atom_ids, vec![e.scene.atoms[2].id.to_string()]);
     }
 }
