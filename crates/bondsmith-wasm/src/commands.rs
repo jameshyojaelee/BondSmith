@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bondsmith_engine::RuntimeCapabilities;
-use bondsmith_engine::backend::{EditMultipletSpec, EngineCore, prepare_bruker_import};
+use bondsmith_engine::backend::{EditMultipletSpec, EngineCore, prepare_bruker_import, sha256_bytes};
 use bondsmith_engine::draw_ops::{self, DrawOp};
 use bondsmith_engine::multi_spectra_import::{
     DetectedVendorFormat, detect_vendor_format, load_multi_vendor_1d,
@@ -271,7 +271,8 @@ fn clear_active_mzml_slot() {
     }
 }
 
-fn clear_wasm_study_session(e: &EngineCore) {
+fn clear_wasm_study_session(e: &mut EngineCore) {
+    e.upload_sha256 = None;
     e.v05_session().clear_study_session();
     refresh_wasm_views(e);
 }
@@ -825,8 +826,15 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         }
         "study_open_path" => {
             let file = args.file()?;
+            let sha256 = fs::read(file.path()).ok().map(|bytes| sha256_bytes(&bytes));
+            if sha256.is_some_and(|sha256| e.select_uploaded_file(&sha256)) {
+                refresh_wasm_views(e);
+                let name = file.path().file_name().map(|n| n.to_string_lossy().into_owned());
+                return reply(e.study_state(format!("{} is already open", name.unwrap_or_default())));
+            }
             let study = e.open_in_new_file(|e| payload::open_study(e, file.path()))?;
             clear_wasm_study_session(e);
+            e.upload_sha256 = sha256;
             reply(study)
         }
         "study_export_bytes" => {
@@ -1371,11 +1379,20 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// The mzML slot is one file for the whole process: tests that open studies would remove it from
+    /// under a test that is using it, so these run one at a time.
+    fn mzml_slot_guard() -> MutexGuard<'static, ()> {
+        static SLOT: Mutex<()> = Mutex::new(());
+        SLOT.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// Every listed command must reach its arm. Missing arguments may fail, "not available" may
     /// not.
     #[test]
     fn listed_commands_are_dispatched_and_exist_in_the_native_plugin() {
+        let _slot = mzml_slot_guard();
         let native: &[&str] = include!("../../tauri-plugin-bondsmith/src/command_list.rs");
         let mut engine = EngineCore::new();
         for cmd in JSON_COMMANDS {
@@ -1429,6 +1446,7 @@ mod tests {
 
     #[test]
     fn v05_and_v12_pure_rust_wasm_commands_work_end_to_end() {
+        let _slot = mzml_slot_guard();
         let mut engine = EngineCore::new();
 
         // 1. chemfig (direct + dispatch_json)
@@ -1700,6 +1718,7 @@ mod tests {
     #[cfg(not(feature = "viewer-only"))]
     #[test]
     fn bh6_p1_3_p1_1_p2_3_wasm_mzml_persists_for_pda_attaches_and_clears_on_study_open() {
+        let _slot = mzml_slot_guard();
         let mut engine = EngineCore::new();
         let enc = |vals: &[f64]| {
             let mut raw = Vec::with_capacity(vals.len() * 8);
@@ -1782,6 +1801,7 @@ mod tests {
 
     #[test]
     fn issue13_wasm_commands_execute_natively() {
+        let _slot = mzml_slot_guard();
         let mut engine = EngineCore::new();
 
         // 1. study_new_empty

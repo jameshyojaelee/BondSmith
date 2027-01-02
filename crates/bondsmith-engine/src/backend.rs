@@ -1417,6 +1417,8 @@ pub struct EngineCore {
     /// others, so without this the list would be reshuffled on every switch. New spectra are
     /// appended when they are first listed, hence the interior mutability.
     pub spectrum_order: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
+    /// SHA-256 of the uploaded file this study was opened from.
+    pub upload_sha256: Option<[u8; 32]>,
     /// Studies open next to this one, each parked with its own compounds, spectra and undo history.
     pub(crate) files: StudyFiles,
     /// How spectra are processed when they are opened.
@@ -1794,6 +1796,7 @@ impl EngineCore {
             extra_spectra: Vec::new(),
             active_extra_spectrum_id: None,
             spectrum_order: std::sync::Mutex::new(BTreeMap::new()),
+            upload_sha256: None,
             files: StudyFiles::default(),
             open_options: SpectrumOpenOptions::default(),
             slots: vec![CompoundSlot {
@@ -4581,6 +4584,18 @@ impl EngineCore {
             .entries
             .iter()
             .any(|(_, parked)| parked.as_deref().is_some_and(|e| e.dirty))
+    }
+
+    /// Shows the open file whose uploaded bytes had this digest. An upload has no lasting path to
+    /// compare.
+    pub fn select_uploaded_file(&mut self, sha256: &[u8; 32]) -> bool {
+        let found = self.files.entries.iter().find(|(_, parked)| {
+            parked.as_deref().unwrap_or(self).upload_sha256.as_ref() == Some(sha256)
+        });
+        match found.map(|(id, _)| *id) {
+            Some(id) => self.select_study_file(id).is_ok(),
+            None => false,
+        }
     }
 
     fn canonical_path_key(path: &Path) -> PathBuf {
@@ -15475,7 +15490,7 @@ fn format_h_slot(slot: HSlot) -> String {
     }
 }
 
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(bytes);
     h.finalize().into()

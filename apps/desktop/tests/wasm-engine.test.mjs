@@ -408,11 +408,15 @@ test("opens studies by path: dropped, from the vault and from a hub link", async
   const chemz = Buffer.from(host.saved[0].bytesBase64, "base64");
   host.vault.set("OSI-Vault/Chemistry/p.chemz", host.saved[0].bytesBase64);
   const [dropped] = await engine.registerDroppedFiles([new File([chemz], "p.chemz")]);
+  const files = [];
   for (const p of [dropped, "OSI-Vault/Chemistry/p.chemz"]) {
-    await client.loadSmiles("C");
+    await client.newStudyFile();
     assert.equal((await client.openStudyDocument(p)).formula, "C5H5N");
     assert.equal((await client.getStudyState()).properties.formula, "C5H5N");
+    files.push((await client.getStudyFiles()).find((f) => f.active).id);
   }
+  // The same bytes again: the file that is open already is shown, not a second copy of it.
+  assert.equal(files[0], files[1]);
 });
 
 test("SMILES keep the compound's name and land where they are asked to", async () => {

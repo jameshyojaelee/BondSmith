@@ -442,7 +442,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 {/* 3. Open Lookup (Precedents, Patents & Ref NMR) */}
                 <article
                   className="bs-home-card"
-                  onClick={capabilities.open_lookup !== false ? onOpenLookupReactions : onStartDrawNew}
+                  aria-disabled={capabilities.open_lookup === false}
+                  style={capabilities.open_lookup === false ? { cursor: "default", opacity: 0.6 } : undefined}
+                  title={capabilities.open_lookup === false ? "Only in the desktop app" : undefined}
+                  onClick={capabilities.open_lookup === false ? undefined : onOpenLookupReactions}
                 >
                   <div className="bs-home-card-top">
                     <span className="bs-home-card-icon is-lookup" aria-hidden="true">
