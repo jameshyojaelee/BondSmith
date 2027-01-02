@@ -151,6 +151,16 @@ fn chemz_enforces_raw_sha256_integrity_and_rejects_case_collisions_and_zip_symli
         expected_sha
     );
 
+    // Processed data only, with the digest of an empty FID: such files were written, and open.
+    let processed_path = dir.join("processed.chemz");
+    let mut processed = study.clone();
+    let spec = processed.compounds.get_mut("cmpd_1").unwrap().spectra.get_mut("spec_1h").unwrap();
+    let data = spec.raw_files.remove("fid").unwrap();
+    spec.raw_files.insert("pdata/1/1r".to_owned(), data);
+    spec.meta.raw_sha256 = sha256_hex(b"");
+    save_chemz(&processed, &processed_path).expect("save processed only");
+    load_chemz(&processed_path).expect("processed only must load");
+
     // Tamper 1 byte of the embedded `fid` entry inside the ZIP archive while keeping meta.json intact.
     let tampered_path = dir.join("tampered.chemz");
     {

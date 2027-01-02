@@ -164,6 +164,13 @@ fn verify_embedded_raw_sha256(
     if raw_files.is_empty() || expected.is_empty() {
         return Ok(());
     }
+    // The digest of no FID, which was written for spectra that have processed data only. It says
+    // nothing about the files that are here.
+    let has_fid = find_primary_raw_entry(raw_files)
+        .is_some_and(|(k, _)| k.rsplit('/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case("fid")));
+    if !has_fid && expected == sha256_hex(b"") {
+        return Ok(());
+    }
     let primary = compute_raw_files_sha256(raw_files).unwrap_or_default();
     if primary == expected {
         return Ok(());
