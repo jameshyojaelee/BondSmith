@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use num_complex::Complex64;
 use spectra_io::bruker::{GroupDelaySource, sha256_hex};
+use spectra_io::SpectraIoError;
 use spectra_io::csv_spectrum::{CsvSpectrum1D, parse_csv_spectrum};
 use spectra_io::jcamp::{JcampSpectrum1D, ParamSet, parse_jcamp_1d};
 use spectra_io::varian::{
@@ -181,6 +182,95 @@ fn jcamp_dif_checkpoint_mismatch_is_rejected() {
         err.to_string().contains("checkpoint"),
         "expected checkpoint error, got: {err}"
     );
+}
+
+/// A line that only *contains* differences does not get its last value repeated on the next line;
+/// it has to *end* in one. TopSpin writes both kinds of line in one file.
+#[test]
+fn jcamp_line_with_dif_that_ends_in_sqz_has_no_checkpoint() {
+    // Line 1: 100, +5 -> 105, then 55 in full. Line 2 starts with a new point.
+    // Line 2: 110, -15 -> 95, which line 3 repeats as its checkpoint.
+    // No LASTX or DELTAX: the spacing has to come from the X of the first two lines.
+    let jdx = "\
+##TITLE= DIF then SQZ
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 600.0
+##.OBSERVE NUCLEUS= ^1H
+##XUNITS= PPM
+##XYDATA= (X++(Y..Y))
+12.0A00NE5
+3.0A10j5
+0.0I5
+##END=
+";
+    let spec = parse_jcamp_1d(jdx).expect("a line may end in SQZ after a DIF");
+    assert_eq!(spec.real, [100.0, 105.0, 55.0, 110.0, 95.0]);
+    for (x, want) in spec.ppm_axis.iter().zip([12.0, 9.0, 6.0, 3.0, 0.0]) {
+        assert!(approx_eq(*x, want, 1e-12), "{:?}", spec.ppm_axis);
+    }
+
+    // The same when that last value is repeated: this DUP belongs to the SQZ, not to the DIF.
+    let dup = jdx.replace("12.0A00NE5\n", "15.0A00NE5T\n");
+    let spec = parse_jcamp_1d(&dup).expect("a line may end in SQZ and DUP after a DIF");
+    assert_eq!(spec.real, [100.0, 105.0, 55.0, 55.0, 110.0, 95.0]);
+}
+
+const JCAMP_2D_BLOCK: &str = "\
+##TITLE= COSY
+##DATA TYPE= nD NMR SPECTRUM
+##DATA CLASS= NTUPLES
+##NUM DIM= 2
+##.OBSERVE FREQUENCY= 600.0
+##NTUPLES= nD NMR SPECTRUM
+##VAR_NAME= FREQUENCY1, FREQUENCY2, SPECTRUM
+##SYMBOL= F1, F2, Y
+##VAR_DIM= 2, 3, 3
+##UNITS= HZ, HZ, ARBITRARY UNITS
+##FIRST= 1200.0, 1200.0, 1
+##LAST= 600.0, 0.0, 3
+##FACTOR= 1.0, 1.0, 1.0
+##PAGE= F1= 1200.0
+##DATA TABLE= (F2++(Y..Y)), PROFILE
+1200 1 2 3
+##PAGE= F1= 600.0
+##DATA TABLE= (F2++(Y..Y)), PROFILE
+1200 4 5 6
+##END NTUPLES= nD NMR SPECTRUM
+##END=
+";
+
+#[test]
+fn jcamp_2d_is_refused_instead_of_shown_as_1d() {
+    // Some writers give only the number of dimensions, others only the data type.
+    let by_type = JCAMP_2D_BLOCK.replace("##NUM DIM= 2\n", "");
+    let by_dim = JCAMP_2D_BLOCK
+        .replace("##DATA TYPE= nD NMR SPECTRUM\n", "")
+        .replace("##NUM DIM=", "##NUMDIM=");
+    for text in [JCAMP_2D_BLOCK, &by_type, &by_dim] {
+        let err = parse_jcamp_1d(text).expect_err("2D data is not a 1D spectrum");
+        assert!(matches!(err, SpectraIoError::MultiDimensionalJcamp), "{err}");
+        assert!(err.to_string().contains("2D"), "{err}");
+    }
+}
+
+#[test]
+fn jcamp_1d_is_found_beside_2d_in_one_file() {
+    let text = format!(
+        "##TITLE= Both\n##DATA TYPE= LINK\n##BLOCKS= 2\n{JCAMP_2D_BLOCK}\
+##TITLE= Proton
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 600.0
+##XUNITS= PPM
+##FIRSTX= 2.0
+##LASTX= 0.0
+##XYDATA= (X++(Y..Y))
+2.0 7 8 9
+##END=
+##END=
+"
+    );
+    let spec = parse_jcamp_1d(&text).expect("the 1D block can be read");
+    assert_eq!((spec.title.as_str(), spec.real.as_slice()), ("Proton", &[7.0, 8.0, 9.0][..]));
 }
 
 #[test]

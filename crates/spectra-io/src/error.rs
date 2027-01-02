@@ -38,6 +38,12 @@ pub enum SpectraIoError {
     /// FID has an odd number of real samples (cannot form complex pairs).
     #[error("fid holds an odd number of real samples ({0})")]
     OddSampleCount(usize),
+    /// A JCAMP-DX file holds only 2D data, which is not read.
+    #[error(
+        "this JCAMP-DX file holds a 2D spectrum, and only 1D spectra can be read from JCAMP-DX; \
+         open the original data folder of the spectrometer instead"
+    )]
+    MultiDimensionalJcamp,
     /// File exceeds the maximum allowed byte size.
     #[error("{path} exceeds maximum allowed size of {max_bytes} bytes ({actual_bytes} bytes)")]
     TooLarge {
