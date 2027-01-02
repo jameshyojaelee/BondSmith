@@ -240,7 +240,7 @@ verify_slice() {
   defined_syms="$(nm -gU "$combined_lib" | awk 'NF == 3 && $2 == "T" { print $3 }')"
   local sym missing=0
   for sym in "${expected_symbols[@]}"; do
-    if ! printf '%s\n' "$defined_syms" | grep -qx "$sym"; then
+    if ! grep -Fqx -- "$sym" <<< "$defined_syms"; then
       echo "error: [$slice_label] missing exported C ABI symbol: $sym" >&2
       missing=1
     fi
@@ -249,7 +249,9 @@ verify_slice() {
     exit 1
   fi
 
-  if nm -a "$combined_lib" 2>/dev/null | grep -qiE 'iostreams|gzip_decompressor|inflateInit|deflateInit'; then
+  local all_syms
+  all_syms="$(nm -a "$combined_lib" 2>/dev/null || true)"
+  if grep -qiE 'iostreams|gzip_decompressor|inflateInit|deflateInit' <<< "$all_syms"; then
     echo "error: [$slice_label] forbidden boost::iostreams or zlib symbol detected in $combined_lib" >&2
     exit 1
   fi
