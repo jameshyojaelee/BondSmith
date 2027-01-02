@@ -4735,6 +4735,8 @@ impl EngineCore {
         }
         const INCOMING: &str = "__incoming";
         let source = self.study_file_mut(source_file)?;
+        source.keep_2d_state();
+        let state_2d = source.states_2d.get(spectrum_id.trim()).cloned();
         let idx = source.slot_index(source_compound.trim())?;
         let mut carrier = source.capture_study_snapshot("").slots.swap_remove(idx);
         carrier.id = INCOMING.to_owned();
@@ -4765,6 +4767,9 @@ impl EngineCore {
                 return Err(err);
             }
         };
+        if let Some(state) = state_2d {
+            target.states_2d.insert(moved.clone(), state);
+        }
         self.study_file_mut(source_file)?.remove_spectrum(spectrum_id, source_compound)?;
         // Refresh the active study's viewport snapshots if it was modified by the cross-file move.
         self.invalidate_bsds_snapshot();
@@ -5244,6 +5249,10 @@ impl EngineCore {
                 .map(|s| s.id)
                 .find(|id| !known.contains(id))
                 .ok_or_else(|| "moved spectrum was not attached to the target compound".to_owned())?;
+            self.keep_2d_state();
+            if let Some(state) = self.states_2d.get(spectrum_id).cloned() {
+                self.states_2d.insert(new_id.clone(), state);
+            }
             self.detach_spectrum(source_idx, spectrum_id);
             new_id
         };
@@ -20583,6 +20592,16 @@ mod tests {
         writer.select_compound_spectrum(&b).expect("select B");
         assert_eq!(now(&writer), state_b);
 
+        // Moving one to another compound, which gives it a new id.
+        let first = writer.active_compound_id().to_owned();
+        writer.new_compound();
+        let second = writer.active_compound_id().to_owned();
+        writer.select_compound(&first).expect("select first");
+        let b = writer.move_spectrum(&b, &first, &second, None).expect("move B");
+        writer.select_compound(&second).expect("select second");
+        writer.select_compound_spectrum(&b).expect("select moved B");
+        assert_eq!(now(&writer), state_b);
+
         // Saving and opening again, without the original data.
         let path = tmp.join("study.chemz");
         writer.save_study(&path).expect("save");
@@ -20590,8 +20609,10 @@ mod tests {
         std::fs::remove_dir_all(tmp.join("B")).unwrap();
         let mut reader = EngineCore::new();
         reader.open_document(&path).expect("open");
+        reader.select_compound(&first).expect("select first");
         reader.select_compound_spectrum(&a).expect("select A");
         assert_eq!(now(&reader), state_a);
+        reader.select_compound(&second).expect("select second");
         reader.select_compound_spectrum(&b).expect("select B");
         assert_eq!(now(&reader), state_b);
 
