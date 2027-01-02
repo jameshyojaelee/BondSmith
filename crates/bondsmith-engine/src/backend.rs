@@ -15346,7 +15346,12 @@ fn spectrum_record_from_session(
     manual_peaks: &[ManualPeakDto],
 ) -> SpectrumRecord {
     let acq = &session.exp.acqus;
-    let raw_sha256 = if is_valid_sha256_hex(&session.exp.digests.fid_sha256) {
+    // Without an FID (only processed data) the digest in `exp` is that of nothing.
+    let raw_sha256 = if session.exp.fid.is_empty()
+        && let Some(digest) = chem_model::package::compute_raw_files_sha256(&session.raw_files)
+    {
+        digest
+    } else if is_valid_sha256_hex(&session.exp.digests.fid_sha256) {
         session.exp.digests.fid_sha256.clone()
     } else {
         String::new()
@@ -16141,6 +16146,11 @@ mod tests {
             let top = b.3.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
             assert!(top > 0.0 && near(&b.3, &a.3, top * 1e-9), "the same points");
         }
+        // Saved once more from what was opened, it opens again.
+        back.save_study(&path).expect("save again");
+        let mut third = EngineCore::new();
+        third.open_document(&path).expect("open again");
+        assert_eq!(all(&mut third), after);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
