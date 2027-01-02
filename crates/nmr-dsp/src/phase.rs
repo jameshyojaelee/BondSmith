@@ -1042,6 +1042,9 @@ fn nelder_mead_2d<F: Fn(f64, f64) -> f64>(
     s[0]
 }
 
+/// Share of the spectrum that the signals must cover before they can tell the slope of the phase.
+const MIN_SLOPE_SPAN: f64 = 0.03;
+
 /// Hardened High-Pass Pre-Flattened ACME auto-phaser.
 fn auto_phase_highpass_acme(
     spec_hp: &[Complex64],
@@ -1109,6 +1112,31 @@ fn auto_phase_highpass_acme(
         }
     }
     let scale_sq = peak_sum_sq.max(1e-30);
+
+    // Signals in one place (usually a strong solvent line that hides all others) say nothing about the
+    // slope: every PH1 fits them, and far from them the wrong one turns all signals. Take none then.
+    let (first, last) = peaks.iter().fold((n, 0), |(lo, hi), &(idx, _)| (lo.min(idx), hi.max(idx)));
+    if !peaks.is_empty() && last - first < (n as f64 * MIN_SLOPE_SPAN) as usize {
+        let cost = |ph0: f64| acme_objective(spec_hp, &windows, ph0, 0.0, cfg.pivot_frac, sigma, scale_sq);
+        let mut best = (0.0, f64::INFINITY);
+        for step in [15.0, 3.0, 0.5, 0.1] {
+            let around = best.0;
+            let reach = if best.1.is_finite() { 6 } else { 12 };
+            for i in -reach..=reach {
+                let ph0 = around + f64::from(i) * step;
+                let v = cost(ph0);
+                if v < best.1 {
+                    best = (ph0, v);
+                }
+            }
+        }
+        return AutoPhaseResult {
+            params: PhaseParams { ph0_deg: wrap_deg_180(best.0), ph1_deg: 0.0, pivot_frac: cfg.pivot_frac },
+            method: AutoPhaseMethod::HighPassAcme,
+            water_mask_applied: !masks.is_empty(),
+            objective: best.1,
+        };
+    }
 
     // Phase-seed from individual peak apices modulo 360 deg + 24-point coarse PH0 x 9-point PH1 sweep!
     // Every positive absorption peak has Z_hp[k_m] ~ +A_m * exp(i * (ph0 + ph1 * x_m)), so a

@@ -967,7 +967,8 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .opt("yThreshold")?
                 .or(args.opt("y_threshold")?)
                 .ok_or_else(|| "missing argument `yThreshold`".to_owned())?;
-            reply(e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold)?)
+            let marked: Vec<f64> = args.opt("marked")?.unwrap_or_default();
+            reply(e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold, &marked)?)
         }
         "reorder_compounds" => {
             let order: Vec<String> = args.req("order")?;

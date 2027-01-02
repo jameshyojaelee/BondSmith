@@ -552,7 +552,12 @@ export interface SpectraCanvasProps {
   /** Fires when horizontal threshold-drag peak picking finishes in Manual Peak mode. */
   /** `singleLines`: labels stand for separate lines, so only the lines in the range go. */
   readonly onDeletePeaksInRegion?: (ppmHigh: number, ppmLow: number, singleLines: boolean) => void;
-  readonly onPickPeaksInRegion?: (ppmHigh: number, ppmLow: number, yThreshold: number) => void;
+  readonly onPickPeaksInRegion?: (
+    ppmHigh: number,
+    ppmLow: number,
+    yThreshold: number,
+    marked: readonly number[],
+  ) => void;
   /** Fires with the target peak/multiplet id when deleting a peak marker. */
   readonly onDeleteManualPeak?: (peakId: string) => void;
   /** `linePpm` is set when the label stands for one line of the signal, not for the whole signal. */
@@ -641,6 +646,9 @@ function padBottomFor(hud: ActiveSpectraHud, measuredDockHeight: number, assignM
   return Math.max(PAD_BOTTOM_MIN, Math.ceil(dockHeight) + PAD_BOTTOM_CLEARANCE);
 }
 
+/** How far outside the number of an integral a click still means that number. */
+const INTEGRAL_NUMBER_PAD_PX = 8;
+
 interface IntegralBadgeBox {
   readonly id: string;
   readonly label: string;
@@ -715,14 +723,14 @@ function hasPeakAbove(
 const PHASE_INPUT_COMMIT_DEBOUNCE_MS = 300;
 
 /**
- * One phase angle: a number to type or step by 0.1 degree, and a slider that covers only `reach`
- * degrees on each side of the last value, so that it moves smoothly.
+ * One phase angle: a number to type or step by 0.1 degree, and a slider over the whole range. The
+ * slider moves by `degPerPx` for each pixel of the pointer, much slower than the pointer itself.
  */
 function PhaseControl({
   name,
   value,
   limit,
-  reach,
+  degPerPx,
   onDragging,
   onLive,
   onCommit,
@@ -730,19 +738,17 @@ function PhaseControl({
   readonly name: string;
   readonly value: number;
   readonly limit: number;
-  readonly reach: number;
+  readonly degPerPx: number;
   readonly onDragging: (on: boolean) => void;
   readonly onLive: (value: number) => void;
   readonly onCommit: (value: number) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
-  // Middle of the slider while it is being dragged; otherwise it follows the value.
-  const [held, setHeld] = useState<number | null>(null);
   const commitTimerRef = useRef<number | null>(null);
   const pendingCommitRef = useRef<number | null>(null);
   const onCommitRef = useRef(onCommit);
   onCommitRef.current = onCommit;
-  const middle = held ?? value;
+  const dragRef = useRef<{ x: number; value: number } | null>(null);
   const clamp = (v: number): number => Math.round(Math.max(-limit, Math.min(limit, v)) * 100) / 100;
   const clearScheduledCommit = (): void => {
     if (commitTimerRef.current !== null) {
@@ -781,7 +787,7 @@ function PhaseControl({
     clearScheduledCommit();
     pendingCommitRef.current = null;
     onDragging(false);
-    setHeld(null);
+    dragRef.current = null;
     onCommitRef.current(clamp(v));
   };
   return (
@@ -831,18 +837,34 @@ function PhaseControl({
       <input
         type="range"
         aria-label={`${name} slider`}
-        min={middle - reach}
-        max={middle + reach}
+        min={-limit}
+        max={limit}
         step="any"
         value={value}
-        onPointerDown={() => {
+        title="Drag slowly changes the value; Shift: 10× finer"
+        onMouseDown={(e) => {
+          // The browser would jump to the pointer.
+          e.preventDefault();
+          e.currentTarget.focus();
+        }}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
           clearScheduledCommit();
           pendingCommitRef.current = null;
-          setHeld(value);
+          dragRef.current = { x: e.clientX, value };
           onDragging(true);
         }}
-        onPointerUp={(e) => finish(Number((e.target as HTMLInputElement).value))}
-        onPointerCancel={() => finish(value)}
+        onPointerMove={(e) => {
+          const drag = dragRef.current;
+          if (!drag) return;
+          drag.value += (e.clientX - drag.x) * degPerPx * (e.shiftKey ? 0.1 : 1);
+          drag.value = Math.max(-limit, Math.min(limit, drag.value));
+          drag.x = e.clientX;
+          onLive(clamp(drag.value));
+        }}
+        onPointerUp={() => dragRef.current && finish(dragRef.current.value)}
+        onPointerCancel={() => dragRef.current && finish(dragRef.current.value)}
         onBlur={() => flushCommit()}
         onKeyDown={(e) => {
           const step =
@@ -852,7 +874,7 @@ function PhaseControl({
           e.stopPropagation();
           scheduleCommit(value + step * (e.shiftKey ? 1 : 0.1));
         }}
-        onChange={(e) => onLive(clamp(Number(e.target.value)))}
+        onChange={() => undefined}
       />
     </div>
   );
@@ -1477,6 +1499,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const localIntegralBiasesRef = useRef<Map<string, IntegralBiasParams>>(new Map());
   const hoveredIntegralHandleRef = useRef<{ id: string; part: "left" | "right" | "bias" } | null>(null);
   const hoveredInsetActionRef = useRef<{ id: string; part: "move" | "resize" | "close" } | null>(null);
+  const hoveredIntegralNumberRef = useRef<string | null>(null);
   const integralHandleDragRef = useRef<{
     pointerId: number;
     pointerType: string;
@@ -1590,6 +1613,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     (state.loadedFolder && state.loadedFolder.trim().length > 0) ||
       (state.rawSha256 && state.rawSha256.trim().length > 0),
   );
+  const hasLoadedSpectrumRef = useRef<boolean>(hasLoadedSpectrum);
+  hasLoadedSpectrumRef.current = hasLoadedSpectrum;
   const prevHasLoadedSpectrumRef = useRef<boolean>(hasLoadedSpectrum);
   const updateDisplayPrefs = (patch: Partial<SpectraDisplayPrefs>): void => {
     setDisplayPrefs((prev) => {
@@ -1680,6 +1705,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     axisLock: "none" | "ph0" | "ph1";
   } | null>(null);
   const draggingPhaseRef = useRef<boolean>(false);
+  const rulerRef = useRef<HTMLDivElement | null>(null);
   const draggingLambdaRef = useRef<boolean>(false);
   const inFlightRef = useRef<boolean>(false);
   /** Vertical scale on screen, kept while moving and zooming with a fixed height. */
@@ -1698,7 +1724,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const [lastPayloadBytes, setLastPayloadBytes] = useState<number>(0);
   const [refPopover, setRefPopover] = useState<{ clickedPpm: number; x: number; y: number } | null>(null);
   const [refDraft, setRefDraft] = useState<string>("7.26");
-  const [calPopover, setCalPopover] = useState<{ id: string; label: string; x: number; y: number } | null>(null);
+  const [calPopover, setCalPopover] = useState<{ id: string; label: string; x: number; y: number; at: number } | null>(null);
   const [calDraft, setCalDraft] = useState<string>("1.0");
 
   const callbacksRef = useRef({
@@ -1761,6 +1787,26 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   };
 
   const requestBinaryFrame = useRef<() => void>(() => {});
+
+  // PH1 turns about the highest signal in view, unless another point was chosen: the left edge, where
+  // a new phase starts, would turn every signal at once.
+  useEffect(() => {
+    const env = envelopeRef.current;
+    if (state.activeHud !== "phase" || !env || draggingPhaseRef.current) return;
+    if (Math.abs(state.pivotPpm - state.fullPpmLeft) > 0.01) return;
+    let top = 0;
+    let at = -1;
+    for (let i = 0; i < env.numBins; i++) {
+      const v = env.minMaxBins[i * 2 + 1] ?? 0;
+      if (v > top) {
+        top = v;
+        at = i;
+      }
+    }
+    if (at < 0) return;
+    const ppm = env.ppmLeft - ((at + 0.5) / env.numBins) * (env.ppmLeft - env.ppmRight);
+    callbacksRef.current.onUpdateState({ pivotPpm: Number(ppm.toFixed(3)) });
+  }, [state.activeHud, state.pivotPpm, state.fullPpmLeft, state.recipeVersion]);
 
   useEffect(() => {
     let disposed = false;
@@ -1960,8 +2006,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         if (!onToggleManualPeakMode && localManualPeakMode) setLocalManualPeakMode(false);
       }
     };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
+    // Capture phase: the app's own Esc handler re-renders, which would replace this listener before it runs.
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
   }, [displayPopoverOpen, localManualPeakMode, onToggleManualPeakMode]);
 
   useEffect(() => {
@@ -2206,7 +2253,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     ): void => {
       const bins = env.minMaxBins;
       const n = env.numBins;
-      if (n <= 0) return;
+      // Without a spectrum the engine answers with a sample one: an empty compound shows only the axis.
+      if (n <= 0 || !hasLoadedSpectrumRef.current) return;
       const maxAbs = Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin));
       const yPxPerUnit = yRangePx / maxAbs;
 
@@ -2904,8 +2952,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       ctx.stroke();
 
       ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
-      ctx.textAlign = "right";
-      if (figure?.opts.axisLabel !== false) ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, axisY + 22);
+      ctx.textAlign = "center";
+      if (figure?.opts.axisLabel !== false) ctx.fillText("δ (ppm)", (PAD_LEFT + cssW - PAD_RIGHT) / 2, axisY + 22);
 
       const panes: SplitPane[] = [];
       splitTraces.forEach((trace, idx) => {
@@ -5441,6 +5489,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (!assignModeRef.current && !isPrint && !chromatogramOverlayRef.current && integralRegionsRef.current.length > 0) {
         const activeDrag = integralHandleDragRef.current;
         const hoveredHandle = hoveredIntegralHandleRef.current;
+        const number = activeDrag
+          ? undefined
+          : integralBoxesRef.current.find((b) => b.id === hoveredIntegralNumberRef.current);
+        if (number) {
+          ctx.save();
+          traceRoundedRectPath(ctx, number.x - 3, number.y - 2, number.w + 6, number.h + 4, 4);
+          ctx.strokeStyle = pal.selection;
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+          ctx.restore();
+        }
         for (const reg of integralRegionsRef.current) {
           const isHot = hoveredHandle?.id === reg.id || activeDrag?.id === reg.id;
           if (!isHot) {
@@ -5777,7 +5836,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const displayPivotPpm = pivotPreviewPpmRef.current ?? s.pivotPpm;
       const pivotX = ppmToX(displayPivotPpm, cssW, ppmL, ppmR);
       if (pivotX < PAD_LEFT - 4 || pivotX > cssW - PAD_RIGHT + 4) return false;
-      const tolX = touchOrPen ? 16 : 9;
+      const tolX = touchOrPen ? 16 : 5;
       if (Math.abs(xCss - pivotX) <= tolX) return true;
       // Also hit-test the top handle pill
       const pivotLabel = `PH1 ${displayPivotPpm.toFixed(2)} ppm`;
@@ -5948,6 +6007,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             : hoveredInsetActionRef.current.part === "resize"
               ? "nwse-resize"
               : "grab";
+      } else if (hoveredIntegralNumberRef.current !== null) {
+        next = "pointer";
       } else if (hoveredIntegralHandleRef.current) {
         next = hoveredIntegralHandleRef.current.part === "bias" ? "ns-resize" : "ew-resize";
       } else if (pivotDragRef.current || hoveredPivotRef.current) {
@@ -6006,24 +6067,37 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       longPressOrigin = null;
     };
 
+    // The nearest number within `padPx`: the areas around neighbors overlap.
     const findIntegralBadgeAt = (xCss: number, yCss: number, padPx = 0): IntegralBadgeBox | null => {
-      for (let i = 0; i < integralBoxesRef.current.length; i++) {
-        const b = integralBoxesRef.current[i]!;
-        if (xCss >= b.x - padPx && xCss <= b.x + b.w + padPx && yCss >= b.y - padPx && yCss <= b.y + b.h + padPx) {
-          return b;
+      let best: IntegralBadgeBox | null = null;
+      let bestDist = Infinity;
+      for (const b of integralBoxesRef.current) {
+        const dx = Math.max(b.x - xCss, 0, xCss - b.x - b.w);
+        const dy = Math.max(b.y - yCss, 0, yCss - b.y - b.h);
+        const dist = Math.hypot(dx, dy);
+        if (dx <= padPx && dy <= padPx && dist < bestDist) {
+          best = b;
+          bestDist = dist;
         }
       }
-      return null;
+      return best;
     };
 
     const openIntegralCalPopover = (box: IntegralBadgeBox, rect: { width: number; height: number }): void => {
-      setCalDraft(Math.abs(box.currentH).toFixed(1));
-      setCalPopover({
+      const top = Math.min(...integralBoxesRef.current.map((b) => b.y), box.y);
+      const next = {
         id: box.id,
         label: box.label,
         x: viewOffset.x + Math.max(12, Math.min(box.x, Math.max(12, rect.width - 180))),
-        y: viewOffset.y + Math.max(12, box.y - 70),
-      });
+        // Above the numbers, so that they stay in view.
+        y: viewOffset.y + Math.max(12, top - 112),
+        at: performance.now(),
+      };
+      // Not before the mouse press is over: it would take the focus away from the field.
+      window.setTimeout(() => {
+        setCalDraft(Math.abs(box.currentH).toFixed(1));
+        setCalPopover(next);
+      }, 0);
     };
 
     const anchorPinchFromTouches = (): void => {
@@ -6159,6 +6233,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       scheduler.markDirty();
     };
     const onPaneDoubleClick = (e: MouseEvent): void => {
+      if (!assignModeRef.current && stateRef.current.activeHud === "phase") {
+        const rect = cachedRectRef.current;
+        const ppm = clampPivotPpm(xToPpm(e.clientX - rect.left, rect.width));
+        callbacksRef.current.onUpdateState({ pivotPpm: ppm });
+        callbacksRef.current.onPivotPpmChange?.(ppm);
+        scheduler.markDirty();
+        return;
+      }
       const pane = paneAt(e.clientY - cachedRectRef.current.top);
       if (!pane) {
         if (!assignModeRef.current && stateRef.current.boxZoomActive) {
@@ -6461,7 +6543,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       // Check clickable integral calibration badge (when not in assign/phase/zoom mode)
       const hitBadge =
         isNeutralMode
-          ? findIntegralBadgeAt(xCss, yCss, touchOrPen ? 6 : 0)
+          ? findIntegralBadgeAt(xCss, yCss, INTEGRAL_NUMBER_PAD_PX)
           : null;
       if (hitBadge && !touchOrPen) {
         openIntegralCalPopover(hitBadge, rect);
@@ -6597,6 +6679,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                       label: multipletDisplayLabel(hitMultiplet),
                       x: Math.max(12, Math.min(originXCss, Math.max(12, curRect.width - 180))),
                       y: Math.max(12, Math.min(originYCss - 70, Math.max(12, curRect.height - 130))),
+                      at: performance.now(),
                     });
                   }
                 } else {
@@ -6766,7 +6849,29 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           hoveredInsetActionRef.current = nextInsetHov;
           hoverChanged = true;
         }
-        const hitIntHandle = findIntegralHandleAt(xCss, yCss, isTouchOrPen(e.pointerType || "mouse"));
+        const st = stateRef.current;
+        const numbersClickable =
+          !hitInset &&
+          !assignModeRef.current &&
+          st.activeHud === "none" &&
+          !st.manualRefActive &&
+          !st.boxZoomActive &&
+          !st.integrateActive &&
+          !pivotPickModeRef.current &&
+          !manualPeakModeRef.current &&
+          !insetArmedRef.current &&
+          !baselineSplineModeRef.current;
+        const onNumber = numbersClickable ? findIntegralBadgeAt(xCss, yCss) : null;
+        const hitIntHandle = onNumber
+          ? null
+          : findIntegralHandleAt(xCss, yCss, isTouchOrPen(e.pointerType || "mouse"));
+        const nextNumber =
+          onNumber ??
+          (numbersClickable && !hitIntHandle ? findIntegralBadgeAt(xCss, yCss, INTEGRAL_NUMBER_PAD_PX) : null);
+        if (hoveredIntegralNumberRef.current !== (nextNumber?.id ?? null)) {
+          hoveredIntegralNumberRef.current = nextNumber?.id ?? null;
+          hoverChanged = true;
+        }
         const nextIntHov = hitIntHandle ? { id: hitIntHandle.region.id, part: hitIntHandle.part } : null;
         if (
           hoveredIntegralHandleRef.current?.id !== nextIntHov?.id ||
@@ -6859,10 +6964,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             });
           }
         } else {
-          // About 10 degrees per 70 px, and five times finer with Shift. The start point moves
-          // along, so pressing or releasing Shift in the middle of a drag causes no jump.
-          const gain = (e.shiftKey ? 0.03 : 0.15) * (drag.isPh1 ? 2 : 1);
-          const deltaDeg = dy * gain + dx * gain * 0.33;
+          // Up and down only. About 10 degrees per 70 px, and ten times finer with Shift. The start
+          // point moves along, so pressing or releasing Shift in the middle of a drag causes no jump.
+          const deltaDeg = dy * (e.shiftKey ? 0.015 : 0.15) * (drag.isPh1 ? 2 : 1);
           drag.startX = e.clientX;
           drag.startY = e.clientY;
           if (drag.isPh1) {
@@ -6990,6 +7094,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             callbacksRef.current.onUpdateIntegralBounds?.(drag.id, drag.curHigh, drag.curLow);
           }
           if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("light");
+        } else if (drag.part !== "bias") {
+          // The edge handles lie over the numbers of narrow signals: a click without a drag is for the number.
+          const rect = cachedRectRef.current;
+          const box = findIntegralBadgeAt(e.clientX - rect.left, e.clientY - rect.top, INTEGRAL_NUMBER_PAD_PX);
+          if (box) openIntegralCalPopover(box, rect);
         }
         updateDynamicCursor();
         scheduler.markDirty();
@@ -7094,7 +7203,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 );
               }
             } else {
-              callbacksRef.current.onPickPeaksInRegion?.(ppmHigh, ppmLow, yThreshold);
+              const byHand = new Set((manualPeaksRef.current ?? []).map((pk) => pk.id));
+              const automatic = peakMarkerHitsRef.current.filter((h) => !byHand.has(h.id)).map((h) => h.ppm);
+              callbacksRef.current.onPickPeaksInRegion?.(ppmHigh, ppmLow, yThreshold, automatic);
             }
           }
           if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("selection");
@@ -7285,6 +7396,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         hoveredInsetActionRef.current = null;
         hoverCleared = true;
       }
+      if (hoveredIntegralNumberRef.current !== null) {
+        hoveredIntegralNumberRef.current = null;
+        hoverCleared = true;
+      }
       if (hoverPaneIdRef.current !== null) {
         hoverPaneIdRef.current = null;
         hoverCleared = true;
@@ -7322,6 +7437,80 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     };
     canvas.addEventListener("contextmenu", routedHandlers.onContextMenu);
     // Registered first, so that they can keep events in the upper panes from the handlers below.
+    // Right button held: the distance from where it was pressed, for reading a coupling. Nothing is kept.
+    let ruler: { id: number; fromX: number; from: number; ppmAt: (clientX: number) => number } | null = null;
+    const hideRuler = (): void => {
+      ruler = null;
+      if (rulerRef.current) rulerRef.current.hidden = true;
+    };
+    const drawRuler = (clientX: number): void => {
+      const box = rulerRef.current;
+      const label = box?.firstElementChild as HTMLElement | null | undefined;
+      if (!ruler || !box || !label) return;
+      const rect = canvas.getBoundingClientRect();
+      const stage = (box.offsetParent ?? canvas).getBoundingClientRect();
+      const x = Math.max(rect.left + PAD_LEFT, Math.min(rect.right - PAD_RIGHT, clientX));
+      const ppm = Math.abs(ruler.ppmAt(x) - ruler.from);
+      const mhz = stateRef.current.spectrometerMhz;
+      const hz = ppm * mhz;
+      label.textContent = `${mhz > 0 ? `J = ${hz.toFixed(hz < 100 ? 2 : 1)} Hz · ` : ""}Δ ${ppm.toFixed(4)} ppm`;
+      box.hidden = false;
+      box.style.left = `${Math.min(ruler.fromX, x) - stage.left}px`;
+      box.style.width = `${Math.abs(x - ruler.fromX)}px`;
+      box.style.top = `${rect.top - stage.top + plotMetricsRef.current.padTop}px`;
+      box.style.height = `${plotMetricsRef.current.expPlotBottom - plotMetricsRef.current.padTop}px`;
+      const half = label.offsetWidth / 2 + 4;
+      const mid = Math.max(rect.left + half, Math.min(rect.right - half, (ruler.fromX + x) / 2));
+      label.style.left = `${mid - Math.min(ruler.fromX, x)}px`;
+    };
+    const onRulerDown = (e: PointerEvent): void => {
+      const s = stateRef.current;
+      if (
+        e.button !== 2 ||
+        e.pointerType === "touch" ||
+        s.activeHud === "phase" ||
+        manualPeakModeRef.current ||
+        baselineSplineModeRef.current ||
+        chromatogramOverlayRef.current
+      ) {
+        return;
+      }
+      e.stopImmediatePropagation();
+      const rect = canvas.getBoundingClientRect();
+      const pane = paneAt(e.clientY - rect.top);
+      if (!pane) enterPointerView(insetAt(e.clientX - rect.left, e.clientY - rect.top));
+      const ppmAt = pane
+        ? (clientX: number): number =>
+            pane.ppmLeft -
+            ((clientX - rect.left - PAD_LEFT) / Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT)) *
+              (pane.ppmLeft - pane.ppmRight)
+        : (clientX: number): number => {
+            let ppm = 0;
+            inPointerView(() => {
+              ppm = xToPpm(clientX - cachedRectRef.current.left, cachedRectRef.current.width);
+            });
+            return ppm;
+          };
+      ruler = { id: e.pointerId, fromX: e.clientX, from: ppmAt(e.clientX), ppmAt };
+      canvas.setPointerCapture(e.pointerId);
+    };
+    const onRulerMove = (e: PointerEvent): void => {
+      if (!ruler || e.pointerId !== ruler.id) return;
+      e.stopImmediatePropagation();
+      if ((e.buttons & 2) === 0) hideRuler();
+      else drawRuler(e.clientX);
+    };
+    const onRulerEnd = (e: PointerEvent): void => {
+      if (!ruler || e.pointerId !== ruler.id) return;
+      e.stopImmediatePropagation();
+      hideRuler();
+    };
+    const onRulerMenu = (e: MouseEvent): void => e.preventDefault();
+    canvas.addEventListener("pointerdown", onRulerDown);
+    canvas.addEventListener("pointermove", onRulerMove);
+    canvas.addEventListener("pointerup", onRulerEnd);
+    canvas.addEventListener("pointercancel", onRulerEnd);
+    canvas.addEventListener("contextmenu", onRulerMenu);
     canvas.addEventListener("pointerdown", onPanePointerDown);
     canvas.addEventListener("pointermove", onPanePointerMove);
     canvas.addEventListener("pointerup", onPanePointerEnd);
@@ -7346,6 +7535,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       canvas.removeEventListener("pointerup", onPanePointerEnd);
       canvas.removeEventListener("pointercancel", onPanePointerEnd);
       canvas.removeEventListener("dblclick", routedHandlers.onPaneDoubleClick);
+      canvas.removeEventListener("pointerdown", onRulerDown);
+      canvas.removeEventListener("pointermove", onRulerMove);
+      canvas.removeEventListener("pointerup", onRulerEnd);
+      canvas.removeEventListener("pointercancel", onRulerEnd);
+      canvas.removeEventListener("contextmenu", onRulerMenu);
+      hideRuler();
       canvas.removeEventListener("pointerdown", routedHandlers.onPointerDown);
       canvas.removeEventListener("pointermove", routedHandlers.onPointerMove);
       canvas.removeEventListener("pointerup", routedHandlers.onPointerUp);
@@ -7412,6 +7607,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       style={{ touchAction: "none" }}
       aria-label={assignMode ? "BondSmith Assign Spectra Canvas" : "BondSmith 1D NMR Spectra Canvas"}
     >
+      <div ref={rulerRef} className="spectra-ruler" hidden>
+        <span />
+      </div>
       <canvas
         ref={canvasRef}
         className="viewport-canvas"
@@ -7454,15 +7652,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   )}
                 </span>
               )}
-              <span className="spectra-pill-badge">
-                {state.nucleus} {state.spectrometerMhz.toFixed(1)} MHz · {state.solventName} (
-                {state.solventRefMatched && state.solventRefPpm != null
-                  ? `${state.solventRefPpm.toFixed(2)} ppm · Fulmer 2010`
-                  : state.topspinShown
-                    ? "TopSpin reference"
-                    : "unreferenced"}
-                )
-              </span>
+              {hasLoadedSpectrum && (
+                <span className="spectra-pill-badge">
+                  {state.nucleus} {state.spectrometerMhz.toFixed(1)} MHz · {state.solventName} (
+                  {state.solventRefMatched && state.solventRefPpm != null
+                    ? `${state.solventRefPpm.toFixed(2)} ppm · Fulmer 2010`
+                    : state.topspinShown
+                      ? "TopSpin reference"
+                      : "unreferenced"}
+                  )
+                </span>
+              )}
               {state.topspinAvailable && onShowTopspin && (
                 <span
                   className="spectra-seg-group"
@@ -7491,9 +7691,6 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 </span>
               )}
             </>
-          )}
-          {!hasLoadedSpectrum && !chromatogramOverlay && (
-            <span className="spectra-pill-badge subtle">Synthetic preview</span>
           )}
           {litNmrOverlay && !chromatogramOverlay && (
             <span
@@ -7550,9 +7747,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           {state.autoPhaseMethod === "wing_symmetry" && (
             <span className="spectra-pill-badge subtle">DEPT WingSymmetry</span>
           )}
-          <span className="spectra-pill-badge mono">
-            NMR1 {(lastPayloadBytes / 1024).toFixed(1)} KB · {lastIpcMs.toFixed(2)} ms
-          </span>
+          {hasLoadedSpectrum && (
+            <span className="spectra-pill-badge mono">
+              NMR1 {(lastPayloadBytes / 1024).toFixed(1)} KB · {lastIpcMs.toFixed(2)} ms
+            </span>
+          )}
           {hasLoadedSpectrum && !chromatogramOverlay && acqItems.length > 0 && (
             <div className="spectra-acq-strip" aria-label="Acquisition parameters">
               {acqItems.map((item, idx) => (
@@ -7612,6 +7811,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       {/* Integral calibration popover */}
       {!assignMode && calPopover && (
         <form
+          key={calPopover.at}
           className="spectra-inline-popover"
           style={{ left: calPopover.x, top: calPopover.y }}
           onSubmit={(e) => {
@@ -7632,6 +7832,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             className="mono-input"
             value={calDraft}
             aria-label="Reference integral value"
+            onFocus={(e) => e.currentTarget.select()}
             onChange={(e) => setCalDraft(e.target.value)}
             onKeyDown={(e) => {
               e.stopPropagation();
@@ -7652,10 +7853,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       {!assignMode && (
         <div ref={hudDockRef} className="spectra-hud-dock">
           {state.activeHud === "phase" && (
-            <div className="spectra-floating-hud">
+            <div className="spectra-floating-hud is-phase">
               <div className="hud-header">
                 <strong>Phase</strong>
-                <span className="hud-hint">Drag: PH0 · ⌥/Right-drag: PH1 · Shift: finer · Drag pivot line</span>
+                <span className="hud-hint">Drag up/down: PH0 · Right button: PH1 · Shift: 10× finer · Dashed line: pivot, drag it or double-click a peak</span>
                 <span className="hud-metric">Rust: {lastIpcMs.toFixed(2)} ms</span>
               </div>
               <div className="hud-controls">
@@ -7663,7 +7864,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   name="PH0"
                   value={state.ph0Deg}
                   limit={180}
-                  reach={15}
+                  degPerPx={0.15}
                   onDragging={(on) => {
                     draggingPhaseRef.current = on;
                   }}
@@ -7674,7 +7875,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   name="PH1"
                   value={state.ph1Deg}
                   limit={360}
-                  reach={45}
+                  degPerPx={0.3}
                   onDragging={(on) => {
                     draggingPhaseRef.current = on;
                   }}
@@ -7885,17 +8086,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                       <div className="spectra-seg-group" role="group" aria-label="Baseline anchor mode">
                         <button
                           type="button"
-                          className={`spectra-seg-btn ${displayPrefs.baselineMode === "auto" ? "is-active" : ""}`}
-                          onClick={() => updateDisplayPrefs({ baselineMode: "auto" })}
-                        >
-                          Auto
-                        </button>
-                        <button
-                          type="button"
                           className={`spectra-seg-btn ${displayPrefs.baselineMode === "fixed" ? "is-active" : ""}`}
                           onClick={() => updateDisplayPrefs({ baselineMode: "fixed" })}
                         >
                           Fixed
+                        </button>
+                        <button
+                          type="button"
+                          className={`spectra-seg-btn ${displayPrefs.baselineMode === "auto" ? "is-active" : ""}`}
+                          onClick={() => updateDisplayPrefs({ baselineMode: "auto" })}
+                        >
+                          Auto
                         </button>
                       </div>
                     </div>

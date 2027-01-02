@@ -73,7 +73,7 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({
     <>
       {shown.map((file) => {
         const name = file.name.replace(/\.(chemz|chem)$/i, "");
-        const isOpen = file.active || !foldedFileIds.has(file.id);
+        const isOpen = !foldedFileIds.has(file.id);
         return (
           <div key={file.id} className="study-file" role="group" aria-label={`File ${name}`}>
             <div
@@ -87,7 +87,6 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({
               <button
                 type="button"
                 className="study-file-fold"
-                disabled={file.active}
                 aria-expanded={isOpen}
                 aria-label={`${isOpen ? "Fold" : "Unfold"} ${name}`}
                 onClick={() => onToggleFold(file.id)}
@@ -103,6 +102,7 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({
               >
                 {name}
                 {file.dirty && <span aria-label="Unsaved changes"> ●</span>}
+                {!isOpen && <span className="study-file-count"> · {file.compounds.length}</span>}
               </button>
               <button
                 type="button"

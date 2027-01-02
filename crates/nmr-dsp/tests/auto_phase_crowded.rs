@@ -201,3 +201,53 @@ fn tail_refinement_does_not_overflow_on_tiny_sw_hz() {
         res.params
     );
 }
+
+/// One line far stronger than all others (water) tells nothing about the slope of the phase, and
+/// the weak signals away from it must not be turned.
+#[test]
+fn single_strong_line_keeps_weak_signals_upright() {
+    let n = 65_536usize;
+    for seed in 1..=6u64 {
+        let mut random = Random(seed * 7919 + 104_729);
+        for _ in 0..8 {
+            random.unit();
+        }
+        let true_ph0 = random.range(-170.0, 170.0);
+        let water = random.range(4.0, 7.0);
+        let mut lines = vec![Line { ppm: water, area: 3000.0, width_hz: 6.0 }];
+        for ppm in [0.6, 0.9, 1.3, 7.9, 8.4] {
+            multiplet(&mut lines, &mut random, ppm, 1.0);
+        }
+        let turn = Complex64::from_polar(1.0, true_ph0.to_radians());
+        let hz = |k: usize| SW_HZ * k as f64 / n as f64;
+        let spec: Vec<Complex64> = (0..n)
+            .map(|k| {
+                let z: Complex64 = lines
+                    .iter()
+                    .map(|l| {
+                        let d = (hz(k) - (OFFSET_PPM - l.ppm) * SF_MHZ) / (0.5 * l.width_hz);
+                        Complex64::new(1.0, -d) * (l.area / l.width_hz / (1.0 + d * d))
+                    })
+                    .sum();
+                z * turn + Complex64::new(random.gauss(), random.gauss()) * 0.002
+            })
+            .collect();
+        let cfg = AutoPhaseConfig {
+            pulprog: "zg30".into(),
+            solvent: "CDCl3".into(),
+            temp_k: Some(298.0),
+            offset_ppm: OFFSET_PPM,
+            sw_hz: SW_HZ,
+            sf_mhz: SF_MHZ,
+            pivot_frac: 0.0,
+            force_method: None,
+            water_mask_ppm: None,
+        };
+        let found = auto_phase_with_carrier(&spec, &cfg, None, &[]).params;
+        for l in &lines {
+            let x = (OFFSET_PPM - l.ppm) * SF_MHZ / SW_HZ;
+            let error = angle_diff_deg(found.ph0_deg + found.ph1_deg * x, true_ph0).abs();
+            assert!(error < 12.0, "seed {seed}: {error:.1} degrees off at {:.1} ppm ({found:?})", l.ppm);
+        }
+    }
+}

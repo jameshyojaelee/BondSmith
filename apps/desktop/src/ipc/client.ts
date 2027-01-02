@@ -2289,10 +2289,12 @@ export async function spectraPickPeaksInRegion(
   ppmHigh: number,
   ppmLow: number,
   yThreshold: number,
+  /** Positions already marked by automatic picking: no second peak is put there. */
+  marked: readonly number[] = [],
 ): Promise<ManualPeakDto[]> {
   return pureRustInvoke<ManualPeakDto[]>(
     "spectra_pick_peaks_in_region",
-    { ppmHigh, ppmLow, yThreshold },
+    { ppmHigh, ppmLow, yThreshold, marked: [...marked] },
     () => [],
   );
 }

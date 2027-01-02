@@ -10,11 +10,14 @@ export interface SpectraNavigatorProps {
   readonly collapsed: boolean;
   readonly onToggleCollapsed: () => void;
   readonly onNewCompound: () => void;
+  readonly onNewFile?: () => void;
   readonly onSelectCompound: (compoundId: string) => void;
   readonly onSelectSpectrum: (compoundId: string, spectrumId: string) => void;
   readonly onSaveCompound: (compoundId: string) => void;
   readonly onMoveSpectrum: (move: SpectrumMove) => void;
   readonly onRemoveSpectrum: (compoundId: string, spectrumId: string) => void;
+  /** The list of the open file is folded: only the file itself is shown. */
+  readonly folded?: boolean;
   readonly filesBefore?: React.ReactNode;
   readonly filesAfter?: React.ReactNode;
   readonly onOpenNmrFolder: () => void;
@@ -46,11 +49,13 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
   collapsed,
   onToggleCollapsed,
   onNewCompound,
+  onNewFile,
   onSelectCompound,
   onSelectSpectrum,
   onSaveCompound,
   onMoveSpectrum,
   onRemoveSpectrum,
+  folded = false,
   filesBefore,
   filesAfter,
   onOpenNmrFolder,
@@ -97,6 +102,16 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
           Spectra Navigator
         </span>
         <div className="spectra-nav-head-actions">
+          {onNewFile && (
+            <button
+              type="button"
+              className="tree-add-btn"
+              title="New file: an empty study next to the open ones"
+              onClick={onNewFile}
+            >
+              <PlusIcon size={11} /> File
+            </button>
+          )}
           <button
             type="button"
             className="tree-add-btn"
@@ -133,7 +148,7 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
 
       <div className="spectra-nav-groups" role="list" aria-label="Compound spectrum groups">
         {filesBefore}
-        {compounds.map((c, idx) => {
+        {(folded ? [] : compounds).map((c, idx) => {
           const pages = spectraByCompound[c.id] ?? [];
           return (
             <div

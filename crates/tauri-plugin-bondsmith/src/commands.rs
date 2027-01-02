@@ -1054,9 +1054,10 @@ pub fn spectra_pick_peaks_in_region(
     ppm_high: f64,
     ppm_low: f64,
     y_threshold: f64,
+    marked: Option<Vec<f64>>,
     state: BondSmith<'_>,
 ) -> Result<Vec<ManualPeakDto>, String> {
-    state.with_engine(|e| e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold))
+    state.with_engine(|e| e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold, &marked.unwrap_or_default()))
 }
 
 /// Drops what the views cached for the study shown before.

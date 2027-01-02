@@ -55,6 +55,7 @@ export interface StudyTreeProps {
   readonly compounds: readonly CompoundSummary[];
   readonly samples: readonly SampleStructure[];
   readonly onNewCompound: () => void;
+  readonly onNewFile?: () => void;
   readonly onSelectCompound: (id: string) => void;
   readonly onRenameCompound: (id: string, label: string) => void;
   readonly onDuplicateCompound: (id: string) => void;
@@ -78,6 +79,8 @@ export interface StudyTreeProps {
   readonly onMoveSpectrum?: (move: SpectrumMove) => void;
   readonly onRemoveSpectrum?: (compoundId: string, spectrumId: string) => void;
   /** Other open study files, shown around the compounds of the active one. */
+  /** The list of the open file is folded: only the file itself is shown. */
+  readonly folded?: boolean;
   readonly filesBefore?: React.ReactNode;
   readonly filesAfter?: React.ReactNode;
 }
@@ -670,6 +673,7 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
   compounds,
   samples,
   onNewCompound,
+  onNewFile,
   onSelectCompound,
   onRenameCompound,
   onDuplicateCompound,
@@ -685,6 +689,7 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
   onReorder,
   onMoveSpectrum,
   onRemoveSpectrum,
+  folded = false,
   filesBefore,
   filesAfter,
 }) => {
@@ -792,9 +797,16 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
         <div className="panel-section-title">
           Compounds · {isFiltered ? `${filteredCompounds.length}/${compounds.length}` : compounds.length}
         </div>
-        <button type="button" className="tree-add-btn" onClick={onNewCompound} title="New Compound (⌘N)">
-          <PlusIcon size={12} /> New
-        </button>
+        <div className="tree-header-actions">
+          {onNewFile && (
+            <button type="button" className="tree-add-btn" onClick={onNewFile} title="New file: an empty study next to the open ones">
+              <PlusIcon size={12} /> File
+            </button>
+          )}
+          <button type="button" className="tree-add-btn" onClick={onNewCompound} title="New compound in this file (⌘N)">
+            <PlusIcon size={12} /> New
+          </button>
+        </div>
       </div>
 
       {showSearch && (
@@ -837,7 +849,7 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
 
       <div className="tree-list" role="list" aria-label="Compound list">
         {filesBefore}
-        {filteredCompounds.length === 0 ? (
+        {folded ? null : filteredCompounds.length === 0 ? (
           <div className="st-empty-filter">
             <span>No compounds match "{searchQuery.trim()}"</span>
             <button

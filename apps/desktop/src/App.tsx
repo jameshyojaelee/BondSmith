@@ -1485,6 +1485,14 @@ const EicChromatogramPanel: React.FC<{
   );
 };
 
+/** Moves the point PH1 turns about. PH0 follows, so that the spectrum itself does not change. */
+function withPivot(s: SpectraState, pivotPpm: number | undefined): SpectraState {
+  const width = Math.abs(s.fullPpmLeft - s.fullPpmRight);
+  if (pivotPpm === undefined || !(width > 0)) return s;
+  const ph0 = s.ph0Deg + (s.ph1Deg * (s.pivotPpm - pivotPpm)) / width;
+  return { ...s, pivotPpm, ph0Deg: ((((ph0 + 180) % 360) + 360) % 360) - 180 };
+}
+
 export const App: React.FC = () => {
   const mobileHost = useMemo(() => isOsiMobileHost(), []);
   const desktopRestricted = useMemo(() => isDesktopOnlyRestricted(), []);
@@ -3839,6 +3847,7 @@ export const App: React.FC = () => {
     ],
   );
 
+  const showSpectrumOfFileRef = useRef<(from: AppMode, to: AppMode) => void>(() => undefined);
   const handleChangeModeFromBar = useCallback(
     (mode: AppMode) => {
       setHomeOpen(false);
@@ -3853,6 +3862,7 @@ export const App: React.FC = () => {
         setActiveMode("ai");
         return;
       }
+      showSpectrumOfFileRef.current(activeModeRef.current, mode);
       setActiveMode(mode);
     },
     [openLookupWithMode, setActiveMode, setAiOpen],
@@ -4446,7 +4456,11 @@ export const App: React.FC = () => {
       if (topspinLocked()) return;
       processingSeqRef.current += 1;
       const seq = processingSeqRef.current;
-      const updated = await updateSpectraRecipe({ ph0_deg: ph0Deg, ph1_deg: ph1Deg });
+      const updated = await updateSpectraRecipe({
+        ph0_deg: ph0Deg,
+        ph1_deg: ph1Deg,
+        pivot_ppm: spectraRef.current.pivotPpm,
+      });
       if (seq !== processingSeqRef.current) return;
       if (updated) {
         setDirty(true);
@@ -5932,7 +5946,7 @@ export const App: React.FC = () => {
       if (!Number.isFinite(ppm)) return;
       if (topspinLocked()) return;
       const rounded = Number(ppm.toFixed(3));
-      setSpectra((prev) => ({ ...prev, pivotPpm: rounded }));
+      setSpectra((prev) => withPivot(prev, rounded));
       if (pivotPickModeRef.current) {
         setPivotPickMode(false);
         setStatusMessage(`PH1 pivot set to δ ${rounded.toFixed(2)} ppm`);
@@ -5966,9 +5980,9 @@ export const App: React.FC = () => {
   );
 
   const handlePickPeaksInRegion = useCallback(
-    async (ppmHigh: number, ppmLow: number, yThreshold: number) => {
+    async (ppmHigh: number, ppmLow: number, yThreshold: number, marked: readonly number[]) => {
       try {
-        const nextPeaks = await spectraPickPeaksInRegion(ppmHigh, ppmLow, yThreshold);
+        const nextPeaks = await spectraPickPeaksInRegion(ppmHigh, ppmLow, yThreshold, marked);
         if (Array.isArray(nextPeaks)) {
           setManualPeaks(nextPeaks);
           setDirty(true);
@@ -6633,6 +6647,38 @@ export const App: React.FC = () => {
     [applyLoaded, applyStudy, autoAttachStudy1DProjectionsFor2D, refreshScene, study?.active_id, toast],
   );
 
+  // Going to Spectra from a compound that has none (a scheme, for example) shows the spectrum seen
+  // last in this file, or its first one. Going back to Draw returns to that compound.
+  const lastShownSpectrumRef = useRef(new Map<number | null, { compoundId: string; spectrumId: string }>());
+  const leftForSpectrumRef = useRef<{ fileId: number | null; from: string; to: string } | null>(null);
+  const activeId = study?.active_id;
+  useEffect(() => {
+    if (!activeId || !activeSpectrumId) return;
+    if (!(spectraByCompound[activeId] ?? []).some((s) => s.id === activeSpectrumId)) return;
+    lastShownSpectrumRef.current.set(activeStudyFileId, { compoundId: activeId, spectrumId: activeSpectrumId });
+  }, [activeId, activeSpectrumId, activeStudyFileId, spectraByCompound]);
+  showSpectrumOfFileRef.current = (from, to) => {
+    const left = leftForSpectrumRef.current;
+    if (to === "draw") {
+      leftForSpectrumRef.current = null;
+      if (left && left.fileId === activeStudyFileId && left.to === activeId) handleSelectCompound(left.from);
+      return;
+    }
+    if (to !== "spectra" || from === "spectra" || !activeId) return;
+    if ((spectraByCompound[activeId] ?? []).length > 0) return;
+    const has = (compoundId: string, spectrumId: string): boolean =>
+      (spectraByCompound[compoundId] ?? []).some((s) => s.id === spectrumId);
+    const last = lastShownSpectrumRef.current.get(activeStudyFileId);
+    const first = study?.compounds.find((c) => (spectraByCompound[c.id] ?? []).length > 0);
+    const target =
+      last && has(last.compoundId, last.spectrumId)
+        ? last
+        : first && { compoundId: first.id, spectrumId: spectraByCompound[first.id]![0]!.id };
+    if (!target) return;
+    leftForSpectrumRef.current = { fileId: activeStudyFileId, from: activeId, to: target.compoundId };
+    void handleSelectSpectrum(target.compoundId, target.spectrumId);
+  };
+
   const handleOpenStudyFile = useCallback(
     async (fileId: number, compoundId?: string, spectrumId?: string) => {
       if (!(await switchStudyFile(fileId, compoundId))) return;
@@ -6670,6 +6716,7 @@ export const App: React.FC = () => {
     [requestOpen, studyFiles, switchStudyFile, toast],
   );
 
+  const activeFileFolded = studyFiles.some((f) => f.active && foldedFileIds.has(f.id));
   const handleToggleStudyFileFold = useCallback((fileId: number) => {
     setFoldedFileIds((prev) => {
       const next = new Set(prev);
@@ -10455,7 +10502,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
       setManualPeakMode(false);
       setPivotPickMode(false);
     }
-    setSpectra((prev) => ({ ...prev, ...patch }));
+    setSpectra((prev) => ({ ...withPivot(prev, patch.pivotPpm), ...patch }));
   }, [topspinLocked]);
 
   const handleLoadBrukerFolder = useCallback(
@@ -10588,6 +10635,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           inspectorOpen={isCompactMobile ? mobileInspectorOpen : showInspector}
           onChangeMode={(m) => {
             setHomeOpen(false);
+            showSpectrumOfFileRef.current(activeModeRef.current, m);
             setActiveMode(m);
             if (isCompactMobile) {
               setMobileToolsOpen(false);
@@ -10883,9 +10931,14 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 />
               )}
               <StudyTree
+                folded={activeFileFolded}
                 studyName={studyName}
                 compounds={study?.compounds ?? []}
                 samples={SAMPLE_STRUCTURES}
+                onNewFile={() => {
+                  void handleNewEmptyStudy();
+                  if (isCompactMobile) setMobileToolsOpen(false);
+                }}
                 onNewCompound={() => {
                   handleNewCompound();
                   if (isCompactMobile) setMobileToolsOpen(false);
@@ -10936,12 +10989,14 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         {activeMode === "spectra" && spectraOnlyMode && (
           <Suspense fallback={<p className="panel-hint" style={{ padding: 16 }}>Loading…</p>}>
             <SpectraNavigator
+              folded={activeFileFolded}
               compounds={study?.compounds ?? []}
               spectraByCompound={spectraByCompound}
               activeSpectrumId={activeSpectrumId}
               collapsed={spectraNavCollapsed}
               onToggleCollapsed={() => setSpectraNavCollapsed((v) => !v)}
               onNewCompound={handleNewSpectraTab}
+              onNewFile={() => void handleNewEmptyStudy()}
               onSelectCompound={handleSelectCompound}
               onSelectSpectrum={(cid, sid) => void handleSelectSpectrum(cid, sid)}
               onSaveCompound={(cid) => void handleSaveActiveCompound(cid)}
@@ -11316,8 +11371,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onDeletePeaksInRegion={(hi, lo, singleLines) =>
                     void handleDeletePeaksInRegion(hi, lo, singleLines)
                   }
-                  onPickPeaksInRegion={(hi, lo, yThresh) =>
-                    void handlePickPeaksInRegion(hi, lo, yThresh)
+                  onPickPeaksInRegion={(hi, lo, yThresh, marked) =>
+                    void handlePickPeaksInRegion(hi, lo, yThresh, marked)
                   }
                   onDeleteManualPeak={(id) => void handleDeleteManualPeak(id)}
                   onDeleteAutoPeak={(id, linePpm) => void handleDeleteMultiplets([id], linePpm)}

@@ -1056,10 +1056,11 @@ pub fn spectra_pick_peaks_in_region(
     ppm_high: f64,
     ppm_low: f64,
     y_threshold: f64,
+    marked: Option<Vec<f64>>,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<ManualPeakDto>, String> {
     with_engine(&state, |e| {
-        e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold)
+        e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold, &marked.unwrap_or_default())
     })
 }
 

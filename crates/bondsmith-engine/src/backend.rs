@@ -7631,8 +7631,10 @@ impl EngineCore {
             } else {
                 cur.pivot_frac
             };
+            // Moving the pivot alone only says where PH1 turns from now on: the spectrum stays as it is.
+            let kept_ph0 = wrap_deg_180(cur.ph0_deg + cur.ph1_deg * (pivot_frac - cur.pivot_frac));
             next_recipe.manual_phase = Some(PhaseParams {
-                ph0_deg: req.ph0_deg.unwrap_or(cur.ph0_deg),
+                ph0_deg: req.ph0_deg.unwrap_or(if req.ph1_deg.is_some() { cur.ph0_deg } else { kept_ph0 }),
                 ph1_deg: req.ph1_deg.unwrap_or(cur.ph1_deg),
                 pivot_frac,
             });
@@ -8414,12 +8416,14 @@ impl EngineCore {
     /// lies inside `[min(ppm_high, ppm_low), max(ppm_high, ppm_low)]` and whose intensity is
     /// `>= y_threshold`. Skips candidates within `0.002 ppm` (1H) or `0.02 ppm` (13C/heteronuclei)
     /// of existing manual peaks or higher picked peaks in the same drag, caps at 256 new peaks
-    /// per drag, and pushes 1 atomic NMR undo snapshot.
+    /// per drag, and pushes 1 atomic NMR undo snapshot. Maxima at the positions in `marked` (peaks
+    /// that automatic picking already marks on screen) are left out.
     pub fn pick_peaks_in_region(
         &mut self,
         ppm_high: f64,
         ppm_low: f64,
         y_threshold: f64,
+        marked: &[f64],
     ) -> Result<Vec<ManualPeakDto>, String> {
         if !ppm_high.is_finite() || !ppm_low.is_finite() || !y_threshold.is_finite() {
             return Err("peak-picking region bounds and threshold must be finite".into());
@@ -8443,6 +8447,8 @@ impl EngineCore {
         } else {
             0.02
         };
+        // An automatic position is a fitted center and can be a little off the highest point.
+        let marked_tol = 2.0 * dedup_tol;
 
         let mut candidates: Vec<(f64, f64)> = Vec::new();
         for i in 1..(n - 1) {
@@ -8486,7 +8492,7 @@ impl EngineCore {
                 .any(|existing| {
                     !below.contains(&existing.id) && (existing.ppm - ppm).abs() <= dedup_tol
                 });
-            if near_existing {
+            if near_existing || marked.iter().any(|m| (m - ppm).abs() <= marked_tol) {
                 continue;
             }
             let near_accepted = accepted
@@ -17697,6 +17703,21 @@ mod tests {
             rel_diff < 1e-7,
             "preserve_pivot_phase=true must keep spectrum phase continuous (max_diff={max_diff}, rel_diff={rel_diff})"
         );
+        // A recipe with nothing but a new pivot keeps the spectrum too.
+        e.reprocess_bruker_recipe(UpdateRecipeRequest {
+            pivot_ppm: Some(6.0),
+            ..Default::default()
+        })
+        .expect("pivot alone");
+        let pivot_alone = &e.bruker.as_ref().unwrap().processed.real;
+        assert!(
+            real_before_pivot
+                .iter()
+                .zip(pivot_alone.iter())
+                .all(|(a, b)| (a - b).abs() / max_abs < 1e-7),
+            "a new pivot alone must not turn the signals"
+        );
+        e.set_phase_pivot_ppm(3.0, true).expect("pivot back");
         // Verify `render_spectra_frame_nmr1` detects a pivot_ppm-only change even with dragging_phase=false.
         let base_frame = e
             .render_spectra_frame_nmr1(&SpectraFrameRequest {
@@ -20311,7 +20332,7 @@ mod tests {
 
         // Drag region [4.5, 8.0] with y_threshold = 3.0 -> must pick ONLY 7.50 and 5.20!
         let picked = e
-            .pick_peaks_in_region(8.0, 4.5, 3.0)
+            .pick_peaks_in_region(8.0, 4.5, 3.0, &[])
             .expect("pick_peaks_in_region");
         assert_eq!(
             picked.len(),
@@ -20327,6 +20348,13 @@ mod tests {
             e.list_manual_peaks().is_empty(),
             "undo must atomically remove all peaks picked in the single drag"
         );
+
+        // 7.50 is marked by automatic picking already: only 5.20 gets a manual peak.
+        let picked = e
+            .pick_peaks_in_region(8.0, 4.5, 3.0, &[7.503])
+            .expect("pick beside an automatic peak");
+        assert_eq!(picked.len(), 1, "{picked:?}");
+        assert!((picked[0].ppm - 5.20).abs() < 0.02);
     }
 
     #[test]
