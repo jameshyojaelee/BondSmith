@@ -38,6 +38,9 @@ pub fn nmr_load_2d_spectrum(
     state: State<'_, DesktopState>,
     v05: State<'_, V05SessionState>,
 ) -> Result<Spectrum2DSummaryDto, String> {
+    if let Ok(mut engine) = state.engine.lock() {
+        engine.keep_2d_state();
+    }
     let summary =
         nmr_load_2d_spectrum_with_options_impl(&path, skip_auto_pick.unwrap_or(false), &v05)?;
     if let Ok(mut engine) = state.engine.lock() {

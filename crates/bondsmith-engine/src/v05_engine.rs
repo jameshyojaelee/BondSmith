@@ -181,6 +181,13 @@ pub struct Loaded2DSession {
     pub warnings: Vec<String>,
 }
 
+/// What a user has done to a 2D spectrum: all that cannot be had again from the raw data.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct State2D {
+    pub recipe: DspRecipe2D,
+    pub cross_peaks: Vec<CrossPeak2DDto>,
+}
+
 /// Maximum size of a single packaged raw 2D blob (`64 MiB`).
 pub const MAX_PACKAGED_2D_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
@@ -1146,6 +1153,7 @@ pub fn attach_2d_summary_to_engine(engine: &mut EngineCore, summary: &Spectrum2D
         raw_blob_key: None,
     };
     let _ = engine.attach_compound_spectrum(record);
+    engine.set_loaded_2d(&id);
     engine.active_extra_spectrum_id = Some(id);
 }
 
@@ -1730,6 +1738,44 @@ pub fn nmr_process_2d_spectrum_impl(
         session,
         started.elapsed().as_secs_f64() * 1000.0,
     );
+    let snap = Arc::new(session.clone());
+    drop(guard);
+    v05.sync_nmr2_snapshot(Some(snap));
+    Ok(summary)
+}
+
+/// Bring the active 2D spectrum back to a state it was in, processing it again if need be.
+pub fn nmr_restore_2d_state(
+    state: &State2D,
+    v05: &V05SessionState,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let started = Instant::now();
+    let mut guard = v05
+        .inner
+        .lock()
+        .map_err(|_| "v05 session lock poisoned".to_owned())?;
+    let inner = &mut *guard;
+    let session = inner
+        .active_2d
+        .as_mut()
+        .ok_or_else(|| "no 2D NMR spectrum loaded".to_owned())?;
+    if let Some(raw) = session.raw.as_ref().filter(|_| session.recipe != state.recipe) {
+        let processed = inner
+            .pipeline_2d
+            .process(raw, &state.recipe)
+            .map_err(|e| format!("2D processing failed: {e}"))?;
+        session.pyramid = Arc::new(
+            TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
+                .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
+        );
+        session.processed = processed;
+        session.recipe = state.recipe.clone();
+    }
+    let sound = |p: &&CrossPeak2DDto| {
+        [p.f2_ppm, p.f1_ppm, p.intensity, p.volume, p.snr].iter().all(|v| v.is_finite())
+    };
+    session.cross_peaks = state.cross_peaks.iter().filter(sound).take(10_000).cloned().collect();
+    let summary = build_2d_summary(session, started.elapsed().as_secs_f64() * 1000.0);
     let snap = Arc::new(session.clone());
     drop(guard);
     v05.sync_nmr2_snapshot(Some(snap));

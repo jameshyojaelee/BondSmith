@@ -239,6 +239,9 @@ pub fn study_open_dialog(
             })
         }
         "ft2" => {
+            if let Ok(mut engine) = state.engine.lock() {
+                engine.keep_2d_state();
+            }
             let summary =
                 crate::v05_commands::nmr_load_2d_spectrum_impl(&path.to_string_lossy(), &v05)?;
             let mut engine = state
