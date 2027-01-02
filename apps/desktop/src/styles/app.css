@@ -12147,3 +12147,53 @@ html.osi-mobile-host .ai-drawer-foot {
 .spectra-signal-actions button:hover {
   background: rgba(var(--accent-rgb), 0.26);
 }
+
+.paper-range-row {
+  display: grid;
+  grid-template-columns: 76px 1fr 1fr;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.copy-look {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(127, 127, 127, 0.25);
+}
+
+.copy-look-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.copy-look-actions .secondary-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 6px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.copy-look-actions .secondary-btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.copy-look-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--accent-tint);
+  font-size: 12px;
+}
+
+.copy-look-bar > span {
+  flex: 1;
+}

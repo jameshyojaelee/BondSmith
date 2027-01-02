@@ -3551,6 +3551,15 @@ export const exportSpectrum = spectraExportFigure;
 const FIGURE_MIME = { svg: "image/svg+xml", pdf: "application/pdf", png: "image/png" } as const;
 
 /** Saves a figure that the interface has already drawn (SVG, PDF or PNG). */
+/** Copies a PNG. It comes as a promise, because browsers allow copying only right at the click or key. */
+export async function copyPngToClipboard(png: Promise<Uint8Array>): Promise<void> {
+  if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+    throw new Error("this browser cannot copy pictures; save the PNG instead");
+  }
+  const blob = png.then((bytes) => new Blob([bytes as BlobPart], { type: FIGURE_MIME.png }));
+  await navigator.clipboard.write([new ClipboardItem({ [FIGURE_MIME.png]: blob })]);
+}
+
 export async function saveViewFigure(
   bytes: Uint8Array,
   fileName: string,

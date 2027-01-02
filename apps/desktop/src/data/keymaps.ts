@@ -256,6 +256,7 @@ const SPECTRA_BINDINGS: Record<string, KeyBinding> = {
   z: { scope: "Spectra", chord: "z", action: "spectra.box_zoom", description: "Box Zoom" },
   "Shift+Z": { scope: "Spectra", chord: "Shift+Z", action: "spectra.zoom_out", description: "Zoom Out" },
   f: { scope: "Spectra", chord: "f", action: "spectra.full_spectrum", description: "Full Spectrum" },
+  "Shift+F": { scope: "Spectra", chord: "Shift+F", action: "spectra.publication_range", description: "Range for a Paper", keywords: "publication range zoom ppm figure" },
   h: { scope: "Spectra", chord: "h", action: "spectra.fit_height", description: "Fit Vertical Height" },
   "+": { scope: "Spectra", chord: "+", action: "spectra.scale_up", description: "Increase Vertical Intensity Scale" },
   "=": { scope: "Spectra", chord: "+", action: "spectra.scale_up", description: "Increase Vertical Intensity Scale" },

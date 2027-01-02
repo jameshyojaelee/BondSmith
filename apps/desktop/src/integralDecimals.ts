@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
+import { LOOK_SHOWN, readShown } from "./copyLook";
 
 export const INTEGRAL_DECIMALS = [0, 1, 2, 3] as const;
 export type IntegralDecimals = (typeof INTEGRAL_DECIMALS)[number];
 
-export const SPECTRA_DISPLAY_PREFS_KEY = "bondsmith.spectra.displayPrefs.v1";
 /** The display settings of the spectrum were changed. */
 export const DISPLAY_SAVED = "bondsmith:spectra-display-saved";
 
@@ -14,8 +14,7 @@ export const integralText = (h: number, decimals: number): string => h.toFixed(d
 
 function read(): IntegralDecimals {
   try {
-    const saved = window.localStorage.getItem(SPECTRA_DISPLAY_PREFS_KEY);
-    return asIntegralDecimals((JSON.parse(saved ?? "null") as { integralDecimals?: unknown } | null)?.integralDecimals);
+    return asIntegralDecimals((JSON.parse(readShown("display") ?? "null") as { integralDecimals?: unknown } | null)?.integralDecimals);
   } catch {
     return 1;
   }
@@ -27,7 +26,11 @@ export function useIntegralDecimals(): IntegralDecimals {
   useEffect(() => {
     const again = (): void => setDecimals(read());
     window.addEventListener(DISPLAY_SAVED, again);
-    return () => window.removeEventListener(DISPLAY_SAVED, again);
+    window.addEventListener(LOOK_SHOWN, again);
+    return () => {
+      window.removeEventListener(DISPLAY_SAVED, again);
+      window.removeEventListener(LOOK_SHOWN, again);
+    };
   }, []);
   return decimals;
 }

@@ -2,6 +2,8 @@ import { StudyFiles } from "./components/StudyFiles";
 import { movedBefore, useSidebarDropHandlers, type DragItem, type DropPlace } from "./sidebarDrag";
 import { describeOpenStep } from "./openSteps";
 import { TOGGLE_DESCRIPTION } from "./canvas/spectraEvents";
+import { PAPER_RANGES_CHANGED, publicationRange, withTyped, type PpmRange, type TypedRange } from "./canvas/publicationRange";
+import { CopyLookBar } from "./components/CopyLookSettings";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -394,6 +396,8 @@ import {
   spectraDeleteMultiplet,
   spectraDraftExperimental,
   saveViewFigure,
+  copyPngToClipboard,
+  fetchSpectraFrameBinary,
   spectraExportFigure,
   spectraGetMultiplets,
   spectraGetStudy1DTraces,
@@ -4797,39 +4801,107 @@ export const App: React.FC = () => {
   );
 
   const renderFigureRef = useRef<RenderViewFigure | null>(null);
-  const handleExportViewFigure = useCallback(
-    async (format: ViewFigureFormat, labels: ViewFigureLabels) => {
+  /** Bounds of the range for a paper that were typed, by spectrum. */
+  const [typedRanges, setTypedRanges] = useState<Readonly<Record<string, TypedRange>>>({});
+  const rangeKey = `${activeStudyFileIdRef.current ?? ""}|${study?.active_id ?? ""}|${activeSpectrumId ?? ""}|${spectra.rawSha256 ?? ""}`;
+  const typedRange = typedRanges[rangeKey];
+  const [usualRange, setUsualRange] = useState<PpmRange | null>(null);
+  const findUsualRange = useCallback(async (): Promise<PpmRange> => {
+    const s = spectraRef.current;
+    const full = { left: s.fullPpmLeft, right: s.fullPpmRight };
+    const env = await fetchSpectraFrameBinary({
+      num_bins: 2800,
+      ppm_left: full.left,
+      ppm_right: full.right,
+      ph0_deg: s.ph0Deg,
+      ph1_deg: s.ph1Deg,
+      pivot_ppm: s.pivotPpm,
+      arpls_enabled: s.arplsEnabled,
+      arpls_log10_lambda: s.arplsLog10Lambda,
+      solvent_ref_ppm: s.solventRefPpm,
+      dragging_phase: false,
+    })
+      .then((r) => r.envelope)
+      .catch(() => null);
+    return publicationRange(env, s.nucleus, multipletsRef.current.map((m) => m.ppm_center), full);
+  }, []);
+  const publicationRangeNow = useCallback(async (): Promise<PpmRange> => {
+    const s = spectraRef.current;
+    return withTyped(await findUsualRange(), typedRange, { left: s.fullPpmLeft, right: s.fullPpmRight });
+  }, [findUsualRange, typedRange]);
+  const [rangeSettings, setRangeSettings] = useState(0);
+  useEffect(() => {
+    const again = (): void => setRangeSettings((n) => n + 1);
+    window.addEventListener(PAPER_RANGES_CHANGED, again);
+    return () => window.removeEventListener(PAPER_RANGES_CHANGED, again);
+  }, []);
+  const hasShown1D = !is2DView && Boolean(spectra.loadedFolder || spectra.rawSha256);
+  useEffect(() => {
+    setUsualRange(null);
+    if (!hasShown1D) return;
+    let gone = false;
+    const timer = window.setTimeout(() => {
+      void findUsualRange().then((r) => !gone && setUsualRange(r));
+    }, 500);
+    return () => {
+      gone = true;
+      window.clearTimeout(timer);
+    };
+  }, [findUsualRange, hasShown1D, multiplets, rangeKey, rangeSettings, spectra.fullPpmLeft, spectra.fullPpmRight, spectra.nucleus]);
+
+  /** The figure on screen, or of `range`, and a name for it. */
+  const makeViewFigure = useCallback(
+    async (format: ViewFigureFormat, labels: ViewFigureLabels, range?: PpmRange) => {
       const render = renderFigureRef.current;
-      if (!render) {
-        toast("error", "Open the 1D spectrum first: the figure copies what is on screen.");
-        return;
-      }
+      if (!render) throw new Error("Open the 1D spectrum first: the figure copies what is on screen.");
       const s = spectraRef.current;
       const spectrum = (s.loadedFolder ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? "";
       const badge = spectraByCompound[study?.active_id ?? ""]?.find((b) => b.id === activeSpectrumId);
       const name = badge?.folderName?.trim() || spectrum;
       const mhz = s.spectrometerMhz > 0 ? `${s.spectrometerMhz.toFixed(0)} MHz` : "";
       const conditions = [mhz, s.solventName].filter(Boolean).join(", ");
+      const bytes = await render(format, {
+        title: labels.title ? [propertiesRef.current.label, name].filter(Boolean).join(" — ") : "",
+        info: labels.info ? `${s.nucleus} NMR${conditions ? ` (${conditions})` : ""}` : "",
+        peakLabels: labels.peakLabels,
+        integrals: labels.integrals,
+        axisLabel: labels.axisLabel,
+        insets: labels.insets,
+        reference: labels.reference,
+        onePeakColor: labels.onePeakColor,
+        transparent: labels.transparent,
+        range,
+      });
+      return { bytes, safe: name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum" };
+    },
+    [activeSpectrumId, spectraByCompound, study?.active_id],
+  );
+  const handleExportViewFigure = useCallback(
+    async (format: ViewFigureFormat, labels: ViewFigureLabels, forPaper = false) => {
       try {
-        const bytes = await render(format, {
-          title: labels.title ? [propertiesRef.current.label, name].filter(Boolean).join(" — ") : "",
-          info: labels.info ? `${s.nucleus} NMR${conditions ? ` (${conditions})` : ""}` : "",
-          peakLabels: labels.peakLabels,
-          integrals: labels.integrals,
-          axisLabel: labels.axisLabel,
-          insets: labels.insets,
-          reference: labels.reference,
-          onePeakColor: labels.onePeakColor,
-          transparent: labels.transparent,
-        });
-        const safe = name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum";
+        const range = forPaper ? await publicationRangeNow() : undefined;
+        const { bytes, safe } = await makeViewFigure(format, labels, range);
         const receipt = await saveViewFigure(bytes, `${safe}.${format}`, format);
         toast(receipt.ok ? "ok" : "info", receipt.message);
       } catch (err) {
         toast("error", `Figure export failed: ${errorText(err)}`);
       }
     },
-    [activeSpectrumId, spectraByCompound, study?.active_id, toast],
+    [makeViewFigure, publicationRangeNow, toast],
+  );
+  const handleCopyViewFigure = useCallback(
+    async (labels: ViewFigureLabels, forPaper = false) => {
+      setStatusMessage("Copying the spectrum…");
+      const picture = async (): Promise<Uint8Array> =>
+        (await makeViewFigure("png", labels, forPaper ? await publicationRangeNow() : undefined)).bytes;
+      try {
+        await copyPngToClipboard(picture());
+        toast("ok", "Spectrum copied as a picture");
+      } catch (err) {
+        toast("error", `Not copied: ${errorText(err)}`);
+      }
+    },
+    [makeViewFigure, publicationRangeNow, toast],
   );
 
   const handleCreateAssignLink = useCallback(
@@ -4876,6 +4948,24 @@ export const App: React.FC = () => {
     }));
     setStatusMessage("Full spectrum");
   }, []);
+
+  const handlePublicationRange = useCallback(async () => {
+    const s = spectraRef.current;
+    if (is2DViewRef.current || !(s.loadedFolder || s.rawSha256)) return;
+    const { left, right } = await publicationRangeNow();
+    setManualPeakMode(false);
+    setPivotPickMode(false);
+    setSpectra((prev) => ({
+      ...prev,
+      ppmLeft: left,
+      ppmRight: right,
+      yScale: 1.0,
+      boxZoomActive: false,
+      manualRefActive: false,
+      integrateActive: false,
+    }));
+    setStatusMessage(`Range for a paper: ${Number(left.toFixed(2))} to ${Number(right.toFixed(2))} ppm`);
+  }, [publicationRangeNow]);
 
   // ------------------------------------------------------------------ v0.4.0 Multi-Vendor NMR, Stacking, Predicted Shifts & Auto-Assign
   const handleOpenMultiVendorSpectrum = useCallback(async () => {
@@ -9973,6 +10063,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         case "spectra.full_spectrum":
           handleFullSpectrum();
           return;
+        case "spectra.publication_range":
+          if (activeMode === "spectra") void handlePublicationRange();
+          return;
         case "spectra.fit_height":
           setSpectra((p) => ({ ...p, yScale: 1.0, fitHeight: (p.fitHeight ?? 0) + 1 }));
           return;
@@ -10038,6 +10131,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
       activeMode,
       capabilities,
       clearCanvas,
+      handlePublicationRange,
       copySelectionToCanvas,
       duplicateSelection,
       handleAnalyzeMultiplets,
@@ -11061,6 +11155,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         />
       )}
 
+      <CopyLookBar />
+
       {autosaveRecovery?.has_recovery === true && (
         <div className="recovery-banner" role="status" aria-live="polite">
           <div className="recovery-banner-main">
@@ -11704,6 +11800,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onAddIntegralRegion={handleRegionDragged}
                   onCalibrateIntegral={handleCalibrateIntegralClick}
                   onFullSpectrum={handleFullSpectrum}
+                  onPublicationRange={() => void handlePublicationRange()}
                   onPickBrukerFolder={handlePickBrukerFolder}
                   onPickBrukerFile={handlePickBrukerFile}
                   onPickBrukerFiles={() => void handleOpenUnifiedNmrFiles()}
@@ -12315,6 +12412,19 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onCopyExperimental={handleCopyExperimentalClick}
               onExportFigure={handleExportSpectraFigureClick}
               onExportViewFigure={(format, labels) => void handleExportViewFigure(format, labels)}
+              onCopyViewFigure={(labels) => void handleCopyViewFigure(labels)}
+              publication={
+                hasShown1D
+                  ? {
+                      usual: usualRange,
+                      typed: typedRange ?? { left: "", right: "" },
+                      onType: (next) => setTypedRanges((prev) => ({ ...prev, [rangeKey]: next })),
+                      onShow: () => void handlePublicationRange(),
+                      onExport: (format, labels) => void handleExportViewFigure(format, labels, true),
+                      onCopy: (labels) => void handleCopyViewFigure(labels, true),
+                    }
+                  : undefined
+              }
               onExport2DFigure={(fmt) => void handleExport2DFigure(fmt)}
               onLoadBrukerFolder={handleLoadBrukerFolder}
               onPickBrukerFolder={handlePickBrukerFolder}

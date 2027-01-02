@@ -22,6 +22,8 @@ import {
 import { stepsFromBoxes } from "../openSteps";
 import { OpenSteps } from "./OpenSteps";
 import { integralText, useIntegralDecimals } from "../integralDecimals";
+import type { PpmRange, TypedRange } from "../canvas/publicationRange";
+import { CopyLookSettings } from "./CopyLookSettings";
 import { useEphemeralIpcTiming } from "../state/ephemeral";
 import { pruneSelectedMultipletIds } from "../state/workspaceHelpers";
 import {
@@ -217,6 +219,17 @@ export interface SpectraInspectorProps {
   readonly onExportFigure: (req: SpectraExportFigureRequest) => void;
   /** Saves the 1D spectrum exactly as it is on screen, with the chosen labels. */
   readonly onExportViewFigure?: (format: ViewFigureFormat, labels: ViewFigureLabels) => void;
+  readonly onCopyViewFigure?: (labels: ViewFigureLabels) => void;
+  /** Figures of the range for a paper. */
+  readonly publication?: {
+    /** The bounds used where nothing is typed. */
+    readonly usual: PpmRange | null;
+    readonly typed: TypedRange;
+    readonly onType: (next: TypedRange) => void;
+    readonly onShow: () => void;
+    readonly onExport: (format: ViewFigureFormat, labels: ViewFigureLabels) => void;
+    readonly onCopy: (labels: ViewFigureLabels) => void;
+  };
   readonly onExport2DFigure?: (format: "svg" | "pdf") => void;
   readonly onLoadBrukerFolder: (folderPath: string) => void;
   readonly onPickBrukerFolder: () => void;
@@ -884,6 +897,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onCopyExperimental,
   onExportFigure,
   onExportViewFigure,
+  onCopyViewFigure,
+  publication,
   onExport2DFigure,
   onLoadBrukerFolder,
   onPickBrukerFolder,
@@ -3711,6 +3726,72 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                       {format.toUpperCase()}
                     </button>
                   ))}
+                  {onCopyViewFigure && (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      title="Copies the figure as a PNG picture"
+                      onClick={() => onCopyViewFigure(figureLabels)}
+                    >
+                      Copy PNG
+                    </button>
+                  )}
+                </div>
+                <CopyLookSettings />
+              </div>
+            )}
+            {publication && (
+              <div className="inset-row" style={{ marginTop: 10 }}>
+                <span className="panel-subtitle">Figure of the range for a paper, ppm</span>
+                <div className="inset-inputs">
+                  {(["left", "right"] as const).map((side) => (
+                    <React.Fragment key={side}>
+                      {side === "right" && <span className="muted">–</span>}
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        className="mono-input"
+                        value={publication.typed[side]}
+                        placeholder={publication.usual ? String(Number(publication.usual[side].toFixed(2))) : ""}
+                        title="For this spectrum alone. Empty: as set for its nucleus in Display, Range"
+                        aria-label={side === "left" ? "Range for a paper, from ppm" : "Range for a paper, to ppm"}
+                        onChange={(e) => publication.onType({ ...publication.typed, [side]: e.target.value })}
+                        onKeyDown={(e) => e.key === "Enter" && publication.onShow()}
+                      />
+                    </React.Fragment>
+                  ))}
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    title="Zooms the spectrum to this range (⇧F)"
+                    onClick={publication.onShow}
+                  >
+                    Show
+                  </button>
+                </div>
+                <div className="inspector-row-actions" style={{ marginTop: 6 }}>
+                  {(["svg", "pdf", "png"] as const).map((format) => (
+                    <button
+                      key={format}
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      title="This range with the labels ticked above, whatever is on screen"
+                      onClick={() => publication.onExport(format, figureLabels)}
+                    >
+                      {format.toUpperCase()}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    style={{ flex: 1 }}
+                    title="Copies this range as a PNG picture"
+                    onClick={() => publication.onCopy(figureLabels)}
+                  >
+                    Copy PNG
+                  </button>
                 </div>
               </div>
             )}

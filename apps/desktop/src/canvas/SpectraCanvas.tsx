@@ -1,6 +1,10 @@
 import { VectorRecorder, toPdf, toSvg } from "./vectorFigure";
-import { asIntegralDecimals, DISPLAY_SAVED, INTEGRAL_DECIMALS, integralText, SPECTRA_DISPLAY_PREFS_KEY, type IntegralDecimals } from "../integralDecimals";
+import { asIntegralDecimals, DISPLAY_SAVED, INTEGRAL_DECIMALS, integralText, type IntegralDecimals } from "../integralDecimals";
 import { TOGGLE_DESCRIPTION } from "./spectraEvents";
+import type { PpmRange } from "./publicationRange";
+import { CopyLookSettings } from "../components/CopyLookSettings";
+import { PaperRangeSettings } from "../components/PaperRangeSettings";
+import { LOOK_SHOWN, copyLook, readShown, viewingCopyLook, writeShown } from "../copyLook";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   fetchSpectraFrameBinary,
@@ -28,7 +32,7 @@ import { canvasPalette, type ResolvedTheme } from "../theme";
 import { MAX_Y_SCALE } from "./heightScale";
 import { DemandScheduler, type SchedulerTelemetry } from "./scheduler";
 import { attachSpectraTrackpadNormalizer } from "./trackpad";
-import { SPECTRA_SHEETS, onSpectraSheet, readSpectraSheet, setSpectraSheet, sheetSize } from "./spectraSheet";
+import { SPECTRA_SHEETS, isSpectraSheet, onSpectraSheet, readSpectraSheet, setSpectraSheet, sheetSize } from "./spectraSheet";
 
 export type ActiveSpectraHud = "none" | "phase" | "baseline";
 
@@ -264,9 +268,9 @@ function isDeptSpectrum(nucleus: string, pulprog: string): boolean {
   return n.includes("DEPT") || p.includes("DEPT");
 }
 
-function readSpectraDisplayPrefs(): SpectraDisplayPrefs {
+function readSpectraDisplayPrefs(saved?: string): SpectraDisplayPrefs {
   try {
-    const raw = window.localStorage.getItem(SPECTRA_DISPLAY_PREFS_KEY);
+    const raw = saved ?? readShown("display");
     if (!raw) return DEFAULT_SPECTRA_DISPLAY_PREFS;
     const parsed = JSON.parse(raw) as Partial<SpectraDisplayPrefs> | null;
     if (!parsed || typeof parsed !== "object") return DEFAULT_SPECTRA_DISPLAY_PREFS;
@@ -342,7 +346,7 @@ function readSpectraDisplayPrefs(): SpectraDisplayPrefs {
 
 function saveSpectraDisplayPrefs(prefs: SpectraDisplayPrefs): void {
   try {
-    window.localStorage.setItem(SPECTRA_DISPLAY_PREFS_KEY, JSON.stringify(prefs));
+    writeShown("display", JSON.stringify(prefs));
     window.dispatchEvent(new Event(DISPLAY_SAVED));
   } catch {
     // Non-fatal storage error
@@ -568,6 +572,8 @@ export interface SpectraCanvasProps {
   readonly onAddIntegralRegion: (ppmHigh: number, ppmLow: number) => void;
   readonly onCalibrateIntegral: (id: string, referenceH: number) => void;
   readonly onFullSpectrum: () => void;
+  /** Shows the range for a paper. */
+  readonly onPublicationRange?: () => void;
   readonly onPickBrukerFolder: () => void;
   readonly onPickBrukerFile: () => void;
   /** Optional multi-file / multi-ZIP picker callback (falls back to `onPickBrukerFile`). */
@@ -1525,6 +1531,8 @@ export interface ViewFigureOptions {
   /** Hand-picked and automatic peak labels look the same. */
   readonly onePeakColor: boolean;
   readonly transparent: boolean;
+  /** Another range than on screen, as high as it fits. */
+  readonly range?: PpmRange;
 }
 
 /** Draws the spectrum exactly as it is on screen (range, height, colors, labels) into a file. */
@@ -1551,6 +1559,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onAddIntegralRegion,
   onCalibrateIntegral,
   onFullSpectrum,
+  onPublicationRange,
   onPickBrukerFolder,
   onPickBrukerFile,
   onPickBrukerFiles,
@@ -1758,7 +1767,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   useEffect(() => {
     schedulerRef.current?.markDirty();
   }, [pickingFor, suggestedPeaks]);
-  const [displayPrefs, setDisplayPrefs] = useState<SpectraDisplayPrefs>(readSpectraDisplayPrefs);
+  const [displayPrefs, setDisplayPrefs] = useState<SpectraDisplayPrefs>(() => readSpectraDisplayPrefs());
   const displayPrefsRef = useRef<SpectraDisplayPrefs>(displayPrefs);
   displayPrefsRef.current = displayPrefs;
   // The buttons beside the description of a signal, while the pointer is on either.
@@ -1771,7 +1780,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     else signalActionsTimerRef.current = window.setTimeout(() => setSignalActions(null), 300);
   }, []);
   const [displayPopoverOpen, setDisplayPopoverOpen] = useState<boolean>(false);
-  const [displayPopoverTab, setDisplayPopoverTab] = useState<"trace" | "peaks" | "integrals">("trace");
+  const [displayPopoverTab, setDisplayPopoverTab] = useState<"trace" | "peaks" | "integrals" | "range">("trace");
   const [dismissedImportCard, setDismissedImportCard] = useState<boolean>(false);
   const hasLoadedSpectrum = Boolean(
     (state.loadedFolder && state.loadedFolder.trim().length > 0) ||
@@ -1781,13 +1790,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   hasLoadedSpectrumRef.current = hasLoadedSpectrum;
   const prevHasLoadedSpectrumRef = useRef<boolean>(hasLoadedSpectrum);
   const updateDisplayPrefs = (patch: Partial<SpectraDisplayPrefs>): void => {
-    setDisplayPrefs((prev) => {
-      const next: SpectraDisplayPrefs = { ...prev, ...patch };
-      displayPrefsRef.current = next;
-      saveSpectraDisplayPrefs(next);
-      return next;
-    });
+    const next: SpectraDisplayPrefs = { ...displayPrefsRef.current, ...patch };
+    displayPrefsRef.current = next;
+    saveSpectraDisplayPrefs(next);
+    setDisplayPrefs(next);
   };
+  // The settings of copies are viewed on the screen, or no longer.
+  useEffect(() => {
+    const onShown = (): void => {
+      const next = { ...readSpectraDisplayPrefs(), panIntensityMode: displayPrefsRef.current.panIntensityMode };
+      displayPrefsRef.current = next;
+      setDisplayPrefs(next);
+      if (viewingCopyLook()) setDisplayPopoverOpen(true);
+      layer0DirtyRef.current = true;
+      schedulerRef.current?.markDirty();
+    };
+    window.addEventListener(LOOK_SHOWN, onShown);
+    return () => window.removeEventListener(LOOK_SHOWN, onShown);
+  }, []);
   const toggleDescription = (): void => {
     setSignalActions(null);
     updateDisplayPrefs({ describeSignals: !displayPrefsRef.current.describeSignals });
@@ -5403,14 +5423,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     // Figure of the current view: the Layer-0 drawing code aimed at a file instead of the screen.
     // The plot area keeps its on-screen size; only the room taken by the toolbars is dropped.
     const renderFigure: RenderViewFigure = async (format, opts) => {
-      const rect = cachedRectRef.current;
+      // Copies can have a look of their own, the sheet included.
+      const look = copyLook();
+      const place = placeRef.current;
+      const screenRect = cachedRectRef.current;
+      const sheetOfCopy = look && isSpectraSheet(look.sheet) ? look.sheet : readSpectraSheet();
+      const paper = assignModeRef.current ? null : sheetSize(sheetOfCopy);
+      const box = container.getBoundingClientRect();
+      const copyPlace = { left: 0, top: 0, k: 1, paper: paper !== null };
+      const rect = { left: box.left, top: box.top, ...(paper ?? { width: box.width, height: box.height }) };
       const width = Math.max(1, Math.floor(rect.width));
-      const [screenTop, screenBottom] = screenPads();
       const hasHeader = opts.title !== "" || opts.info !== "";
       const top = hasHeader ? 30 : 10;
       const bottom = opts.axisLabel ? 38 : 24;
       // Paper keeps its size, whatever is written around the plot.
-      const around = placeRef.current.paper ? top + bottom : screenTop + screenBottom;
+      const around = paper
+        ? top + bottom
+        : padTopFor(topHudHeightRef.current, assignModeRef.current) +
+          padBottomFor(stateRef.current.activeHud, dockHeightRef.current, assignModeRef.current);
       const plotH = Math.max(40, Math.floor(rect.height) - around);
       const height = top + plotH + bottom;
       const draw = (ctx: CanvasRenderingContext2D, scale: number): void => {
@@ -5438,27 +5468,68 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (opts.insets) {
         await Promise.all(shownInsets().map((inset) => loadInset(inset).busy));
       }
-      try {
-        if (format === "png") {
-          const { scale, bitmapWidth, bitmapHeight } = computePngExportDimensions(width, height, 4);
-          const bitmap = document.createElement("canvas");
-          bitmap.width = bitmapWidth;
-          bitmap.height = bitmapHeight;
-          const ctx = bitmap.getContext("2d");
-          if (!ctx) throw new Error("2D canvas is unavailable");
-          draw(ctx, scale);
-          const blob = await new Promise<Blob | null>((resolve) => bitmap.toBlob(resolve, "image/png"));
-          if (!blob) throw new Error("the picture is too large for this browser");
-          return new Uint8Array(await blob.arrayBuffer());
-        }
-        const rec = new VectorRecorder(width, height);
-        draw(rec as unknown as CanvasRenderingContext2D, 1);
-        return format === "svg" ? new TextEncoder().encode(toSvg(rec)) : await toPdf(rec);
-      } finally {
-        // The drawing code also stores hit areas; refresh them for the screen layout.
-        layer0DirtyRef.current = true;
-        schedulerRef.current?.markDirty();
+      let ranged: { readonly state: SpectraState; readonly env: NonNullable<typeof envelopeRef.current> } | null = null;
+      if (opts.range) {
+        const at = stateRef.current;
+        const { left, right } = opts.range;
+        const { envelope } = await fetchSpectraFrameBinary({
+          num_bins: 2800,
+          ppm_left: left,
+          ppm_right: right,
+          ph0_deg: at.ph0Deg,
+          ph1_deg: at.ph1Deg,
+          pivot_ppm: at.pivotPpm,
+          arpls_enabled: at.arplsEnabled,
+          arpls_log10_lambda: at.arplsLog10Lambda,
+          solvent_ref_ppm: at.solventRefPpm,
+          dragging_phase: false,
+        });
+        ranged = { state: { ...at, ppmLeft: left, ppmRight: right, yScale: 1 }, env: envelope };
       }
+      // Drawn at once, and the screen has its own look and size back before anything is waited for.
+      const drawCopy = (ctx: CanvasRenderingContext2D, scale: number): void => {
+        const onScreen = displayPrefsRef.current;
+        const [screenState, screenEnv] = [stateRef.current, envelopeRef.current];
+        if (ranged) {
+          stateRef.current = ranged.state;
+          envelopeRef.current = ranged.env;
+        }
+        // How the height follows the zoom stays as on screen.
+        if (look)
+          displayPrefsRef.current = {
+            ...readSpectraDisplayPrefs(look.display),
+            panIntensityMode: onScreen.panIntensityMode,
+          };
+        placeRef.current = copyPlace;
+        cachedRectRef.current = rect;
+        try {
+          draw(ctx, scale);
+        } finally {
+          displayPrefsRef.current = onScreen;
+          stateRef.current = screenState;
+          envelopeRef.current = screenEnv;
+          placeRef.current = place;
+          cachedRectRef.current = screenRect;
+          // The drawing code also stores hit areas; refresh them for the screen layout.
+          layer0DirtyRef.current = true;
+          schedulerRef.current?.markDirty();
+        }
+      };
+      if (format === "png") {
+        const { scale, bitmapWidth, bitmapHeight } = computePngExportDimensions(width, height, 4);
+        const bitmap = document.createElement("canvas");
+        bitmap.width = bitmapWidth;
+        bitmap.height = bitmapHeight;
+        const ctx = bitmap.getContext("2d");
+        if (!ctx) throw new Error("2D canvas is unavailable");
+        drawCopy(ctx, scale);
+        const blob = await new Promise<Blob | null>((resolve) => bitmap.toBlob(resolve, "image/png"));
+        if (!blob) throw new Error("the picture is too large for this browser");
+        return new Uint8Array(await blob.arrayBuffer());
+      }
+      const rec = new VectorRecorder(width, height);
+      drawCopy(rec as unknown as CanvasRenderingContext2D, 1);
+      return format === "svg" ? new TextEncoder().encode(toSvg(rec)) : toPdf(rec);
     };
     if (renderFigureRef) renderFigureRef.current = renderFigure;
 
@@ -8801,7 +8872,18 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 >
                   Integrals
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={displayPopoverTab === "range"}
+                  className={`spectra-seg-btn ${displayPopoverTab === "range" ? "is-active" : ""}`}
+                  onClick={() => setDisplayPopoverTab("range")}
+                >
+                  Range
+                </button>
               </div>
+
+              {displayPopoverTab === "range" && <PaperRangeSettings />}
 
               {displayPopoverTab === "trace" && (
                 <>
@@ -9244,6 +9326,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   </div>
                 </div>
               )}
+              <CopyLookSettings />
             </div>
           )}
 
@@ -9366,6 +9449,20 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             >
               <kbd>F</kbd> Full
             </button>
+            {onPublicationRange && (
+              <button
+                type="button"
+                className="pill-action"
+                title="The range for a paper. Other bounds: Display, Range, or for this spectrum alone in the right panel, Figure Export. (⇧F)"
+                onClick={() => {
+                  paneWindowsRef.current.clear();
+                  paneYScaleRef.current.clear();
+                  onPublicationRange();
+                }}
+              >
+                <kbd>⇧F</kbd> Paper
+              </button>
+            )}
             <button
               type="button"
               className={`pill-action ${state.boxZoomActive ? "is-active" : ""}`}
