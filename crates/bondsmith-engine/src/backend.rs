@@ -258,6 +258,13 @@ impl UpdateRecipeRequest {
 const TOPSPIN_SHOWN: &str =
     "The TopSpin result is shown as it is. Switch to Reprocessed to change the processing.";
 
+fn is_analysis_step(step: &str) -> bool {
+    matches!(
+        step.split_whitespace().next().unwrap_or_default().to_ascii_lowercase().as_str(),
+        "pp" | "int"
+    )
+}
+
 /// What happens to a Bruker 1D spectrum when it is opened.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -269,6 +276,8 @@ pub struct SpectrumOpenOptions {
     pub solvent_reference: bool,
     pub line_broadening: bool,
     pub zero_fill: u32,
+    /// The steps, as commands (`lb 0.3`, `apk`, `pp`...), in place of the switches above.
+    pub sequence: Option<Vec<String>>,
 }
 
 impl Default for SpectrumOpenOptions {
@@ -280,13 +289,80 @@ impl Default for SpectrumOpenOptions {
             solvent_reference: true,
             line_broadening: true,
             zero_fill: 0,
+            sequence: None,
         }
     }
 }
 
 impl SpectrumOpenOptions {
+    /// The steps that work on the spectrum itself, from the first peak picking or integration on.
+    fn later_steps(&self) -> String {
+        let steps = self.sequence.as_deref().unwrap_or_default();
+        let at = steps.iter().position(|s| is_analysis_step(s)).unwrap_or(steps.len());
+        steps[at..].join("; ")
+    }
+
+    /// Recipe of a sequence up to its first analysis step. What is not in the sequence is not done.
+    fn sequence_recipe(&self, steps: &[String], exp: &Bruker1D) -> DspRecipe1D {
+        let mut recipe = SpectrumOpenOptions {
+            auto_phase: false,
+            baseline: false,
+            solvent_reference: false,
+            line_broadening: false,
+            zero_fill: 0,
+            sequence: None,
+            ..self.clone()
+        }
+        .recipe(exp);
+        let usual = DspRecipe1D::for_experiment(exp);
+        for step in steps.iter().take_while(|s| !is_analysis_step(s)) {
+            let mut words = step.split_whitespace();
+            let verb = words.next().unwrap_or_default().to_ascii_lowercase();
+            let number = |w: Option<&str>| w.and_then(|w| w.parse::<f64>().ok()).filter(|v| v.is_finite());
+            let (first, second) = (number(words.next()), number(words.next()));
+            match verb.as_str() {
+                "lb" => {
+                    recipe.apodization = match first {
+                        Some(hz) => Apodization::Em { lb_hz: hz.clamp(0.0, 50.0) },
+                        None => usual.apodization,
+                    };
+                }
+                "gm" => {
+                    recipe.apodization = Apodization::Gm {
+                        lb_hz: first.unwrap_or(-1.0),
+                        gb: second.unwrap_or(0.15).clamp(0.01, 1.0),
+                    };
+                }
+                "sinm" => {
+                    recipe.apodization = Apodization::Sine { ssb: first.unwrap_or(2.0).clamp(1.0, 16.0) };
+                }
+                "qsin" => {
+                    recipe.apodization = Apodization::Qsine { ssb: first.unwrap_or(2.0).clamp(1.0, 16.0) };
+                }
+                "zf" => {
+                    let times = first.unwrap_or(2.0).clamp(1.0, 8.0) as usize;
+                    let td = if exp.acqus.td >= 2 { exp.acqus.td / 2 } else { exp.fid.len() }.max(64);
+                    recipe.zero_fill_size =
+                        Some(td.saturating_mul(times).next_power_of_two().min(1 << 20));
+                }
+                "efp" => {
+                    recipe.apodization = usual.apodization;
+                    recipe.manual_phase = None;
+                }
+                "apk" | "pk" => recipe.manual_phase = None,
+                "abs" | "absn" | "bc" => recipe.baseline = usual.baseline.clone(),
+                "sref" => recipe.auto_reference = true,
+                _ => {}
+            }
+        }
+        recipe
+    }
+
     /// Processing of a freshly opened FID with these settings.
     fn recipe(&self, exp: &Bruker1D) -> DspRecipe1D {
+        if let Some(steps) = &self.sequence {
+            return self.sequence_recipe(steps, exp);
+        }
         let mut recipe = DspRecipe1D::for_experiment(exp);
         if !self.auto_phase {
             recipe.manual_phase = Some(PhaseParams::default());
@@ -7454,6 +7530,7 @@ impl EngineCore {
         started: Instant,
         mark_dirty: bool,
     ) -> Result<SpectraLoadedDto, String> {
+        let was_dirty = self.dirty;
         let mut recipe = self.open_options.recipe(&exp);
         // A folder without `1r` is processed from its FID; a `1r`-only folder without a raw FID
         // stays in editable mode because the Reprocessed/TopSpin switch is hidden without a FID.
@@ -7564,10 +7641,31 @@ impl EngineCore {
         self.manual_peaks.clear();
         // Only drop assignments targeting the replaced/reloaded spectrum; preserve parked spectra.
         self.assignments.retain(|link| link.spectrum_id != active_sid);
+        let dto = self.run_later_steps(started).unwrap_or(dto);
         if mark_dirty {
             self.mark_dirty();
+        } else {
+            self.dirty = was_dirty;
         }
         Ok(dto)
+    }
+
+    /// Runs the steps of the opening sequence that come after the processing. They are part of the
+    /// opening, so they leave no undo steps of their own.
+    fn run_later_steps(&mut self, started: Instant) -> Option<SpectraLoadedDto> {
+        let steps = self.open_options.later_steps();
+        let session = self.bruker.as_ref()?;
+        if steps.is_empty() || shows_topspin(&session.exp, &session.recipe) {
+            return None;
+        }
+        let undo = self.undo_stack.clone();
+        let _ = crate::v12_ops::exec_spectroscopy_cli(self, &steps, None);
+        self.undo_stack = undo;
+        Some(build_spectra_dto(
+            self.bruker.as_ref()?,
+            &self.manual_peaks,
+            started.elapsed().as_secs_f64() * 1000.0,
+        ))
     }
 
     pub fn open_bruker_1d(&mut self, folder_path: &str) -> Result<SpectraLoadedDto, String> {
@@ -8068,6 +8166,11 @@ impl EngineCore {
             started.elapsed().as_secs_f64() * 1000.0,
         );
         self.mark_dirty();
+        if req.restart
+            && let Some(after) = self.run_later_steps(started)
+        {
+            return Ok(after);
+        }
 
         Ok(dto)
     }
@@ -21943,6 +22046,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn opening_runs_the_sequence_of_steps() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/oracle/fixtures/bmrb/bmse000001_1H");
+        let open = |steps: &[&str]| {
+            let mut e = EngineCore::new();
+            e.open_options.sequence = Some(steps.iter().map(|s| (*s).to_owned()).collect());
+            e.open_bruker_1d(fixture.to_str().unwrap()).unwrap();
+            e
+        };
+        let usual = {
+            let mut e = EngineCore::new();
+            e.open_bruker_1d(fixture.to_str().unwrap()).unwrap();
+            e.bruker.unwrap().recipe
+        };
+        // The sequence offered first does what opening always did.
+        assert_eq!(open(&["lb", "ft", "apk", "abs", "sref"]).bruker.unwrap().recipe, usual);
+
+        let bare = open(&["ft"]).bruker.unwrap().recipe;
+        assert_eq!(bare.apodization, Apodization::None);
+        assert!(bare.manual_phase.is_some() && !bare.auto_reference);
+        assert!(matches!(bare.baseline, BaselineMethod::None));
+
+        // The last of two windows counts.
+        let last = open(&["lb 2", "gm -1 0.2", "apk"]).bruker.unwrap().recipe;
+        assert_eq!(last.apodization, Apodization::Gm { lb_hz: -1.0, gb: 0.2 });
+
+        // Peaks are picked as part of the opening, which leaves nothing to undo.
+        let mut picked = open(&["lb 0.5", "apk", "abs", "pp"]);
+        assert!(!picked.multiplets.is_empty());
+        assert!(picked.undo_stack.is_empty());
+        picked
+            .reprocess_bruker_recipe(UpdateRecipeRequest { restart: true, ..UpdateRecipeRequest::default() })
+            .unwrap();
+        assert!(!picked.multiplets.is_empty());
+        assert_eq!(picked.undo_stack.len(), 1);
+        // Steps after the picking keep their place.
+        let after = open(&["apk", "pp", "lb 3"]);
+        assert_eq!(after.bruker.unwrap().recipe.apodization, Apodization::Em { lb_hz: 3.0 });
     }
 
     #[test]

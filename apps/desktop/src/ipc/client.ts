@@ -5794,6 +5794,8 @@ export interface SpectrumOpenOptions {
   readonly lineBroadening: boolean;
   /** Zero-fill factor; `0` keeps the default size. */
   readonly zeroFill: number;
+  /** The steps as a list of commands, in place of the switches above; `null` uses the switches. */
+  readonly sequence: readonly string[] | null;
 }
 
 export async function setSpectrumOpenOptions(options: SpectrumOpenOptions): Promise<void> {

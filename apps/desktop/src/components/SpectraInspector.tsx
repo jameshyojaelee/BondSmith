@@ -19,6 +19,8 @@ import {
   type SpectraExportFigureRequest,
   type Study1DTraceDto,
 } from "../ipc/client";
+import { stepsFromBoxes } from "../openSteps";
+import { OpenSteps } from "./OpenSteps";
 import { useEphemeralIpcTiming } from "../state/ephemeral";
 import { pruneSelectedMultipletIds } from "../state/workspaceHelpers";
 import {
@@ -1428,32 +1430,54 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               ))}
             </div>
             <span className="bs-spec-label">Reprocessing includes</span>
-            {OPEN_STEP_CHOICES.map(([key, label]) => (
-              <label key={key} className="inspector-checkbox">
-                <input
-                  type="checkbox"
-                  checked={openOptions[key]}
-                  onChange={(e) => onChangeOpenOptions({ ...openOptions, [key]: e.target.checked })}
-                />
-                <span>{label}</span>
-              </label>
-            ))}
-            <label className="inspector-checkbox">
-              <span>Zero-fill</span>
-              <select
-                className="solvent-select"
-                aria-label="Zero-fill when opening"
-                value={openOptions.zeroFill}
-                onChange={(e) => onChangeOpenOptions({ ...openOptions, zeroFill: Number(e.target.value) })}
-              >
-                <option value={0}>Default</option>
-                <option value={1}>1x</option>
-                <option value={2}>2x</option>
-                <option value={4}>4x</option>
-              </select>
+            <label className="inspector-checkbox" title="A list of steps of your own, in place of the boxes">
+              <input
+                type="checkbox"
+                checked={openOptions.sequence !== null}
+                onChange={(e) =>
+                  onChangeOpenOptions({
+                    ...openOptions,
+                    sequence: e.target.checked ? stepsFromBoxes(openOptions) : null,
+                  })
+                }
+              />
+              <span>My own list of steps</span>
             </label>
+            {openOptions.sequence !== null ? (
+              <OpenSteps
+                steps={openOptions.sequence}
+                onChange={(sequence) => onChangeOpenOptions({ ...openOptions, sequence })}
+              />
+            ) : (
+              <>
+                {OPEN_STEP_CHOICES.map(([key, label]) => (
+                  <label key={key} className="inspector-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={openOptions[key]}
+                      onChange={(e) => onChangeOpenOptions({ ...openOptions, [key]: e.target.checked })}
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+                <label className="inspector-checkbox">
+                  <span>Zero-fill</span>
+                  <select
+                    className="solvent-select"
+                    aria-label="Zero-fill when opening"
+                    value={openOptions.zeroFill}
+                    onChange={(e) => onChangeOpenOptions({ ...openOptions, zeroFill: Number(e.target.value) })}
+                  >
+                    <option value={0}>Default</option>
+                    <option value={1}>1x</option>
+                    <option value={2}>2x</option>
+                    <option value={4}>4x</option>
+                  </select>
+                </label>
+              </>
+            )}
             <p className="panel-hint">
-              TopSpin result or Reprocess FID also switches the spectrum on screen. The boxes apply to spectra
+              TopSpin result or Reprocess FID also switches the spectrum on screen. The steps apply to spectra
               opened from now on, or to this one with the button.
             </p>
             {onReprocess && (

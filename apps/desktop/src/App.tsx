@@ -1,5 +1,6 @@
 import { StudyFiles } from "./components/StudyFiles";
 import { movedBefore, useSidebarDropHandlers, type DragItem, type DropPlace } from "./sidebarDrag";
+import { describeOpenStep } from "./openSteps";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -561,12 +562,13 @@ const DEFAULT_OPEN_OPTIONS: SpectrumOpenOptions = {
   solventReference: true,
   lineBroadening: true,
   zeroFill: 0,
+  sequence: null,
 };
 function readOpenOptions(): SpectrumOpenOptions {
   try {
     const saved: unknown = JSON.parse(window.localStorage.getItem(OPEN_OPTIONS_KEY) ?? "{}");
     const pick = saved && typeof saved === "object" ? (saved as Partial<SpectrumOpenOptions>) : {};
-    const flag = (key: Exclude<keyof SpectrumOpenOptions, "zeroFill">): boolean =>
+    const flag = (key: Exclude<keyof SpectrumOpenOptions, "zeroFill" | "sequence">): boolean =>
       typeof pick[key] === "boolean" ? pick[key] : DEFAULT_OPEN_OPTIONS[key];
     return {
       useTopspin: flag("useTopspin"),
@@ -575,6 +577,7 @@ function readOpenOptions(): SpectrumOpenOptions {
       solventReference: flag("solventReference"),
       lineBroadening: flag("lineBroadening"),
       zeroFill: [1, 2, 4].includes(Number(pick.zeroFill)) ? Number(pick.zeroFill) : 0,
+      sequence: Array.isArray(pick.sequence) ? pick.sequence.filter((s): s is string => typeof s === "string") : null,
     };
   } catch {
     return DEFAULT_OPEN_OPTIONS;
@@ -1969,7 +1972,9 @@ export const App: React.FC = () => {
   const [baselineKnotsHidden, setBaselineKnotsHidden] = useState(false);
   const [openOptions, setOpenOptions] = useState<SpectrumOpenOptions>(readOpenOptions);
   useEffect(() => {
-    void setSpectrumOpenOptions(openOptions).catch(() => undefined);
+    // A step that is still being typed waits until it is right.
+    const sequence = openOptions.sequence?.filter((s) => describeOpenStep(s).ok) ?? null;
+    void setSpectrumOpenOptions({ ...openOptions, sequence }).catch(() => undefined);
     try {
       window.localStorage.setItem(OPEN_OPTIONS_KEY, JSON.stringify(openOptions));
     } catch {
