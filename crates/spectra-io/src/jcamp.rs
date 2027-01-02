@@ -13,6 +13,8 @@
 //! * `##NTUPLES=NMR SPECTRUM` / `##PAGE=N=1` (`REAL` + optional `IMAG` pages),
 //! * `##XYPOINTS=(XY..XY)` and `##PEAK TABLE=(XY..XY)`,
 //! * Automatic `HZ` → `PPM` axis conversion via `OBSERVE FREQUENCY`.
+//!
+//! 2D data (`##NUM DIM= 2`, `nD NMR ...`) is not read, and is refused instead of being taken for 1D.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -277,7 +279,8 @@ impl JcampSpectrum1D {
 /// # Errors
 /// Returns [`SpectraIoError`] if input size exceeds [`MAX_JCAMP_BYTES`], point count exceeds
 /// [`MAX_SPECTRUM_POINTS`], ASDF/DIF decoding fails, `XUNITS=HZ` lacks a positive
-/// `OBSERVE FREQUENCY`, or no spectrum data is present.
+/// `OBSERVE FREQUENCY`, or no spectrum data is present. Returns
+/// [`SpectraIoError::MultiDimensionalJcamp`] if the only data is 2D.
 pub fn parse_jcamp_1d(text: &str) -> Result<JcampSpectrum1D, SpectraIoError> {
     if text.len() > MAX_JCAMP_BYTES {
         return Err(SpectraIoError::Io {
@@ -634,7 +637,6 @@ impl XyDataDecoder {
 
         let mut current_y: Option<f64> = None;
         let mut last_diff: Option<f64> = None;
-        let mut line_had_dif = false;
 
         for (idx, &tok) in tokens[1..].iter().enumerate() {
             match tok {
@@ -682,7 +684,6 @@ impl XyDataDecoder {
                     self.ys_unscaled.push(next);
                     current_y = Some(next);
                     last_diff = Some(d);
-                    line_had_dif = true;
                 }
                 AsdfToken::Dup(count) => {
                     let extra = count - 1;
@@ -720,9 +721,10 @@ impl XyDataDecoder {
 
         if is_first_line {
             self.first_line_y_count = self.ys_unscaled.len().saturating_sub(start_y_len);
-            self.first_line_had_dif = line_had_dif;
+            self.first_line_had_dif = last_diff.is_some();
         }
-        if line_had_dif {
+        // A line repeats the last value of the one before only if that ended in a difference.
+        if last_diff.is_some() {
             self.expect_dif_checkpoint = true;
             if let Some(last) = current_y {
                 self.prev_last_y = last;
@@ -1088,6 +1090,7 @@ struct LinkDefaults {
 struct BlockState {
     title: String,
     datatype: String,
+    num_dim: Option<usize>,
     nucleus: String,
     solvent: Option<String>,
     observe_freq_mhz: Option<f64>,
@@ -1114,6 +1117,7 @@ impl BlockState {
         Self {
             title: defaults.title.clone(),
             datatype: String::new(),
+            num_dim: None,
             nucleus: defaults.nucleus.clone(),
             solvent: defaults.solvent.clone(),
             observe_freq_mhz: defaults.observe_freq_mhz,
@@ -1134,6 +1138,14 @@ impl BlockState {
             out_real: None,
             out_imag: None,
         }
+    }
+
+    /// Whether this block says that its data has more than one dimension.
+    fn is_multi_dimensional(&self) -> bool {
+        self.num_dim.map_or_else(
+            || self.datatype.to_ascii_uppercase().starts_with("ND NMR"),
+            |n| n > 1,
+        )
     }
 
     fn flush_section(&mut self) -> Result<(), SpectraIoError> {
@@ -1278,6 +1290,7 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
     let mut blk = BlockState::new(&link_defaults);
     let mut saved_peak_table: Option<JcampSpectrum1D> = None;
     let mut saved_fid: Option<JcampSpectrum1D> = None;
+    let mut saw_multi_dimensional = false;
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         let line_no = line_idx + 1;
@@ -1292,6 +1305,16 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
             };
             let key = normalize_ldr_key(&rest[..eq]);
             let val_raw = strip_jcamp_comment(&rest[eq + 1..]).trim();
+
+            // Each page of 2D data would look like a 1D spectrum of its own.
+            if matches!(
+                key.as_str(),
+                "NPOINTS" | "DATATABLE" | "XYDATA" | "XYPOINTS" | "PEAKTABLE"
+            ) && blk.is_multi_dimensional()
+            {
+                saw_multi_dimensional = true;
+                continue;
+            }
 
             match key.as_str() {
                 "TITLE" => {
@@ -1314,6 +1337,9 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                     if !dt.eq_ignore_ascii_case("LINK") || blk.datatype.is_empty() {
                         blk.datatype = dt;
                     }
+                }
+                "NUMDIM" => {
+                    blk.num_dim = val_raw.parse().ok();
                 }
                 "BLOCKS" => {
                     if let Ok(n) = val_raw.trim().parse::<usize>()
@@ -1594,6 +1620,9 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
     }
     if let Some(fid) = saved_fid {
         return Ok(fid);
+    }
+    if saw_multi_dimensional {
+        return Err(SpectraIoError::MultiDimensionalJcamp);
     }
     Err(jcamp_err("no XYDATA, NTUPLES, XYPOINTS, or PEAK TABLE data found"))
 }
