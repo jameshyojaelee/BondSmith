@@ -61,6 +61,7 @@ permissions = [
   "allow-spectra-auto-phase",
   "allow-drag-phase-frame",
   "allow-spectra-analyze-multiplets",
+  "allow-spectra-exclude-impurities",
   "allow-spectra-get-multiplets",
   "allow-spectra-add-integral-region",
   "allow-spectra-delete-multiplet",

@@ -62,6 +62,7 @@ use uuid::Uuid;
 
 use crate::draw_ops::{self, DrawOp, RingKind};
 use crate::scheme_ops::{self, SchemeSelection};
+use crate::impurity_exclusion::AutoScale;
 use crate::scheme_templates;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1434,6 +1435,7 @@ pub struct EngineCore {
     pub active_slot: usize,
     /// Where `Save` (`⌘S`) writes without asking; `None` until the first Save As / Open.
     pub document_path: Option<PathBuf>,
+    pub(crate) exclusion: crate::impurity_exclusion::ImpurityExclusion,
     /// Unsaved-changes flag: set on any mutating edit/recipe/assignment, cleared on save/open/new.
     pub dirty: bool,
     /// Enables automatic throttled crash-recovery snapshots when mutations mark the study dirty.
@@ -1831,6 +1833,7 @@ impl EngineCore {
             }],
             active_slot: 0,
             document_path: None,
+            exclusion: Default::default(),
             dirty: false,
             autosave_enabled: false,
             sync_autosave_on_dirty: true,
@@ -2497,7 +2500,7 @@ impl EngineCore {
         }
     }
 
-    fn push_nmr_undo(&mut self, description: impl Into<String>) {
+    pub(crate) fn push_nmr_undo(&mut self, description: impl Into<String>) {
         let seq = self.next_history_seq();
         let snapshot = self.capture_nmr_snapshot(description, false);
         self.undo_stack.push(UndoEntry::Nmr {
@@ -8413,13 +8416,16 @@ impl EngineCore {
         } else {
             self.assignments.clear();
         }
+        self.exclude_after_analysis(is_1h.then(|| {
+            cfg.expected_total_h.map_or(AutoScale::Smallest, AutoScale::Total)
+        }));
         if mark_dirty {
             self.mark_dirty();
         }
         Ok(self.get_multiplets())
     }
 
-    fn active_sf_mhz(&self) -> f64 {
+    pub(crate) fn active_sf_mhz(&self) -> f64 {
         self.bruker
             .as_ref()
             .map(|s| s.processed.sf_mhz)
@@ -8438,7 +8444,7 @@ impl EngineCore {
 
     /// Applies an integral scale. Protons are all integrated; on other nuclei only the signals the
     /// user has already integrated (and `target`) get a value.
-    fn apply_integral_scale(&mut self, scale: f64, target: Option<usize>) {
+    pub(crate) fn apply_integral_scale(&mut self, scale: f64, target: Option<usize>) {
         let all = is_proton_nucleus(self.active_nucleus());
         for (i, m) in self.multiplets.iter_mut().enumerate() {
             if all || m.n_h.is_some() || target == Some(i) {
@@ -10266,7 +10272,7 @@ impl EngineCore {
         self.get_multiplets()
     }
 
-    fn remove_multiplets(&mut self, ids: &[String]) {
+    pub(crate) fn remove_multiplets(&mut self, ids: &[String]) {
         let gone: Vec<(String, Option<String>)> = self
             .multiplets
             .iter()
@@ -10349,6 +10355,7 @@ impl EngineCore {
             );
         }
         self.push_nmr_undo(format!("Calibrate integral {target} = {reference_h:.2}"));
+        self.integrals_set_by_hand();
         self.apply_integral_scale(scale, Some(ref_idx));
         self.calibration_factor = Some(scale);
         self.mark_dirty();
@@ -11417,7 +11424,7 @@ impl EngineCore {
     // `⌘3 Assign` Bidirectional Structure <-> NMR Multiplet Links
     // =========================================================================
 
-    fn active_1d_spectrum_id(&self) -> Option<&str> {
+    pub(crate) fn active_1d_spectrum_id(&self) -> Option<&str> {
         self.bruker
             .as_ref()
             .map(|b| b.spectrum_id.as_str())

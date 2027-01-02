@@ -1,5 +1,5 @@
 import { VectorRecorder, toPdf, toSvg } from "./vectorFigure";
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   fetchSpectraFrameBinary,
   isProtonSpectrum,
@@ -26,6 +26,7 @@ import { canvasPalette, type ResolvedTheme } from "../theme";
 import { MAX_Y_SCALE } from "./heightScale";
 import { DemandScheduler, type SchedulerTelemetry } from "./scheduler";
 import { attachSpectraTrackpadNormalizer } from "./trackpad";
+import { SPECTRA_SHEETS, onSpectraSheet, readSpectraSheet, setSpectraSheet, sheetSize } from "./spectraSheet";
 
 export type ActiveSpectraHud = "none" | "phase" | "baseline";
 
@@ -203,6 +204,13 @@ function layoutMonotonicSlots(
     }
   }
   return xs;
+}
+
+/** Where the signal is that the axis was referenced to; `null` when there is none. */
+function referencePpm(s: SpectraState): number | null {
+  const delta = s.manualShiftDeltaPpm;
+  if (s.handRef && Math.abs(s.handRef.delta - delta) < 1e-6) return s.handRef.ppm;
+  return s.solventRefMatched && s.solventRefPpm != null ? s.solventRefPpm + delta : null;
 }
 
 const TRACE_COLOR_SWATCHES: readonly { readonly value: string; readonly label: string }[] = [
@@ -460,6 +468,8 @@ export interface SpectraState {
   readonly arplsEnabled: boolean;
   readonly arplsLog10Lambda: number;
   readonly lbHz: number;
+  /** Window function the engine used (`NONE`, `EM`, …). */
+  readonly windowFn?: string;
   readonly zfFactor: number;
   readonly manualShiftDeltaPpm: number;
   /** TopSpin's `1r` is on screen instead of the reprocessed FID. */
@@ -468,6 +478,10 @@ export interface SpectraState {
   readonly solventName: string;
   readonly solventRefPpm: number | null;
   readonly solventRefMatched: boolean;
+  /** How far the solvent reference moved the axis. */
+  readonly solventRefDeltaPpm?: number | null;
+  /** A signal set to a shift by hand, and the axis correction that came from it. */
+  readonly handRef?: { readonly ppm: number; readonly delta: number } | null;
   readonly nucleus: string;
   readonly spectrometerMhz: number;
   readonly pulprog: string;
@@ -495,7 +509,7 @@ export interface SpectraCanvasProps {
   readonly onCommitLambda: (log10Lambda: number) => void;
   readonly onAutoPhase: () => void;
   readonly onSolventLockRef: () => void;
-  readonly onManualReference: (deltaPpm: number) => void;
+  readonly onManualReference: (deltaPpm: number, targetPpm?: number) => void;
   readonly onAnalyzeMultiplets: () => void;
   readonly onAddIntegralRegion: (ppmHigh: number, ppmLow: number) => void;
   readonly onCalibrateIntegral: (id: string, referenceH: number) => void;
@@ -650,6 +664,12 @@ function padBottomFor(hud: ActiveSpectraHud, measuredDockHeight: number, assignM
         : FALLBACK_DOCK_COMPACT;
   return Math.max(PAD_BOTTOM_MIN, Math.ceil(dockHeight) + PAD_BOTTOM_CLEARANCE);
 }
+
+/** Room above the plot, and below its axis, on a paper sheet: no toolbars lie over it. */
+const SHEET_PAD_TOP = 10;
+const SHEET_PAD_BOTTOM = 38;
+/** Between a paper sheet and the toolbars or the edge of the window. */
+const SHEET_MARGIN = 10;
 
 /** How far outside the number of an integral a click still means that number. */
 const INTEGRAL_NUMBER_PAD_PX = 8;
@@ -1156,6 +1176,46 @@ function snapToLocalExtremum(
   return { ppm: bestPpm, yValue: bestYVal, snapped: true };
 }
 
+/** How near the pointer must be to the top of a signal to mean that signal. */
+const REF_PEAK_REACH_PX = 9;
+
+/** The signal under the pointer, if one stands out of the noise there and can be seen. */
+function peakUnderPointer(
+  env: DecodedNmrEnvelope | null,
+  targetPpm: number,
+  plotW: number,
+  pxPerUnit: number,
+): { readonly ppm: number; readonly yValue: number } | null {
+  if (!env || env.numBins < 8) return null;
+  const span = env.ppmLeft - env.ppmRight;
+  if (Math.abs(span) < 1e-6) return null;
+  const n = env.numBins;
+  const perPx = (n - 1) / Math.max(1, plotW);
+  const center = Math.round(((env.ppmLeft - targetPpm) / span) * (n - 1));
+  const reach = Math.max(2, Math.round(REF_PEAK_REACH_PX * perPx));
+  const i0 = Math.max(0, center - reach);
+  const i1 = Math.min(n - 1, center + reach);
+  let best = -1;
+  for (let i = i0; i <= i1; i++) {
+    if (best < 0 || (env.minMaxBins[i * 2 + 1] ?? 0) > (env.minMaxBins[best * 2 + 1] ?? 0)) best = i;
+  }
+  // At the edge of the reach it is the slope of a signal that is farther away.
+  if (best <= i0 || best >= i1) return null;
+  const top = env.minMaxBins[best * 2 + 1] ?? 0;
+  const lowest = (from: number, to: number): number => {
+    let low = Infinity;
+    for (let i = Math.max(0, from); i <= Math.min(n - 1, to); i++) low = Math.min(low, env.minMaxBins[i * 2 + 1] ?? 0);
+    return low;
+  };
+  const rise = top - Math.max(lowest(best - reach, best), lowest(best, best + reach));
+  const steps: number[] = [];
+  for (let i = 1; i < n; i += 3) steps.push(Math.abs((env.minMaxBins[i * 2 + 1] ?? 0) - (env.minMaxBins[i * 2 - 1] ?? 0)));
+  steps.sort((a, b) => a - b);
+  const noise = steps[steps.length >> 1] ?? 0;
+  if (rise * pxPerUnit < 3 || rise < 6 * noise) return null;
+  return { ppm: env.ppmLeft - (best / (n - 1)) * span, yValue: top };
+}
+
 function sortBaselineKnots(knots: readonly number[], reference?: readonly number[]): number[] {
   const clean = knots.filter((v) => Number.isFinite(v));
   const ascending =
@@ -1392,6 +1452,8 @@ export interface ViewFigureOptions {
   readonly integrals: boolean;
   readonly axisLabel: boolean;
   readonly insets: boolean;
+  /** The signal the axis was referenced to, in blue. */
+  readonly reference: boolean;
   /** Hand-picked and automatic peak labels look the same. */
   readonly onePeakColor: boolean;
   readonly transparent: boolean;
@@ -1483,6 +1545,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const topHudHeightRef = useRef<number>(0);
   const hudDockRef = useRef<HTMLDivElement | null>(null);
   const dockHeightRef = useRef<number>(0);
+  const sheet = useSyncExternalStore(onSpectraSheet, readSpectraSheet);
+  /** Where the drawing lies in the stage and how much it is scaled: `x = left + k * (its own x)`. */
+  const placeRef = useRef<{ left: number; top: number; k: number; paper: boolean }>({ left: 0, top: 0, k: 1, paper: false });
+  const layoutSheetRef = useRef<() => void>(() => undefined);
+  /** Place and size of the drawing in its own pixels. */
   const cachedRectRef = useRef<{ left: number; top: number; width: number; height: number }>({
     left: 0,
     top: 0,
@@ -1838,7 +1905,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       inFlightRef.current = true;
       try {
         const container = containerRef.current;
-        const cssW = Math.max(320, Math.floor(container?.clientWidth ?? 900));
+        const cssW = Math.max(320, Math.floor(placeRef.current.paper ? cachedRectRef.current.width : (container?.clientWidth ?? 900)));
         // Two bins per CSS pixel even on 1x displays, so narrow peaks keep their shape.
         const dpr = 2;
         const numBins = Math.max(
@@ -2113,9 +2180,70 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
     const refreshCachedRect = (): void => {
       const r = container.getBoundingClientRect();
-      cachedRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
+      const paper = assignModeRef.current ? null : sheetSize(readSpectraSheet());
+      container.classList.toggle("has-paper", paper !== null);
+      if (!paper) {
+        placeRef.current = { left: 0, top: 0, k: 1, paper: false };
+        cachedRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
+        canvas.removeAttribute("data-paper");
+        for (const side of ["left", "top", "width", "height"] as const) canvas.style[side] = "";
+        return;
+      }
+      // Paper keeps its own size in the drawing; only its picture is scaled to the free room.
+      const hud = topHudRef.current?.getBoundingClientRect();
+      const dock = hudDockRef.current?.getBoundingClientRect();
+      const from = (hud && hud.height > 0 ? hud.bottom - r.top : 0) + SHEET_MARGIN;
+      const to = (dock && dock.height > 0 ? dock.top - r.top : r.height) - SHEET_MARGIN;
+      const k = Math.max(0.1, Math.min((r.width - 2 * SHEET_MARGIN) / paper.width, (to - from) / paper.height));
+      const left = (r.width - paper.width * k) / 2;
+      const top = Math.max(from, from + (to - from - paper.height * k) / 2);
+      placeRef.current = { left, top, k, paper: true };
+      cachedRectRef.current = { left: (r.left + left) / k, top: (r.top + top) / k, ...paper };
+      canvas.dataset.paper = "true";
+      canvas.style.left = `${left}px`;
+      canvas.style.top = `${top}px`;
+      canvas.style.width = `${paper.width * k}px`;
+      canvas.style.height = `${paper.height * k}px`;
     };
     refreshCachedRect();
+    layoutSheetRef.current = () => {
+      refreshCachedRect();
+      layer0DirtyRef.current = true;
+      schedulerRef.current?.markDirty();
+      requestBinaryFrame.current();
+    };
+    const screenPads = (): readonly [number, number] =>
+      placeRef.current.paper
+        ? [SHEET_PAD_TOP, SHEET_PAD_BOTTOM]
+        : [
+            padTopFor(topHudHeightRef.current, assignModeRef.current),
+            padBottomFor(stateRef.current.activeHud, dockHeightRef.current, assignModeRef.current),
+          ];
+
+    // On scaled paper the pointer is given in the pixels of the drawing.
+    const onPaper = new WeakMap<object, (e: never) => void>();
+    const inSheet = <E extends MouseEvent>(handler: (e: E) => void): ((e: E) => void) => {
+      const known = onPaper.get(handler) as ((e: E) => void) | undefined;
+      if (known) return known;
+      const scaled = (e: E): void => {
+        const { k } = placeRef.current;
+        if (k === 1) {
+          handler(e);
+          return;
+        }
+        handler(
+          new Proxy(e, {
+            get: (target, key) => {
+              const value: unknown = Reflect.get(target, key, target);
+              if (key === "clientX" || key === "clientY") return (value as number) / k;
+              return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+            },
+          }),
+        );
+      };
+      onPaper.set(handler, scaled);
+      return scaled;
+    };
 
     const xToPpm = (xCss: number, cssW: number): number => {
       const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
@@ -2124,6 +2252,42 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const left = envelopeRef.current?.ppmLeft ?? s.ppmLeft;
       const right = envelopeRef.current?.ppmRight ?? s.ppmRight;
       return left - frac * (left - right);
+    };
+
+    const refPeakAt = (xCss: number, cssW: number): { readonly ppm: number; readonly yValue: number } | null => {
+      const env = envelopeRef.current;
+      const range = plotMetricsRef.current.activeYRange / (env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1);
+      return peakUnderPointer(env, xToPpm(xCss, cssW), Math.max(1, cssW - PAD_LEFT - PAD_RIGHT), range);
+    };
+
+    /** The top of a signal from the data itself, near a place read from the screen. */
+    const exactPeak = async (ppm: number, cssW: number): Promise<number> => {
+      const s = stateRef.current;
+      const perPx = Math.abs(xToPpm(PAD_LEFT, cssW) - xToPpm(cssW - PAD_RIGHT, cssW)) / Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
+      const half = Math.max(0.002, 1.5 * perPx);
+      try {
+        const { envelope } = await fetchSpectraFrameBinary({
+          num_bins: 512,
+          ppm_left: ppm + half,
+          ppm_right: ppm - half,
+          ph0_deg: s.ph0Deg,
+          ph1_deg: s.ph1Deg,
+          pivot_ppm: s.pivotPpm,
+          arpls_enabled: s.arplsEnabled,
+          arpls_log10_lambda: s.arplsLog10Lambda,
+          solvent_ref_ppm: s.solventRefPpm,
+          dragging_phase: false,
+        });
+        const top = (i: number): number => envelope.minMaxBins[i * 2 + 1] ?? 0;
+        let first = 0;
+        for (let i = 1; i < envelope.numBins; i++) if (top(i) > top(first)) first = i;
+        let last = first;
+        while (last + 1 < envelope.numBins && top(last + 1) === top(first)) last++;
+        const at = (first + last) / 2 / Math.max(1, envelope.numBins - 1);
+        return envelope.ppmLeft - at * (envelope.ppmLeft - envelope.ppmRight);
+      } catch {
+        return ppm;
+      }
     };
 
     const ppmToX = (ppm: number, cssW: number, left: number, right: number): number => {
@@ -3099,8 +3263,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         readonly color: string;
         readonly bold: boolean;
         readonly isManual: boolean;
+        readonly isReference?: boolean;
       }
-      const pendingPeakLabels: PendingPeakLabel[] = [];
+      let pendingPeakLabels: PendingPeakLabel[] = [];
       const envMaxAbsForLabels = env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1;
       const yPxPerUnitForLabels = primaryActiveYRange / envMaxAbsForLabels;
 
@@ -3363,6 +3528,27 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
 
+      // The signal the axis was referenced to, in blue (red is for peaks picked by hand)
+      const refPpm = hasLoadedSpectrumRef.current ? referencePpm(s) : null;
+      if (refPpm !== null && !isPrint && !chromatogramOverlayRef.current && figure?.opts.reference !== false) {
+        const refX = ppmToX(refPpm, cssW, ppmL, ppmR);
+        const blue = figure && onePeakColor ? pal.axisLabel : resolvedTheme === "dark" && !figure ? "#60a5fa" : "#2563eb";
+        const halfPpm = 2 / Math.max(1, s.spectrometerMhz);
+        // A label that is there already turns blue instead of getting a second one beside it.
+        let nearest = -1;
+        pendingPeakLabels.forEach((l, i) => {
+          const d = Math.abs(l.ppm - refPpm);
+          if (d <= halfPpm && (nearest < 0 || d < Math.abs(pendingPeakLabels[nearest]!.ppm - refPpm))) nearest = i;
+        });
+        if (nearest < 0) {
+          queuePeakLabel("", refPpm, refX, blue, true, true);
+          nearest = pendingPeakLabels.findIndex((l) => l.id === "");
+        }
+        pendingPeakLabels = pendingPeakLabels.map((l, i) =>
+          i === nearest ? { ...l, color: blue, bold: true, isReference: true } : l,
+        );
+      }
+
       // Render all visible peak labels using strictly monotonic non-crossing layout
       if (pendingPeakLabels.length > 0 && figure?.opts.peakLabels !== false) {
         pendingPeakLabels.sort((a, b) => a.peakX - b.peakX);
@@ -3391,6 +3577,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           const prioritized = pendingPeakLabels
             .map((item, idx) => ({ item, idx }))
             .sort((a, b) => {
+              if (a.item.isReference !== b.item.isReference) return a.item.isReference ? -1 : 1;
               if (a.item.isManual !== b.item.isManual) return a.item.isManual ? -1 : 1;
               return b.item.intensity - a.item.intensity;
             })
@@ -3467,7 +3654,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             ctx.fillText(item.text, 0, 0);
             ctx.restore();
 
-            peakHits.push({
+            if (item.id !== "") peakHits.push({
               id: item.id,
               ppm: item.ppm,
               x: item.peakX,
@@ -3524,7 +3711,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             ctx.fillText(item.text, lx, labelY);
 
             const itemW = Math.ceil(ctx.measureText(item.text).width + 6);
-            peakHits.push({
+            if (item.id !== "") peakHits.push({
               id: item.id,
               ppm: item.ppm,
               x: item.peakX,
@@ -4818,12 +5005,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     const renderFigure: RenderViewFigure = async (format, opts) => {
       const rect = cachedRectRef.current;
       const width = Math.max(1, Math.floor(rect.width));
-      const screenTop = padTopFor(topHudHeightRef.current, assignModeRef.current);
-      const screenBottom = padBottomFor(stateRef.current.activeHud, dockHeightRef.current, assignModeRef.current);
-      const plotH = Math.max(40, Math.floor(rect.height) - screenTop - screenBottom);
+      const [screenTop, screenBottom] = screenPads();
       const hasHeader = opts.title !== "" || opts.info !== "";
       const top = hasHeader ? 30 : 10;
       const bottom = opts.axisLabel ? 38 : 24;
+      // Paper keeps its size, whatever is written around the plot.
+      const around = placeRef.current.paper ? top + bottom : screenTop + screenBottom;
+      const plotH = Math.max(40, Math.floor(rect.height) - around);
       const height = top + plotH + bottom;
       const draw = (ctx: CanvasRenderingContext2D, scale: number): void => {
         rasterizeLayer0(width, height, scale, top, bottom, { ctx, opts });
@@ -4881,7 +5069,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const rect = cachedRectRef.current;
       const cssW = Math.max(1, Math.floor(rect.width));
       const cssH = Math.max(1, Math.floor(rect.height));
-      const dpr = Math.min(3, window.devicePixelRatio || 1);
+      const dpr = Math.min(3, window.devicePixelRatio || 1) * placeRef.current.k;
 
       const targetW = Math.round(cssW * dpr);
       const targetH = Math.round(cssH * dpr);
@@ -4891,8 +5079,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         layer0DirtyRef.current = true;
       }
 
-      const outerTop = padTopFor(topHudHeightRef.current, assignModeRef.current);
-      const padBottom = padBottomFor(stateRef.current.activeHud, dockHeightRef.current, assignModeRef.current);
+      const [outerTop, padBottom] = screenPads();
       const axisY = cssH - padBottom;
       canvas.dataset.padTop = String(outerTop);
       canvas.dataset.axisY = String(axisY);
@@ -5710,9 +5897,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
 
       if (s.crosshairEnabled && cursorPxRef.current && !isPrint) {
-        const { x, y } = cursorPxRef.current;
-        if (x >= PAD_LEFT && x <= cssW - PAD_RIGHT && y >= padTop && y <= axisY) {
+        const { x: pointerX, y } = cursorPxRef.current;
+        if (pointerX >= PAD_LEFT && pointerX <= cssW - PAD_RIGHT && y >= padTop && y <= axisY) {
           const isManualRef = !assignModeRef.current && s.manualRefActive;
+          // In Ref mode the line jumps to the signal that a click would take.
+          const refPeak = isManualRef ? refPeakAt(pointerX, cssW) : null;
+          const x = refPeak ? ppmToX(refPeak.ppm, cssW, ppmL, ppmR) : pointerX;
           ctx.save();
           ctx.strokeStyle = isManualRef ? pal.accent : pal.axis;
           ctx.setLineDash([3, 3]);
@@ -5725,7 +5915,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.stroke();
           ctx.setLineDash([]);
           const ppmHere = ppmL - ((x - PAD_LEFT) / plotW) * (ppmL - ppmR);
-          const label = isManualRef ? `Ref δ ${ppmHere.toFixed(3)} ppm` : `δ ${ppmHere.toFixed(3)} ppm`;
+          if (refPeak) {
+            const m = plotMetricsRef.current;
+            const unit = m.activeYRange / (env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1);
+            ctx.beginPath();
+            ctx.arc(x, Math.max(padTop + 4, m.activeBaselineY - refPeak.yValue * unit), 5, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          const label = isManualRef ? `${refPeak ? "Ref peak" : "Ref"} δ ${ppmHere.toFixed(3)} ppm` : `δ ${ppmHere.toFixed(3)} ppm`;
           const pillW = Math.max(92, Math.ceil(label.length * 6.8 + 16));
           const lx = Math.max(PAD_LEFT + 4, Math.min(x + 8, cssW - PAD_RIGHT - pillW - 4));
           ctx.fillStyle = pal.pillBg;
@@ -5772,6 +5969,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (dock) dockHeightRef.current = dock.getBoundingClientRect().height;
       const topHud = topHudRef.current;
       if (topHud) topHudHeightRef.current = topHud.getBoundingClientRect().height;
+      if (placeRef.current.paper) refreshCachedRect();
       layer0DirtyRef.current = true;
       scheduler.markDirty();
     });
@@ -5828,7 +6026,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           clampPpmWindow(s.ppmLeft + shift, s.ppmLeft + shift - span, s.fullPpmLeft, s.fullPpmRight),
         );
       }),
-      onZoomX: (factor, clientX) => inPointerView(() => {
+      onZoomX: (factor, screenX) => inPointerView(() => {
+        const clientX = screenX / placeRef.current.k;
         const rect = cachedRectRef.current;
         const own = hoveredOwnPane();
         if (own) {
@@ -6643,13 +6842,27 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       // Manual Reference mode: click peak -> open shift input popover
       if (!assignModeRef.current && s.manualRefActive && e.button === 0) {
-        const clickedPpm = xToPpm(xCss, rect.width);
+        // On a signal (or its number) the top of the signal counts, beside one the place itself.
+        const label = peakMarkerHitsRef.current.find(
+          (h) =>
+            Math.abs(xCss - h.labelX) <= h.labelW * 0.5 + 2 && yCss >= h.labelY - 2 && yCss <= h.labelY + (h.labelH ?? 18) + 2,
+        );
+        const near = refPeakAt(label ? ppmToX(label.ppm, rect.width, envelopeRef.current?.ppmLeft ?? s.ppmLeft, envelopeRef.current?.ppmRight ?? s.ppmRight) : xCss, rect.width);
+        const clickedPpm = near?.ppm ?? label?.ppm ?? xToPpm(xCss, rect.width);
         setRefDraft((s.solventRefPpm ?? clickedPpm).toFixed(2));
-        setRefPopover({
+        const next = {
           clickedPpm,
           x: viewOffset.x + Math.max(12, Math.min(xCss, rect.width - 210)),
           y: viewOffset.y + Math.max(40, Math.min(yCss, rect.height - 130)),
-        });
+        };
+        // Not before the mouse press is over: it would take the focus away from the field.
+        window.setTimeout(() => setRefPopover(next), 0);
+        if (near) {
+          // The screen shows less than the data: read the exact top from a narrow piece of the spectrum.
+          void exactPeak(near.ppm, rect.width).then((ppm) =>
+            setRefPopover((open) => (open?.clickedPpm === clickedPpm ? { ...open, clickedPpm: ppm } : open)),
+          );
+        }
         if (touchOrPen) triggerOsiHaptic("selection");
         return;
       }
@@ -7523,7 +7736,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       onPointerUp: routed(onPointerUp),
       onPointerCancel: routed(onPointerCancel),
     };
-    canvas.addEventListener("contextmenu", routedHandlers.onContextMenu);
+    canvas.addEventListener("contextmenu", inSheet(routedHandlers.onContextMenu));
     // Registered first, so that they can keep events in the upper panes from the handlers below.
     // Right button held: the distance from where it was pressed, for reading a coupling. Nothing is kept.
     let ruler: { id: number; fromX: number; from: number; ppmAt: (clientX: number) => number } | null = null;
@@ -7535,21 +7748,26 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const box = rulerRef.current;
       const label = box?.firstElementChild as HTMLElement | null | undefined;
       if (!ruler || !box || !label) return;
-      const rect = canvas.getBoundingClientRect();
-      const stage = (box.offsetParent ?? canvas).getBoundingClientRect();
-      const x = Math.max(rect.left + PAD_LEFT, Math.min(rect.right - PAD_RIGHT, clientX));
+      const rect = cachedRectRef.current;
+      const place = placeRef.current;
+      const inStage = (at: number): number => place.left + (at - rect.left) * place.k;
+      const x = Math.max(rect.left + PAD_LEFT, Math.min(rect.left + rect.width - PAD_RIGHT, clientX));
       const ppm = Math.abs(ruler.ppmAt(x) - ruler.from);
       const mhz = stateRef.current.spectrometerMhz;
       const hz = ppm * mhz;
       label.textContent = `${mhz > 0 ? `J = ${hz.toFixed(hz < 100 ? 2 : 1)} Hz · ` : ""}Δ ${ppm.toFixed(4)} ppm`;
       box.hidden = false;
-      box.style.left = `${Math.min(ruler.fromX, x) - stage.left}px`;
-      box.style.width = `${Math.abs(x - ruler.fromX)}px`;
-      box.style.top = `${rect.top - stage.top + plotMetricsRef.current.padTop}px`;
-      box.style.height = `${plotMetricsRef.current.expPlotBottom - plotMetricsRef.current.padTop}px`;
+      const start = inStage(Math.min(ruler.fromX, x));
+      box.style.left = `${start}px`;
+      box.style.width = `${Math.abs(x - ruler.fromX) * place.k}px`;
+      box.style.top = `${place.top + plotMetricsRef.current.padTop * place.k}px`;
+      box.style.height = `${(plotMetricsRef.current.expPlotBottom - plotMetricsRef.current.padTop) * place.k}px`;
       const half = label.offsetWidth / 2 + 4;
-      const mid = Math.max(rect.left + half, Math.min(rect.right - half, (ruler.fromX + x) / 2));
-      label.style.left = `${mid - Math.min(ruler.fromX, x)}px`;
+      const mid = Math.max(
+        inStage(rect.left) + half,
+        Math.min(inStage(rect.left + rect.width) - half, inStage((ruler.fromX + x) / 2)),
+      );
+      label.style.left = `${mid - start}px`;
     };
     const onRulerDown = (e: PointerEvent): void => {
       const s = stateRef.current;
@@ -7564,7 +7782,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         return;
       }
       e.stopImmediatePropagation();
-      const rect = canvas.getBoundingClientRect();
+      const rect = { ...cachedRectRef.current };
       const pane = paneAt(e.clientY - rect.top);
       if (!pane) enterPointerView(insetAt(e.clientX - rect.left, e.clientY - rect.top));
       const ppmAt = pane
@@ -7594,21 +7812,21 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       hideRuler();
     };
     const onRulerMenu = (e: MouseEvent): void => e.preventDefault();
-    canvas.addEventListener("pointerdown", onRulerDown);
-    canvas.addEventListener("pointermove", onRulerMove);
-    canvas.addEventListener("pointerup", onRulerEnd);
-    canvas.addEventListener("pointercancel", onRulerEnd);
-    canvas.addEventListener("contextmenu", onRulerMenu);
-    canvas.addEventListener("pointerdown", onPanePointerDown);
-    canvas.addEventListener("pointermove", onPanePointerMove);
-    canvas.addEventListener("pointerup", onPanePointerEnd);
-    canvas.addEventListener("pointercancel", onPanePointerEnd);
-    canvas.addEventListener("dblclick", routedHandlers.onPaneDoubleClick);
-    canvas.addEventListener("pointerdown", routedHandlers.onPointerDown);
-    canvas.addEventListener("pointermove", routedHandlers.onPointerMove);
-    canvas.addEventListener("pointerup", routedHandlers.onPointerUp);
-    canvas.addEventListener("pointercancel", routedHandlers.onPointerCancel);
-    canvas.addEventListener("pointerleave", onPointerLeave);
+    canvas.addEventListener("pointerdown", inSheet(onRulerDown));
+    canvas.addEventListener("pointermove", inSheet(onRulerMove));
+    canvas.addEventListener("pointerup", inSheet(onRulerEnd));
+    canvas.addEventListener("pointercancel", inSheet(onRulerEnd));
+    canvas.addEventListener("contextmenu", inSheet(onRulerMenu));
+    canvas.addEventListener("pointerdown", inSheet(onPanePointerDown));
+    canvas.addEventListener("pointermove", inSheet(onPanePointerMove));
+    canvas.addEventListener("pointerup", inSheet(onPanePointerEnd));
+    canvas.addEventListener("pointercancel", inSheet(onPanePointerEnd));
+    canvas.addEventListener("dblclick", inSheet(routedHandlers.onPaneDoubleClick));
+    canvas.addEventListener("pointerdown", inSheet(routedHandlers.onPointerDown));
+    canvas.addEventListener("pointermove", inSheet(routedHandlers.onPointerMove));
+    canvas.addEventListener("pointerup", inSheet(routedHandlers.onPointerUp));
+    canvas.addEventListener("pointercancel", inSheet(routedHandlers.onPointerCancel));
+    canvas.addEventListener("pointerleave", inSheet(onPointerLeave));
 
     return () => {
       resizeObserver.disconnect();
@@ -7617,23 +7835,23 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       window.removeEventListener("keydown", onShiftKeyChange);
       window.removeEventListener("keyup", onShiftKeyChange);
       detachTrackpad();
-      canvas.removeEventListener("contextmenu", routedHandlers.onContextMenu);
-      canvas.removeEventListener("pointerdown", onPanePointerDown);
-      canvas.removeEventListener("pointermove", onPanePointerMove);
-      canvas.removeEventListener("pointerup", onPanePointerEnd);
-      canvas.removeEventListener("pointercancel", onPanePointerEnd);
-      canvas.removeEventListener("dblclick", routedHandlers.onPaneDoubleClick);
-      canvas.removeEventListener("pointerdown", onRulerDown);
-      canvas.removeEventListener("pointermove", onRulerMove);
-      canvas.removeEventListener("pointerup", onRulerEnd);
-      canvas.removeEventListener("pointercancel", onRulerEnd);
-      canvas.removeEventListener("contextmenu", onRulerMenu);
+      canvas.removeEventListener("contextmenu", inSheet(routedHandlers.onContextMenu));
+      canvas.removeEventListener("pointerdown", inSheet(onPanePointerDown));
+      canvas.removeEventListener("pointermove", inSheet(onPanePointerMove));
+      canvas.removeEventListener("pointerup", inSheet(onPanePointerEnd));
+      canvas.removeEventListener("pointercancel", inSheet(onPanePointerEnd));
+      canvas.removeEventListener("dblclick", inSheet(routedHandlers.onPaneDoubleClick));
+      canvas.removeEventListener("pointerdown", inSheet(onRulerDown));
+      canvas.removeEventListener("pointermove", inSheet(onRulerMove));
+      canvas.removeEventListener("pointerup", inSheet(onRulerEnd));
+      canvas.removeEventListener("pointercancel", inSheet(onRulerEnd));
+      canvas.removeEventListener("contextmenu", inSheet(onRulerMenu));
       hideRuler();
-      canvas.removeEventListener("pointerdown", routedHandlers.onPointerDown);
-      canvas.removeEventListener("pointermove", routedHandlers.onPointerMove);
-      canvas.removeEventListener("pointerup", routedHandlers.onPointerUp);
-      canvas.removeEventListener("pointercancel", routedHandlers.onPointerCancel);
-      canvas.removeEventListener("pointerleave", onPointerLeave);
+      canvas.removeEventListener("pointerdown", inSheet(routedHandlers.onPointerDown));
+      canvas.removeEventListener("pointermove", inSheet(routedHandlers.onPointerMove));
+      canvas.removeEventListener("pointerup", inSheet(routedHandlers.onPointerUp));
+      canvas.removeEventListener("pointercancel", inSheet(routedHandlers.onPointerCancel));
+      canvas.removeEventListener("pointerleave", inSheet(onPointerLeave));
       cancelLongPress();
       activeTouches.clear();
       rejectedTouchIds.clear();
@@ -7687,6 +7905,16 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   if (acqMeta?.ns != null && Number.isFinite(acqMeta.ns)) {
     acqItems.push(`NS = ${Math.round(acqMeta.ns)}`);
   }
+
+  useEffect(() => layoutSheetRef.current(), [sheet, hasLoadedSpectrum]);
+
+  /** Where a small form goes that was placed in the drawing; `above` of it must stay clear of the numbers below. */
+  const onStage = (x: number, y: number, above: number): { left: number; top: number } => {
+    const { left, top, k, paper } = placeRef.current;
+    if (!paper) return { left: x, top: y };
+    const room = (containerRef.current?.clientWidth ?? 800) - 220;
+    return { left: Math.max(8, Math.min(room, left + x * k)), top: Math.max(8, top + (y + above) * k - above) };
+  };
 
   return (
     <div
@@ -7857,13 +8085,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       {!assignMode && refPopover && (
         <form
           className="spectra-inline-popover"
-          style={{ left: refPopover.x, top: refPopover.y }}
+          style={onStage(refPopover.x, refPopover.y, 0)}
           onSubmit={(e) => {
             e.preventDefault();
             const target = Number(refDraft);
             if (Number.isFinite(target)) {
               const delta = target - refPopover.clickedPpm;
-              onManualReference(delta);
+              onManualReference(delta, target);
               onUpdateState({ manualRefActive: false });
             }
             setRefPopover(null);
@@ -7877,6 +8105,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             type="number"
             step="0.001"
             className="mono-input"
+            onFocus={(e) => e.currentTarget.select()}
             value={refDraft}
             aria-label="Target chemical shift in ppm"
             onChange={(e) => setRefDraft(e.target.value)}
@@ -7901,7 +8130,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         <form
           key={calPopover.at}
           className="spectra-inline-popover"
-          style={{ left: calPopover.x, top: calPopover.y }}
+          style={onStage(calPopover.x, calPopover.y, 112)}
           onSubmit={(e) => {
             e.preventDefault();
             const refH = Number(calDraft);
@@ -8048,6 +8277,28 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 >
                   ×
                 </button>
+              </div>
+
+              <div className="spectra-display-section">
+                <span className="spectra-display-label">Sheet</span>
+                <div className="spectra-seg-group" role="group" aria-label="Sheet size">
+                  {SPECTRA_SHEETS.map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`spectra-seg-btn ${sheet === id ? "is-active" : ""}`}
+                      aria-pressed={sheet === id}
+                      title={
+                        id === "window"
+                          ? "The spectrum fills the window"
+                          : "Paper of a fixed size: a smaller window only scales it. Saved and copied figures have this size."
+                      }
+                      onClick={() => setSpectraSheet(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="spectra-seg-group spectra-display-tabs" role="tablist" aria-label="Display settings tabs">

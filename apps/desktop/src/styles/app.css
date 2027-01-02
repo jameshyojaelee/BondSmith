@@ -11940,3 +11940,30 @@ html.osi-mobile-host .ai-drawer-foot {
   border-radius: 8px;
   font-size: 12px;
 }
+
+/* A paper sheet under the spectrum: fixed proportions, scaled to the window */
+.viewport-stage.has-paper {
+  background: var(--bg-segmented);
+}
+.viewport-canvas[data-paper] {
+  position: absolute;
+  box-shadow: 0 0 0 1px var(--border-strong), 0 2px 10px rgb(0 0 0 / 12%);
+}
+
+.recipe-step-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.recipe-step-toggle:has(input:disabled) {
+  cursor: not-allowed;
+}
+.recipe-step-toggle > input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.recipe-step-actions {
+  display: inline-flex;
+  gap: 4px;
+}

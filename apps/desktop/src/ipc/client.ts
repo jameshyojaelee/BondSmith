@@ -430,6 +430,7 @@ export interface SpectraLoadedDto {
   readonly arpls_log10_lambda: number;
   readonly solvent_ref_ppm: number | null;
   readonly solvent_ref_matched: boolean;
+  readonly solvent_ref_delta_ppm?: number | null;
   readonly offset_ppm: number;
   readonly sw_ppm: number;
   readonly ppm_left: number;
@@ -438,6 +439,7 @@ export interface SpectraLoadedDto {
   readonly elapsed_ms: number;
   readonly manual_shift_delta_ppm?: number;
   readonly lb_hz?: number;
+  readonly window_fn?: string;
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
   readonly topspin_shown?: boolean;
@@ -3294,6 +3296,17 @@ export async function appConsumePendingOpenPaths(): Promise<readonly string[]> {
   } catch {
     return [];
   }
+}
+
+/** A place where an impurity was found, and how far its lines may lie from there. */
+export interface ExcludedSignal {
+  readonly ppm: number;
+  readonly half_width_ppm: number;
+}
+
+/** Leaves these signals out of the integrated ones; what is not named any more comes back. */
+export async function excludeImpurities(signals: readonly ExcludedSignal[]): Promise<readonly MultipletDto[]> {
+  return studioInvoke<MultipletDto[]>("spectra_exclude_impurities", { signals: [...signals] });
 }
 
 export async function spectraAnalyzeMultiplets(

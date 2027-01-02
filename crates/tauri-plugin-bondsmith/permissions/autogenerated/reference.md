@@ -60,6 +60,7 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-spectra-auto-phase`
 - `allow-drag-phase-frame`
 - `allow-spectra-analyze-multiplets`
+- `allow-spectra-exclude-impurities`
 - `allow-spectra-get-multiplets`
 - `allow-spectra-add-integral-region`
 - `allow-spectra-delete-multiplet`
@@ -3257,6 +3258,32 @@ Enables the spectra_draft_experimental command without any pre-configured scope.
 <td>
 
 Denies the spectra_draft_experimental command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-exclude-impurities`
+
+</td>
+<td>
+
+Enables the spectra_exclude_impurities command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-exclude-impurities`
+
+</td>
+<td>
+
+Denies the spectra_exclude_impurities command without any pre-configured scope.
 
 </td>
 </tr>

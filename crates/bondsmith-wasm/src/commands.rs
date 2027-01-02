@@ -132,6 +132,7 @@ pub const JSON_COMMANDS: &[&str] = &[
     "nmr_delete_peaks_in_region",
     "nmr_split_multiplet",
     "spectra_analyze_multiplets",
+    "spectra_exclude_impurities",
     "spectra_get_multiplets",
     "spectra_add_integral_region",
     "spectra_delete_multiplet",
@@ -912,6 +913,7 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             Ok(Value::Null)
         }
         "spectra_auto_phase" => reply(e.run_auto_phase()?),
+        "spectra_exclude_impurities" => reply(e.exclude_impurity_signals(args.req("signals")?)?),
         "spectra_analyze_multiplets" => reply(e.analyze_multiplets(args.opt("expectedTotalH")?)?),
         "spectra_get_multiplets" => reply(e.get_multiplets()),
         "spectra_add_integral_region" => {

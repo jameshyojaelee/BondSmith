@@ -971,6 +971,15 @@ pub fn nmr1_frame(engine: &EngineCore, req: &SpectraFrameRequest) -> Vec<u8> {
         .unwrap_or_else(|| synthetic_preview(req).encode())
 }
 
+/// Leaves the signals of impurities out of the integrated ones of the active spectrum.
+#[tauri::command(async)]
+pub fn spectra_exclude_impurities(
+    signals: Vec<bondsmith_engine::impurity_exclusion::ExcludedSignal>,
+    state: BondSmith<'_>,
+) -> Result<Vec<MultipletDto>, String> {
+    state.with_engine(|e| e.exclude_impurity_signals(signals))
+}
+
 #[tauri::command(async)]
 pub fn spectra_analyze_multiplets(
     expected_total_h: Option<f64>,
