@@ -120,6 +120,8 @@
     "nmr_render_2d_frame_nmr2",
     "nmr_pick_2d_peaks",
     "nmr_clear_2d_peaks",
+    "nmr_2d_peak_at",
+    "nmr_set_2d_markers",
     "nmr_auto_assign_2d",
     "nmr_export_2d_figure",
     "nmr_compute_qnmr",

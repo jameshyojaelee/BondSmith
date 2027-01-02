@@ -116,6 +116,8 @@ permissions = [
   "allow-nmr-render-2d-frame-nmr2",
   "allow-nmr-pick-2d-peaks",
   "allow-nmr-clear-2d-peaks",
+  "allow-nmr-2d-peak-at",
+  "allow-nmr-set-2d-markers",
   "allow-nmr-auto-assign-2d",
   "allow-nmr-export-2d-figure",
   "allow-nmr-compute-qnmr",

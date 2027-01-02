@@ -994,6 +994,7 @@ fn d_wysiwyg_multi_inset_external_1d_on_2d_stamped_structures_and_doi_only_guard
         negative_color_rgba: 0xB91C_1CFF,
         levels: vec![ContourLevelPlot {
             is_positive: true,
+            rgba: None,
             segments: vec![
                 [7.50, 128.0, 7.58, 128.0],
                 [7.58, 128.0, 7.58, 128.8],
@@ -1241,6 +1242,7 @@ fn e_thirty_compound_full_si_pdf_compiles_under_ten_seconds() {
         negative_color_rgba: 0xB91C_1CFF,
         levels: vec![ContourLevelPlot {
             is_positive: true,
+            rgba: None,
             segments: vec![
                 [7.48, 127.0, 7.58, 127.0],
                 [7.58, 127.0, 7.58, 128.2],

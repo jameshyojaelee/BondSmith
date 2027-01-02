@@ -151,6 +151,7 @@ fn contour_levels(peaks: &[(f64, f64, bool)], rf2: f64, rf1: f64) -> Vec<Contour
             if !segments.is_empty() {
                 levels.push(ContourLevelPlot {
                     is_positive,
+                    rgba: None,
                     segments,
                 });
             }
@@ -561,6 +562,7 @@ fn contours_are_clipped_and_bad_numbers_never_reach_the_output() {
     let mut spec = hsqc_spec();
     spec.levels = vec![ContourLevelPlot {
         is_positive: true,
+        rgba: None,
         segments: vec![
             [f32::NAN, 1.0, 2.0, 3.0],
             [1.0, f32::INFINITY, 2.0, 3.0],

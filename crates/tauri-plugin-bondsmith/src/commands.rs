@@ -2049,6 +2049,29 @@ pub fn nmr_pick_2d_peaks(
     nmr_pick_2d_peaks_impl(&req, &v05)
 }
 
+/// Top of the peak nearest to a place of the open 2D spectrum.
+#[tauri::command]
+pub fn nmr_2d_peak_at(
+    f2_ppm: f64,
+    f1_ppm: f64,
+    f2_reach: f64,
+    f1_reach: f64,
+    state: BondSmith<'_>,
+) -> Result<(f64, f64, f64), String> {
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    bondsmith_engine::v05_engine::nmr_2d_peak_at_impl(f2_ppm, f1_ppm, f2_reach, f1_reach, &v05)
+}
+
+/// Peaks of the open 2D spectrum as they were left by hand; they are saved with the study.
+#[tauri::command]
+pub fn nmr_set_2d_markers(
+    dataset_id: String,
+    markers: Vec<bondsmith_engine::v05_dto::CrossPeak2DDto>,
+    state: BondSmith<'_>,
+) -> Result<(), String> {
+    state.with_engine(|e| e.set_2d_markers(&dataset_id, markers))
+}
+
 #[tauri::command]
 pub fn nmr_clear_2d_peaks(state: BondSmith<'_>) -> Result<Spectrum2DSummaryDto, String> {
     let v05 = state.with_engine(|e| Ok(e.v05_session()))?;

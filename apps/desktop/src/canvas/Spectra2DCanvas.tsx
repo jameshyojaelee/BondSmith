@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { contourPair, gradientColor, type ContourStyle } from "../contourStyle";
 import {
   NMR2_FLAG_HAS_NEGATIVE,
   NMR2_HEADER_BYTES,
@@ -62,6 +63,12 @@ export interface Spectra2DAxis {
   /** Defaults to `"ppm"`; pass `""` for a unitless axis. */
   readonly unit?: string;
   readonly readoutDecimals?: number;
+}
+
+/** How far, in ppm, a marker may go from the pointer to the top of a peak. */
+export interface CrossPeakReach {
+  readonly f2: number;
+  readonly f1: number;
 }
 
 export interface CrossPeak2DItem {
@@ -133,8 +140,7 @@ export interface Spectra2DCanvasProps {
   readonly compact?: boolean;
   /** Extra header text, for example `"500 MHz · CDCl3"`. */
   readonly subtitle?: string;
-  readonly positiveColor?: string;
-  readonly negativeColor?: string;
+  readonly contourStyle?: ContourStyle;
   /** Fires at most once per rendered frame; `settled` marks the end of a gesture. */
   readonly onViewChange?: (view: Spectra2DView, settled: boolean) => void;
   /**
@@ -146,7 +152,11 @@ export interface Spectra2DCanvasProps {
   /** `null` when an empty spot is clicked. */
   readonly onSelectCrossPeak?: (peakId: string | null) => void;
   /** Click on an empty spot in Pick mode. The Pick button is hidden without this callback. */
-  readonly onPickCrossPeak?: (f2Ppm: number, f1Ppm: number) => void;
+  readonly onPickCrossPeak?: (f2Ppm: number, f1Ppm: number, reach: CrossPeakReach | null) => void;
+  /** A marker was dragged to a new place. */
+  readonly onMoveCrossPeak?: (peakId: string, f2Ppm: number, f1Ppm: number, reach: CrossPeakReach | null) => void;
+  /** Delete was pressed with a marker selected. */
+  readonly onDeleteCrossPeak?: (peakId: string) => void;
   readonly onHoverCrossPeak?: (peakId: string | null) => void;
   readonly onCursorPpm?: (cursor: { readonly f2Ppm: number; readonly f1Ppm: number } | null) => void;
   readonly onTelemetry?: (telemetry: SchedulerTelemetry) => void;
@@ -380,25 +390,6 @@ function lowestLevel(frame: Contour2DFrame): number {
   return min;
 }
 
-/** Colorblind-safe Okabe-Ito 2D contour colors (+ teal/navy, - vermilion/orange). */
-export const OKABE_ITO_CONTOUR_PALETTE = {
-  light: { positive: "#0072B2", negative: "#D55E00" },
-  dark: { positive: "#009E73", negative: "#E69F00" },
-} as const;
-
-function contourColors(
-  theme: ResolvedTheme,
-  isPrint: boolean,
-  positive: string | undefined,
-  negative: string | undefined,
-): { readonly positive: string; readonly negative: string } {
-  const palette = theme === "dark" && !isPrint ? OKABE_ITO_CONTOUR_PALETTE.dark : OKABE_ITO_CONTOUR_PALETTE.light;
-  return {
-    positive: positive ?? palette.positive,
-    negative: negative ?? palette.negative,
-  };
-}
-
 function formatCompactMetric(value: number): string {
   const abs = Math.abs(value);
   if (abs === 0) return "0";
@@ -459,9 +450,9 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     requestedView,
     compact = false,
     subtitle,
-    positiveColor,
-    negativeColor,
+    contourStyle,
     onPickCrossPeak,
+    onDeleteCrossPeak,
   } = props;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -527,7 +518,8 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       readonly pointerId: number;
       readonly touch: boolean;
       readonly button: number;
-      readonly kind: "pan" | "box";
+      readonly kind: "pan" | "box" | "marker";
+      readonly markerId?: string;
       readonly region: Region;
       readonly startX: number;
       readonly startY: number;
@@ -590,7 +582,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
 
       const p = propsRef.current;
       const isPrint = p.printPreviewLock ?? false;
-      const colors = contourColors(p.theme, isPrint, p.positiveColor, p.negativeColor);
+      const colors = contourPair(p.contourStyle, p.theme === "dark" && !isPrint);
       const w = layout.w;
       const h = layout.h;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -612,9 +604,12 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       const sy = h / (view.f1High - view.f1Low);
 
       for (const level of levels) {
-        ctx.strokeStyle = level.isPositive ? colors.positive : colors.negative;
+        const color = level.isPositive ? colors.positive : colors.negative;
+        const t = logRange > 0 ? Math.log(Math.abs(level.levelValue) / lo) / logRange : 1;
+        const gradient = p.contourStyle?.gradient ?? false;
+        ctx.strokeStyle = gradient ? gradientColor(color, t, isPrint ? "light" : p.theme) : color;
         // Outer levels are lighter so the peak centre reads as the strongest ink.
-        ctx.globalAlpha = logRange > 0 ? 0.6 + 0.4 * (Math.log(Math.abs(level.levelValue) / lo) / logRange) : 1;
+        ctx.globalAlpha = gradient ? 1 : 0.6 + 0.4 * t;
         const seg = level.segments;
         let inPath = 0;
         ctx.beginPath();
@@ -852,6 +847,12 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       ctx.restore();
     };
 
+    /** Place of a marker on the canvas; the one being dragged follows the pointer. */
+    const markerXY = (peak: CrossPeak2DItem, view: Spectra2DView): { readonly x: number; readonly y: number } =>
+      drag?.kind === "marker" && drag.moved && drag.markerId === peak.id
+        ? { x: drag.x, y: drag.y }
+        : { x: xOf(peak.f2Ppm, view, layout), y: yOf(peak.f1Ppm, view, layout) };
+
     const drawPins = (
       ctx: CanvasRenderingContext2D,
       view: Spectra2DView,
@@ -865,8 +866,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       for (const peak of propsRef.current.crossPeaks ?? []) {
-        const x = xOf(peak.f2Ppm, view, layout);
-        const y = yOf(peak.f1Ppm, view, layout);
+        const { x, y } = markerXY(peak, view);
         if (!(x >= layout.left && x <= layout.right && y >= layout.top && y <= layout.bottom)) continue;
         ctx.beginPath();
         ctx.arc(x, y, 3.4, 0, Math.PI * 2);
@@ -905,7 +905,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       const ink = isPrint ? "#000000" : pal.ink;
       const axisInk = isPrint ? "#000000" : pal.axis;
       const labelInk = isPrint ? "#000000" : pal.axisLabel;
-      const colors = contourColors(p.theme, isPrint, p.positiveColor, p.negativeColor);
+      const colors = contourPair(p.contourStyle, p.theme === "dark" && !isPrint);
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.fillStyle = paper;
@@ -1087,8 +1087,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
           const isSelected = peak.id === p.selectedPeakId;
           if (isHovered) hovered = peak;
           if (!isHovered && !isSelected && !p.highlightedPeakIds?.has(peak.id)) continue;
-          const x = xOf(peak.f2Ppm, view, layout);
-          const y = yOf(peak.f1Ppm, view, layout);
+          const { x, y } = markerXY(peak, view);
           if (regionAt(x, y, layout) !== "plot") continue;
           ctx.beginPath();
           ctx.arc(x, y, isSelected ? 8 : 7, 0, Math.PI * 2);
@@ -1378,7 +1377,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
 
     const refreshCursorStyle = (): void => {
       canvas.style.cursor =
-        drag?.kind === "pan" && drag.moved
+        (drag?.kind === "pan" || drag?.kind === "marker") && drag.moved
           ? "grabbing"
           : hoveredPeakId !== null
             ? "pointer"
@@ -1477,12 +1476,17 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       if (!view || !region || drag || (e.button !== 0 && e.button !== 1)) return;
       canvas.setPointerCapture(e.pointerId);
       const box = e.button === 0 && (modeRef.current === "zoom" || (modeRef.current === "navigate" && e.shiftKey));
+      const marker =
+        e.button === 0 && !box && propsRef.current.onMoveCrossPeak
+          ? findPeakAt(x, y, isTouch ? PIN_HIT_TOUCH_PX : PIN_HIT_MOUSE_PX)
+          : null;
       cursor = { x, y };
       drag = {
         pointerId: e.pointerId,
         touch: isTouch || e.pointerType === "pen",
         button: e.button,
-        kind: box ? "box" : "pan",
+        kind: box ? "box" : marker ? "marker" : "pan",
+        markerId: marker?.id,
         region,
         startX: x,
         startY: y,
@@ -1535,6 +1539,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
           setHovered(null);
           refreshCursorStyle();
         }
+        if (drag.moved && drag.kind === "marker") layer0Dirty = true;
         if (drag.moved && drag.kind === "pan") {
           const o = drag.origin;
           const dF2 = drag.region === "f1" ? 0 : ((x - drag.startX) / layout.w) * (o.f2High - o.f2Low);
@@ -1587,10 +1592,22 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       if (d.touch) cursor = null;
       scheduler.markDirty();
       const view = viewRef.current;
+      if (d.kind === "marker") layer0Dirty = true;
       if (cancelled || !view) return;
+      // Shift puts the marker exactly where the pointer is.
+      const reach = (px: number): CrossPeakReach | null =>
+        e.shiftKey
+          ? null
+          : { f2: (px / layout.w) * (view.f2High - view.f2Low), f1: (px / layout.h) * (view.f1High - view.f1Low) };
 
       if (d.moved) {
         lastTap = null;
+        if (d.kind === "marker" && d.markerId) {
+          const x = Math.max(layout.left, Math.min(layout.right, d.x));
+          const y = Math.max(layout.top, Math.min(layout.bottom, d.y));
+          propsRef.current.onMoveCrossPeak?.(d.markerId, f2At(x, view, layout), f1At(y, view, layout), reach(8));
+          return;
+        }
         if (d.kind !== "box") return;
         const box = boxRect(d);
         // A box that never grew past the minimum in either direction is a slipped click.
@@ -1614,7 +1631,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       }
       if (modeRef.current === "pick") {
         if (d.region === "plot") {
-          propsRef.current.onPickCrossPeak?.(f2At(d.startX, view, layout), f1At(d.startY, view, layout));
+          propsRef.current.onPickCrossPeak?.(f2At(d.startX, view, layout), f1At(d.startY, view, layout), reach(14));
         }
         return;
       }
@@ -1866,7 +1883,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
 
   useEffect(() => {
     controllerRef.current?.invalidate("contours");
-  }, [theme, printPreviewLock, positiveColor, negativeColor]);
+  }, [theme, printPreviewLock, contourStyle]);
 
   useEffect(() => {
     controllerRef.current?.invalidate("layer0");
@@ -1899,6 +1916,21 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     controllerRef.current?.invalidate("layer1");
   }, [mode]);
 
+  // Delete removes the selected marker.
+  useEffect(() => {
+    if (!selectedPeakId || !onDeleteCrossPeak || !effectiveShowPeakMarkers) return;
+    const onKey = (e: KeyboardEvent): void => {
+      const at = e.target as HTMLElement | null;
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      if (at?.isContentEditable || (at && /^(INPUT|TEXTAREA|SELECT)$/.test(at.tagName))) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onDeleteCrossPeak(selectedPeakId);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [effectiveShowPeakMarkers, onDeleteCrossPeak, selectedPeakId]);
+
   const canPick = onPickCrossPeak !== undefined;
   useEffect(() => {
     if (!canPick) setMode((m) => (m === "pick" ? "navigate" : m));
@@ -1913,7 +1945,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     formatNucleus(f2Axis?.nucleus ?? defaultNucleus("f2", experiment)),
     experiment === "DOSY" ? null : formatNucleus(f1Axis?.nucleus ?? defaultNucleus("f1", experiment)),
   ].filter(Boolean);
-  const colors = contourColors(theme, printPreviewLock, positiveColor, negativeColor);
+  const colors = contourPair(contourStyle, theme === "dark" && !printPreviewLock);
   const legend = polarityLegend(experiment);
   const toggleMode = (next: PointerMode): void => setMode((m) => (m === next ? "navigate" : next));
 
@@ -1989,7 +2021,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
                 type="button"
                 className={`pill-action ${mode === "pick" ? "is-active" : ""}`}
                 aria-pressed={mode === "pick"}
-                title="Click a contour to add a cross-peak"
+                title="Click a peak to put a marker on its top; Shift + click puts it exactly there. Drag a marker to move it, Delete removes it."
                 onClick={() => toggleMode("pick")}
               >
                 Pick Peak

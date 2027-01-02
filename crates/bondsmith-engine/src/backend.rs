@@ -573,6 +573,9 @@ pub struct SelectCompoundSpectrumResultDto {
     pub spectra_1d: Option<SpectraLoadedDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectra_2d: Option<crate::v05_dto::Spectrum2DSummaryDto>,
+    /// The peaks of this 2D spectrum were changed by hand and are shown as they were left.
+    #[serde(default)]
+    pub markers_2d_edited: bool,
     pub message: String,
 }
 
@@ -5665,6 +5668,7 @@ impl EngineCore {
                 source_path: sess.public_source_path(),
                 spectra_1d: Some(dto),
                 spectra_2d: None,
+                markers_2d_edited: false,
                 message: format!("Selected 1D spectrum {}", sess.name),
             });
         }
@@ -5682,6 +5686,7 @@ impl EngineCore {
                 source_path: None,
                 spectra_1d: None,
                 spectra_2d: None,
+                markers_2d_edited: false,
                 message: format!("Selected persisted 1D spectrum {}", pers.meta.id),
             });
         }
@@ -5739,6 +5744,7 @@ impl EngineCore {
             if spectra_2d.is_some() {
                 self.set_loaded_2d(&id_owned);
             }
+            let markers_2d_edited = spectra_2d.is_some() && self.states_2d.get(&id_owned).is_some_and(|s| s.edited);
             return Ok(SelectCompoundSpectrumResultDto {
                 ok: true,
                 spectrum_id: id_owned,
@@ -5748,6 +5754,7 @@ impl EngineCore {
                 source_path: path_owned,
                 spectra_1d: None,
                 spectra_2d,
+                markers_2d_edited,
                 message: format!("Selected {dim} dataset {name_owned}"),
             });
         }
@@ -5790,6 +5797,7 @@ impl EngineCore {
                 source_path: public_path,
                 spectra_1d: Some(dto),
                 spectra_2d: None,
+                markers_2d_edited: false,
                 message: format!("Switched to 1D spectrum {chosen_name}"),
             });
         }
@@ -5827,6 +5835,7 @@ impl EngineCore {
                         source_path: public_path,
                         spectra_1d: Some(dto),
                         spectra_2d: None,
+                        markers_2d_edited: false,
                         message: format!("Switched to 1D spectrum {chosen_name}"),
                     });
                 }
@@ -5845,6 +5854,7 @@ impl EngineCore {
                         source_path: None,
                         spectra_1d: None,
                         spectra_2d: None,
+                        markers_2d_edited: false,
                         message: format!("Selected persisted 1D spectrum {chosen_name}"),
                     });
                 }
@@ -6039,12 +6049,40 @@ impl EngineCore {
                 crate::v05_engine::State2D {
                     recipe: s.recipe.clone(),
                     cross_peaks: s.cross_peaks.clone(),
+                    edited: self.states_2d.get(spectrum_id).is_some_and(|before| before.edited),
                 }
             })
         });
         if let Some(state) = state {
             self.states_2d.insert(spectrum_id.clone(), state);
         }
+    }
+
+    /// Peaks of the 2D spectrum now loaded as they were left by hand: placed, moved or removed. They
+    /// are saved with the study and not picked again on opening.
+    pub fn set_2d_markers(
+        &mut self,
+        dataset_id: &str,
+        mut markers: Vec<crate::v05_dto::CrossPeak2DDto>,
+    ) -> Result<(), String> {
+        markers.retain(|p| [p.f2_ppm, p.f1_ppm, p.intensity, p.volume, p.snr].iter().all(|v| v.is_finite()));
+        markers.truncate(10_000);
+        {
+            let mut inner = self.v05.inner.lock().map_err(|_| "v05 session lock poisoned".to_owned())?;
+            let session = inner
+                .active_2d
+                .as_mut()
+                .filter(|s| s.dataset_id == dataset_id)
+                .ok_or_else(|| "this 2D spectrum is no longer open".to_owned())?;
+            session.cross_peaks = markers;
+        }
+        self.keep_2d_state();
+        let spectrum_id = self.loaded_2d.as_ref().filter(|(id, _)| id == dataset_id).map(|(_, id)| id.clone());
+        if let Some(state) = spectrum_id.and_then(|id| self.states_2d.get_mut(&id)) {
+            state.edited = true;
+        }
+        self.mark_dirty();
+        Ok(())
     }
 
     /// Note that the 2D spectrum now loaded is the one with `spectrum_id` in this study.
@@ -21432,6 +21470,40 @@ mod tests {
             "embedded archive 2D must never leak temp dir path"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn markers_of_a_2d_spectrum_stay_as_they_were_left() {
+        use crate::v05_engine as v5;
+        let tmp = std::env::temp_dir().join(format!("bondsmith-2d-markers-{}", Uuid::now_v7().simple()));
+        let dir = tmp.join("A");
+        write_synthetic_bruker_2d_dir(&dir, "A");
+        let mut e = EngineCore::new();
+        let v05 = e.v05_session();
+        let sum = v5::nmr_load_2d_spectrum_with_options_impl(dir.to_str().unwrap(), false, &v05).unwrap();
+        v5::attach_2d_summary_to_engine(&mut e, &sum);
+        let active = e.active_extra_spectrum_id.clone().unwrap();
+        assert!(!e.select_compound_spectrum(&active).unwrap().markers_2d_edited);
+        let first = v05.inner.lock().unwrap().active_2d.as_ref().unwrap().cross_peaks[0].clone();
+
+        // A place beside the peak leads to its top; a place in the noise stays as it is.
+        let (f2, f1, top) = v5::nmr_2d_peak_at_impl(first.f2_ppm + 0.02, first.f1_ppm + 0.3, 0.2, 3.0, &v05).unwrap();
+        assert!((f2 - first.f2_ppm).abs() < 0.05 && (f1 - first.f1_ppm).abs() < 1.5, "{f2} {f1}");
+        assert!(top.abs() >= first.intensity.abs() * 0.99);
+
+        let dataset = v05.inner.lock().unwrap().active_2d.as_ref().unwrap().dataset_id.clone();
+        let mine = crate::v05_dto::CrossPeak2DDto { id: "cp_manual_1".to_owned(), f2_ppm: 3.3, f1_ppm: 44.0, ..first };
+        assert!(e.set_2d_markers("another", vec![mine.clone()]).is_err());
+        e.set_2d_markers(&dataset, vec![mine.clone()]).unwrap();
+        let path = tmp.join("study.chemz");
+        e.save_study(&path).unwrap();
+        let mut back = EngineCore::new();
+        back.open_document(&path).unwrap();
+        let id = back.list_compound_spectra(None).unwrap().into_iter().find(|s| s.dimension == "2d").unwrap().id;
+        let shown = back.select_compound_spectrum(&id).unwrap();
+        assert!(shown.markers_2d_edited);
+        assert_eq!(shown.spectra_2d.unwrap().cross_peaks, vec![mine]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -75,6 +75,7 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-spectra-pick-peaks-in-region`
 - `allow-study-export-compound-bytes`
 - `allow-study-files`
+- `allow-study-files-reorder`
 - `allow-study-file-new`
 - `allow-study-file-select`
 - `allow-study-file-close`
@@ -114,6 +115,8 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-nmr-render-2d-frame-nmr2`
 - `allow-nmr-pick-2d-peaks`
 - `allow-nmr-clear-2d-peaks`
+- `allow-nmr-2d-peak-at`
+- `allow-nmr-set-2d-markers`
 - `allow-nmr-auto-assign-2d`
 - `allow-nmr-export-2d-figure`
 - `allow-nmr-compute-qnmr`
@@ -2199,6 +2202,32 @@ Denies the ms_match_hrms_envelope command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-nmr-2d-peak-at`
+
+</td>
+<td>
+
+Enables the nmr_2d_peak_at command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-2d-peak-at`
+
+</td>
+<td>
+
+Denies the nmr_2d_peak_at command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-nmr-add-manual-peak`
 
 </td>
@@ -2764,6 +2793,32 @@ Enables the nmr_set_2d_linear_prediction command without any pre-configured scop
 <td>
 
 Denies the nmr_set_2d_linear_prediction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-set-2d-markers`
+
+</td>
+<td>
+
+Enables the nmr_set_2d_markers command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-set-2d-markers`
+
+</td>
+<td>
+
+Denies the nmr_set_2d_markers command without any pre-configured scope.
 
 </td>
 </tr>
@@ -3934,6 +3989,32 @@ Enables the study_files command without any pre-configured scope.
 <td>
 
 Denies the study_files command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-files-reorder`
+
+</td>
+<td>
+
+Enables the study_files_reorder command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-files-reorder`
+
+</td>
+<td>
+
+Denies the study_files_reorder command without any pre-configured scope.
 
 </td>
 </tr>

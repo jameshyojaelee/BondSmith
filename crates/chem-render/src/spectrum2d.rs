@@ -71,6 +71,8 @@ impl Spectrum2DExperiment {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContourLevelPlot {
     pub is_positive: bool,
+    /// Colour of this level alone, in place of the one for its sign.
+    pub rgba: Option<u32>,
     pub segments: Vec<[f32; 4]>,
 }
 
@@ -1000,7 +1002,7 @@ pub(crate) fn build_groups(spec: &Spectrum2DExportSpec) -> Result<Vec<DrawGroup>
         spec.levels
             .iter()
             .filter(|l| l.is_positive == positive)
-            .filter_map(|l| contour_path(&frame, l, color))
+            .filter_map(|l| contour_path(&frame, l, l.rgba.unwrap_or(color)))
             .map(DrawOp::Path)
             .collect()
     };

@@ -4,6 +4,7 @@ import { describeOpenStep } from "./openSteps";
 import { TOGGLE_DESCRIPTION } from "./canvas/spectraEvents";
 import { PAPER_RANGES_CHANGED, publicationRange, withTyped, type PpmRange, type TypedRange } from "./canvas/publicationRange";
 import { CopyLookBar } from "./components/CopyLookSettings";
+import { contourPair, readContourStyle, saveContourStyle, type ContourStyle } from "./contourStyle";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -31,6 +32,7 @@ import type {
 import { MAX_Y_SCALE } from "./canvas/heightScale";
 import type {
   CrossPeak2DItem,
+  CrossPeakReach,
   Nmr2DExperiment,
   Projection1DTrack,
   Spectra2DView,
@@ -332,6 +334,8 @@ import {
   multipletDisplayLabel,
   newCompound,
   nmrClear2DPeaks,
+  nmr2DPeakAt,
+  nmrSet2DMarkers,
   nmrGenerateDftDeck,
   nmrParseDftBoltzmann,
   nmrSaveDftDeckFile,
@@ -1975,6 +1979,11 @@ export const App: React.FC = () => {
   const leaveBusyRef = useRef<boolean>(false);
   const leaveDialogRef = useRef<HTMLDivElement | null>(null);
   const [baselineKnotsHidden, setBaselineKnotsHidden] = useState(false);
+  const [contourStyle, setContourStyle] = useState<ContourStyle>(readContourStyle);
+  const handleChangeContourStyle = useCallback((style: ContourStyle) => {
+    setContourStyle(style);
+    saveContourStyle(style);
+  }, []);
   const [openOptions, setOpenOptions] = useState<SpectrumOpenOptions>(readOpenOptions);
   useEffect(() => {
     // A step that is still being typed waits until it is right.
@@ -5632,6 +5641,7 @@ export const App: React.FC = () => {
   const handleClearAll2DPeaks = useCallback(async () => {
     try {
       const updated = await nmrClear2DPeaks();
+      if (spectrum2DRef.current) await nmrSet2DMarkers(spectrum2DRef.current.id, []);
       setCrossPeaks2D([]);
       setSelectedCrossPeak2DId(null);
       setHoveredCrossPeak2DId(null);
@@ -5868,21 +5878,90 @@ export const App: React.FC = () => {
     [buildArcsForCrossPeak, crossPeaks2D],
   );
 
-  const handlePickManualCrossPeak2D = useCallback((f2Ppm: number, f1Ppm: number) => {
-    const id = `cp_manual_${Date.now()}`;
-    const newPeak: CrossPeak2DItem = {
-      id,
-      f2Ppm: Number(f2Ppm.toFixed(3)),
-      f1Ppm: Number(f1Ppm.toFixed(2)),
-      label: `P${crossPeaks2D.length + 1}`,
-      isPositive: true,
-      assigned: false,
-    };
-    setCrossPeaks2D((prev) => [...prev, newPeak]);
-    setShow2DMarkers(true);
-    setSelectedCrossPeak2DId(id);
-    setStatusMessage(`Picked 2D cross-peak at (${f2Ppm.toFixed(2)}, ${f1Ppm.toFixed(1)} ppm)`);
-  }, [crossPeaks2D.length]);
+  const crossPeaks2DRef = useRef(crossPeaks2D);
+  crossPeaks2DRef.current = crossPeaks2D;
+  /** Peaks changed by hand: on the screen, and in the study file. */
+  const changeCrossPeaks2D = useCallback(
+    (change: (peaks: readonly CrossPeak2DItem[]) => readonly CrossPeak2DItem[]) => {
+      const next = change(crossPeaks2DRef.current);
+      crossPeaks2DRef.current = next;
+      setCrossPeaks2D(next);
+      const open = spectrum2DRef.current;
+      if (!open) return;
+      nmrSet2DMarkers(open.id, next).then(
+        () => setDirty(true),
+        (err: unknown) => toast("error", `The 2D peaks were not kept: ${errorText(err)}`),
+      );
+    },
+    [setCrossPeaks2D, toast],
+  );
+
+  /** Top of the peak near a place of the 2D spectrum, or the place itself. */
+  const peakTopAt = useCallback(async (f2: number, f1: number, reach: CrossPeakReach | null) => {
+    if (reach) {
+      try {
+        const [topF2, topF1, intensity] = await nmr2DPeakAt(f2, f1, reach.f2, reach.f1);
+        return { f2Ppm: topF2, f1Ppm: topF1, intensity };
+      } catch {
+        // Without the spectrum the marker stays where it was put.
+      }
+    }
+    return { f2Ppm: f2, f1Ppm: f1, intensity: undefined };
+  }, []);
+  const handlePickManualCrossPeak2D = useCallback(
+    async (f2Ppm: number, f1Ppm: number, reach: CrossPeakReach | null) => {
+      const top = await peakTopAt(f2Ppm, f1Ppm, reach);
+      setShow2DMarkers(true);
+      const there = reach
+        ? crossPeaks2DRef.current.find(
+            (p) => Math.abs(p.f2Ppm - top.f2Ppm) < reach.f2 / 4 && Math.abs(p.f1Ppm - top.f1Ppm) < reach.f1 / 4,
+          )
+        : undefined;
+      if (there) {
+        setSelectedCrossPeak2DId(there.id);
+        setStatusMessage("This peak has a marker already");
+        return;
+      }
+      const id = `cp_manual_${Date.now()}`;
+      changeCrossPeaks2D((prev) => [
+        ...prev,
+        {
+          id,
+          f2Ppm: Number(top.f2Ppm.toFixed(4)),
+          f1Ppm: Number(top.f1Ppm.toFixed(3)),
+          intensity: top.intensity,
+          isPositive: (top.intensity ?? 1) >= 0,
+          assigned: false,
+        },
+      ]);
+      setSelectedCrossPeak2DId(id);
+      setStatusMessage(`Marker at ${top.f2Ppm.toFixed(2)}, ${top.f1Ppm.toFixed(1)} ppm · drag to move, Delete to remove`);
+    },
+    [changeCrossPeaks2D, peakTopAt],
+  );
+
+  const handleMoveCrossPeak2D = useCallback(
+    async (id: string, f2Ppm: number, f1Ppm: number, reach: CrossPeakReach | null) => {
+      setSelectedCrossPeak2DId(id);
+      // It stays where it was dropped while the top of the peak is looked for.
+      const put = (to: { f2Ppm: number; f1Ppm: number; intensity?: number }): void =>
+        changeCrossPeaks2D((prev) =>
+          prev.map((p) =>
+            p.id === id
+              ? {
+                  ...p,
+                  f2Ppm: Number(to.f2Ppm.toFixed(4)),
+                  f1Ppm: Number(to.f1Ppm.toFixed(3)),
+                  ...(to.intensity === undefined ? {} : { intensity: to.intensity, isPositive: to.intensity >= 0 }),
+                }
+              : p,
+          ),
+        );
+      put({ f2Ppm, f1Ppm });
+      if (reach) put(await peakTopAt(f2Ppm, f1Ppm, reach));
+    },
+    [changeCrossPeaks2D, peakTopAt],
+  );
 
   const handleFocusCrossPeak2D = useCallback(
     (peak: CrossPeak2DItem) => {
@@ -5907,9 +5986,9 @@ export const App: React.FC = () => {
   );
 
   const handleDeleteCrossPeak2D = useCallback((id: string) => {
-    setCrossPeaks2D((prev) => prev.filter((p) => p.id !== id));
+    changeCrossPeaks2D((prev) => prev.filter((p) => p.id !== id));
     setSelectedCrossPeak2DId((cur) => (cur === id ? null : cur));
-  }, []);
+  }, [changeCrossPeaks2D]);
 
   const handleJointAutoAssign2D = useCallback(async () => {
     const spec = spectrum2DRef.current;
@@ -6039,6 +6118,9 @@ export const App: React.FC = () => {
           transparent_bg: true,
           include_projections: true,
           include_cross_peak_labels: true,
+          positive_color: contourPair(contourStyle, false).positive,
+          negative_color: contourPair(contourStyle, false).negative,
+          gradient: contourStyle.gradient,
         });
         if (res.ok) {
           let delivered = true;
@@ -7010,8 +7092,10 @@ export const App: React.FC = () => {
             toast("info", notice);
             return;
           }
-          const shouldAutoPick = autoPick2DOnOpenRef.current;
-          const initialPeaks = shouldAutoPick ? adaptCrossPeaks2D(loaded.cross_peaks) : [];
+          // Peaks that were changed by hand are shown as they were left.
+          const kept = res.markers_2d_edited === true;
+          const shouldAutoPick = autoPick2DOnOpenRef.current && !kept;
+          const initialPeaks = shouldAutoPick || kept ? adaptCrossPeaks2D(loaded.cross_peaks) : [];
           setSpectrum2D(loaded);
           setCrossPeaks2D(initialPeaks);
           setIs2DView(true);
@@ -11733,6 +11817,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               <Suspense fallback={<p className="panel-hint" style={{ padding: 16 }}>Loading…</p>}>
               {is2DView ? (
                 <Spectra2DCanvas
+                  contourStyle={contourStyle}
                   datasetId={spectrum2D?.id ?? "spec2d_preview"}
                   experiment={spectrum2D?.experiment ?? "HSQC"}
                   frame={nmr2Frame}
@@ -11777,7 +11862,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onViewChange={handle2DViewChange}
                   onThresholdChange={handle2DThresholdChange}
                   onSelectCrossPeak={handleSelectCrossPeak2D}
-                  onPickCrossPeak={handlePickManualCrossPeak2D}
+                  onPickCrossPeak={(f2, f1, reach) => void handlePickManualCrossPeak2D(f2, f1, reach)}
+                  onMoveCrossPeak={(id, f2, f1, reach) => void handleMoveCrossPeak2D(id, f2, f1, reach)}
+                  onDeleteCrossPeak={handleDeleteCrossPeak2D}
                   onHoverCrossPeak={setHoveredCrossPeak2DId}
                 />
               ) : (
@@ -12037,6 +12124,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                     </div>
                     <Suspense fallback={null}>
                     <Spectra2DCanvas
+                      contourStyle={contourStyle}
                       datasetId={spectrum2D?.id ?? "spec2d_preview"}
                       experiment={spectrum2D?.experiment ?? "HSQC"}
                       frame={nmr2Frame}
@@ -12074,7 +12162,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                       onViewChange={handle2DViewChange}
                       onThresholdChange={handle2DThresholdChange}
                       onSelectCrossPeak={handleSelectCrossPeak2D}
-                      onPickCrossPeak={handlePickManualCrossPeak2D}
+                      onPickCrossPeak={(f2, f1, reach) => void handlePickManualCrossPeak2D(f2, f1, reach)}
+                      onMoveCrossPeak={(id, f2, f1, reach) => void handleMoveCrossPeak2D(id, f2, f1, reach)}
+                      onDeleteCrossPeak={handleDeleteCrossPeak2D}
                       onHoverCrossPeak={setHoveredCrossPeak2DId}
                     />
                     </Suspense>
@@ -12530,6 +12620,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onChangeContourLevels={handleChangeContourLevels}
               contourPolarity={contourPolarity}
               onChangeContourPolarity={handleChangeContourPolarity}
+              contourStyle={contourStyle}
+              onChangeContourStyle={handleChangeContourStyle}
+              contourDark={theme === "dark" && !printPreviewLock}
               onPick2DCrossPeaks={() => void handlePick2DPeaks()}
               onClearAll2DPeaks={() => void handleClearAll2DPeaks()}
               show2DMarkers={show2DMarkers}

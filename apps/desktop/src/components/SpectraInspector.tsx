@@ -24,6 +24,7 @@ import { OpenSteps } from "./OpenSteps";
 import { integralText, useIntegralDecimals } from "../integralDecimals";
 import type { PpmRange, TypedRange } from "../canvas/publicationRange";
 import { CopyLookSettings } from "./CopyLookSettings";
+import { CONTOUR_PAIRS, contourPair, type ContourStyle } from "../contourStyle";
 import { useEphemeralIpcTiming } from "../state/ephemeral";
 import { pruneSelectedMultipletIds } from "../state/workspaceHelpers";
 import {
@@ -324,6 +325,9 @@ export interface SpectraInspectorProps {
   readonly onChangeContourLevels?: (levels: number) => void;
   readonly contourPolarity?: ContourPolarityMode;
   readonly onChangeContourPolarity?: (polarity: ContourPolarityMode) => void;
+  readonly contourStyle?: ContourStyle;
+  readonly onChangeContourStyle?: (style: ContourStyle) => void;
+  readonly contourDark?: boolean;
   readonly onPick2DCrossPeaks?: () => void;
   readonly onClearAll2DPeaks?: () => void;
   readonly show2DMarkers?: boolean;
@@ -839,6 +843,58 @@ export interface ViewFigureLabels {
 
 const FIGURE_LABELS_KEY = "bondsmith.spectra.figureLabels.v1";
 
+const ContourColors: React.FC<{
+  readonly style: ContourStyle;
+  readonly dark: boolean;
+  readonly onChange: (style: ContourStyle) => void;
+}> = ({ style, dark, onChange }) => {
+  const now = contourPair(style, dark);
+  return (
+    <div className="contour-colors">
+      <span className="bs-spec-label">Colors</span>
+      <div>
+        <select
+          className="solvent-select"
+          aria-label="2D contour colors"
+          value={style.pair}
+          onChange={(e) => onChange({ ...style, ...now, pair: e.target.value })}
+        >
+          {CONTOUR_PAIRS.map(([name]) => (
+            <option key={name}>{name}</option>
+          ))}
+          <option value="own">Own colors</option>
+        </select>
+        {(["positive", "negative"] as const).map((side) => (
+          <label key={side} title={side === "positive" ? "Peaks up" : "Peaks down"}>
+            {side === "positive" ? "Up" : "Down"}
+            <input
+              type="color"
+              aria-label={side === "positive" ? "Color of peaks up" : "Color of peaks down"}
+              value={now[side]}
+              onChange={(e) => onChange({ ...style, ...now, [side]: e.target.value, pair: "own" })}
+            />
+          </label>
+        ))}
+      </div>
+      <div className="segmented-choice" role="radiogroup" aria-label="2D contour shading">
+        {([[false, "Plain"], [true, "Gradient"]] as const).map(([gradient, label]) => (
+          <button
+            key={label}
+            type="button"
+            role="radio"
+            aria-checked={style.gradient === gradient}
+            className={`choice-btn ${style.gradient === gradient ? "is-active" : ""}`}
+            title={gradient ? "Weak levels pale, strong levels deep" : undefined}
+            onClick={() => onChange({ ...style, gradient })}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 const FIGURE_LABEL_CHOICES: readonly (readonly [keyof ViewFigureLabels, string])[] = [
   ["peakLabels", "Peak labels"],
   ["integrals", "Integrals"],
@@ -972,6 +1028,9 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onChangeContourLevels,
   contourPolarity,
   onChangeContourPolarity,
+  contourStyle,
+  onChangeContourStyle,
+  contourDark = false,
   onPick2DCrossPeaks,
   onClearAll2DPeaks,
   show2DMarkers = true,
@@ -1793,6 +1852,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 </div>
               </div>
             </div>
+
+            {contourStyle && onChangeContourStyle && (
+              <ContourColors style={contourStyle} dark={contourDark} onChange={onChangeContourStyle} />
+            )}
 
             <div className="inspector-row-actions">
               <button

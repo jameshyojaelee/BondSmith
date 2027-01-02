@@ -156,6 +156,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::nmr_render_2d_frame_nmr2,
             commands::nmr_pick_2d_peaks,
             commands::nmr_clear_2d_peaks,
+            commands::nmr_2d_peak_at,
+            commands::nmr_set_2d_markers,
             commands::nmr_auto_assign_2d,
             commands::nmr_export_2d_figure,
             commands::nmr_compute_qnmr,

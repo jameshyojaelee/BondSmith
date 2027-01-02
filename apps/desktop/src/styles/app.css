@@ -11623,15 +11623,41 @@ html.osi-mobile-host .ai-drawer-foot {
   color: var(--danger, #c0392b);
 }
 
-.open-steps-add {
+.open-steps-add,
+.contour-colors > div:first-of-type {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.open-steps-add select {
+.open-steps-add select,
+.contour-colors select {
   flex: 1;
   min-width: 0;
+}
+
+.contour-colors {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 8px 0;
+}
+
+.contour-colors label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.contour-colors input[type="color"] {
+  width: 26px;
+  height: 22px;
+  padding: 1px;
+  border: 1px solid rgba(127, 127, 127, 0.45);
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
 }
 
 .study-file {
