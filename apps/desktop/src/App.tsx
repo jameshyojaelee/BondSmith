@@ -5973,12 +5973,13 @@ export const App: React.FC = () => {
         }
         setDirty(true);
         void refreshMultipletsAndLinks();
+        invalidateAutoAssign();
         toast("ok", `Added manual peak at δ ${ppm.toFixed(3)} ppm`);
       } catch (err) {
         toast("error", `Add manual peak failed: ${errorText(err)}`);
       }
     },
-    [refreshMultipletsAndLinks, toast],
+    [invalidateAutoAssign, refreshMultipletsAndLinks, toast],
   );
 
   const handlePickPeaksInRegion = useCallback(
