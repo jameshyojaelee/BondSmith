@@ -12108,3 +12108,42 @@ html.osi-mobile-host .ai-drawer-foot {
   display: inline-flex;
   gap: 4px;
 }
+
+.spectra-signal-mark {
+  position: absolute;
+  z-index: 29;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: rgba(var(--accent-rgb), 0.16);
+  pointer-events: none;
+}
+
+.spectra-signal-actions {
+  position: absolute;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px;
+  border: 1px solid rgba(127, 127, 127, 0.35);
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.16);
+}
+
+.spectra-signal-actions button {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.spectra-signal-actions button:hover {
+  background: rgba(var(--accent-rgb), 0.26);
+}

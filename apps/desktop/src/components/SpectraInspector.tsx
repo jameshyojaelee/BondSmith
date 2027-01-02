@@ -21,6 +21,7 @@ import {
 } from "../ipc/client";
 import { stepsFromBoxes } from "../openSteps";
 import { OpenSteps } from "./OpenSteps";
+import { integralText, useIntegralDecimals } from "../integralDecimals";
 import { useEphemeralIpcTiming } from "../state/ephemeral";
 import { pruneSelectedMultipletIds } from "../state/workspaceHelpers";
 import {
@@ -1191,6 +1192,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
     onUpdateProcessingParams?.(patch);
   };
 
+  const integralDecimals = useIntegralDecimals();
   const processingSectionRef = useRef<HTMLElement | null>(null);
   const stepsOn: Readonly<Record<RecipeStep, boolean>> = {
     apodization: effectiveWindow !== "NONE",
@@ -3026,10 +3028,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                             title="Click to set this integral as the reference"
                             onClick={() => {
                               setCalId(m.id);
-                              setCalVal(normH != null ? Math.abs(normH).toFixed(1) : "1.0");
+                              setCalVal(normH != null ? Math.abs(normH).toFixed(integralDecimals) : "1.0");
                             }}
                           >
-                            {normH != null ? normH.toFixed(1).replace(/^-(0\.0)$/, "$1") : "-"}
+                            {normH != null ? integralText(normH, integralDecimals) : "-"}
                           </button>
                         ))}
                       <button

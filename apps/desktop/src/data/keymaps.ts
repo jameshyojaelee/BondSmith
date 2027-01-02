@@ -269,6 +269,7 @@ const SPECTRA_BINDINGS: Record<string, KeyBinding> = {
   r: { scope: "Spectra", chord: "r", action: "spectra.manual_ref", description: "Manual Shift Reference (click peak)" },
   m: { scope: "Spectra", chord: "m", action: "spectra.analyze_multiplets", description: "Auto-Pick Peaks & Multiplets" },
   i: { scope: "Spectra", chord: "i", action: "spectra.integrate_mode", description: "Integrate Region Drag Mode" },
+  d: { scope: "Spectra", chord: "d", action: "spectra.description", description: "Show Multiplicity, J and H over the Signals", keywords: "description multiplicity coupling label" },
   k: { scope: "Spectra", chord: "k", action: "spectra.manual_peak", description: "Manual Peak Picking (sticky)", keywords: "manual peak pick click add delete" },
   "Shift+M": { scope: "Spectra", chord: "Shift+M", action: "spectra.toggle_2d_markers", description: "Toggle 2D Cross-Peak Markers", keywords: "2d cross peak markers hide show" },
   "Shift+E": { scope: "Spectra", chord: "Shift+E", action: "spectra.preview_experimental", description: "Preview & Copy Experimental Text", keywords: "experimental text copy journal multiplet report" },

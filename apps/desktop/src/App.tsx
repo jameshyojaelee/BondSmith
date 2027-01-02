@@ -1,6 +1,7 @@
 import { StudyFiles } from "./components/StudyFiles";
 import { movedBefore, useSidebarDropHandlers, type DragItem, type DropPlace } from "./sidebarDrag";
 import { describeOpenStep } from "./openSteps";
+import { TOGGLE_DESCRIPTION } from "./canvas/spectraEvents";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -9981,6 +9982,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         case "spectra.scale_down":
           setSpectra((p) => ({ ...p, yScale: Math.max(0.15, p.yScale / 1.25) }));
           return;
+        case "spectra.description":
+          if (activeMode === "spectra") window.dispatchEvent(new Event(TOGGLE_DESCRIPTION));
+          return;
         case "spectra.box_zoom":
           setManualPeakMode(false);
           setPivotPickMode(false);
@@ -11746,6 +11750,18 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   }
                   onDeleteManualPeak={(id) => void handleDeleteManualPeak(id)}
                   onDeleteAutoPeak={(id, linePpm) => void handleDeleteMultiplets([id], linePpm)}
+                  onCalculateJ={(id) => {
+                    // All its peaks: those found and those placed by hand, each of them once.
+                    const m = multipletsRef.current.find((x) => x.id === id);
+                    if (!m) return;
+                    const same = 1 / Math.max(1, spectraRef.current.spectrometerMhz);
+                    const ppms = [...(m.lines_ppm ?? [])];
+                    for (const { ppm } of manualPeaksRef.current)
+                      if (ppm >= m.ppm_low && ppm <= m.ppm_high && !ppms.some((p) => Math.abs(p - ppm) < same)) ppms.push(ppm);
+                    void handleClassifyMultipletFromPeaks(id, ppms.sort((a, b) => b - a));
+                  }}
+                  onSetMultiplet={(id) => void handleEditMultiplet(id, { multiplicity: "m", j_hz: [] })}
+                  onPickFor={handlePickFor}
                   pickingFor={pickingFor}
                   suggestedPeaks={suggestedPeaks}
                   onToggleSignalPeak={(ppm, reach) => void handleToggleSignalPeak(ppm, reach)}
