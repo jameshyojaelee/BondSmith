@@ -1,4 +1,10 @@
 import { StudyFiles } from "./components/StudyFiles";
+import { movedBefore, useSidebarDropHandlers, type DragItem, type DropPlace } from "./sidebarDrag";
+import { describeOpenStep } from "./openSteps";
+import { TOGGLE_DESCRIPTION } from "./canvas/spectraEvents";
+import { PAPER_RANGES_CHANGED, publicationRange, withTyped, type PpmRange, type TypedRange } from "./canvas/publicationRange";
+import { CopyLookBar } from "./components/CopyLookSettings";
+import { contourPair, readContourStyle, saveContourStyle, type ContourStyle } from "./contourStyle";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -26,6 +32,7 @@ import type {
 import { MAX_Y_SCALE } from "./canvas/heightScale";
 import type {
   CrossPeak2DItem,
+  CrossPeakReach,
   Nmr2DExperiment,
   Projection1DTrack,
   Spectra2DView,
@@ -327,6 +334,8 @@ import {
   multipletDisplayLabel,
   newCompound,
   nmrClear2DPeaks,
+  nmr2DPeakAt,
+  nmrSet2DMarkers,
   nmrGenerateDftDeck,
   nmrParseDftBoltzmann,
   nmrSaveDftDeckFile,
@@ -363,6 +372,7 @@ import {
   type SpectrumOpenOptions,
   moveSpectrumBetweenFiles,
   getStudyFiles,
+  reorderStudyFiles,
   newStudyFile,
   selectStudyFile,
   closeStudyFile,
@@ -390,6 +400,8 @@ import {
   spectraDeleteMultiplet,
   spectraDraftExperimental,
   saveViewFigure,
+  copyPngToClipboard,
+  fetchSpectraFrameBinary,
   spectraExportFigure,
   spectraGetMultiplets,
   spectraGetStudy1DTraces,
@@ -559,12 +571,13 @@ const DEFAULT_OPEN_OPTIONS: SpectrumOpenOptions = {
   solventReference: true,
   lineBroadening: true,
   zeroFill: 0,
+  sequence: null,
 };
 function readOpenOptions(): SpectrumOpenOptions {
   try {
     const saved: unknown = JSON.parse(window.localStorage.getItem(OPEN_OPTIONS_KEY) ?? "{}");
     const pick = saved && typeof saved === "object" ? (saved as Partial<SpectrumOpenOptions>) : {};
-    const flag = (key: Exclude<keyof SpectrumOpenOptions, "zeroFill">): boolean =>
+    const flag = (key: Exclude<keyof SpectrumOpenOptions, "zeroFill" | "sequence">): boolean =>
       typeof pick[key] === "boolean" ? pick[key] : DEFAULT_OPEN_OPTIONS[key];
     return {
       useTopspin: flag("useTopspin"),
@@ -573,6 +586,7 @@ function readOpenOptions(): SpectrumOpenOptions {
       solventReference: flag("solventReference"),
       lineBroadening: flag("lineBroadening"),
       zeroFill: [1, 2, 4].includes(Number(pick.zeroFill)) ? Number(pick.zeroFill) : 0,
+      sequence: Array.isArray(pick.sequence) ? pick.sequence.filter((s): s is string => typeof s === "string") : null,
     };
   } catch {
     return DEFAULT_OPEN_OPTIONS;
@@ -1965,9 +1979,16 @@ export const App: React.FC = () => {
   const leaveBusyRef = useRef<boolean>(false);
   const leaveDialogRef = useRef<HTMLDivElement | null>(null);
   const [baselineKnotsHidden, setBaselineKnotsHidden] = useState(false);
+  const [contourStyle, setContourStyle] = useState<ContourStyle>(readContourStyle);
+  const handleChangeContourStyle = useCallback((style: ContourStyle) => {
+    setContourStyle(style);
+    saveContourStyle(style);
+  }, []);
   const [openOptions, setOpenOptions] = useState<SpectrumOpenOptions>(readOpenOptions);
   useEffect(() => {
-    void setSpectrumOpenOptions(openOptions).catch(() => undefined);
+    // A step that is still being typed waits until it is right.
+    const sequence = openOptions.sequence?.filter((s) => describeOpenStep(s).ok) ?? null;
+    void setSpectrumOpenOptions({ ...openOptions, sequence }).catch(() => undefined);
     try {
       window.localStorage.setItem(OPEN_OPTIONS_KEY, JSON.stringify(openOptions));
     } catch {
@@ -4789,39 +4810,107 @@ export const App: React.FC = () => {
   );
 
   const renderFigureRef = useRef<RenderViewFigure | null>(null);
-  const handleExportViewFigure = useCallback(
-    async (format: ViewFigureFormat, labels: ViewFigureLabels) => {
+  /** Bounds of the range for a paper that were typed, by spectrum. */
+  const [typedRanges, setTypedRanges] = useState<Readonly<Record<string, TypedRange>>>({});
+  const rangeKey = `${activeStudyFileIdRef.current ?? ""}|${study?.active_id ?? ""}|${activeSpectrumId ?? ""}|${spectra.rawSha256 ?? ""}`;
+  const typedRange = typedRanges[rangeKey];
+  const [usualRange, setUsualRange] = useState<PpmRange | null>(null);
+  const findUsualRange = useCallback(async (): Promise<PpmRange> => {
+    const s = spectraRef.current;
+    const full = { left: s.fullPpmLeft, right: s.fullPpmRight };
+    const env = await fetchSpectraFrameBinary({
+      num_bins: 2800,
+      ppm_left: full.left,
+      ppm_right: full.right,
+      ph0_deg: s.ph0Deg,
+      ph1_deg: s.ph1Deg,
+      pivot_ppm: s.pivotPpm,
+      arpls_enabled: s.arplsEnabled,
+      arpls_log10_lambda: s.arplsLog10Lambda,
+      solvent_ref_ppm: s.solventRefPpm,
+      dragging_phase: false,
+    })
+      .then((r) => r.envelope)
+      .catch(() => null);
+    return publicationRange(env, s.nucleus, multipletsRef.current.map((m) => m.ppm_center), full);
+  }, []);
+  const publicationRangeNow = useCallback(async (): Promise<PpmRange> => {
+    const s = spectraRef.current;
+    return withTyped(await findUsualRange(), typedRange, { left: s.fullPpmLeft, right: s.fullPpmRight });
+  }, [findUsualRange, typedRange]);
+  const [rangeSettings, setRangeSettings] = useState(0);
+  useEffect(() => {
+    const again = (): void => setRangeSettings((n) => n + 1);
+    window.addEventListener(PAPER_RANGES_CHANGED, again);
+    return () => window.removeEventListener(PAPER_RANGES_CHANGED, again);
+  }, []);
+  const hasShown1D = !is2DView && Boolean(spectra.loadedFolder || spectra.rawSha256);
+  useEffect(() => {
+    setUsualRange(null);
+    if (!hasShown1D) return;
+    let gone = false;
+    const timer = window.setTimeout(() => {
+      void findUsualRange().then((r) => !gone && setUsualRange(r));
+    }, 500);
+    return () => {
+      gone = true;
+      window.clearTimeout(timer);
+    };
+  }, [findUsualRange, hasShown1D, multiplets, rangeKey, rangeSettings, spectra.fullPpmLeft, spectra.fullPpmRight, spectra.nucleus]);
+
+  /** The figure on screen, or of `range`, and a name for it. */
+  const makeViewFigure = useCallback(
+    async (format: ViewFigureFormat, labels: ViewFigureLabels, range?: PpmRange) => {
       const render = renderFigureRef.current;
-      if (!render) {
-        toast("error", "Open the 1D spectrum first: the figure copies what is on screen.");
-        return;
-      }
+      if (!render) throw new Error("Open the 1D spectrum first: the figure copies what is on screen.");
       const s = spectraRef.current;
       const spectrum = (s.loadedFolder ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? "";
       const badge = spectraByCompound[study?.active_id ?? ""]?.find((b) => b.id === activeSpectrumId);
       const name = badge?.folderName?.trim() || spectrum;
       const mhz = s.spectrometerMhz > 0 ? `${s.spectrometerMhz.toFixed(0)} MHz` : "";
       const conditions = [mhz, s.solventName].filter(Boolean).join(", ");
+      const bytes = await render(format, {
+        title: labels.title ? [propertiesRef.current.label, name].filter(Boolean).join(" — ") : "",
+        info: labels.info ? `${s.nucleus} NMR${conditions ? ` (${conditions})` : ""}` : "",
+        peakLabels: labels.peakLabels,
+        integrals: labels.integrals,
+        axisLabel: labels.axisLabel,
+        insets: labels.insets,
+        reference: labels.reference,
+        onePeakColor: labels.onePeakColor,
+        transparent: labels.transparent,
+        range,
+      });
+      return { bytes, safe: name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum" };
+    },
+    [activeSpectrumId, spectraByCompound, study?.active_id],
+  );
+  const handleExportViewFigure = useCallback(
+    async (format: ViewFigureFormat, labels: ViewFigureLabels, forPaper = false) => {
       try {
-        const bytes = await render(format, {
-          title: labels.title ? [propertiesRef.current.label, name].filter(Boolean).join(" — ") : "",
-          info: labels.info ? `${s.nucleus} NMR${conditions ? ` (${conditions})` : ""}` : "",
-          peakLabels: labels.peakLabels,
-          integrals: labels.integrals,
-          axisLabel: labels.axisLabel,
-          insets: labels.insets,
-          reference: labels.reference,
-          onePeakColor: labels.onePeakColor,
-          transparent: labels.transparent,
-        });
-        const safe = name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum";
+        const range = forPaper ? await publicationRangeNow() : undefined;
+        const { bytes, safe } = await makeViewFigure(format, labels, range);
         const receipt = await saveViewFigure(bytes, `${safe}.${format}`, format);
         toast(receipt.ok ? "ok" : "info", receipt.message);
       } catch (err) {
         toast("error", `Figure export failed: ${errorText(err)}`);
       }
     },
-    [activeSpectrumId, spectraByCompound, study?.active_id, toast],
+    [makeViewFigure, publicationRangeNow, toast],
+  );
+  const handleCopyViewFigure = useCallback(
+    async (labels: ViewFigureLabels, forPaper = false) => {
+      setStatusMessage("Copying the spectrum…");
+      const picture = async (): Promise<Uint8Array> =>
+        (await makeViewFigure("png", labels, forPaper ? await publicationRangeNow() : undefined)).bytes;
+      try {
+        await copyPngToClipboard(picture());
+        toast("ok", "Spectrum copied as a picture");
+      } catch (err) {
+        toast("error", `Not copied: ${errorText(err)}`);
+      }
+    },
+    [makeViewFigure, publicationRangeNow, toast],
   );
 
   const handleCreateAssignLink = useCallback(
@@ -4868,6 +4957,24 @@ export const App: React.FC = () => {
     }));
     setStatusMessage("Full spectrum");
   }, []);
+
+  const handlePublicationRange = useCallback(async () => {
+    const s = spectraRef.current;
+    if (is2DViewRef.current || !(s.loadedFolder || s.rawSha256)) return;
+    const { left, right } = await publicationRangeNow();
+    setManualPeakMode(false);
+    setPivotPickMode(false);
+    setSpectra((prev) => ({
+      ...prev,
+      ppmLeft: left,
+      ppmRight: right,
+      yScale: 1.0,
+      boxZoomActive: false,
+      manualRefActive: false,
+      integrateActive: false,
+    }));
+    setStatusMessage(`Range for a paper: ${Number(left.toFixed(2))} to ${Number(right.toFixed(2))} ppm`);
+  }, [publicationRangeNow]);
 
   // ------------------------------------------------------------------ v0.4.0 Multi-Vendor NMR, Stacking, Predicted Shifts & Auto-Assign
   const handleOpenMultiVendorSpectrum = useCallback(async () => {
@@ -5534,6 +5641,7 @@ export const App: React.FC = () => {
   const handleClearAll2DPeaks = useCallback(async () => {
     try {
       const updated = await nmrClear2DPeaks();
+      if (spectrum2DRef.current) await nmrSet2DMarkers(spectrum2DRef.current.id, []);
       setCrossPeaks2D([]);
       setSelectedCrossPeak2DId(null);
       setHoveredCrossPeak2DId(null);
@@ -5770,21 +5878,90 @@ export const App: React.FC = () => {
     [buildArcsForCrossPeak, crossPeaks2D],
   );
 
-  const handlePickManualCrossPeak2D = useCallback((f2Ppm: number, f1Ppm: number) => {
-    const id = `cp_manual_${Date.now()}`;
-    const newPeak: CrossPeak2DItem = {
-      id,
-      f2Ppm: Number(f2Ppm.toFixed(3)),
-      f1Ppm: Number(f1Ppm.toFixed(2)),
-      label: `P${crossPeaks2D.length + 1}`,
-      isPositive: true,
-      assigned: false,
-    };
-    setCrossPeaks2D((prev) => [...prev, newPeak]);
-    setShow2DMarkers(true);
-    setSelectedCrossPeak2DId(id);
-    setStatusMessage(`Picked 2D cross-peak at (${f2Ppm.toFixed(2)}, ${f1Ppm.toFixed(1)} ppm)`);
-  }, [crossPeaks2D.length]);
+  const crossPeaks2DRef = useRef(crossPeaks2D);
+  crossPeaks2DRef.current = crossPeaks2D;
+  /** Peaks changed by hand: on the screen, and in the study file. */
+  const changeCrossPeaks2D = useCallback(
+    (change: (peaks: readonly CrossPeak2DItem[]) => readonly CrossPeak2DItem[]) => {
+      const next = change(crossPeaks2DRef.current);
+      crossPeaks2DRef.current = next;
+      setCrossPeaks2D(next);
+      const open = spectrum2DRef.current;
+      if (!open) return;
+      nmrSet2DMarkers(open.id, next).then(
+        () => setDirty(true),
+        (err: unknown) => toast("error", `The 2D peaks were not kept: ${errorText(err)}`),
+      );
+    },
+    [setCrossPeaks2D, toast],
+  );
+
+  /** Top of the peak near a place of the 2D spectrum, or the place itself. */
+  const peakTopAt = useCallback(async (f2: number, f1: number, reach: CrossPeakReach | null) => {
+    if (reach) {
+      try {
+        const [topF2, topF1, intensity] = await nmr2DPeakAt(f2, f1, reach.f2, reach.f1);
+        return { f2Ppm: topF2, f1Ppm: topF1, intensity };
+      } catch {
+        // Without the spectrum the marker stays where it was put.
+      }
+    }
+    return { f2Ppm: f2, f1Ppm: f1, intensity: undefined };
+  }, []);
+  const handlePickManualCrossPeak2D = useCallback(
+    async (f2Ppm: number, f1Ppm: number, reach: CrossPeakReach | null) => {
+      const top = await peakTopAt(f2Ppm, f1Ppm, reach);
+      setShow2DMarkers(true);
+      const there = reach
+        ? crossPeaks2DRef.current.find(
+            (p) => Math.abs(p.f2Ppm - top.f2Ppm) < reach.f2 / 4 && Math.abs(p.f1Ppm - top.f1Ppm) < reach.f1 / 4,
+          )
+        : undefined;
+      if (there) {
+        setSelectedCrossPeak2DId(there.id);
+        setStatusMessage("This peak has a marker already");
+        return;
+      }
+      const id = `cp_manual_${Date.now()}`;
+      changeCrossPeaks2D((prev) => [
+        ...prev,
+        {
+          id,
+          f2Ppm: Number(top.f2Ppm.toFixed(4)),
+          f1Ppm: Number(top.f1Ppm.toFixed(3)),
+          intensity: top.intensity,
+          isPositive: (top.intensity ?? 1) >= 0,
+          assigned: false,
+        },
+      ]);
+      setSelectedCrossPeak2DId(id);
+      setStatusMessage(`Marker at ${top.f2Ppm.toFixed(2)}, ${top.f1Ppm.toFixed(1)} ppm · drag to move, Delete to remove`);
+    },
+    [changeCrossPeaks2D, peakTopAt],
+  );
+
+  const handleMoveCrossPeak2D = useCallback(
+    async (id: string, f2Ppm: number, f1Ppm: number, reach: CrossPeakReach | null) => {
+      setSelectedCrossPeak2DId(id);
+      // It stays where it was dropped while the top of the peak is looked for.
+      const put = (to: { f2Ppm: number; f1Ppm: number; intensity?: number }): void =>
+        changeCrossPeaks2D((prev) =>
+          prev.map((p) =>
+            p.id === id
+              ? {
+                  ...p,
+                  f2Ppm: Number(to.f2Ppm.toFixed(4)),
+                  f1Ppm: Number(to.f1Ppm.toFixed(3)),
+                  ...(to.intensity === undefined ? {} : { intensity: to.intensity, isPositive: to.intensity >= 0 }),
+                }
+              : p,
+          ),
+        );
+      put({ f2Ppm, f1Ppm });
+      if (reach) put(await peakTopAt(f2Ppm, f1Ppm, reach));
+    },
+    [changeCrossPeaks2D, peakTopAt],
+  );
 
   const handleFocusCrossPeak2D = useCallback(
     (peak: CrossPeak2DItem) => {
@@ -5809,9 +5986,9 @@ export const App: React.FC = () => {
   );
 
   const handleDeleteCrossPeak2D = useCallback((id: string) => {
-    setCrossPeaks2D((prev) => prev.filter((p) => p.id !== id));
+    changeCrossPeaks2D((prev) => prev.filter((p) => p.id !== id));
     setSelectedCrossPeak2DId((cur) => (cur === id ? null : cur));
-  }, []);
+  }, [changeCrossPeaks2D]);
 
   const handleJointAutoAssign2D = useCallback(async () => {
     const spec = spectrum2DRef.current;
@@ -5941,6 +6118,9 @@ export const App: React.FC = () => {
           transparent_bg: true,
           include_projections: true,
           include_cross_peak_labels: true,
+          positive_color: contourPair(contourStyle, false).positive,
+          negative_color: contourPair(contourStyle, false).negative,
+          gradient: contourStyle.gradient,
         });
         if (res.ok) {
           let delivered = true;
@@ -6912,8 +7092,10 @@ export const App: React.FC = () => {
             toast("info", notice);
             return;
           }
-          const shouldAutoPick = autoPick2DOnOpenRef.current;
-          const initialPeaks = shouldAutoPick ? adaptCrossPeaks2D(loaded.cross_peaks) : [];
+          // Peaks that were changed by hand are shown as they were left.
+          const kept = res.markers_2d_edited === true;
+          const shouldAutoPick = autoPick2DOnOpenRef.current && !kept;
+          const initialPeaks = shouldAutoPick || kept ? adaptCrossPeaks2D(loaded.cross_peaks) : [];
           setSpectrum2D(loaded);
           setCrossPeaks2D(initialPeaks);
           setIs2DView(true);
@@ -7086,6 +7268,14 @@ export const App: React.FC = () => {
         const shownFile = studyFiles.find((f) => f.active)?.id;
         const sourceFileId = move.sourceFileId ?? shownFile;
         const targetFileId = move.targetFileId ?? shownFile;
+        if (sourceFileId === targetFileId && move.sourceCompoundId === move.targetCompoundId) {
+          const ids =
+            sourceFileId === shownFile
+              ? (spectraByCompound[move.sourceCompoundId] ?? []).map((b) => b.id)
+              : (studyFiles.find((f) => f.id === sourceFileId)?.compounds.find((c) => c.id === move.sourceCompoundId)
+                  ?.spectra ?? []).map((b) => b.id);
+          if (!movedBefore(ids, move.spectrumId, move.beforeId)) return;
+        }
         if (
           sourceFileId !== undefined &&
           targetFileId !== undefined &&
@@ -7153,11 +7343,41 @@ export const App: React.FC = () => {
     [handleCloseStudyFile],
   );
 
-  const onMoveStudyFileSpectrum = useCallback(
-    (move: SpectrumMove) => {
-      void handleMoveSpectrum(move);
+  const onMoveStudyFile = useCallback(
+    (fileId: number, beforeId: number | null) => {
+      const order = movedBefore(studyFiles.map((f) => f.id), fileId, beforeId);
+      if (!order) return;
+      reorderStudyFiles(order)
+        .then(setStudyFiles)
+        .catch((err: unknown) => toast("error", `Files were not reordered: ${errorText(err)}`));
     },
-    [handleMoveSpectrum],
+    [studyFiles, toast],
+  );
+
+  useSidebarDropHandlers(
+    useMemo(
+      () => ({
+        onDrop: (item: DragItem, place: DropPlace) => {
+          if (item.kind === "file" && place.kind === "file") {
+            onMoveStudyFile(item.fileId, place.beforeId);
+          } else if (item.kind === "compound" && place.kind === "compound") {
+            const next = movedBefore((study?.compounds ?? []).map((c) => c.id), item.id, place.beforeId);
+            if (next) void handleReorderCompounds(next);
+          } else if (item.kind === "spectrum" && place.kind === "spectrum") {
+            void handleMoveSpectrum({
+              sourceFileId: item.fileId,
+              targetFileId: place.fileId,
+              spectrumId: item.id,
+              sourceCompoundId: item.compoundId,
+              targetCompoundId: place.compoundId,
+              beforeId: place.beforeId,
+            });
+          }
+        },
+        onOverFile: handleUnfoldStudyFile,
+      }),
+      [handleMoveSpectrum, handleReorderCompounds, handleUnfoldStudyFile, onMoveStudyFile, study?.compounds],
+    ),
   );
 
   const studyFileNodes = useMemo(
@@ -7168,10 +7388,9 @@ export const App: React.FC = () => {
           part="before"
           foldedFileIds={foldedFileIds}
           onToggleFold={handleToggleStudyFileFold}
-          onUnfold={handleUnfoldStudyFile}
           onOpen={onOpenStudyFile}
           onClose={onCloseStudyFile}
-          onMoveSpectrum={onMoveStudyFileSpectrum}
+          onMoveFile={onMoveStudyFile}
         />
       ),
       filesAfter: (
@@ -7180,19 +7399,17 @@ export const App: React.FC = () => {
           part="after"
           foldedFileIds={foldedFileIds}
           onToggleFold={handleToggleStudyFileFold}
-          onUnfold={handleUnfoldStudyFile}
           onOpen={onOpenStudyFile}
           onClose={onCloseStudyFile}
-          onMoveSpectrum={onMoveStudyFileSpectrum}
+          onMoveFile={onMoveStudyFile}
         />
       ),
     }),
     [
       foldedFileIds,
       handleToggleStudyFileFold,
-      handleUnfoldStudyFile,
       onCloseStudyFile,
-      onMoveStudyFileSpectrum,
+      onMoveStudyFile,
       onOpenStudyFile,
       studyFiles,
     ],
@@ -9930,6 +10147,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         case "spectra.full_spectrum":
           handleFullSpectrum();
           return;
+        case "spectra.publication_range":
+          if (activeMode === "spectra") void handlePublicationRange();
+          return;
         case "spectra.fit_height":
           setSpectra((p) => ({ ...p, yScale: 1.0, fitHeight: (p.fitHeight ?? 0) + 1 }));
           return;
@@ -9938,6 +10158,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           return;
         case "spectra.scale_down":
           setSpectra((p) => ({ ...p, yScale: Math.max(0.15, p.yScale / 1.25) }));
+          return;
+        case "spectra.description":
+          if (activeMode === "spectra") window.dispatchEvent(new Event(TOGGLE_DESCRIPTION));
           return;
         case "spectra.box_zoom":
           setManualPeakMode(false);
@@ -9992,6 +10215,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
       activeMode,
       capabilities,
       clearCanvas,
+      handlePublicationRange,
       copySelectionToCanvas,
       duplicateSelection,
       handleAnalyzeMultiplets,
@@ -11015,6 +11239,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         />
       )}
 
+      <CopyLookBar />
+
       {autosaveRecovery?.has_recovery === true && (
         <div className="recovery-banner" role="status" aria-live="polite">
           <div className="recovery-banner-main">
@@ -11316,7 +11542,6 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onSelectCompound={handleSelectCompound}
               onSelectSpectrum={(cid, sid) => void handleSelectSpectrum(cid, sid)}
               onSaveCompound={(cid) => void handleSaveActiveCompound(cid)}
-              onMoveSpectrum={(move) => void handleMoveSpectrum(move)}
               onRemoveSpectrum={(cid, sid) => void handleRemoveSpectrum(cid, sid)}
               {...studyFileNodes}
               onOpenNmrFolder={handlePickBrukerFolder}
@@ -11592,6 +11817,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               <Suspense fallback={<p className="panel-hint" style={{ padding: 16 }}>Loading…</p>}>
               {is2DView ? (
                 <Spectra2DCanvas
+                  contourStyle={contourStyle}
                   datasetId={spectrum2D?.id ?? "spec2d_preview"}
                   experiment={spectrum2D?.experiment ?? "HSQC"}
                   frame={nmr2Frame}
@@ -11636,7 +11862,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onViewChange={handle2DViewChange}
                   onThresholdChange={handle2DThresholdChange}
                   onSelectCrossPeak={handleSelectCrossPeak2D}
-                  onPickCrossPeak={handlePickManualCrossPeak2D}
+                  onPickCrossPeak={(f2, f1, reach) => void handlePickManualCrossPeak2D(f2, f1, reach)}
+                  onMoveCrossPeak={(id, f2, f1, reach) => void handleMoveCrossPeak2D(id, f2, f1, reach)}
+                  onDeleteCrossPeak={handleDeleteCrossPeak2D}
                   onHoverCrossPeak={setHoveredCrossPeak2DId}
                 />
               ) : (
@@ -11659,6 +11887,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onAddIntegralRegion={handleRegionDragged}
                   onCalibrateIntegral={handleCalibrateIntegralClick}
                   onFullSpectrum={handleFullSpectrum}
+                  onPublicationRange={() => void handlePublicationRange()}
                   onPickBrukerFolder={handlePickBrukerFolder}
                   onPickBrukerFile={handlePickBrukerFile}
                   onPickBrukerFiles={() => void handleOpenUnifiedNmrFiles()}
@@ -11705,6 +11934,18 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   }
                   onDeleteManualPeak={(id) => void handleDeleteManualPeak(id)}
                   onDeleteAutoPeak={(id, linePpm) => void handleDeleteMultiplets([id], linePpm)}
+                  onCalculateJ={(id) => {
+                    // All its peaks: those found and those placed by hand, each of them once.
+                    const m = multipletsRef.current.find((x) => x.id === id);
+                    if (!m) return;
+                    const same = 1 / Math.max(1, spectraRef.current.spectrometerMhz);
+                    const ppms = [...(m.lines_ppm ?? [])];
+                    for (const { ppm } of manualPeaksRef.current)
+                      if (ppm >= m.ppm_low && ppm <= m.ppm_high && !ppms.some((p) => Math.abs(p - ppm) < same)) ppms.push(ppm);
+                    void handleClassifyMultipletFromPeaks(id, ppms.sort((a, b) => b - a));
+                  }}
+                  onSetMultiplet={(id) => void handleEditMultiplet(id, { multiplicity: "m", j_hz: [] })}
+                  onPickFor={handlePickFor}
                   pickingFor={pickingFor}
                   suggestedPeaks={suggestedPeaks}
                   onToggleSignalPeak={(ppm, reach) => void handleToggleSignalPeak(ppm, reach)}
@@ -11883,6 +12124,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                     </div>
                     <Suspense fallback={null}>
                     <Spectra2DCanvas
+                      contourStyle={contourStyle}
                       datasetId={spectrum2D?.id ?? "spec2d_preview"}
                       experiment={spectrum2D?.experiment ?? "HSQC"}
                       frame={nmr2Frame}
@@ -11920,7 +12162,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                       onViewChange={handle2DViewChange}
                       onThresholdChange={handle2DThresholdChange}
                       onSelectCrossPeak={handleSelectCrossPeak2D}
-                      onPickCrossPeak={handlePickManualCrossPeak2D}
+                      onPickCrossPeak={(f2, f1, reach) => void handlePickManualCrossPeak2D(f2, f1, reach)}
+                      onMoveCrossPeak={(id, f2, f1, reach) => void handleMoveCrossPeak2D(id, f2, f1, reach)}
+                      onDeleteCrossPeak={handleDeleteCrossPeak2D}
                       onHoverCrossPeak={setHoveredCrossPeak2DId}
                     />
                     </Suspense>
@@ -12258,6 +12502,19 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onCopyExperimental={handleCopyExperimentalClick}
               onExportFigure={handleExportSpectraFigureClick}
               onExportViewFigure={(format, labels) => void handleExportViewFigure(format, labels)}
+              onCopyViewFigure={(labels) => void handleCopyViewFigure(labels)}
+              publication={
+                hasShown1D
+                  ? {
+                      usual: usualRange,
+                      typed: typedRange ?? { left: "", right: "" },
+                      onType: (next) => setTypedRanges((prev) => ({ ...prev, [rangeKey]: next })),
+                      onShow: () => void handlePublicationRange(),
+                      onExport: (format, labels) => void handleExportViewFigure(format, labels, true),
+                      onCopy: (labels) => void handleCopyViewFigure(labels, true),
+                    }
+                  : undefined
+              }
               onExport2DFigure={(fmt) => void handleExport2DFigure(fmt)}
               onLoadBrukerFolder={handleLoadBrukerFolder}
               onPickBrukerFolder={handlePickBrukerFolder}
@@ -12363,6 +12620,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onChangeContourLevels={handleChangeContourLevels}
               contourPolarity={contourPolarity}
               onChangeContourPolarity={handleChangeContourPolarity}
+              contourStyle={contourStyle}
+              onChangeContourStyle={handleChangeContourStyle}
+              contourDark={theme === "dark" && !printPreviewLock}
               onPick2DCrossPeaks={() => void handlePick2DPeaks()}
               onClearAll2DPeaks={() => void handleClearAll2DPeaks()}
               show2DMarkers={show2DMarkers}

@@ -1,3 +1,5 @@
+import { LOOK_SHOWN, readShown, writeShown } from "../copyLook";
+
 /** The sheet the 1D spectrum is drawn on: as large as the window, or paper that is only scaled to fit it. */
 export type SpectraSheet = "window" | "a4-landscape" | "a4-portrait";
 
@@ -17,35 +19,33 @@ export function sheetSize(sheet: SpectraSheet): { readonly width: number; readon
   return null;
 }
 
-const SHEET_KEY = "bondsmith.spectra.sheet.v1";
 const SHEET_EVENT = "bondsmith:spectra-sheet";
-let current: SpectraSheet | null = null;
+/** Only where nothing can be stored: the choice lasts for this session. */
+let unstored: SpectraSheet = "window";
 
 export const isSpectraSheet = (v: unknown): v is SpectraSheet => SPECTRA_SHEETS.some(([id]) => id === v);
 
 export function readSpectraSheet(): SpectraSheet {
-  if (current === null) {
-    try {
-      const saved = window.localStorage.getItem(SHEET_KEY);
-      current = isSpectraSheet(saved) ? saved : "window";
-    } catch {
-      current = "window";
-    }
+  try {
+    const saved = readShown("sheet");
+    return isSpectraSheet(saved) ? saved : unstored;
+  } catch {
+    return unstored;
   }
-  return current;
 }
 
 export function setSpectraSheet(sheet: SpectraSheet): void {
-  current = sheet;
   try {
-    window.localStorage.setItem(SHEET_KEY, sheet);
+    writeShown("sheet", sheet);
   } catch {
-    // Private mode: the choice lasts for this session.
+    unstored = sheet;
   }
   window.dispatchEvent(new Event(SHEET_EVENT));
 }
 
 export function onSpectraSheet(changed: () => void): () => void {
-  window.addEventListener(SHEET_EVENT, changed);
-  return () => window.removeEventListener(SHEET_EVENT, changed);
+  for (const event of [SHEET_EVENT, LOOK_SHOWN]) window.addEventListener(event, changed);
+  return () => {
+    for (const event of [SHEET_EVENT, LOOK_SHOWN]) window.removeEventListener(event, changed);
+  };
 }

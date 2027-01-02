@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { integralText, useIntegralDecimals } from "../integralDecimals";
 import { DrawCanvas, EMPTY_DRAW_SELECTION } from "../canvas/DrawCanvas";
 import { DEFAULT_PANE_LAYOUT, ResizeHandle } from "./ResizeHandle";
 import {
@@ -447,6 +448,7 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
   splitPct = DEFAULT_PANE_LAYOUT.assignSplitPct,
   onResizeSplitPct,
 }) => {
+  const integralDecimals = useIntegralDecimals();
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const [armedMultipletId, setArmedMultipletId] = useState<string | null>(null);
   const [hoveredAtomId, setHoveredAtomId] = useState<string | null>(null);
@@ -1179,7 +1181,7 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
                         {m && m.j_hz.length > 0 ? m.j_hz.map((j) => j.toFixed(1)).join(", ") : "—"}
                       </td>
                       <td className="mono">
-                        {normH != null ? normH.toFixed(1) : "—"}
+                        {normH != null ? integralText(normH, integralDecimals) : "—"}
                       </td>
                       <td className="mono">
                         <span className="bs-aa-atom-cell">

@@ -1,5 +1,11 @@
 import { VectorRecorder, toPdf, toSvg } from "./vectorFigure";
-import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { asIntegralDecimals, DISPLAY_SAVED, INTEGRAL_DECIMALS, integralText, type IntegralDecimals } from "../integralDecimals";
+import { TOGGLE_DESCRIPTION } from "./spectraEvents";
+import type { PpmRange } from "./publicationRange";
+import { CopyLookSettings } from "../components/CopyLookSettings";
+import { PaperRangeSettings } from "../components/PaperRangeSettings";
+import { LOOK_SHOWN, copyLook, readShown, viewingCopyLook, writeShown } from "../copyLook";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   fetchSpectraFrameBinary,
   isProtonSpectrum,
@@ -26,7 +32,7 @@ import { canvasPalette, type ResolvedTheme } from "../theme";
 import { MAX_Y_SCALE } from "./heightScale";
 import { DemandScheduler, type SchedulerTelemetry } from "./scheduler";
 import { attachSpectraTrackpadNormalizer } from "./trackpad";
-import { SPECTRA_SHEETS, onSpectraSheet, readSpectraSheet, setSpectraSheet, sheetSize } from "./spectraSheet";
+import { SPECTRA_SHEETS, isSpectraSheet, onSpectraSheet, readSpectraSheet, setSpectraSheet, sheetSize } from "./spectraSheet";
 
 export type ActiveSpectraHud = "none" | "phase" | "baseline";
 
@@ -100,6 +106,10 @@ export interface SpectraDisplayPrefs {
   readonly baselineOffsetPct: number;
   readonly deptBaselineOffsetPct: number;
   readonly peakLabelMode: SpectraPeakLabelMode;
+  /** Multiplicity, J and number of H over every signal. */
+  readonly describeSignals: boolean;
+  /** M1, M2… next to the shifts. */
+  readonly showSignalNames: boolean;
   /** `null` uses nucleus default (2 for 1H, 1 for 13C/other). */
   readonly peakLabelDecimals: SpectraPeakLabelDecimals | null;
   readonly peakLabelOrientation: SpectraLabelOrientation;
@@ -111,10 +121,9 @@ export interface SpectraDisplayPrefs {
   readonly integralLabelStyle: SpectraIntegralLabelStyle;
   readonly integralLabelFont: SpectraFontFamily;
   readonly integralLabelSize: number;
+  readonly integralDecimals: IntegralDecimals;
   readonly integralLabelColor: string;
 }
-
-const SPECTRA_DISPLAY_PREFS_KEY = "bondsmith.spectra.displayPrefs.v1";
 
 const DEFAULT_SPECTRA_DISPLAY_PREFS: SpectraDisplayPrefs = {
   showGrid: true,
@@ -128,6 +137,8 @@ const DEFAULT_SPECTRA_DISPLAY_PREFS: SpectraDisplayPrefs = {
   baselineOffsetPct: 12,
   deptBaselineOffsetPct: 50,
   peakLabelMode: "center",
+  describeSignals: false,
+  showSignalNames: true,
   peakLabelDecimals: null,
   peakLabelOrientation: "vertical",
   peakLabelPlacement: "top",
@@ -138,6 +149,7 @@ const DEFAULT_SPECTRA_DISPLAY_PREFS: SpectraDisplayPrefs = {
   integralLabelStyle: "plain",
   integralLabelFont: "mono",
   integralLabelSize: 10.5,
+  integralDecimals: 1,
   integralLabelColor: "",
 };
 
@@ -206,6 +218,32 @@ function layoutMonotonicSlots(
   return xs;
 }
 
+/**
+ * Places for labels of one width in a row, left to right: as near to their signals as possible, and a
+ * crowded group is centred on its signals. `null` when they do not fit.
+ */
+function centredSlots(wanted: readonly number[], minX: number, maxX: number, pitch: number): number[] | null {
+  const n = wanted.length;
+  if ((n - 1) * pitch > maxX - minX) return null;
+  const groups: { sum: number; count: number }[] = [];
+  const at = (g: { sum: number; count: number }): number => g.sum / g.count;
+  wanted.forEach((x, i) => {
+    groups.push({ sum: x - i * pitch, count: 1 });
+    while (groups.length > 1 && at(groups[groups.length - 2]!) > at(groups[groups.length - 1]!)) {
+      const last = groups.pop()!;
+      const prev = groups[groups.length - 1]!;
+      prev.sum += last.sum;
+      prev.count += last.count;
+    }
+  });
+  const out: number[] = [];
+  for (const g of groups) {
+    const start = Math.max(minX, Math.min(maxX - (n - 1) * pitch, at(g)));
+    for (let k = 0; k < g.count; k++) out.push(start + out.length * pitch);
+  }
+  return out;
+}
+
 /** Where the signal is that the axis was referenced to; `null` when there is none. */
 function referencePpm(s: SpectraState): number | null {
   const delta = s.manualShiftDeltaPpm;
@@ -230,9 +268,9 @@ function isDeptSpectrum(nucleus: string, pulprog: string): boolean {
   return n.includes("DEPT") || p.includes("DEPT");
 }
 
-function readSpectraDisplayPrefs(): SpectraDisplayPrefs {
+function readSpectraDisplayPrefs(saved?: string): SpectraDisplayPrefs {
   try {
-    const raw = window.localStorage.getItem(SPECTRA_DISPLAY_PREFS_KEY);
+    const raw = saved ?? readShown("display");
     if (!raw) return DEFAULT_SPECTRA_DISPLAY_PREFS;
     const parsed = JSON.parse(raw) as Partial<SpectraDisplayPrefs> | null;
     if (!parsed || typeof parsed !== "object") return DEFAULT_SPECTRA_DISPLAY_PREFS;
@@ -265,6 +303,8 @@ function readSpectraDisplayPrefs(): SpectraDisplayPrefs {
       baselineOffsetPct: Number.isFinite(offset) ? Math.max(0, Math.min(90, offset)) : 12,
       deptBaselineOffsetPct: Number.isFinite(deptOffset) ? Math.max(0, Math.min(90, deptOffset)) : 50,
       peakLabelMode: parsed.peakLabelMode === "all_peaks" ? "all_peaks" : "center",
+      describeSignals: parsed.describeSignals === true,
+      showSignalNames: parsed.showSignalNames !== false,
       peakLabelDecimals:
         dec === 1 || dec === 2 || dec === 3 || dec === 4 ? dec : null,
       peakLabelOrientation:
@@ -292,6 +332,7 @@ function readSpectraDisplayPrefs(): SpectraDisplayPrefs {
         parsed.integralLabelFont,
         DEFAULT_SPECTRA_DISPLAY_PREFS.integralLabelFont,
       ),
+      integralDecimals: asIntegralDecimals(parsed.integralDecimals),
       integralLabelSize: Number.isFinite(intSize)
         ? Math.max(8, Math.min(16, intSize))
         : DEFAULT_SPECTRA_DISPLAY_PREFS.integralLabelSize,
@@ -305,10 +346,27 @@ function readSpectraDisplayPrefs(): SpectraDisplayPrefs {
 
 function saveSpectraDisplayPrefs(prefs: SpectraDisplayPrefs): void {
   try {
-    window.localStorage.setItem(SPECTRA_DISPLAY_PREFS_KEY, JSON.stringify(prefs));
+    writeShown("display", JSON.stringify(prefs));
+    window.dispatchEvent(new Event(DISPLAY_SAVED));
   } catch {
     // Non-fatal storage error
   }
+}
+
+/** What stands between the shift and the peak in the description mode, such as `d, J = 8.7 Hz, 2H`. */
+function signalText(m: MultipletDto): string {
+  return /\((.*)\)/.exec(m.text ?? "")?.[1] ?? m.multiplicity;
+}
+
+/** Nearly every carbon is a singlet, so only a coupling is worth a description there. */
+function describedText(m: MultipletDto, nucleus: string): string {
+  const text = signalText(m);
+  return text.trim() === "s" && !isProtonSpectrum(nucleus) ? "" : text;
+}
+
+/** A signal whose peaks were all removed by hand: its integral stays, without peak labels. */
+function hasNoPeaks(m: MultipletDto): boolean {
+  return m.multiplicity === "m" && (m.lines_hz?.length ?? 0) === 0 && (m.j_hz?.length ?? 0) === 0;
 }
 
 function extractMultipletLinePpms(
@@ -330,7 +388,7 @@ function extractMultipletLinePpms(
   for (const pk of manualPeaksInRegion) {
     if (Number.isFinite(pk.ppm)) out.push(pk.ppm);
   }
-  if (out.length === 0 && Number.isFinite(m.ppm_center)) {
+  if (out.length === 0 && !hasNoPeaks(m) && Number.isFinite(m.ppm_center)) {
     out.push(m.ppm_center);
   }
   out.sort((a, b) => b - a);
@@ -514,6 +572,8 @@ export interface SpectraCanvasProps {
   readonly onAddIntegralRegion: (ppmHigh: number, ppmLow: number) => void;
   readonly onCalibrateIntegral: (id: string, referenceH: number) => void;
   readonly onFullSpectrum: () => void;
+  /** Shows the range for a paper. */
+  readonly onPublicationRange?: () => void;
   readonly onPickBrukerFolder: () => void;
   readonly onPickBrukerFile: () => void;
   /** Optional multi-file / multi-ZIP picker callback (falls back to `onPickBrukerFile`). */
@@ -579,6 +639,12 @@ export interface SpectraCanvasProps {
   /** Optional 1-click sample study loader displayed on the empty Spectra import card. */
   readonly onLoadSampleStudy?: () => void;
   /** Fires when manual peaks are placed/edited inside an existing integral region to reclassify multiplicity & J. */
+  /** Multiplicity and J from the peaks of a signal. */
+  readonly onCalculateJ?: (multipletId: string) => void;
+  /** Calls a signal a multiplet, without couplings. */
+  readonly onSetMultiplet?: (multipletId: string) => void;
+  /** Starts to put a signal together peak by peak. */
+  readonly onPickFor?: (multipletId: string) => void;
   /** The signal that a click on a peak puts the peak into, or takes it out of. */
   readonly pickingFor?: string | null;
   /** Peaks that would go on with its pattern, in ppm; they are only marked. */
@@ -903,6 +969,14 @@ function PhaseControl({
       />
     </div>
   );
+}
+
+/** The signal under the pointer: where its buttons go, and the place of its description. */
+interface SignalActions {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly mark: { readonly left: number; readonly top: number; readonly width: number; readonly height: number };
 }
 
 interface PeakMarkerHit {
@@ -1457,6 +1531,8 @@ export interface ViewFigureOptions {
   /** Hand-picked and automatic peak labels look the same. */
   readonly onePeakColor: boolean;
   readonly transparent: boolean;
+  /** Another range than on screen, as high as it fits. */
+  readonly range?: PpmRange;
 }
 
 /** Draws the spectrum exactly as it is on screen (range, height, colors, labels) into a file. */
@@ -1483,6 +1559,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onAddIntegralRegion,
   onCalibrateIntegral,
   onFullSpectrum,
+  onPublicationRange,
   onPickBrukerFolder,
   onPickBrukerFile,
   onPickBrukerFiles,
@@ -1518,6 +1595,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onDeleteManualPeak,
   onDeleteAutoPeak,
   onLoadSampleStudy,
+  onCalculateJ,
+  onSetMultiplet,
+  onPickFor,
   pickingFor = null,
   suggestedPeaks = NO_PEAKS,
   onToggleSignalPeak,
@@ -1687,11 +1767,20 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   useEffect(() => {
     schedulerRef.current?.markDirty();
   }, [pickingFor, suggestedPeaks]);
-  const [displayPrefs, setDisplayPrefs] = useState<SpectraDisplayPrefs>(readSpectraDisplayPrefs);
+  const [displayPrefs, setDisplayPrefs] = useState<SpectraDisplayPrefs>(() => readSpectraDisplayPrefs());
   const displayPrefsRef = useRef<SpectraDisplayPrefs>(displayPrefs);
   displayPrefsRef.current = displayPrefs;
+  // The buttons beside the description of a signal, while the pointer is on either.
+  const [signalActions, setSignalActions] = useState<SignalActions | null>(null);
+  const signalActionsTimerRef = useRef<number | null>(null);
+  const keepSignalActions = useCallback((next: SignalActions | null) => {
+    if (signalActionsTimerRef.current !== null) window.clearTimeout(signalActionsTimerRef.current);
+    signalActionsTimerRef.current = null;
+    if (next) setSignalActions((cur) => (cur?.id === next.id ? cur : next));
+    else signalActionsTimerRef.current = window.setTimeout(() => setSignalActions(null), 300);
+  }, []);
   const [displayPopoverOpen, setDisplayPopoverOpen] = useState<boolean>(false);
-  const [displayPopoverTab, setDisplayPopoverTab] = useState<"trace" | "peaks" | "integrals">("trace");
+  const [displayPopoverTab, setDisplayPopoverTab] = useState<"trace" | "peaks" | "integrals" | "range">("trace");
   const [dismissedImportCard, setDismissedImportCard] = useState<boolean>(false);
   const hasLoadedSpectrum = Boolean(
     (state.loadedFolder && state.loadedFolder.trim().length > 0) ||
@@ -1701,13 +1790,37 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   hasLoadedSpectrumRef.current = hasLoadedSpectrum;
   const prevHasLoadedSpectrumRef = useRef<boolean>(hasLoadedSpectrum);
   const updateDisplayPrefs = (patch: Partial<SpectraDisplayPrefs>): void => {
-    setDisplayPrefs((prev) => {
-      const next: SpectraDisplayPrefs = { ...prev, ...patch };
-      displayPrefsRef.current = next;
-      saveSpectraDisplayPrefs(next);
-      return next;
-    });
+    const next: SpectraDisplayPrefs = { ...displayPrefsRef.current, ...patch };
+    displayPrefsRef.current = next;
+    saveSpectraDisplayPrefs(next);
+    setDisplayPrefs(next);
   };
+  // The settings of copies are viewed on the screen, or no longer.
+  useEffect(() => {
+    const onShown = (): void => {
+      const next = { ...readSpectraDisplayPrefs(), panIntensityMode: displayPrefsRef.current.panIntensityMode };
+      displayPrefsRef.current = next;
+      setDisplayPrefs(next);
+      if (viewingCopyLook()) setDisplayPopoverOpen(true);
+      layer0DirtyRef.current = true;
+      schedulerRef.current?.markDirty();
+    };
+    window.addEventListener(LOOK_SHOWN, onShown);
+    return () => window.removeEventListener(LOOK_SHOWN, onShown);
+  }, []);
+  const toggleDescription = (): void => {
+    setSignalActions(null);
+    updateDisplayPrefs({ describeSignals: !displayPrefsRef.current.describeSignals });
+    layer0DirtyRef.current = true;
+    schedulerRef.current?.markDirty();
+  };
+  const toggleDescriptionRef = useRef(toggleDescription);
+  toggleDescriptionRef.current = toggleDescription;
+  useEffect(() => {
+    const onKey = (): void => toggleDescriptionRef.current();
+    window.addEventListener(TOGGLE_DESCRIPTION, onKey);
+    return () => window.removeEventListener(TOGGLE_DESCRIPTION, onKey);
+  }, []);
   const manualPeaksRef = useRef<readonly ManualPeakDto[] | undefined>(manualPeaks);
   manualPeaksRef.current = manualPeaks;
   const baselineKnotsPpmRef = useRef<readonly number[] | undefined>(baselineKnotsPpm);
@@ -2722,9 +2835,23 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         : prefs.baselineMode === "fixed"
           ? expPlotBottom - (effectiveBaselineOffsetPct / 100) * expPlotH
           : padTop + expPlotH * (hasNegativePeaks ? 0.56 : 0.84);
+      // Whole descriptions are long: the tallest peak ends below them.
+      const describe = prefs.describeSignals && !isStacked && !isPrint && !assignModeRef.current;
+      const describedH = describe
+        ? (Math.max(0, ...mults.map((m) => describedText(m, s.nucleus).length)) + (prefs.showSignalNames ? 10 : 7)) * prefs.peakLabelSize * 0.62 + 40
+        : 0;
+      const singleYRange = Math.min(
+        expPlotH * (hasNegativePeaks || isDept ? 0.42 : 0.72),
+        describe
+          ? Math.max(60, activeBaselineY - padTop - describedH)
+          : // In a low view the top row of names and shifts stays free as well.
+            prefs.showSignalNames && mults.length > 0 && prefs.peakLabelPlacement !== "above_peak"
+            ? Math.max(60, activeBaselineY - padTop - prefs.peakLabelSize * 4.5 - 26)
+            : Infinity,
+      );
       const primaryActiveYRange = isStacked
         ? laneH * (hasNegativePeaks ? 0.40 : 0.78) * s.yScale
-        : expPlotH * (hasNegativePeaks || isDept ? 0.42 : 0.72) * s.yScale;
+        : singleYRange * s.yScale;
       const resolvedPrimaryTraceColor = isPrint ? "#000000" : prefs.traceColor || pal.trace;
       const resolvedPrimaryLineWidth = prefs.traceLineWidth;
       plotMetricsRef.current = {
@@ -3257,6 +3384,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         readonly id: string;
         readonly ppm: number;
         readonly text: string;
+        /** Description between the shift and the peak. */
+        readonly note?: string;
+        /** M1, M2… in the top row. */
+        readonly name?: string;
         readonly peakX: number;
         readonly peakY: number;
         readonly intensity: number;
@@ -3269,6 +3400,25 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const envMaxAbsForLabels = env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1;
       const yPxPerUnitForLabels = primaryActiveYRange / envMaxAbsForLabels;
 
+      // Descriptions stand right over their signals; with the shifts at the peaks they go between the two.
+      const notesApart = prefs.describeSignals && !assignModeRef.current && prefs.peakLabelPlacement !== "above_peak";
+      const pendingNotes: {
+        readonly id: string;
+        readonly ppm: number;
+        readonly text: string;
+        readonly x: number;
+        readonly xMin: number;
+        readonly xMax: number;
+        readonly color: string;
+        readonly bold: boolean;
+      }[] = [];
+      /** The highest point of the trace between two places of the plot. */
+      const traceTop = (x0: number, x1: number): number => {
+        let best = 0;
+        for (let x = x0; x <= x1; x += 2) best = Math.max(best, sampleEnvelopeLocalPeakValue(env, xToPpm(x, cssW), 2));
+        return activeBaselineY - best * yPxPerUnitForLabels;
+      };
+
       const queuePeakLabel = (
         targetId: string,
         peakPpm: number,
@@ -3276,6 +3426,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         baseColor: string,
         boldLine: boolean,
         isManual: boolean,
+        note?: string,
+        name?: string,
       ): void => {
         if (anchorX < PAD_LEFT || anchorX > cssW - PAD_RIGHT) return;
         const val = sampleEnvelopeLocalPeakValue(env, peakPpm, 3);
@@ -3285,6 +3437,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           id: targetId,
           ppm: peakPpm,
           text: peakPpm.toFixed(effectivePeakDecimals),
+          note,
+          name,
           peakX: anchorX,
           peakY: clampedPeakY,
           intensity: Math.abs(val),
@@ -3315,8 +3469,62 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
         const badgeRowEndX = [-Infinity, -Infinity];
         const minLabelGap = 4;
+        // The numbers stand under the brackets in one row; where they would have to move aside, in two.
+        const oneRow = assignModeRef.current && !figure;
+        const turned = !oneRow && prefs.integralLabelOrientation === "vertical";
+        const badged = prefs.integralLabelStyle === "badge";
+        ctx.font = resolveSpectraFont(prefs.integralLabelFont, prefs.integralLabelSize, 600);
+        const numberText = (m: MultipletDto): string => {
+          const h = multipletNormalizedH(m);
+          return h === null ? "—" : integralText(h, prefs.integralDecimals);
+        };
+        const numberH = turned
+          ? Math.max(22, ...visible.map((v) => Math.ceil(ctx.measureText(numberText(v.m)).width) + (badged ? 8 : 4)))
+          : Math.max(13, Math.ceil(prefs.integralLabelSize + (badged ? 4 : 2)));
+        // Numbers that are too close move aside to both sides, with a line to their brackets.
+        const numberW = turned
+          ? Math.max(14, Math.ceil(prefs.integralLabelSize + (badged ? 6 : 2)))
+          : Math.max(24, ...visible.map((v) => Math.ceil(ctx.measureText(numberText(v.m)).width) + (badged ? 10 : 4)));
+        const inPlot = (x: number): number =>
+          Math.max(PAD_LEFT + numberW * 0.5, Math.min(cssW - PAD_RIGHT - numberW * 0.5, x));
+        const wantedXs = visible.map((v) => inPlot(0.5 * (v.xMin + v.xMax)));
+        const slots = (pitch: number): number[] | null => centredSlots(wantedXs, inPlot(-Infinity), inPlot(Infinity), pitch);
+        const movesAside = (xs: readonly number[] | null): boolean =>
+          xs === null || xs.some((x, i) => Math.abs(x - wantedXs[i]!) > 2);
+        const singleRow = oneRow ? null : slots(numberW + (turned ? 3 : 4));
+        // In two rows they alternate, and the line to a lower number goes between the two above it.
+        const rowGap = 7;
+        const twoRows = !oneRow && !turned && movesAside(singleRow) ? slots((numberW + rowGap) / 2) : null;
+        const numberXs = twoRows ?? singleRow;
+        const numberRows: number[] = [];
+        twoRows?.forEach((x, i) => {
+          const apart = i === 0 || x - twoRows[i - 1]! >= numberW + rowGap - 0.01;
+          numberRows.push(apart ? 0 : 1 - numberRows[i - 1]!);
+        });
+        const lead = numberXs !== null && (twoRows !== null || movesAside(numberXs)) ? 12 : 0;
+        const under = oneRow
+          ? 16
+          : turned || numberXs
+            ? numberH + 4 + lead + (numberRows.includes(1) ? numberH + 3 : 0)
+            : numberH * 2 + 5;
+        // Assign has room for one row only: each number stands right under its signal, the larger integrals first.
+        // The others come back as soon as the spectrum is zoomed in; the table below lists them all.
+        const shownIntegrals = new Set<string>();
+        if (assignModeRef.current && !figure) {
+          const taken: [number, number][] = [];
+          const rank = (m: MultipletDto): number =>
+            m.id === armedId || hlSet?.has(m.id) ? Infinity : Math.abs(multipletNormalizedH(m) ?? 0);
+          ctx.font = resolveSpectraFont(prefs.integralLabelFont, prefs.integralLabelSize, 600);
+          for (const { m, xMid } of [...visible].sort((a, b) => rank(b.m) - rank(a.m))) {
+            const w = Math.max(20, ctx.measureText(numberText(m)).width + 4);
+            const [x0, x1] = [xMid - w / 2, xMid + w / 2];
+            if (taken.some(([a, b]) => x0 < b + 2 && x1 > a - 2)) continue;
+            taken.push([x0, x1]);
+            shownIntegrals.add(m.id);
+          }
+        }
 
-        for (const { m, effHigh, effLow, xMin, xMax, xMid } of visible) {
+        for (const [index, { m, effHigh, effLow, xMin, xMax, xMid }] of visible.entries()) {
           const isArmed = !figure && armedId === m.id;
           const isHl = !figure && (hlSet?.has(m.id) ?? false);
           const isAssigned = assignedSet?.has(m.id) ?? false;
@@ -3343,12 +3551,29 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           }
 
           const tickColor = isArmed || isHl ? pal.selection : isAssigned ? "#10b981" : pal.axisLabel;
-          if (prefs.peakLabelMode === "all_peaks") {
+          const name = prefs.showSignalNames ? displayLabel : undefined;
+          if (notesApart) {
+            const text = describedText(m, s.nucleus);
+            const x = ppmToX(m.ppm_center, cssW, ppmL, ppmR);
+            if (text && x >= PAD_LEFT && x <= cssW - PAD_RIGHT)
+              pendingNotes.push({
+                id: m.id,
+                ppm: m.ppm_center,
+                text,
+                x,
+                xMin,
+                xMax,
+                color: prefs.peakLabelColor ? prefs.peakLabelColor : tickColor,
+                bold: isArmed || isHl,
+              });
+          }
+          if (prefs.peakLabelMode === "all_peaks" && (!prefs.describeSignals || assignModeRef.current || notesApart)) {
             const manualInside = (manualPeaksRef.current ?? []).filter(
               (pk) => Number.isFinite(pk.ppm) && pk.ppm >= effLow && pk.ppm <= effHigh,
             );
             for (const pk of manualInside) renderedManualPeakIds.add(pk.id);
             const linePpms = extractMultipletLinePpms(m, s.spectrometerMhz, manualInside);
+            const named = [...linePpms].sort((p, q) => p - q)[linePpms.length >> 1];
             for (const linePpm of linePpms) {
               const matchedManual = manualInside.find((pk) => Math.abs(pk.ppm - linePpm) <= 5e-4);
               const lineX = ppmToX(linePpm, cssW, ppmL, ppmR);
@@ -3359,9 +3584,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 matchedManual && !onePeakColor ? pal.accent : tickColor,
                 isArmed || isHl,
                 Boolean(matchedManual),
+                undefined,
+                linePpm === named ? name : undefined,
               );
             }
-          } else {
+          } else if (prefs.describeSignals && !assignModeRef.current) {
             queuePeakLabel(
               m.id,
               m.ppm_center,
@@ -3369,13 +3596,26 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               tickColor,
               isArmed || isHl,
               false,
+              notesApart ? undefined : describedText(m, s.nucleus) || undefined,
+              name,
+            );
+          } else if (!hasNoPeaks(m)) {
+            queuePeakLabel(
+              m.id,
+              m.ppm_center,
+              ppmToX(m.ppm_center, cssW, ppmL, ppmR),
+              tickColor,
+              isArmed || isHl,
+              false,
+              undefined,
+              name,
             );
           }
           if (!integrated || figure?.opts.integrals === false) continue;
 
           // True numerical cumulative integral curve from actual spectral samples with chord + bias/slope baseline subtraction
           const stepHVal = Math.abs(rawNormH ?? 1.0);
-          const stepBaseY = Math.min(expPlotBottom - 18, activeBaselineY + 6);
+          const stepBaseY = Math.min(expPlotBottom - under - 2, activeBaselineY + 6);
           const stepMaxH = isStacked ? Math.min(26, Math.max(10, laneH * 0.36)) : Math.min(48, Math.max(16, expPlotH * 0.22));
           const stepH = Math.min(stepMaxH, Math.max(10, stepHVal * 9));
           const cumSamples = computeTrueCumulativeIntegral(
@@ -3414,7 +3654,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           const topHandleY = Math.max(padTop + 8, Math.min(expPlotBottom - 20, stepBaseY - midSample.frac * stepH));
 
           // Multiplet bracket with left/right edge drag handles & clickable H-count label
-          const bracketY = expPlotBottom - 16;
+          const bracketY = expPlotBottom - under;
           ctx.strokeStyle = integralStroke;
           ctx.lineWidth = 1.2;
           ctx.beginPath();
@@ -3450,13 +3690,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             slope: biasState.slope,
           });
 
-          const hText = rawNormH != null ? rawNormH.toFixed(1).replace(/^-(0\.0)$/, "$1") : "—";
+          const hText = numberText(m);
           const intFontSize = prefs.integralLabelSize;
           const intFontStr = resolveSpectraFont(prefs.integralLabelFont, intFontSize, 600);
           ctx.font = intFontStr;
           const measuredTextW = Math.ceil(ctx.measureText(hText).width);
-          const isVerticalInt = prefs.integralLabelOrientation === "vertical";
-          const isBadgeInt = prefs.integralLabelStyle === "badge";
+          const underSignal = assignModeRef.current && !figure;
+          if (underSignal && !shownIntegrals.has(m.id)) continue;
+          const isVerticalInt = turned;
+          const isBadgeInt = badged;
           const bw = isVerticalInt
             ? Math.max(14, Math.ceil(intFontSize + (isBadgeInt ? 6 : 2)))
             : Math.max(24, measuredTextW + (isBadgeInt ? 10 : 4));
@@ -3465,23 +3707,33 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             : Math.max(13, Math.ceil(intFontSize + (isBadgeInt ? 4 : 2)));
 
           let bx = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT - bw, xMid - bw * 0.5));
-          let badgeRow = -1;
-          for (let r = 0; r < badgeRowEndX.length; r++) {
+          let badgeRow = underSignal ? 0 : numberXs ? (numberRows[index] ?? 0) : -1;
+          if (numberXs) bx = numberXs[index]! - bw * 0.5;
+          // Turned numbers that are too close move aside instead of taking a second row.
+          for (let r = 0; badgeRow < 0 && r < (isVerticalInt ? 1 : badgeRowEndX.length); r++) {
             if (bx >= badgeRowEndX[r]! + minLabelGap) {
               badgeRow = r;
               break;
             }
           }
           if (badgeRow === -1) {
-            badgeRow = badgeRowEndX[1]! < badgeRowEndX[0]! ? 1 : 0;
+            badgeRow = !isVerticalInt && badgeRowEndX[1]! < badgeRowEndX[0]! ? 1 : 0;
             bx = Math.min(cssW - PAD_RIGHT - bw, Math.max(bx, badgeRowEndX[badgeRow]! + minLabelGap));
           }
           badgeRowEndX[badgeRow] = bx + bw;
-          const by = isVerticalInt
-            ? Math.max(padTop + 4, bracketY - bh - 3)
-            : badgeRow === 0
-              ? bracketY + 2
-              : bracketY - bh - 3;
+          const by = bracketY + 2 + lead + (isVerticalInt || badgeRow === 0 ? 0 : bh + (twoRows ? 3 : 1));
+
+          if (lead > 0) {
+            const from = 0.5 * (xMin + xMax);
+            ctx.strokeStyle = isArmed || isHl ? pal.selection : integralStroke;
+            ctx.lineWidth = 0.95;
+            ctx.beginPath();
+            ctx.moveTo(from, bracketY);
+            ctx.lineTo(from, bracketY + 2);
+            ctx.lineTo(bx + bw * 0.5, bracketY + lead - 1);
+            ctx.lineTo(bx + bw * 0.5, by);
+            ctx.stroke();
+          }
 
           const resolvedIntColor =
             isArmed || isHl
@@ -3549,12 +3801,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         );
       }
 
+      let namesH = 0;
       // Render all visible peak labels using strictly monotonic non-crossing layout
       if (pendingPeakLabels.length > 0 && figure?.opts.peakLabels !== false) {
         pendingPeakLabels.sort((a, b) => a.peakX - b.peakX);
         const peakFontSize = prefs.peakLabelSize;
         const peakFontStr = resolveSpectraFont(prefs.peakLabelFont, peakFontSize, 600);
-        const isVerticalPeaks = prefs.peakLabelOrientation === "vertical";
+        const isVerticalPeaks = prefs.peakLabelOrientation === "vertical" || (prefs.describeSignals && !assignModeRef.current && !notesApart);
         const isAbovePeak = prefs.peakLabelPlacement === "above_peak";
         const slotMinX = PAD_LEFT + 6;
         const slotMaxX = Math.max(slotMinX, cssW - PAD_RIGHT - 6);
@@ -3568,6 +3821,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           if (w > maxTextW) maxTextW = w;
         }
         maxTextW = Math.ceil(Math.max(maxTextW, peakFontSize * 2.2));
+        // Descriptions stand in a row of their own under the shifts.
+        const shiftH = maxTextW;
+        const noteH = Math.ceil(
+          Math.max(0, ...pendingPeakLabels.map((l) => (l.note ? ctx.measureText(l.note).width : 0))),
+        );
+        if (noteH > 0) maxTextW += noteH + 10;
         const minPitch = isVerticalPeaks ? peakFontSize + 3 : maxTextW + 6;
         const maxSlots = Math.max(1, Math.floor(availW / minPitch) + 1);
 
@@ -3593,8 +3852,36 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           minPitch,
         );
 
+        // Names lie in the top row, also over turned shifts; where they are close they take turns in two or three.
+        const nameStep = Math.ceil(peakFontSize + 1);
+        const nameEnds: number[] = [];
+        const nameRows = selectedLabels.map((item, i) => {
+          if (!item.name) return -1;
+          const half = ctx.measureText(item.name).width * 0.5;
+          let row = nameEnds.findIndex((end) => labelXs[i]! - half > end + 2);
+          if (row < 0) row = nameEnds.length < 3 ? nameEnds.length : 2;
+          nameEnds[row] = labelXs[i]! + half;
+          return row;
+        });
+        namesH = nameEnds.length * nameStep;
+        const rowTop = padTop + namesH;
+        const drawName = (i: number, textTop: number): void => {
+          const row = nameRows[i]!;
+          if (row < 0) return;
+          const item = selectedLabels[i]!;
+          const half = ctx.measureText(item.name!).width * 0.5;
+          ctx.save();
+          ctx.font = peakFontStr;
+          ctx.fillStyle = item.color;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "alphabetic";
+          const y = isAbovePeak ? textTop - 2 - row * nameStep : padTop + namesH - 2 - row * nameStep;
+          ctx.fillText(item.name!, Math.max(PAD_LEFT + half, Math.min(cssW - PAD_RIGHT - half, labelXs[i]!)), y);
+          ctx.restore();
+        };
+
         if (isVerticalPeaks) {
-          const topLabelBottom = padTop + maxTextW + 4;
+          const topLabelBottom = rowTop + maxTextW + 4;
           const prevLabelBottoms: number[] = [];
           for (let i = 0; i < selectedLabels.length; i++) {
             const item = selectedLabels[i]!;
@@ -3619,6 +3906,19 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 }
               }
             }
+            // Without a description only the shift is there.
+            if (noteH > 0 && !item.note && !isAbovePeak) {
+              labelBottom = rowTop + shiftH + 4;
+              stemBottom = labelBottom + 6;
+              fanY = stemBottom + 10;
+              tickBottom = fanY + 6;
+            }
+            const noteW = item.note ? ctx.measureText(item.note).width : 0;
+            const shiftBottom = !item.note
+              ? labelBottom
+              : isAbovePeak
+                ? labelBottom - noteW - 10
+                : rowTop + shiftH + 4;
             prevLabelBottoms.push(labelBottom);
 
             // 3-segment non-crossing leader line: vertical tick -> diagonal fan -> vertical stem
@@ -3629,6 +3929,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             ctx.lineTo(item.peakX, fanY);
             ctx.lineTo(lx, stemBottom);
             ctx.lineTo(lx, labelBottom);
+            if (item.note) {
+              ctx.moveTo(lx, labelBottom - noteW - 5);
+              ctx.lineTo(lx, shiftBottom);
+            }
             ctx.stroke();
 
             if (item.isManual && !(figure && onePeakColor)) {
@@ -3651,22 +3955,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             ctx.font = peakFontStr;
             ctx.textAlign = "left";
             ctx.textBaseline = "middle";
-            ctx.fillText(item.text, 0, 0);
+            if (item.note) ctx.fillText(item.note, 0, 0);
+            ctx.fillText(item.text, labelBottom - shiftBottom, 0);
             ctx.restore();
+            drawName(i, shiftBottom - 2 - ctx.measureText(item.text).width);
 
             if (item.id !== "") peakHits.push({
               id: item.id,
               ppm: item.ppm,
               x: item.peakX,
               labelX: lx,
-              labelY: labelBottom - maxTextW - 2,
+              labelY: shiftBottom - shiftH - 2,
               labelW: peakFontSize + 4,
-              labelH: maxTextW + 4,
+              labelH: labelBottom - shiftBottom + shiftH + 4,
             });
           }
         } else {
           // Horizontal single-row strictly monotonic non-crossing layout
-          const topLabelY = padTop + 1;
+          const topLabelY = rowTop + 1;
           const textH = Math.ceil(peakFontSize + 2);
           for (let i = 0; i < selectedLabels.length; i++) {
             const item = selectedLabels[i]!;
@@ -3709,6 +4015,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             ctx.textAlign = "center";
             ctx.textBaseline = "top";
             ctx.fillText(item.text, lx, labelY);
+            drawName(i, labelY);
 
             const itemW = Math.ceil(ctx.measureText(item.text).width + 6);
             if (item.id !== "") peakHits.push({
@@ -3721,6 +4028,119 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               labelH: textH + 4,
             });
           }
+        }
+        ctx.restore();
+      }
+
+      if (pendingNotes.length > 0 && figure?.opts.peakLabels !== false) {
+        const size = prefs.peakLabelSize;
+        ctx.save();
+        ctx.font = resolveSpectraFont(prefs.peakLabelFont, size, 600);
+        const widths = pendingNotes.map((n) => ctx.measureText(n.text).width);
+        // The row of the shifts ends here.
+        const shiftRow = ctx.measureText("0".repeat(effectivePeakDecimals + 3)).width;
+        const ceiling = padTop + namesH + (prefs.peakLabelOrientation === "vertical" ? shiftRow : size) + 30;
+        const tops = pendingNotes.map((n) => traceTop(n.xMin, n.xMax));
+        const pitch = size + 3;
+        const minX = PAD_LEFT + 6;
+        const maxX = cssW - PAD_RIGHT - 6;
+        // Each text takes the free place nearest to the top of its own peak, the highest peaks first.
+        // Peaks have different heights, so texts side by side need no common row. A text without a
+        // free place nearby is left out until the spectrum is zoomed in.
+        interface Place {
+          readonly x: number;
+          readonly bottom: number;
+          readonly w: number;
+          readonly line: readonly [number, number, number, number] | null;
+        }
+        const taken: Place[] = [];
+        const half = pitch * 0.5;
+        const crosses = (p: NonNullable<Place["line"]>, q: NonNullable<Place["line"]>): boolean => {
+          const side = (a: typeof p, x: number, y: number): number =>
+            (a[2] - a[0]) * (y - a[1]) - (a[3] - a[1]) * (x - a[0]);
+          return (
+            side(p, q[0], q[1]) * side(p, q[2], q[3]) < 0 && side(q, p[0], p[1]) * side(q, p[2], p[3]) < 0
+          );
+        };
+        const through = (l: NonNullable<Place["line"]>, p: Place): boolean => {
+          for (let t = 0; t <= 1; t += 0.1) {
+            const x = l[0] + (l[2] - l[0]) * t;
+            const y = l[1] + (l[3] - l[1]) * t;
+            if (Math.abs(x - p.x) < half && y < p.bottom + 1 && y > p.bottom - p.w - 1) return true;
+          }
+          return false;
+        };
+        const order = pendingNotes.map((_, i) => i).sort((p, q) => tops[p]! - tops[q]!);
+        for (const i of order) {
+          const n = pendingNotes[i]!;
+          const w = widths[i]!;
+          let best: Place | null = null;
+          let bestCost = Infinity;
+          for (let step = 0; step <= 40; step++) {
+            const reach = step * 3;
+            if (reach >= bestCost) break;
+            for (const dx of step === 0 ? [0] : [reach, -reach]) {
+              const x = n.x + dx;
+              if (x < minX || x > maxX) continue;
+              const moved = Math.abs(dx) > 3;
+              // Over the trace and, where they are drawn, over the integral curves.
+              const curves = prefs.showIntegralCurves
+                ? regionHits
+                    .filter((r) => r.xMax >= x - half && r.xMin <= x + half)
+                    .map((r) => r.stepBaseY - r.stepH)
+                : [];
+              const under = Math.min(traceTop(x - half, x + half), ...curves);
+              let bottom = Math.min(under, moved ? tops[i]! - 8 : tops[i]!) - 6;
+              // A peak that leaves no room over it has the text beside it.
+              if (bottom - w < ceiling) bottom = ceiling + w;
+              if (bottom > under - 2) continue;
+              for (let again = true; again; ) {
+                const hit = taken.find(
+                  (t) => Math.abs(t.x - x) < pitch && bottom > t.bottom - t.w - 4 && bottom - w < t.bottom + 4,
+                );
+                again = hit !== undefined;
+                if (hit) bottom = hit.bottom - hit.w - 5;
+              }
+              if (bottom - w < ceiling - 0.5) continue;
+              const line: Place["line"] =
+                tops[i]! - 2 > bottom + 4 && (moved || tops[i]! - bottom > 14) ? [x, bottom + 2, n.x, tops[i]! - 2] : null;
+              const cost = Math.abs(dx) + 0.4 * Math.max(0, tops[i]! - 6 - bottom);
+              if (cost >= bestCost) continue;
+              const place = { x, bottom, w, line };
+              if (taken.some((t) => (line && (through(line, t) || (t.line && crosses(line, t.line)))) || (t.line && through(t.line, place))))
+                continue;
+              best = place;
+              bestCost = cost;
+            }
+          }
+          if (!best) continue;
+          taken.push(best);
+          const { x, bottom, line } = best;
+          ctx.strokeStyle = n.color;
+          ctx.fillStyle = n.color;
+          ctx.lineWidth = n.bold ? 1.45 : 0.95;
+          if (line) {
+            ctx.beginPath();
+            ctx.moveTo(line[0], line[1]);
+            ctx.lineTo(line[2], line[3]);
+            ctx.stroke();
+          }
+          ctx.save();
+          ctx.translate(x, bottom);
+          ctx.rotate(-Math.PI / 2);
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(n.text, 0, 0);
+          ctx.restore();
+          peakHits.push({
+            id: n.id,
+            ppm: n.ppm,
+            x: n.x,
+            labelX: x,
+            labelY: bottom - w - 2,
+            labelW: size + 4,
+            labelH: w + 4,
+          });
         }
         ctx.restore();
       }
@@ -3875,7 +4295,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
 
         if (showPrimary && env && env.numBins > 0) {
-          const activeYRange = expPlotH * (hasNegativePeaks || isDept ? 0.42 : 0.72) * s.yScale;
+          const activeYRange = singleYRange * s.yScale;
           drawActiveEnvelope(
             ctx,
             env,
@@ -5003,14 +5423,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     // Figure of the current view: the Layer-0 drawing code aimed at a file instead of the screen.
     // The plot area keeps its on-screen size; only the room taken by the toolbars is dropped.
     const renderFigure: RenderViewFigure = async (format, opts) => {
-      const rect = cachedRectRef.current;
+      // Copies can have a look of their own, the sheet included.
+      const look = copyLook();
+      const place = placeRef.current;
+      const screenRect = cachedRectRef.current;
+      const sheetOfCopy = look && isSpectraSheet(look.sheet) ? look.sheet : readSpectraSheet();
+      const paper = assignModeRef.current ? null : sheetSize(sheetOfCopy);
+      const box = container.getBoundingClientRect();
+      const copyPlace = { left: 0, top: 0, k: 1, paper: paper !== null };
+      const rect = { left: box.left, top: box.top, ...(paper ?? { width: box.width, height: box.height }) };
       const width = Math.max(1, Math.floor(rect.width));
-      const [screenTop, screenBottom] = screenPads();
       const hasHeader = opts.title !== "" || opts.info !== "";
       const top = hasHeader ? 30 : 10;
       const bottom = opts.axisLabel ? 38 : 24;
       // Paper keeps its size, whatever is written around the plot.
-      const around = placeRef.current.paper ? top + bottom : screenTop + screenBottom;
+      const around = paper
+        ? top + bottom
+        : padTopFor(topHudHeightRef.current, assignModeRef.current) +
+          padBottomFor(stateRef.current.activeHud, dockHeightRef.current, assignModeRef.current);
       const plotH = Math.max(40, Math.floor(rect.height) - around);
       const height = top + plotH + bottom;
       const draw = (ctx: CanvasRenderingContext2D, scale: number): void => {
@@ -5038,27 +5468,68 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (opts.insets) {
         await Promise.all(shownInsets().map((inset) => loadInset(inset).busy));
       }
-      try {
-        if (format === "png") {
-          const { scale, bitmapWidth, bitmapHeight } = computePngExportDimensions(width, height, 4);
-          const bitmap = document.createElement("canvas");
-          bitmap.width = bitmapWidth;
-          bitmap.height = bitmapHeight;
-          const ctx = bitmap.getContext("2d");
-          if (!ctx) throw new Error("2D canvas is unavailable");
-          draw(ctx, scale);
-          const blob = await new Promise<Blob | null>((resolve) => bitmap.toBlob(resolve, "image/png"));
-          if (!blob) throw new Error("the picture is too large for this browser");
-          return new Uint8Array(await blob.arrayBuffer());
-        }
-        const rec = new VectorRecorder(width, height);
-        draw(rec as unknown as CanvasRenderingContext2D, 1);
-        return format === "svg" ? new TextEncoder().encode(toSvg(rec)) : await toPdf(rec);
-      } finally {
-        // The drawing code also stores hit areas; refresh them for the screen layout.
-        layer0DirtyRef.current = true;
-        schedulerRef.current?.markDirty();
+      let ranged: { readonly state: SpectraState; readonly env: NonNullable<typeof envelopeRef.current> } | null = null;
+      if (opts.range) {
+        const at = stateRef.current;
+        const { left, right } = opts.range;
+        const { envelope } = await fetchSpectraFrameBinary({
+          num_bins: 2800,
+          ppm_left: left,
+          ppm_right: right,
+          ph0_deg: at.ph0Deg,
+          ph1_deg: at.ph1Deg,
+          pivot_ppm: at.pivotPpm,
+          arpls_enabled: at.arplsEnabled,
+          arpls_log10_lambda: at.arplsLog10Lambda,
+          solvent_ref_ppm: at.solventRefPpm,
+          dragging_phase: false,
+        });
+        ranged = { state: { ...at, ppmLeft: left, ppmRight: right, yScale: 1 }, env: envelope };
       }
+      // Drawn at once, and the screen has its own look and size back before anything is waited for.
+      const drawCopy = (ctx: CanvasRenderingContext2D, scale: number): void => {
+        const onScreen = displayPrefsRef.current;
+        const [screenState, screenEnv] = [stateRef.current, envelopeRef.current];
+        if (ranged) {
+          stateRef.current = ranged.state;
+          envelopeRef.current = ranged.env;
+        }
+        // How the height follows the zoom stays as on screen.
+        if (look)
+          displayPrefsRef.current = {
+            ...readSpectraDisplayPrefs(look.display),
+            panIntensityMode: onScreen.panIntensityMode,
+          };
+        placeRef.current = copyPlace;
+        cachedRectRef.current = rect;
+        try {
+          draw(ctx, scale);
+        } finally {
+          displayPrefsRef.current = onScreen;
+          stateRef.current = screenState;
+          envelopeRef.current = screenEnv;
+          placeRef.current = place;
+          cachedRectRef.current = screenRect;
+          // The drawing code also stores hit areas; refresh them for the screen layout.
+          layer0DirtyRef.current = true;
+          schedulerRef.current?.markDirty();
+        }
+      };
+      if (format === "png") {
+        const { scale, bitmapWidth, bitmapHeight } = computePngExportDimensions(width, height, 4);
+        const bitmap = document.createElement("canvas");
+        bitmap.width = bitmapWidth;
+        bitmap.height = bitmapHeight;
+        const ctx = bitmap.getContext("2d");
+        if (!ctx) throw new Error("2D canvas is unavailable");
+        drawCopy(ctx, scale);
+        const blob = await new Promise<Blob | null>((resolve) => bitmap.toBlob(resolve, "image/png"));
+        if (!blob) throw new Error("the picture is too large for this browser");
+        return new Uint8Array(await blob.arrayBuffer());
+      }
+      const rec = new VectorRecorder(width, height);
+      drawCopy(rec as unknown as CanvasRenderingContext2D, 1);
+      return format === "svg" ? new TextEncoder().encode(toSvg(rec)) : toPdf(rec);
     };
     if (renderFigureRef) renderFigureRef.current = renderFigure;
 
@@ -6375,7 +6846,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       };
       // Not before the mouse press is over: it would take the focus away from the field.
       window.setTimeout(() => {
-        setCalDraft(Math.abs(box.currentH).toFixed(1));
+        setCalDraft(Math.abs(box.currentH).toFixed(displayPrefsRef.current.integralDecimals));
         setCalPopover(next);
       }, 0);
     };
@@ -6967,7 +7438,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                     openIntegralCalPopover(matchingBox, curRect);
                   } else {
                     const normH = multipletNormalizedH(hitMultiplet) ?? 1.0;
-                    setCalDraft(Math.abs(normH).toFixed(1));
+                    setCalDraft(Math.abs(normH).toFixed(displayPrefsRef.current.integralDecimals));
                     setCalPopover({
                       id: hitMultiplet.id,
                       label: multipletDisplayLabel(hitMultiplet),
@@ -7198,6 +7669,32 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         if (hoveredPeakMarkerRef.current?.id !== nextPeakHover?.id) {
           hoveredPeakMarkerRef.current = nextPeakHover;
           hoverChanged = true;
+        }
+        if (!assignModeRef.current && displayPrefsRef.current.describeSignals) {
+          // The description is the later one of the two labels of a signal.
+          const on = [...peakMarkerHitsRef.current].reverse().find(
+            (h) =>
+              Math.abs(xCss - h.labelX) <= h.labelW * 0.5 + 2 &&
+              yCss >= h.labelY &&
+              yCss <= h.labelY + (h.labelH ?? 18) &&
+              multipletsRef.current.some((m) => m.id === h.id),
+          );
+          keepSignalActions(
+            on
+              ? {
+                  id: on.id,
+                  mark: {
+                    left: on.labelX - on.labelW * 0.5 - 1,
+                    top: on.labelY - 1,
+                    width: on.labelW + 2,
+                    height: (on.labelH ?? 18) + 2,
+                  },
+                  // Right below the text, so that the descriptions beside it stay in reach.
+                  x: viewOffset.x + Math.max(4, Math.min(rect.width - 200, on.labelX - 12)),
+                  y: viewOffset.y + on.labelY + (on.labelH ?? 18) + 1,
+                }
+              : null,
+          );
         }
         const nextImpurityHover = findImpurityPillAt(xCss, yCss);
         if (hoveredImpurityIdxRef.current !== nextImpurityHover) {
@@ -7908,6 +8405,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
   useEffect(() => layoutSheetRef.current(), [sheet, hasLoadedSpectrum]);
 
+  /** The frame around the description that the buttons belong to. */
+  const markOnStage = (m: SignalActions["mark"]) => {
+    const { left, top, k, paper } = placeRef.current;
+    return paper
+      ? { left: left + m.left * k, top: top + m.top * k, width: m.width * k, height: m.height * k }
+      : m;
+  };
   /** Where a small form goes that was placed in the drawing; `above` of it must stay clear of the numbers below. */
   const onStage = (x: number, y: number, above: number): { left: number; top: number } => {
     const { left, top, k, paper } = placeRef.current;
@@ -8125,6 +8629,45 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         </form>
       )}
 
+      {!assignMode && signalActions && (
+        <div className="spectra-signal-mark" style={markOnStage(signalActions.mark)} aria-hidden="true" />
+      )}
+      {!assignMode && signalActions && (
+        <div
+          className="spectra-signal-actions"
+          style={onStage(signalActions.x, signalActions.y, 0)}
+          onMouseEnter={() => keepSignalActions(signalActions)}
+          onMouseLeave={() => keepSignalActions(null)}
+        >
+          <button
+            type="button"
+            title="Multiplicity and J from the peaks of this signal: those placed by hand, or those found"
+            onClick={() => onCalculateJ?.(signalActions.id)}
+          >
+            Calculate J
+          </button>
+          <button
+            type="button"
+            title="Describe it as a multiplet (m), without J"
+            onClick={() => onSetMultiplet?.(signalActions.id)}
+          >
+            As multiplet
+          </button>
+          {onPickFor && (
+            <button
+              type="button"
+              title="Then click the other peaks of this signal: a doublet, a quartet, a septet. Other peaks may lie between."
+              onClick={() => {
+                onPickFor(signalActions.id);
+                setSignalActions(null);
+              }}
+            >
+              Add peak
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Integral calibration popover */}
       {!assignMode && calPopover && (
         <form
@@ -8329,7 +8872,18 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 >
                   Integrals
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={displayPopoverTab === "range"}
+                  className={`spectra-seg-btn ${displayPopoverTab === "range" ? "is-active" : ""}`}
+                  onClick={() => setDisplayPopoverTab("range")}
+                >
+                  Range
+                </button>
               </div>
+
+              {displayPopoverTab === "range" && <PaperRangeSettings />}
 
               {displayPopoverTab === "trace" && (
                 <>
@@ -8512,6 +9066,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  <label className="spectra-display-check">
+                    <input
+                      type="checkbox"
+                      checked={displayPrefs.showSignalNames}
+                      onChange={(e) => updateDisplayPrefs({ showSignalNames: e.target.checked })}
+                    />
+                    <span>Signal names (M1, M2…)</span>
+                  </label>
 
                   <div className="spectra-display-row">
                     <span className="spectra-display-label">Orientation</span>
@@ -8708,6 +9271,23 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                     </div>
                   </div>
 
+                  <div className="spectra-display-row">
+                    <span className="spectra-display-label">Decimals</span>
+                    <div className="spectra-seg-group" role="group" aria-label="Integral decimal places">
+                      {INTEGRAL_DECIMALS.map((dec) => (
+                        <button
+                          key={dec}
+                          type="button"
+                          className={`spectra-seg-btn ${displayPrefs.integralDecimals === dec ? "is-active" : ""}`}
+                          aria-pressed={displayPrefs.integralDecimals === dec}
+                          onClick={() => updateDisplayPrefs({ integralDecimals: dec })}
+                        >
+                          {dec}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <label className="spectra-display-slider">
                     <span>Font size: {displayPrefs.integralLabelSize.toFixed(1)} px</span>
                     <input
@@ -8746,6 +9326,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   </div>
                 </div>
               )}
+              <CopyLookSettings />
             </div>
           )}
 
@@ -8868,6 +9449,20 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             >
               <kbd>F</kbd> Full
             </button>
+            {onPublicationRange && (
+              <button
+                type="button"
+                className="pill-action"
+                title="The range for a paper. Other bounds: Display, Range, or for this spectrum alone in the right panel, Figure Export. (⇧F)"
+                onClick={() => {
+                  paneWindowsRef.current.clear();
+                  paneYScaleRef.current.clear();
+                  onPublicationRange();
+                }}
+              >
+                <kbd>⇧F</kbd> Paper
+              </button>
+            )}
             <button
               type="button"
               className={`pill-action ${state.boxZoomActive ? "is-active" : ""}`}
@@ -8904,6 +9499,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               title="Zoom inset: click, then drag across the signals to enlarge (or Alt+drag)"
             >
               Inset
+            </button>
+            <button
+              type="button"
+              className={`pill-action ${displayPrefs.describeSignals ? "is-active" : ""}`}
+              aria-pressed={displayPrefs.describeSignals}
+              onClick={toggleDescription}
+              title="Show multiplicity, J and number of H on every signal (D)"
+            >
+              <kbd>D</kbd> Description
             </button>
             <button
               type="button"

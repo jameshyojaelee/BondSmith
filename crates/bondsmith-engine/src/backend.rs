@@ -258,6 +258,13 @@ impl UpdateRecipeRequest {
 const TOPSPIN_SHOWN: &str =
     "The TopSpin result is shown as it is. Switch to Reprocessed to change the processing.";
 
+fn is_analysis_step(step: &str) -> bool {
+    matches!(
+        step.split_whitespace().next().unwrap_or_default().to_ascii_lowercase().as_str(),
+        "pp" | "int"
+    )
+}
+
 /// What happens to a Bruker 1D spectrum when it is opened.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -269,6 +276,8 @@ pub struct SpectrumOpenOptions {
     pub solvent_reference: bool,
     pub line_broadening: bool,
     pub zero_fill: u32,
+    /// The steps, as commands (`lb 0.3`, `apk`, `pp`...), in place of the switches above.
+    pub sequence: Option<Vec<String>>,
 }
 
 impl Default for SpectrumOpenOptions {
@@ -280,13 +289,80 @@ impl Default for SpectrumOpenOptions {
             solvent_reference: true,
             line_broadening: true,
             zero_fill: 0,
+            sequence: None,
         }
     }
 }
 
 impl SpectrumOpenOptions {
+    /// The steps that work on the spectrum itself, from the first peak picking or integration on.
+    fn later_steps(&self) -> String {
+        let steps = self.sequence.as_deref().unwrap_or_default();
+        let at = steps.iter().position(|s| is_analysis_step(s)).unwrap_or(steps.len());
+        steps[at..].join("; ")
+    }
+
+    /// Recipe of a sequence up to its first analysis step. What is not in the sequence is not done.
+    fn sequence_recipe(&self, steps: &[String], exp: &Bruker1D) -> DspRecipe1D {
+        let mut recipe = SpectrumOpenOptions {
+            auto_phase: false,
+            baseline: false,
+            solvent_reference: false,
+            line_broadening: false,
+            zero_fill: 0,
+            sequence: None,
+            ..self.clone()
+        }
+        .recipe(exp);
+        let usual = DspRecipe1D::for_experiment(exp);
+        for step in steps.iter().take_while(|s| !is_analysis_step(s)) {
+            let mut words = step.split_whitespace();
+            let verb = words.next().unwrap_or_default().to_ascii_lowercase();
+            let number = |w: Option<&str>| w.and_then(|w| w.parse::<f64>().ok()).filter(|v| v.is_finite());
+            let (first, second) = (number(words.next()), number(words.next()));
+            match verb.as_str() {
+                "lb" => {
+                    recipe.apodization = match first {
+                        Some(hz) => Apodization::Em { lb_hz: hz.clamp(0.0, 50.0) },
+                        None => usual.apodization,
+                    };
+                }
+                "gm" => {
+                    recipe.apodization = Apodization::Gm {
+                        lb_hz: first.unwrap_or(-1.0),
+                        gb: second.unwrap_or(0.15).clamp(0.01, 1.0),
+                    };
+                }
+                "sinm" => {
+                    recipe.apodization = Apodization::Sine { ssb: first.unwrap_or(2.0).clamp(1.0, 16.0) };
+                }
+                "qsin" => {
+                    recipe.apodization = Apodization::Qsine { ssb: first.unwrap_or(2.0).clamp(1.0, 16.0) };
+                }
+                "zf" => {
+                    let times = first.unwrap_or(2.0).clamp(1.0, 8.0) as usize;
+                    let td = if exp.acqus.td >= 2 { exp.acqus.td / 2 } else { exp.fid.len() }.max(64);
+                    recipe.zero_fill_size =
+                        Some(td.saturating_mul(times).next_power_of_two().min(1 << 20));
+                }
+                "efp" => {
+                    recipe.apodization = usual.apodization;
+                    recipe.manual_phase = None;
+                }
+                "apk" | "pk" => recipe.manual_phase = None,
+                "abs" | "absn" | "bc" => recipe.baseline = usual.baseline.clone(),
+                "sref" => recipe.auto_reference = true,
+                _ => {}
+            }
+        }
+        recipe
+    }
+
     /// Processing of a freshly opened FID with these settings.
     fn recipe(&self, exp: &Bruker1D) -> DspRecipe1D {
+        if let Some(steps) = &self.sequence {
+            return self.sequence_recipe(steps, exp);
+        }
         let mut recipe = DspRecipe1D::for_experiment(exp);
         if !self.auto_phase {
             recipe.manual_phase = Some(PhaseParams::default());
@@ -497,6 +573,9 @@ pub struct SelectCompoundSpectrumResultDto {
     pub spectra_1d: Option<SpectraLoadedDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectra_2d: Option<crate::v05_dto::Spectrum2DSummaryDto>,
+    /// The peaks of this 2D spectrum were changed by hand and are shown as they were left.
+    #[serde(default)]
+    pub markers_2d_edited: bool,
     pub message: String,
 }
 
@@ -4592,6 +4671,20 @@ impl EngineCore {
             .collect()
     }
 
+    /// Lists the open files in a new order, a permutation of their ids. Nothing in them changes.
+    pub fn reorder_study_files(&mut self, order: &[u32]) -> Result<Vec<StudyFileDto>, String> {
+        let entries = &self.files.entries;
+        let all = order.len() == entries.len()
+            && entries.iter().all(|(id, _)| order.iter().filter(|o| *o == id).count() == 1);
+        if !all {
+            return Err("the list of open files has changed; try again".to_owned());
+        }
+        self.files
+            .entries
+            .sort_by_key(|(id, _)| order.iter().position(|o| o == id));
+        Ok(self.study_files())
+    }
+
     /// Returns `true` if any parked (non-active) open study file has unsaved changes.
     #[must_use]
     pub fn has_other_dirty_files(&self) -> bool {
@@ -5575,6 +5668,7 @@ impl EngineCore {
                 source_path: sess.public_source_path(),
                 spectra_1d: Some(dto),
                 spectra_2d: None,
+                markers_2d_edited: false,
                 message: format!("Selected 1D spectrum {}", sess.name),
             });
         }
@@ -5592,6 +5686,7 @@ impl EngineCore {
                 source_path: None,
                 spectra_1d: None,
                 spectra_2d: None,
+                markers_2d_edited: false,
                 message: format!("Selected persisted 1D spectrum {}", pers.meta.id),
             });
         }
@@ -5649,6 +5744,7 @@ impl EngineCore {
             if spectra_2d.is_some() {
                 self.set_loaded_2d(&id_owned);
             }
+            let markers_2d_edited = spectra_2d.is_some() && self.states_2d.get(&id_owned).is_some_and(|s| s.edited);
             return Ok(SelectCompoundSpectrumResultDto {
                 ok: true,
                 spectrum_id: id_owned,
@@ -5658,6 +5754,7 @@ impl EngineCore {
                 source_path: path_owned,
                 spectra_1d: None,
                 spectra_2d,
+                markers_2d_edited,
                 message: format!("Selected {dim} dataset {name_owned}"),
             });
         }
@@ -5700,6 +5797,7 @@ impl EngineCore {
                 source_path: public_path,
                 spectra_1d: Some(dto),
                 spectra_2d: None,
+                markers_2d_edited: false,
                 message: format!("Switched to 1D spectrum {chosen_name}"),
             });
         }
@@ -5737,6 +5835,7 @@ impl EngineCore {
                         source_path: public_path,
                         spectra_1d: Some(dto),
                         spectra_2d: None,
+                        markers_2d_edited: false,
                         message: format!("Switched to 1D spectrum {chosen_name}"),
                     });
                 }
@@ -5755,6 +5854,7 @@ impl EngineCore {
                         source_path: None,
                         spectra_1d: None,
                         spectra_2d: None,
+                        markers_2d_edited: false,
                         message: format!("Selected persisted 1D spectrum {chosen_name}"),
                     });
                 }
@@ -5949,12 +6049,40 @@ impl EngineCore {
                 crate::v05_engine::State2D {
                     recipe: s.recipe.clone(),
                     cross_peaks: s.cross_peaks.clone(),
+                    edited: self.states_2d.get(spectrum_id).is_some_and(|before| before.edited),
                 }
             })
         });
         if let Some(state) = state {
             self.states_2d.insert(spectrum_id.clone(), state);
         }
+    }
+
+    /// Peaks of the 2D spectrum now loaded as they were left by hand: placed, moved or removed. They
+    /// are saved with the study and not picked again on opening.
+    pub fn set_2d_markers(
+        &mut self,
+        dataset_id: &str,
+        mut markers: Vec<crate::v05_dto::CrossPeak2DDto>,
+    ) -> Result<(), String> {
+        markers.retain(|p| [p.f2_ppm, p.f1_ppm, p.intensity, p.volume, p.snr].iter().all(|v| v.is_finite()));
+        markers.truncate(10_000);
+        {
+            let mut inner = self.v05.inner.lock().map_err(|_| "v05 session lock poisoned".to_owned())?;
+            let session = inner
+                .active_2d
+                .as_mut()
+                .filter(|s| s.dataset_id == dataset_id)
+                .ok_or_else(|| "this 2D spectrum is no longer open".to_owned())?;
+            session.cross_peaks = markers;
+        }
+        self.keep_2d_state();
+        let spectrum_id = self.loaded_2d.as_ref().filter(|(id, _)| id == dataset_id).map(|(_, id)| id.clone());
+        if let Some(state) = spectrum_id.and_then(|id| self.states_2d.get_mut(&id)) {
+            state.edited = true;
+        }
+        self.mark_dirty();
+        Ok(())
     }
 
     /// Note that the 2D spectrum now loaded is the one with `spectrum_id` in this study.
@@ -7440,6 +7568,7 @@ impl EngineCore {
         started: Instant,
         mark_dirty: bool,
     ) -> Result<SpectraLoadedDto, String> {
+        let was_dirty = self.dirty;
         let mut recipe = self.open_options.recipe(&exp);
         // A folder without `1r` is processed from its FID; a `1r`-only folder without a raw FID
         // stays in editable mode because the Reprocessed/TopSpin switch is hidden without a FID.
@@ -7550,10 +7679,31 @@ impl EngineCore {
         self.manual_peaks.clear();
         // Only drop assignments targeting the replaced/reloaded spectrum; preserve parked spectra.
         self.assignments.retain(|link| link.spectrum_id != active_sid);
+        let dto = self.run_later_steps(started).unwrap_or(dto);
         if mark_dirty {
             self.mark_dirty();
+        } else {
+            self.dirty = was_dirty;
         }
         Ok(dto)
+    }
+
+    /// Runs the steps of the opening sequence that come after the processing. They are part of the
+    /// opening, so they leave no undo steps of their own.
+    fn run_later_steps(&mut self, started: Instant) -> Option<SpectraLoadedDto> {
+        let steps = self.open_options.later_steps();
+        let session = self.bruker.as_ref()?;
+        if steps.is_empty() || shows_topspin(&session.exp, &session.recipe) {
+            return None;
+        }
+        let undo = self.undo_stack.clone();
+        let _ = crate::v12_ops::exec_spectroscopy_cli(self, &steps, None);
+        self.undo_stack = undo;
+        Some(build_spectra_dto(
+            self.bruker.as_ref()?,
+            &self.manual_peaks,
+            started.elapsed().as_secs_f64() * 1000.0,
+        ))
     }
 
     pub fn open_bruker_1d(&mut self, folder_path: &str) -> Result<SpectraLoadedDto, String> {
@@ -8054,6 +8204,11 @@ impl EngineCore {
             started.elapsed().as_secs_f64() * 1000.0,
         );
         self.mark_dirty();
+        if req.restart
+            && let Some(after) = self.run_later_steps(started)
+        {
+            return Ok(after);
+        }
 
         Ok(dto)
     }
@@ -21319,6 +21474,40 @@ mod tests {
     }
 
     #[test]
+    fn markers_of_a_2d_spectrum_stay_as_they_were_left() {
+        use crate::v05_engine as v5;
+        let tmp = std::env::temp_dir().join(format!("bondsmith-2d-markers-{}", Uuid::now_v7().simple()));
+        let dir = tmp.join("A");
+        write_synthetic_bruker_2d_dir(&dir, "A");
+        let mut e = EngineCore::new();
+        let v05 = e.v05_session();
+        let sum = v5::nmr_load_2d_spectrum_with_options_impl(dir.to_str().unwrap(), false, &v05).unwrap();
+        v5::attach_2d_summary_to_engine(&mut e, &sum);
+        let active = e.active_extra_spectrum_id.clone().unwrap();
+        assert!(!e.select_compound_spectrum(&active).unwrap().markers_2d_edited);
+        let first = v05.inner.lock().unwrap().active_2d.as_ref().unwrap().cross_peaks[0].clone();
+
+        // A place beside the peak leads to its top; a place in the noise stays as it is.
+        let (f2, f1, top) = v5::nmr_2d_peak_at_impl(first.f2_ppm + 0.02, first.f1_ppm + 0.3, 0.2, 3.0, &v05).unwrap();
+        assert!((f2 - first.f2_ppm).abs() < 0.05 && (f1 - first.f1_ppm).abs() < 1.5, "{f2} {f1}");
+        assert!(top.abs() >= first.intensity.abs() * 0.99);
+
+        let dataset = v05.inner.lock().unwrap().active_2d.as_ref().unwrap().dataset_id.clone();
+        let mine = crate::v05_dto::CrossPeak2DDto { id: "cp_manual_1".to_owned(), f2_ppm: 3.3, f1_ppm: 44.0, ..first };
+        assert!(e.set_2d_markers("another", vec![mine.clone()]).is_err());
+        e.set_2d_markers(&dataset, vec![mine.clone()]).unwrap();
+        let path = tmp.join("study.chemz");
+        e.save_study(&path).unwrap();
+        let mut back = EngineCore::new();
+        back.open_document(&path).unwrap();
+        let id = back.list_compound_spectra(None).unwrap().into_iter().find(|s| s.dimension == "2d").unwrap().id;
+        let shown = back.select_compound_spectrum(&id).unwrap();
+        assert!(shown.markers_2d_edited);
+        assert_eq!(shown.spectra_2d.unwrap().cross_peaks, vec![mine]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn processing_and_peaks_of_2d_spectra_survive_selecting_and_saving() {
         use crate::v05_dto::Process2DSpectrumRequestDto;
         use crate::v05_engine as v5;
@@ -21609,6 +21798,14 @@ mod tests {
         assert_ne!(id_a, id_b);
         assert_eq!(e.study_files().len(), 2);
         assert_eq!(e.properties.label, "Beta");
+
+        // The order of the files is the user's; the one on screen stays.
+        let ids = |files: Vec<StudyFileDto>| files.iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids(e.reorder_study_files(&[id_b, id_a]).unwrap()), [id_b, id_a]);
+        assert_eq!((e.active_file_id(), e.properties.label.as_str()), (id_b, "Beta"));
+        assert!(e.reorder_study_files(&[id_b]).is_err());
+        assert!(e.reorder_study_files(&[id_b, id_b]).is_err());
+        assert_eq!(ids(e.reorder_study_files(&[id_a, id_b]).unwrap()), [id_a, id_b]);
 
         // Re-opening `study_a.chemz` via a non-canonical path (`./study_a.chemz`) must focus
         // the existing tab instead of opening a duplicate tab bound to the same path.
@@ -21921,6 +22118,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn opening_runs_the_sequence_of_steps() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/oracle/fixtures/bmrb/bmse000001_1H");
+        let open = |steps: &[&str]| {
+            let mut e = EngineCore::new();
+            e.open_options.sequence = Some(steps.iter().map(|s| (*s).to_owned()).collect());
+            e.open_bruker_1d(fixture.to_str().unwrap()).unwrap();
+            e
+        };
+        let usual = {
+            let mut e = EngineCore::new();
+            e.open_bruker_1d(fixture.to_str().unwrap()).unwrap();
+            e.bruker.unwrap().recipe
+        };
+        // The sequence offered first does what opening always did.
+        assert_eq!(open(&["lb", "ft", "apk", "abs", "sref"]).bruker.unwrap().recipe, usual);
+
+        let bare = open(&["ft"]).bruker.unwrap().recipe;
+        assert_eq!(bare.apodization, Apodization::None);
+        assert!(bare.manual_phase.is_some() && !bare.auto_reference);
+        assert!(matches!(bare.baseline, BaselineMethod::None));
+
+        // The last of two windows counts.
+        let last = open(&["lb 2", "gm -1 0.2", "apk"]).bruker.unwrap().recipe;
+        assert_eq!(last.apodization, Apodization::Gm { lb_hz: -1.0, gb: 0.2 });
+
+        // Peaks are picked as part of the opening, which leaves nothing to undo.
+        let mut picked = open(&["lb 0.5", "apk", "abs", "pp"]);
+        assert!(!picked.multiplets.is_empty());
+        assert!(picked.undo_stack.is_empty());
+        picked
+            .reprocess_bruker_recipe(UpdateRecipeRequest { restart: true, ..UpdateRecipeRequest::default() })
+            .unwrap();
+        assert!(!picked.multiplets.is_empty());
+        assert_eq!(picked.undo_stack.len(), 1);
+        // Steps after the picking keep their place.
+        let after = open(&["apk", "pp", "lb 3"]);
+        assert_eq!(after.bruker.unwrap().recipe.apodization, Apodization::Em { lb_hz: 3.0 });
     }
 
     #[test]

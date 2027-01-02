@@ -186,6 +186,9 @@ pub struct Loaded2DSession {
 pub struct State2D {
     pub recipe: DspRecipe2D,
     pub cross_peaks: Vec<CrossPeak2DDto>,
+    /// The peaks were changed by hand, so they are not to be picked again on opening.
+    #[serde(default)]
+    pub edited: bool,
 }
 
 /// Maximum size of a single packaged raw 2D blob (`64 MiB`).
@@ -1693,6 +1696,65 @@ pub fn nmr_load_2d_spectrum_with_options_impl(
     ))
 }
 
+/// Top of the peak at a place of the open 2D spectrum: climbs to the highest point within the given
+/// distance. Returns `(f2, f1, intensity)`, or the place itself when there is only noise.
+pub fn nmr_2d_peak_at_impl(
+    f2_ppm: f64,
+    f1_ppm: f64,
+    f2_reach: f64,
+    f1_reach: f64,
+    v05: &V05SessionState,
+) -> Result<(f64, f64, f64), String> {
+    if ![f2_ppm, f1_ppm, f2_reach, f1_reach].iter().all(|v| v.is_finite()) {
+        return Err("place in the 2D spectrum must be finite".to_owned());
+    }
+    let guard = v05.inner.lock().map_err(|_| "v05 session lock poisoned".to_owned())?;
+    let p = &guard.active_2d.as_ref().ok_or_else(|| "no 2D NMR spectrum loaded".to_owned())?.processed;
+    let (rows, cols) = (p.rows_f1, p.cols_f2);
+    if rows == 0 || cols == 0 {
+        return Err("the 2D spectrum is empty".to_owned());
+    }
+    // Both axes run from high to low ppm.
+    let nearest = |axis: &[f64], at: f64| {
+        let k = axis.partition_point(|v| *v > at).min(axis.len() - 1);
+        if k > 0 && (axis[k - 1] - at).abs() < (axis[k] - at).abs() { k - 1 } else { k }
+    };
+    let value = |r: usize, c: usize| p.real[r * cols + c];
+    let (mut r, mut c) = (nearest(&p.f1_ppm_axis, f1_ppm), nearest(&p.f2_ppm_axis, f2_ppm));
+    loop {
+        let sign = value(r, c).signum();
+        let mut best = (r, c);
+        for rr in r.saturating_sub(1)..=(r + 1).min(rows - 1) {
+            for cc in c.saturating_sub(1)..=(c + 1).min(cols - 1) {
+                if (p.f1_ppm_axis[rr] - f1_ppm).abs() <= f1_reach.abs()
+                    && (p.f2_ppm_axis[cc] - f2_ppm).abs() <= f2_reach.abs()
+                    && value(rr, cc) * sign > value(best.0, best.1) * sign
+                {
+                    best = (rr, cc);
+                }
+            }
+        }
+        if best == (r, c) {
+            break;
+        }
+        (r, c) = best;
+    }
+    let top = value(r, c);
+    if !(top.abs() > 4.0 * effective_noise_sigma(p)) {
+        return Ok((f2_ppm, f1_ppm, top));
+    }
+    // A parabola through the neighbours finds the top between two points.
+    let between = |axis: &[f64], k: usize, low: f64, high: f64| {
+        let bend = low - 2.0 * top + high;
+        let shift = if bend.abs() > 1e-12 { (0.5 * (low - high) / bend).clamp(-0.5, 0.5) } else { 0.0 };
+        let step = if shift < 0.0 { axis[k] - axis[k - 1] } else { axis[k + 1] - axis[k] };
+        axis[k] + shift * step
+    };
+    let f2 = if c > 0 && c + 1 < cols { between(&p.f2_ppm_axis, c, value(r, c - 1), value(r, c + 1)) } else { p.f2_ppm_axis[c] };
+    let f1 = if r > 0 && r + 1 < rows { between(&p.f1_ppm_axis, r, value(r - 1, c), value(r + 1, c)) } else { p.f1_ppm_axis[r] };
+    Ok((f2, f1, top))
+}
+
 /// Clears all cross-peak markers on the active 2D NMR session and returns the updated summary.
 pub fn nmr_clear_2d_peaks_impl(v05: &V05SessionState) -> Result<Spectrum2DSummaryDto, String> {
     let started = Instant::now();
@@ -2376,8 +2438,18 @@ struct Export2DSpecOptions<'a> {
     height_pt: f64,
     pos_rgba: u32,
     neg_rgba: u32,
+    gradient: bool,
     include_projections: bool,
     include_cross_peaks: bool,
+}
+
+/// Colour of a level at `t`, from 0 for the lowest to 1 for the highest, as on the screen.
+fn gradient_rgba(color: u32, t: f64) -> u32 {
+    let (to, k) = if t < 0.5 { (255.0, 0.62 * (1.0 - t * 2.0)) } else { (0.0, 0.6 * (t * 2.0 - 1.0)) };
+    let [r, g, b, a] = color.to_be_bytes();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mix = |v: u8| (f64::from(v) + (to - f64::from(v)) * k).round() as u8;
+    u32::from_be_bytes([mix(r), mix(g), mix(b), a])
 }
 
 fn build_2d_export_spec_from_session(
@@ -2395,11 +2467,18 @@ fn build_2d_export_spec_from_session(
         )
         .map_err(|e| format!("2D contour extraction for export failed: {e}"))?;
 
+    let (lo, hi) = frame.levels.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), l| {
+        (lo.min(l.level_value.abs()), hi.max(l.level_value.abs()))
+    });
     let levels: Vec<ContourLevelPlot> = frame
         .levels
         .into_iter()
         .map(|l| ContourLevelPlot {
             is_positive: l.is_positive,
+            rgba: (opts.gradient && hi > lo && lo > 0.0).then(|| {
+                let color = if l.is_positive { opts.pos_rgba } else { opts.neg_rgba };
+                gradient_rgba(color, (l.level_value.abs() / lo).ln() / (hi / lo).ln())
+            }),
             segments: l.segments,
         })
         .collect();
@@ -2542,6 +2621,7 @@ pub fn nmr_export_2d_figure_impl(
                 height_pt,
                 pos_rgba,
                 neg_rgba,
+                gradient: req.gradient.unwrap_or(false),
                 include_projections: req.include_projections.unwrap_or(true),
                 include_cross_peaks: req.include_cross_peak_labels.unwrap_or(true),
             },
@@ -6829,6 +6909,7 @@ pub fn chem_compile_si_pdf_impl(
                 height_pt: 400.0,
                 pos_rgba: DEFAULT_POS_CONTOUR_RGBA,
                 neg_rgba: DEFAULT_NEG_CONTOUR_RGBA,
+                gradient: false,
                 include_projections: true,
                 include_cross_peaks: true,
             },
@@ -7599,6 +7680,7 @@ mod tests {
                 height_pt: Some(360.0),
                 positive_color: Some("#0072B2".to_owned()),
                 negative_color: Some("#D55E00".to_owned()),
+                gradient: Some(true),
                 base_level: None,
                 level_factor: None,
                 num_levels: Some(8),
@@ -7629,6 +7711,7 @@ mod tests {
                 height_pt: None,
                 positive_color: None,
                 negative_color: None,
+                gradient: None,
                 base_level: None,
                 level_factor: None,
                 num_levels: Some(6),

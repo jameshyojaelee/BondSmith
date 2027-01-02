@@ -2122,6 +2122,11 @@ export async function selectStudyFile(id: number, compoundId?: string): Promise<
   return studioInvoke<StudyState>("study_file_select", { id, compoundId: compoundId ?? null });
 }
 
+/** The open files in a new order; every open file is in `order` once. */
+export async function reorderStudyFiles(order: readonly number[]): Promise<readonly StudyFileDto[]> {
+  return studioInvoke<StudyFileDto[]>("study_files_reorder", { order });
+}
+
 export async function closeStudyFile(id: number): Promise<StudyState> {
   return studioInvoke<StudyState>("study_file_close", { id });
 }
@@ -3546,6 +3551,15 @@ export const exportSpectrum = spectraExportFigure;
 const FIGURE_MIME = { svg: "image/svg+xml", pdf: "application/pdf", png: "image/png" } as const;
 
 /** Saves a figure that the interface has already drawn (SVG, PDF or PNG). */
+/** Copies a PNG. It comes as a promise, because browsers allow copying only right at the click or key. */
+export async function copyPngToClipboard(png: Promise<Uint8Array>): Promise<void> {
+  if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+    throw new Error("this browser cannot copy pictures; save the PNG instead");
+  }
+  const blob = png.then((bytes) => new Blob([bytes as BlobPart], { type: FIGURE_MIME.png }));
+  await navigator.clipboard.write([new ClipboardItem({ [FIGURE_MIME.png]: blob })]);
+}
+
 export async function saveViewFigure(
   bytes: Uint8Array,
   fileName: string,
@@ -4999,6 +5013,8 @@ export interface Export2DFigureRequest {
   readonly include_cross_peak_labels?: boolean;
   readonly positive_color?: string;
   readonly negative_color?: string;
+  /** Weak levels pale and strong ones deep. */
+  readonly gradient?: boolean;
 }
 
 export interface Export2DFigureResult {
@@ -5365,6 +5381,41 @@ export async function load2DSpectrum(
   const args: Record<string, unknown> =
     skipAutoPick === undefined ? { path } : { path, skipAutoPick };
   return pureRustInvoke<Spectrum2DLoadedDto>("nmr_load_2d_spectrum", args, buildFallback);
+}
+
+/** Top of the peak near a place of the open 2D spectrum: F2, F1 and intensity. */
+export async function nmr2DPeakAt(
+  f2Ppm: number,
+  f1Ppm: number,
+  f2Reach: number,
+  f1Reach: number,
+): Promise<readonly [number, number, number]> {
+  return studioInvoke<[number, number, number]>("nmr_2d_peak_at", { f2Ppm, f1Ppm, f2Reach, f1Reach });
+}
+
+/** Peaks of the open 2D spectrum as they were left by hand; they are saved with the study. */
+export async function nmrSet2DMarkers(
+  datasetId: string,
+  peaks: readonly CrossPeak2DItem[],
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await studioInvoke<null>("nmr_set_2d_markers", {
+    datasetId,
+    markers: peaks.map((p) => ({
+      id: p.id,
+      f2_ppm: p.f2Ppm,
+      f1_ppm: p.f1Ppm,
+      intensity: p.intensity ?? (p.isPositive === false ? -1 : 1),
+      volume: p.volume ?? 0,
+      snr: 0,
+      row_f1: 0,
+      col_f2: 0,
+      is_negative: p.isPositive === false,
+      is_positive: p.isPositive !== false,
+      label: p.label ?? null,
+      assigned: p.assigned ?? false,
+    })),
+  });
 }
 
 export async function nmrClear2DPeaks(): Promise<Spectrum2DSummaryDto> {
@@ -5789,6 +5840,8 @@ export interface SpectrumOpenOptions {
   readonly lineBroadening: boolean;
   /** Zero-fill factor; `0` keeps the default size. */
   readonly zeroFill: number;
+  /** The steps as a list of commands, in place of the switches above; `null` uses the switches. */
+  readonly sequence: readonly string[] | null;
 }
 
 export async function setSpectrumOpenOptions(options: SpectrumOpenOptions): Promise<void> {
@@ -6889,6 +6942,8 @@ export interface SelectCompoundSpectrumResultDto {
   readonly source_path?: string | null;
   readonly spectra_1d?: SpectraLoadedDto | null;
   readonly spectra_2d?: Spectrum2DLoadedDto | null;
+  /** The peaks of this 2D spectrum were changed by hand and are shown as they were left. */
+  readonly markers_2d_edited?: boolean;
   readonly message: string;
 }
 

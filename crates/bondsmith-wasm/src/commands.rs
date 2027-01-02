@@ -101,6 +101,7 @@ pub const JSON_COMMANDS: &[&str] = &[
     "study_export_compound_bytes",
     "study_open_path",
     "study_files",
+    "study_files_reorder",
     "study_file_new",
     "study_file_select",
     "study_file_close",
@@ -181,6 +182,8 @@ pub const JSON_COMMANDS: &[&str] = &[
     "nmr_pick_2d_peaks",
     #[cfg(not(feature = "viewer-only"))]
     "nmr_clear_2d_peaks",
+    "nmr_2d_peak_at",
+    "nmr_set_2d_markers",
     #[cfg(not(feature = "viewer-only"))]
     "nmr_auto_assign_2d",
     #[cfg(not(feature = "viewer-only"))]
@@ -804,6 +807,10 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             reply(e.save_single_compound(&path, compound_id.as_deref(), include_raw_2d)?)
         }
         "study_files" => reply(e.study_files()),
+        "study_files_reorder" => {
+            let order: Vec<u32> = args.req("order")?;
+            reply(e.reorder_study_files(&order)?)
+        }
         "study_file_new" => {
             e.new_study_file();
             refresh_wasm_views(e);
@@ -1174,6 +1181,25 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             let req: Pick2DPeaksRequestDto = args.opt("req")?.unwrap_or_default();
             let v05 = e.v05_session();
             reply(nmr_pick_2d_peaks_impl(&req, &v05)?)
+        }
+        #[cfg(not(feature = "viewer-only"))]
+        "nmr_2d_peak_at" => {
+            let v05 = e.v05_session();
+            reply(bondsmith_engine::v05_engine::nmr_2d_peak_at_impl(
+                args.req("f2Ppm")?,
+                args.req("f1Ppm")?,
+                args.req("f2Reach")?,
+                args.req("f1Reach")?,
+                &v05,
+            )?)
+        }
+        #[cfg(not(feature = "viewer-only"))]
+        "nmr_set_2d_markers" => {
+            e.set_2d_markers(
+                &args.req::<String>("datasetId")?,
+                args.req("markers")?,
+            )?;
+            Ok(Value::Null)
         }
         #[cfg(not(feature = "viewer-only"))]
         "nmr_clear_2d_peaks" => {

@@ -1015,6 +1015,14 @@ pub fn spectra_move(
 }
 
 #[tauri::command]
+pub fn study_files_reorder(
+    order: Vec<u32>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<bondsmith_engine::backend::StudyFileDto>, String> {
+    with_engine(&state, |e| e.reorder_study_files(&order))
+}
+
+#[tauri::command]
 pub fn study_files(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<bondsmith_engine::backend::StudyFileDto>, String> {

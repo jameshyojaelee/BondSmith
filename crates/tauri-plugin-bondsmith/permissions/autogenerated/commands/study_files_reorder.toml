@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-files-reorder"
+description = "Enables the study_files_reorder command without any pre-configured scope."
+commands.allow = ["study_files_reorder"]
+
+[[permission]]
+identifier = "deny-study-files-reorder"
+description = "Denies the study_files_reorder command without any pre-configured scope."
+commands.deny = ["study_files_reorder"]

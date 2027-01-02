@@ -19,6 +19,12 @@ import {
   type SpectraExportFigureRequest,
   type Study1DTraceDto,
 } from "../ipc/client";
+import { stepsFromBoxes } from "../openSteps";
+import { OpenSteps } from "./OpenSteps";
+import { integralText, useIntegralDecimals } from "../integralDecimals";
+import type { PpmRange, TypedRange } from "../canvas/publicationRange";
+import { CopyLookSettings } from "./CopyLookSettings";
+import { CONTOUR_PAIRS, contourPair, type ContourStyle } from "../contourStyle";
 import { useEphemeralIpcTiming } from "../state/ephemeral";
 import { pruneSelectedMultipletIds } from "../state/workspaceHelpers";
 import {
@@ -26,6 +32,7 @@ import {
   type SpectraOverlayItem,
   type SpectraStackMode,
 } from "./SpectraStackBar";
+import { BlocksEnd, FoldingSection, SectionTitle, setSectionFolded } from "./FoldingSection";
 
 export type ApodizationWindowKind = "NONE" | "EM" | "GM" | "SINE" | "QSINE" | "TRAF";
 export type BaselineMode = "auto" | "spline_knots";
@@ -213,6 +220,17 @@ export interface SpectraInspectorProps {
   readonly onExportFigure: (req: SpectraExportFigureRequest) => void;
   /** Saves the 1D spectrum exactly as it is on screen, with the chosen labels. */
   readonly onExportViewFigure?: (format: ViewFigureFormat, labels: ViewFigureLabels) => void;
+  readonly onCopyViewFigure?: (labels: ViewFigureLabels) => void;
+  /** Figures of the range for a paper. */
+  readonly publication?: {
+    /** The bounds used where nothing is typed. */
+    readonly usual: PpmRange | null;
+    readonly typed: TypedRange;
+    readonly onType: (next: TypedRange) => void;
+    readonly onShow: () => void;
+    readonly onExport: (format: ViewFigureFormat, labels: ViewFigureLabels) => void;
+    readonly onCopy: (labels: ViewFigureLabels) => void;
+  };
   readonly onExport2DFigure?: (format: "svg" | "pdf") => void;
   readonly onLoadBrukerFolder: (folderPath: string) => void;
   readonly onPickBrukerFolder: () => void;
@@ -307,6 +325,9 @@ export interface SpectraInspectorProps {
   readonly onChangeContourLevels?: (levels: number) => void;
   readonly contourPolarity?: ContourPolarityMode;
   readonly onChangeContourPolarity?: (polarity: ContourPolarityMode) => void;
+  readonly contourStyle?: ContourStyle;
+  readonly onChangeContourStyle?: (style: ContourStyle) => void;
+  readonly contourDark?: boolean;
   readonly onPick2DCrossPeaks?: () => void;
   readonly onClearAll2DPeaks?: () => void;
   readonly show2DMarkers?: boolean;
@@ -611,8 +632,7 @@ const SCOPED_STYLES = `
   border: none;
   background: transparent;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: baseline;
   gap: 6px;
   cursor: pointer;
   text-align: left;
@@ -823,6 +843,58 @@ export interface ViewFigureLabels {
 
 const FIGURE_LABELS_KEY = "bondsmith.spectra.figureLabels.v1";
 
+const ContourColors: React.FC<{
+  readonly style: ContourStyle;
+  readonly dark: boolean;
+  readonly onChange: (style: ContourStyle) => void;
+}> = ({ style, dark, onChange }) => {
+  const now = contourPair(style, dark);
+  return (
+    <div className="contour-colors">
+      <span className="bs-spec-label">Colors</span>
+      <div>
+        <select
+          className="solvent-select"
+          aria-label="2D contour colors"
+          value={style.pair}
+          onChange={(e) => onChange({ ...style, ...now, pair: e.target.value })}
+        >
+          {CONTOUR_PAIRS.map(([name]) => (
+            <option key={name}>{name}</option>
+          ))}
+          <option value="own">Own colors</option>
+        </select>
+        {(["positive", "negative"] as const).map((side) => (
+          <label key={side} title={side === "positive" ? "Peaks up" : "Peaks down"}>
+            {side === "positive" ? "Up" : "Down"}
+            <input
+              type="color"
+              aria-label={side === "positive" ? "Color of peaks up" : "Color of peaks down"}
+              value={now[side]}
+              onChange={(e) => onChange({ ...style, ...now, [side]: e.target.value, pair: "own" })}
+            />
+          </label>
+        ))}
+      </div>
+      <div className="segmented-choice" role="radiogroup" aria-label="2D contour shading">
+        {([[false, "Plain"], [true, "Gradient"]] as const).map(([gradient, label]) => (
+          <button
+            key={label}
+            type="button"
+            role="radio"
+            aria-checked={style.gradient === gradient}
+            className={`choice-btn ${style.gradient === gradient ? "is-active" : ""}`}
+            title={gradient ? "Weak levels pale, strong levels deep" : undefined}
+            onClick={() => onChange({ ...style, gradient })}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 const FIGURE_LABEL_CHOICES: readonly (readonly [keyof ViewFigureLabels, string])[] = [
   ["peakLabels", "Peak labels"],
   ["integrals", "Integrals"],
@@ -881,6 +953,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onCopyExperimental,
   onExportFigure,
   onExportViewFigure,
+  onCopyViewFigure,
+  publication,
   onExport2DFigure,
   onLoadBrukerFolder,
   onPickBrukerFolder,
@@ -954,6 +1028,9 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onChangeContourLevels,
   contourPolarity,
   onChangeContourPolarity,
+  contourStyle,
+  onChangeContourStyle,
+  contourDark = false,
   onPick2DCrossPeaks,
   onClearAll2DPeaks,
   show2DMarkers = true,
@@ -1189,6 +1266,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
     onUpdateProcessingParams?.(patch);
   };
 
+  const integralDecimals = useIntegralDecimals();
   const processingSectionRef = useRef<HTMLElement | null>(null);
   const stepsOn: Readonly<Record<RecipeStep, boolean>> = {
     apodization: effectiveWindow !== "NONE",
@@ -1374,12 +1452,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
       <style>{SCOPED_STYLES}</style>
 
       {/* Input & Experiment Selection */}
-      <section className="inspector-section">
-        <div className="panel-section-title">
+      <FoldingSection id="input">
+        <SectionTitle>
           {is2DMode
             ? `NMR Input${experiment2D ? ` (${experiment2D})` : ""}`
             : "NMR Input (Auto-Detect 1D & 2D)"}
-        </div>
+        </SectionTitle>
         <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
           Open NMR Folder…
         </button>
@@ -1428,32 +1506,54 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               ))}
             </div>
             <span className="bs-spec-label">Reprocessing includes</span>
-            {OPEN_STEP_CHOICES.map(([key, label]) => (
-              <label key={key} className="inspector-checkbox">
-                <input
-                  type="checkbox"
-                  checked={openOptions[key]}
-                  onChange={(e) => onChangeOpenOptions({ ...openOptions, [key]: e.target.checked })}
-                />
-                <span>{label}</span>
-              </label>
-            ))}
-            <label className="inspector-checkbox">
-              <span>Zero-fill</span>
-              <select
-                className="solvent-select"
-                aria-label="Zero-fill when opening"
-                value={openOptions.zeroFill}
-                onChange={(e) => onChangeOpenOptions({ ...openOptions, zeroFill: Number(e.target.value) })}
-              >
-                <option value={0}>Default</option>
-                <option value={1}>1x</option>
-                <option value={2}>2x</option>
-                <option value={4}>4x</option>
-              </select>
+            <label className="inspector-checkbox" title="A list of steps of your own, in place of the boxes">
+              <input
+                type="checkbox"
+                checked={openOptions.sequence !== null}
+                onChange={(e) =>
+                  onChangeOpenOptions({
+                    ...openOptions,
+                    sequence: e.target.checked ? stepsFromBoxes(openOptions) : null,
+                  })
+                }
+              />
+              <span>My own list of steps</span>
             </label>
+            {openOptions.sequence !== null ? (
+              <OpenSteps
+                steps={openOptions.sequence}
+                onChange={(sequence) => onChangeOpenOptions({ ...openOptions, sequence })}
+              />
+            ) : (
+              <>
+                {OPEN_STEP_CHOICES.map(([key, label]) => (
+                  <label key={key} className="inspector-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={openOptions[key]}
+                      onChange={(e) => onChangeOpenOptions({ ...openOptions, [key]: e.target.checked })}
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+                <label className="inspector-checkbox">
+                  <span>Zero-fill</span>
+                  <select
+                    className="solvent-select"
+                    aria-label="Zero-fill when opening"
+                    value={openOptions.zeroFill}
+                    onChange={(e) => onChangeOpenOptions({ ...openOptions, zeroFill: Number(e.target.value) })}
+                  >
+                    <option value={0}>Default</option>
+                    <option value={1}>1x</option>
+                    <option value={2}>2x</option>
+                    <option value={4}>4x</option>
+                  </select>
+                </label>
+              </>
+            )}
             <p className="panel-hint">
-              TopSpin result or Reprocess FID also switches the spectrum on screen. The boxes apply to spectra
+              TopSpin result or Reprocess FID also switches the spectrum on screen. The steps apply to spectra
               opened from now on, or to this one with the button.
             </p>
             {onReprocess && (
@@ -1590,14 +1690,14 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             </button>
           </form>
         )}
-      </section>
+      </FoldingSection>
 
       {/* Heteronuclei Strip */}
-      <section className="inspector-section" aria-label="NMR nucleus and reference">
+      <FoldingSection id="nucleus" aria-label="NMR nucleus and reference">
         <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+          <SectionTitle flush>
             Nucleus
-          </div>
+          </SectionTitle>
           <span className="bs-spec-badge" title={`Primary IUPAC reference: ${activeNucleusMeta.refStandard}`}>
             {activeNucleusMeta.pretty} · {state.spectrometerMhz.toFixed(1)} MHz · {activeNucleusMeta.refStandard}
           </span>
@@ -1620,12 +1720,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             );
           })}
         </div>
-      </section>
+      </FoldingSection>
 
       {/* Acquisition Parameters (1D mode) */}
       {!is2DMode && (
-        <section className="inspector-section" aria-label="Acquisition parameters">
-          <div className="panel-section-title">Acquisition Parameters</div>
+        <FoldingSection id="acquisition" aria-label="Acquisition parameters">
+          <SectionTitle>Acquisition Parameters</SectionTitle>
           <dl className="prop-grid">
             {acqMeta?.title && (
               <>
@@ -1649,16 +1749,16 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             <dt>Scans (NS)</dt>
             <dd className="mono">{acqMeta?.ns != null ? String(acqMeta.ns) : "—"}</dd>
           </dl>
-        </section>
+        </FoldingSection>
       )}
 
       {/* 2D Contour & Cross-Peaks Controls (when viewing a 2D spectrum) */}
       {is2DMode && (
-        <section className="inspector-section" aria-label="2D contour and cross-peak controls">
+        <FoldingSection id="contours" aria-label="2D contour and cross-peak controls">
           <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-            <div className="panel-section-title" style={{ marginBottom: 0 }}>
+            <SectionTitle flush>
               2D Contours{experiment2D ? ` · ${experiment2D}` : ""}
-            </div>
+            </SectionTitle>
             <span className="bs-spec-badge">{crossPeakList.length} cross-peaks</span>
           </div>
 
@@ -1752,6 +1852,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 </div>
               </div>
             </div>
+
+            {contourStyle && onChangeContourStyle && (
+              <ContourColors style={contourStyle} dark={contourDark} onChange={onChangeContourStyle} />
+            )}
 
             <div className="inspector-row-actions">
               <button
@@ -1853,16 +1957,16 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               })}
             </div>
           )}
-        </section>
+        </FoldingSection>
       )}
 
       {/* Stack & Overlay */}
       {onChangeStackMode && (
-        <section className="inspector-section" aria-label="Spectrum stack and overlay">
+        <FoldingSection id="stack" aria-label="Spectrum stack and overlay">
           <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-            <div className="panel-section-title" style={{ marginBottom: 0 }}>
+            <SectionTitle flush>
               Stack &amp; Overlay
-            </div>
+            </SectionTitle>
             {onToggleOverlayLock && (
               <label
                 className="inspector-checkbox"
@@ -2015,15 +2119,15 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               ))}
             </div>
           )}
-        </section>
+        </FoldingSection>
       )}
 
       {/* Processing & Apodization Controls (1D & Full 2D Processing + External Projections) */}
-      <section ref={processingSectionRef} className="inspector-section" aria-label={is2DMode ? "2D processing and projections" : "Processing and apodization"}>
+      <FoldingSection sectionRef={processingSectionRef} id={is2DMode ? "processing-2d" : "processing"} aria-label={is2DMode ? "2D processing and projections" : "Processing and apodization"}>
         <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+          <SectionTitle flush>
             {is2DMode ? "2D Processing & Projections" : "Processing & Apodization"}
-          </div>
+          </SectionTitle>
           {is2DMode && nusActive && (
             <span
               className="bs-spec-badge is-pos"
@@ -2790,14 +2894,14 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
           </div>
         </div>
         )}
-      </section>
+      </FoldingSection>
 
       {/* Peaks & Multiplets + Manual Peak/Multiplet Editing */}
-      <section className="inspector-section">
+      <FoldingSection id="peaks">
         <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+          <SectionTitle flush>
             Peaks &amp; Multiplets ({multiplets.length})
-          </div>
+          </SectionTitle>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             {onPreviewExperimental && (
               <button
@@ -3002,10 +3106,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                             title="Click to set this integral as the reference"
                             onClick={() => {
                               setCalId(m.id);
-                              setCalVal(normH != null ? Math.abs(normH).toFixed(1) : "1.0");
+                              setCalVal(normH != null ? Math.abs(normH).toFixed(integralDecimals) : "1.0");
                             }}
                           >
-                            {normH != null ? normH.toFixed(1).replace(/^-(0\.0)$/, "$1") : "-"}
+                            {normH != null ? integralText(normH, integralDecimals) : "-"}
                           </button>
                         ))}
                       <button
@@ -3145,20 +3249,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             })}
           </div>
         )}
-      </section>
+      </FoldingSection>
 
       {/* Trace Impurities (Fulmer 2010) */}
-      <section className="inspector-section" aria-label="Trace impurities Fulmer">
+      <FoldingSection id="impurities" aria-label="Trace impurities Fulmer">
         <button
           type="button"
           className="bs-spec-accordion-btn"
           aria-expanded={impuritiesOpen}
           onClick={() => setImpuritiesOpen((prev) => !prev)}
         >
+          <span className="bs-spec-caret">{impuritiesOpen ? "▾" : "▸"}</span>
           <span className="panel-section-title">
             Trace Impurities (Fulmer){impurityList.length > 0 ? ` (${impurityList.length})` : ""}
           </span>
-          <span className="bs-spec-caret">{impuritiesOpen ? "▾" : "▸"}</span>
         </button>
 
         {impuritiesOpen && (
@@ -3251,21 +3355,21 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             )}
           </div>
         )}
-      </section>
+      </FoldingSection>
 
       {/* Line-Shape Deconvolution (1D mode only) */}
       {!is2DMode && (
-      <section className="inspector-section" aria-label="Line-shape deconvolution">
+      <FoldingSection id="deconvolution" aria-label="Line-shape deconvolution">
         <button
           type="button"
           className="bs-spec-accordion-btn"
           aria-expanded={deconvOpen}
           onClick={() => setDeconvOpen((prev) => !prev)}
         >
+          <span className="bs-spec-caret">{deconvOpen ? "▾" : "▸"}</span>
           <span className="panel-section-title">
             Line-Shape Deconvolution{deconvResult ? ` (${deconvResult.components.length})` : ""}
           </span>
-          <span className="bs-spec-caret">{deconvOpen ? "▾" : "▸"}</span>
         </button>
 
         {deconvOpen && (
@@ -3371,20 +3475,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             )}
           </div>
         )}
-      </section>
+      </FoldingSection>
       )}
 
       {/* qNMR Purity Calculator Accordion (1D mode only) */}
       {!is2DMode && (
-      <section className="inspector-section" aria-label="qNMR purity calculator">
+      <FoldingSection id="qnmr" aria-label="qNMR purity calculator">
         <button
           type="button"
           className="bs-spec-accordion-btn"
           aria-expanded={qnmrOpen}
           onClick={() => setQnmrOpen((prev) => !prev)}
         >
-          <span className="panel-section-title">qNMR Purity</span>
           <span className="bs-spec-caret">{qnmrOpen ? "▾" : "▸"}</span>
+          <span className="panel-section-title">qNMR Purity</span>
         </button>
 
         {qnmrOpen && (
@@ -3578,22 +3682,22 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             )}
           </div>
         )}
-      </section>
+      </FoldingSection>
       )}
 
       {/* Small-Molecule Chiral HPLC %ee & 3D PDA Spectral Homogeneity (1D/LC-MS mode only) */}
       {!is2DMode && (
-      <section className="inspector-section" aria-label="Chiral HPLC and 3D PDA homogeneity">
+      <FoldingSection id="chiral" aria-label="Chiral HPLC and 3D PDA homogeneity">
         <button
           type="button"
           className="bs-spec-accordion-btn"
           aria-expanded={chiralPdaOpen}
           onClick={() => setChiralPdaOpen((prev) => !prev)}
         >
+          <span className="bs-spec-caret">{chiralPdaOpen ? "▾" : "▸"}</span>
           <span className="panel-section-title">
             Chiral HPLC %ee{pdaAvailable ? " & 3D PDA" : ""}
           </span>
-          <span className="bs-spec-caret">{chiralPdaOpen ? "▾" : "▸"}</span>
         </button>
 
         {chiralPdaOpen && (
@@ -3605,14 +3709,14 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             />
           </Suspense>
         )}
-      </section>
+      </FoldingSection>
       )}
 
       {/* Experimental & Figure Export */}
-      <section className="inspector-section">
-        <div className="panel-section-title">
+      <FoldingSection id={is2DMode ? "figure-2d" : "figure"}>
+        <SectionTitle>
           {is2DMode ? "2D Figure Export" : "Experimental & Figure Export"}
-        </div>
+        </SectionTitle>
         {!is2DMode && (
           <>
             <div className="segmented-choice" role="radiogroup" aria-label="Experimental journal style">
@@ -3685,6 +3789,72 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                       {format.toUpperCase()}
                     </button>
                   ))}
+                  {onCopyViewFigure && (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      title="Copies the figure as a PNG picture"
+                      onClick={() => onCopyViewFigure(figureLabels)}
+                    >
+                      Copy PNG
+                    </button>
+                  )}
+                </div>
+                <CopyLookSettings />
+              </div>
+            )}
+            {publication && (
+              <div className="inset-row" style={{ marginTop: 10 }}>
+                <span className="panel-subtitle">Figure of the range for a paper, ppm</span>
+                <div className="inset-inputs">
+                  {(["left", "right"] as const).map((side) => (
+                    <React.Fragment key={side}>
+                      {side === "right" && <span className="muted">–</span>}
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        className="mono-input"
+                        value={publication.typed[side]}
+                        placeholder={publication.usual ? String(Number(publication.usual[side].toFixed(2))) : ""}
+                        title="For this spectrum alone. Empty: as set for its nucleus in Display, Range"
+                        aria-label={side === "left" ? "Range for a paper, from ppm" : "Range for a paper, to ppm"}
+                        onChange={(e) => publication.onType({ ...publication.typed, [side]: e.target.value })}
+                        onKeyDown={(e) => e.key === "Enter" && publication.onShow()}
+                      />
+                    </React.Fragment>
+                  ))}
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    title="Zooms the spectrum to this range (⇧F)"
+                    onClick={publication.onShow}
+                  >
+                    Show
+                  </button>
+                </div>
+                <div className="inspector-row-actions" style={{ marginTop: 6 }}>
+                  {(["svg", "pdf", "png"] as const).map((format) => (
+                    <button
+                      key={format}
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      title="This range with the labels ticked above, whatever is on screen"
+                      onClick={() => publication.onExport(format, figureLabels)}
+                    >
+                      {format.toUpperCase()}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    style={{ flex: 1 }}
+                    title="Copies this range as a PNG picture"
+                    onClick={() => publication.onCopy(figureLabels)}
+                  >
+                    Copy PNG
+                  </button>
                 </div>
               </div>
             )}
@@ -3763,12 +3933,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             {is2DMode ? "Export 2D PDF" : "Export PDF"}
           </button>
         </div>
-      </section>
+      </FoldingSection>
 
       {/* Non-Destructive Recipe Stack (1D mode only) */}
       {!is2DMode && (
-      <section className="inspector-section">
-        <div className="panel-section-title">Non-Destructive Recipe Stack</div>
+      <FoldingSection id="recipe">
+        <SectionTitle>Non-Destructive Recipe Stack</SectionTitle>
         <ol className="recipe-stack">
           <li className="recipe-step">
             <div className="recipe-step-head">
@@ -3789,7 +3959,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 type="button"
                 className="mini-link-btn"
                 title="Window function, line broadening and zero-fill"
-                onClick={() => processingSectionRef.current?.scrollIntoView({ block: "start", behavior: "smooth" })}
+                onClick={() => {
+                  setSectionFolded("processing", false);
+                  processingSectionRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+                }}
               >
                 Edit
               </button>
@@ -3877,12 +4050,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             </div>
           </li>
         </ol>
-      </section>
+      </FoldingSection>
       )}
 
       {/* Tier-2 Binary Stream */}
-      <section className="inspector-section">
-        <div className="panel-section-title">Tier-2 Binary Stream</div>
+      <FoldingSection id="stream">
+        <SectionTitle>Tier-2 Binary Stream</SectionTitle>
         <dl className="prop-grid">
           <dt>Wire Format</dt>
           <dd className="mono">{is2DMode ? "NMR2 (2D contours)" : "NMR1 (raw ArrayBuffer)"}</dd>
@@ -3905,7 +4078,9 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             </>
           )}
         </dl>
-      </section>
+      </FoldingSection>
+
+      <BlocksEnd />
     </aside>
   );
 });

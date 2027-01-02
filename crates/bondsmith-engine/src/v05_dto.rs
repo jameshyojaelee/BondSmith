@@ -1063,6 +1063,9 @@ pub struct Export2DFigureRequestDto {
         alias = "negativeColorHex"
     )]
     pub negative_color: Option<String>,
+    /// Weak levels pale and strong ones deep.
+    #[serde(default)]
+    pub gradient: Option<bool>,
     #[serde(default, alias = "baseLevel")]
     pub base_level: Option<f64>,
     #[serde(default, alias = "levelFactor")]
