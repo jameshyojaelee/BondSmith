@@ -1494,6 +1494,7 @@ fn p3_merge_atoms_guards_richer_atom_migration_and_lint_fix_hardening() {
     // Seed an assignment pointing to dropped atom a_1 (the bare C).
     let mp_id = uuid::Uuid::now_v7();
     e.multiplets.push(chem_model::MultipletRecord {
+        fit: None,
         id: mp_id,
         k_start: 10,
         k_end: 20,

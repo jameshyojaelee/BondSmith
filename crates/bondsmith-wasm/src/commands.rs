@@ -138,6 +138,9 @@ pub const JSON_COMMANDS: &[&str] = &[
     "spectra_calibrate_integral",
     "spectra_update_integral_bias",
     "spectra_classify_multiplet_from_peaks",
+    "spectra_toggle_signal_peak",
+    "spectra_signals_from_fit",
+    "spectra_suggest_signal_peaks",
     "spectra_get_study_1d_traces",
     "spectra_copy_to_compound",
     "spectra_pick_peaks_in_region",
@@ -928,6 +931,18 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             let bias: f64 = args.req("bias")?;
             let slope: f64 = args.req("slope")?;
             reply(e.update_integral_bias(&id, bias, slope)?)
+        }
+        "spectra_suggest_signal_peaks" => {
+            let id: String = args.req("id")?;
+            reply(e.suggest_signal_peaks(&id))
+        }
+        "spectra_signals_from_fit" => {
+            let lines: Vec<[f64; 3]> = args.req("lines")?;
+            reply(e.signals_from_fit(args.req("ppmHigh")?, args.req("ppmLow")?, &lines)?)
+        }
+        "spectra_toggle_signal_peak" => {
+            let id: String = args.req("id")?;
+            reply(e.toggle_signal_peak(&id, args.req("ppm")?, args.req("reach")?)?)
         }
         "spectra_classify_multiplet_from_peaks" => {
             let multiplet_id: String = args

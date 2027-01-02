@@ -262,6 +262,9 @@ export interface SpectraInspectorProps {
   readonly onToggleManualPeakMode?: (active: boolean) => void;
   readonly onEditMultiplet?: (id: string, patch: MultipletEditPatch) => void;
   readonly onMergeMultiplets?: (ids: readonly string[]) => void;
+  /** The signal that peaks are put into by clicks on the spectrum. */
+  readonly pickingFor?: string | null;
+  readonly onPickFor?: (multipletId: string | null) => void;
   readonly onSplitMultiplet?: (id: string, splitPpm?: number) => void;
   readonly onClassifyMultipletFromPeaks?: (
     multipletId: string,
@@ -278,7 +281,14 @@ export interface SpectraInspectorProps {
   readonly onToggleImpurityExclude?: (shortName: string, exclude: boolean) => void;
   // v0.5-v1.0 Line-Shape Deconvolution
   readonly onRunDeconvolution?: (req: DeconvRequest) => void | Promise<void>;
+  /** The region to fit is being chosen on the spectrum. */
+  readonly deconvPicking?: boolean;
+  /** Starts choosing it for this line shape; `null` stops. */
+  readonly onPickDeconvRegion?: (model: DeconvLineShapeModel | null) => void;
   readonly deconvResult?: DeconvResultDto | null;
+  /** Fits the same region again with another line shape. */
+  readonly onRefitDeconv?: (model: DeconvLineShapeModel) => void;
+  readonly onSignalsFromFit?: () => void;
   readonly deconvBusy?: boolean;
   // v0.5-v1.0 qNMR Purity
   readonly onComputeQnmr?: (req: QnmrComputeRequest) => void | boolean | Promise<void | boolean>;
@@ -906,6 +916,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onToggleManualPeakMode,
   onEditMultiplet,
   onMergeMultiplets,
+  pickingFor = null,
+  onPickFor,
   onSplitMultiplet,
   onClassifyMultipletFromPeaks,
   onPreviewExperimental,
@@ -917,6 +929,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onToggleExcludeImpurities,
   onToggleImpurityExclude,
   onRunDeconvolution,
+  deconvPicking = false,
+  onPickDeconvRegion,
+  onRefitDeconv,
+  onSignalsFromFit,
   deconvResult,
   deconvBusy = false,
   onComputeQnmr,
@@ -2998,6 +3014,17 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                           {isEditing ? "Done" : "Edit"}
                         </button>
                       )}
+                      {onPickFor && (
+                        <button
+                          type="button"
+                          className={`mini-link-btn ${pickingFor === m.id ? "is-active" : ""}`}
+                          aria-pressed={pickingFor === m.id}
+                          title={`Then click the other peaks of ${displayLabel} on the spectrum, as many as there are. A peak that was a signal of its own leaves the list.`}
+                          onClick={() => onPickFor(pickingFor === m.id ? null : m.id)}
+                        >
+                          {pickingFor === m.id ? "Done" : "Add peak"}
+                        </button>
+                      )}
                       {onSplitMultiplet && (
                         <button
                           type="button"
@@ -3207,7 +3234,13 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                   aria-checked={deconvModel === m.id}
                   className={`choice-btn ${deconvModel === m.id ? "is-active" : ""}`}
                   style={{ fontSize: 10, padding: "3px 4px" }}
-                  onClick={() => setDeconvModel(m.id)}
+                  disabled={deconvBusy}
+                  onClick={() => {
+                    if (deconvModel === m.id) return;
+                    setDeconvModel(m.id);
+                    if (deconvPicking) onPickDeconvRegion?.(m.id);
+                    else if (deconvResult) onRefitDeconv?.(m.id);
+                  }}
                 >
                   {m.label}
                 </button>
@@ -3228,6 +3261,18 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             >
               {deconvBusy ? "Fitting…" : "Deconvolve Visible Region"}
             </button>
+            {onPickDeconvRegion && (
+              <button
+                type="button"
+                className="secondary-btn wide"
+                disabled={deconvBusy}
+                aria-pressed={deconvPicking}
+                title="Then drag over the signals on the spectrum, as for an integral"
+                onClick={() => onPickDeconvRegion(deconvPicking ? null : deconvModel)}
+              >
+                {deconvPicking ? "Drag over the signals… (Esc)" : "Select Region"}
+              </button>
+            )}
 
             {deconvResult && (
               <>
@@ -3261,6 +3306,22 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                     </div>
                   ))}
                 </div>
+                {onSignalsFromFit && (
+                  <>
+                    <button
+                      type="button"
+                      className="secondary-btn wide"
+                      title="Every peak of the fit becomes a signal with its own area, in place of what was picked in this region"
+                      onClick={onSignalsFromFit}
+                    >
+                      Make signals from these peaks
+                    </button>
+                    <p className="panel-hint">
+                      Then put each multiplet together with Add peak. Its integral is the sum of its peaks, also where
+                      multiplets overlap; the dashed bracket only shows where it stands.
+                    </p>
+                  </>
+                )}
               </>
             )}
           </div>

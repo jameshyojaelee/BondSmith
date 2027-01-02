@@ -834,6 +834,7 @@ fn nmredata_from_compound_and_legacy_v11_compatibility() {
         },
         recipe: DspRecipe::default(),
         multiplets: vec![MultipletRecord {
+            fit: None,
             id: mult_id,
             k_start: 100,
             k_end: 140,
@@ -1871,6 +1872,7 @@ fn red12_p1_1_nmredata_from_compound_preserves_assignment_indices_with_superatom
     let m3_id = Uuid::now_v7();
     let m4_id = Uuid::now_v7();
     let mk_mult = |id: Uuid, ppm: f64, label: &str| MultipletRecord {
+        fit: None,
         id,
         k_start: 10,
         k_end: 20,

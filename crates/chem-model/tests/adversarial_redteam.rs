@@ -746,6 +746,7 @@ fn p1_3_p2_3_dsp_recipe_fields_float_validation_and_package_hardening() {
             ..DspRecipe::default()
         },
         multiplets: vec![MultipletRecord {
+            fit: None,
             id: uuid::Uuid::now_v7(),
             k_start: 10,
             k_end: 20,

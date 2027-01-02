@@ -66,6 +66,9 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-spectra-calibrate-integral`
 - `allow-spectra-update-integral-bias`
 - `allow-spectra-classify-multiplet-from-peaks`
+- `allow-spectra-toggle-signal-peak`
+- `allow-spectra-signals-from-fit`
+- `allow-spectra-suggest-signal-peaks`
 - `allow-spectra-get-study-1d-traces`
 - `allow-spectra-copy-to-compound`
 - `allow-spectra-pick-peaks-in-region`
@@ -3618,6 +3621,84 @@ Enables the spectra_set_view_state command without any pre-configured scope.
 <td>
 
 Denies the spectra_set_view_state command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-signals-from-fit`
+
+</td>
+<td>
+
+Enables the spectra_signals_from_fit command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-signals-from-fit`
+
+</td>
+<td>
+
+Denies the spectra_signals_from_fit command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-suggest-signal-peaks`
+
+</td>
+<td>
+
+Enables the spectra_suggest_signal_peaks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-suggest-signal-peaks`
+
+</td>
+<td>
+
+Denies the spectra_suggest_signal_peaks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-toggle-signal-peak`
+
+</td>
+<td>
+
+Enables the spectra_toggle_signal_peak command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-toggle-signal-peak`
+
+</td>
+<td>
+
+Denies the spectra_toggle_signal_peak command without any pre-configured scope.
 
 </td>
 </tr>

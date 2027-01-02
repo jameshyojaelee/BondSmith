@@ -565,6 +565,11 @@ export interface SpectraCanvasProps {
   /** Optional 1-click sample study loader displayed on the empty Spectra import card. */
   readonly onLoadSampleStudy?: () => void;
   /** Fires when manual peaks are placed/edited inside an existing integral region to reclassify multiplicity & J. */
+  /** The signal that a click on a peak puts the peak into, or takes it out of. */
+  readonly pickingFor?: string | null;
+  /** Peaks that would go on with its pattern, in ppm; they are only marked. */
+  readonly suggestedPeaks?: readonly number[];
+  readonly onToggleSignalPeak?: (ppm: number, reachPpm: number) => void;
   readonly onClassifyMultipletFromPeaks?: (multipletId: string, peakPpms: readonly number[]) => void;
   /** Optional spline baseline knot positions in ppm. */
   readonly baselineKnotsPpm?: readonly number[];
@@ -1395,6 +1400,8 @@ export interface ViewFigureOptions {
 /** Draws the spectrum exactly as it is on screen (range, height, colors, labels) into a file. */
 export type RenderViewFigure = (format: ViewFigureFormat, opts: ViewFigureOptions) => Promise<Uint8Array>;
 
+const NO_PEAKS: readonly number[] = [];
+
 export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   activeFileId = null,
   activeSpectrumId,
@@ -1449,6 +1456,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onDeleteManualPeak,
   onDeleteAutoPeak,
   onLoadSampleStudy,
+  pickingFor = null,
+  suggestedPeaks = NO_PEAKS,
+  onToggleSignalPeak,
   onClassifyMultipletFromPeaks,
   baselineKnotsPpm,
   baselineSplineMode = false,
@@ -1603,6 +1613,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const effectiveManualPeakMode = onToggleManualPeakMode ? manualPeakMode : (manualPeakMode || localManualPeakMode);
   const manualPeakModeRef = useRef<boolean>(effectiveManualPeakMode);
   manualPeakModeRef.current = effectiveManualPeakMode;
+  const pickingForRef = useRef<string | null>(pickingFor);
+  pickingForRef.current = pickingFor;
+  const suggestedPeaksRef = useRef(suggestedPeaks);
+  suggestedPeaksRef.current = suggestedPeaks;
+  useEffect(() => {
+    schedulerRef.current?.markDirty();
+  }, [pickingFor, suggestedPeaks]);
   const [displayPrefs, setDisplayPrefs] = useState<SpectraDisplayPrefs>(readSpectraDisplayPrefs);
   const displayPrefsRef = useRef<SpectraDisplayPrefs>(displayPrefs);
   displayPrefsRef.current = displayPrefs;
@@ -1748,6 +1765,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onPickPeaksInRegion,
     onDeleteManualPeak,
     onDeleteAutoPeak,
+    onToggleSignalPeak,
     onClassifyMultipletFromPeaks,
     onBaselineKnotsChange,
     onUpdateIntegralBounds,
@@ -1777,6 +1795,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onPickPeaksInRegion,
     onDeleteManualPeak,
     onDeleteAutoPeak,
+    onToggleSignalPeak,
     onClassifyMultipletFromPeaks,
     onBaselineKnotsChange,
     onUpdateIntegralBounds,
@@ -3202,7 +3221,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             biasState.slope,
           );
           const integralStroke = isArmed || isHl ? pal.selection : "#0f766e";
-          if (prefs.showIntegralCurves) {
+          // The curve would run over everything between the limits, also over the other signals there.
+          if (prefs.showIntegralCurves && !m.fitted) {
             ctx.strokeStyle = integralStroke;
             ctx.lineWidth = 1.35;
             ctx.lineJoin = "round";
@@ -3233,18 +3253,23 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.strokeStyle = integralStroke;
           ctx.lineWidth = 1.2;
           ctx.beginPath();
+          // Dashed: the number is the area of fitted lines, not of what lies between the ends.
+          if (m.fitted) ctx.setLineDash([3, 2.5]);
           ctx.moveTo(xMin, bracketY - 4);
           ctx.lineTo(xMin, bracketY);
           ctx.lineTo(xMax, bracketY);
           ctx.lineTo(xMax, bracketY - 4);
           ctx.stroke();
 
+          ctx.setLineDash([]);
           // Subtle draggable left/right bound grip ticks
           ctx.fillStyle = integralStroke;
-          ctx.fillRect(xMin - 1.5, bracketY - 4.5, 3, 5);
-          ctx.fillRect(xMax - 1.5, bracketY - 4.5, 3, 5);
+          if (!m.fitted) {
+            ctx.fillRect(xMin - 1.5, bracketY - 4.5, 3, 5);
+            ctx.fillRect(xMax - 1.5, bracketY - 4.5, 3, 5);
+          }
 
-          regionHits.push({
+          if (!m.fitted) regionHits.push({
             id: m.id,
             label: displayLabel,
             ppmHigh: effHigh,
@@ -5221,6 +5246,62 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
 
+      // Peaks to choose from while a signal is put together: full dots are in it, rings are not.
+      if (!assignModeRef.current && !isPrint && pickingForRef.current && env) {
+        const perUnit = metrics.activeYRange / Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin));
+        const mhz = Math.max(1, s.spectrometerMhz);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(PAD_LEFT, metrics.padTop, cssW - PAD_LEFT - PAD_RIGHT, metrics.expPlotBottom - metrics.padTop);
+        ctx.clip();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = pal.accent;
+        for (const m of multipletsRef.current) {
+          const inIt = m.id === pickingForRef.current;
+          for (const ppm of m.lines_ppm ?? (m.lines_hz ?? []).map((hz) => hz / mhz)) {
+            const x = ppmToX(ppm, cssW, s.ppmLeft, s.ppmRight);
+            if (x < PAD_LEFT || x > cssW - PAD_RIGHT) continue;
+            const y = Math.max(
+              metrics.padTop + 7,
+              metrics.activeBaselineY - sampleEnvelopeLocalPeakValue(env, ppm, 3) * perUnit - 7,
+            );
+            ctx.beginPath();
+            ctx.arc(x, y, inIt ? 5 : 3.5, 0, 2 * Math.PI);
+            ctx.globalAlpha = inIt ? 1 : 0.55;
+            ctx.fillStyle = inIt ? pal.accent : pal.paper;
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+        // At the same distance as the lines of the signal: a click adds them.
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = pal.selection;
+        for (const ppm of suggestedPeaksRef.current) {
+          const x = ppmToX(ppm, cssW, s.ppmLeft, s.ppmRight);
+          if (x < PAD_LEFT || x > cssW - PAD_RIGHT) continue;
+          const y = Math.max(
+            metrics.padTop + 7,
+            metrics.activeBaselineY - sampleEnvelopeLocalPeakValue(env, ppm, 3) * perUnit - 7,
+          );
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(x, y, 8, 0, 2 * Math.PI);
+          ctx.globalAlpha = 0.18;
+          ctx.fillStyle = pal.selection;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+          ctx.stroke();
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x, Math.max(metrics.padTop, y - 34));
+          ctx.lineTo(x, y - 9);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.restore();
+      }
+
       // Horizontal Threshold-Drag Peak Picking Live Band & Local Maxima Preview
       if (
         !assignModeRef.current &&
@@ -6017,7 +6098,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         next = "grabbing";
       } else if (hoveredBaselineKnotRef.current !== null && !assignModeRef.current && baselineSplineModeRef.current) {
         next = "ew-resize";
-      } else if (!assignModeRef.current && pivotPickModeRef.current) {
+      } else if (!assignModeRef.current && (pivotPickModeRef.current || pickingForRef.current)) {
         next = "crosshair";
       } else if (!assignModeRef.current && (manualPeakModeRef.current || baselineSplineModeRef.current)) {
         next = "crosshair";
@@ -7228,6 +7309,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           const metrics = plotMetricsRef.current;
           const inPlot =
             xCss >= PAD_LEFT && xCss <= rect.width - PAD_RIGHT && yCss >= metrics.padTop && yCss <= metrics.expPlotBottom;
+          if (pickingForRef.current && inPlot) {
+            const ppm = xToPpm(xCss, rect.width);
+            const reach = Math.abs(ppm - xToPpm(xCss + (isTouchOrPen(activePan.pointerType) ? 16 : 8), rect.width));
+            callbacksRef.current.onToggleSignalPeak?.(ppm, reach);
+            lastTouchTap = null;
+            return;
+          }
           if (manualPeakModeRef.current && inPlot) {
             const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
             const rawPpm = xToPpm(xCss, rect.width);

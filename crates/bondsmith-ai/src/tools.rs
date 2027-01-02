@@ -12992,6 +12992,7 @@ mod nested_schema_tests {
                 },
                 recipe: DspRecipe::default(),
                 multiplets: vec![MultipletRecord {
+                    fit: None,
                     id: uuid::Uuid::new_v4(),
                     k_start: 10,
                     k_end: 20,
@@ -13027,6 +13028,7 @@ mod nested_schema_tests {
                 },
                 recipe: DspRecipe::default(),
                 multiplets: vec![MultipletRecord {
+                    fit: None,
                     id: uuid::Uuid::new_v4(),
                     k_start: 5,
                     k_end: 8,

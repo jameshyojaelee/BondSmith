@@ -788,6 +788,7 @@ fn multi_compound_study_nmredata_sdf_exports_all_compounds_and_verifies_provenan
             },
             recipe: DspRecipe::default(),
             multiplets: vec![MultipletRecord {
+                fit: None,
                 id: mult_uuid,
                 k_start: 100,
                 k_end: 120,

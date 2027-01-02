@@ -65,7 +65,7 @@ pub use style::{
 pub use study::{
     ApodizationFunction, BaselineMethod, BaselineParams, Compound, CompoundMetadata,
     DigitalFilterMode, DspRecipe, MultipletRecord, PersistedManualPeak, PhaseParams, RawDataPolicy,
-    SolventReference, SpectrumMeta, SpectrumRecord, Study, StudyManifest, StyleDocument,
+    SignalFit, SolventReference, SpectrumMeta, SpectrumRecord, Study, StudyManifest, StyleDocument,
 };
 
 #[cfg(test)]
@@ -846,6 +846,7 @@ mod tests {
         spec.recipe.phase.ph1_deg = -4.25;
         spec.multiplets = vec![
             MultipletRecord {
+                fit: None,
                 id: Uuid::from_u128(0x0194_0000_0000_7000_8000_0000_0000_0101),
                 k_start: 1200,
                 k_end: 1350,
@@ -860,6 +861,7 @@ mod tests {
                 label: Some("Ar-H".to_owned()),
             },
             MultipletRecord {
+                fit: None,
                 id: Uuid::from_u128(0x0194_0000_0000_7000_8000_0000_0000_0102),
                 k_start: 4100,
                 k_end: 4220,
