@@ -1,27 +1,28 @@
-# Canonical Nature Research Style (12.0 pt)
-# Derived strictly from published Nature Portfolio figure & chemistry guidelines.
+# Canonical Nature Research Style (10.8 pt)
+# From Nature Portfolio's guide to chemical structures, "Moving towards publication". It gives the
+# geometry in cm: length 0.381, line 0.021, bold 0.055, hash spacing 0.06, margin 0.042.
 
 schema_version = 1
 id = "nature_research"
-name = "Nature Research Style (12.0 pt)"
+name = "Nature Research Style (10.8 pt)"
 publisher = "Nature Portfolio"
-guideline_url = "https://www.nature.com/nature/for-authors/final-submission"
+guideline_url = "https://www.nature.com/documents/nr-chemical-structures-guide.pdf"
 
 [geometry]
-fixed_bond_length_pt = 12.0
-plain_line_width_pt = 0.50
-bold_wedge_width_pt = 1.60
-hash_spacing_pt = 1.80
-margin_width_pt = 1.20
+fixed_bond_length_pt = 10.8
+plain_line_width_pt = 0.60
+bold_wedge_width_pt = 1.56
+hash_spacing_pt = 1.70
+margin_width_pt = 1.19
 double_bond_spacing_pct = 18.0
 chain_angle_deg = 120.0
 
 [typography]
 atom_font_family = "Arimo"
-atom_font_size_pt = 7.0
+atom_font_size_pt = 6.0
 atom_font_weight = "regular"
 caption_font_family = "Arimo"
-caption_font_size_pt = 7.0
+caption_font_size_pt = 6.5
 caption_font_weight = "regular"
 math_font_family = "STIX Two Math"
 
