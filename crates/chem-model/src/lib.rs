@@ -260,15 +260,16 @@ mod tests {
         assert_eq!(wiley_std.atom_font_size_pt, 12.0);
 
         let nature = &styles["nature_research"];
-        assert_eq!(nature.geometry.fixed_bond_length_pt, 12.0);
-        assert_eq!(nature.geometry.plain_line_width_pt, 0.50);
-        assert_eq!(nature.geometry.bold_wedge_width_pt, 1.60);
-        assert_eq!(nature.geometry.hash_spacing_pt, 1.80);
-        assert_eq!(nature.geometry.margin_width_pt, 1.20);
+        assert_eq!(nature.geometry.fixed_bond_length_pt, 10.8);
+        assert_eq!(nature.geometry.plain_line_width_pt, 0.60);
+        assert_eq!(nature.geometry.bold_wedge_width_pt, 1.56);
+        assert_eq!(nature.geometry.hash_spacing_pt, 1.70);
+        assert_eq!(nature.geometry.margin_width_pt, 1.19);
         assert_eq!(nature.geometry.double_bond_spacing_pct, 18.0);
         assert_eq!(nature.geometry.chain_angle_deg, 120.0);
         assert_eq!(nature.typography.atom_font_family, "Arimo");
-        assert_eq!(nature.typography.atom_font_size_pt, 7.0);
+        assert_eq!(nature.typography.atom_font_size_pt, 6.0);
+        assert_eq!(nature.typography.caption_font_size_pt, 6.5);
         assert_eq!(nature.page.single_column_width_cm, Some(8.9));
         assert_eq!(nature.page.double_column_width_cm, Some(18.3));
 

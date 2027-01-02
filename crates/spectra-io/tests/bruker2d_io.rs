@@ -8,7 +8,7 @@ use spectra_io::bruker::{ByteOrder, SampleType};
 use spectra_io::bruker2d::{
     Bruker2D, Experiment2DType, FnMode2D, MAX_2D_BYTES, MAX_2D_DIM, MAX_BRUKER_2D_BYTES,
     MAX_DIM_POINTS, Processed2DMatrix, Ser2D, classify_experiment_2d, is_2d_experiment_dir,
-    parse_nuslist,
+    classify_from_pulse_program, fn_mode_from_pulse_program, parse_nuslist,
 };
 use spectra_io::nmrpipe2d::{
     MAX_2D_BYTES as PIPE_MAX_2D_BYTES, MAX_2D_DIM as PIPE_MAX_2D_DIM, MAX_NMRPIPE_BYTES,
@@ -1866,11 +1866,12 @@ fn bruker_2d_nuslist_and_in0_adversarial_validation() {
         parse_nuslist("0 2\n5\t11 # comment\n$$ jcamp comment\n", Some(16)).unwrap(),
         vec![0, 2, 5, 11]
     );
+    // TopSpin measures in random order and writes the list that way.
+    assert_eq!(parse_nuslist("0 5 3 8", Some(16)).unwrap(), vec![0, 5, 3, 8]);
     for bad in [
         "",
         "   \n# only comment\n",
         "0 2 2 5",
-        "0 5 3 8",
         "-1 2 4",
         "0 1.5 3",
         "0 NaN 3",
@@ -1939,4 +1940,98 @@ fn bruker_2d_nuslist_and_in0_adversarial_validation() {
             "expected header rejection for {bad_extra:?}"
         );
     }
+}
+
+// ============================================================================
+// 9. What real Bruker folders do that the parameters alone do not tell
+// ============================================================================
+
+const TOCSY_PROGRAM: &str = "# 1 \"/opt/xwinnmr/exp/stan/nmr/lists/pp/mlev\"\n\
+    ;avance-version\n\
+    ;homonuclear Hartman-Hahn transfer using MLEV17 sequence\n\
+    ;phase sensitive using States-TPPI\n\n\
+    # 1 \"Avance.incl\" 1\n;this file mentions HMBC\n1 ze\n";
+
+fn write_2d(dir: &Path, pulprog: &str, td1: usize, fn_mode: i64, sw: &str, ser_rows: &[Vec<Complex64>]) {
+    let cols = ser_rows[0].len();
+    std::fs::write(dir.join("acqus"), acqus_text(cols * 2, 0, 0, 0, pulprog, "1H", "")).unwrap();
+    let text = acqu2s_text(td1, fn_mode, "13C", "").replace("##$SW_h= 20121.6", sw);
+    std::fs::write(dir.join("acqu2s"), text).unwrap();
+    let bytes = encode_ser(ser_rows, SampleType::I32, ByteOrder::Little, true);
+    std::fs::write(dir.join("ser"), bytes).unwrap();
+}
+
+/// Rows that carry their own number.
+fn numbered_rows(n: usize) -> Vec<Vec<Complex64>> {
+    (0..n).map(|r| vec![Complex64::new(r as f64, 1.0); 8]).collect()
+}
+
+#[test]
+fn f1_width_comes_from_sw_when_sw_h_is_left_over_from_a_template() {
+    let dir = TempDir::new("stale-sw-h");
+    write_2d(dir.path(), "hsqcetgp", 4, 6, "##$SW_h= 2000.0", &numbered_rows(4));
+    let exp = Bruker2D::read(dir.path()).unwrap();
+    assert!((exp.acqu2s.sw_hz - 160.0 * 125.76).abs() < 1e-6, "{}", exp.acqu2s.sw_hz);
+}
+
+#[test]
+fn f1_mode_and_kind_are_read_from_the_pulse_program_when_nothing_else_tells() {
+    let dir = TempDir::new("pulse-program");
+    write_2d(dir.path(), "own.name", 4, 0, "", &numbered_rows(4));
+    let exp = Bruker2D::read(dir.path()).unwrap();
+    assert_eq!(exp.fn_mode, FnMode2D::Undefined);
+    assert!(exp.warnings.iter().any(|w| w.contains("magnitude")), "{:?}", exp.warnings);
+
+    std::fs::write(dir.path().join("pulseprogram"), TOCSY_PROGRAM).unwrap();
+    let exp = Bruker2D::read(dir.path()).unwrap();
+    assert_eq!(exp.fn_mode, FnMode2D::StatesTppi);
+    assert_eq!(exp.experiment_type, Experiment2DType::TOCSY);
+
+    // What the parameters do say goes before the text.
+    write_2d(dir.path(), "own.name", 4, 4, "", &numbered_rows(4));
+    assert_eq!(Bruker2D::read(dir.path()).unwrap().fn_mode, FnMode2D::States);
+}
+
+#[test]
+fn pulse_program_texts() {
+    let mode = |t: &str| fn_mode_from_pulse_program(t);
+    assert_eq!(mode("; dimension 2 aq-mode (F2) undefined (F1) QF  \n"), FnMode2D::QF);
+    assert_eq!(mode("; dimension 2 aq-mode (F2) undefined (F1) States-TPPI\n"), FnMode2D::StatesTppi);
+    assert_eq!(
+        mode(";phase sensitive using Echo/Antiecho gradient selection\n"),
+        FnMode2D::EchoAntiecho
+    );
+    assert_eq!(mode(";phase sensitive using TPPI\n"), FnMode2D::TPPI);
+    assert_eq!(mode(";a note on States and TPPI\n1 ze\n"), FnMode2D::Undefined);
+    let kind = classify_from_pulse_program;
+    assert_eq!(kind(";inv4gplplrndqf\n;HMBC\n;2D H-1/X correlation\n"), Experiment2DType::HMBC);
+    assert_eq!(
+        kind(";2D H-1/X correlation via double inept transfer\n"),
+        Experiment2DType::HSQC
+    );
+    assert_eq!(kind("1 ze\n2 d1\n"), Experiment2DType::Unknown2D);
+}
+
+#[test]
+fn randomly_ordered_nus_rows_are_put_in_the_order_of_t1() {
+    let dir = TempDir::new("nus-random");
+    // Two rows, echo and antiecho, for each of the four increments measured.
+    write_2d(dir.path(), "hsqcetgp", 8, 6, "", &numbered_rows(8));
+    std::fs::write(dir.path().join("nuslist"), "0\n11\n3\n7\n").unwrap();
+    let exp = Bruker2D::read(dir.path()).unwrap();
+    assert_eq!(exp.nus_schedule.as_deref(), Some([0, 3, 7, 11].as_slice()));
+    let ser = exp.ser.unwrap();
+    let order: Vec<f64> = (0..8).map(|r| ser.row(r).unwrap()[0].re).collect();
+    assert_eq!(order, [0.0, 1.0, 4.0, 5.0, 6.0, 7.0, 2.0, 3.0]);
+}
+
+#[test]
+fn nus_stopped_early_keeps_the_increments_that_were_measured() {
+    let dir = TempDir::new("nus-partial");
+    write_2d(dir.path(), "hsqcetgp", 8, 6, "", &numbered_rows(5));
+    std::fs::write(dir.path().join("nuslist"), "0\n11\n3\n7\n").unwrap();
+    let exp = Bruker2D::read(dir.path()).unwrap();
+    assert_eq!(exp.nus_schedule.as_deref(), Some([0, 11].as_slice()));
+    assert_eq!(exp.ser.unwrap().rows_f1, 4);
+    assert!(!exp.warnings.is_empty());
 }

@@ -3,7 +3,7 @@
 //! Every JSON field name and casing (`snake_case` vs `camelCase`) matches
 //! `apps/desktop/src/ipc/client.ts` and the React components byte-for-byte.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
@@ -2159,6 +2159,69 @@ pub fn imported_spectrum_to_bruker_compat(
     bruker.acq_params.aq_s = resolved_aq_s;
 
     Ok((bruker, use_processed_only))
+}
+
+/// An imported spectrum as the files of a Bruker experiment, so that a saved study holds its data and
+/// opens it again like any other. Samples are 64-bit floats, so nothing is lost. Empty when it is
+/// larger than what a study embeds.
+pub(crate) fn imported_raw_files(exp: &Bruker1D) -> BTreeMap<String, Vec<u8>> {
+    const MAX_EMBED_BYTES: usize = 32 * 1024 * 1024;
+    let clean = |s: &str| s.replace(['\r', '\n', '<', '>'], " ");
+    let bytes = |values: &mut dyn Iterator<Item = f64>| -> Vec<u8> {
+        values.flat_map(f64::to_le_bytes).collect()
+    };
+    let a = &exp.acqus;
+    let mut acqus = format!(
+        "##TITLE= {}\n##$TD= {}\n##$DTYPA= 2\n##$BYTORDA= 0\n##$NC= 0\n##$SW= {}\n##$SW_h= {}\n\
+         ##$SFO1= {}\n##$BF1= {}\n##$O1= {}\n##$O1P= {}\n##$DIGMOD= 0\n##$AQ_mod= {}\n\
+         ##$NUC1= <{}>\n##$SOLVENT= <{}>\n##$PULPROG= <{}>\n",
+        clean(exp.acqus_raw.get_str("TITLE").unwrap_or("")),
+        a.td.max(2),
+        a.sw_ppm,
+        a.sw_hz,
+        a.sfo1,
+        a.bf1,
+        a.o1,
+        a.o1p,
+        a.aq_mod,
+        clean(&a.nuc1),
+        clean(&a.solvent),
+        clean(&a.pulprog),
+    );
+    let more = [
+        ("TE", a.te_kelvin),
+        ("D1", exp.acq_params.d1_s),
+        ("AQ", exp.acq_params.aq_s),
+        ("NS", exp.acqus_raw.get_f64("NS")),
+    ];
+    for (key, value) in more {
+        if let Some(v) = value.filter(|v| v.is_finite()) {
+            acqus.push_str(&format!("##${key}= {v}\n"));
+        }
+    }
+    acqus.push_str("##END=\n");
+
+    let mut files = BTreeMap::new();
+    files.insert("acqus".to_owned(), acqus.into_bytes());
+    if !exp.fid.is_empty() {
+        let fid = bytes(&mut exp.fid.iter().flat_map(|z| [z.re, z.im]));
+        files.insert("fid".to_owned(), fid);
+    } else if let Some(p) = &exp.processed {
+        let procs = format!(
+            "##TITLE= procs\n##$SI= {}\n##$DTYPP= 2\n##$BYTORDP= 0\n##$NC_proc= 0\n##$SW_p= {}\n\
+             ##$SF= {}\n##$OFFSET= {}\n##END=\n",
+            p.real.len(),
+            p.procs.sw_p_hz,
+            p.procs.sf,
+            p.procs.offset_ppm,
+        );
+        files.insert("pdata/1/procs".to_owned(), procs.into_bytes());
+        files.insert("pdata/1/1r".to_owned(), bytes(&mut p.real.iter().copied()));
+    }
+    if files.values().map(Vec::len).sum::<usize>() > MAX_EMBED_BYTES {
+        files.clear();
+    }
+    files
 }
 
 /// Converts a loaded `ImportedSpectrum1D` into a peak-preserving, normalized `SpectraOverlayTraceDto`.

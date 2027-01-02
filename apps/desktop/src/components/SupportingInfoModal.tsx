@@ -59,7 +59,7 @@ export const SI_JOURNAL_STYLES: readonly SiJournalStyleOption[] = [
     id: "nature_chem",
     label: "Nature Chem.",
     publisher: "Nature Portfolio",
-    pageSpec: "A4 · Nature Research 12.0 pt",
+    pageSpec: "A4 · Nature Research 10.8 pt",
   },
 ];
 

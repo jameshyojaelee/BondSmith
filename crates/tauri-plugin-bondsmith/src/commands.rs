@@ -1987,7 +1987,10 @@ pub fn nmr_load_2d_spectrum(
     state: BondSmith<'_>,
 ) -> Result<Spectrum2DSummaryDto, String> {
     let resolved = validate_2d_spectrum_input_path(&state, &path)?;
-    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    let v05 = state.with_engine(|e| {
+        e.keep_2d_state();
+        Ok(e.v05_session())
+    })?;
     let summary = nmr_load_2d_spectrum_with_options_impl(
         &resolved.to_string_lossy(),
         skip_auto_pick.unwrap_or(false),

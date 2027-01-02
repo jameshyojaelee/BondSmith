@@ -1470,6 +1470,10 @@ pub struct EngineCore {
     /// Unified v0.5–v1.2 session state (2D NMR, `.mzML`, 3D conformers) sharing the same
     /// `Arc<Mutex<V05SessionInner>>` across `EngineCore` and desktop `V05SessionState`.
     pub v05: crate::v05_engine::V05SessionState,
+    /// How 2D spectra were processed and picked, by spectrum id; saved with the study.
+    pub states_2d: BTreeMap<String, crate::v05_engine::State2D>,
+    /// The 2D spectrum now loaded: the id of its data in the session, and its spectrum id.
+    loaded_2d: Option<(String, String)>,
     /// Lock-free-from-engine-mutex read-only viewport snapshot slots (`BSDS`, `NMR1`, `NMR2`).
     pub snapshots: Arc<crate::snapshots::ViewportSnapshots>,
 }
@@ -1841,6 +1845,8 @@ impl EngineCore {
             canvas_clipboard: None,
             last_os_copy_scene_hash: None,
             v05,
+            states_2d: BTreeMap::new(),
+            loaded_2d: None,
             snapshots,
         }
     }
@@ -4753,6 +4759,8 @@ impl EngineCore {
         }
         const INCOMING: &str = "__incoming";
         let source = self.study_file_mut(source_file)?;
+        source.keep_2d_state();
+        let state_2d = source.states_2d.get(spectrum_id.trim()).cloned();
         let idx = source.slot_index(source_compound.trim())?;
         let mut carrier = source.capture_study_snapshot("").slots.swap_remove(idx);
         carrier.id = INCOMING.to_owned();
@@ -4783,6 +4791,9 @@ impl EngineCore {
                 return Err(err);
             }
         };
+        if let Some(state) = state_2d {
+            target.states_2d.insert(moved.clone(), state);
+        }
         self.study_file_mut(source_file)?.remove_spectrum(spectrum_id, source_compound)?;
         // Refresh the active study's viewport snapshots if it was modified by the cross-file move.
         self.invalidate_bsds_snapshot();
@@ -5262,6 +5273,10 @@ impl EngineCore {
                 .map(|s| s.id)
                 .find(|id| !known.contains(id))
                 .ok_or_else(|| "moved spectrum was not attached to the target compound".to_owned())?;
+            self.keep_2d_state();
+            if let Some(state) = self.states_2d.get(spectrum_id).cloned() {
+                self.states_2d.insert(new_id.clone(), state);
+            }
             self.detach_spectrum(source_idx, spectrum_id);
             new_id
         };
@@ -5541,6 +5556,7 @@ impl EngineCore {
         &mut self,
         spectrum_id: &str,
     ) -> Result<SelectCompoundSpectrumResultDto, String> {
+        self.keep_2d_state();
         let target = spectrum_id.trim();
         let cid = self.active_compound_id().to_owned();
 
@@ -5612,7 +5628,7 @@ impl EngineCore {
                         false,
                         &self.v05,
                     )?;
-                    Some(loaded)
+                    Some(self.restore_2d_state(&id_owned)?.unwrap_or(loaded))
                 } else if let Some(ref live_path) = path_owned
                     && !live_path.trim().is_empty()
                     && Path::new(live_path).exists()
@@ -5622,7 +5638,7 @@ impl EngineCore {
                         false,
                         &self.v05,
                     )?;
-                    Some(loaded)
+                    Some(self.restore_2d_state(&id_owned)?.unwrap_or(loaded))
                 } else {
                     None
                 }
@@ -5630,6 +5646,9 @@ impl EngineCore {
                 None
             };
 
+            if spectra_2d.is_some() {
+                self.set_loaded_2d(&id_owned);
+            }
             return Ok(SelectCompoundSpectrumResultDto {
                 ok: true,
                 spectrum_id: id_owned,
@@ -5757,6 +5776,7 @@ impl EngineCore {
         only_slot_index: Option<usize>,
         include_raw_2d: bool,
     ) -> Study {
+        self.keep_2d_state();
         let style = self.active_style();
         self.refresh_properties(chem_rdkit_bridge::is_loaded());
 
@@ -5882,6 +5902,11 @@ impl EngineCore {
                     if let Some((blob, ext)) = blob_and_ext {
                         let key = make_raw_2d_blob_key(&slot.id, &rec.meta.id, &ext);
                         rec.meta.raw_blob_key = Some(key.clone());
+                        if let Some(state) = self.states_2d.get(&rec.meta.id)
+                            && let Ok(json) = serde_json::to_vec(state)
+                        {
+                            study.raw_2d_blobs.insert(state_2d_blob_key(&key), json);
+                        }
                         study.raw_2d_blobs.insert(key, blob);
                     }
                 }
@@ -5912,6 +5937,42 @@ impl EngineCore {
             message: receipt.message,
             elapsed_ms: receipt.elapsed_ms,
         })
+    }
+
+    /// Remember how the 2D spectrum now loaded is processed and picked, so that it is the same when
+    /// it is selected again or the study is opened again. To be called before another is loaded.
+    pub fn keep_2d_state(&mut self) {
+        let Some((dataset_id, spectrum_id)) = &self.loaded_2d else { return };
+        // Another window may have loaded a spectrum that is not in this study.
+        let state = self.v05.inner.lock().ok().and_then(|inner| {
+            inner.active_2d.as_ref().filter(|s| s.dataset_id == *dataset_id).map(|s| {
+                crate::v05_engine::State2D {
+                    recipe: s.recipe.clone(),
+                    cross_peaks: s.cross_peaks.clone(),
+                }
+            })
+        });
+        if let Some(state) = state {
+            self.states_2d.insert(spectrum_id.clone(), state);
+        }
+    }
+
+    /// Note that the 2D spectrum now loaded is the one with `spectrum_id` in this study.
+    pub(crate) fn set_loaded_2d(&mut self, spectrum_id: &str) {
+        let dataset_id = self.v05.inner.lock().ok().and_then(|inner| {
+            inner.active_2d.as_ref().map(|s| s.dataset_id.clone())
+        });
+        self.loaded_2d = dataset_id.map(|id| (id, spectrum_id.to_owned()));
+    }
+
+    fn restore_2d_state(
+        &self,
+        spectrum_id: &str,
+    ) -> Result<Option<crate::v05_dto::Spectrum2DSummaryDto>, String> {
+        match self.states_2d.get(spectrum_id) {
+            Some(state) => crate::v05_engine::nmr_restore_2d_state(state, &self.v05).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Saves the full study with `include_raw_2d = true`.
@@ -6492,6 +6553,13 @@ impl EngineCore {
                     let raw_2d_ext = raw_blob_key
                         .as_deref()
                         .and_then(infer_ext_from_blob_key);
+                    let state = raw_blob_key
+                        .as_deref()
+                        .and_then(|k| study.raw_2d_blobs.get(&state_2d_blob_key(k)))
+                        .and_then(|json| serde_json::from_slice(json).ok());
+                    if let Some(state) = state {
+                        self.states_2d.insert(extra_spec.meta.id.clone(), state);
+                    }
                     let mut rec =
                         compound_spectrum_record_from_persisted(extra_spec, mults, peaks);
                     rec.raw_blob_key = raw_blob_key;
@@ -8277,7 +8345,7 @@ impl EngineCore {
         cfg.expected_total_h = if let Some(h) = explicit_total_h {
             Some(h)
         } else if is_1h {
-            let inferred = infer_scene_proton_count(&self.scene);
+            let inferred = infer_scene_proton_count(&self.scene, &session.exp.acqus.solvent);
             (inferred > 0).then_some(inferred as f64)
         } else {
             None
@@ -10740,7 +10808,7 @@ impl EngineCore {
                         &session.exp.acqus.pulprog,
                     );
                     if is_1h {
-                        let inferred = infer_scene_proton_count(&self.scene);
+                        let inferred = infer_scene_proton_count(&self.scene, &session.exp.acqus.solvent);
                         if inferred > 0 {
                             cfg.expected_total_h = Some(inferred as f64);
                         }
@@ -11942,7 +12010,19 @@ impl EngineCore {
         let is_dept135 = is_phase_edited_pulprog(&session.exp.acqus.pulprog);
 
         let mol = crate::v04_dto::scene_to_predict_molecule(&self.scene);
-        let report = nmr_dsp::predict::predict_nmr_1d(&mol);
+        let mut report = nmr_dsp::predict::predict_nmr_1d(&mol);
+        if solvent_exchanges_hydrogens(&session.exp.acqus.solvent) {
+            // These give no signal, so none may be assigned to them.
+            let exchanged: std::collections::BTreeSet<u64> = mol
+                .atoms
+                .iter()
+                .filter(|a| holds_exchangeable_hydrogens(&a.element))
+                .map(|a| a.id)
+                .collect();
+            report
+                .grouped_proton_signals
+                .retain(|g| !g.atom_ids.iter().any(|id| exchanged.contains(id)));
+        }
         let mults_1d = records_to_multiplets_1d(&self.multiplets);
         let matches =
             nmr_dsp::predict::auto_assign_multiplets(&report, &mults_1d, &nucleus, is_dept135);
@@ -12057,6 +12137,7 @@ impl EngineCore {
 
         let folder_name = derive_folder_name(&source_path.to_string_lossy());
         let title_opt = (!spec.title.trim().is_empty()).then(|| spec.title.trim().to_owned());
+        let raw_files = crate::v04_dto::imported_raw_files(&exp);
         let active_sid = spectrum_id.clone();
         let session = LoadedBrukerSession {
             path: source_path.to_path_buf(),
@@ -12071,7 +12152,7 @@ impl EngineCore {
             last_arpls_log10_lambda,
             zf_factor,
             manual_baseline_knots_ppm: Vec::new(),
-            raw_files: BTreeMap::new(),
+            raw_files,
             temp_dir: None,
         };
         let loaded = build_spectra_dto(&session, &[], started.elapsed().as_secs_f64() * 1000.0);
@@ -12199,6 +12280,7 @@ impl EngineCore {
             };
 
             if exp.dimension == "2d" {
+                self.keep_2d_state();
                 let v05 = self.v05_session();
                 match crate::v05_engine::nmr_load_2d_spectrum_with_options_impl(
                     &target_path.to_string_lossy(),
@@ -14703,6 +14785,12 @@ fn parse_lp_mode(raw: &str) -> Result<LinearPredictionMode, String> {
     }
 }
 
+/// Key of the processing and peaks that go with a raw 2D blob. Versions that do not know it leave
+/// it alone.
+fn state_2d_blob_key(raw_blob_key: &str) -> String {
+    format!("{raw_blob_key}.state")
+}
+
 fn make_raw_2d_blob_key(compound_id: &str, spectrum_id: &str, ext: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()
@@ -16274,17 +16362,49 @@ fn is_proton_nucleus(nuc: &str) -> bool {
     u == "H" || u.contains("1H") || u.contains("H1")
 }
 
-/// Counts non-dummy `1H` protons in `scene` (flattening collapsed superatoms first).
-fn infer_scene_proton_count(scene: &SceneGraph) -> u32 {
+/// Whether hydrogens on N, O and S give no signal of their own, as they are exchanged for the
+/// deuterium of the solvent. Not so for `H2O+D2O` or `CD3OH`.
+fn solvent_exchanges_hydrogens(solvent: &str) -> bool {
+    let s: String = solvent
+        .to_ascii_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let deuterated = ["d2o", "cd3od", "meod", "methanold4", "meohd4"]
+        .iter()
+        .any(|name| s.contains(name));
+    deuterated && !s.contains("h2o")
+}
+
+fn holds_exchangeable_hydrogens(element: &str) -> bool {
+    matches!(element.trim(), "N" | "O" | "S")
+}
+
+/// Counts non-dummy `1H` protons in `scene` that are seen in this solvent (flattening collapsed
+/// superatoms first).
+fn infer_scene_proton_count(scene: &SceneGraph, solvent: &str) -> u32 {
     let flat = draw_ops::flatten_superatoms(scene);
+    let exchanged = solvent_exchanges_hydrogens(solvent);
+    let hidden = |id: AtomId| {
+        exchanged
+            && flat
+                .atom(id)
+                .is_some_and(|a| holds_exchangeable_hydrogens(&a.element))
+    };
     let mut total: u32 = 0;
     for a in &flat.atoms {
         let elem = a.element.trim();
         if elem == "*" || elem == "Ar" || draw_ops::element_z(elem).is_none() {
             continue;
         }
+        if hidden(a.id) {
+            continue;
+        }
         if elem == "H" {
-            if a.isotope.is_none_or(|m| m == 1) {
+            let on_hidden = flat.bonds.iter().any(|b| {
+                (b.begin == a.id && hidden(b.end)) || (b.end == a.id && hidden(b.begin))
+            });
+            if !on_hidden && a.isotope.is_none_or(|m| m == 1) {
                 total = total.saturating_add(1);
             }
         } else {
@@ -16553,6 +16673,61 @@ mod tests {
         pb.write_smiles_text(&engine.properties.smiles)
             .expect("write SMILES");
         assert_eq!(pb.declared_types(), vec![UTI_PLAIN_TEXT]);
+    }
+
+    #[test]
+    fn spectra_of_other_makers_keep_their_data_in_a_saved_study() {
+        let dir = std::env::temp_dir().join(format!("bondsmith-other-makers-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let processed = make_w4_synthetic_1d("1h.jdx", "1H", 500.0, 7.20);
+        let n = 4096;
+        let decay = |i: usize| (-(i as f64) / 800.0).exp();
+        let turn = |i: usize| i as f64 * 0.3;
+        let measured = crate::multi_spectra_import::ImportedSpectrum1D {
+            vendor: crate::multi_spectra_import::DetectedVendorFormat::VarianAgilent,
+            title: "a <measured> one".to_owned(),
+            nucleus: "13C".to_owned(),
+            spectrometer_mhz: 125.7,
+            ppm_axis: Vec::new(),
+            intensities: Vec::new(),
+            is_frequency_domain: false,
+            raw_fid_re: Some((0..n).map(|i| decay(i) * turn(i).cos() / 3.0).collect()),
+            raw_fid_im: Some((0..n).map(|i| decay(i) * turn(i).sin() / 3.0).collect()),
+            sweep_width_hz: Some(30_000.0),
+            o1p_ppm: Some(100.0),
+            ..processed.clone()
+        };
+        let mut e = EngineCore::new();
+        for (spec, name) in [(&processed, "a.jdx"), (&measured, "b.fid")] {
+            e.install_imported_spectrum_1d(spec, Path::new(name), None, true).expect("install");
+        }
+        let all = |e: &mut EngineCore| -> Vec<(String, String, Vec<f64>, Vec<f64>)> {
+            let list = e.list_compound_spectra(None).expect("list");
+            let each = list.iter().map(|s| {
+                e.select_compound_spectrum(&s.id).expect("select");
+                let b = e.bruker.as_ref().expect("its data is there");
+                let p = &b.processed;
+                let ends = vec![p.ppm_at(0.0), p.ppm_at(p.real.len() as f64), p.sf_mhz];
+                (s.nucleus.clone(), b.exp.acqus.solvent.clone(), ends, p.real.to_vec())
+            });
+            each.collect()
+        };
+        let before = all(&mut e);
+        assert_eq!(before.len(), 2);
+        let path = dir.join("study.chemz");
+        e.save_study(&path).expect("save");
+        let mut back = EngineCore::new();
+        back.open_document(&path).expect("open");
+        let after = all(&mut back);
+        assert_eq!(after.len(), 2);
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!((&b.0, &b.1, b.3.len()), (&a.0, &a.1, a.3.len()));
+            let near = |x: &[f64], y: &[f64], by: f64| x.iter().zip(y).all(|(x, y)| (x - y).abs() <= by);
+            assert!(near(&b.2, &a.2, 1e-9), "{:?} {:?}", b.2, a.2);
+            let top = b.3.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            assert!(top > 0.0 && near(&b.3, &a.3, top * 1e-9), "the same points");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17849,7 +18024,7 @@ mod tests {
             "failed NaN recipe update must not mutate session"
         );
 
-        // 3. Auto-calibrated 1H analyze_multiplets(None): infers proton count from Aspirin (8H),
+        // 3. Auto-calibrated 1H analyze_multiplets(None): infers proton count from Aspirin (7H in D2O),
         //    and on blank canvas falls back to smallest multiplet = 1.0H (never n_h: None!).
         let auto_ms = e.analyze_multiplets(None).expect("auto-pick 1H");
         assert!(!auto_ms.is_empty());
@@ -17859,8 +18034,9 @@ mod tests {
         );
         let total_h: f64 = auto_ms.iter().filter_map(|m| m.n_h).sum();
         assert!(
-            (total_h - 8.0).abs() < 0.25,
-            "Aspirin 1H total should infer ~8.0H from scene, got {total_h}"
+            (total_h - 7.0).abs() < 0.25,
+            "Aspirin 1H total should infer ~7.0H from scene (the sample is in D2O, which takes \
+             the acid's hydrogen), got {total_h}"
         );
 
         let mut blank = EngineCore::new();
@@ -21143,6 +21319,79 @@ mod tests {
     }
 
     #[test]
+    fn processing_and_peaks_of_2d_spectra_survive_selecting_and_saving() {
+        use crate::v05_dto::Process2DSpectrumRequestDto;
+        use crate::v05_engine as v5;
+        let tmp = std::env::temp_dir().join(format!("bondsmith-2d-state-{}", Uuid::now_v7().simple()));
+        let load = |e: &mut EngineCore, name: &str| {
+            let dir = tmp.join(name);
+            write_synthetic_bruker_2d_dir(&dir, name);
+            e.keep_2d_state();
+            let v05 = e.v05_session();
+            let sum = v5::nmr_load_2d_spectrum_with_options_impl(dir.to_str().unwrap(), false, &v05)
+                .expect("load 2D");
+            v5::attach_2d_summary_to_engine(e, &sum);
+            sum.id
+        };
+        let now = |e: &EngineCore| {
+            let v05 = e.v05_session();
+            let inner = v05.inner.lock().unwrap();
+            let s = inner.active_2d.as_ref().unwrap();
+            (s.recipe.clone(), s.cross_peaks.len())
+        };
+        let turn = |e: &EngineCore, ph0: f64| {
+            let request = Process2DSpectrumRequestDto {
+                f2_ph0_deg: Some(ph0),
+                ..Process2DSpectrumRequestDto::default()
+            };
+            v5::nmr_process_2d_spectrum_impl(&request, &e.v05_session()).expect("set phase");
+        };
+
+        let mut writer = EngineCore::new();
+        let a = load(&mut writer, "A");
+        assert!(now(&writer).1 > 0, "peaks are picked on loading");
+        turn(&writer, 33.0);
+        v5::nmr_clear_2d_peaks_impl(&writer.v05_session()).expect("clear peaks");
+        let state_a = now(&writer);
+        let b = load(&mut writer, "B");
+        turn(&writer, -21.0);
+        let state_b = now(&writer);
+        assert_ne!(state_a, state_b);
+
+        // Selecting one and the other.
+        writer.select_compound_spectrum(&a).expect("select A");
+        assert_eq!(now(&writer), state_a);
+        writer.select_compound_spectrum(&b).expect("select B");
+        assert_eq!(now(&writer), state_b);
+
+        // Moving one to another compound, which gives it a new id.
+        let first = writer.active_compound_id().to_owned();
+        writer.new_compound();
+        let second = writer.active_compound_id().to_owned();
+        writer.select_compound(&first).expect("select first");
+        let b = writer.move_spectrum(&b, &first, &second, None).expect("move B");
+        writer.select_compound(&second).expect("select second");
+        writer.select_compound_spectrum(&b).expect("select moved B");
+        assert_eq!(now(&writer), state_b);
+
+        // Saving and opening again, without the original data.
+        let path = tmp.join("study.chemz");
+        writer.save_study(&path).expect("save");
+        std::fs::remove_dir_all(tmp.join("A")).unwrap();
+        std::fs::remove_dir_all(tmp.join("B")).unwrap();
+        let mut reader = EngineCore::new();
+        reader.open_document(&path).expect("open");
+        reader.select_compound(&first).expect("select first");
+        reader.select_compound_spectrum(&a).expect("select A");
+        assert_eq!(now(&reader), state_a);
+        reader.select_compound(&second).expect("select second");
+        reader.select_compound_spectrum(&b).expect("select B");
+        assert_eq!(now(&reader), state_b);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn issue13_item8_linear_prediction_1d_and_2d() {
         let tmp = std::env::temp_dir().join(format!(
             "bondsmith-i13-lp-{}",
@@ -22016,5 +22265,44 @@ mod tests {
         let list = e.signals_from_fit(50.3, 49.7, &lines).unwrap();
         let again = list.iter().find(|m| (m.ppm_center - at(-1.0)).abs() < 1e-3).unwrap();
         assert!((again.n_h.unwrap() / d_h - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exchanged_hydrogens_are_not_counted_or_assigned() {
+        for (solvent, gone) in [
+            ("D2O", true),
+            ("CD3OD_SPE", true),
+            ("MeOD", true),
+            ("H2O+D2O", false),
+            ("CDCl3", false),
+            ("DMSO", false),
+        ] {
+            assert_eq!(solvent_exchanges_hydrogens(solvent), gone, "{solvent}");
+        }
+        let Some(dir) = EngineCore::discover_bmrb_samples_dir() else {
+            return;
+        };
+        // 1,3-Diaminopropane in D2O: 4 H at 3.11 and 2 H at 2.08 ppm.
+        let mut e = EngineCore::new();
+        e.new_empty_study();
+        e.open_detected_nmr(&dir.join("bmse000001_1H").to_string_lossy(), None, true)
+            .unwrap();
+        e.load_smiles("NCCCN").unwrap();
+        e.analyze_multiplets(None).unwrap();
+        let found: Vec<(f64, f64)> = e
+            .get_multiplets()
+            .iter()
+            .filter(|m| m.ppm_center > 1.0)
+            .map(|m| (m.ppm_center, m.n_h.unwrap_or(0.0)))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!((found[0].1 - 4.0).abs() < 0.2, "{found:?}");
+        assert!((found[1].1 - 2.0).abs() < 0.2, "{found:?}");
+        let middle = e
+            .auto_assign_nmr()
+            .into_iter()
+            .find(|s| (s.experimental_ppm - 2.08).abs() < 0.05)
+            .unwrap();
+        assert_eq!(middle.atom_ids, vec![e.scene.atoms[2].id.to_string()]);
     }
 }
