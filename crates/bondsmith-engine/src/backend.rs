@@ -110,6 +110,9 @@ pub struct SpectraLoadedDto {
     pub arpls_log10_lambda: f64,
     pub solvent_ref_ppm: Option<f64>,
     pub solvent_ref_matched: bool,
+    /// How far the solvent reference moved the axis.
+    #[serde(default)]
+    pub solvent_ref_delta_ppm: Option<f64>,
     pub offset_ppm: f64,
     pub sw_ppm: f64,
     pub ppm_left: f64,
@@ -8491,6 +8494,7 @@ impl EngineCore {
             manual: true,
         });
         self.manual_peaks.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
+        self.follow_added_peaks(&[ppm]);
         self.mark_dirty();
         Ok(self.list_manual_peaks())
     }
@@ -8597,7 +8601,15 @@ impl EngineCore {
             accepted.len(),
             if accepted.len() == 1 { "" } else { "s" }
         ));
+        let gone: Vec<f64> = self
+            .manual_peaks
+            .iter()
+            .filter(|pk| below.contains(&pk.id))
+            .map(|pk| pk.ppm)
+            .collect();
         self.manual_peaks.retain(|pk| !below.contains(&pk.id));
+        self.follow_removed_peaks(&gone);
+        let added: Vec<f64> = accepted.iter().map(|(ppm, _)| *ppm).collect();
         for (ppm, intensity) in accepted {
             self.manual_peaks.push(ManualPeakDto {
                 id: format!("pk_{}", Uuid::now_v7()),
@@ -8608,6 +8620,7 @@ impl EngineCore {
             });
         }
         self.manual_peaks.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
+        self.follow_added_peaks(&added);
         self.mark_dirty();
         Ok(self.list_manual_peaks())
     }
@@ -8621,7 +8634,8 @@ impl EngineCore {
             .position(|pk| pk.id == target)
             .ok_or_else(|| format!("manual peak `{peak_id}` not found"))?;
         self.push_nmr_undo(format!("Delete manual peak {target}"));
-        self.manual_peaks.remove(pos);
+        let gone = self.manual_peaks.remove(pos);
+        self.follow_removed_peaks(&[gone.ppm]);
         self.mark_dirty();
         Ok(self.list_manual_peaks())
     }
@@ -8729,6 +8743,7 @@ impl EngineCore {
         let calibration_scale = old_n_h
             .and_then(|nh| integral_scale(nh, old_raw_area))
             .or_else(|| infer_calibration_scale(&self.multiplets));
+        let old_bounds = (self.multiplets[pos].ppm_high, self.multiplets[pos].ppm_low);
 
         self.push_nmr_undo(format!("Edit multiplet {}", spec.id));
 
@@ -8779,6 +8794,9 @@ impl EngineCore {
             let center = self.multiplets[pos].ppm_center;
             if spec.shift_ppm.is_none() && !(center >= lo && center <= hi) {
                 self.multiplets[pos].ppm_center = 0.5 * (hi + lo);
+            }
+            if spec.multiplicity.is_none() && spec.j_hz.is_none() && spec.shift_ppm.is_none() {
+                self.follow_wider_integral(pos, old_bounds);
             }
         }
 
@@ -9469,6 +9487,16 @@ impl EngineCore {
                 .map(|hz| hz / sf_mhz)
                 .collect();
         }
+        self.push_nmr_undo(format!("Classify multiplet {target} from {} peaks", ppms.len()));
+        self.set_pattern_from_peaks(pos, &ppms);
+        self.mark_dirty();
+        Ok(self.get_multiplets())
+    }
+
+    /// Writes the pattern, couplings, centre and lines that follow from the peaks at `peak_ppms`.
+    fn set_pattern_from_peaks(&mut self, pos: usize, peak_ppms: &[f64]) {
+        let sf_mhz = self.active_sf_mhz();
+        let mut ppms = peak_ppms.to_vec();
         ppms.sort_by(|a, b| b.total_cmp(a));
         // Deduplicate near-identical peaks (< 1e-5 ppm).
         let mut dedup_ppms: Vec<f64> = Vec::with_capacity(ppms.len());
@@ -9487,9 +9515,12 @@ impl EngineCore {
                 &session.exp.acqus.nuc1,
                 &session.exp.acqus.pulprog,
             );
-            (cfg.j_tolerance_hz, cfg.max_cluster_hz)
+            // These lines are known to belong together, so couplings to 19F and 31P count as well:
+            // up to about 90 Hz on protons, and far more on 13C, 19F and 31P themselves.
+            let h1 = is_proton_nucleus(&session.exp.acqus.nuc1);
+            (cfg.j_tolerance_hz, if h1 { 90.0 } else { 1500.0 })
         } else {
-            (0.6, 18.5)
+            (0.6, 90.0)
         };
 
         // Sample heights from active processed spectrum (local max within +/-2 bins), falling back
@@ -9578,22 +9609,160 @@ impl EngineCore {
             self.multiplets[pos].ppm_center
         };
 
-        self.push_nmr_undo(format!(
-            "Classify multiplet {target} from {} peaks",
-            lines_hz.len()
-        ));
         let m = &mut self.multiplets[pos];
         m.multiplicity = multiplicity;
         m.j_hz = j_hz;
         m.ppm_center = center_ppm;
         m.lines_hz = lines_hz;
-        self.mark_dirty();
-        Ok(self.get_multiplets())
+    }
+
+    /// Two positions closer than this (ppm) are the same peak: about 1 Hz.
+    fn same_peak_ppm(&self) -> f64 {
+        1.0 / self.active_sf_mhz().max(1.0)
+    }
+
+    /// The narrowest signal whose integral covers `ppm`.
+    fn signal_at(&self, ppm: f64) -> Option<usize> {
+        self.multiplets
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| ppm >= m.ppm_low.min(m.ppm_high) && ppm <= m.ppm_low.max(m.ppm_high))
+            .min_by(|(_, a), (_, b)| {
+                (a.ppm_high - a.ppm_low).abs().total_cmp(&(b.ppm_high - b.ppm_low).abs())
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// All peaks of a signal, those found and those placed by hand, each of them once.
+    fn peaks_of_signal(&self, pos: usize) -> Vec<f64> {
+        let sf = self.active_sf_mhz();
+        let same = self.same_peak_ppm();
+        let m = &self.multiplets[pos];
+        let mut ppms: Vec<f64> =
+            m.lines_hz.iter().map(|hz| hz / sf).filter(|p| p.is_finite()).collect();
+        for pk in &self.manual_peaks {
+            if self.signal_at(pk.ppm) == Some(pos) && !ppms.iter().any(|p| (p - pk.ppm).abs() < same) {
+                ppms.push(pk.ppm);
+            }
+        }
+        ppms
+    }
+
+    /// Works out the pattern again for the signals at `changed` after peaks were added there. Part
+    /// of the undo step that the caller has made.
+    fn follow_added_peaks(&mut self, changed: &[f64]) {
+        let mut ids: Vec<Uuid> = Vec::new();
+        for &ppm in changed {
+            if let Some(pos) = self.signal_at(ppm)
+                && !ids.contains(&self.multiplets[pos].id)
+            {
+                ids.push(self.multiplets[pos].id);
+            }
+        }
+        for id in ids {
+            if let Some(pos) = self.multiplets.iter().position(|m| m.id == id) {
+                let ppms = self.peaks_of_signal(pos);
+                if !ppms.is_empty() {
+                    self.set_pattern_from_peaks(pos, &ppms);
+                }
+            }
+        }
+    }
+
+    /// The same after the peaks at `removed` were deleted: the signals lose these lines.
+    fn follow_removed_peaks(&mut self, removed: &[f64]) {
+        let sf = self.active_sf_mhz();
+        let same = self.same_peak_ppm();
+        for &ppm in removed {
+            // The signal that has this line; it can lie outside its integral or inside another one.
+            let owner = self
+                .multiplets
+                .iter()
+                .position(|m| m.lines_hz.iter().any(|hz| (hz / sf - ppm).abs() < same));
+            let Some(pos) = owner.or_else(|| self.signal_at(ppm)) else { continue };
+            let before = self.multiplets[pos].lines_hz.len();
+            self.multiplets[pos].lines_hz.retain(|hz| (hz / sf - ppm).abs() >= same);
+            if self.multiplets[pos].lines_hz.len() < before {
+                self.pattern_after_removal(pos);
+            }
+        }
+    }
+
+    fn pattern_after_removal(&mut self, pos: usize) {
+        let sf = self.active_sf_mhz();
+        Self::reset_pattern(&mut self.multiplets[pos], sf);
+        let ppms = self.peaks_of_signal(pos);
+        if ppms.len() > 1 {
+            self.set_pattern_from_peaks(pos, &ppms);
+        }
+    }
+
+    /// Peaks that came under the integral of a signal when it was widened from `old` to its present
+    /// limits. Small ones (under a tenth of the signal) and those of other signals are left out.
+    fn follow_wider_integral(&mut self, pos: usize, old: (f64, f64)) {
+        let Some(session) = self.bruker.as_ref() else { return };
+        let m = &self.multiplets[pos];
+        if m.lines_hz.is_empty() || m.multiplicity.starts_with("br") {
+            return;
+        }
+        let (hi, lo) = (m.ppm_high.max(m.ppm_low), m.ppm_high.min(m.ppm_low));
+        let (old_hi, old_lo) = (old.0.max(old.1), old.0.min(old.1));
+        if hi <= old_hi && lo >= old_lo {
+            return;
+        }
+        let p = &session.processed;
+        let n = p.real.len();
+        if n < 3 {
+            return;
+        }
+        let sf = p.sf_mhz;
+        let height = |ppm: f64| {
+            let c = (((p.offset_ppm - ppm) / p.sw_ppm.max(1e-6)) * n as f64)
+                .clamp(0.0, (n - 1) as f64)
+                .round() as usize;
+            p.real[c.saturating_sub(2)..=(c + 2).min(n - 1)]
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(0.0_f64, |a, v| a.max(v.abs()))
+        };
+        let tallest = m.lines_hz.iter().map(|hz| height(hz / sf)).fold(0.0_f64, f64::max);
+        let mut cfg =
+            MultipletConfig::for_experiment(&session.exp.acqus.nuc1, &session.exp.acqus.pulprog);
+        cfg.exclude_solvent_and_ref = false;
+        let same = self.same_peak_ppm();
+        let mut ppms = self.peaks_of_signal(pos);
+        let before = self.multiplets[pos].lines_hz.len();
+        for pk in pick_peaks_1d(
+            &p.real,
+            p.offset_ppm,
+            p.sw_hz,
+            p.sf_mhz,
+            &session.exp.acqus.solvent,
+            &cfg,
+        ) {
+            let fresh = (pk.ppm > old_hi && pk.ppm <= hi) || (pk.ppm < old_lo && pk.ppm >= lo);
+            let taken = self.multiplets.iter().enumerate().any(|(i, o)| {
+                i != pos
+                    && pk.ppm <= o.ppm_high.max(o.ppm_low)
+                    && pk.ppm >= o.ppm_high.min(o.ppm_low)
+            });
+            if fresh
+                && !taken
+                && height(pk.ppm) >= 0.1 * tallest
+                && !ppms.iter().any(|q| (q - pk.ppm).abs() < same)
+            {
+                ppms.push(pk.ppm);
+            }
+        }
+        if ppms.len() > before {
+            self.set_pattern_from_peaks(pos, &ppms);
+        }
     }
 
     /// Removes the peaks marked between `hi` and `lo` ppm, hand-picked and automatic, as one undo
     /// step. With `single_lines` a signal loses only its lines inside the range, otherwise the
-    /// signals centred there go as a whole. Returns how many peaks were removed.
+    /// signals centred there lose all of them. The integrals stay. Returns how many were removed.
     pub fn delete_peaks_in_region(
         &mut self,
         hi: f64,
@@ -9613,22 +9782,23 @@ impl EngineCore {
         let (hi, lo) = (hi.max(lo), hi.min(lo));
         let inside = |ppm: f64| ppm >= lo && ppm <= hi;
         let mut count = self.manual_peaks.iter().filter(|pk| inside(pk.ppm)).count();
-        let mut whole: Vec<String> = Vec::new();
-        let mut partly: Vec<Uuid> = Vec::new();
+        let mut touched: Vec<Uuid> = Vec::new();
         for m in &self.multiplets {
-            let lines = m.lines_hz.iter().filter(|hz| inside(**hz / sf)).count();
-            if !single_lines || m.lines_hz.is_empty() {
-                if inside(m.ppm_center) {
-                    whole.push(m.id.to_string());
-                    count += 1;
-                }
-            } else if lines > 0 {
-                count += lines;
-                if lines == m.lines_hz.len() {
-                    whole.push(m.id.to_string());
-                } else {
-                    partly.push(m.id);
-                }
+            let gone = if single_lines {
+                m.lines_hz.iter().filter(|hz| inside(**hz / sf)).count()
+            } else {
+                usize::from(inside(m.ppm_center) && !m.lines_hz.is_empty())
+            };
+            if gone > 0 {
+                // A peak placed by hand is a line of its signal as well: one peak.
+                let twice = m.lines_hz.iter().filter(|hz| {
+                    let ppm = **hz / sf;
+                    single_lines
+                        && inside(ppm)
+                        && self.manual_peaks.iter().any(|pk| inside(pk.ppm) && (pk.ppm - ppm).abs() < 1e-6)
+                });
+                count += gone - twice.count();
+                touched.push(m.id);
             }
         }
         if count == 0 {
@@ -9636,11 +9806,17 @@ impl EngineCore {
         }
         self.push_nmr_undo(format!("Delete {count} peaks"));
         self.manual_peaks.retain(|pk| !inside(pk.ppm));
-        for m in self.multiplets.iter_mut().filter(|m| partly.contains(&m.id)) {
-            m.lines_hz.retain(|hz| !inside(*hz / sf));
-            Self::reset_pattern(m, sf);
+        for pos in 0..self.multiplets.len() {
+            if touched.contains(&self.multiplets[pos].id) {
+                self.multiplets[pos].lines_hz.retain(|hz| single_lines && !inside(*hz / sf));
+                // A whole signal that was cleared does not take its lines back from peaks placed by hand.
+                if single_lines {
+                    self.pattern_after_removal(pos);
+                } else {
+                    Self::reset_pattern(&mut self.multiplets[pos], sf);
+                }
+            }
         }
-        self.remove_multiplets(&whole);
         self.mark_dirty();
         Ok(count)
     }
@@ -9670,7 +9846,7 @@ impl EngineCore {
         }
     }
 
-    /// Removes one picked line from a signal; the last line takes the signal with it.
+    /// Removes one picked line from a signal. The integral stays, even without any line.
     pub fn delete_multiplet_line(&mut self, id: &str, ppm: f64) -> Result<Vec<MultipletDto>, String> {
         let sf = self
             .bruker
@@ -9684,8 +9860,8 @@ impl EngineCore {
             .iter()
             .position(|m| m.id.to_string() == id)
             .ok_or_else(|| format!("Multiplet {id} not found"))?;
-        if self.multiplets[pos].lines_hz.len() < 2 {
-            return self.delete_multiplet(id);
+        if self.multiplets[pos].lines_hz.is_empty() {
+            return Ok(self.get_multiplets());
         }
         let away = |hz: f64| (hz / sf - ppm).abs();
         let line = self.multiplets[pos]
@@ -9696,9 +9872,8 @@ impl EngineCore {
             .map(|(i, _)| i)
             .unwrap_or(0);
         self.push_nmr_undo("Delete peak");
-        let m = &mut self.multiplets[pos];
-        m.lines_hz.remove(line);
-        Self::reset_pattern(m, sf);
+        self.multiplets[pos].lines_hz.remove(line);
+        self.pattern_after_removal(pos);
         self.mark_dirty();
         Ok(self.get_multiplets())
     }
@@ -13119,6 +13294,7 @@ fn build_spectra_dto(
         arpls_log10_lambda,
         solvent_ref_ppm,
         solvent_ref_matched: p.solvent_ref.is_some(),
+        solvent_ref_delta_ppm: p.solvent_ref.as_ref().map(|r| r.delta_ppm),
         offset_ppm: p.offset_ppm,
         sw_ppm: p.sw_ppm,
         ppm_left: p.offset_ppm,
@@ -20231,6 +20407,40 @@ mod tests {
         let d_still = after_t.iter().find(|m| m.id == id_doublet).unwrap();
         assert_eq!(d_still.multiplicity, "d");
 
+        // The pattern follows the peaks without being asked: a wider integral takes in the third
+        // line, a deleted peak leaves a doublet, and a marked one makes it a triplet again.
+        let shape = |e: &EngineCore| {
+            let m = e.multiplets.iter().find(|m| m.id.to_string() == id_triplet).unwrap();
+            (m.multiplicity.clone(), m.lines_hz.len())
+        };
+        let limits = |hi: f64, lo: f64| EditMultipletSpec {
+            id: id_triplet.clone(),
+            label: None,
+            multiplicity: None,
+            j_hz: None,
+            shift_ppm: None,
+            ppm_high: Some(hi),
+            ppm_low: Some(lo),
+            normalized_h: None,
+        };
+        e.edit_multiplet_full(&limits(4.00 + 0.5 * j_ppm, 3.85)).unwrap();
+        e.classify_multiplet_from_peaks(&id_triplet, &t_peaks[1..]).unwrap();
+        assert_eq!(shape(&e), ("d".to_owned(), 2));
+        e.edit_multiplet_full(&limits(4.15, 3.85)).unwrap();
+        assert_eq!(shape(&e), ("t".to_owned(), 3), "widened integral");
+        e.delete_multiplet_line(&id_triplet, t_peaks[0]).unwrap();
+        assert_eq!(shape(&e), ("d".to_owned(), 2));
+        let peaks = e.pick_peaks_in_region(4.00 + 1.5 * j_ppm, 4.00 + 0.5 * j_ppm, 0.0, &[]).unwrap();
+        assert_eq!(shape(&e), ("t".to_owned(), 3), "peak marked with a drag");
+        for pk in peaks {
+            e.delete_manual_peak(&pk.id).unwrap();
+        }
+        assert_eq!(shape(&e), ("d".to_owned(), 2));
+        e.add_manual_peak(t_peaks[0]).unwrap();
+        assert_eq!(shape(&e), ("t".to_owned(), 3), "peak marked with a click");
+        e.undo().unwrap();
+        assert_eq!(shape(&e), ("d".to_owned(), 2), "one step to undo");
+
         // Issue #8 (Bruker pdata/1/title + acqus NS/D1/AQ):
         let bdir = tmp.join("bruker_meta_1h");
         std::fs::create_dir_all(bdir.join("pdata").join("1")).unwrap();
@@ -20919,6 +21129,10 @@ mod tests {
                 ("7330/2/acqu2s", sample_dir.join("2/acqu2s")),
                 ("7330/2/ser", sample_dir.join("2/ser")),
                 ("7330/2/pdata/1/title", sample_dir.join("2/pdata/1/title")),
+                // A second 2D spectrum.
+                ("7330/3/acqus", sample_dir.join("2/acqus")),
+                ("7330/3/acqu2s", sample_dir.join("2/acqu2s")),
+                ("7330/3/ser", sample_dir.join("2/ser")),
             ] {
                 w.start_file(rel, opts).unwrap();
                 w.write_all(&std::fs::read(&full).unwrap()).unwrap();
@@ -20927,7 +21141,7 @@ mod tests {
         }
         let found_zip = EngineCore::scan_nmr_path(zip_path.to_str().unwrap())
             .expect("scan_nmr_path zip");
-        assert_eq!(found_zip.len(), 2, "zip scan must find 1D + 2D: {found_zip:?}");
+        assert_eq!(found_zip.len(), 3, "zip scan must find 1D + two 2D: {found_zip:?}");
         assert!(found_zip.iter().all(|d| d.archive_entry.is_some()));
 
         let mut e_zip = EngineCore::new();
@@ -20937,7 +21151,16 @@ mod tests {
         assert!(opened_zip.ok);
         assert!(opened_zip.errors.is_empty(), "zip errors: {:?}", opened_zip.errors);
         assert_eq!(opened_zip.opened_1d.len(), 1);
-        assert_eq!(opened_zip.opened_2d.len(), 1);
+        assert_eq!(opened_zip.opened_2d.len(), 2);
+        // Both stay in the compound.
+        let names: Vec<String> = e_zip
+            .list_compound_spectra(None)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.dimension == "2d")
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["HSQC 7330", "Synthetic 2D HSQC"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -21456,8 +21679,9 @@ mod tests {
         let after_two = e.delete_multiplet_line(&m1_id.to_string(), 7.25).unwrap();
         let m1_after = after_two.iter().find(|m| m.id == m1_id.to_string()).unwrap();
         assert_eq!(m1_after.lines_hz.len(), 2);
-        assert_eq!(m1_after.multiplicity, "m");
-        assert!(m1_after.j_hz.is_empty());
+        // Two lines are left: a doublet with their distance.
+        assert_eq!(m1_after.multiplicity, "d");
+        assert!((m1_after.j_hz[0] - 0.05 * sf).abs() < 0.05);
         assert!(
             (m1_after.ppm_center - 7.125).abs() < 1e-6,
             "ppm_center must stay within remaining lines [7.10, 7.15], got {}",
@@ -21473,6 +21697,28 @@ mod tests {
         assert_eq!(m2_after.lines_hz.len(), 1);
         assert_eq!(m2_after.multiplicity, "s");
         assert!((m2_after.ppm_center - 4.05).abs() < 1e-6);
+
+        // The last line goes too, and the integral stays; the same for a whole range.
+        let bare = e.delete_multiplet_line(&m2_id.to_string(), 4.05).unwrap();
+        let bare = bare.iter().find(|m| m.id == m2_id.to_string()).unwrap();
+        assert!(bare.lines_hz.is_empty());
+        assert_eq!((bare.multiplicity.as_str(), bare.n_h), ("m", Some(2.0)));
+        assert_eq!(e.delete_peaks_in_region(1.60, 1.40, false).unwrap(), 1);
+        let m3_after = e.multiplets.iter().find(|m| m.id == m3_id).unwrap();
+        assert!(m3_after.lines_hz.is_empty() && m3_after.n_h == Some(3.0));
+        assert!((m3_after.ppm_center - 1.50).abs() < 1e-9);
+
+        // Lines given by hand: a strong roof or a wide coupling to fluorine is still a doublet.
+        let at = |hz: f64| [4.10 + 0.5 * hz / sf, 4.10 - 0.5 * hz / sf];
+        let pattern = |e: &mut EngineCore, hz: f64| {
+            e.classify_multiplet_from_peaks(&m2_id.to_string(), &at(hz)).unwrap();
+            e.multiplets.iter().find(|m| m.id == m2_id).unwrap().multiplicity.clone()
+        };
+        assert_eq!(pattern(&mut e, 50.0), "d");
+        assert_eq!(pattern(&mut e, 250.0), "m", "too far apart for a proton");
+        e.bruker.as_mut().unwrap().exp.acqus.nuc1 = "13C".to_owned();
+        assert_eq!(pattern(&mut e, 250.0), "d");
+        e.bruker.as_mut().unwrap().exp.acqus.nuc1 = "1H".to_owned();
 
         // 3. delete_multiplets deletes m1 and m3 in one step while keeping remaining manual peak.
         let remaining = e.delete_multiplets(&[m1_id.to_string(), m3_id.to_string()]);
