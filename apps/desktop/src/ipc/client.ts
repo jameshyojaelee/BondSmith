@@ -887,16 +887,22 @@ export const SCHEME_TEMPLATES: readonly SchemeTemplateInfo[] = [
 export function richTextToMarkup(rt: RichTextDto | null | undefined): string {
   if (!rt) return "";
   let out = "";
+  let emphasis = "";
   for (const run of rt.runs) {
     let t = run.text;
     if (run.script === "sub") t = `_{${t}}`;
     else if (run.script === "super") t = `^{${t}}`;
-    if (run.italic) t = `*${t}*`;
-    if (run.bold) t = `**${t}**`;
-    if (run.color) t = `{${run.color}|${t}}`;
-    out += t;
+    const marks = (run.bold ? "**" : "") + (run.italic ? "*" : "");
+    // Share emphasis across scripts. In **10****^{-3}** the parser treats
+    // the four interior stars as literal text. Color spans wrap their own marks.
+    const next = run.color ? "" : marks;
+    if (next !== emphasis) {
+      out += emphasis + next;
+      emphasis = next;
+    }
+    out += run.color ? `{${run.color}|${marks}${t}${marks}}` : t;
   }
-  return out;
+  return out + emphasis;
 }
 
 export interface PreviewBond {
