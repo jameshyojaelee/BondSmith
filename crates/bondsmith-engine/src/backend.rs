@@ -11499,6 +11499,7 @@ impl EngineCore {
 
         let folder_name = derive_folder_name(&source_path.to_string_lossy());
         let title_opt = (!spec.title.trim().is_empty()).then(|| spec.title.trim().to_owned());
+        let raw_files = crate::v04_dto::imported_raw_files(&exp);
         let active_sid = spectrum_id.clone();
         let session = LoadedBrukerSession {
             path: source_path.to_path_buf(),
@@ -11513,7 +11514,7 @@ impl EngineCore {
             last_arpls_log10_lambda,
             zf_factor,
             manual_baseline_knots_ppm: Vec::new(),
-            raw_files: BTreeMap::new(),
+            raw_files,
             temp_dir: None,
         };
         let loaded = build_spectra_dto(&session, &[], started.elapsed().as_secs_f64() * 1000.0);
@@ -15963,6 +15964,61 @@ mod tests {
         pb.write_smiles_text(&engine.properties.smiles)
             .expect("write SMILES");
         assert_eq!(pb.declared_types(), vec![UTI_PLAIN_TEXT]);
+    }
+
+    #[test]
+    fn spectra_of_other_makers_keep_their_data_in_a_saved_study() {
+        let dir = std::env::temp_dir().join(format!("bondsmith-other-makers-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let processed = make_w4_synthetic_1d("1h.jdx", "1H", 500.0, 7.20);
+        let n = 4096;
+        let decay = |i: usize| (-(i as f64) / 800.0).exp();
+        let turn = |i: usize| i as f64 * 0.3;
+        let measured = crate::multi_spectra_import::ImportedSpectrum1D {
+            vendor: crate::multi_spectra_import::DetectedVendorFormat::VarianAgilent,
+            title: "a <measured> one".to_owned(),
+            nucleus: "13C".to_owned(),
+            spectrometer_mhz: 125.7,
+            ppm_axis: Vec::new(),
+            intensities: Vec::new(),
+            is_frequency_domain: false,
+            raw_fid_re: Some((0..n).map(|i| decay(i) * turn(i).cos() / 3.0).collect()),
+            raw_fid_im: Some((0..n).map(|i| decay(i) * turn(i).sin() / 3.0).collect()),
+            sweep_width_hz: Some(30_000.0),
+            o1p_ppm: Some(100.0),
+            ..processed.clone()
+        };
+        let mut e = EngineCore::new();
+        for (spec, name) in [(&processed, "a.jdx"), (&measured, "b.fid")] {
+            e.install_imported_spectrum_1d(spec, Path::new(name), None, true).expect("install");
+        }
+        let all = |e: &mut EngineCore| -> Vec<(String, String, Vec<f64>, Vec<f64>)> {
+            let list = e.list_compound_spectra(None).expect("list");
+            let each = list.iter().map(|s| {
+                e.select_compound_spectrum(&s.id).expect("select");
+                let b = e.bruker.as_ref().expect("its data is there");
+                let p = &b.processed;
+                let ends = vec![p.ppm_at(0.0), p.ppm_at(p.real.len() as f64), p.sf_mhz];
+                (s.nucleus.clone(), b.exp.acqus.solvent.clone(), ends, p.real.to_vec())
+            });
+            each.collect()
+        };
+        let before = all(&mut e);
+        assert_eq!(before.len(), 2);
+        let path = dir.join("study.chemz");
+        e.save_study(&path).expect("save");
+        let mut back = EngineCore::new();
+        back.open_document(&path).expect("open");
+        let after = all(&mut back);
+        assert_eq!(after.len(), 2);
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!((&b.0, &b.1, b.3.len()), (&a.0, &a.1, a.3.len()));
+            let near = |x: &[f64], y: &[f64], by: f64| x.iter().zip(y).all(|(x, y)| (x - y).abs() <= by);
+            assert!(near(&b.2, &a.2, 1e-9), "{:?} {:?}", b.2, a.2);
+            let top = b.3.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            assert!(top > 0.0 && near(&b.3, &a.3, top * 1e-9), "the same points");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
