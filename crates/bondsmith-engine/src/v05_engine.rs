@@ -1093,7 +1093,10 @@ pub fn attach_2d_summary_to_engine(engine: &mut EngineCore, summary: &Spectrum2D
             .extra_spectra
             .iter()
             .find(|r| {
-                r.kind == CompoundSpectrumKind::Nmr2D && r.source_path.as_deref() == Some(loaded_path)
+                r.kind == CompoundSpectrumKind::Nmr2D
+                    && r.source_path.as_deref() == Some(loaded_path)
+                    // An archive holds many spectra under one path.
+                    && (summary.folder_name.is_none() || r.folder_name == summary.folder_name)
             })
             .map(|r| r.id.clone())
     }).flatten();
@@ -1921,13 +1924,21 @@ fn build_contour_config_for_session(
     if !base.is_finite() || base <= 0.0 {
         return Err(format!("base_level must be finite and > 0 (got {base})"));
     }
-    let factor = ov.level_factor.unwrap_or(1.4);
+    let levels = ov.num_levels.unwrap_or(16).clamp(1, MAX_CONTOUR_LEVELS);
+    // Without a given step the levels are spread from the floor to just under the strongest peak,
+    // so no peak is left with an empty middle.
+    let factor = ov.level_factor.unwrap_or_else(|| {
+        let top = 0.85 * session.processed.f2_sky_proj.iter().copied().fold(0.0, f64::max);
+        #[allow(clippy::cast_precision_loss)]
+        let steps = levels.saturating_sub(1).max(1) as f64;
+        let spread = (top / base).powf(1.0 / steps);
+        if spread.is_finite() { spread.max(1.08) } else { 1.4 }
+    });
     if !factor.is_finite() || factor <= 1.0 {
         return Err(format!(
             "level_factor must be finite and > 1.0 (got {factor})"
         ));
     }
-    let levels = ov.num_levels.unwrap_or(16).clamp(1, MAX_CONTOUR_LEVELS);
     let f2_lo = ov.f2_min_ppm.unwrap_or(full_f2_min);
     let f2_hi = ov.f2_max_ppm.unwrap_or(full_f2_max);
     let f1_lo = ov.f1_min_ppm.unwrap_or(full_f1_min);
@@ -7567,6 +7578,19 @@ mod tests {
         .expect("export 2D PDF");
         assert!(pdf_rcpt.ok);
         assert!(fs::read(&pdf_out).unwrap().starts_with(b"%PDF-1.4"));
+
+        // The levels reach from the floor to just under the strongest peak.
+        let guard = v05.inner.lock().unwrap();
+        let session = guard.active_2d.as_ref().unwrap();
+        let cfg = build_contour_config_for_session(
+            session,
+            &ContourOverrides { num_levels: Some(8), ..ContourOverrides::default() },
+        )
+        .unwrap();
+        let strongest = session.processed.f2_sky_proj.iter().copied().fold(0.0, f64::max);
+        let top = cfg.base_level * cfg.level_factor.powi(7);
+        assert!((top / strongest - 0.85).abs() < 0.01, "{top} of {strongest}");
+        drop(guard);
 
         // 6. Processed-only dataset reports clean error on raw reprocessing
         assert!(nmr_process_2d_spectrum_impl(&Process2DSpectrumRequestDto::default(), &v05).is_err());

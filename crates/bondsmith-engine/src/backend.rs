@@ -11654,13 +11654,15 @@ impl EngineCore {
                         if !exp.folder_name.trim().is_empty() {
                             summary.folder_name = Some(exp.folder_name.clone());
                         }
-                        if let Some(ref t) = exp.title
-                            && !t.trim().is_empty()
+                        // Without a title of its own it goes by its folder, never by the
+                        // temporary one an archive was unpacked to.
+                        if let Some(t) = [exp.title.as_deref(), Some(exp.folder_name.as_str())]
+                            .into_iter()
+                            .flatten()
+                            .find(|t| !t.trim().is_empty())
                         {
-                            summary.title = Some(t.clone());
-                            summary.name = t.clone();
-                        } else if !exp.folder_name.trim().is_empty() {
-                            summary.name = exp.folder_name.clone();
+                            summary.title = Some(t.to_owned());
+                            summary.name = t.to_owned();
                         }
                         if is_zip {
                             summary.loaded_path = input_path.to_string_lossy().into_owned();
@@ -11708,6 +11710,8 @@ impl EngineCore {
                                 && !t.trim().is_empty()
                             {
                                 sess.title = Some(t.clone());
+                            } else if !exp.folder_name.trim().is_empty() {
+                                sess.title = Some(exp.folder_name.clone());
                             }
                             if is_zip {
                                 sess.from_archive = true;
@@ -20670,6 +20674,10 @@ mod tests {
                 ("7330/2/acqu2s", sample_dir.join("2/acqu2s")),
                 ("7330/2/ser", sample_dir.join("2/ser")),
                 ("7330/2/pdata/1/title", sample_dir.join("2/pdata/1/title")),
+                // A second 2D spectrum.
+                ("7330/3/acqus", sample_dir.join("2/acqus")),
+                ("7330/3/acqu2s", sample_dir.join("2/acqu2s")),
+                ("7330/3/ser", sample_dir.join("2/ser")),
             ] {
                 w.start_file(rel, opts).unwrap();
                 w.write_all(&std::fs::read(&full).unwrap()).unwrap();
@@ -20678,7 +20686,7 @@ mod tests {
         }
         let found_zip = EngineCore::scan_nmr_path(zip_path.to_str().unwrap())
             .expect("scan_nmr_path zip");
-        assert_eq!(found_zip.len(), 2, "zip scan must find 1D + 2D: {found_zip:?}");
+        assert_eq!(found_zip.len(), 3, "zip scan must find 1D + two 2D: {found_zip:?}");
         assert!(found_zip.iter().all(|d| d.archive_entry.is_some()));
 
         let mut e_zip = EngineCore::new();
@@ -20688,7 +20696,16 @@ mod tests {
         assert!(opened_zip.ok);
         assert!(opened_zip.errors.is_empty(), "zip errors: {:?}", opened_zip.errors);
         assert_eq!(opened_zip.opened_1d.len(), 1);
-        assert_eq!(opened_zip.opened_2d.len(), 1);
+        assert_eq!(opened_zip.opened_2d.len(), 2);
+        // Both stay in the compound.
+        let names: Vec<String> = e_zip
+            .list_compound_spectra(None)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.dimension == "2d")
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["HSQC 7330", "Synthetic 2D HSQC"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
