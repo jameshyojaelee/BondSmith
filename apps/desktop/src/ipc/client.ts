@@ -2923,6 +2923,8 @@ export interface MultipletDto {
   readonly slope?: number;
   /** The signal as written in the experimental text, e.g. `7.48 (d, J = 8.3 Hz, 6H)`. */
   readonly text?: string;
+  /** The integral is the sum of fitted lines, not of the region between its limits. */
+  readonly fitted?: boolean;
 }
 
 export function multipletDisplayLabel(m: Pick<MultipletDto, "id" | "label">): string {
@@ -3358,6 +3360,29 @@ export async function spectraUpdateIntegralBias(req: {
     { id: req.id, bias: req.bias, slope: req.slope },
     () => [],
   );
+}
+
+/** Every fitted line (ppm, area, width in ppm) becomes a signal with the area of that line. */
+export async function spectraSignalsFromFit(
+  ppmHigh: number,
+  ppmLow: number,
+  lines: readonly (readonly [number, number, number])[],
+): Promise<readonly MultipletDto[]> {
+  return pureRustInvoke<MultipletDto[]>("spectra_signals_from_fit", { ppmHigh, ppmLow, lines }, () => []);
+}
+
+/** Peaks that would go on with the pattern of a signal, in ppm. */
+export async function spectraSuggestSignalPeaks(id: string): Promise<readonly number[]> {
+  return pureRustInvoke<number[]>("spectra_suggest_signal_peaks", { id }, () => []);
+}
+
+/** Takes the peak near `ppm` into a signal, or out of it when it is there already. */
+export async function spectraToggleSignalPeak(
+  id: string,
+  ppm: number,
+  reach: number,
+): Promise<readonly MultipletDto[]> {
+  return pureRustInvoke<MultipletDto[]>("spectra_toggle_signal_peak", { id, ppm, reach }, () => []);
 }
 
 export async function spectraClassifyMultipletFromPeaks(req: {

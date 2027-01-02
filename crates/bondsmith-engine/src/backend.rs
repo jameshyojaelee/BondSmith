@@ -26,7 +26,7 @@ use chem_model::{
     BaselineMethod as ModelBaselineMethod, BaselineParams, BondId, BondOrder, BondStereo,
     ChemTargetId, Compound, DigitalFilterMode as ModelDigitalFilterMode, DoubleBondOffset,
     DspRecipe, HSlot, JournalStyle, LintReport, MultipletRecord, PersistedManualPeak,
-    PhaseParams as ModelPhaseParams, Point2D, SceneAtom, SceneBond, SceneGraph, SolventReference,
+    SignalFit, PhaseParams as ModelPhaseParams, Point2D, SceneAtom, SceneBond, SceneGraph, SolventReference,
     SpectralTargetId, SpectrumMeta, SpectrumRecord, StructureWarning, Study, WarningCategory,
     WarningSeverity, cdx::import_cdx, import_cdxml, import_mol, import_sdf, is_valid_sha256_hex,
     lint_scene, load_chem_dir, load_chemz, load_styles_dir, save_chem_dir, save_chemz,
@@ -609,6 +609,9 @@ pub struct MultipletDto {
     /// The signal as written in the experimental text, e.g. `7.48 (d, J = 8.3 Hz, 6H)`.
     #[serde(default)]
     pub text: String,
+    /// The integral is the sum of fitted lines, not of the region between its limits.
+    #[serde(default)]
+    pub fitted: bool,
 }
 
 /// Downsampled 1D NMR trace across any compound in the study (for Overlay & 2D Projections).
@@ -8329,6 +8332,12 @@ impl EngineCore {
         let is_1h = is_proton_nucleus(&session.exp.acqus.nuc1);
         let mut cfg =
             MultipletConfig::for_experiment(&session.exp.acqus.nuc1, &session.exp.acqus.pulprog);
+        // Two neighbouring carbons are far more often two carbons than a doublet, so every line of
+        // 13C is a signal of its own, as if 19F and 31P were decoupled. Couplings are put together
+        // by hand (`toggle_signal_peak`).
+        if session.exp.acqus.nuc1.to_ascii_uppercase().contains("13C") {
+            cfg.nucleus = Some("13C{1H,19F,31P}".to_owned());
+        }
         let explicit_total_h = expected_total_h.filter(|v| v.is_finite() && *v > 0.0);
         cfg.expected_total_h = if let Some(h) = explicit_total_h {
             Some(h)
@@ -8349,6 +8358,7 @@ impl EngineCore {
         let mut records: Vec<MultipletRecord> = found
             .into_iter()
             .map(|m| MultipletRecord {
+                fit: None,
                 id: Uuid::now_v7(),
                 k_start: m.k_start,
                 k_end: m.k_end,
@@ -8774,6 +8784,7 @@ impl EngineCore {
                     m.k_end = region.k_end;
                     m.ppm_high = hi;
                     m.ppm_low = lo;
+                    m.fit = None;
                     m.raw_area = region.raw_area;
                     if spec.normalized_h.is_none()
                         && let Some(scale) = calibration_scale
@@ -8854,6 +8865,7 @@ impl EngineCore {
                         let m = &mut self.multiplets[pos];
                         m.k_start = region.k_start;
                         m.k_end = region.k_end;
+                        m.fit = None;
                         m.raw_area = region.raw_area;
                         if spec.normalized_h.is_none()
                             && let Some(scale) = calibration_scale
@@ -9034,7 +9046,16 @@ impl EngineCore {
         for &idx in indices.iter().rev() {
             self.multiplets.remove(idx);
         }
+        // Signals of fitted lines: the areas add up, whatever else lies between the limits.
+        let mut fit = selected.iter().all(|m| m.fit.is_some()).then(|| selected[0].fit.clone()).flatten();
+        let (mut raw_area, mut n_h) = (raw_area, n_h);
+        if let Some(fit) = fit.as_mut() {
+            fit.lines = selected.iter().filter_map(|m| m.fit.as_ref()).flat_map(|f| f.lines.clone()).collect();
+            raw_area = fit.lines.iter().map(|l| l[1]).sum();
+            n_h = sum_nh_opt;
+        }
         self.multiplets.push(MultipletRecord {
+            fit,
             id: keeper.id,
             k_start,
             k_end,
@@ -9160,6 +9181,7 @@ impl EngineCore {
 
             (
                 MultipletRecord {
+                    fit: None,
                     id: orig.id,
                     k_start: left_reg.k_start,
                     k_end: left_reg.k_end,
@@ -9174,6 +9196,7 @@ impl EngineCore {
                     label: Some(left_label),
                 },
                 MultipletRecord {
+                    fit: None,
                     id: Uuid::now_v7(),
                     k_start: right_reg.k_start,
                     k_end: right_reg.k_end,
@@ -9194,6 +9217,7 @@ impl EngineCore {
             let k_split = orig.k_start + ((k_span as f64) * frac).round() as usize;
             (
                 MultipletRecord {
+                    fit: None,
                     id: orig.id,
                     k_start: orig.k_start,
                     k_end: k_split,
@@ -9208,6 +9232,7 @@ impl EngineCore {
                     label: Some(left_label),
                 },
                 MultipletRecord {
+                    fit: None,
                     id: Uuid::now_v7(),
                     k_start: k_split,
                     k_end: orig.k_end,
@@ -9324,6 +9349,7 @@ impl EngineCore {
             self.calibration_factor = Some(s);
         }
         self.multiplets.push(MultipletRecord {
+            fit: None,
             id: Uuid::now_v7(),
             k_start: region.k_start,
             k_end: region.k_end,
@@ -9426,6 +9452,7 @@ impl EngineCore {
         self.integral_biases.insert(mid, (bias_clean, slope_clean));
         self.multiplets[pos].k_start = k_start;
         self.multiplets[pos].k_end = k_end;
+        self.multiplets[pos].fit = None;
         self.multiplets[pos].raw_area = new_raw_area;
 
         if let Some(s) = scale {
@@ -9569,6 +9596,15 @@ impl EngineCore {
                 .collect()
         };
 
+        // Overlapped lines have no height of their own in the spectrum, but the fit knows their areas.
+        let fitted: Option<Vec<f64>> = self.multiplets[pos].fit.as_ref().and_then(|fit| {
+            let area = |hz: f64| fit.lines.iter().find(|l| (l[0] - hz).abs() < 0.05).map(|l| l[1]);
+            lines_hz.iter().map(|&hz| area(hz)).collect()
+        });
+        let (sampled_heights, spec_global_max) = match fitted {
+            Some(areas) => (areas, 0.0),
+            None => (sampled_heights, spec_global_max),
+        };
         let max_h = sampled_heights.iter().copied().fold(0.0_f64, f64::max);
         let min_h = sampled_heights
             .iter()
@@ -9688,8 +9724,348 @@ impl EngineCore {
         }
     }
 
+    /// The peak nearest to `ppm`, at most `reach` away: the line of a signal when there is one, else
+    /// the highest local maximum of the spectrum.
+    fn peak_near(&self, ppm: f64, reach: f64) -> Option<f64> {
+        let sf = self.active_sf_mhz();
+        let line = self
+            .multiplets
+            .iter()
+            .flat_map(|m| m.lines_hz.iter().map(|hz| hz / sf))
+            .filter(|p| (p - ppm).abs() <= reach)
+            .min_by(|a, b| (a - ppm).abs().total_cmp(&(b - ppm).abs()));
+        if line.is_some() {
+            return line;
+        }
+        let p = &self.bruker.as_ref()?.processed;
+        let n = p.real.len();
+        if n < 3 {
+            return None;
+        }
+        let step = p.sw_ppm.max(1e-6) / n as f64;
+        let at = |x: f64| ((p.offset_ppm - x) / step).clamp(1.0, (n - 2) as f64);
+        let (k0, k1) = (at(ppm + reach).round() as usize, at(ppm - reach).round() as usize);
+        let v = |k: usize| p.real[k].abs();
+        let top = (k0..=k1)
+            .filter(|&k| v(k) >= v(k - 1) && v(k) > v(k + 1))
+            .max_by(|&a, &b| v(a).total_cmp(&v(b)))?;
+        let (a, b, c) = (v(top - 1), v(top), v(top + 1));
+        let bend = a - 2.0 * b + c;
+        let shift = if bend < 0.0 { (0.5 * (a - c) / bend).clamp(-0.5, 0.5) } else { 0.0 };
+        Some(p.offset_ppm - (top as f64 + shift) * step)
+    }
+
+    /// Peaks that would go on with the pattern of a signal of two or more lines, in ppm: at the same
+    /// distance on either side and further out, halfway between two lines, or opposite to a line
+    /// when the distances differ, as in a doublet of doublets. Nothing is changed.
+    pub fn suggest_signal_peaks(&self, id: &str) -> Vec<f64> {
+        let Some(m) = self.multiplets.iter().find(|m| m.id.to_string() == id) else { return Vec::new() };
+        let Some(session) = self.bruker.as_ref() else { return Vec::new() };
+        let sf = self.active_sf_mhz();
+        let mut lines = m.lines_hz.clone();
+        lines.sort_by(f64::total_cmp);
+        if lines.len() < 2 || lines.len() > 12 {
+            return Vec::new();
+        }
+        let p = &session.processed;
+        // Half of all points lie closer to zero than 0.67 sigma when the spectrum is mostly noise.
+        let mut sizes: Vec<f64> = p.real.iter().map(|v| v.abs()).filter(|v| v.is_finite()).collect();
+        if sizes.is_empty() {
+            return Vec::new();
+        }
+        let mid = sizes.len() / 2;
+        let noise = *sizes.select_nth_unstable_by(mid, f64::total_cmp).1 / 0.67;
+        let height = |ppm: f64| {
+            let n = p.real.len();
+            let c = ((p.offset_ppm - ppm) / p.sw_ppm.max(1e-6) * n as f64).clamp(0.0, (n - 1) as f64) as usize;
+            p.real[c.saturating_sub(1)..=(c + 2).min(n - 1)].iter().fold(0.0_f64, |a, v| a.max(v.abs()))
+        };
+        let tallest = lines.iter().map(|hz| height(hz / sf)).fold(0.0_f64, f64::max);
+        let least = (6.0 * noise).max(0.01 * tallest);
+
+        let gaps: Vec<f64> = lines.windows(2).map(|w| w[1] - w[0]).collect();
+        let (least_gap, most_gap) = gaps.iter().fold((f64::INFINITY, 0.0_f64), |(a, b), &g| (a.min(g), b.max(g)));
+        let base = if is_proton_nucleus(self.active_nucleus()) { 0.5 } else { 1.8 };
+        let reach = |gap: f64| f64::max(base, 0.01 * gap).min(0.3 * gap);
+        // The peak at this place, when there is one that is not in the signal yet.
+        let peak_at = |hz: f64, gap: f64, found: &[f64]| {
+            let ppm = self.peak_near(hz / sf, reach(gap) / sf)?;
+            let known = lines.iter().chain(found).any(|l| (l - ppm * sf).abs() < 0.05);
+            (!known && height(ppm) >= least).then_some(ppm * sf)
+        };
+        let mut found: Vec<f64> = Vec::new();
+        if most_gap - least_gap <= 2.0 * reach(least_gap) {
+            let gap = gaps.iter().sum::<f64>() / gaps.len() as f64;
+            for (end, step) in [(lines[0], -gap), (lines[lines.len() - 1], gap)] {
+                let mut at = end;
+                for _ in 0..6 {
+                    let Some(hz) = peak_at(at + step, gap, &found) else { break };
+                    found.push(hz);
+                    at = hz;
+                }
+            }
+            if lines.len() == 2 && found.is_empty() {
+                found.extend(peak_at(0.5 * (lines[0] + lines[1]), 0.5 * gap, &[]));
+            }
+        } else {
+            for a in 0..lines.len() {
+                for b in (a + 1)..lines.len() {
+                    for (c, line) in lines.iter().enumerate() {
+                        if c != a && c != b
+                            && let Some(hz) = peak_at(lines[a] + lines[b] - line, least_gap, &found)
+                        {
+                            found.push(hz);
+                        }
+                    }
+                }
+            }
+        }
+        found.iter().map(|hz| hz / sf).collect()
+    }
+
+    /// Takes the peak near `ppm` into the signal `id`, or out of it when it is there already, and
+    /// works out the pattern again. Other peaks may lie between the lines. A peak of another signal
+    /// leaves that signal, which goes when it has no other line; on nuclei other than protons a
+    /// peak taken out becomes a signal of its own.
+    pub fn toggle_signal_peak(&mut self, id: &str, ppm: f64, reach: f64) -> Result<Vec<MultipletDto>, String> {
+        if !ppm.is_finite() || !reach.is_finite() {
+            return Err("the position of the peak must be finite".into());
+        }
+        let sf = self.active_sf_mhz();
+        let same = self.same_peak_ppm();
+        let uuid = self
+            .multiplets
+            .iter()
+            .find(|m| m.id.to_string() == id)
+            .map(|m| m.id)
+            .ok_or_else(|| format!("signal {id} not found"))?;
+        let peak = self.peak_near(ppm, reach.abs()).ok_or("There is no peak here")?;
+        // `peak` is a line itself when there is one; fitted lines can be less than 1 Hz apart.
+        let same = 0.02 * same;
+        let has = |m: &MultipletRecord| m.lines_hz.iter().any(|hz| (hz / sf - peak).abs() < same);
+        let proton = is_proton_nucleus(self.active_nucleus());
+        let pos = self.multiplets.iter().position(|m| m.id == uuid).ok_or("signal not found")?;
+        let target = self.multiplets[pos].clone();
+        if has(&target) && target.lines_hz.len() < 2 {
+            return Err("This is the only peak of the signal".into());
+        }
+        // How far the integral goes past the outer lines.
+        let margin = {
+            let past = target
+                .lines_hz
+                .iter()
+                .map(|hz| (target.ppm_high.max(target.ppm_low) - hz / sf).abs())
+                .fold(f64::INFINITY, f64::min);
+            (if past.is_finite() { past } else { 5.0 / sf }).clamp(2.0 / sf, 30.0 / sf)
+        };
+
+        let label = target.label.clone().unwrap_or_default();
+        if has(&target) {
+            self.push_nmr_undo(format!("Take a peak out of {label}"));
+            self.multiplets[pos].lines_hz.retain(|hz| (hz / sf - peak).abs() >= same);
+            let fit = self.take_fitted_line(pos, peak * sf);
+            self.pattern_of_lines(pos);
+            if !proton || fit.is_some() {
+                let scale = target.n_h.and_then(|h| integral_scale(h, target.raw_area));
+                self.set_integral_limits(pos, margin);
+                let label = next_unused_multiplet_label(&self.multiplets);
+                let n_h = fit.as_ref().zip(scale).map(|(f, scale)| f.lines[0][1] * scale);
+                let raw_area = fit.as_ref().map_or(0.0, |f| f.lines[0][1]);
+                self.multiplets.push(MultipletRecord {
+                    fit,
+                    id: Uuid::now_v7(),
+                    k_start: 0,
+                    k_end: 0,
+                    ppm_center: peak,
+                    ppm_high: peak + margin,
+                    ppm_low: peak - margin,
+                    raw_area,
+                    n_h,
+                    lines_hz: vec![peak * sf],
+                    multiplicity: "s".to_owned(),
+                    j_hz: Vec::new(),
+                    label: Some(label),
+                });
+                self.set_integral_limits(self.multiplets.len() - 1, margin);
+            }
+        } else {
+            self.push_nmr_undo(format!("Add a peak to {label}"));
+            let owner = self.multiplets.iter().find(|m| m.id != uuid && has(m)).map(|m| m.id);
+            let mut fitted: Option<SignalFit> = None;
+            if let Some(owner) = owner
+                && let Some(from) = self.multiplets.iter().position(|m| m.id == owner)
+            {
+                self.multiplets[from].lines_hz.retain(|hz| (hz / sf - peak).abs() >= same);
+                let before = self.multiplets[from].n_h.and_then(|h| integral_scale(h, self.multiplets[from].raw_area));
+                fitted = self.take_fitted_line(from, peak * sf);
+                let m = &mut self.multiplets[from];
+                if let (Some(fit), Some(scale)) = (m.fit.as_ref(), before) {
+                    m.raw_area = fit.lines.iter().map(|l| l[1]).sum();
+                    m.n_h = Some(m.raw_area * scale);
+                }
+                if self.multiplets[from].lines_hz.is_empty() {
+                    self.remove_multiplets(&[owner.to_string()]);
+                } else {
+                    self.pattern_of_lines(from);
+                }
+            }
+            let pos = self.multiplets.iter().position(|m| m.id == uuid).ok_or("signal not found")?;
+            self.multiplets[pos].lines_hz.push(peak * sf);
+            // A signal of fitted lines stays one: a line from elsewhere brings its own integral.
+            if self.multiplets[pos].fit.is_some() {
+                let area = fitted.map(|f| f.lines[0][1]).or_else(|| self.area_around(peak, margin));
+                if let (Some(fit), Some(area)) = (self.multiplets[pos].fit.as_mut(), area) {
+                    fit.lines.push([peak * sf, area]);
+                }
+            }
+            self.pattern_of_lines(pos);
+            // The integral of a proton signal does not take in another signal that lies between.
+            let lines = self.multiplets[pos].lines_hz.iter().map(|hz| hz / sf);
+            let (lo, hi) = lines.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p), b.max(p)));
+            let between = self
+                .multiplets
+                .iter()
+                .any(|m| m.id != uuid && m.ppm_center > lo && m.ppm_center < hi);
+            if !proton || !between || self.multiplets[pos].fit.is_some() {
+                self.set_integral_limits(pos, margin);
+            }
+        }
+        self.multiplets.sort_by(|a, b| b.ppm_center.total_cmp(&a.ppm_center));
+        self.mark_dirty();
+        Ok(self.get_multiplets())
+    }
+
+    /// The pattern that follows from the lines of the signal alone.
+    fn pattern_of_lines(&mut self, pos: usize) {
+        let sf = self.active_sf_mhz();
+        Self::reset_pattern(&mut self.multiplets[pos], sf);
+        if self.multiplets[pos].lines_hz.len() > 1 {
+            let ppms: Vec<f64> = self.multiplets[pos].lines_hz.iter().map(|hz| hz / sf).collect();
+            self.set_pattern_from_peaks(pos, &ppms);
+        }
+    }
+
+    /// Integral limits `margin` ppm past the outer lines; a signal that has a value keeps its scale.
+    fn set_integral_limits(&mut self, pos: usize, margin: f64) {
+        let sf = self.active_sf_mhz();
+        let Some(session) = self.bruker.as_ref() else { return };
+        let p = &session.processed;
+        let n = p.real.len();
+        let m = &self.multiplets[pos];
+        let lines = m.lines_hz.iter().map(|hz| hz / sf);
+        let (lo, hi) = lines.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+        if n < 2 || !lo.is_finite() {
+            return;
+        }
+        let bin = |x: f64| ((p.offset_ppm - x) / p.sw_ppm.max(1e-6) * n as f64).clamp(0.0, (n - 1) as f64);
+        let (k0, k1) = (bin(hi + margin).floor() as usize, bin(lo - margin).ceil() as usize);
+        let region = integrate_region(&p.real, p.offset_ppm, p.sw_hz, p.sf_mhz, k0, k1.max(k0), true);
+        let scale = m.n_h.and_then(|h| integral_scale(h, m.raw_area));
+        let m = &mut self.multiplets[pos];
+        m.k_start = region.k_start;
+        m.k_end = region.k_end;
+        m.ppm_high = region.ppm_high;
+        m.ppm_low = region.ppm_low;
+        m.raw_area = m.fit.as_ref().map_or(region.raw_area, |f| f.lines.iter().map(|l| l[1]).sum());
+        if let Some(scale) = scale {
+            m.n_h = Some(m.raw_area * scale).filter(|v| v.is_finite());
+        }
+    }
+
+    /// Takes the fitted line at `hz` out of the signal: a fit of that line alone.
+    fn take_fitted_line(&mut self, pos: usize, hz: f64) -> Option<SignalFit> {
+        let fit = self.multiplets[pos].fit.as_mut()?;
+        let at = fit.lines.iter().position(|l| (l[0] - hz).abs() < 0.05)?;
+        let line = fit.lines.remove(at);
+        Some(SignalFit { lines: vec![line], ..*fit })
+    }
+
+    fn area_around(&self, ppm: f64, margin: f64) -> Option<f64> {
+        let p = &self.bruker.as_ref()?.processed;
+        region_of(p, ppm + margin, ppm - margin).map(|r| r.raw_area)
+    }
+
+    /// Every fitted line becomes a signal with the area of that line, in place of what was picked
+    /// between `hi` and `lo`. The lines of a multiplet are put together afterwards with
+    /// [`Self::toggle_signal_peak`]. `lines` are position (ppm), area and width (ppm). The areas are
+    /// used as they come: they must not depend on how wide the region was chosen or on what was
+    /// picked there before.
+    pub fn signals_from_fit(&mut self, hi: f64, lo: f64, lines: &[[f64; 3]]) -> Result<Vec<MultipletDto>, String> {
+        let (hi, lo) = (hi.max(lo), hi.min(lo));
+        let lines: Vec<[f64; 3]> = lines
+            .iter()
+            .copied()
+            .filter(|l| l.iter().all(|v| v.is_finite()) && l[0] <= hi && l[0] >= lo && l[1] > 0.0)
+            .collect();
+        if lines.is_empty() {
+            return Err("There are no fitted peaks".into());
+        }
+        let sf = self.active_sf_mhz();
+        let proton = is_proton_nucleus(self.active_nucleus());
+        let region_area = {
+            let p = &self.bruker.as_ref().ok_or("No spectrum loaded")?.processed;
+            region_of(p, hi, lo).ok_or("spectrum is empty")?.raw_area
+        };
+        self.push_nmr_undo(format!("Signals from {} fitted peaks", lines.len()));
+        let inside = |ppm: f64| ppm >= lo && ppm <= hi;
+        let scale = self.calibration_factor.or_else(|| infer_calibration_scale(&self.multiplets));
+        let had_value = self.multiplets.iter().any(|m| inside(m.ppm_center) && m.n_h.is_some());
+        // Signals of this region go; one that reaches out of it keeps its lines there.
+        let mut gone: Vec<String> = Vec::new();
+        for pos in 0..self.multiplets.len() {
+            let before = self.multiplets[pos].lines_hz.len();
+            self.multiplets[pos].lines_hz.retain(|hz| !inside(hz / sf));
+            let left = self.multiplets[pos].lines_hz.len();
+            if left == 0 && (before > 0 || inside(self.multiplets[pos].ppm_center)) {
+                gone.push(self.multiplets[pos].id.to_string());
+            } else if left < before {
+                self.pattern_of_lines(pos);
+            }
+        }
+        self.remove_multiplets(&gone);
+        let scale = scale.or_else(|| {
+            let least = lines.iter().map(|l| l[1]).fold(f64::INFINITY, f64::min);
+            proton.then_some(1.0 / least)
+        });
+        for [ppm, area, width] in lines {
+            let label = next_unused_multiplet_label(&self.multiplets);
+            let width = width.abs().max(0.5 / sf);
+            self.multiplets.push(MultipletRecord {
+                fit: Some(SignalFit { ppm_high: hi, ppm_low: lo, region_area, lines: vec![[ppm * sf, area]] }),
+                id: Uuid::now_v7(),
+                k_start: 0,
+                k_end: 0,
+                ppm_center: ppm,
+                ppm_high: ppm + width,
+                ppm_low: ppm - width,
+                raw_area: area,
+                n_h: scale.filter(|_| proton || had_value).map(|s| area * s),
+                lines_hz: vec![ppm * sf],
+                multiplicity: "s".to_owned(),
+                j_hz: Vec::new(),
+                label: Some(label),
+            });
+            self.set_integral_limits(self.multiplets.len() - 1, width);
+        }
+        if self.calibration_factor.is_none() {
+            self.calibration_factor = scale;
+        }
+        self.multiplets.sort_by(|a, b| b.ppm_center.total_cmp(&a.ppm_center));
+        self.mark_dirty();
+        Ok(self.get_multiplets())
+    }
+
     fn pattern_after_removal(&mut self, pos: usize) {
         let sf = self.active_sf_mhz();
+        let m = &mut self.multiplets[pos];
+        if let Some(fit) = m.fit.as_mut() {
+            let scale = m.n_h.and_then(|h| integral_scale(h, m.raw_area));
+            fit.lines.retain(|l| m.lines_hz.iter().any(|hz| (hz - l[0]).abs() < 0.05));
+            m.raw_area = fit.lines.iter().map(|l| l[1]).sum();
+            if let Some(scale) = scale {
+                m.n_h = Some(m.raw_area * scale);
+            }
+        }
         Self::reset_pattern(&mut self.multiplets[pos], sf);
         let ppms = self.peaks_of_signal(pos);
         if ppms.len() > 1 {
@@ -13338,6 +13714,13 @@ fn infer_calibration_scale(multiplets: &[MultipletRecord]) -> Option<f64> {
 }
 
 /// Positive scale `n_h / raw_area`, ignoring the sign (negative DEPT peaks have negative integrals).
+fn region_of(p: &Processed1D, hi: f64, lo: f64) -> Option<nmr_dsp::IntegralRegion1D> {
+    let n = p.real.len();
+    let bin = |x: f64| ((p.offset_ppm - x) / p.sw_ppm.max(1e-6) * n as f64).clamp(0.0, (n.max(1) - 1) as f64);
+    let (k0, k1) = (bin(hi.max(lo)).floor() as usize, bin(hi.min(lo)).ceil() as usize);
+    (n >= 2).then(|| integrate_region(&p.real, p.offset_ppm, p.sw_hz, p.sf_mhz, k0, k1, true))
+}
+
 fn integral_scale(n_h: f64, raw_area: f64) -> Option<f64> {
     (raw_area.is_finite() && raw_area.abs() > 1e-30)
         .then(|| n_h.abs() / raw_area.abs())
@@ -15120,6 +15503,13 @@ fn sync_multiplets_after_reprocess(
             for hz in &mut m.lines_hz {
                 *hz += delta_hz;
             }
+            if let Some(fit) = m.fit.as_mut() {
+                fit.ppm_high += delta_ppm;
+                fit.ppm_low += delta_ppm;
+                for line in &mut fit.lines {
+                    line[0] += delta_hz;
+                }
+            }
         }
     }
     if !needs_reintegrate {
@@ -15169,6 +15559,18 @@ fn sync_multiplets_after_reprocess(
         m.k_start = region.k_start;
         m.k_end = region.k_end;
         m.raw_area = region.raw_area;
+        // Fitted lines keep their shares of the region they were fitted in.
+        if let Some(fit) = m.fit.as_mut() {
+            let now = region_of(processed, fit.ppm_high, fit.ppm_low).map_or(0.0, |r| r.raw_area);
+            let by = now / fit.region_area;
+            if by.is_finite() && by > 0.0 {
+                fit.region_area = now;
+                for line in &mut fit.lines {
+                    line[1] *= by;
+                }
+            }
+            m.raw_area = fit.lines.iter().map(|l| l[1]).sum();
+        }
     }
 
     if had_calibration {
@@ -15723,6 +16125,7 @@ fn multiplet_to_dto(
             .first()
             .map(|sig| format_signal(sig, nucleus))
             .unwrap_or_default(),
+        fitted: m.fit.is_some(),
     }
 }
 
@@ -16921,6 +17324,7 @@ mod tests {
 
         // P0-2: MultipletDto serializes n_h as "normalized_h" and accepts alias "n_h".
         let dto = MultipletDto {
+            fitted: false,
             id: "m1".into(),
             k_start: 10,
             k_end: 20,
@@ -17110,6 +17514,7 @@ mod tests {
             },
             recipe: DspRecipe::default(),
             multiplets: vec![MultipletRecord {
+                fit: None,
                 id: Uuid::now_v7(),
                 k_start: 10,
                 k_end: 20,
@@ -20063,6 +20468,7 @@ mod tests {
             .install_imported_spectrum_1d(&spec_1h, Path::new("/tmp/fix4_undo_1h.jdx"), None, true)
             .expect("install 1H");
         undo_eng.multiplets.push(MultipletRecord {
+            fit: None,
             id: Uuid::now_v7(),
             k_start: 10,
             k_end: 20,
@@ -20113,6 +20519,7 @@ mod tests {
             .push(SceneAtom::new(drop_id, "C", overlap_pos.x, overlap_pos.y));
         let mult_id = Uuid::now_v7();
         engine.multiplets.push(MultipletRecord {
+            fit: None,
             id: mult_id,
             k_start: 10,
             k_end: 20,
@@ -21627,6 +22034,7 @@ mod tests {
         let m3_id = Uuid::now_v7();
         e.multiplets = vec![
             MultipletRecord {
+                fit: None,
                 id: m1_id,
                 k_start: 10,
                 k_end: 50,
@@ -21641,6 +22049,7 @@ mod tests {
                 label: Some("H1".to_owned()),
             },
             MultipletRecord {
+                fit: None,
                 id: m2_id,
                 k_start: 60,
                 k_end: 80,
@@ -21655,6 +22064,7 @@ mod tests {
                 label: Some("H2".to_owned()),
             },
             MultipletRecord {
+                fit: None,
                 id: m3_id,
                 k_start: 90,
                 k_end: 110,
@@ -21727,6 +22137,127 @@ mod tests {
         assert_eq!(e.manual_peaks.len(), 1, "delete_multiplets must keep manual peaks");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A 13C spectrum at 100 MHz with lines at these places, in ppm, and heights.
+    fn carbon_lines(lines: &[(f64, f64)]) -> EngineCore {
+        let mut import = make_w4_synthetic_1d("C", "13C", 100.0, 50.0);
+        let n = 65_536usize;
+        import.ppm_axis = (0..n).map(|i| 200.0 - 200.0 * i as f64 / (n - 1) as f64).collect();
+        import.intensities = import
+            .ppm_axis
+            .iter()
+            .map(|x| lines.iter().map(|(at, h)| h / (1.0 + ((x - at) / 0.008).powi(2))).sum())
+            .collect();
+        let mut e = EngineCore::new();
+        e.install_imported_spectrum_1d(&import, Path::new("/tmp/c13_lines.jdx"), None, true).unwrap();
+        e
+    }
+
+    #[test]
+    fn carbon_lines_are_singlets_until_they_are_put_together_by_hand() {
+        // A CF3 quartet, 277 Hz, with another carbon between its lines, and a pair 60 Hz apart.
+        let q = |k: f64| 120.0 - 2.77 * k;
+        let mut e = carbon_lines(&[
+            (q(-1.5), 30.0), (q(-0.5), 90.0), (q(0.5), 90.0), (q(1.5), 30.0), (121.0, 100.0), (60.3, 80.0), (59.7, 80.0),
+        ]);
+        let found = e.analyze_multiplets(None).unwrap();
+        assert_eq!(found.len(), 7, "{found:?}");
+        assert!(found.iter().all(|m| m.multiplicity == "s"));
+        let near = |list: &[MultipletDto], at: f64| list.iter().find(|m| (m.ppm_center - at).abs() < 0.05).cloned();
+        let id = near(&found, q(-0.5)).unwrap().id;
+        assert!(e.suggest_signal_peaks(&id).is_empty(), "one line has no distance yet");
+        for (k, pattern) in [(0.5, "d"), (1.5, "t"), (-1.5, "q")] {
+            if pattern == "t" {
+                // The two outer lines of the quartet, and not the carbon between.
+                let mut more = e.suggest_signal_peaks(&id);
+                more.sort_by(f64::total_cmp);
+                assert_eq!(more.len(), 2, "{more:?}");
+                assert!((more[0] - q(1.5)).abs() < 0.01 && (more[1] - q(-1.5)).abs() < 0.01);
+            }
+            // Not exactly on the peak.
+            let list = e.toggle_signal_peak(&id, q(k) + 0.03, 0.1).unwrap();
+            let m = list.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(m.multiplicity, pattern);
+            assert!((m.j_hz[0] - 277.0).abs() < 1.0, "{:?}", m.j_hz);
+        }
+        let list = e.get_multiplets();
+        assert_eq!(list.len(), 4);
+        assert!(e.suggest_signal_peaks(&id).is_empty(), "the quartet is complete");
+        assert_eq!(near(&list, 121.0).unwrap().multiplicity, "s", "the carbon between stays");
+        assert!((near(&list, 120.0).unwrap().ppm_center - 120.0).abs() < 0.01);
+        // Out again: a signal of its own. The last line stays.
+        let list = e.toggle_signal_peak(&id, q(1.5), 0.1).unwrap();
+        assert_eq!((list.len(), near(&list, q(1.5)).unwrap().multiplicity.as_str()), (5, "s"));
+        assert!(e.toggle_signal_peak(&near(&list, 121.0).unwrap().id, 121.0, 0.1).is_err());
+        assert!(e.toggle_signal_peak(&id, 20.0, 0.0001).is_err());
+        // One undo step for each.
+        e.undo().unwrap();
+        assert_eq!(e.get_multiplets().len(), 4);
+        // A line goes from one doublet to another signal.
+        let a = near(&list, 60.3).unwrap().id;
+        let list = e.toggle_signal_peak(&a, 59.7, 0.1).unwrap();
+        assert_eq!(near(&list, 60.0).unwrap().multiplicity, "d");
+
+        // A doublet of doublets, 120 and 40 Hz: three lines show where the fourth is.
+        let mut e = carbon_lines(&[(130.8, 50.0), (130.4, 50.0), (129.6, 50.0), (129.2, 50.0)]);
+        let id = near(&e.analyze_multiplets(None).unwrap(), 130.8).unwrap().id;
+        e.toggle_signal_peak(&id, 130.4, 0.05).unwrap();
+        e.toggle_signal_peak(&id, 129.6, 0.05).unwrap();
+        let more = e.suggest_signal_peaks(&id);
+        assert!(more.len() == 1 && (more[0] - 129.2).abs() < 0.01, "{more:?}");
+        // The outer lines of a triplet: the middle one.
+        let mut e = carbon_lines(&[(131.0, 50.0), (130.0, 100.0), (129.0, 50.0)]);
+        let id = near(&e.analyze_multiplets(None).unwrap(), 131.0).unwrap().id;
+        e.toggle_signal_peak(&id, 129.0, 0.05).unwrap();
+        let more = e.suggest_signal_peaks(&id);
+        assert!(more.len() == 1 && (more[0] - 130.0).abs() < 0.01, "{more:?}");
+    }
+
+    #[test]
+    fn overlapped_multiplets_are_told_apart_by_their_fitted_lines() {
+        // A doublet of 2H over a triplet of 1H, as the fit gives them; two of its lines are 1 Hz apart.
+        let sf = 100.0;
+        let at = |hz: f64| 50.0 + hz / sf;
+        let triplet = [(7.6, 1.0), (0.0, 2.0), (-7.6, 1.0)];
+        let doublet = [(-1.0, 4.0), (-9.5, 4.0)];
+        let all: Vec<(f64, f64)> = triplet.iter().chain(&doublet).map(|&(hz, h)| (at(hz), h)).collect();
+        let mut with_reference = all.clone();
+        with_reference.push((20.0, 4.0));
+        let mut e = carbon_lines(&with_reference);
+        e.bruker.as_mut().unwrap().exp.acqus.nuc1 = "1H".to_owned();
+        let before: f64 = e.analyze_multiplets(None).unwrap().iter().filter(|m| m.ppm_center > 49.0).filter_map(|m| m.n_h).sum();
+        // Without the far tails, which an ordinary integral leaves out.
+        let area = 0.85 * std::f64::consts::PI * 0.008;
+        let lines: Vec<[f64; 3]> = all.iter().map(|&(ppm, h)| [ppm, h * area, 0.016]).collect();
+        let list = e.signals_from_fit(51.0, 49.0, &lines).unwrap();
+        assert_eq!(list.len(), 6, "{list:?}");
+        let id = |list: &[MultipletDto], ppm: f64| {
+            list.iter().min_by(|a, b| (a.ppm_center - ppm).abs().total_cmp(&(b.ppm_center - ppm).abs())).unwrap().id.clone()
+        };
+        let (d, t) = (id(&list, at(-1.0)), id(&list, at(0.0)));
+        e.toggle_signal_peak(&d, at(-9.5), 0.002).unwrap();
+        e.toggle_signal_peak(&t, at(7.6), 0.002).unwrap();
+        let more = e.suggest_signal_peaks(&t);
+        assert!(more.iter().any(|p| (p - at(-7.6)).abs() < 1e-6), "{more:?}");
+        let list = e.toggle_signal_peak(&t, at(-7.6), 0.002).unwrap();
+        assert_eq!(list.len(), 3);
+        let get = |id: &str| list.iter().find(|m| m.id == id).unwrap();
+        let (d, t) = (get(&d), get(&t));
+        assert_eq!((d.multiplicity.as_str(), t.multiplicity.as_str()), ("d", "t"));
+        assert!((d.j_hz[0] - 8.5).abs() < 0.05 && (t.j_hz[0] - 7.6).abs() < 0.05);
+        assert!((d.n_h.unwrap() / t.n_h.unwrap() - 2.0).abs() < 1e-6, "8 to 4 by area");
+        let (d_h, both) = (d.n_h.unwrap(), d.n_h.unwrap() + t.n_h.unwrap());
+        assert!((both / before - 1.0).abs() < 0.1, "as by ordinary integrals: {both} {before}");
+        // One of the lines taken out again keeps its share.
+        let (t, n) = (t.id.clone(), t.n_h.unwrap());
+        let list = e.toggle_signal_peak(&t, at(7.6), 0.002).unwrap();
+        let t = list.iter().find(|m| m.id == t).unwrap();
+        assert!((t.n_h.unwrap() / n - 0.75).abs() < 1e-6);
+        // A narrower region with the same lines gives the same integrals.
+        let list = e.signals_from_fit(50.3, 49.7, &lines).unwrap();
+        let again = list.iter().find(|m| (m.ppm_center - at(-1.0)).abs() < 1e-3).unwrap();
+        assert!((again.n_h.unwrap() / d_h - 0.5).abs() < 1e-6);
     }
 
     #[test]

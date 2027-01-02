@@ -821,6 +821,34 @@ pub fn spectra_update_integral_bias(
 }
 
 #[tauri::command]
+pub fn spectra_suggest_signal_peaks(
+    id: String,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<f64>, String> {
+    with_engine(&state, |e| Ok(e.suggest_signal_peaks(&id)))
+}
+
+#[tauri::command]
+pub fn spectra_signals_from_fit(
+    ppm_high: f64,
+    ppm_low: f64,
+    lines: Vec<[f64; 3]>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| e.signals_from_fit(ppm_high, ppm_low, &lines))
+}
+
+#[tauri::command]
+pub fn spectra_toggle_signal_peak(
+    id: String,
+    ppm: f64,
+    reach: f64,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| e.toggle_signal_peak(&id, ppm, reach))
+}
+
+#[tauri::command]
 pub fn spectra_classify_multiplet_from_peaks(
     multiplet_id: String,
     peak_ppms: Vec<f64>,

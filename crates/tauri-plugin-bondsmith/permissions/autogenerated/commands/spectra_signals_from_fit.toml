@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-signals-from-fit"
+description = "Enables the spectra_signals_from_fit command without any pre-configured scope."
+commands.allow = ["spectra_signals_from_fit"]
+
+[[permission]]
+identifier = "deny-spectra-signals-from-fit"
+description = "Denies the spectra_signals_from_fit command without any pre-configured scope."
+commands.deny = ["spectra_signals_from_fit"]

@@ -11927,3 +11927,16 @@ html.osi-mobile-host .ai-drawer-foot {
   color: var(--ink-muted);
   font-weight: 500;
 }
+
+/* The signal that is put together from its peaks */
+.signal-peaks-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 6px 8px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  font-size: 12px;
+}

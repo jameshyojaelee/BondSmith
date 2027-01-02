@@ -474,6 +474,20 @@ pub struct MultipletRecord {
     pub j_hz: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Lines taken from a line-shape fit; the integral is then the sum of their areas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<SignalFit>,
+}
+
+/// The lines of a signal that came from fitting a region where signals overlap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignalFit {
+    /// The region that was fitted, and its integral then: later processing scales the areas by it.
+    pub ppm_high: f64,
+    pub ppm_low: f64,
+    pub region_area: f64,
+    /// Position in Hz and area of every line.
+    pub lines: Vec<[f64; 2]>,
 }
 
 /// Complete spectrum entry attached to a [`Compound`].

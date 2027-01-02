@@ -475,6 +475,9 @@ import {
   type TlcPlateDto,
   type UpdateInfo,
   type UpdateNmrProcessingParamsRequest,
+  spectraSignalsFromFit,
+  spectraSuggestSignalPeaks,
+  spectraToggleSignalPeak,
 } from "./ipc/client";
 import {
   getOsiHost,
@@ -1827,6 +1830,7 @@ export const App: React.FC = () => {
   const [excludeImpuritiesFromIntegration, setExcludeImpuritiesFromIntegration] = useState<boolean>(true);
   const [deconvResult, setDeconvResult] = useState<InspectorDeconvResultDto | null>(null);
   const [deconvOverlay, setDeconvOverlay] = useState<SpectraDeconvOverlay | undefined>(undefined);
+  const [deconvRegion, setDeconvRegion] = useState<readonly [number, number] | null>(null);
   const [deconvBusy, setDeconvBusy] = useState<boolean>(false);
   const [qnmrResult, setQnmrResult] = useState<InspectorQnmrResultDto | null>(null);
 
@@ -4945,6 +4949,47 @@ export const App: React.FC = () => {
     [overlayTraces],
   );
 
+  /** The signal that clicks on the spectrum put peaks into. */
+  const [pickingFor, setPickingFor] = useState<string | null>(null);
+  const pickedSignal = pickingFor === null ? undefined : multiplets.find((m) => m.id === pickingFor);
+  useEffect(() => {
+    if (pickingFor !== null && (!pickedSignal || activeMode !== "spectra" || is2DView || manualPeakMode)) setPickingFor(null);
+  }, [activeMode, is2DView, manualPeakMode, pickedSignal, pickingFor]);
+  const [suggestedPeaks, setSuggestedPeaks] = useState<readonly number[]>([]);
+  useEffect(() => {
+    setSuggestedPeaks([]);
+    if (pickingFor === null) return;
+    let gone = false;
+    void spectraSuggestSignalPeaks(pickingFor)
+      .then((found) => !gone && setSuggestedPeaks(found))
+      .catch(() => undefined);
+    return () => {
+      gone = true;
+    };
+  }, [multiplets, pickingFor]);
+  const handlePickFor = useCallback((id: string | null) => {
+    if (id !== null) {
+      setManualPeakMode(false);
+      setPivotPickMode(false);
+      setSpectra((p) => ({ ...p, activeHud: "none", boxZoomActive: false, integrateActive: false, manualRefActive: false }));
+    }
+    setPickingFor(id);
+  }, []);
+  const handleToggleSignalPeak = useCallback(
+    async (ppm: number, reach: number) => {
+      if (pickingFor === null) return;
+      try {
+        const list = await spectraToggleSignalPeak(pickingFor, ppm, reach);
+        setMultiplets(list);
+        setDirty(true);
+        invalidateAutoAssign();
+      } catch (err) {
+        toast("info", errorText(err));
+      }
+    },
+    [invalidateAutoAssign, pickingFor, setMultiplets, toast],
+  );
+
   const handleClassifyMultipletFromPeaks = useCallback(
     async (multipletId: string, peakPpmsOverride?: readonly number[]) => {
       const target = multipletsRef.current.find((m) => m.id === multipletId);
@@ -6439,7 +6484,7 @@ export const App: React.FC = () => {
           ppm_high: req.ppmHigh,
           ppm_low: req.ppmLow,
           model,
-          max_peaks: req.maxPeaks ?? 8,
+          max_peaks: req.maxPeaks ?? 20,
           sfo1_mhz: spectraRef.current.spectrometerMhz,
         });
         setDeconvResult({
@@ -6451,6 +6496,7 @@ export const App: React.FC = () => {
           converged: res.converged,
         });
         setDeconvOverlay(buildDeconvOverlay(res, req.ppmHigh, req.ppmLow));
+        setDeconvRegion([req.ppmHigh, req.ppmLow]);
         toast(
           "ok",
           `Deconvolved ${res.components.length} ${req.model} peak${res.components.length === 1 ? "" : "s"} (R² = ${res.r_squared.toFixed(4)})`,
@@ -6463,6 +6509,59 @@ export const App: React.FC = () => {
     },
     [deconvBusy, toast],
   );
+
+  /** The line shape for the region that is being chosen; the next region dragged is fitted, not integrated. */
+  const [deconvModel, setDeconvModel] = useState<DeconvRequest["model"] | null>(null);
+  useEffect(() => {
+    if (!spectra.integrateActive) setDeconvModel(null);
+  }, [spectra.integrateActive]);
+  const handleRegionDragged = (hi: number, lo: number): void => {
+    if (deconvModel === null) {
+      void handleAddIntegralRegion(hi, lo);
+      return;
+    }
+    setSpectra((p) => ({ ...p, integrateActive: false }));
+    void handleRunDeconvolution({ model: deconvModel, ppmHigh: Math.max(hi, lo), ppmLow: Math.min(hi, lo) });
+  };
+
+  const handleSignalsFromFit = useCallback(async () => {
+    if (!deconvResult || !deconvRegion) return;
+    try {
+      const list = await spectraSignalsFromFit(
+        deconvRegion[0],
+        deconvRegion[1],
+        // The fit counts the far tails of a Lorentzian line as well, about 15 % of it, which an ordinary
+        // integral leaves out. Without them the numbers go together with the other integrals.
+        deconvResult.components.map(
+          (c) => [c.center_ppm, c.analytical_area * (1 - 0.15 * (c.eta ?? 1)), c.fwhm_ppm] as const,
+        ),
+      );
+      setMultiplets(list);
+      setDirty(true);
+      invalidateAutoAssign();
+      toast("ok", "Signals made from the fit. Put each multiplet together with Add peak");
+    } catch (err) {
+      toast("error", `No signals were made: ${errorText(err)}`);
+    }
+  }, [deconvRegion, deconvResult, invalidateAutoAssign, setMultiplets, toast]);
+
+  /** Fitted peaks that were put together to a signal are drawn as one shape. */
+  const shownDeconvOverlay = useMemo(() => {
+    const fitted = multiplets.filter((m) => m.fitted && (m.lines_ppm ?? []).length > 1);
+    if (!deconvOverlay || fitted.length === 0) return deconvOverlay;
+    const same = 0.05 / Math.max(1, spectra.spectrometerMhz);
+    const rest = [...(deconvOverlay.components ?? [])];
+    const joined = fitted.flatMap((m) => {
+      const own = (m.lines_ppm ?? []).flatMap((ppm) => {
+        const at = rest.findIndex((c) => Math.abs((c.centerPpm ?? NaN) - ppm) < same);
+        return at < 0 ? [] : rest.splice(at, 1);
+      });
+      const first = own[0];
+      if (!first) return [];
+      return [{ centerPpm: m.ppm_center, curve: first.curve.map((_, i) => own.reduce((sum, c) => sum + (c.curve[i] ?? 0), 0)) }];
+    });
+    return { ...deconvOverlay, components: [...joined, ...rest] };
+  }, [deconvOverlay, multiplets, spectra.spectrometerMhz]);
 
   const handleComputeQnmr = useCallback(
     async (req: QnmrComputeRequest): Promise<boolean> => {
@@ -9653,6 +9752,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           setSpectra((p) => ({ ...p, crosshairEnabled: !p.crosshairEnabled }));
           return;
         case "spectra.pointer":
+          setPickingFor(null);
           setManualPeakMode(false);
           setPivotPickMode(false);
           setSpectra((p) => ({
@@ -11263,6 +11363,19 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 )}
               </div>
 
+              {pickedSignal && (
+                <div className="signal-peaks-bar" role="status">
+                  <span>
+                    <strong>{pickedSignal.text || multipletDisplayLabel(pickedSignal)}</strong>
+                    {` · ${(pickedSignal.lines_ppm ?? []).length} peak${(pickedSignal.lines_ppm ?? []).length === 1 ? "" : "s"}. Click the other peaks of this signal; a second click takes a peak out.`}
+                    {suggestedPeaks.length > 0 &&
+                      ` ${suggestedPeaks.length === 1 ? "A peak that fits" : `${suggestedPeaks.length} peaks that fit`} the same distance ${suggestedPeaks.length === 1 ? "is" : "are"} circled.`}
+                  </span>
+                  <button type="button" className="primary-btn" onClick={() => setPickingFor(null)}>
+                    Done
+                  </button>
+                </div>
+              )}
               <div className="spectra-canvas-slot">
               <Suspense fallback={<p className="panel-hint" style={{ padding: 16 }}>Loading…</p>}>
               {is2DView ? (
@@ -11331,7 +11444,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onSolventLockRef={handleSolventLockRefClick}
                   onManualReference={(delta) => void handleManualReference(delta)}
                   onAnalyzeMultiplets={handleAutoPickMultiplets}
-                  onAddIntegralRegion={(hi, lo) => void handleAddIntegralRegion(hi, lo)}
+                  onAddIntegralRegion={handleRegionDragged}
                   onCalibrateIntegral={handleCalibrateIntegralClick}
                   onFullSpectrum={handleFullSpectrum}
                   onPickBrukerFolder={handlePickBrukerFolder}
@@ -11380,6 +11493,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   }
                   onDeleteManualPeak={(id) => void handleDeleteManualPeak(id)}
                   onDeleteAutoPeak={(id, linePpm) => void handleDeleteMultiplets([id], linePpm)}
+                  pickingFor={pickingFor}
+                  suggestedPeaks={suggestedPeaks}
+                  onToggleSignalPeak={(ppm, reach) => void handleToggleSignalPeak(ppm, reach)}
                   onClassifyMultipletFromPeaks={(multipletId, peakPpms) =>
                     void handleClassifyMultipletFromPeaks(multipletId, peakPpms)
                   }
@@ -11388,7 +11504,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   }
                   baselineSplineMode={baselineMode === "spline_knots" && !baselineKnotsHidden}
                   onBaselineKnotsChange={handleBaselineKnotsChange}
-                  deconvOverlay={deconvOverlay}
+                  deconvOverlay={shownDeconvOverlay}
                   impurityMarkers={showImpurityBadges ? impurityMarkers : undefined}
                   onUpdateIntegralBounds={handleUpdateIntegralBounds}
                   onUpdateIntegralBias={handleUpdateIntegralBias}
@@ -11994,6 +12110,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 }
               }}
               onEditMultiplet={(id, patch) => void handleEditMultiplet(id, patch)}
+              pickingFor={pickingFor}
+              onPickFor={handlePickFor}
               onMergeMultiplets={(ids) => void handleMergeMultiplets(ids)}
               onSplitMultiplet={(id, splitPpm) => void handleSplitMultiplet(id, splitPpm)}
               onClassifyMultipletFromPeaks={(multipletId, peakPpms) =>
@@ -12008,6 +12126,18 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onToggleExcludeImpurities={handleToggleExcludeImpurities}
               onToggleImpurityExclude={handleToggleImpurityExclude}
               onRunDeconvolution={handleRunDeconvolution}
+              deconvPicking={deconvModel !== null}
+              onPickDeconvRegion={(model) => {
+                setPickingFor(null);
+                setManualPeakMode(false);
+                setPivotPickMode(false);
+                setSpectra((p) => ({ ...p, integrateActive: model !== null, boxZoomActive: false, manualRefActive: false, activeHud: "none" }));
+                setDeconvModel(model);
+              }}
+              onRefitDeconv={(model) => {
+                if (deconvRegion) void handleRunDeconvolution({ model, ppmHigh: deconvRegion[0], ppmLow: deconvRegion[1] });
+              }}
+              onSignalsFromFit={() => void handleSignalsFromFit()}
               deconvResult={deconvResult}
               deconvBusy={deconvBusy}
               onComputeQnmr={handleComputeQnmr}

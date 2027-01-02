@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-suggest-signal-peaks"
+description = "Enables the spectra_suggest_signal_peaks command without any pre-configured scope."
+commands.allow = ["spectra_suggest_signal_peaks"]
+
+[[permission]]
+identifier = "deny-spectra-suggest-signal-peaks"
+description = "Denies the spectra_suggest_signal_peaks command without any pre-configured scope."
+commands.deny = ["spectra_suggest_signal_peaks"]
