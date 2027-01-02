@@ -217,6 +217,110 @@ pub fn classify_experiment_2d(pulprog: &str, _f2_nuc: &str, f1_nuc: &str) -> Exp
     Experiment2DType::Unknown2D
 }
 
+/// The pulse program stored with the data, when it is there and readable.
+fn read_pulse_program(dir: &Path) -> Option<String> {
+    let path = find_entry_for_open_case_insensitive(dir, "pulseprogram")?;
+    let bytes = read_file_bounded(&path, MAX_BRUKER_PARAM_BYTES).ok()?;
+    Some(bytes.iter().map(|&b| char::from(b)).collect())
+}
+
+/// The comment at the top of a pulse program, in lower case. It ends at the first line that
+/// includes another file.
+fn pulse_program_heading(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .skip_while(|l| !l.starts_with(';'))
+        .take_while(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix(';'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase()
+}
+
+/// Find the F1 acquisition scheme in the text of a pulse program.
+///
+/// Its `mc` command is expanded with a comment such as `dimension 2 aq-mode (F2) undefined (F1) QF`.
+/// Programs without that command name the scheme in their heading: `phase sensitive using
+/// States-TPPI`.
+#[must_use]
+pub fn fn_mode_from_pulse_program(text: &str) -> FnMode2D {
+    let named = |s: &str| {
+        let s: String = s
+            .to_ascii_lowercase()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        // The longer names come first, as they contain the shorter ones.
+        [
+            ("echoantiecho", FnMode2D::EchoAntiecho),
+            ("statestppi", FnMode2D::StatesTppi),
+            ("tppi", FnMode2D::TPPI),
+            ("states", FnMode2D::States),
+            ("qseq", FnMode2D::QSEQ),
+            ("qf", FnMode2D::QF),
+        ]
+        .into_iter()
+        .find(|(name, _)| s.starts_with(name))
+        .map(|(_, mode)| mode)
+    };
+    let expanded = text
+        .lines()
+        .filter(|l| l.contains("aq-mode"))
+        .find_map(|l| named(l.split_once("(F1)")?.1));
+    expanded
+        .or_else(|| {
+            let heading = pulse_program_heading(text);
+            heading
+                .lines()
+                .filter_map(|l| l.split_once("phase sensitive using")?.1.into())
+                .find_map(named)
+        })
+        .unwrap_or(FnMode2D::Undefined)
+}
+
+/// Classify an experiment from what its pulse program says about itself, for programs whose name
+/// says nothing (`inv4gplplrndqf` is an HMBC).
+#[must_use]
+pub fn classify_from_pulse_program(text: &str) -> Experiment2DType {
+    let heading = pulse_program_heading(text);
+    [
+        ("hmbc", Experiment2DType::HMBC),
+        ("hsqc", Experiment2DType::HSQC),
+        ("hmqc", Experiment2DType::HSQC),
+        ("correlation via double inept", Experiment2DType::HSQC),
+        ("roesy", Experiment2DType::ROESY),
+        ("noesy", Experiment2DType::NOESY),
+        ("tocsy", Experiment2DType::TOCSY),
+        ("hartman", Experiment2DType::TOCSY),
+        ("cosy", Experiment2DType::COSY),
+    ]
+    .into_iter()
+    .find(|(words, _)| heading.contains(words))
+    .map_or(Experiment2DType::Unknown2D, |(_, kind)| kind)
+}
+
+/// Put a sampling schedule in ascending order, and the rows measured for each entry with it.
+/// Entries an aborted acquisition never reached are dropped.
+fn sort_by_t1(schedule: Vec<usize>, mut ser: Ser2D, rows_per_inc: usize) -> (Vec<usize>, Ser2D) {
+    let measured = schedule.len().min(ser.rows_f1 / rows_per_inc);
+    let mut order: Vec<usize> = (0..measured).collect();
+    order.sort_unstable_by_key(|&i| schedule[i]);
+    let block = rows_per_inc * ser.cols_f2;
+    if block == 0 || measured == 0 {
+        return (schedule, ser);
+    }
+    if order.iter().enumerate().any(|(to, &from)| to != from) {
+        let data: Vec<Complex64> = order
+            .iter()
+            .flat_map(|&i| ser.data[i * block..(i + 1) * block].iter().copied())
+            .collect();
+        ser.data[..data.len()].copy_from_slice(&data);
+    }
+    ser.rows_f1 = measured * rows_per_inc;
+    ser.data.truncate(measured * block);
+    (order.into_iter().map(|i| schedule[i]).collect(), ser)
+}
+
 /// Typed `F1` acquisition parameters from `acqu2s`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IndirectAcquisitionParams {
@@ -303,8 +407,10 @@ impl IndirectAcquisitionParams {
             return Err(SpectraIoError::missing(FILE, "O1"));
         }
         let (sw_ppm, sw_hz) = match (positive(p, FILE, "SW")?, positive(p, FILE, "SW_h")?) {
-            (Some(ppm), Some(hz)) => (ppm, hz),
-            (Some(ppm), None) => (ppm, ppm * sfo1),
+            // TopSpin keeps `SW` up to date in `acqu2s` but often leaves the `SW_h` of the parameter
+            // set the experiment was made from, so where the two disagree `SW` is right.
+            (Some(ppm), Some(hz)) if (ppm * sfo1 / hz - 1.0).abs() < 2e-3 => (ppm, hz),
+            (Some(ppm), _) => (ppm, ppm * sfo1),
             (None, Some(hz)) => (hz / sfo1, hz),
             (None, None) => return Err(SpectraIoError::missing(FILE, "SW")),
         };
@@ -585,6 +691,21 @@ impl Bruker2D {
             }
             (stored, _) => stored,
         };
+        // Data from XWIN-NMR may record the scheme nowhere but in the pulse program itself.
+        let pulse_program = read_pulse_program(&dir);
+        let fn_mode = if fn_mode == FnMode2D::Undefined {
+            let found = pulse_program
+                .as_deref()
+                .map_or(FnMode2D::Undefined, fn_mode_from_pulse_program);
+            warnings.push(if found == FnMode2D::Undefined {
+                "The files do not say how F1 was acquired; it is shown in magnitude mode".to_string()
+            } else {
+                format!("F1 acquisition mode {found:?} taken from the text of the pulse program")
+            });
+            found
+        } else {
+            fn_mode
+        };
 
         let nuslist_path = find_entry_for_open_case_insensitive(&dir, "nuslist");
         let nus_schedule = if is_nus_fn || nuslist_path.is_some() {
@@ -609,14 +730,12 @@ impl Bruker2D {
                         ),
                     ));
                 }
-                if sched.len() < td_increments
-                    && sched.last().copied().unwrap_or(0) >= td_increments
-                {
+                let largest = sched.iter().copied().max().unwrap_or(0);
+                if sched.len() < td_increments && largest >= td_increments {
                     return Err(SpectraIoError::missing(
                         "nuslist",
                         &format!(
-                            "t1 index ({}) exceeds acqu2s TD grid ({td_increments})",
-                            sched.last().copied().unwrap_or(0)
+                            "t1 index ({largest}) exceeds acqu2s TD grid ({td_increments})"
                         ),
                     ));
                 }
@@ -631,7 +750,6 @@ impl Bruker2D {
         } else {
             None
         };
-        acqu2s.nus_schedule.clone_from(&nus_schedule);
 
         let expected_ser_rows = match nus_schedule.as_ref() {
             Some(sched) => {
@@ -648,6 +766,22 @@ impl Bruker2D {
             Some(path) => read_ser(&path, &acqus, expected_ser_rows, fn_mode, &mut warnings)?,
             None => None,
         };
+
+        // TopSpin measures the increments in random order. Everything after this expects them in
+        // the order of t1, so put the list and the rows that belong to it in that order.
+        let (nus_schedule, ser) = match (nus_schedule, ser) {
+            (Some(sched), Some(ser)) => {
+                let rows_per_inc = if fn_mode.uses_row_pairs() { 2 } else { 1 };
+                let (sched, ser) = sort_by_t1(sched, ser, rows_per_inc);
+                (Some(sched), Some(ser))
+            }
+            (Some(mut sched), None) => {
+                sched.sort_unstable();
+                (Some(sched), None)
+            }
+            other => other,
+        };
+        acqu2s.nus_schedule.clone_from(&nus_schedule);
 
         if let Some(e) = pdata_error {
             if ser.is_none() {
@@ -681,6 +815,11 @@ impl Bruker2D {
                 .or_else(|| acqu2s_raw.get_str("EXP"))
         {
             experiment_type = classify_experiment_2d(exp_name, &acqus.nuc1, &acqu2s.nuc1);
+        }
+        if experiment_type == Experiment2DType::Unknown2D
+            && let Some(text) = pulse_program.as_deref()
+        {
+            experiment_type = classify_from_pulse_program(text);
         }
 
         let (processed, processed_2ri, processed_2ir, processed_2ii) = match matrix {
@@ -932,7 +1071,8 @@ fn validate_optional_finite(
 ///
 /// # Errors
 /// Returns [`SpectraIoError::MissingParameter`] (`file = "nuslist"`) on empty, non-integer,
-/// out-of-range, non-monotonic, or duplicate indices.
+/// out-of-range, or duplicate indices. The order is that of the
+/// file, which is the order of measurement and usually random.
 pub fn parse_nuslist(
     text: &str,
     max_increment_exclusive: Option<usize>,
@@ -940,6 +1080,7 @@ pub fn parse_nuslist(
     let cap = max_increment_exclusive
         .map_or(MAX_DIM_POINTS, |m| m.min(MAX_DIM_POINTS));
     let mut schedule = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for raw_line in text.lines() {
         let line = match raw_line.find('#') {
             Some(idx) => &raw_line[..idx],
@@ -965,14 +1106,10 @@ pub fn parse_nuslist(
                     &format!("t1 index {idx} out of bounds (max {cap})"),
                 ));
             }
-            if let Some(&prev) = schedule.last()
-                && idx <= prev
-            {
+            if !seen.insert(idx) {
                 return Err(SpectraIoError::missing(
                     "nuslist",
-                    &format!(
-                        "non-monotonic or duplicate t1 index {idx} after {prev}"
-                    ),
+                    &format!("duplicate t1 index {idx}"),
                 ));
             }
             if schedule.len() >= MAX_DIM_POINTS {
