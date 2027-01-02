@@ -181,6 +181,13 @@ pub struct Loaded2DSession {
     pub warnings: Vec<String>,
 }
 
+/// What a user has done to a 2D spectrum: all that cannot be had again from the raw data.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct State2D {
+    pub recipe: DspRecipe2D,
+    pub cross_peaks: Vec<CrossPeak2DDto>,
+}
+
 /// Maximum size of a single packaged raw 2D blob (`64 MiB`).
 pub const MAX_PACKAGED_2D_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
@@ -893,7 +900,7 @@ pub fn package_2d_source_blob(path: &Path) -> Option<(Vec<u8>, String)> {
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     let root_wanted = [
         "ser", "fid", "acqus", "acqu2s", "acqu", "acqu2", "procs", "proc2s", "title", "nuslist",
-        "vclist", "vdlist", "fq1list", "procpar", "text", "log",
+        "vclist", "vdlist", "fq1list", "procpar", "text", "log", "pulseprogram",
     ];
     if let Ok(rd) = fs::read_dir(path) {
         let mut names: Vec<(String, PathBuf)> = rd
@@ -1149,6 +1156,7 @@ pub fn attach_2d_summary_to_engine(engine: &mut EngineCore, summary: &Spectrum2D
         raw_blob_key: None,
     };
     let _ = engine.attach_compound_spectrum(record);
+    engine.set_loaded_2d(&id);
     engine.active_extra_spectrum_id = Some(id);
 }
 
@@ -1254,23 +1262,44 @@ fn load_bruker_2d_into_session(
             b2d.acqu2s.o1 / f1_sf
         };
         raw_mat.f2 = AxisParams2D::new(b2d.acqus.sw_hz, f2_sf, f2_carrier_ppm);
-        raw_mat.f1 = AxisParams2D::new(b2d.acqu2s.sw_hz, f1_sf, f1_carrier_ppm);
+        raw_mat.f1 = AxisParams2D {
+            reversed: raw_mat.f1.reversed,
+            ..AxisParams2D::new(b2d.acqu2s.sw_hz, f1_sf, f1_carrier_ppm)
+        };
         if let Some(row0) = b2d.ser.as_ref().and_then(|ser| ser.row(0)) {
             let effective_grpdly = analyze_digital_filter(&b2d.acqus, row0).effective_grpdly;
             if effective_grpdly.is_finite() {
                 rec.group_delay_f2 = effective_grpdly;
                 if b2d.procs.is_none() {
-                    rec.f2_ph0_deg = if effective_grpdly > 0.0 {
-                        wrap_deg_half_open(-180.0 * effective_grpdly)
-                    } else {
-                        0.0
-                    };
+                    rec.f2_ph0_deg = wrap_deg_half_open(
+                        -180.0 * effective_grpdly.max(0.0) + raw_mat.quad_f1.bruker_f2_ph0_offset(),
+                    );
                 }
             }
         }
         if b2d.experiment_type == Experiment2DType::HMBC {
             rec.magnitude_mode = true;
         }
+        // TopSpin has left no phase to go by, and what the receiver added is not written anywhere.
+        // A few degrees are within what can be told from the peaks.
+        let off = |a: f64, b: f64| nmr_dsp::angle_diff_deg(a, b).abs();
+        let mut guard = v05.inner.lock().map_err(|_| "v05 session lock poisoned".to_owned())?;
+        let pipeline = &mut guard.pipeline_2d;
+        if b2d.procs.is_none()
+            && let Ok(Some(deg)) = pipeline.estimate_f2_phase(&raw_mat, &rec)
+            && off(deg, rec.f2_ph0_deg) > 10.0
+        {
+            rec.f2_ph0_deg = deg;
+        }
+        if b2d.proc2s.is_none()
+            && let Ok(Some((ph0, ph1))) = pipeline.estimate_f1_phase(&raw_mat, &rec)
+        {
+            let now = rec.effective_f1_phase(raw_mat.f1.sw_hz);
+            if off(ph0, now.0) > 5.0 || off(ph0 + ph1, now.0 + now.1) > 5.0 {
+                (rec.f1_ph0_deg, rec.f1_ph1_deg, rec.f1_phase_explicit) = (ph0, ph1, true);
+            }
+        }
+        drop(guard);
         (Some(raw_mat), rec)
     } else {
         let quad = bruker_fn_mode_to_quad(b2d.fn_mode);
@@ -1733,6 +1762,44 @@ pub fn nmr_process_2d_spectrum_impl(
         session,
         started.elapsed().as_secs_f64() * 1000.0,
     );
+    let snap = Arc::new(session.clone());
+    drop(guard);
+    v05.sync_nmr2_snapshot(Some(snap));
+    Ok(summary)
+}
+
+/// Bring the active 2D spectrum back to a state it was in, processing it again if need be.
+pub fn nmr_restore_2d_state(
+    state: &State2D,
+    v05: &V05SessionState,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let started = Instant::now();
+    let mut guard = v05
+        .inner
+        .lock()
+        .map_err(|_| "v05 session lock poisoned".to_owned())?;
+    let inner = &mut *guard;
+    let session = inner
+        .active_2d
+        .as_mut()
+        .ok_or_else(|| "no 2D NMR spectrum loaded".to_owned())?;
+    if let Some(raw) = session.raw.as_ref().filter(|_| session.recipe != state.recipe) {
+        let processed = inner
+            .pipeline_2d
+            .process(raw, &state.recipe)
+            .map_err(|e| format!("2D processing failed: {e}"))?;
+        session.pyramid = Arc::new(
+            TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
+                .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
+        );
+        session.processed = processed;
+        session.recipe = state.recipe.clone();
+    }
+    let sound = |p: &&CrossPeak2DDto| {
+        [p.f2_ppm, p.f1_ppm, p.intensity, p.volume, p.snr].iter().all(|v| v.is_finite())
+    };
+    session.cross_peaks = state.cross_peaks.iter().filter(sound).take(10_000).cloned().collect();
+    let summary = build_2d_summary(session, started.elapsed().as_secs_f64() * 1000.0);
     let snap = Arc::new(session.clone());
     drop(guard);
     v05.sync_nmr2_snapshot(Some(snap));

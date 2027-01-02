@@ -1130,6 +1130,7 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .opt("skipAutoPick")?
                 .or(args.opt("skip_auto_pick")?)
                 .unwrap_or(false);
+            e.keep_2d_state();
             let v05 = e.v05_session();
             let summary = nmr_load_2d_spectrum_with_options_impl(
                 &file.path().to_string_lossy(),

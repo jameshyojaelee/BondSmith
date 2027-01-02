@@ -74,12 +74,25 @@ fn acquire(
     f1: AxisParams2D,
     delay: f64,
 ) -> RawMatrix2D {
+    acquire_late(quad, peaks, (increments, 0.0), cols, f2, f1, delay)
+}
+
+/// As [`acquire`], with the first `t1` point this part of a dwell after zero.
+fn acquire_late(
+    quad: QuadMode2D,
+    peaks: &[Peak],
+    (increments, late): (usize, f64),
+    cols: usize,
+    f2: AxisParams2D,
+    f1: AxisParams2D,
+    delay: f64,
+) -> RawMatrix2D {
     let decay1 = |t: f64| (-PI * 60.0 * t).exp();
     let sense = if f1.reversed { -1.0 } else { 1.0 };
     // One entry per acquired row: the t1 modulation of a peak at offset `w` (rad/s).
     let mut modulations: Vec<Box<dyn Fn(f64) -> Complex64>> = Vec::new();
     for k in 0..increments {
-        let t = k as f64 / f1.sw_hz;
+        let t = (k as f64 + late) / f1.sw_hz;
         let real = |v: f64| Complex64::new(v, 0.0);
         let sign = if k % 2 == 1 { -1.0 } else { 1.0 };
         match quad {
@@ -1599,4 +1612,87 @@ fn f1_lp_enabled_config_sharpens_16_increment_2d_spectrum_and_invalidates_hash()
     );
     let (i, j, _) = global_apex(&lp);
     assert_within_one_bin(&lp, &lone, (i, j), "f1_lp_enabled peak");
+}
+
+/// Compared with TopSpin's `2rr`: QF and echo-antiecho data from Bruker run backwards in F1.
+#[test]
+fn bruker_f1_direction_by_acquisition_mode() {
+    for (mode, reversed) in [
+        (QuadMode2D::MagnitudeQF, true),
+        (QuadMode2D::EchoAntiecho, true),
+        (QuadMode2D::States, false),
+        (QuadMode2D::StatesTppi, false),
+        (QuadMode2D::Tppi, false),
+    ] {
+        assert_eq!(mode.bruker_f1_reversed(), reversed, "{mode:?}");
+        let turned = if mode == QuadMode2D::EchoAntiecho { -90.0 } else { 0.0 };
+        assert_eq!(mode.bruker_f2_ph0_offset(), turned, "{mode:?}");
+    }
+}
+
+/// Whatever phase the receiver had, it is found from the peaks, also when they differ in sign.
+#[test]
+fn f2_phase_is_found_from_the_peaks() {
+    for quad in [QuadMode2D::StatesTppi, QuadMode2D::EchoAntiecho] {
+        for delay in [0.0, 70.5] {
+            let peaks = [peak(7.2, 128.0, 1.0), peak(3.5, 52.0, 0.9), peak(1.3, 22.0, -0.6)];
+            let mut raw = acquire(quad, &peaks, 64, 512, F2, F1, delay);
+            Noise(7).add_to(&mut raw, 0.01);
+            let recipe = DspRecipe2D {
+                group_delay_f2: delay,
+                f2_ph0_deg: -180.0 * delay,
+                ..DspRecipe2D::default()
+            };
+            for off in [0.0, 37.0, 90.0, -120.0_f64] {
+                let mut turned = raw.clone();
+                let by = Complex64::from_polar(1.0, off.to_radians());
+                turned.data.iter_mut().for_each(|z| *z *= by);
+                let got = Pipeline2D::new()
+                    .estimate_f2_phase(&turned, &recipe)
+                    .unwrap()
+                    .expect("there are peaks");
+                // Processed with the phase that was found, it is as without the receiver's.
+                let at = |raw: &RawMatrix2D, deg| {
+                    process(raw, &DspRecipe2D { f2_ph0_deg: deg, ..recipe.clone() })
+                };
+                let (want, have) = (at(&raw, recipe.f2_ph0_deg), at(&turned, got));
+                for p in &peaks {
+                    let (w, h) = (apex(&want, p).2, apex(&have, p).2);
+                    assert!((w - h).abs() < 0.03 * w.abs(), "{quad:?} {delay} {off}: {w} {h}");
+                }
+            }
+        }
+    }
+    let raw = acquire(QuadMode2D::MagnitudeQF, &[peak(7.2, 128.0, 1.0)], 32, 256, F2, F1, 0.0);
+    let none = Pipeline2D::new().estimate_f2_phase(&raw, &DspRecipe2D::default());
+    assert_eq!(none.unwrap(), None);
+    // Only water, whose tails say nothing.
+    let raw = acquire(QuadMode2D::States, &[peak(5.0, 80.0, 1.0)], 32, 256, F2, F1, 0.0);
+    let none = Pipeline2D::new().estimate_f2_phase(&raw, &DspRecipe2D::default());
+    assert_eq!(none.unwrap(), None);
+}
+
+#[test]
+fn f1_phase_is_found_from_the_peaks() {
+    let peaks = [peak(7.2, 128.0, 1.0), peak(3.5, 52.0, 0.9), peak(1.3, 22.0, -0.6)];
+    let free = DspRecipe2D { f1_phase_explicit: true, ..DspRecipe2D::default() };
+    for quad in [QuadMode2D::StatesTppi, QuadMode2D::EchoAntiecho] {
+        let want = process(&acquire(quad, &peaks, 64, 512, F2, F1, 0.0), &free);
+        for late in [0.0, 0.1, 0.2] {
+            let mut raw = acquire_late(quad, &peaks, (64, late), 512, F2, F1, 0.0);
+            Noise(7).add_to(&mut raw, 0.01);
+            let (ph0, ph1) =
+                Pipeline2D::new().estimate_f1_phase(&raw, &free).unwrap().expect("there are peaks");
+            assert!((ph1.abs() - 360.0 * late).abs() < 12.0, "{quad:?} {late}: {ph0} {ph1}");
+            let have = process(&raw, &DspRecipe2D { f1_ph0_deg: ph0, f1_ph1_deg: ph1, ..free.clone() });
+            for p in &peaks {
+                let (w, h) = (apex(&want, p).2, apex(&have, p).2);
+                assert!((w - h).abs() < 0.06 * w.abs(), "{quad:?} {late}: {w} {h}");
+            }
+        }
+    }
+    // One peak does not tell a first-order term.
+    let raw = acquire(QuadMode2D::States, &peaks[..1], 64, 512, F2, F1, 0.0);
+    let (ph0, ph1) = Pipeline2D::new().estimate_f1_phase(&raw, &free).unwrap().expect("a peak");
+    assert!(ph0.abs() < 3.0 && ph1 == 0.0, "{ph0} {ph1}");
 }
