@@ -370,6 +370,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::spectra_set_open_options,
             commands::spectra_move_between_files,
             commands::study_files,
+            commands::study_files_reorder,
             commands::study_file_new,
             commands::study_file_select,
             commands::study_file_close,

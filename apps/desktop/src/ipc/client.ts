@@ -2122,6 +2122,11 @@ export async function selectStudyFile(id: number, compoundId?: string): Promise<
   return studioInvoke<StudyState>("study_file_select", { id, compoundId: compoundId ?? null });
 }
 
+/** The open files in a new order; every open file is in `order` once. */
+export async function reorderStudyFiles(order: readonly number[]): Promise<readonly StudyFileDto[]> {
+  return studioInvoke<StudyFileDto[]>("study_files_reorder", { order });
+}
+
 export async function closeStudyFile(id: number): Promise<StudyState> {
   return studioInvoke<StudyState>("study_file_close", { id });
 }

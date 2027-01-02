@@ -1,4 +1,5 @@
 import { StudyFiles } from "./components/StudyFiles";
+import { movedBefore, useSidebarDropHandlers, type DragItem, type DropPlace } from "./sidebarDrag";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -363,6 +364,7 @@ import {
   type SpectrumOpenOptions,
   moveSpectrumBetweenFiles,
   getStudyFiles,
+  reorderStudyFiles,
   newStudyFile,
   selectStudyFile,
   closeStudyFile,
@@ -7086,6 +7088,14 @@ export const App: React.FC = () => {
         const shownFile = studyFiles.find((f) => f.active)?.id;
         const sourceFileId = move.sourceFileId ?? shownFile;
         const targetFileId = move.targetFileId ?? shownFile;
+        if (sourceFileId === targetFileId && move.sourceCompoundId === move.targetCompoundId) {
+          const ids =
+            sourceFileId === shownFile
+              ? (spectraByCompound[move.sourceCompoundId] ?? []).map((b) => b.id)
+              : (studyFiles.find((f) => f.id === sourceFileId)?.compounds.find((c) => c.id === move.sourceCompoundId)
+                  ?.spectra ?? []).map((b) => b.id);
+          if (!movedBefore(ids, move.spectrumId, move.beforeId)) return;
+        }
         if (
           sourceFileId !== undefined &&
           targetFileId !== undefined &&
@@ -7153,11 +7163,41 @@ export const App: React.FC = () => {
     [handleCloseStudyFile],
   );
 
-  const onMoveStudyFileSpectrum = useCallback(
-    (move: SpectrumMove) => {
-      void handleMoveSpectrum(move);
+  const onMoveStudyFile = useCallback(
+    (fileId: number, beforeId: number | null) => {
+      const order = movedBefore(studyFiles.map((f) => f.id), fileId, beforeId);
+      if (!order) return;
+      reorderStudyFiles(order)
+        .then(setStudyFiles)
+        .catch((err: unknown) => toast("error", `Files were not reordered: ${errorText(err)}`));
     },
-    [handleMoveSpectrum],
+    [studyFiles, toast],
+  );
+
+  useSidebarDropHandlers(
+    useMemo(
+      () => ({
+        onDrop: (item: DragItem, place: DropPlace) => {
+          if (item.kind === "file" && place.kind === "file") {
+            onMoveStudyFile(item.fileId, place.beforeId);
+          } else if (item.kind === "compound" && place.kind === "compound") {
+            const next = movedBefore((study?.compounds ?? []).map((c) => c.id), item.id, place.beforeId);
+            if (next) void handleReorderCompounds(next);
+          } else if (item.kind === "spectrum" && place.kind === "spectrum") {
+            void handleMoveSpectrum({
+              sourceFileId: item.fileId,
+              targetFileId: place.fileId,
+              spectrumId: item.id,
+              sourceCompoundId: item.compoundId,
+              targetCompoundId: place.compoundId,
+              beforeId: place.beforeId,
+            });
+          }
+        },
+        onOverFile: handleUnfoldStudyFile,
+      }),
+      [handleMoveSpectrum, handleReorderCompounds, handleUnfoldStudyFile, onMoveStudyFile, study?.compounds],
+    ),
   );
 
   const studyFileNodes = useMemo(
@@ -7168,10 +7208,9 @@ export const App: React.FC = () => {
           part="before"
           foldedFileIds={foldedFileIds}
           onToggleFold={handleToggleStudyFileFold}
-          onUnfold={handleUnfoldStudyFile}
           onOpen={onOpenStudyFile}
           onClose={onCloseStudyFile}
-          onMoveSpectrum={onMoveStudyFileSpectrum}
+          onMoveFile={onMoveStudyFile}
         />
       ),
       filesAfter: (
@@ -7180,19 +7219,17 @@ export const App: React.FC = () => {
           part="after"
           foldedFileIds={foldedFileIds}
           onToggleFold={handleToggleStudyFileFold}
-          onUnfold={handleUnfoldStudyFile}
           onOpen={onOpenStudyFile}
           onClose={onCloseStudyFile}
-          onMoveSpectrum={onMoveStudyFileSpectrum}
+          onMoveFile={onMoveStudyFile}
         />
       ),
     }),
     [
       foldedFileIds,
       handleToggleStudyFileFold,
-      handleUnfoldStudyFile,
       onCloseStudyFile,
-      onMoveStudyFileSpectrum,
+      onMoveStudyFile,
       onOpenStudyFile,
       studyFiles,
     ],
@@ -11316,7 +11353,6 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onSelectCompound={handleSelectCompound}
               onSelectSpectrum={(cid, sid) => void handleSelectSpectrum(cid, sid)}
               onSaveCompound={(cid) => void handleSaveActiveCompound(cid)}
-              onMoveSpectrum={(move) => void handleMoveSpectrum(move)}
               onRemoveSpectrum={(cid, sid) => void handleRemoveSpectrum(cid, sid)}
               {...studyFileNodes}
               onOpenNmrFolder={handlePickBrukerFolder}

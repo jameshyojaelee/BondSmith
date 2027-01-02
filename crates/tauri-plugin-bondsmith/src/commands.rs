@@ -1115,6 +1115,11 @@ pub fn study_export_compound_bytes(
 }
 
 #[tauri::command]
+pub fn study_files_reorder(order: Vec<u32>, state: BondSmith<'_>) -> Result<Vec<StudyFileDto>, String> {
+    state.with_engine(|e| e.reorder_study_files(&order))
+}
+
+#[tauri::command]
 pub fn study_files(
     state: BondSmith<'_>,
 ) -> Result<Vec<StudyFileDto>, String> {

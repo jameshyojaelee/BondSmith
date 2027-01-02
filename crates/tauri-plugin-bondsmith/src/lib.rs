@@ -116,6 +116,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::spectra_pick_peaks_in_region,
             commands::study_export_compound_bytes,
             commands::study_files,
+            commands::study_files_reorder,
             commands::study_file_new,
             commands::study_file_select,
             commands::study_file_close,

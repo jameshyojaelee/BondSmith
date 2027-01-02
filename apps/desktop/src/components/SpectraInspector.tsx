@@ -26,6 +26,7 @@ import {
   type SpectraOverlayItem,
   type SpectraStackMode,
 } from "./SpectraStackBar";
+import { BlocksEnd, FoldingSection, SectionTitle, setSectionFolded } from "./FoldingSection";
 
 export type ApodizationWindowKind = "NONE" | "EM" | "GM" | "SINE" | "QSINE" | "TRAF";
 export type BaselineMode = "auto" | "spline_knots";
@@ -611,8 +612,7 @@ const SCOPED_STYLES = `
   border: none;
   background: transparent;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: baseline;
   gap: 6px;
   cursor: pointer;
   text-align: left;
@@ -1374,12 +1374,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
       <style>{SCOPED_STYLES}</style>
 
       {/* Input & Experiment Selection */}
-      <section className="inspector-section">
-        <div className="panel-section-title">
+      <FoldingSection id="input">
+        <SectionTitle>
           {is2DMode
             ? `NMR Input${experiment2D ? ` (${experiment2D})` : ""}`
             : "NMR Input (Auto-Detect 1D & 2D)"}
-        </div>
+        </SectionTitle>
         <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
           Open NMR Folder…
         </button>
@@ -1590,14 +1590,14 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             </button>
           </form>
         )}
-      </section>
+      </FoldingSection>
 
       {/* Heteronuclei Strip */}
-      <section className="inspector-section" aria-label="NMR nucleus and reference">
+      <FoldingSection id="nucleus" aria-label="NMR nucleus and reference">
         <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+          <SectionTitle flush>
             Nucleus
-          </div>
+          </SectionTitle>
           <span className="bs-spec-badge" title={`Primary IUPAC reference: ${activeNucleusMeta.refStandard}`}>
             {activeNucleusMeta.pretty} · {state.spectrometerMhz.toFixed(1)} MHz · {activeNucleusMeta.refStandard}
           </span>
@@ -1620,12 +1620,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             );
           })}
         </div>
-      </section>
+      </FoldingSection>
 
       {/* Acquisition Parameters (1D mode) */}
       {!is2DMode && (
-        <section className="inspector-section" aria-label="Acquisition parameters">
-          <div className="panel-section-title">Acquisition Parameters</div>
+        <FoldingSection id="acquisition" aria-label="Acquisition parameters">
+          <SectionTitle>Acquisition Parameters</SectionTitle>
           <dl className="prop-grid">
             {acqMeta?.title && (
               <>
@@ -1649,16 +1649,16 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             <dt>Scans (NS)</dt>
             <dd className="mono">{acqMeta?.ns != null ? String(acqMeta.ns) : "—"}</dd>
           </dl>
-        </section>
+        </FoldingSection>
       )}
 
       {/* 2D Contour & Cross-Peaks Controls (when viewing a 2D spectrum) */}
       {is2DMode && (
-        <section className="inspector-section" aria-label="2D contour and cross-peak controls">
+        <FoldingSection id="contours" aria-label="2D contour and cross-peak controls">
           <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-            <div className="panel-section-title" style={{ marginBottom: 0 }}>
+            <SectionTitle flush>
               2D Contours{experiment2D ? ` · ${experiment2D}` : ""}
-            </div>
+            </SectionTitle>
             <span className="bs-spec-badge">{crossPeakList.length} cross-peaks</span>
           </div>
 
@@ -1853,16 +1853,16 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               })}
             </div>
           )}
-        </section>
+        </FoldingSection>
       )}
 
       {/* Stack & Overlay */}
       {onChangeStackMode && (
-        <section className="inspector-section" aria-label="Spectrum stack and overlay">
+        <FoldingSection id="stack" aria-label="Spectrum stack and overlay">
           <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-            <div className="panel-section-title" style={{ marginBottom: 0 }}>
+            <SectionTitle flush>
               Stack &amp; Overlay
-            </div>
+            </SectionTitle>
             {onToggleOverlayLock && (
               <label
                 className="inspector-checkbox"
@@ -2015,15 +2015,15 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               ))}
             </div>
           )}
-        </section>
+        </FoldingSection>
       )}
 
       {/* Processing & Apodization Controls (1D & Full 2D Processing + External Projections) */}
-      <section ref={processingSectionRef} className="inspector-section" aria-label={is2DMode ? "2D processing and projections" : "Processing and apodization"}>
+      <FoldingSection sectionRef={processingSectionRef} id={is2DMode ? "processing-2d" : "processing"} aria-label={is2DMode ? "2D processing and projections" : "Processing and apodization"}>
         <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+          <SectionTitle flush>
             {is2DMode ? "2D Processing & Projections" : "Processing & Apodization"}
-          </div>
+          </SectionTitle>
           {is2DMode && nusActive && (
             <span
               className="bs-spec-badge is-pos"
@@ -2790,14 +2790,14 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
           </div>
         </div>
         )}
-      </section>
+      </FoldingSection>
 
       {/* Peaks & Multiplets + Manual Peak/Multiplet Editing */}
-      <section className="inspector-section">
+      <FoldingSection id="peaks">
         <div className="bs-spec-row" style={{ marginBottom: 6 }}>
-          <div className="panel-section-title" style={{ marginBottom: 0 }}>
+          <SectionTitle flush>
             Peaks &amp; Multiplets ({multiplets.length})
-          </div>
+          </SectionTitle>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             {onPreviewExperimental && (
               <button
@@ -3145,20 +3145,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             })}
           </div>
         )}
-      </section>
+      </FoldingSection>
 
       {/* Trace Impurities (Fulmer 2010) */}
-      <section className="inspector-section" aria-label="Trace impurities Fulmer">
+      <FoldingSection id="impurities" aria-label="Trace impurities Fulmer">
         <button
           type="button"
           className="bs-spec-accordion-btn"
           aria-expanded={impuritiesOpen}
           onClick={() => setImpuritiesOpen((prev) => !prev)}
         >
+          <span className="bs-spec-caret">{impuritiesOpen ? "▾" : "▸"}</span>
           <span className="panel-section-title">
             Trace Impurities (Fulmer){impurityList.length > 0 ? ` (${impurityList.length})` : ""}
           </span>
-          <span className="bs-spec-caret">{impuritiesOpen ? "▾" : "▸"}</span>
         </button>
 
         {impuritiesOpen && (
@@ -3251,21 +3251,21 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             )}
           </div>
         )}
-      </section>
+      </FoldingSection>
 
       {/* Line-Shape Deconvolution (1D mode only) */}
       {!is2DMode && (
-      <section className="inspector-section" aria-label="Line-shape deconvolution">
+      <FoldingSection id="deconvolution" aria-label="Line-shape deconvolution">
         <button
           type="button"
           className="bs-spec-accordion-btn"
           aria-expanded={deconvOpen}
           onClick={() => setDeconvOpen((prev) => !prev)}
         >
+          <span className="bs-spec-caret">{deconvOpen ? "▾" : "▸"}</span>
           <span className="panel-section-title">
             Line-Shape Deconvolution{deconvResult ? ` (${deconvResult.components.length})` : ""}
           </span>
-          <span className="bs-spec-caret">{deconvOpen ? "▾" : "▸"}</span>
         </button>
 
         {deconvOpen && (
@@ -3371,20 +3371,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             )}
           </div>
         )}
-      </section>
+      </FoldingSection>
       )}
 
       {/* qNMR Purity Calculator Accordion (1D mode only) */}
       {!is2DMode && (
-      <section className="inspector-section" aria-label="qNMR purity calculator">
+      <FoldingSection id="qnmr" aria-label="qNMR purity calculator">
         <button
           type="button"
           className="bs-spec-accordion-btn"
           aria-expanded={qnmrOpen}
           onClick={() => setQnmrOpen((prev) => !prev)}
         >
-          <span className="panel-section-title">qNMR Purity</span>
           <span className="bs-spec-caret">{qnmrOpen ? "▾" : "▸"}</span>
+          <span className="panel-section-title">qNMR Purity</span>
         </button>
 
         {qnmrOpen && (
@@ -3578,22 +3578,22 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             )}
           </div>
         )}
-      </section>
+      </FoldingSection>
       )}
 
       {/* Small-Molecule Chiral HPLC %ee & 3D PDA Spectral Homogeneity (1D/LC-MS mode only) */}
       {!is2DMode && (
-      <section className="inspector-section" aria-label="Chiral HPLC and 3D PDA homogeneity">
+      <FoldingSection id="chiral" aria-label="Chiral HPLC and 3D PDA homogeneity">
         <button
           type="button"
           className="bs-spec-accordion-btn"
           aria-expanded={chiralPdaOpen}
           onClick={() => setChiralPdaOpen((prev) => !prev)}
         >
+          <span className="bs-spec-caret">{chiralPdaOpen ? "▾" : "▸"}</span>
           <span className="panel-section-title">
             Chiral HPLC %ee{pdaAvailable ? " & 3D PDA" : ""}
           </span>
-          <span className="bs-spec-caret">{chiralPdaOpen ? "▾" : "▸"}</span>
         </button>
 
         {chiralPdaOpen && (
@@ -3605,14 +3605,14 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             />
           </Suspense>
         )}
-      </section>
+      </FoldingSection>
       )}
 
       {/* Experimental & Figure Export */}
-      <section className="inspector-section">
-        <div className="panel-section-title">
+      <FoldingSection id={is2DMode ? "figure-2d" : "figure"}>
+        <SectionTitle>
           {is2DMode ? "2D Figure Export" : "Experimental & Figure Export"}
-        </div>
+        </SectionTitle>
         {!is2DMode && (
           <>
             <div className="segmented-choice" role="radiogroup" aria-label="Experimental journal style">
@@ -3763,12 +3763,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             {is2DMode ? "Export 2D PDF" : "Export PDF"}
           </button>
         </div>
-      </section>
+      </FoldingSection>
 
       {/* Non-Destructive Recipe Stack (1D mode only) */}
       {!is2DMode && (
-      <section className="inspector-section">
-        <div className="panel-section-title">Non-Destructive Recipe Stack</div>
+      <FoldingSection id="recipe">
+        <SectionTitle>Non-Destructive Recipe Stack</SectionTitle>
         <ol className="recipe-stack">
           <li className="recipe-step">
             <div className="recipe-step-head">
@@ -3789,7 +3789,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 type="button"
                 className="mini-link-btn"
                 title="Window function, line broadening and zero-fill"
-                onClick={() => processingSectionRef.current?.scrollIntoView({ block: "start", behavior: "smooth" })}
+                onClick={() => {
+                  setSectionFolded("processing", false);
+                  processingSectionRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+                }}
               >
                 Edit
               </button>
@@ -3877,12 +3880,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             </div>
           </li>
         </ol>
-      </section>
+      </FoldingSection>
       )}
 
       {/* Tier-2 Binary Stream */}
-      <section className="inspector-section">
-        <div className="panel-section-title">Tier-2 Binary Stream</div>
+      <FoldingSection id="stream">
+        <SectionTitle>Tier-2 Binary Stream</SectionTitle>
         <dl className="prop-grid">
           <dt>Wire Format</dt>
           <dd className="mono">{is2DMode ? "NMR2 (2D contours)" : "NMR1 (raw ArrayBuffer)"}</dd>
@@ -3905,7 +3908,9 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             </>
           )}
         </dl>
-      </section>
+      </FoldingSection>
+
+      <BlocksEnd />
     </aside>
   );
 });

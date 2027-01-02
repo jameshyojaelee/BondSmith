@@ -76,6 +76,7 @@ permissions = [
   "allow-spectra-pick-peaks-in-region",
   "allow-study-export-compound-bytes",
   "allow-study-files",
+  "allow-study-files-reorder",
   "allow-study-file-new",
   "allow-study-file-select",
   "allow-study-file-close",

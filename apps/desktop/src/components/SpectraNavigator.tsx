@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React from "react";
 import type { CompoundSummary } from "../ipc/client";
-import { spectrumDrag, spectrumDropBefore, type DraggedSpectrum, type CompoundSpectrumBadge, type SpectrumMove } from "./StudyTree";
+import { beginSidebarDrag, useSidebarDrag } from "../sidebarDrag";
+import type { CompoundSpectrumBadge } from "./StudyTree";
 import { PlusIcon } from "./Icons";
 
 export interface SpectraNavigatorProps {
@@ -14,7 +15,6 @@ export interface SpectraNavigatorProps {
   readonly onSelectCompound: (compoundId: string) => void;
   readonly onSelectSpectrum: (compoundId: string, spectrumId: string) => void;
   readonly onSaveCompound: (compoundId: string) => void;
-  readonly onMoveSpectrum: (move: SpectrumMove) => void;
   readonly onRemoveSpectrum: (compoundId: string, spectrumId: string) => void;
   /** The list of the open file is folded: only the file itself is shown. */
   readonly folded?: boolean;
@@ -53,7 +53,6 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
   onSelectCompound,
   onSelectSpectrum,
   onSaveCompound,
-  onMoveSpectrum,
   onRemoveSpectrum,
   folded = false,
   filesBefore,
@@ -61,14 +60,10 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
   onOpenNmrFolder,
   onOpenNmrFiles,
 }) => {
-  const [dragged, setDragged] = useState<DraggedSpectrum | null>(null);
-  /** Drop place: before `beforeId`, or last in the compound when `null`. */
-  const [drop, setDrop] = useState<{ readonly compoundId: string; readonly beforeId: string | null } | null>(null);
-  const endDrag = (): void => {
-    spectrumDrag.current = null;
-    setDragged(null);
-    setDrop(null);
-  };
+  const drag = useSidebarDrag();
+  const dragged = drag?.item.kind === "spectrum" && drag.item.fileId === undefined ? drag.item : null;
+  const drop = drag?.place?.kind === "spectrum" && drag.place.fileId === undefined ? drag.place : null;
+  const compoundDrop = drag?.place?.kind === "compound" ? drag.place : null;
 
   if (collapsed) {
     return (
@@ -146,7 +141,9 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
         </button>
       </div>
 
-      <div className="spectra-nav-groups" role="list" aria-label="Compound spectrum groups">
+      <div
+        className={`spectra-nav-groups ${drag?.place?.kind === "file" && drag.place.beforeId === null ? "is-drop-end" : ""}`}
+        role="list" aria-label="Compound spectrum groups">
         {filesBefore}
         {(folded ? [] : compounds).map((c, idx) => {
           const pages = spectraByCompound[c.id] ?? [];
@@ -154,36 +151,10 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
             <div
               key={c.id}
               role="listitem"
-              className={`spectra-nav-group ${c.active ? "is-active" : ""} ${pages.length === 0 && drop?.compoundId === c.id ? "is-drop-target" : ""}`}
-              onDragOver={(e) => {
-                if (!(dragged ?? spectrumDrag.current)) return;
-                e.preventDefault();
-                e.dataTransfer.dropEffect = "move";
-                const beforeId = spectrumDropBefore(e.currentTarget, e.clientY);
-                if (drop?.compoundId !== c.id || drop.beforeId !== beforeId) {
-                  setDrop({ compoundId: c.id, beforeId });
-                }
-              }}
-              onDragLeave={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDrop(null);
-              }}
-              onDrop={(e) => {
-                const from = dragged ?? spectrumDrag.current;
-                if (!from) return;
-                e.preventDefault();
-                const beforeId = spectrumDropBefore(e.currentTarget, e.clientY);
-                endDrag();
-                if (from.fileId === undefined && from.compoundId === c.id) {
-                  const at = pages.findIndex((s) => s.id === from.id);
-                  if (beforeId === from.id || beforeId === (pages[at + 1]?.id ?? null)) return;
-                }
-                onMoveSpectrum({
-                  sourceFileId: from.fileId,
-                  spectrumId: from.id,
-                  sourceCompoundId: from.compoundId,
-                  targetCompoundId: c.id,
-                  beforeId,
-                });
+              className={`spectra-nav-group ${c.active ? "is-active" : ""} ${pages.length === 0 && drop?.compoundId === c.id ? "is-drop-target" : ""} ${drag?.item.kind === "compound" && drag.item.id === c.id ? "is-dragging" : ""} ${compoundDrop?.beforeId === c.id ? "is-drop-before" : ""} ${compoundDrop?.beforeId === null && idx === compounds.length - 1 ? "is-drop-after" : ""}`}
+              data-compound-id={c.id}
+              onPointerDown={(e) => {
+                if (compounds.length > 1) beginSidebarDrag(e, { kind: "compound", id: c.id });
               }}
             >
               <div className="spectra-nav-group-head">
@@ -239,14 +210,7 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
                         type="button"
                         className={`spectra-nav-page ${isActive ? "is-active" : ""} ${dragged?.id === spec.id && dragged.compoundId === c.id ? "is-dragging" : ""} ${drop?.compoundId === c.id && drop.beforeId === spec.id ? "is-drop-before" : ""} ${drop?.compoundId === c.id && drop.beforeId === null && spec === pages[pages.length - 1] ? "is-drop-after" : ""}`}
                         data-spectrum-id={spec.id}
-                        draggable
-                        onDragStart={(e) => {
-                          spectrumDrag.current = { compoundId: c.id, id: spec.id };
-                          setDragged(spectrumDrag.current);
-                          e.dataTransfer.effectAllowed = "move";
-                          e.dataTransfer.setData("text/plain", spec.id);
-                        }}
-                        onDragEnd={endDrag}
+                        onPointerDown={(e) => beginSidebarDrag(e, { kind: "spectrum", compoundId: c.id, id: spec.id })}
                         aria-pressed={isActive}
                         title={tooltip}
                         onClick={() => onSelectSpectrum(c.id, spec.id)}

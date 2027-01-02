@@ -1,6 +1,6 @@
-import React, { useState } from "react";
+import type React from "react";
 import type { StudyFileDto } from "../ipc/client";
-import { spectrumDrag, spectrumDropBefore, type SpectrumMove } from "./StudyTree";
+import { beginSidebarDrag, useSidebarDrag } from "../sidebarDrag";
 
 interface StudyFilesProps {
   readonly files: readonly StudyFileDto[];
@@ -9,10 +9,10 @@ interface StudyFilesProps {
   /** Folded file IDs shared across the `before` and `after` splits so switching active files preserves fold state. */
   readonly foldedFileIds: ReadonlySet<number>;
   readonly onToggleFold: (fileId: number) => void;
-  readonly onUnfold: (fileId: number) => void;
   readonly onOpen: (fileId: number, compoundId?: string, spectrumId?: string) => void;
   readonly onClose: (fileId: number) => void;
-  readonly onMoveSpectrum: (move: SpectrumMove) => void;
+  /** Alt+Up/Down on the name. */
+  readonly onMoveFile: (fileId: number, beforeId: number | null) => void;
 }
 
 /** Top level of the sidebar tree: study file, then its compounds, then their spectra. */
@@ -21,51 +21,17 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({
   part,
   foldedFileIds,
   onToggleFold,
-  onUnfold,
   onOpen,
   onClose,
-  onMoveSpectrum,
+  onMoveFile,
 }) => {
-  /** Drop place: before `beforeId`, or last in the compound when `null`. */
-  const [drop, setDrop] = useState<{ readonly key: string; readonly beforeId: string | null } | null>(null);
-  /** Handlers that let a compound of a file that is not on screen take a spectrum. */
-  const dropTarget = (file: StudyFileDto, compoundId: string): React.HTMLAttributes<HTMLElement> => {
-    const key = `${file.id}:${compoundId}`;
-    return {
-      onDragOver: (e) => {
-        if (!spectrumDrag.current) return;
-        e.preventDefault();
-        e.stopPropagation();
-        e.dataTransfer.dropEffect = "move";
-        const beforeId = spectrumDropBefore(e.currentTarget, e.clientY);
-        setDrop((prev) => (prev?.key === key && prev.beforeId === beforeId ? prev : { key, beforeId }));
-      },
-      onDragLeave: (e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDrop(null);
-      },
-      onDrop: (e) => {
-        const from = spectrumDrag.current;
-        if (!from) return;
-        e.preventDefault();
-        e.stopPropagation();
-        const beforeId = spectrumDropBefore(e.currentTarget, e.clientY);
-        spectrumDrag.current = null;
-        setDrop(null);
-        if (from.fileId === file.id && from.compoundId === compoundId) {
-          const list = file.compounds.find((c) => c.id === compoundId)?.spectra ?? [];
-          const at = list.findIndex((s) => s.id === from.id);
-          if (beforeId === from.id || beforeId === (list[at + 1]?.id ?? null)) return;
-        }
-        onMoveSpectrum({
-          sourceFileId: from.fileId,
-          targetFileId: file.id,
-          spectrumId: from.id,
-          sourceCompoundId: from.compoundId,
-          targetCompoundId: compoundId,
-          beforeId,
-        });
-      },
-    };
+  const drag = useSidebarDrag();
+  const spectrumPlace = drag?.place?.kind === "spectrum" ? drag.place : null;
+  const moveByKey = (id: number, delta: -1 | 1): void => {
+    const at = files.findIndex((f) => f.id === id);
+    const to = at + delta;
+    if (to < 0 || to >= files.length) return;
+    onMoveFile(id, (delta < 0 ? files[to]?.id : files[to + 1]?.id) ?? null);
   };
   const activeAt = files.findIndex((f) => f.active);
   const shown = part === "before" ? files.slice(0, activeAt + 1) : files.slice(activeAt + 1);
@@ -77,11 +43,10 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({
         return (
           <div key={file.id} className="study-file" role="group" aria-label={`File ${name}`}>
             <div
-              className={`study-file-head ${file.active ? "is-active" : ""}`}
-              onDragEnter={() => {
-                if (spectrumDrag.current && foldedFileIds.has(file.id)) {
-                  onUnfold(file.id);
-                }
+              className={`study-file-head ${file.active ? "is-active" : ""} ${drag?.item.kind === "file" && drag.item.fileId === file.id ? "is-dragging" : ""} ${drag?.place?.kind === "file" && drag.place.beforeId === file.id ? "is-drop-before" : ""}`}
+              data-file-head={file.id}
+              onPointerDown={(e) => {
+                if (files.length > 1) beginSidebarDrag(e, { kind: "file", fileId: file.id });
               }}
             >
               <button
@@ -96,9 +61,15 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({
               <button
                 type="button"
                 className="study-file-name"
-                title={file.dirty ? `${file.name} (unsaved changes)` : file.name}
+                title={`${file.name}${file.dirty ? " (unsaved changes)" : ""}${files.length > 1 ? " · drag to reorder" : ""}`}
                 aria-current={file.active}
                 onClick={() => !file.active && onOpen(file.id)}
+                onKeyDown={(e) => {
+                  if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  moveByKey(file.id, e.key === "ArrowUp" ? -1 : 1);
+                }}
               >
                 {name}
                 {file.dirty && <span aria-label="Unsaved changes"> ●</span>}
@@ -116,11 +87,15 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({
             </div>
             {!file.active && isOpen && (
               <div className="study-file-body">
-                {file.compounds.map((c) => (
+                {file.compounds.map((c) => {
+                  const place =
+                    spectrumPlace?.fileId === file.id && spectrumPlace.compoundId === c.id ? spectrumPlace : null;
+                  return (
                   <div
                     key={c.id}
-                    className={`study-file-drop ${drop?.key === `${file.id}:${c.id}` && drop.beforeId === null ? "is-drop-after" : ""}`}
-                    {...dropTarget(file, c.id)}
+                    className={`study-file-drop ${place?.beforeId === null ? "is-drop-after" : ""}`}
+                    data-compound-id={c.id}
+                    data-file-id={file.id}
                   >
                     <button type="button" className="study-file-compound" onClick={() => onOpen(file.id, c.id)}>
                       {c.label}
@@ -129,26 +104,19 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({
                       <button
                         key={s.id}
                         type="button"
-                        className={`study-file-spectrum mono ${drop?.key === `${file.id}:${c.id}` && drop.beforeId === s.id ? "is-drop-before" : ""}`}
+                        className={`study-file-spectrum mono ${place?.beforeId === s.id ? "is-drop-before" : ""}`}
                         data-spectrum-id={s.id}
-                        draggable
-                        onDragStart={(e) => {
-                          e.stopPropagation();
-                          spectrumDrag.current = { fileId: file.id, compoundId: c.id, id: s.id };
-                          e.dataTransfer.effectAllowed = "move";
-                          e.dataTransfer.setData("text/plain", s.id);
-                        }}
-                        onDragEnd={() => {
-                          spectrumDrag.current = null;
-                          setDrop(null);
-                        }}
+                        onPointerDown={(e) =>
+                          beginSidebarDrag(e, { kind: "spectrum", fileId: file.id, compoundId: c.id, id: s.id })
+                        }
                         onClick={() => onOpen(file.id, c.id, s.id)}
                       >
                         {[s.folder_name, s.experiment ?? s.nucleus].filter(Boolean).join(" · ")}
                       </button>
                     ))}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

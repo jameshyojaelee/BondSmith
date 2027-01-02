@@ -78,6 +78,7 @@
     "spectra_pick_peaks_in_region",
     "study_export_compound_bytes",
     "study_files",
+    "study_files_reorder",
     "study_file_new",
     "study_file_select",
     "study_file_close",

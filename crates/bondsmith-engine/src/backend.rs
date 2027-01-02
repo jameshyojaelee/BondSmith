@@ -4592,6 +4592,20 @@ impl EngineCore {
             .collect()
     }
 
+    /// Lists the open files in a new order, a permutation of their ids. Nothing in them changes.
+    pub fn reorder_study_files(&mut self, order: &[u32]) -> Result<Vec<StudyFileDto>, String> {
+        let entries = &self.files.entries;
+        let all = order.len() == entries.len()
+            && entries.iter().all(|(id, _)| order.iter().filter(|o| *o == id).count() == 1);
+        if !all {
+            return Err("the list of open files has changed; try again".to_owned());
+        }
+        self.files
+            .entries
+            .sort_by_key(|(id, _)| order.iter().position(|o| o == id));
+        Ok(self.study_files())
+    }
+
     /// Returns `true` if any parked (non-active) open study file has unsaved changes.
     #[must_use]
     pub fn has_other_dirty_files(&self) -> bool {
@@ -21609,6 +21623,14 @@ mod tests {
         assert_ne!(id_a, id_b);
         assert_eq!(e.study_files().len(), 2);
         assert_eq!(e.properties.label, "Beta");
+
+        // The order of the files is the user's; the one on screen stays.
+        let ids = |files: Vec<StudyFileDto>| files.iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids(e.reorder_study_files(&[id_b, id_a]).unwrap()), [id_b, id_a]);
+        assert_eq!((e.active_file_id(), e.properties.label.as_str()), (id_b, "Beta"));
+        assert!(e.reorder_study_files(&[id_b]).is_err());
+        assert!(e.reorder_study_files(&[id_b, id_b]).is_err());
+        assert_eq!(ids(e.reorder_study_files(&[id_a, id_b]).unwrap()), [id_a, id_b]);
 
         // Re-opening `study_a.chemz` via a non-canonical path (`./study_a.chemz`) must focus
         // the existing tab instead of opening a duplicate tab bound to the same path.
